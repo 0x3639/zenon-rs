@@ -4061,6 +4061,20 @@ dependencies = [
 name = "zenon-chain"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
+ "fjall",
+ "hex",
+ "lru",
+ "num-bigint",
+ "num-traits",
+ "parking_lot",
+ "prost 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "zenon-abi",
  "zenon-common",
  "zenon-nom",
@@ -4105,6 +4119,21 @@ dependencies = [
 name = "zenon-consensus"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "hex",
+ "lru",
+ "num-bigint",
+ "num-traits",
+ "parking_lot",
+ "prost 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
@@ -4181,6 +4210,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sha3",
+ "socket2 0.5.10",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4208,6 +4238,13 @@ dependencies = [
 name = "zenon-pow"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "zenon-abi",
  "zenon-common",
  "zenon-nom",

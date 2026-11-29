@@ -25,6 +25,7 @@ import (
 	"github.com/zenon-network/go-zenon/vm/constants"
 	"github.com/zenon-network/go-zenon/vm/embedded"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+	"github.com/zenon-network/go-zenon/vm/embedded/implementation"
 	"github.com/zenon-network/go-zenon/vm/vm_context"
 )
 
@@ -35,6 +36,8 @@ type ABIVectors struct {
 	PaddingCanonical     []ABIPaddingEdgeVector `json:"padding_and_canonical_edge_cases"`
 	AliasedArrayCases    []ABIAliasedCase       `json:"aliased_dynamic_array_cases"`
 	InvalidDecodeCases   []ABIInvalidDecodeCase `json:"invalid_decode_cases"`
+	NonUTF8MethodCases   []ABINonUTF8MethodCase `json:"non_utf8_method_cases"`
+	NonUTF8StorageCases  []ABINonUTF8StorageCase `json:"non_utf8_storage_cases"`
 }
 
 type ABIArgSpec struct {
@@ -113,12 +116,52 @@ type ABIAliasedCase struct {
 }
 
 type ABIInvalidDecodeCase struct {
-	Name         string `json:"name"`
-	ContractName string `json:"contract_name"`
-	MethodName   string `json:"method_name"`
-	IsEmptyMethod bool  `json:"is_empty_method"`
-	InputHex     string `json:"input_hex"`
-	Error        string `json:"error"`
+	Name          string `json:"name"`
+	ContractName  string `json:"contract_name"`
+	MethodName    string `json:"method_name"`
+	IsEmptyMethod bool   `json:"is_empty_method"`
+	InputHex      string `json:"input_hex"`
+	Error         string `json:"error"`
+}
+
+type ABINonUTF8MethodCase struct {
+	Name                   string  `json:"name"`
+	ContractName           string  `json:"contract_name"`
+	MethodName             string  `json:"method_name"`
+	IdHex                  string  `json:"id_hex,omitempty"`
+	RawNameHex             string  `json:"raw_name_hex"`
+	RawDescriptionHex      string  `json:"raw_description_hex,omitempty"`
+	Url                    string  `json:"url,omitempty"`
+	ZnnFundsNeededDec      string  `json:"znn_funds_needed_dec,omitempty"`
+	QsrFundsNeededDec      string  `json:"qsr_funds_needed_dec,omitempty"`
+	Vote                   *uint8  `json:"vote,omitempty"`
+	EncodedHex             string  `json:"encoded_hex"`
+	UnpackedRawNameHex     string  `json:"unpacked_raw_name_hex"`
+	UnpackedRawDescHex     string  `json:"unpacked_raw_description_hex,omitempty"`
+	ValidateSendBlockError *string `json:"validate_send_block_error,omitempty"`
+	RepackedHex            string  `json:"repacked_hex"`
+}
+
+type ABINonUTF8StorageCase struct {
+	Name                string   `json:"name"`
+	Kind                string   `json:"kind"`
+	IdHex               string   `json:"id_hex"`
+	Owner               string   `json:"owner,omitempty"`
+	RawNameHex          string   `json:"raw_name_hex"`
+	RawDescriptionHex   string   `json:"raw_description_hex,omitempty"`
+	Url                 string   `json:"url,omitempty"`
+	ZnnFundsNeededDec   string   `json:"znn_funds_needed_dec,omitempty"`
+	QsrFundsNeededDec   string   `json:"qsr_funds_needed_dec,omitempty"`
+	CreationTimestamp   int64    `json:"creation_timestamp,omitempty"`
+	LastUpdateTimestamp int64    `json:"last_update_timestamp,omitempty"`
+	Status              *uint8   `json:"status,omitempty"`
+	PhaseIdsHex         []string `json:"phase_ids_hex"`
+	Vote                *uint8   `json:"vote,omitempty"`
+	StorageKeyHex       string   `json:"storage_key_hex"`
+	StorageValueHex     string   `json:"storage_value_hex"`
+	RoundtripRawNameHex string   `json:"roundtrip_raw_name_hex"`
+	RoundtripRawDescHex string   `json:"roundtrip_raw_description_hex,omitempty"`
+	LossyJSON           string   `json:"lossy_json"`
 }
 
 // serializeABIValue converts Go ABI runtime values into deterministic JSON-friendly values.
@@ -964,5 +1007,247 @@ func generateABI() *ABIVectors {
 		})
 	}
 
+	// 6. C1 Non-UTF-8 ABI `string` method & storage vectors (Go string preserves raw arbitrary bytes)
+	populateNonUTF8ABIVectors(out)
+
 	return out
+}
+
+func populateNonUTF8ABIVectors(out *ABIVectors) {
+	out.NonUTF8MethodCases = []ABINonUTF8MethodCase{}
+	out.NonUTF8StorageCases = []ABINonUTF8StorageCase{}
+
+	nonUTF8NameBytes := []byte{0xff, 0xfe, 0x61}
+	nonUTF8Name := string(nonUTF8NameBytes)
+	nonUTF8DescBytes := []byte{0x80}
+	nonUTF8Desc := string(nonUTF8DescBytes)
+	nonUTF8PhaseDescBytes := []byte{0x80, 0xc3, 0x28}
+	nonUTF8PhaseDesc := string(nonUTF8PhaseDescBytes)
+
+	projID := types.NewHash([]byte("non-utf8-project-id"))
+	phaseID := types.NewHash([]byte("non-utf8-phase-1"))
+	projURL := "https://zenon.network/project"
+	phaseURL := "https://zenon.network/phase-1"
+	znnProj := new(big.Int).Mul(big.NewInt(100), big.NewInt(constants.Decimals))
+	qsrProj := new(big.Int).Mul(big.NewInt(1000), big.NewInt(constants.Decimals))
+	znnPhase := new(big.Int).Mul(big.NewInt(50), big.NewInt(constants.Decimals))
+	qsrPhase := new(big.Int).Mul(big.NewInt(500), big.NewInt(constants.Decimals))
+
+	// 6a. Accelerator.CreateProject with non-UTF-8 name & description
+	cpEncoded := definition.ABIAccelerator.PackMethodPanic(
+		definition.CreateProjectMethodName,
+		nonUTF8Name,
+		nonUTF8Desc,
+		projURL,
+		znnProj,
+		qsrProj,
+	)
+	cpParam := new(definition.AcceleratorParam)
+	if err := definition.ABIAccelerator.UnpackMethod(cpParam, definition.CreateProjectMethodName, cpEncoded); err != nil {
+		panic(fmt.Sprintf("UnpackMethod CreateProject non-UTF-8: %v", err))
+	}
+	if !bytes.Equal([]byte(cpParam.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(cpParam.Description), nonUTF8DescBytes) {
+		panic("CreateProject non-UTF-8 bytes altered on unpack")
+	}
+	cpBlock := &nom.AccountBlock{
+		Address:       g.User1.Address,
+		ToAddress:     types.AcceleratorContract,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        new(big.Int).Set(constants.ProjectCreationAmount),
+		Data:          append([]byte(nil), cpEncoded...),
+	}
+	cpValErr := (&implementation.CreateProjectMethod{MethodName: definition.CreateProjectMethodName}).ValidateSendBlock(cpBlock)
+	if cpValErr != nil {
+		panic(fmt.Sprintf("CreateProject ValidateSendBlock failed on non-UTF-8: %v", cpValErr))
+	}
+	if !bytes.Equal(cpBlock.Data, cpEncoded) {
+		panic("CreateProject ValidateSendBlock repack altered canonical non-UTF-8 calldata")
+	}
+	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
+		Name:                   "accelerator_create_project_non_utf8",
+		ContractName:           "Accelerator",
+		MethodName:             definition.CreateProjectMethodName,
+		RawNameHex:             toHex(nonUTF8NameBytes),
+		RawDescriptionHex:      toHex(nonUTF8DescBytes),
+		Url:                    projURL,
+		ZnnFundsNeededDec:      znnProj.String(),
+		QsrFundsNeededDec:      qsrProj.String(),
+		EncodedHex:             toHex(cpEncoded),
+		UnpackedRawNameHex:     toHex([]byte(cpParam.Name)),
+		UnpackedRawDescHex:     toHex([]byte(cpParam.Description)),
+		ValidateSendBlockError: errStr(cpValErr),
+		RepackedHex:            toHex(cpBlock.Data),
+	})
+
+	// 6b. Accelerator.AddPhase with non-UTF-8 name & description
+	apEncoded := definition.ABIAccelerator.PackMethodPanic(
+		definition.AddPhaseMethodName,
+		projID,
+		nonUTF8Name,
+		nonUTF8PhaseDesc,
+		phaseURL,
+		znnPhase,
+		qsrPhase,
+	)
+	apParam := new(definition.AcceleratorParam)
+	if err := definition.ABIAccelerator.UnpackMethod(apParam, definition.AddPhaseMethodName, apEncoded); err != nil {
+		panic(fmt.Sprintf("UnpackMethod AddPhase non-UTF-8: %v", err))
+	}
+	if apParam.Id != projID || !bytes.Equal([]byte(apParam.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(apParam.Description), nonUTF8PhaseDescBytes) {
+		panic("AddPhase non-UTF-8 bytes altered on unpack")
+	}
+	apBlock := &nom.AccountBlock{
+		Address:       g.User1.Address,
+		ToAddress:     types.AcceleratorContract,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        big.NewInt(0),
+		Data:          append([]byte(nil), apEncoded...),
+	}
+	apValErr := (&implementation.AddPhaseMethod{MethodName: definition.AddPhaseMethodName}).ValidateSendBlock(apBlock)
+	if apValErr != nil {
+		panic(fmt.Sprintf("AddPhase ValidateSendBlock failed on non-UTF-8: %v", apValErr))
+	}
+	if !bytes.Equal(apBlock.Data, apEncoded) {
+		panic("AddPhase ValidateSendBlock repack altered canonical non-UTF-8 calldata")
+	}
+	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
+		Name:                   "accelerator_add_phase_non_utf8",
+		ContractName:           "Accelerator",
+		MethodName:             definition.AddPhaseMethodName,
+		IdHex:                  projID.String(),
+		RawNameHex:             toHex(nonUTF8NameBytes),
+		RawDescriptionHex:      toHex(nonUTF8PhaseDescBytes),
+		Url:                    phaseURL,
+		ZnnFundsNeededDec:      znnPhase.String(),
+		QsrFundsNeededDec:      qsrPhase.String(),
+		EncodedHex:             toHex(apEncoded),
+		UnpackedRawNameHex:     toHex([]byte(apParam.Name)),
+		UnpackedRawDescHex:     toHex([]byte(apParam.Description)),
+		ValidateSendBlockError: errStr(apValErr),
+		RepackedHex:            toHex(apBlock.Data),
+	})
+
+	// 6c. Common.VoteByName with non-UTF-8 pillar name
+	voteVal := uint8(definition.VoteYes)
+	vnEncoded := definition.ABICommon.PackMethodPanic(
+		definition.VoteByNameMethodName,
+		projID,
+		nonUTF8Name,
+		voteVal,
+	)
+	vnParam := new(definition.PillarVote)
+	if err := definition.ABICommon.UnpackMethod(vnParam, definition.VoteByNameMethodName, vnEncoded); err != nil {
+		panic(fmt.Sprintf("UnpackMethod VoteByName non-UTF-8: %v", err))
+	}
+	if vnParam.Id != projID || !bytes.Equal([]byte(vnParam.Name), nonUTF8NameBytes) || vnParam.Vote != voteVal {
+		panic("VoteByName non-UTF-8 bytes altered on unpack")
+	}
+	vnBlock := &nom.AccountBlock{
+		Address:       g.Pillar1.Address,
+		ToAddress:     types.AcceleratorContract,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        big.NewInt(0),
+		Data:          append([]byte(nil), vnEncoded...),
+	}
+	vnValErr := (&implementation.VoteByNameMethod{MethodName: definition.VoteByNameMethodName}).ValidateSendBlock(vnBlock)
+	if vnValErr != nil {
+		panic(fmt.Sprintf("VoteByName ValidateSendBlock failed on non-UTF-8: %v", vnValErr))
+	}
+	if !bytes.Equal(vnBlock.Data, vnEncoded) {
+		panic("VoteByName ValidateSendBlock repack altered canonical non-UTF-8 calldata")
+	}
+	out.NonUTF8MethodCases = append(out.NonUTF8MethodCases, ABINonUTF8MethodCase{
+		Name:                   "common_vote_by_name_non_utf8",
+		ContractName:           "Common",
+		MethodName:             definition.VoteByNameMethodName,
+		IdHex:                  projID.String(),
+		RawNameHex:             toHex(nonUTF8NameBytes),
+		Vote:                   &voteVal,
+		EncodedHex:             toHex(vnEncoded),
+		UnpackedRawNameHex:     toHex([]byte(vnParam.Name)),
+		ValidateSendBlockError: errStr(vnValErr),
+		RepackedHex:            toHex(vnBlock.Data),
+	})
+
+	// 6d. Stored definition.Project with non-UTF-8 name & description (Save + GetProjectEntry + Go json.Marshal lossy UTF-8)
+	mem := db.NewMemDB()
+	proj := &definition.Project{
+		Id:                  projID,
+		Owner:               g.User1.Address,
+		Name:                nonUTF8Name,
+		Description:         nonUTF8Desc,
+		Url:                 projURL,
+		ZnnFundsNeeded:      znnProj,
+		QsrFundsNeeded:      qsrProj,
+		CreationTimestamp:   1700000000,
+		LastUpdateTimestamp: 1700000100,
+		Status:              definition.VotingStatus,
+		PhaseIds:            []types.Hash{phaseID},
+	}
+	proj.Save(mem)
+	projKey := proj.Key()
+	projRawVal, err := mem.Get(projKey)
+	if err != nil {
+		panic(err)
+	}
+	projRT, err := definition.GetProjectEntry(mem, projID)
+	if err != nil {
+		panic(fmt.Sprintf("GetProjectEntry non-UTF-8: %v", err))
+	}
+	if !bytes.Equal([]byte(projRT.Name), nonUTF8NameBytes) || !bytes.Equal([]byte(projRT.Description), nonUTF8DescBytes) {
+		panic("GetProjectEntry non-UTF-8 bytes altered on roundtrip")
+	}
+	projStatus := proj.Status
+	out.NonUTF8StorageCases = append(out.NonUTF8StorageCases, ABINonUTF8StorageCase{
+		Name:                "accelerator_project_non_utf8",
+		Kind:                "project",
+		IdHex:               proj.Id.String(),
+		Owner:               proj.Owner.String(),
+		RawNameHex:          toHex(nonUTF8NameBytes),
+		RawDescriptionHex:   toHex(nonUTF8DescBytes),
+		Url:                 proj.Url,
+		ZnnFundsNeededDec:   proj.ZnnFundsNeeded.String(),
+		QsrFundsNeededDec:   proj.QsrFundsNeeded.String(),
+		CreationTimestamp:   proj.CreationTimestamp,
+		LastUpdateTimestamp: proj.LastUpdateTimestamp,
+		Status:              &projStatus,
+		PhaseIdsHex:         []string{phaseID.String()},
+		StorageKeyHex:       toHex(projKey),
+		StorageValueHex:     toHex(projRawVal),
+		RoundtripRawNameHex: toHex([]byte(projRT.Name)),
+		RoundtripRawDescHex: toHex([]byte(projRT.Description)),
+		LossyJSON:           mustJSONString(projRT),
+	})
+
+	// 6e. Stored definition.PillarVote with non-UTF-8 pillar name (Save + GetPillarVote + SHA3-256 raw-byte Key + lossy JSON)
+	pv := &definition.PillarVote{
+		Id:   projID,
+		Name: nonUTF8Name,
+		Vote: voteVal,
+	}
+	pv.Save(mem)
+	pvKey := pv.Key()
+	pvRawVal, err := mem.Get(pvKey)
+	if err != nil {
+		panic(err)
+	}
+	pvRT, err := definition.GetPillarVote(mem, projID, nonUTF8Name)
+	if err != nil || pvRT == nil {
+		panic(fmt.Sprintf("GetPillarVote non-UTF-8: %v", err))
+	}
+	if !bytes.Equal([]byte(pvRT.Name), nonUTF8NameBytes) {
+		panic("GetPillarVote non-UTF-8 bytes altered on roundtrip")
+	}
+	out.NonUTF8StorageCases = append(out.NonUTF8StorageCases, ABINonUTF8StorageCase{
+		Name:                "common_pillar_vote_non_utf8",
+		Kind:                "pillar_vote",
+		IdHex:               pv.Id.String(),
+		RawNameHex:          toHex(nonUTF8NameBytes),
+		PhaseIdsHex:         []string{},
+		Vote:                &voteVal,
+		StorageKeyHex:       toHex(pvKey),
+		StorageValueHex:     toHex(pvRawVal),
+		RoundtripRawNameHex: toHex([]byte(pvRT.Name)),
+		LossyJSON:           mustJSONString(pvRT),
+	})
 }

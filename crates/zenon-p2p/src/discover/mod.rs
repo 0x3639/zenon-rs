@@ -1,0 +1,14 @@
+//! Legacy devp2p Kademlia UDPv4 discovery (`p2p/discover/`).
+
+pub mod database;
+pub mod node;
+pub mod table;
+pub mod udp;
+
+pub use database::NodeDb;
+pub use node::{
+    distcmp, hash_at_distance, hex_id, logdist, must_hex_id, must_parse_node, parse_node,
+    privkey_id, pubkey_id, recover_node_id, sign_hash, Node, NodeId,
+};
+pub use table::Table;
+pub use udp::{listen_udp, DiscoverError, UdpTransport, VERSION};

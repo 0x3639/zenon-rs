@@ -22,7 +22,23 @@ func main() {
 	outDir := flag.String("out", defaultOut, "output directory for generated golden JSON test vectors")
 	faultScenario := flag.String("fault-scenario", "", "internal: run a single Bend fault scenario and print JSON marker")
 	verifyFaults := flag.Bool("verify-faults", false, "run Bend plasma/rewards scenarios with all 8 go run -overlay faults and print table")
+	p2pHelper := flag.Bool("p2p-helper", false, "internal: run P2P oracle generator under -tags p2p_oracle_overlay and print JSON marker")
 	flag.Parse()
+
+	if *p2pHelper {
+		if p2pHelperRunner == nil {
+			fmt.Fprintf(os.Stderr, "-p2p-helper requires -tags p2p_oracle_overlay\n")
+			os.Exit(1)
+		}
+		res := p2pHelperRunner()
+		b, err := json.Marshal(res)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "marshal p2p result: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("%s%s\n", p2pResultMarker, string(b))
+		return
+	}
 
 	if *faultScenario != "" {
 		res := runSingleBendFaultScenario(*faultScenario)
@@ -68,6 +84,7 @@ func main() {
 		{"wallet.json", func() interface{} { return generateWallet() }},
 		{"nom.json", func() interface{} { return generateNom() }},
 		{"rlp.json", func() interface{} { return generateRLP() }},
+		{"p2p.json", func() interface{} { return generateP2P() }},
 		{"consensus.json", func() interface{} { return generateConsensus() }},
 		{"abi.json", func() interface{} { return generateABI() }},
 		{"pow_dp.json", func() interface{} { return generatePowDP() }},

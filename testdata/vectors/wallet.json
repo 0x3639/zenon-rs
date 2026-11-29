@@ -802,5 +802,77 @@
       "expect_ok": false,
       "error": "unable to read KeyFile. Invalid nonce length"
     }
+  ],
+  "short_salt_argon2_cases": [
+    {
+      "name": "salt_0b_secret",
+      "password": "secret",
+      "salt_hex": "",
+      "salt_len": 0,
+      "argon2": {
+        "algorithm": "argon2id",
+        "time": 1,
+        "memory_kib": 65536,
+        "threads": 4,
+        "key_len": 32
+      },
+      "derived_key_hex": "0d913d83e3406d95cd762d3471a41f6485f6bdfb7fd5aa1b0fd787282ffe7258"
+    },
+    {
+      "name": "salt_0b_empty_password",
+      "password": "",
+      "salt_hex": "",
+      "salt_len": 0,
+      "argon2": {
+        "algorithm": "argon2id",
+        "time": 1,
+        "memory_kib": 65536,
+        "threads": 4,
+        "key_len": 32
+      },
+      "derived_key_hex": "5128a67536615d0bbd8558960b91db999cabb39f04d76a777beb868efba204ab"
+    },
+    {
+      "name": "salt_1b_secret",
+      "password": "secret",
+      "salt_hex": "42",
+      "salt_len": 1,
+      "argon2": {
+        "algorithm": "argon2id",
+        "time": 1,
+        "memory_kib": 65536,
+        "threads": 4,
+        "key_len": 32
+      },
+      "derived_key_hex": "3ab85df8744fc21d291ef836ca44e9cc7d8b6765e7a8ff080f1385f6c4c70dfa"
+    },
+    {
+      "name": "salt_4b_passphrase",
+      "password": "zenon-test-passphrase-123!",
+      "salt_hex": "01020304",
+      "salt_len": 4,
+      "argon2": {
+        "algorithm": "argon2id",
+        "time": 1,
+        "memory_kib": 65536,
+        "threads": 4,
+        "key_len": 32
+      },
+      "derived_key_hex": "5ee77a11b4197959e5386ec9a3a78bbb2fb87950df6e4388cfe8b213ae27dc56"
+    },
+    {
+      "name": "salt_7b_secret",
+      "password": "secret",
+      "salt_hex": "01020304050607",
+      "salt_len": 7,
+      "argon2": {
+        "algorithm": "argon2id",
+        "time": 1,
+        "memory_kib": 65536,
+        "threads": 4,
+        "key_len": 32
+      },
+      "derived_key_hex": "68205010b53fa1120a7c29b7f34c811c965575a347dde820cbe434001fa1f679"
+    }
   ]
 }

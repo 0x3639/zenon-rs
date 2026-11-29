@@ -82,6 +82,7 @@ arc-swap = "1"
 lru = "0.12"
 libp2p = { version = "0.54", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "autonat", "upnp", "secp256k1", "dns", "macros"] }
 libp2p-stream = "0.2.0-alpha"
+socket2 = { version = "0.5", features = ["all"] }
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }

@@ -30,6 +30,7 @@ type WalletVectors struct {
 	MockGenesisKeyPairs  []MockKeyPairVector         `json:"mock_genesis_keypairs"`
 	KeyFiles             []KeyFileVector             `json:"keyfiles"`
 	KeyFileNegativeCases []KeyFileNegativeVector     `json:"keyfile_negative_cases"`
+	ShortSaltArgon2Cases []ShortSaltArgon2Vector     `json:"short_salt_argon2_cases"`
 }
 
 type SignatureVector struct {
@@ -118,6 +119,15 @@ type KeyFileNegativeVector struct {
 	KeyFileJSON string `json:"keyfile_json"`
 	ExpectOK    bool   `json:"expect_ok"`
 	Error       string `json:"error,omitempty"`
+}
+
+type ShortSaltArgon2Vector struct {
+	Name          string     `json:"name"`
+	Password      string     `json:"password"`
+	SaltHex       string     `json:"salt_hex"`
+	SaltLen       int        `json:"salt_len"`
+	Argon2        Argon2Spec `json:"argon2"`
+	DerivedKeyHex string     `json:"derived_key_hex"`
 }
 
 // deterministicKeyFileJSON matches wallet.KeyFile's exact on-disk JSON schema
@@ -546,6 +556,55 @@ func generateWallet() *WalletVectors {
 			KeyFileJSON: nc.kfJSON,
 			ExpectOK:    nc.expectOK,
 			Error:       errMsg,
+		})
+	}
+
+	// Short-salt (< 8 bytes) Argon2id vectors via Go golang.org/x/crypto/argon2.IDKey (L7)
+	// (Also verified end-to-end through wallet.ReadKeyFile + KeyFile.Decrypt.)
+	argonSpec := Argon2Spec{
+		Algorithm: "argon2id",
+		Time:      1,
+		MemoryKiB: 64 * 1024,
+		Threads:   4,
+		KeyLen:    32,
+	}
+	out.ShortSaltArgon2Cases = []ShortSaltArgon2Vector{}
+	shortSaltSpecs := []struct {
+		name     string
+		password string
+		salt     []byte
+	}{
+		{"salt_0b_secret", "secret", []byte{}},
+		{"salt_0b_empty_password", "", []byte{}},
+		{"salt_1b_secret", "secret", []byte{0x42}},
+		{"salt_4b_passphrase", "zenon-test-passphrase-123!", []byte{0x01, 0x02, 0x03, 0x04}},
+		{"salt_7b_secret", "secret", []byte{1, 2, 3, 4, 5, 6, 7}},
+	}
+	for i, ss := range shortSaltSpecs {
+		dk := argon2.IDKey([]byte(ss.password), ss.salt, argonSpec.Time, argonSpec.MemoryKiB, argonSpec.Threads, argonSpec.KeyLen)
+		// Verify Go wallet.ReadKeyFile + KeyFile.Decrypt accepts short salt end-to-end
+		_, _, kfJSON := sealDeterministicKeyFile(baseEnt, ss.password, ss.salt, baseNonce, 1700000010+int64(i), types.ParseAddressPanic(out.MnemWallets[0].BaseAddress))
+		p := filepath.Join(tmpDir, fmt.Sprintf("short-salt-%d.json", i))
+		if err := os.WriteFile(p, []byte(kfJSON), 0o600); err != nil {
+			panic(err)
+		}
+		kf, err := wallet.ReadKeyFile(p)
+		if err != nil {
+			panic(fmt.Sprintf("ReadKeyFile failed for short-salt %s: %v", ss.name, err))
+		}
+		ks, err := kf.Decrypt(ss.password)
+		if err != nil || !bytes.Equal(ks.Entropy, baseEnt) {
+			panic(fmt.Sprintf("Decrypt failed for short-salt %s: %v", ss.name, err))
+		}
+		ks.Zero()
+
+		out.ShortSaltArgon2Cases = append(out.ShortSaltArgon2Cases, ShortSaltArgon2Vector{
+			Name:          ss.name,
+			Password:      ss.password,
+			SaltHex:       toHex(ss.salt),
+			SaltLen:       len(ss.salt),
+			Argon2:        argonSpec,
+			DerivedKeyHex: toHex(dk),
 		})
 	}
 

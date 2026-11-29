@@ -1,0 +1,1205 @@
+//! Spork-gated dual-stack P2P server transitioning atomically from legacy
+//! devp2p/RLPx to libp2p when `Libp2pSpork` activates (`p2p/switcher/server.go`).
+//!
+//! Concurrency & locking discipline (`OWNERSHIP.tsv` row 40):
+//! - `active: ArcSwapOption<ActiveBackend>` serves lock-free reads for
+//!   `peers()`, `peer_count()`, `add_peer()`, and `self_node()`.
+//! - `lifecycle: tokio::sync::Mutex<SwitcherLifecycle>` serializes `start()`,
+//!   `stop()`, and Stage 1 / Stage 3 of `swap()` without blocking Tokio worker
+//!   threads.
+//! - Backend teardown in `stop()` and Stage 1/2/3 startup + retry backoff in
+//!   `swap()` execute OUTSIDE `lifecycle` so RPC/protocol readers and concurrent
+//!   `stop()` calls never deadlock or stall behind slow NAT/libp2p initialization.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwapOption;
+use futures::future::BoxFuture;
+use k256::ecdsa::SigningKey;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::oracle::SporkOracle;
+use crate::config::P2pBackend;
+use crate::discover::{Node, NodeId};
+use crate::legacy::{LegacyServerConfig, LegacyServerHandle};
+use crate::libp2p::{AddrInfo, Libp2pServerConfig, Libp2pServerHandle};
+use crate::peer::Peer;
+use crate::peer_error::P2pError;
+use crate::protocol::Protocol;
+use crate::server::Server;
+
+/// Default cadence for polling [`SporkOracle::is_libp2p_active`].
+pub const DEFAULT_SPORK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default initial backoff between libp2p start retries during a swap.
+pub const DEFAULT_SWAP_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// Default upper cap for exponential backoff during a swap.
+pub const DEFAULT_SWAP_RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// Factory hook type used to inject mock backends in unit tests without real I/O.
+pub type BackendFactory = Arc<dyn Fn() -> Arc<dyn Server> + Send + Sync>;
+
+/// Immutable configuration for [`SwitcherServer`] (`switcher.Server` public fields).
+#[derive(Clone)]
+pub struct SwitcherConfig {
+    // ---- shared config ----
+    pub private_key: Option<SigningKey>,
+    pub name: String,
+    /// Must be `> 0`; `start()` rejects `0` before starting either backend.
+    pub max_peers: usize,
+    pub min_connected_peers: usize,
+    pub max_pending_peers: usize,
+    pub listen_addr: String,
+    pub protocols: Vec<Protocol>,
+
+    // ---- legacy backend config ----
+    pub legacy_bootstrap_nodes: Vec<Node>,
+    pub node_database: String,
+
+    // ---- libp2p backend config ----
+    pub libp2p_bootstrap_peers: Vec<AddrInfo>,
+    pub nat_port_map: bool,
+    pub peerstore_dir: String,
+
+    // ---- activation gate ----
+    pub oracle: Option<Arc<dyn SporkOracle>>,
+    pub p2p_backend: P2pBackend,
+
+    // ---- timing parameters (per-instance; zero mutable globals) ----
+    pub poll_interval: Duration,
+    pub swap_retry_base: Duration,
+    pub swap_retry_cap: Duration,
+
+    // ---- optional backend factories (None = real legacy / libp2p servers) ----
+    pub new_legacy: Option<BackendFactory>,
+    pub new_libp2p: Option<BackendFactory>,
+}
+
+impl Default for SwitcherConfig {
+    fn default() -> Self {
+        Self {
+            private_key: None,
+            name: String::new(),
+            max_peers: 0,
+            min_connected_peers: 0,
+            max_pending_peers: 0,
+            listen_addr: String::new(),
+            protocols: Vec::new(),
+            legacy_bootstrap_nodes: Vec::new(),
+            node_database: String::new(),
+            libp2p_bootstrap_peers: Vec::new(),
+            nat_port_map: false,
+            peerstore_dir: String::new(),
+            oracle: None,
+            p2p_backend: P2pBackend::default(),
+            poll_interval: DEFAULT_SPORK_POLL_INTERVAL,
+            swap_retry_base: DEFAULT_SWAP_RETRY_BASE,
+            swap_retry_cap: DEFAULT_SWAP_RETRY_CAP,
+            new_legacy: None,
+            new_libp2p: None,
+        }
+    }
+}
+
+/// Sized wrapper around `Arc<dyn Server>` for `ArcSwapOption` storage.
+struct ActiveBackend(Arc<dyn Server>);
+
+struct SwitcherLifecycle {
+    stop_token: Option<CancellationToken>,
+    legacy: Option<Arc<dyn Server>>,
+    libp2p: Option<Arc<dyn Server>>,
+    watcher: Option<JoinHandle<()>>,
+}
+
+/// Spork-gated dual-stack P2P server (`OWNERSHIP.tsv` row 40, `switcher.Server`).
+pub struct SwitcherServer {
+    cfg: SwitcherConfig,
+    lifecycle: AsyncMutex<SwitcherLifecycle>,
+    active: ArcSwapOption<ActiveBackend>,
+    swap_once: AtomicBool,
+    empty_bootstrap_warned: AtomicBool,
+}
+
+impl SwitcherServer {
+    pub fn new(cfg: SwitcherConfig) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            lifecycle: AsyncMutex::new(SwitcherLifecycle {
+                stop_token: None,
+                legacy: None,
+                libp2p: None,
+                watcher: None,
+            }),
+            active: ArcSwapOption::from(None),
+            swap_once: AtomicBool::new(false),
+            empty_bootstrap_warned: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns a clone of the currently active backend, if any (lock-free).
+    pub fn active_backend(&self) -> Option<Arc<dyn Server>> {
+        self.active.load_full().map(|b| Arc::clone(&b.0))
+    }
+
+    /// Launches the switcher and the selected transport backend (`Server.Start`).
+    pub async fn start_server(self: &Arc<Self>) -> Result<(), P2pError> {
+        let mut state = self.lifecycle.lock().await;
+        if state.stop_token.is_some() {
+            return Err(P2pError::other("switcher: server already started"));
+        }
+
+        if self.cfg.max_peers == 0 {
+            return Err(P2pError::other(format!(
+                "switcher: MaxPeers must be > 0 (got {})",
+                self.cfg.max_peers
+            )));
+        }
+
+        match self.cfg.p2p_backend.as_str() {
+            "" | P2pBackend::AUTO | P2pBackend::LIBP2P | P2pBackend::LEGACY => {}
+            other => {
+                return Err(P2pError::other(format!(
+                    "switcher: invalid P2PBackend {:?} (valid values: {:?}, {:?}, {:?})",
+                    other,
+                    P2pBackend::AUTO,
+                    P2pBackend::LIBP2P,
+                    P2pBackend::LEGACY
+                )));
+            }
+        }
+
+        let stop_token = CancellationToken::new();
+        state.stop_token = Some(stop_token.clone());
+
+        let result = match self.cfg.p2p_backend.as_str() {
+            P2pBackend::LIBP2P => {
+                tracing::info!(
+                    "P2PBackend=libp2p; starting libp2p backend directly (skipping spork oracle)"
+                );
+                self.start_libp2p_locked(&mut state).await
+            }
+            P2pBackend::LEGACY => {
+                tracing::warn!(
+                    "P2PBackend=legacy; starting legacy backend (will not swap to libp2p)"
+                );
+                self.start_legacy_locked(&mut state).await
+            }
+            _ => {
+                // Auto mode: consult the oracle.
+                let libp2p_active = self
+                    .cfg
+                    .oracle
+                    .as_ref()
+                    .is_some_and(|o| o.is_libp2p_active());
+                if libp2p_active {
+                    tracing::info!(
+                        "libp2p spork already active on local chain; starting libp2p backend directly"
+                    );
+                    self.start_libp2p_locked(&mut state).await
+                } else {
+                    tracing::info!(
+                        "libp2p spork not active; starting legacy (devp2p/RLPX) backend"
+                    );
+                    if self.cfg.libp2p_bootstrap_peers.is_empty() {
+                        self.empty_bootstrap_warned.store(true, Ordering::Release);
+                        tracing::warn!(
+                            "libp2p bootstrap list is empty; after the activation spork this node will rely on its peer database and inbound connections — populate Net.BootstrapPeers before activation is scheduled"
+                        );
+                    }
+                    match self.start_legacy_locked(&mut state).await {
+                        Ok(()) => {
+                            if let Some(ref oracle) = self.cfg.oracle {
+                                let srv = Arc::clone(self);
+                                let oracle = Arc::clone(oracle);
+                                let token = stop_token.clone();
+                                state.watcher = Some(tokio::spawn(async move {
+                                    srv.watch_activation(oracle, token).await;
+                                }));
+                            } else {
+                                tracing::warn!(
+                                    "no spork oracle configured; activation watcher not started"
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+        };
+
+        if result.is_err() {
+            state.stop_token = None;
+        }
+        result
+    }
+
+    /// Terminates whichever backend is active and shuts down the activation
+    /// watcher (`Server.Stop`). Idempotent and safe to call before `start()`.
+    pub async fn stop_server(&self) {
+        let (legacy_srv, libp2p_srv, watcher) = {
+            let mut state = self.lifecycle.lock().await;
+            let Some(token) = state.stop_token.take() else {
+                return;
+            };
+            token.cancel();
+            self.active.store(None);
+            (
+                state.legacy.take(),
+                state.libp2p.take(),
+                state.watcher.take(),
+            )
+        };
+
+        if let Some(b) = legacy_srv {
+            b.stop().await;
+        }
+        if let Some(b) = libp2p_srv {
+            b.stop().await;
+        }
+        if let Some(handle) = watcher {
+            let _ = handle.await;
+        }
+    }
+
+    /// Returns currently connected peers from the active backend, or empty if
+    /// stopped or mid-swap.
+    pub fn peers(&self) -> Vec<Arc<dyn Peer>> {
+        self.active_backend().map(|b| b.peers()).unwrap_or_default()
+    }
+
+    /// Returns the number of currently connected peers, or `0` if stopped or
+    /// mid-swap.
+    pub fn peer_count(&self) -> usize {
+        self.active_backend().map_or(0, |b| b.peer_count())
+    }
+
+    /// Forwards `add_peer` to the active backend, or discards if stopped or
+    /// mid-swap.
+    pub fn add_peer(&self, node: Node) {
+        if let Some(b) = self.active_backend() {
+            b.add_peer(node);
+        }
+    }
+
+    /// Returns the active backend's local node endpoint, or an empty [`Node`]
+    /// when stopped or mid-swap.
+    pub fn self_node(&self) -> Node {
+        self.active_backend()
+            .map(|b| b.self_node())
+            .unwrap_or_else(|| Node::new(NodeId::ZERO, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 0))
+    }
+
+    async fn start_legacy_locked(&self, state: &mut SwitcherLifecycle) -> Result<(), P2pError> {
+        let backend: Arc<dyn Server> = if let Some(ref factory) = self.cfg.new_legacy {
+            factory()
+        } else {
+            self.build_legacy()
+        };
+        if let Err(err) = backend.start().await {
+            backend.stop().await;
+            return Err(P2pError::other(format!(
+                "switcher: start legacy backend: {err}"
+            )));
+        }
+        state.legacy = Some(Arc::clone(&backend));
+        self.active.store(Some(Arc::new(ActiveBackend(backend))));
+        Ok(())
+    }
+
+    async fn start_libp2p_locked(&self, state: &mut SwitcherLifecycle) -> Result<(), P2pError> {
+        let backend: Arc<dyn Server> = if let Some(ref factory) = self.cfg.new_libp2p {
+            factory()
+        } else {
+            self.build_libp2p()
+        };
+        if let Err(err) = backend.start().await {
+            backend.stop().await;
+            return Err(P2pError::other(format!(
+                "switcher: start libp2p backend: {err}"
+            )));
+        }
+        state.libp2p = Some(Arc::clone(&backend));
+        self.active.store(Some(Arc::new(ActiveBackend(backend))));
+        Ok(())
+    }
+
+    fn build_legacy(&self) -> Arc<dyn Server> {
+        Arc::new(LegacyServerHandle::new(LegacyServerConfig {
+            private_key: self.cfg.private_key.clone(),
+            max_peers: self.cfg.max_peers,
+            min_connected_peers: self.cfg.min_connected_peers,
+            max_pending_peers: self.cfg.max_pending_peers,
+            discovery: true,
+            name: self.cfg.name.clone(),
+            bootstrap_nodes: self.cfg.legacy_bootstrap_nodes.clone(),
+            node_database: self.cfg.node_database.clone(),
+            protocols: self.cfg.protocols.clone(),
+            listen_addr: self.cfg.listen_addr.clone(),
+            ..LegacyServerConfig::default()
+        }))
+    }
+
+    fn build_libp2p(&self) -> Arc<dyn Server> {
+        Arc::new(Libp2pServerHandle::new(Libp2pServerConfig {
+            private_key: self.cfg.private_key.clone(),
+            name: self.cfg.name.clone(),
+            max_peers: self.cfg.max_peers,
+            min_connected_peers: self.cfg.min_connected_peers,
+            max_pending_peers: self.cfg.max_pending_peers,
+            discovery: true,
+            no_dial: false,
+            bootstrap_peers: self.cfg.libp2p_bootstrap_peers.clone(),
+            nat_port_map: self.cfg.nat_port_map,
+            peerstore_dir: self.cfg.peerstore_dir.clone(),
+            listen_addr: self.cfg.listen_addr.clone(),
+            protocols: self.cfg.protocols.clone(),
+            ..Libp2pServerConfig::default()
+        }))
+    }
+
+    async fn watch_activation(
+        self: Arc<Self>,
+        oracle: Arc<dyn SporkOracle>,
+        stop_token: CancellationToken,
+    ) {
+        let interval = if self.cfg.poll_interval.is_zero() {
+            DEFAULT_SPORK_POLL_INTERVAL
+        } else {
+            self.cfg.poll_interval
+        };
+        let mut ticker = tokio::time::interval(interval);
+        // Consume the immediate first tick so polling matches Go's time.NewTicker.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = stop_token.cancelled() => return,
+                _ = ticker.tick() => {
+                    if oracle.is_libp2p_active() {
+                        self.swap().await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Performs the one-shot atomic transition from legacy to libp2p (`Server.swap`).
+    async fn swap(&self) {
+        if self
+            .swap_once
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        tracing::info!("libp2p spork EnforcementHeight reached; swapping to libp2p backend");
+
+        // Stage 1: detach legacy from active state under the lock, then stop it
+        // outside the lock so readers observe an empty peer set rather than blocking.
+        let (stop_token, legacy_srv) = {
+            let mut state = self.lifecycle.lock().await;
+            let Some(ref token) = state.stop_token else {
+                return;
+            };
+            let token = token.clone();
+            let legacy_srv = state.legacy.take();
+            self.active.store(None);
+            (token, legacy_srv)
+        };
+
+        if let Some(b) = legacy_srv {
+            b.stop().await;
+        }
+
+        // Stage 2: construct and start the libp2p backend OUTSIDE the lifecycle
+        // mutex, retrying with capped exponential backoff until success or Stop().
+        let base = if self.cfg.swap_retry_base.is_zero() {
+            DEFAULT_SWAP_RETRY_BASE
+        } else {
+            self.cfg.swap_retry_base
+        };
+        let cap = if self.cfg.swap_retry_cap < base {
+            base
+        } else {
+            self.cfg.swap_retry_cap
+        };
+
+        let mut delay = base;
+        let mut attempt = 0u64;
+        let new_backend: Arc<dyn Server> = loop {
+            attempt += 1;
+            let candidate: Arc<dyn Server> = if let Some(ref factory) = self.cfg.new_libp2p {
+                factory()
+            } else {
+                self.build_libp2p()
+            };
+
+            match candidate.start().await {
+                Ok(()) => {
+                    if attempt > 1 {
+                        tracing::info!(
+                            attempts = attempt,
+                            "libp2p backend started during swap after retries"
+                        );
+                    }
+                    break candidate;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        attempt,
+                        next_retry = ?delay,
+                        "failed to start libp2p backend during swap; node has no active network listener; will retry"
+                    );
+                    tokio::select! {
+                        _ = stop_token.cancelled() => {
+                            candidate.stop().await;
+                            return;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    delay = delay.saturating_mul(2).min(cap);
+                }
+            }
+        };
+
+        // Stage 3: publish the new backend under the lock. If Stop() arrived
+        // while libp2p was starting, tear down the freshly-built backend cleanly.
+        let still_running = {
+            let mut state = self.lifecycle.lock().await;
+            if state.stop_token.is_none() {
+                false
+            } else {
+                state.libp2p = Some(Arc::clone(&new_backend));
+                self.active
+                    .store(Some(Arc::new(ActiveBackend(Arc::clone(&new_backend)))));
+                true
+            }
+        };
+
+        if !still_running {
+            new_backend.stop().await;
+            return;
+        }
+
+        tracing::info!("libp2p swap complete");
+    }
+
+    #[cfg(test)]
+    fn empty_bootstrap_warned(&self) -> bool {
+        self.empty_bootstrap_warned.load(Ordering::Acquire)
+    }
+}
+
+/// Owned handle wrapping `Arc<SwitcherServer>` that implements [`Server`].
+#[derive(Clone)]
+pub struct SwitcherServerHandle(pub Arc<SwitcherServer>);
+
+impl SwitcherServerHandle {
+    pub fn new(cfg: SwitcherConfig) -> Self {
+        Self(SwitcherServer::new(cfg))
+    }
+
+    pub fn inner(&self) -> &Arc<SwitcherServer> {
+        &self.0
+    }
+}
+
+impl Server for SwitcherServerHandle {
+    fn start(&self) -> BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async move { self.0.start_server().await })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.0.stop_server().await })
+    }
+
+    fn peers(&self) -> Vec<Arc<dyn Peer>> {
+        self.0.peers()
+    }
+
+    fn peer_count(&self) -> usize {
+        self.0.peer_count()
+    }
+
+    fn add_peer(&self, node: Node) {
+        self.0.add_peer(node);
+    }
+
+    fn self_node(&self) -> Node {
+        self.0.self_node()
+    }
+}
+
+impl Server for Arc<SwitcherServer> {
+    fn start(&self) -> BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async move { self.start_server().await })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.stop_server().await })
+    }
+
+    fn peers(&self) -> Vec<Arc<dyn Peer>> {
+        SwitcherServer::peers(self)
+    }
+
+    fn peer_count(&self) -> usize {
+        SwitcherServer::peer_count(self)
+    }
+
+    fn add_peer(&self, node: Node) {
+        SwitcherServer::add_peer(self, node);
+    }
+
+    fn self_node(&self) -> Node {
+        SwitcherServer::self_node(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use parking_lot::Mutex as SyncMutex;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::config::generate_key;
+
+    struct FakeOracle {
+        active: AtomicBool,
+    }
+
+    impl FakeOracle {
+        fn new(active: bool) -> Arc<Self> {
+            Arc::new(Self {
+                active: AtomicBool::new(active),
+            })
+        }
+
+        fn set_active(&self, v: bool) {
+            self.active.store(v, Ordering::Release);
+        }
+    }
+
+    impl SporkOracle for FakeOracle {
+        fn is_libp2p_active(&self) -> bool {
+            self.active.load(Ordering::Acquire)
+        }
+    }
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    type AsyncStartFn = Arc<dyn Fn() -> BoxFuture<'static, Result<(), P2pError>> + Send + Sync>;
+
+    struct MockBackendState {
+        started: bool,
+        stopped: bool,
+        start_err: Option<String>,
+        start_fn: Option<AsyncStartFn>,
+        peer_cnt: usize,
+        peers: Vec<Arc<dyn Peer>>,
+        self_node: Option<Node>,
+        add_peer_tx: Option<mpsc::UnboundedSender<Node>>,
+    }
+
+    struct MockBackend {
+        mu: SyncMutex<MockBackendState>,
+    }
+
+    impl MockBackend {
+        fn new(peer_cnt: usize) -> Arc<Self> {
+            Arc::new(Self {
+                mu: SyncMutex::new(MockBackendState {
+                    started: false,
+                    stopped: false,
+                    start_err: None,
+                    start_fn: None,
+                    peer_cnt,
+                    peers: Vec::new(),
+                    self_node: None,
+                    add_peer_tx: None,
+                }),
+            })
+        }
+
+        fn is_started(&self) -> bool {
+            self.mu.lock().started
+        }
+
+        fn is_stopped(&self) -> bool {
+            self.mu.lock().stopped
+        }
+
+        fn set_start_err(&self, err: Option<&str>) {
+            self.mu.lock().start_err = err.map(ToOwned::to_owned);
+        }
+
+        fn set_start_fn(&self, f: AsyncStartFn) {
+            self.mu.lock().start_fn = Some(f);
+        }
+    }
+
+    impl Server for MockBackend {
+        fn start(&self) -> BoxFuture<'_, Result<(), P2pError>> {
+            let start_fn = self.mu.lock().start_fn.clone();
+            Box::pin(async move {
+                if let Some(f) = start_fn {
+                    return f().await;
+                }
+                let mut g = self.mu.lock();
+                if let Some(ref msg) = g.start_err {
+                    return Err(P2pError::other(msg.clone()));
+                }
+                g.started = true;
+                Ok(())
+            })
+        }
+
+        fn stop(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.mu.lock().stopped = true;
+            })
+        }
+
+        fn peers(&self) -> Vec<Arc<dyn Peer>> {
+            self.mu.lock().peers.clone()
+        }
+
+        fn peer_count(&self) -> usize {
+            self.mu.lock().peer_cnt
+        }
+
+        fn add_peer(&self, node: Node) {
+            let tx = self.mu.lock().add_peer_tx.clone();
+            if let Some(tx) = tx {
+                let _ = tx.send(node);
+            }
+        }
+
+        fn self_node(&self) -> Node {
+            self.mu
+                .lock()
+                .self_node
+                .clone()
+                .unwrap_or_else(|| Node::new(NodeId::ZERO, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 0))
+        }
+    }
+
+    fn new_test_server(oracle: Option<Arc<FakeOracle>>) -> Arc<SwitcherServer> {
+        SwitcherServer::new(SwitcherConfig {
+            private_key: Some(generate_key()),
+            name: "test-node".to_owned(),
+            max_peers: 10,
+            listen_addr: format!("127.0.0.1:{}", free_port()),
+            oracle: oracle.map(|o| o as Arc<dyn SporkOracle>),
+            poll_interval: Duration::from_millis(50),
+            ..SwitcherConfig::default()
+        })
+    }
+
+    fn new_mock_server_with(
+        oracle: Option<Arc<FakeOracle>>,
+        mut customize: impl FnMut(&mut SwitcherConfig),
+    ) -> (Arc<SwitcherServer>, Arc<MockBackend>, Arc<MockBackend>) {
+        let legacy = MockBackend::new(5);
+        let libp2p = MockBackend::new(10);
+        let legacy_factory_ref = Arc::clone(&legacy);
+        let libp2p_factory_ref = Arc::clone(&libp2p);
+        let mut cfg = SwitcherConfig {
+            private_key: Some(generate_key()),
+            name: "test-node".to_owned(),
+            max_peers: 10,
+            listen_addr: format!("127.0.0.1:{}", free_port()),
+            oracle: oracle.map(|o| o as Arc<dyn SporkOracle>),
+            poll_interval: Duration::from_millis(25),
+            swap_retry_base: Duration::from_millis(20),
+            swap_retry_cap: Duration::from_millis(100),
+            new_legacy: Some(Arc::new(move || {
+                Arc::clone(&legacy_factory_ref) as Arc<dyn Server>
+            })),
+            new_libp2p: Some(Arc::new(move || {
+                Arc::clone(&libp2p_factory_ref) as Arc<dyn Server>
+            })),
+            ..SwitcherConfig::default()
+        };
+        customize(&mut cfg);
+        (SwitcherServer::new(cfg), legacy, libp2p)
+    }
+
+    async fn wait_for_condition(timeout: Duration, desc: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("wait_for_condition: timed out waiting for {desc}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_does_not_deadlock_before_activation() {
+        let oracle = FakeOracle::new(false);
+        let srv = new_test_server(Some(oracle));
+        srv.start_server().await.expect("start");
+        tokio::time::timeout(Duration::from_secs(5), srv.stop_server())
+            .await
+            .expect("stop deadlocked before activation");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_swap_does_not_leak_backend() {
+        let oracle = FakeOracle::new(false);
+        let srv = new_test_server(Some(Arc::clone(&oracle)));
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(Duration::from_secs(5), srv.stop_server())
+            .await
+            .expect("stop deadlocked during swap");
+        assert_eq!(srv.peer_count(), 0);
+        assert!(srv.active_backend().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_with_nil_oracle_does_not_launch_watcher() {
+        let srv = new_test_server(None);
+        srv.start_server().await.expect("start");
+        tokio::time::timeout(Duration::from_secs(5), srv.stop_server())
+            .await
+            .expect("stop deadlocked with nil oracle");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spork_already_active_real_backend() {
+        let oracle = FakeOracle::new(true);
+        let srv = new_test_server(Some(oracle));
+        srv.start_server().await.expect("start");
+        tokio::time::timeout(Duration::from_secs(5), srv.stop_server())
+            .await
+            .expect("stop deadlocked when spork already active");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn double_stop() {
+        let oracle = FakeOracle::new(false);
+        let srv = new_test_server(Some(oracle));
+        srv.start_server().await.expect("start");
+        srv.stop_server().await;
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn swap_happy_path() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) =
+            new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+
+        srv.start_server().await.expect("start");
+        assert!(legacy_mock.is_started());
+        assert_eq!(srv.peer_count(), 5);
+
+        oracle.set_active(true);
+        wait_for_condition(Duration::from_secs(5), "swap to libp2p", || {
+            libp2p_mock.is_started() && srv.peer_count() == 10
+        })
+        .await;
+
+        assert!(legacy_mock.is_stopped());
+        assert_eq!(srv.peer_count(), 10);
+
+        srv.stop_server().await;
+        assert!(libp2p_mock.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn start_warns_on_empty_libp2p_bootstrap() {
+        let oracle = FakeOracle::new(false);
+        let (srv, _, _) = new_mock_server_with(Some(oracle), |_| {});
+        srv.start_server().await.expect("start");
+        srv.stop_server().await;
+        assert!(
+            srv.empty_bootstrap_warned(),
+            "missing empty-bootstrap warning on legacy startup"
+        );
+
+        let oracle2 = FakeOracle::new(false);
+        let peer_id = crate::libp2p::peer_id_from_ecdsa(&generate_key()).expect("peer id");
+        let (srv2, _, _) = new_mock_server_with(Some(oracle2), |cfg| {
+            cfg.libp2p_bootstrap_peers = vec![AddrInfo {
+                id: peer_id,
+                addrs: Vec::new(),
+            }];
+        });
+        srv2.start_server().await.expect("start 2");
+        srv2.stop_server().await;
+        assert!(
+            !srv2.empty_bootstrap_warned(),
+            "warning fired despite populated bootstrap list"
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_retries_until_success() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) =
+            new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let libp2p_cb = Arc::clone(&libp2p_mock);
+        libp2p_mock.set_start_fn(Arc::new(move || {
+            let attempts_cb = Arc::clone(&attempts_cb);
+            let libp2p_cb = Arc::clone(&libp2p_cb);
+            Box::pin(async move {
+                let n = attempts_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                if n <= 2 {
+                    return Err(P2pError::other(format!("injected start failure {n}")));
+                }
+                libp2p_cb.mu.lock().started = true;
+                Ok(())
+            })
+        }));
+
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+
+        wait_for_condition(
+            Duration::from_secs(5),
+            "swap to complete after retries",
+            || libp2p_mock.is_started() && srv.peer_count() == 10,
+        )
+        .await;
+
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+        assert!(legacy_mock.is_stopped());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn swap_retry_aborts_on_stop() {
+        let oracle = FakeOracle::new(false);
+        let (srv, _, libp2p_mock) = new_mock_server_with(Some(Arc::clone(&oracle)), |cfg| {
+            cfg.swap_retry_base = Duration::from_secs(2);
+            cfg.swap_retry_cap = Duration::from_secs(10);
+        });
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        libp2p_mock.set_start_fn(Arc::new(move || {
+            let attempts_cb = Arc::clone(&attempts_cb);
+            Box::pin(async move {
+                attempts_cb.fetch_add(1, Ordering::AcqRel);
+                Err(P2pError::other("injected: libp2p never starts"))
+            })
+        }));
+
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+
+        wait_for_condition(Duration::from_secs(5), "first failed swap attempt", || {
+            attempts.load(Ordering::Acquire) >= 1
+        })
+        .await;
+
+        let t0 = Instant::now();
+        srv.stop_server().await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop took {:?}; retry backoff not interrupted",
+            t0.elapsed()
+        );
+        assert_eq!(srv.peer_count(), 0);
+        let final_attempts = attempts.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(attempts.load(Ordering::Acquire), final_attempts);
+    }
+
+    #[tokio::test]
+    async fn stop_during_swap_race() {
+        let oracle = FakeOracle::new(false);
+        let (srv, _, libp2p_mock) = new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(SyncMutex::new(Some(started_tx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        let libp2p_cb = Arc::clone(&libp2p_mock);
+
+        libp2p_mock.set_start_fn(Arc::new(move || {
+            let started_tx = Arc::clone(&started_tx);
+            let release_rx = Arc::clone(&release_rx);
+            let libp2p_cb = Arc::clone(&libp2p_cb);
+            Box::pin(async move {
+                libp2p_cb.mu.lock().started = true;
+                if let Some(tx) = started_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                Ok(())
+            })
+        }));
+
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("timed out waiting for libp2p start")
+            .expect("started channel");
+
+        let srv_stop = Arc::clone(&srv);
+        let stop_task = tokio::spawn(async move {
+            srv_stop.stop_server().await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = release_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), stop_task)
+            .await
+            .expect("stop deadlocked during swap race")
+            .expect("stop task panicked");
+
+        assert!(libp2p_mock.is_stopped());
+        assert_eq!(srv.peer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn double_start() {
+        let oracle = FakeOracle::new(false);
+        let (srv, _, _) = new_mock_server_with(Some(oracle), |_| {});
+        srv.start_server().await.expect("first start");
+        assert!(srv.start_server().await.is_err());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn stop_before_start() {
+        let srv = SwitcherServer::new(SwitcherConfig {
+            private_key: Some(generate_key()),
+            name: "test-node".to_owned(),
+            max_peers: 10,
+            listen_addr: format!("127.0.0.1:{}", free_port()),
+            ..SwitcherConfig::default()
+        });
+        tokio::time::timeout(Duration::from_secs(2), srv.stop_server())
+            .await
+            .expect("stop on unstarted server deadlocked");
+    }
+
+    #[tokio::test]
+    async fn delegation() {
+        let oracle = FakeOracle::new(true);
+        let (srv, _, libp2p_mock) = new_mock_server_with(Some(oracle), |_| {});
+        let self_node = Node::new(
+            NodeId::ZERO,
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            0,
+            35555,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut g = libp2p_mock.mu.lock();
+            g.self_node = Some(self_node.clone());
+            g.add_peer_tx = Some(tx);
+        }
+
+        srv.start_server().await.expect("start");
+        assert_eq!(srv.peer_count(), 10);
+        assert!(srv.peers().is_empty());
+        assert_eq!(srv.self_node().ip, self_node.ip);
+
+        let add_node = Node::new(
+            NodeId::ZERO,
+            IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)),
+            0,
+            35556,
+        );
+        srv.add_peer(add_node.clone());
+        let got = rx.try_recv().expect("AddPeer did not reach backend");
+        assert_eq!(got.ip, add_node.ip);
+
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn swap_aborts_if_stopped() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) =
+            new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+        srv.start_server().await.expect("start");
+        srv.stop_server().await;
+
+        oracle.set_active(true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(!libp2p_mock.is_started());
+        assert!(legacy_mock.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn swap_once_guard() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) =
+            new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+        srv.start_server().await.expect("start");
+        oracle.set_active(true);
+
+        wait_for_condition(Duration::from_secs(5), "swap to libp2p", || {
+            libp2p_mock.is_started() && srv.peer_count() == 10
+        })
+        .await;
+        assert!(legacy_mock.is_stopped());
+
+        // Calling swap() a second time directly must be a no-op.
+        srv.swap().await;
+        assert_eq!(srv.peer_count(), 10);
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_start_fails() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, _) = new_mock_server_with(Some(oracle), |_| {});
+        legacy_mock.set_start_err(Some("port in use"));
+        assert!(srv.start_server().await.is_err());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn start_rejects_zero_max_peers() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+            cfg.max_peers = 0;
+        });
+        assert!(srv.start_server().await.is_err());
+        assert!(!legacy_mock.is_started());
+        assert!(!libp2p_mock.is_started());
+    }
+
+    #[tokio::test]
+    async fn spork_already_active_mock() {
+        let oracle = FakeOracle::new(true);
+        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |_| {});
+        srv.start_server().await.expect("start");
+        assert!(!legacy_mock.is_started());
+        assert!(libp2p_mock.is_started());
+        assert_eq!(srv.peer_count(), 10);
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn p2p_backend_libp2p_override() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) =
+            new_mock_server_with(Some(Arc::clone(&oracle)), |cfg| {
+                cfg.p2p_backend = P2pBackend::libp2p();
+            });
+        srv.start_server().await.expect("start");
+        assert!(!legacy_mock.is_started());
+        assert!(libp2p_mock.is_started());
+
+        oracle.set_active(true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!legacy_mock.is_started());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn p2p_backend_legacy_override() {
+        let oracle = FakeOracle::new(true);
+        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+            cfg.p2p_backend = P2pBackend::legacy();
+        });
+        srv.start_server().await.expect("start");
+        assert!(legacy_mock.is_started());
+        assert!(!libp2p_mock.is_started());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn p2p_backend_invalid_rejected() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+            cfg.p2p_backend = P2pBackend::from("invalid");
+        });
+        assert!(srv.start_server().await.is_err());
+        assert!(!legacy_mock.is_started());
+        assert!(!libp2p_mock.is_started());
+    }
+
+    #[tokio::test]
+    async fn p2p_backend_empty_defaults_to_auto() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+            cfg.p2p_backend = P2pBackend::from("");
+        });
+        srv.start_server().await.expect("start");
+        assert!(legacy_mock.is_started());
+        assert!(!libp2p_mock.is_started());
+        srv.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn delegation_nil_backend() {
+        let srv = SwitcherServer::new(SwitcherConfig {
+            private_key: Some(generate_key()),
+            name: "test-node".to_owned(),
+            max_peers: 10,
+            listen_addr: format!("127.0.0.1:{}", free_port()),
+            ..SwitcherConfig::default()
+        });
+        assert_eq!(srv.peer_count(), 0);
+        assert!(srv.peers().is_empty());
+        assert_eq!(srv.self_node().id, NodeId::ZERO);
+        srv.add_peer(Node::new(
+            NodeId::ZERO,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+            0,
+        ));
+    }
+
+    #[tokio::test]
+    async fn start_failure_stops_backend_and_allows_retry() {
+        for active in [false, true] {
+            let oracle = FakeOracle::new(active);
+            let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |_| {});
+            let failing = if active { &libp2p_mock } else { &legacy_mock };
+            failing.set_start_err(Some("port in use"));
+
+            assert!(srv.start_server().await.is_err());
+            assert!(failing.is_stopped());
+            assert!(srv.active_backend().is_none());
+
+            {
+                let mut g = failing.mu.lock();
+                g.start_err = None;
+                g.stopped = false;
+            }
+            srv.start_server().await.expect("retry start");
+            assert!(failing.is_started());
+            srv.stop_server().await;
+            assert!(failing.is_stopped());
+        }
+    }
+}
