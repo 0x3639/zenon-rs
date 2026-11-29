@@ -86,6 +86,7 @@ func main() {
 		{"rlp.json", func() interface{} { return generateRLP() }},
 		{"p2p.json", func() interface{} { return generateP2P() }},
 		{"consensus.json", func() interface{} { return generateConsensus() }},
+		{"chain.json", func() interface{} { return generateChain() }},
 		{"abi.json", func() interface{} { return generateABI() }},
 		{"pow_dp.json", func() interface{} { return generatePowDP() }},
 		{"genesis.json", func() interface{} { return generateGenesis() }},

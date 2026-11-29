@@ -1,0 +1,766 @@
+//! `MomentumStore` implementation (`chain/momentum/ledger_store.go`).
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use num_bigint::BigInt;
+use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
+use zenon_common::bytes::join_bytes;
+use zenon_common::db::{new_mem_db, Db, DbError, Patch};
+use zenon_common::errors::deal_with_err;
+use zenon_common::params::ProtocolParams;
+use zenon_common::types::{
+    is_embedded_address, AccountHeader, Address, Hash, HashHeight, ImplementedSpork,
+    PillarDelegationDetail, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
+};
+use zenon_nom::{
+    AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction,
+    BLOCK_TYPE_GENESIS_RECEIVE,
+};
+
+use crate::account::mailbox::new_account_mailbox;
+use crate::account::new_account_store;
+use crate::error::ChainError;
+use crate::store::{Account, AccountMailbox, Genesis, Momentum};
+
+use super::keys::{ACCOUNT_MAILBOX_PREFIX, ACCOUNT_STORE_PREFIX};
+
+#[inline]
+pub(crate) fn get_account_store_prefix(address: Address) -> Vec<u8> {
+    join_bytes(&[ACCOUNT_STORE_PREFIX, address.bytes()])
+}
+
+#[inline]
+pub(crate) fn get_account_mailbox_prefix(address: Address) -> Vec<u8> {
+    join_bytes(&[ACCOUNT_MAILBOX_PREFIX, address.bytes()])
+}
+
+/// Concrete [`Momentum`] ledger store backed by one version of the momentum-chain database
+/// (`momentum.momentumStore`).
+#[derive(Clone)]
+pub struct MomentumStore {
+    pub(crate) genesis: Option<Arc<dyn Genesis>>,
+    pub(crate) db: Arc<dyn Db>,
+    pub(crate) params: Arc<ProtocolParams>,
+}
+
+impl MomentumStore {
+    /// Creates a new [`MomentumStore`] with default Alphanet [`ProtocolParams`]
+    /// (`momentum.NewStore`).
+    pub fn new(genesis: Option<Arc<dyn Genesis>>, db: Arc<dyn Db>) -> Self {
+        Self::with_params(genesis, db, Arc::new(ProtocolParams::default()))
+    }
+
+    /// Creates a new [`MomentumStore`] with explicit [`ProtocolParams`].
+    pub fn with_params(
+        genesis: Option<Arc<dyn Genesis>>,
+        db: Arc<dyn Db>,
+        params: Arc<ProtocolParams>,
+    ) -> Self {
+        Self {
+            genesis,
+            db,
+            params,
+        }
+    }
+
+    /// Creates an empty in-memory [`MomentumStore`] with no genesis configuration, used while
+    /// building the genesis momentum (`momentum.NewGenesisStore`).
+    pub fn new_genesis() -> Self {
+        Self::new(None, new_mem_db())
+    }
+
+    /// Creates an empty in-memory genesis [`MomentumStore`] with explicit [`ProtocolParams`].
+    pub fn new_genesis_with_params(params: Arc<ProtocolParams>) -> Self {
+        Self::with_params(None, new_mem_db(), params)
+    }
+
+    fn get_account_mailbox_writable(&self, address: Address) -> Arc<dyn AccountMailbox> {
+        new_account_mailbox(
+            address,
+            self.db.subset(&get_account_mailbox_prefix(address)),
+        )
+    }
+
+    fn genesis_ref(&self) -> &dyn Genesis {
+        self.genesis
+            .as_deref()
+            .expect("momentum store has no genesis configured")
+    }
+}
+
+/// Convenience constructor returning `Arc<dyn store::Momentum>` (`momentum.NewStore`).
+pub fn new_store(genesis: Option<Arc<dyn Genesis>>, db: Arc<dyn Db>) -> Arc<dyn Momentum> {
+    Arc::new(MomentumStore::new(genesis, db))
+}
+
+/// Convenience constructor with explicit [`ProtocolParams`].
+pub fn new_store_with_params(
+    genesis: Option<Arc<dyn Genesis>>,
+    db: Arc<dyn Db>,
+    params: Arc<ProtocolParams>,
+) -> Arc<dyn Momentum> {
+    Arc::new(MomentumStore::with_params(genesis, db, params))
+}
+
+/// Convenience constructor returning an empty in-memory store (`momentum.NewGenesisStore`).
+pub fn new_genesis_store() -> Arc<dyn Momentum> {
+    Arc::new(MomentumStore::new_genesis())
+}
+
+/// Convenience constructor returning an empty in-memory store with explicit [`ProtocolParams`].
+pub fn new_genesis_store_with_params(params: Arc<ProtocolParams>) -> Arc<dyn Momentum> {
+    Arc::new(MomentumStore::new_genesis_with_params(params))
+}
+
+impl Genesis for MomentumStore {
+    fn chain_identifier(&self) -> u64 {
+        self.genesis_ref().chain_identifier()
+    }
+
+    fn is_genesis_momentum(&self, hash: Hash) -> bool {
+        self.genesis_ref().is_genesis_momentum(hash)
+    }
+
+    fn get_genesis_momentum(&self) -> NomMomentum {
+        self.genesis_ref().get_genesis_momentum()
+    }
+
+    fn get_genesis_transaction(&self) -> MomentumTransaction {
+        self.genesis_ref().get_genesis_transaction()
+    }
+
+    fn get_spork_address(&self) -> Option<Address> {
+        self.genesis_ref().get_spork_address()
+    }
+}
+
+impl Momentum for MomentumStore {
+    fn identifier(&self) -> HashHeight {
+        match self.get_frontier_momentum_impl() {
+            Ok(Some(frontier)) => frontier.identifier(),
+            Ok(None) => HashHeight::ZERO,
+            Err(ChainError::Db(DbError::NotFound)) => HashHeight::ZERO,
+            Err(err) => deal_with_err(Err::<HashHeight, ChainError>(err)),
+        }
+    }
+
+    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
+        self.get_frontier_momentum_impl()
+    }
+
+    fn get_momentum_by_hash(&self, hash: Hash) -> Result<Option<NomMomentum>, ChainError> {
+        self.get_momentum_by_hash_impl(hash)
+    }
+
+    fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        self.get_momentum_by_height_impl(height)
+    }
+
+    fn get_account_block(&self, header: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
+        self.get_account_block_impl(header)
+    }
+
+    fn get_frontier_account_block(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountBlock>, ChainError> {
+        self.get_frontier_account_block_impl(address)
+    }
+
+    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
+        self.get_account_block_by_hash_impl(hash)
+    }
+
+    fn get_account_block_by_height(
+        &self,
+        address: Address,
+        height: u64,
+    ) -> Result<Option<AccountBlock>, ChainError> {
+        self.get_account_block_by_height_impl(address, height)
+    }
+
+    fn get_account_blocks_by_height(
+        &self,
+        address: Address,
+        height: u64,
+        count: u64,
+    ) -> Result<Vec<AccountBlock>, ChainError> {
+        self.get_account_blocks_by_height_impl(address, height, count)
+    }
+
+    fn get_momentums_by_hash(
+        &self,
+        block_hash: Hash,
+        higher: bool,
+        count: u64,
+    ) -> Result<Vec<NomMomentum>, ChainError> {
+        self.get_momentums_by_hash_impl(block_hash, higher, count)
+    }
+
+    fn get_momentums_by_height(
+        &self,
+        height: u64,
+        higher: bool,
+        count: u64,
+    ) -> Result<Vec<NomMomentum>, ChainError> {
+        self.get_momentums_by_height_impl(height, higher, count)
+    }
+
+    fn get_momentum_before_time(
+        &self,
+        timestamp: SystemTime,
+    ) -> Result<Option<NomMomentum>, ChainError> {
+        self.get_momentum_before_time_impl(timestamp)
+    }
+
+    fn prefetch_momentum(&self, momentum: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
+        self.prefetch_momentum_impl(momentum)
+    }
+
+    fn get_block_which_receives(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
+        self.get_block_which_receives_impl(hash)
+    }
+
+    fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
+        self.get_block_confirmation_height_impl(hash)
+    }
+
+    fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
+        self.get_all_defined_sporks_impl()
+    }
+
+    fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
+        self.get_active_pillars_impl()
+    }
+
+    fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
+        self.is_spork_active_impl(implemented)
+    }
+
+    fn get_stake_beneficial_amount(&self, addr: Address) -> Result<BigInt, ChainError> {
+        self.get_stake_beneficial_amount_impl(addr)
+    }
+
+    fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
+        self.get_plasma_variables_impl()
+    }
+
+    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
+        self.get_token_info_by_ts_impl(ts)
+    }
+
+    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
+        self.compute_pillar_delegations_impl()
+    }
+
+    fn get_account_store(&self, address: Address) -> Arc<dyn Account> {
+        new_account_store(address, self.get_account_db(address))
+    }
+
+    fn get_account_db(&self, address: Address) -> Arc<dyn Db> {
+        self.db
+            .subset(&get_account_store_prefix(address))
+            .snapshot()
+    }
+
+    fn get_account_mailbox(&self, address: Address) -> Arc<dyn AccountMailbox> {
+        self.get_account_mailbox_writable(address).snapshot()
+    }
+
+    fn snapshot(&self) -> Arc<dyn Momentum> {
+        new_store_with_params(
+            self.genesis.clone(),
+            self.db.snapshot(),
+            Arc::clone(&self.params),
+        )
+    }
+
+    fn changes(&self) -> Result<Patch, ChainError> {
+        Ok(self.db.changes()?)
+    }
+
+    fn add_account_block_transaction(
+        &self,
+        header: AccountHeader,
+        patch: Option<&Patch>,
+    ) -> Result<(), ChainError> {
+        let Some(patch) = patch else {
+            return Err(ChainError::Other(format!(
+                "can't find patch for header {header:?}"
+            )));
+        };
+        // Skip batched blocks.
+        if patch.dump().is_empty() {
+            return Ok(());
+        }
+
+        let identifier = self.identifier();
+        self.db
+            .subset(&get_account_store_prefix(header.address))
+            .apply(patch)?;
+
+        // Set ZNN balance cache.
+        let account_store = self.get_account_store(header.address);
+        let znn_balance = account_store.get_balance(ZNN_TOKEN_STANDARD)?;
+        self.set_znn_balance(header.address, &znn_balance)?;
+
+        let block = self.get_account_block_impl(header)?;
+        let Some(block) = block else {
+            return Err(ChainError::Other(format!(
+                "can't find block for header {header:?}"
+            )));
+        };
+
+        let mut blocks = Vec::with_capacity(1 + block.descendant_blocks.len());
+        blocks.push(&block);
+        for d in &block.descendant_blocks {
+            blocks.push(d);
+        }
+
+        for b in blocks {
+            self.add_account_block_header(b.header())?;
+            self.set_block_confirmation_height(b.hash, identifier.height + 1)?;
+
+            if b.is_send_block() {
+                let oth_store = self.get_account_mailbox_writable(b.to_address);
+                oth_store.mark_as_unreceived(b.hash)?;
+
+                if is_embedded_address(b.to_address) {
+                    oth_store.sequencer_push_back(b.header());
+                }
+            } else if b.block_type != BLOCK_TYPE_GENESIS_RECEIVE {
+                let from_block = self.get_account_block_by_hash_impl(b.from_block_hash)?;
+                let Some(from_block) = from_block else {
+                    return Err(ChainError::Other(
+                        "Impossible. Can't find from-block in store".into(),
+                    ));
+                };
+                let from_store = self.get_account_mailbox_writable(from_block.address);
+                from_store.mark_block_that_receives(b.from_block_hash, b.header())?;
+
+                let my_store = self.get_account_mailbox_writable(b.address);
+                my_store.mark_as_received(b.from_block_hash)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use prost::Message;
+    use zenon_common::db::{set_frontier, StorageIterator};
+    use zenon_common::errors::format_panic_payload;
+    use zenon_common::types::{HashProto, PILLAR_CONTRACT, SPORK_CONTRACT};
+    use zenon_nom::{MomentumContent, BLOCK_TYPE_USER_SEND};
+
+    use super::*;
+
+    struct FailingApplyDb {
+        inner: Arc<dyn Db>,
+    }
+
+    impl Db for FailingApplyDb {
+        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+            self.inner.get(key)
+        }
+        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
+            self.inner.has(key)
+        }
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
+            self.inner.delete(key)
+        }
+        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
+            self.inner.new_iterator(prefix)
+        }
+        fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
+            Arc::new(FailingApplyDb {
+                inner: self.inner.subset(prefix),
+            })
+        }
+        fn apply(&self, _patch: &Patch) -> Result<(), DbError> {
+            Err(DbError::Other("forced apply failure".into()))
+        }
+        fn changes(&self) -> Result<Patch, DbError> {
+            self.inner.changes()
+        }
+        fn snapshot(&self) -> Arc<dyn Db> {
+            Arc::new(FailingApplyDb {
+                inner: self.inner.snapshot(),
+            })
+        }
+    }
+
+    struct BoundedReadDb {
+        inner: Arc<dyn Db>,
+        reads: Arc<AtomicUsize>,
+        limit: usize,
+    }
+
+    impl Db for BoundedReadDb {
+        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            if n >= self.limit {
+                return Err(DbError::Other("read budget exhausted".into()));
+            }
+            self.inner.get(key)
+        }
+        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
+            self.inner.has(key)
+        }
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
+            self.inner.delete(key)
+        }
+        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
+            self.inner.new_iterator(prefix)
+        }
+        fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
+            self.inner.subset(prefix)
+        }
+        fn apply(&self, patch: &Patch) -> Result<(), DbError> {
+            self.inner.apply(patch)
+        }
+        fn changes(&self) -> Result<Patch, DbError> {
+            self.inner.changes()
+        }
+        fn snapshot(&self) -> Arc<dyn Db> {
+            self.inner.snapshot()
+        }
+    }
+
+    struct FixedGenesis {
+        momentum: NomMomentum,
+    }
+
+    impl Genesis for FixedGenesis {
+        fn chain_identifier(&self) -> u64 {
+            self.momentum.chain_identifier
+        }
+        fn is_genesis_momentum(&self, hash: Hash) -> bool {
+            self.momentum.hash == hash
+        }
+        fn get_genesis_momentum(&self) -> NomMomentum {
+            self.momentum.clone()
+        }
+        fn get_genesis_transaction(&self) -> MomentumTransaction {
+            MomentumTransaction::new(self.momentum.clone(), Patch::new())
+        }
+        fn get_spork_address(&self) -> Option<Address> {
+            None
+        }
+    }
+
+    fn store_account_block(ms: &MomentumStore, block: &AccountBlock) {
+        let data = block.serialize().unwrap();
+        set_frontier(
+            &*ms.db.subset(&get_account_store_prefix(block.address)),
+            block.identifier(),
+            &data,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn get_account_block_rejects_header_with_another_hash() {
+        let ms = MomentumStore::new(None, new_mem_db());
+        let mut block = AccountBlock {
+            address: PILLAR_CONTRACT,
+            block_type: BLOCK_TYPE_USER_SEND,
+            height: 1,
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        store_account_block(&ms, &block);
+
+        let got = ms.get_account_block(block.header()).unwrap().unwrap();
+        assert_eq!(got.hash, block.hash);
+
+        let mut other = block.header();
+        other.hash_height.hash = Hash::new(b"another block at the same height");
+        let err = ms.get_account_block(other).unwrap_err();
+        assert!(err.to_string().contains(&block.hash.to_string()));
+        assert!(err
+            .to_string()
+            .contains(&other.hash_height.hash.to_string()));
+
+        let mut missing = block.header();
+        missing.hash_height.height = 2;
+        assert_eq!(ms.get_account_block(missing).unwrap(), None);
+    }
+
+    #[test]
+    fn add_account_block_transaction_propagates_apply_error() {
+        let store = new_store(
+            None,
+            Arc::new(FailingApplyDb {
+                inner: new_mem_db(),
+            }),
+        );
+        let mut patch = Patch::new();
+        patch.put(b"key", b"value");
+        let header = AccountHeader::new(PILLAR_CONTRACT, HashHeight::new(Hash::ZERO, 1));
+        let err = store
+            .add_account_block_transaction(header, Some(&patch))
+            .unwrap_err();
+        assert!(err.to_string().contains("forced apply failure"));
+    }
+
+    #[test]
+    fn add_account_block_transaction_rejects_nil_patch() {
+        let store = new_store(None, new_mem_db());
+        let header = AccountHeader::new(PILLAR_CONTRACT, HashHeight::new(Hash::ZERO, 1));
+        assert!(store.add_account_block_transaction(header, None).is_err());
+    }
+
+    #[test]
+    fn identifier_malformed_frontier_momentum_panics_with_field() {
+        let mem = new_mem_db();
+        let mut h1 = [0u8; 32];
+        h1[0] = 1;
+        let mut h2 = [0u8; 32];
+        h2[0] = 2;
+        let mut h3 = [0u8; 32];
+        h3[0] = 3;
+        let valid = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            hash: Hash(h1),
+            previous_hash: Hash(h2),
+            height: 1,
+            timestamp_unix: 1_000_000,
+            content: MomentumContent::default(),
+            changes_hash: Hash(h3),
+            ..Default::default()
+        };
+        let mut pb = valid.to_proto();
+        pb.previous_hash = Some(HashProto {
+            hash: vec![1, 2, 3, 4, 5],
+        });
+        let bad_data = pb.encode_to_vec();
+        set_frontier(&*mem, HashHeight::new(Hash(h1), 1), &bad_data).unwrap();
+
+        let store = new_store(None, mem);
+        let res = catch_unwind(AssertUnwindSafe(|| store.identifier()));
+        let msg = format_panic_payload(&*res.expect_err("expected panic"));
+        assert!(msg.contains("invalid previous hash"), "got: {msg}");
+    }
+
+    #[test]
+    fn identifier_corrupt_frontier_entry_panics_with_height() {
+        let mem = new_mem_db();
+        let mut h1 = [0u8; 32];
+        h1[0] = 1;
+        set_frontier(&*mem, HashHeight::new(Hash(h1), 1), &[0xff, 0xfe, 0xfd]).unwrap();
+        let ms = MomentumStore::new(None, mem);
+        let res = catch_unwind(AssertUnwindSafe(|| ms.identifier()));
+        let msg = format_panic_payload(&*res.expect_err("expected panic"));
+        assert!(
+            msg.contains("momentum store: frontier momentum entry at height 1"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn get_momentums_by_height_hole_below_frontier_is_error() {
+        let mem = new_mem_db();
+        let mut frontier = NomMomentum {
+            height: 3,
+            ..Default::default()
+        };
+        frontier.hash = frontier.compute_hash();
+        let data = frontier.serialize().unwrap();
+        set_frontier(&*mem, frontier.identifier(), &data).unwrap();
+        let ms = MomentumStore::new(None, mem);
+        assert!(ms.get_momentums_by_height(1, true, 3).is_err());
+    }
+
+    fn timed_chain(count: u64, genesis_unix: u64, omit: &[u64]) -> MomentumStore {
+        let mem = new_mem_db();
+        let omitted: HashSet<u64> = omit.iter().copied().collect();
+        let mut genesis = None;
+        let mut prev_hash = Hash::ZERO;
+        for height in 1..=count {
+            let mut m = NomMomentum {
+                version: 1,
+                chain_identifier: 100,
+                height,
+                previous_hash: prev_hash,
+                timestamp_unix: genesis_unix + (height - 1) * 10,
+                ..Default::default()
+            };
+            m.hash = m.compute_hash();
+            m.ensure_cache();
+            let data = m.serialize().unwrap();
+            if !omitted.contains(&height) {
+                set_frontier(&*mem, m.identifier(), &data).unwrap();
+            }
+            if height == 1 {
+                genesis = Some(m.clone());
+            }
+            prev_hash = m.hash;
+        }
+        MomentumStore::new(
+            Some(Arc::new(FixedGenesis {
+                momentum: genesis.unwrap(),
+            })),
+            mem,
+        )
+    }
+
+    #[test]
+    fn get_momentum_before_time_boundaries_and_holes() {
+        let count = 50u64;
+        let genesis_unix = 1_700_000_000u64;
+        let ms = timed_chain(count, genesis_unix, &[]);
+
+        let at = |height: u64, delta_secs: i64| -> SystemTime {
+            let secs = (genesis_unix + (height - 1) * 10) as i64 + delta_secs;
+            UNIX_EPOCH + Duration::from_secs(secs as u64)
+        };
+
+        let cases = [
+            ("exactly genesis", at(1, 0), None),
+            ("one second after genesis", at(1, 1), Some(1)),
+            ("exactly interior", at(20, 0), Some(19)),
+            ("one second after interior", at(20, 1), Some(20)),
+            ("one second before interior", at(20, -1), Some(19)),
+            ("exactly frontier", at(count, 0), Some(count - 1)),
+            ("after frontier", at(count, 1), Some(count)),
+            ("adjacent bracket", at(2, 1), Some(2)),
+        ];
+        for (name, ts, want) in cases {
+            let got = ms.get_momentum_before_time(ts).unwrap();
+            assert_eq!(got.map(|m| m.height), want, "case: {name}");
+        }
+
+        // Hole inside bracket surfaces as error.
+        let holed = timed_chain(count, genesis_unix, &[25]);
+        let frontier = holed.get_momentum_by_height(count).unwrap().unwrap();
+        let first = holed.get_momentum_by_height(1).unwrap().unwrap();
+        assert!(holed
+            .binary_search_before_time(
+                &first,
+                &frontier,
+                ((genesis_unix + 24 * 10 + 1) as i128) * 1_000_000_000
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn get_momentum_before_time_subsecond_target_terminates() {
+        let count = 50u64;
+        let genesis_unix = 1_700_000_000u64;
+        for (height, want) in [(1u64, 1u64), (20, 20), (count, count)] {
+            let mut ms = timed_chain(count, genesis_unix, &[]);
+            let reads = Arc::new(AtomicUsize::new(0));
+            ms.db = Arc::new(BoundedReadDb {
+                inner: ms.db,
+                reads: Arc::clone(&reads),
+                limit: 1000,
+            });
+            let target = UNIX_EPOCH
+                + Duration::from_secs(genesis_unix + (height - 1) * 10)
+                + Duration::from_millis(500);
+            let got = ms.get_momentum_before_time(target).unwrap().unwrap();
+            assert_eq!(got.height, want);
+            assert!(reads.load(Ordering::SeqCst) < 100);
+        }
+    }
+
+    #[test]
+    fn get_momentum_before_time_logarithmic_reads_on_large_span() {
+        let count = 5_000u64;
+        let genesis_unix = 1_700_000_000u64;
+        let mut ms = timed_chain(count, genesis_unix, &[]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ms.db = Arc::new(BoundedReadDb {
+            inner: ms.db,
+            reads: Arc::clone(&reads),
+            limit: 100,
+        });
+        // Height 777 sits at genesis + 7760s; target 1s later -> height 777.
+        let target = UNIX_EPOCH + Duration::from_secs(genesis_unix + 776 * 10 + 1);
+        let got = ms.get_momentum_before_time(target).unwrap().unwrap();
+        assert_eq!(got.height, 777);
+        assert!(
+            reads.load(Ordering::SeqCst) < 40,
+            "expected O(log n) reads, got {}",
+            reads.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn is_spork_active_height_one_always_false() {
+        let mem = new_mem_db();
+        let mut m1 = NomMomentum {
+            version: 1,
+            height: 1,
+            ..Default::default()
+        };
+        m1.hash = m1.compute_hash();
+        set_frontier(&*mem, m1.identifier(), &m1.serialize().unwrap()).unwrap();
+
+        let spork_id = Hash::new(b"test-spork");
+        let spork = Spork {
+            id: spork_id,
+            name: "test-spork".into(),
+            description: "desc".into(),
+            activated: true,
+            enforcement_height: 0,
+        };
+        let spork_account_db = mem
+            .subset(&get_account_store_prefix(SPORK_CONTRACT))
+            .subset(crate::account::STORAGE_KEY_PREFIX);
+        spork.save(&*spork_account_db);
+
+        let ms = MomentumStore::new(None, Arc::clone(&mem));
+        assert!(
+            !ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap(),
+            "height 1 must always return false for IsSporkActive"
+        );
+
+        let mut m2 = NomMomentum {
+            version: 1,
+            height: 2,
+            previous_hash: m1.hash,
+            ..Default::default()
+        };
+        m2.hash = m2.compute_hash();
+        set_frontier(&*mem, m2.identifier(), &m2.serialize().unwrap()).unwrap();
+        assert!(ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap());
+    }
+
+    #[test]
+    fn get_momentums_by_height_wraparound_returns_empty() {
+        let base_ts = 1_700_000_000u64;
+        let ms = timed_chain(5, base_ts, &[]);
+
+        // Matches Go uint64 wraparound (`chain/momentum/momentum.go:54-56`):
+        // (2, true, u64::MAX - 1) -> from = 2, to = 0 -> empty.
+        assert!(ms
+            .get_momentums_by_height(2, true, u64::MAX - 1)
+            .unwrap()
+            .is_empty());
+        // (u64::MAX, false, u64::MAX) -> to = 0, from = 1 -> empty.
+        assert!(ms
+            .get_momentums_by_height(u64::MAX, false, u64::MAX)
+            .unwrap()
+            .is_empty());
+        // Normal queries remain unaffected.
+        assert_eq!(ms.get_momentums_by_height(2, true, 3).unwrap().len(), 3);
+        assert_eq!(ms.get_momentums_by_height(4, false, 2).unwrap().len(), 2);
+    }
+}
