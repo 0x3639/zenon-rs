@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Deliberate faults for the Bend models, used by run.sh.
+
+A law that is proven about a model says something only if a wrong model
+would fail it. Each mutant below puts one fault into a copy of the model;
+run.sh then requires `bend PROOF.bend` to print SOME PROOFS FAIL and, for
+every witnessed rule, requires the mutant's witness in `witness.bend` to
+evaluate to True on the unchanged model and False on the mutant.
+
+    mutants.py --list <rule>                       name<TAB>description, one per line
+    mutants.py --apply <rule> <name> <copy dir>    edit the copy of test/bend in place
+    mutants.py --judge <rule> <name> <dir>         one line of verdict for run.sh, from
+                                                   the files run.sh left in <dir>; exit 1
+                                                   unless the mutant is caught
+
+A mutant is named within its rule, so two rules may use the same name.
+
+A mutant is chosen so that a law is false with it, not merely so that the
+proof text no longer fits. A mutant replaces one exact piece of text. If the
+model changes and the text is no longer there, --apply stops with an error,
+so a mutant cannot go stale without anyone noticing.
+"""
+import os
+import re
+import sys
+
+MUTANTS = {
+    "ledger": [
+        ("no-balance-check", "a send above the balance is accepted", "ledger.bend",
+         "    case False{}:\n      None{}\n    case True{}:\n      Some{Nat.sub(h, amt)}",
+         "    case False{}:\n      Some{0n}\n    case True{}:\n      Some{Nat.sub(h, amt)}"),
+        ("no-debit", "a send leaves the sender's balance as it was", "ledger.bend",
+         "    case True{}:\n      Some{Nat.sub(h, amt)}",
+         "    case True{}:\n      Some{h}"),
+        ("no-received-check", "a send can be received again by the same account", "ledger.bend",
+         "  match seen:\n    case True{}:\n      Miss{}",
+         "  match seen:\n    case True{}:\n      Hit{amount, Con{Send{id, to, amount, True{}, Con{acc, got}}, t}}"),
+        ("no-received-mark", "a receive leaves no mark", "ledger.bend",
+         "      Hit{amount, Con{Send{id, to, amount, True{}, Con{acc, got}}, t}}",
+         "      Hit{amount, Con{Send{id, to, amount, True{}, got}, t}}"),
+        ("no-recipient-rule", "any account may receive a send", "ledger.bend",
+         "  match mine:\n    case False{}:\n      Miss{}",
+         "  match mine:\n    case False{}:\n      Sends.recv.c3(Sends.mem(acc, got), acc, id, to, amount, got, t)"),
+        ("double-credit", "a receive credits twice the amount", "ledger.bend",
+         "Accepted{State{Bal.credit(acc, bals, amount),",
+         "Accepted{State{Bal.credit(acc, bals, Nat.add(amount, amount)),"),
+        ("credit-wrong-account", "a receive credits another account than the receiver", "ledger.bend",
+         "Accepted{State{Bal.credit(acc, bals, amount),",
+         "Accepted{State{Bal.credit(1n+acc, bals, amount),"),
+        ("debit-wrong-account", "a send is taken from the addressee, not from the sender", "ledger.bend",
+         "Step.snd.pay(Bal.debit(from, bals, amount),",
+         "Step.snd.pay(Bal.debit(to, bals, amount),"),
+        ("send-to-wrong-account", "a send is recorded as addressed to its sender", "ledger.bend",
+         "Con{Send{next, to, amount, False{}, Nil{}}, sends}",
+         "Con{Send{next, from, amount, False{}, Nil{}}, sends}"),
+        ("receive-unconfirmed", "a send no momentum has confirmed can be received", "ledger.bend",
+         "  match conf:\n    case False{}:\n      Miss{}",
+         "  match conf:\n    case False{}:\n      Sends.recv.c2(Bool.or(Bool.not(strict), Nat.is_eq(to, acc)), acc, id, to, amount, got, t)"),
+        ("receive-confirms-others", "a receive also confirms every older send", "ledger.bend",
+         "      Hit{amount, Con{Send{id, to, amount, True{}, Con{acc, got}}, t}}",
+         "      Hit{amount, Con{Send{id, to, amount, True{}, Con{acc, got}}, Sends.confirm(t)}}"),
+        ("momentum-redirects", "a momentum moves each send to the next account", "ledger.bend",
+         "    case Send{id, to, amount, conf, got}:\n      Send{id, to, amount, True{}, got}",
+         "    case Send{id, to, amount, conf, got}:\n      Send{id, 1n+to, amount, True{}, got}"),
+        ("send-keeps-number", "a send does not move the count of sends on, so the next one gets its number", "ledger.bend",
+         "sends}, 1n+next}}",
+         "sends}, next}}"),
+        ("no-height-check", "a send is accepted at any height", "ledger.bend",
+         "Step.snd(Nat.is_eq(height, 1n+Bal.get(from, heights)), bals",
+         "Step.snd(True{}, bals"),
+        ("height-not-raised", "a send leaves its account's height as it was", "ledger.bend",
+         "Accepted{State{bals, Bal.credit(from, heights, 1n),",
+         "Accepted{State{bals, heights,"),
+        ("send-not-recorded", "a send records twice its amount in transit", "ledger.bend",
+         "Con{Send{next, to, amount, False{}, Nil{}}, sends}",
+         "Con{Send{next, to, Nat.add(amount, amount), False{}, Nil{}}, sends}"),
+    ],
+    "escrow": [
+        ("unlock-keeps-entry", "an unlock pays and leaves the entry in place", "escrow.bend",
+         "Entries.here(Entries.may_unlock(key, now, expiry), payee, amount, t)",
+         "Entries.here(Entries.may_unlock(key, now, expiry), payee, amount, Con{Entry{id, maker, payee, amount, expiry}, t})"),
+        ("reclaim-keeps-entry", "a reclaim pays and leaves the entry in place", "escrow.bend",
+         "Entries.here(Entries.may_reclaim(from, maker, now, expiry), maker, amount, t)",
+         "Entries.here(Entries.may_reclaim(from, maker, now, expiry), maker, amount, Con{Entry{id, maker, payee, amount, expiry}, t})"),
+        ("claim-keeps-entry", "a PTLC unlock pays and leaves the entry in place", "escrow.bend",
+         "Entries.here(Entries.may_claim(key, now, expiry), to, amount, t)",
+         "Entries.here(Entries.may_claim(key, now, expiry), to, amount, Con{Entry{id, maker, payee, amount, expiry}, t})"),
+        ("cancel-keeps-amount", "a stake cancel pays and leaves the amount in the entry", "escrow.bend",
+         "maker, amount, Con{Entry{id, maker, payee, 0n, expiry}, t})",
+         "maker, amount, Con{Entry{id, maker, payee, amount, expiry}, t})"),
+        ("refund-doubled", "a failed call gives back twice the amount", "escrow.bend",
+         "Accepted{Vault{L.Bal.credit(from, bals, amount), entries, now, next}}",
+         "Accepted{Vault{L.Bal.credit(from, bals, Nat.add(amount, amount)), entries, now, next}}"),
+        ("refund-missing", "a failed call keeps the amount", "escrow.bend",
+         "Accepted{Vault{L.Bal.credit(from, bals, amount), entries, now, next}}",
+         "Accepted{Vault{bals, entries, now, next}}"),
+        ("payout-from-another", "an unlock pays the amount of the entry and of the next one", "escrow.bend",
+         "Entries.here(Entries.may_unlock(key, now, expiry), payee, amount, t)",
+         "Entries.here(Entries.may_unlock(key, now, expiry), payee, Nat.add(amount, Entries.held(t)), Nil{})"),
+        ("claim-after-expiry", "a PTLC unlock pays after the expiry", "escrow.bend",
+         "def Entries.may_claim(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  Bool.and(key, Nat.is_lt(now, expiry))",
+         "def Entries.may_claim(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  key"),
+        ("failed-call-refused", "a failed call the balance covers is refused instead of refunded", "escrow.bend",
+         "    case Some{bals}:\n      Accepted{Vault{L.Bal.credit(from, bals, amount), entries, now, next}}",
+         "    case Some{bals}:\n      Refused{}"),
+        ("second-cancel-refused", "a cancel of a cancelled stake is refused", "escrow.bend",
+         "Entries.here(Entries.may_reclaim(from, maker, now, expiry), maker, amount, Con{Entry{id, maker, payee, 0n, expiry}, t})",
+         "Entries.here(Bool.and(Entries.may_reclaim(from, maker, now, expiry), Nat.is_gt(amount, 0n)), maker, amount, Con{Entry{id, maker, payee, 0n, expiry}, t})"),
+        ("payout-doubled", "a payout credits twice the entry's amount", "escrow.bend",
+         "Accepted{Vault{L.Bal.credit(to, bals, amount), entries, now, next}}",
+         "Accepted{Vault{L.Bal.credit(to, bals, Nat.add(amount, amount)), entries, now, next}}"),
+        ("entry-doubled", "a create records twice the amount it took", "escrow.bend",
+         "Con{Entry{next, from, payee, amount, expiry}, entries}",
+         "Con{Entry{next, from, payee, Nat.add(amount, amount), expiry}, entries}"),
+        ("payout-drops-another", "paying one entry removes another one as well", "escrow.bend",
+         "      Paid{to, amount, Con{e, entries}}",
+         "      Paid{to, amount, entries}"),
+        ("reclaim-before-expiry", "the maker can reclaim before the expiry", "escrow.bend",
+         "  Bool.and(Nat.is_eq(from, maker), Nat.is_ge(now, expiry))",
+         "  Nat.is_eq(from, maker)"),
+        ("reclaim-by-anyone", "any account can reclaim after the expiry", "escrow.bend",
+         "  Bool.and(Nat.is_eq(from, maker), Nat.is_ge(now, expiry))",
+         "  Nat.is_ge(now, expiry)"),
+        ("unlock-without-preimage", "an unlock with the wrong preimage pays", "escrow.bend",
+         "def Entries.may_unlock(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  Bool.and(key, Nat.is_lt(now, expiry))",
+         "def Entries.may_unlock(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  Nat.is_lt(now, expiry)"),
+        ("unlock-after-expiry", "an unlock after the expiry pays", "escrow.bend",
+         "def Entries.may_unlock(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  Bool.and(key, Nat.is_lt(now, expiry))",
+         "def Entries.may_unlock(+key: Bool, +now: Nat, +expiry: Nat) -> Bool:\n  key"),
+    ],
+    "plasma": [
+        ("fuse-double-fused", "fusing credits twice the fused plasma to the beneficiary", "plasma.bend",
+         "L.Bal.credit(ben, fused, amount),",
+         "L.Bal.credit(ben, fused, Nat.add(amount, amount)),"),
+        ("cancel-keeps-fused", "cancelling refunds QSR without debiting beneficiary fused plasma", "plasma.bend",
+         "Step.cancel.debit(L.Bal.debit(ben, fused, amount), bals, used, fs, pending, height, next, spork, prices, mf, mp, params, owner, amount)",
+         "Step.cancel.debit(Some{fused}, bals, used, fs, pending, height, next, spork, prices, mf, mp, params, owner, amount)"),
+        ("cancel-keeps-entry", "cancelling a fusion leaves the entry in place", "plasma.bend",
+         "Fusions.here(Fusions.may_cancel(from, owner, height, expiry), owner, ben, amount, t)",
+         "Fusions.here(Fusions.may_cancel(from, owner, height, expiry), owner, ben, amount, Con{Fusion{id, owner, ben, amount, expiry}, t})"),
+        ("cancel-by-anyone", "any account can cancel another account's expired fusion", "plasma.bend",
+         "  Bool.and(Nat.is_eq(from, owner), Nat.is_ge(height, expiry))",
+         "  Nat.is_ge(height, expiry)"),
+        ("cancel-before-expiry", "the fusion owner can cancel before expiry", "plasma.bend",
+         "  Bool.and(Nat.is_eq(from, owner), Nat.is_ge(height, expiry))",
+         "  Nat.is_eq(from, owner)"),
+        ("fuse-below-min-accepted", "fusing below fuse_min is accepted", "plasma.bend",
+         "Bool.and(Nat.is_gt(amount, 0n), Bool.and(Nat.is_ge(amount, fuse_min), Bool.and(Nat.is_gt(fuse_unit, 0n), Nat.is_eq(Nat.mod(amount, fuse_unit), 0n))))",
+         "Bool.and(Nat.is_gt(amount, 0n), Bool.and(Nat.is_gt(fuse_unit, 0n), Nat.is_eq(Nat.mod(amount, fuse_unit), 0n)))"),
+        ("fuse-non-multiple-accepted", "fusing an amount not divisible by fuse_unit is accepted", "plasma.bend",
+         "Bool.and(Nat.is_gt(amount, 0n), Bool.and(Nat.is_ge(amount, fuse_min), Bool.and(Nat.is_gt(fuse_unit, 0n), Nat.is_eq(Nat.mod(amount, fuse_unit), 0n))))",
+         "Bool.and(Nat.is_gt(amount, 0n), Bool.and(Nat.is_ge(amount, fuse_min), Nat.is_gt(fuse_unit, 0n)))"),
+        ("zero-plasma-accepted", "zero-plasma and below-threshold blocks are accepted on Submit", "plasma.bend",
+         "      +ok_enough = Nat.is_ge(total_p, base)\n      +ok = Bool.and(ok_base, Bool.and(ok_fused, Bool.and(ok_pow, Bool.and(ok_cap, ok_enough))))",
+         "      +ok_enough = {True{} : Bool}\n      +ok = Bool.and(ok_base, Bool.and(ok_fused, Bool.and(ok_pow, Bool.and(ok_cap, ok_enough))))"),
+        ("zero-base-accepted", "zero-base blocks are accepted on Submit", "plasma.bend",
+         "      +ok_base = Nat.is_gt(base, 0n)\n      +ok_fused = Step.fusion_ok(fused_req, L.Bal.get(from, fused), L.Bal.get(from, used), max_fused_acc)\n      +ok_pow = Pow.valid(True{},",
+         "      +ok_base = {True{} : Bool}\n      +ok_fused = Step.fusion_ok(fused_req, L.Bal.get(from, fused), L.Bal.get(from, used), max_fused_acc)\n      +ok_pow = Pow.valid(True{},"),
+        ("over-max-plasma-accepted", "blocks above max_block_plasma are accepted on Submit", "plasma.bend",
+         "      +ok_pow = Pow.valid(True{}, enforced, space, half, max_diff_dp, diff, digest)\n      +ok_cap = Nat.is_le(total_p, max_p)",
+         "      +ok_pow = Pow.valid(True{}, enforced, space, half, max_diff_dp, diff, digest)\n      +ok_cap = {True{} : Bool}"),
+        ("unbacked-fusion-accepted", "blocks spending unbacked fused plasma are accepted", "plasma.bend",
+         "    case 1n+fp:\n      Nat.is_le(Nat.add(spent, 1n+fp), Nat.min(have, max_fused_acc))",
+         "    case 1n+fp:\n      True{}"),
+        ("fusion-cap-dropped", "per-account fusion plasma cap max_fused_acc is dropped", "plasma.bend",
+         "    case 1n+fp:\n      Nat.is_le(Nat.add(spent, 1n+fp), Nat.min(have, max_fused_acc))",
+         "    case 1n+fp:\n      Nat.is_le(Nat.add(spent, 1n+fp), have)"),
+        ("dp-price-not-enforced", "Dynamic Plasma multiplier pricing is skipped on Confirm post-spork", "plasma.bend",
+         "    case True{} Prices{fp, wp, sc}:\n      Nat.is_ge(Nat.mul(Nat.add(Nat.mul(fused_req, wp), Nat.mul(pow_plasma, fp)), sc), Nat.mul(Nat.mul(base, fp), wp))",
+         "    case True{} Prices{fp, wp, sc}:\n      True{}"),
+        ("compute-base-wrong-split", "nominal base plasma attribution double-counts base plasma on mixed blocks", "plasma.bend",
+         "      BaseSplit{bf, Nat.sub(base, bf)}",
+         "      BaseSplit{bf, base}"),
+        ("pow-target-inverted", "unsigned PoW target decreases with difficulty instead of increasing", "plasma.bend",
+         "    case 1n+dp:\n      Nat.sub(space, Nat.div(space, 1n+dp))",
+         "    case 1n+dp:\n      Nat.div(space, 1n+dp)"),
+        ("strict-pow-cap-dropped", "pool admission Submit forgets strictPoW pre-spork and falls back to legacy PoW", "plasma.bend",
+         "      Pow.valid.nonzero(Bool.or(strict_pow, enforced), space, half, max_diff_dp, 1n+dp, digest)",
+         "      Pow.valid.nonzero(enforced, space, half, max_diff_dp, 1n+dp, digest)"),
+        ("post-spork-no-pow-cap", "post-spork difficulty cap max_diff_dp is dropped", "plasma.bend",
+         "    case True{}:\n      Bool.and(Nat.is_le(diff, max_diff_dp), Nat.is_ge(digest, Pow.target(space, diff)))",
+         "    case True{}:\n      Nat.is_ge(digest, Pow.target(space, diff))"),
+        ("post-spork-bad-nonce-accepted", "post-spork invalid PoW nonce below target is accepted", "plasma.bend",
+         "    case True{}:\n      Bool.and(Nat.is_le(diff, max_diff_dp), Nat.is_ge(digest, Pow.target(space, diff)))",
+         "    case True{}:\n      Nat.is_le(diff, max_diff_dp)"),
+        ("pre-spork-confirm-uses-unsigned", "pre-spork Confirm uses unsigned PoW target instead of legacy replay target", "plasma.bend",
+         "    case False{}:\n      Nat.is_ge(digest, Pow.target_legacy(space, half, diff))",
+         "    case False{}:\n      Nat.is_ge(digest, Pow.target(space, diff))"),
+        ("confirm-below-threshold-accepted", "Confirm accepts blocks with total plasma below base", "plasma.bend",
+         "      +ok_enough = Nat.is_ge(total_p, base)\n      +ok_price = Dp.valid_price(",
+         "      +ok_enough = {True{} : Bool}\n      +ok_price = Dp.valid_price("),
+        ("max-base-in-mom-dropped", "Confirm drops the MaxBasePlasmaInMomentum cap post-spork", "plasma.bend",
+         "      +ok_price = Dp.valid_price(enforced, base, fused_req, pow_p, prices)\n      +ok_mom = Bool.or(Bool.not(enforced), Nat.is_le(Nat.add(Nat.add(mf, mp), base), max_base_m))\n      +ok = Bool.and(ok_base,",
+         "      +ok_price = Dp.valid_price(enforced, base, fused_req, pow_p, prices)\n      +ok_mom = {True{} : Bool}\n      +ok = Bool.and(ok_base,"),
+        ("tick-clears-unconfirmed-used", "Tick clears uncommitted used plasma even for unconfirmed pending blocks", "plasma.bend",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, next_prices, 0n, 0n, params}}",
+         "Accepted{State{bals, fused, Nil{}, fusions, kept, 1n+height, next, spork, next_prices, 0n, 0n, params}}"),
+        ("tick-never-advances-prices", "Tick forgets to advance Dynamic Plasma prices on momentum close", "plasma.bend",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, next_prices, 0n, 0n, params}}",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, prices, 0n, 0n, params}}"),
+        ("tick-keeps-mom-totals", "Tick fails to reset momentum base plasma totals to zero", "plasma.bend",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, next_prices, 0n, 0n, params}}",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, next_prices, mf1, mp1, params}}"),
+        ("prices-move-before-spork", "Dynamic Plasma prices adjust before DynamicPlasmaSpork is enforced", "plasma.bend",
+         "    case False{} Prices{fp, wp, sc}:\n      Prices{fp, wp, sc}",
+         "    case False{} Prices{fp, wp, sc}:\n      Prices{Dp.next_price(fp, mom_fused, ft, sc, pct, denom), Dp.next_price(wp, mom_pow, pt, sc, pct, denom), sc}"),
+        ("select-same-account-skip-dropped", "Select.blocks ignores the per-address skipped set and confirms later blocks after a gap", "plasma.bend",
+         "      +not_skipped = Bool.not(Addr.mem(from, skipped))",
+         "      +not_skipped = {True{} : Bool}"),
+        ("select-does-not-mark-skipped", "Select.blocks forgets to record a skipped address in the skipped set", "plasma.bend",
+         "      Select.prepend(PendingBlock{from, base, fused_req, diff, digest}, go(used, Con{from, skipped}, mf, mp))",
+         "      Select.prepend(PendingBlock{from, base, fused_req, diff, digest}, go(used, skipped, mf, mp))"),
+        ("confirm-mutates-mom-totals", "standalone Confirm mutates momentum base plasma totals instead of remaining stateless", "plasma.bend",
+         "    case True{}:\n      Accepted{State{bals, fused, used, fusions, pending, height, next, spork, prices, mf, mp, params}}",
+         "    case True{}:\n      Accepted{State{bals, fused, used, fusions, pending, height, next, spork, prices, 1n+mf, mp, params}}"),
+        ("spork-reactivate-allowed", "an already-activated spork can be re-activated", "plasma.bend",
+         "Spork.activate.go(Bool.and(Nat.is_eq(caller, admin), Bool.not(active)), height, delay)",
+         "Spork.activate.go(Nat.is_eq(caller, admin), height, delay)"),
+        ("spork-unauthorized-activate", "any account can activate the spork", "plasma.bend",
+         "Spork.activate.go(Bool.and(Nat.is_eq(caller, admin), Bool.not(active)), height, delay)",
+         "Spork.activate.go(Bool.not(active), height, delay)"),
+        ("spork-zero-delay", "ActivateSpork enforces immediately without adding spork_delay", "plasma.bend",
+         "      Some{Spork{True{}, Nat.add(height, delay)}}",
+         "      Some{Spork{True{}, height}}"),
+        ("spork-enforced-at-height-1", "spork enforcement drops the height != 1 genesis guard", "plasma.bend",
+         "      Bool.and(Nat.is_gt(height, 1n), Bool.and(active, Nat.is_ge(height, eh)))",
+         "      Bool.and(active, Nat.is_ge(height, eh))"),
+        ("spork-enforced-before-height", "spork is enforced immediately before its enforcement height", "plasma.bend",
+         "      Bool.and(Nat.is_gt(height, 1n), Bool.and(active, Nat.is_ge(height, eh)))",
+         "      Bool.and(Nat.is_gt(height, 1n), active)"),
+        ("dp-floor-dropped", "Dynamic Plasma price update drops the MinResourcePrice floor", "plasma.bend",
+         "  Nat.max(scale, Nat.max(Nat.sub(cur, delta), min_next))",
+         "  Nat.max(Nat.sub(cur, delta), min_next)"),
+        ("dp-step-up-lowers", "above-target congestion subtracts delta and lowers Dynamic Plasma price", "plasma.bend",
+         "  Nat.max(scale, Nat.min(Nat.add(cur, delta), max_next))",
+         "  Nat.max(scale, Nat.min(Nat.sub(cur, delta), max_next))"),
+        ("dp-step-down-uses-quo", "under-target price step-down uses truncated Quo instead of Euclidean Div", "plasma.bend",
+         "  +delta = Nat.div_ceil(Nat.div_ceil(Nat.mul(cur, Nat.sub(target, used)), target), denom)",
+         "  +delta = Nat.div(Nat.div(Nat.mul(cur, Nat.sub(target, used)), target), denom)"),
+        ("tick-drops-height", "a momentum tick resets height to zero instead of advancing it", "plasma.bend",
+         "Accepted{State{bals, fused, used1, fusions, kept, 1n+height, next, spork, next_prices, 0n, 0n, params}}",
+         "Accepted{State{bals, fused, used1, fusions, kept, 0n, next, spork, next_prices, 0n, 0n, params}}"),
+    ],
+    "rewards": [
+        ("redelegate-duplicates-entry", "re-delegating appends a duplicate entry instead of replacing the backer's delegation", "rewards.bend",
+         "def Dels.set(+ds: +List<Delegation>, +want: Nat, +new_p: Nat) -> +List<Delegation>:\n  match ds:\n    case Nil{}:\n      [Delegation{want, new_p}]\n    case Con{Delegation{b, p}, t}:\n      Dels.set.go(Nat.is_eq(b, want), b, p, new_p, t, Dels.set(t, want, new_p))",
+         "def Dels.set(+ds: +List<Delegation>, +want: Nat, +new_p: Nat) -> +List<Delegation>:\n  Con{Delegation{want, new_p}, ds}"),
+        ("undelegate-keeps-del", "undelegating leaves the DelegationInfo entry in place", "rewards.bend",
+         "Dels.pick(Nat.is_eq(backer, want), Undone{pillar, t},",
+         "Dels.pick(Nat.is_eq(backer, want), Undone{pillar, Con{Delegation{backer, pillar}, t}},"),
+        ("delegate-revoked-pillar", "a backer can delegate to a revoked or unknown pillar", "rewards.bend",
+         "Step.delegate(Entities.is_active_pillar(es, pillar), znn,",
+         "Step.delegate(True{}, znn,"),
+        ("invalid-pillar-pct-accepted", "UpdatePillar accepts give_block above 100", "rewards.bend",
+         "Bool.and(Nat.is_le(new_gb, 100n), Nat.is_le(new_gd, 100n))",
+         "Nat.is_le(new_gd, 100n)"),
+        ("post-revocation-earns", "an entity revoked in an earlier epoch still earns rewards in later epochs", "rewards.bend",
+         "    case False{} Some{re}:\n      Nat.is_le(ep, re)",
+         "    case False{} Some{re}:\n      True{}"),
+        ("pre-revoked-earns", "a pre-revoked inactive entity still earns epoch rewards", "rewards.bend",
+         "    case False{} None{}:\n      False{}",
+         "    case False{} None{}:\n      True{}"),
+        ("ineligible-entity-earns", "an ineligible entity still counts toward epoch rewards", "rewards.bend",
+         "Bool.and(Entity.active_in_epoch(active, rev_ep, ep), eligible)",
+         "Entity.active_in_epoch(active, rev_ep, ep)"),
+        ("zero-expected-pillar-earns", "a Pillar with expected == 0 still earns block rewards", "rewards.bend",
+         "Bool.and(Entity.is_eligible(Entity{id, role, owner, active, rev_ep, eligible, weight, expected, active_secs, epoch_dur, gb, gd}, ep), Nat.is_gt(expected, 0n))",
+         "Entity.is_eligible(Entity{id, role, owner, active, rev_ep, eligible, weight, expected, active_secs, epoch_dur, gb, gd}, ep)"),
+        ("sentinel-90-pct-accepted", "sentinel uptime check accepts exact 90% instead of strictly >90%", "rewards.bend",
+         "Nat.is_lt(Nat.mul(epoch_dur, 90n), Nat.mul(active_secs, 100n))",
+         "Nat.is_le(Nat.mul(epoch_dur, 90n), Nat.mul(active_secs, 100n))"),
+        ("sentinel-uptime-unwired", "SettleSentinel skips Sentinel.uptime_ok when computing sentinel weights", "rewards.bend",
+         "    case Sentinel{}:\n      Sentinel.uptime_ok(active_secs, epoch_dur)",
+         "    case Sentinel{}:\n      True{}"),
+        ("pillar-split-overpays", "pillar owner share fails to subtract backer share", "rewards.bend",
+         "Nat.sub(Nat.add(block_r, del_r), Pillar.backer_share(block_r, del_r, give_block, give_del))",
+         "Nat.add(block_r, del_r)"),
+        ("pillar-double-budget", "Pillar settlement distributes twice the authorized block budget", "rewards.bend",
+         "Rewards.settle_pillars(ep, es, bb, tbw, db, tdw, ds, zs, spork_terms, terms, pdeps)",
+         "Rewards.settle_pillars(ep, es, Nat.add(bb, bb), tbw, db, tdw, ds, zs, spork_terms, terms, pdeps)"),
+        ("sentinel-double-budget", "Sentinel settlement distributes twice the authorized epoch budget", "rewards.bend",
+         "      +rdeps1 = Rewards.settle_pool(k, ep, es, budget, tw, rdeps)",
+         "      +rdeps1 = Rewards.settle_pool(k, ep, es, Bool.pick(Nat, Role.is_eq(k, Sentinel{}), Nat.add(budget, budget), budget), tw, rdeps)"),
+        ("stake-double-budget", "Stake settlement distributes twice the authorized epoch budget", "rewards.bend",
+         "      +rdeps1 = Rewards.settle_pool(k, ep, es, budget, tw, rdeps)",
+         "      +rdeps1 = Rewards.settle_pool(k, ep, es, Bool.pick(Nat, Role.is_eq(k, Stake{}), Nat.add(budget, budget), budget), tw, rdeps)"),
+        ("double-claim-leaves-deposit", "CollectReward pays without deleting/zeroing the account's RewardDeposit", "rewards.bend",
+         "    case 1n+vp:\n      Paid{1n+vp, Con{0n, t}}",
+         "    case 1n+vp:\n      Paid{1n+vp, Con{1n+vp, t}}"),
+        ("collect-zero-accepted", "CollectReward accepts a zero RewardDeposit instead of refusing", "rewards.bend",
+         "    case 0n:\n      NoReward{}\n    case 1n+vp:\n      Paid{1n+vp, Con{0n, t}}",
+         "    case 0n:\n      Paid{0n, Con{0n, t}}\n    case 1n+vp:\n      Paid{1n+vp, Con{0n, t}}"),
+        ("collect-double-payout", "CollectReward credits twice the deposited amount", "rewards.bend",
+         "L.Bal.credit(acc, pay, amt), bt, sdp, st, mep}}",
+         "L.Bal.credit(acc, pay, Nat.add(amt, amt)), bt, sdp, st, mep}}"),
+        ("collect-wrong-account", "CollectReward credits account 0 instead of the claimant", "rewards.bend",
+         "L.Bal.credit(acc, pay, amt), bt, sdp, st, mep}}",
+         "L.Bal.credit(0n, pay, amt), bt, sdp, st, mep}}"),
+        ("collect-drains-other-contract", "collecting Pillar rewards wipes Sentinel deposits", "rewards.bend",
+         "    case Pillar{} Deposits{p, s, st}:\n      Deposits{xs, s, st}",
+         "    case Pillar{} Deposits{p, s, st}:\n      Deposits{xs, Nil{}, st}"),
+        ("settle-pillar-not-due", "Pillar contract settles an epoch even when none is due", "rewards.bend",
+         "      +n = Settle.count(sdp, mep, pe, ce)\n      +res = Settle.pillar_loop(n,",
+         "      +n = {1n+Settle.count(sdp, mep, pe, ce) : Nat}\n      +res = Settle.pillar_loop(n,"),
+        ("settle-sentinel-not-due", "Sentinel contract settles an epoch even when none is due", "rewards.bend",
+         "      +n = Settle.count(sdp, mep, se, ce)\n      +res = Settle.pool_loop(Sentinel{}, n,",
+         "      +n = {1n+Settle.count(sdp, mep, se, ce) : Nat}\n      +res = Settle.pool_loop(Sentinel{}, n,"),
+        ("settle-stake-not-due", "Stake contract settles an epoch even when none is due", "rewards.bend",
+         "      +n = Settle.count(sdp, mep, ste, ce)\n      +res = Settle.pool_loop(Stake{}, n,",
+         "      +n = {1n+Settle.count(sdp, mep, ste, ce) : Nat}\n      +res = Settle.pool_loop(Stake{}, n,"),
+        ("settle-ignores-spork-cap", "post-spork Settle ignores max_ep_per_call cap", "rewards.bend",
+         "  Bool.pick(Nat, spork_dp, Nat.min(due, max_ep), due)",
+         "  due"),
+        ("pillar-ratchet-stuck", "settling a Pillar epoch does not advance pillar_ep", "rewards.bend",
+         "Settle.pillar_loop(np, 1n+ep, es, snaps, fb_dels, fb_znn, spork_terms, terms, bb, db, pdeps1,",
+         "Settle.pillar_loop(np, ep, es, snaps, fb_dels, fb_znn, spork_terms, terms, bb, db, pdeps1,"),
+        ("revoke-by-anyone", "any account can revoke another owner's entity", "rewards.bend",
+         "      +ok = Bool.and(Nat.is_eq(caller, owner), active)\n      Ent.pick(Nat.is_eq(id, want), Ent.here(ok, Entity{id, role, owner, False{}, Some{cur_epoch},",
+         "      +ok = active\n      Ent.pick(Nat.is_eq(id, want), Ent.here(ok, Entity{id, role, owner, False{}, Some{cur_epoch},"),
+        ("revoke-twice-allowed", "an already-revoked entity can be revoked again", "rewards.bend",
+         "      +ok = Bool.and(Nat.is_eq(caller, owner), active)\n      Ent.pick(Nat.is_eq(id, want), Ent.here(ok, Entity{id, role, owner, False{}, Some{cur_epoch},",
+         "      +ok = Nat.is_eq(caller, owner)\n      Ent.pick(Nat.is_eq(id, want), Ent.here(ok, Entity{id, role, owner, False{}, Some{cur_epoch},"),
+        ("revoke-keeps-active", "revoking an entity leaves its active flag True", "rewards.bend",
+         "Ent.here(ok, Entity{id, role, owner, False{}, Some{cur_epoch},",
+         "Ent.here(ok, Entity{id, role, owner, True{}, Some{cur_epoch},"),
+        ("settle-uses-live-dels", "SettlePillar uses live delegations instead of the closed epoch snapshot", "rewards.bend",
+         "      +snap = Snaps.get(ep, snaps, fb_dels, fb_znn)",
+         "      +snap = {EpochSnap{ep, fb_dels, fb_znn} : EpochSnap}"),
+        ("terms-spork-ignored", "Terms.resolve ignores EpochRewardTermsSpork and always uses live pillar percentages", "rewards.bend",
+         "    case True{}:\n      Terms.unwrap(Terms.scan(ts, want, ep, NoBest{}), live_gb, live_gd)",
+         "    case True{}:\n      SplitPct{live_gb, live_gd}"),
+        ("terms-schedule-immediate", "UpdatePillar schedules new reward terms at cur_epoch instead of cur_epoch + 1", "rewards.bend",
+         "      Terms.upsert(ts1, id, 1n+ce, new_gb, new_gd)",
+         "      Terms.upsert(ts1, id, ce, new_gb, new_gd)"),
+        ("pillar-ignores-produced-ratio", "Pillar DelegationReward ignores the produced/expected momentum factor", "rewards.bend",
+         "      Nat.div(Nat.div(Nat.mul(Nat.mul(budget, produced), w), 1n+ep), 1n+wp)",
+         "      Nat.div(Nat.mul(budget, w), 1n+wp)"),
+    ],
+}
+
+
+def check_catalog():
+    """A mutant is found by its name, and its line in the log is its name
+    and description: so names are unique within a rule, and both are plain."""
+    for rule, mutants in MUTANTS.items():
+        seen = set()
+        for name, what, *_ in mutants:
+            if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name) or len(name) > 60:
+                sys.exit("mutant %s/%r: a name is lower-case words joined by '-', at most 60 characters" % (rule, name))
+            if name in seen:
+                sys.exit("mutant %s/%s: the name is used twice in this rule" % (rule, name))
+            seen.add(name)
+            if not re.fullmatch(r"[ -~]+", what):
+                sys.exit("mutant %s/%s: its description must be one line of plain ASCII" % (rule, name))
+
+
+def plain(b):
+    """Bytes from a tool's output, made safe to print on one line."""
+    return "".join(chr(c) if 32 <= c < 127 else "?" for c in b)[:300]
+
+
+def read(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def answers(data, name):
+    """The records of a witness run that answer for a mutant: the lines that
+    begin with its name and a space. Compared as bytes, whole."""
+    if data is None:
+        return []
+    key = name.encode() + b" "
+    return [r for r in data.split(b"\n") if r.startswith(key)]
+
+
+def judge(rule, name, d):
+    """One line for mutants.log. run.sh leaves in d:
+         mode       witnessed | unnamed | proofs-only
+         model.txt  the witnesses on the unchanged model (witnessed only),
+                    and model.ok if that run ended well
+         applied    present if the mutant went into the copy
+         proofs.txt the proof check of the copy
+         witness.txt, witness.ok   the witnesses on the copy
+    Returns (caught, line)."""
+    what = dict((n, w) for n, w, *_ in MUTANTS[rule])[name]
+    head = "%s/%s: %s" % (rule, name, what)
+    mode = (read(os.path.join(d, "mode")) or b"").strip().decode("ascii", "replace")
+    if mode not in ("witnessed", "unnamed", "proofs-only"):
+        return False, "MISSED   %s; run.sh did not say how to judge this rule" % head
+    if not os.path.exists(os.path.join(d, "applied")):
+        return False, "MISSED   %s; the mutant could not be put into the model (see mutants-detail.log)" % head
+    proofs = read(os.path.join(d, "proofs.txt")) or b""
+    records = proofs.split(b"\n")
+    if not any(r.startswith(b"SOME PROOFS FAIL") for r in records):
+        return False, "MISSED   %s" % head
+    where = plain(next((r[len(b"Location: "):] for r in records if r.startswith(b"Location: ")), b"?"))
+    if mode == "unnamed":
+        return False, "MISSED   %s; the rule has a witness.bend but is not named in WITNESSED in run.sh" % head
+    if mode == "proofs-only":
+        return True, "caught   %s; first proof to break: %s (this rule is not named in WITNESSED)" % (head, where)
+    if not os.path.exists(os.path.join(d, "model.ok")):
+        return False, "MISSED   %s; witness.bend is missing or did not run on the model" % head
+    on_model = answers(read(os.path.join(d, "model.txt")), name)
+    if on_model != [name.encode() + b" True"]:
+        return False, "MISSED   %s; on the model its witness must answer once, exactly True; %d answers found (see mutants-detail.log)" % (head, len(on_model))
+    if not os.path.exists(os.path.join(d, "witness.ok")):
+        return False, "MISSED   %s; with the mutant its witness did not run" % head
+    got = answers(read(os.path.join(d, "witness.txt")), name)
+    if got == [name.encode() + b" False"]:
+        return True, "caught   %s; a law is false at its witness; first proof to break: %s" % (head, where)
+    if got == [name.encode() + b" True"]:
+        return False, "MISSED   %s; the proofs break at %s, but its witness still holds, so no law is shown false" % (head, where)
+    return False, "MISSED   %s; with the mutant its witness must answer once, exactly True or False; %d answers found (see mutants-detail.log)" % (head, len(got))
+
+
+def main():
+    check_catalog()
+    if len(sys.argv) == 5 and sys.argv[1] == "--judge":
+        rule, name, d = sys.argv[2], sys.argv[3], sys.argv[4]
+        if name not in [n for n, *_ in MUTANTS.get(rule, [])]:
+            print("MISSED   %s/%s: no such mutant" % (plain(rule.encode()), plain(name.encode())))
+            return 1
+        caught, line = judge(rule, name, d)
+        print(plain(line.encode()))
+        return 0 if caught else 1
+    if len(sys.argv) == 3 and sys.argv[1] == "--list":
+        rule = os.path.basename(os.path.normpath(sys.argv[2]))
+        for name, what, *_ in MUTANTS.get(rule, []):
+            print("%s\t%s" % (name, what))
+        return 0
+    if len(sys.argv) == 5 and sys.argv[1] == "--apply":
+        rule, want, copy = sys.argv[2], sys.argv[3], sys.argv[4]
+        for name, _, fname, old, new in MUTANTS.get(rule, []):
+            if name != want:
+                continue
+            path = os.path.join(copy, rule, fname)
+            with open(path) as f:
+                text = f.read()
+            if text.count(old) != 1:
+                sys.exit("mutant %s/%s: its text occurs %d times in %s, want 1" % (rule, name, text.count(old), fname))
+            with open(path, "w") as f:
+                f.write(text.replace(old, new))
+            return 0
+        sys.exit("no mutant named %s in rule %s" % (want, rule))
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

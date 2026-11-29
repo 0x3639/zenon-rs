@@ -1,0 +1,17 @@
+[package]
+name = "zenon-pillar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zenon-abi.workspace = true
+zenon-chain.workspace = true
+zenon-common.workspace = true
+zenon-consensus.workspace = true
+zenon-nom.workspace = true
+zenon-pow.workspace = true
+zenon-protocol.workspace = true
+zenon-vm.workspace = true
+zenon-wallet.workspace = true

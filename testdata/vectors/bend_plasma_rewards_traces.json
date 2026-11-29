@@ -1,0 +1,336 @@
+{
+  "meta": {
+    "generator": "tools/go-oracle",
+    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_branch": "dev",
+    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "domain": "bend_plasma_rewards_traces"
+  },
+  "bend_version_note": "Verified line-for-line against Bend 2.0.40 (test/bend/{plasma,rewards}/trace.bend) and go-zenon/dev (zenon/mock), with all 8 plasma/rewards faulted_node_line outputs observed via real `go run -overlay` execution against the read-only go-zenon/dev snapshot",
+  "plasma_scenarios": [
+    {
+      "rule": "plasma",
+      "name": "zero-plasma",
+      "fault_hook": "plasma-zero-accepted",
+      "description": "Refuses zero-plasma \u0026 unbacked-fusion sends, accepts after 10 QSR fusion, enforces uncommitted used plasma until Tick releases it.",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[900000n, 0n, 0n], [20000n, 0n, 0n], [0n, 0n, 0n], Nil{}, Nil{}, 1n, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 10000n, 20n, 2n, 4n, 4000n, 1000n, 1000n, 10n, 20n, 0n, 6n}}",
+      "bend_actions": [
+        "P.Submit{1n, 20n, 0n, 0n, 0n}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Fuse{0n, 1n, 20n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}"
+      ],
+      "node_line": "RRAARA 899980 0 0 fused 20000 20 0 used 0 0 0 fusions 1 pending 0 h 5 spork 0 prices 1000 1000",
+      "model_line": "RRAARA 899980 0 0 fused 20000 20 0 used 0 0 0 fusions 1 pending 0 h 5 spork 0 prices 1000 1000",
+      "matched": true,
+      "direct_checks": [],
+      "faulted_node_line": "ARAARA 899980 0 0 fused 20000 20 0 used 0 0 0 fusions 1 pending 0 h 5 spork 0 prices 1000 1000",
+      "fault_overlay_target": "vm/vm.go: Bypass block.TotalPlasma \u003c block.BasePlasma check in vm.enoughPlasma"
+    },
+    {
+      "rule": "plasma",
+      "name": "cancel-refuse-no-amplification",
+      "fault_hook": "plasma-cancel-keeps-fused",
+      "description": "Enforces Fuse min (10 QSR) \u0026 unit (1 QSR), early \u0026 non-owner CancelFuse refusals, owner cancel debiting beneficiary fused plasma to 0, repeat cancel refusal, and post-cancel Submit refusal.",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[900000n, 0n, 0n], [20000n, 0n, 0n], [0n, 0n, 0n], Nil{}, Nil{}, 1n, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 10000n, 20n, 2n, 4n, 4000n, 1000n, 1000n, 10n, 20n, 0n, 6n}}",
+      "bend_actions": [
+        "P.Fuse{0n, 1n, 18n}",
+        "P.Fuse{0n, 1n, 21n}",
+        "P.Tick{}",
+        "P.Fuse{0n, 1n, 100n}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.CancelFuse{0n, 0n}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.CancelFuse{1n, 0n}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.CancelFuse{0n, 0n}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.CancelFuse{0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}"
+      ],
+      "node_line": "RRARRARR 900000 0 0 fused 20000 0 0 used 0 0 0 fusions 0 pending 0 h 13 spork 0 prices 1000 1000",
+      "model_line": "RRARRARR 900000 0 0 fused 20000 0 0 used 0 0 0 fusions 0 pending 0 h 13 spork 0 prices 1000 1000",
+      "matched": true,
+      "direct_checks": [
+        "step 6: beneficiary fused plasma after cancel = [20000 0 0]"
+      ],
+      "faulted_node_line": "RRARRARA 900000 0 0 fused 20000 100 0 used 0 20 0 fusions 0 pending 1 h 13 spork 0 prices 1000 1000",
+      "faulted_direct_checks": [
+        "step 6: beneficiary fused plasma after cancel = [20000 100 0]"
+      ],
+      "fault_overlay_target": "vm/embedded/implementation/plasma.go: Skip debiting/saving beneficiary FusedAmount in CancelFuseMethod.ReceiveBlock"
+    },
+    {
+      "rule": "plasma",
+      "name": "post-spork-pow-cap",
+      "fault_hook": "plasma-post-spork-no-pow-cap",
+      "description": "Tests unauthorized spork refusal, PR #346 strict pool cap vs pre-spork legacy 2^63 replay, spork activation + 6-momentum delay, post-spork 2^63 \u0026 MaxDifficulty rejection, bad vs valid nonce, and duplicate activation refusal.",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[899980n, 0n, 0n], [20000n, 0n, 20n], [0n, 0n, 0n], Nil{}, Nil{}, 3n, 0n, P.Spork{False{}, 0n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 10000n, 20n, 2n, 4n, 4000n, 1000n, 1000n, 10n, 20n, 0n, 6n}}",
+      "bend_actions": [
+        "P.ActivateSpork{1n}",
+        "P.Submit{1n, 20n, 0n, Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), Nat.add(Nat.mul(5718n, 1000000000n), 573561159n)}",
+        "P.Confirm{2n, 20n, 0n, Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), Nat.add(Nat.mul(4675n, 1000000000n), 857835412n)}",
+        "P.Tick{}",
+        "P.ActivateSpork{0n}",
+        "P.Tick{}",
+        "P.Confirm{2n, 20n, 0n, Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), Nat.add(Nat.mul(4675n, 1000000000n), 857835412n)}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Tick{}",
+        "P.Confirm{2n, 20n, 0n, Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), Nat.add(Nat.mul(4675n, 1000000000n), 857835412n)}",
+        "P.Confirm{2n, 20n, 0n, 200000001n, Nat.add(Nat.mul(4675n, 1000000000n), 857835412n)}",
+        "P.Confirm{2n, 20n, 18n, 2n, Nat.add(Nat.mul(4675n, 1000000000n), 857835412n)}",
+        "P.Confirm{2n, 20n, 18n, 2n, Nat.add(Nat.mul(11712n, 1000000000n), 217109111n)}",
+        "P.Tick{}",
+        "P.ActivateSpork{0n}",
+        "P.Tick{}"
+      ],
+      "node_line": "RRAAARRRAR 899980 0 0 fused 20000 0 20 used 0 0 0 fusions 0 pending 0 h 13 spork 1 prices 1000 1000",
+      "model_line": "RRAAARRRAR 899980 0 0 fused 20000 0 20 used 0 0 0 fusions 0 pending 0 h 13 spork 1 prices 1000 1000",
+      "matched": true,
+      "direct_checks": [],
+      "faulted_node_line": "RAAAAARRAR 899980 0 0 fused 20000 0 20 used 0 0 0 fusions 0 pending 0 h 13 spork 1 prices 1000 1000",
+      "fault_overlay_target": "verifier/account_block.go: Drop strictPoW and post-DynamicPlasmaSpork MaxDifficultyForAccountBlock cap in verifier/account_block.go"
+    },
+    {
+      "rule": "plasma",
+      "name": "dp-multiplier",
+      "fault_hook": "plasma-dp-price-skipped",
+      "description": "Ramps Dynamic Plasma fusion_price via SetVariables (1000-\u003e1500-\u003e2250), proves H2 pool admission keeping used[1]=20 \u0026 pending=1 across Tick when underpriced (2250-\u003e1125), rejects underpriced Confirm via real verifier.Momentum, and confirms 2x block releasing used[2] while ramping price (1125-\u003e1687).",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[899800n, 0n, 0n], [20000n, 100n, 100n], [0n, 0n, 0n], Nil{}, Nil{}, 14n, 0n, P.Spork{True{}, 9n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 200000000n, 20n, 2n, 4n, 200n, 10n, 10n, 50n, 1n, 0n, 6n}}",
+      "bend_actions": [
+        "P.Submit{2n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{2n, 20n, 40n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Confirm{2n, 20n, 20n, 0n, 0n}",
+        "P.Submit{2n, 20n, 40n, 0n, 0n}",
+        "P.Tick{}"
+      ],
+      "node_line": "AAARA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
+      "model_line": "AAARA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
+      "matched": true,
+      "direct_checks": [],
+      "faulted_node_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 20 0 fusions 0 pending 1 h 18 spork 1 prices 1687 1000",
+      "fault_overlay_target": "verifier/momentum.go: Skip plasma.ValidPrice(\u0026priced) check in verifier/momentum.go"
+    },
+    {
+      "rule": "plasma",
+      "name": "same-account-skip",
+      "fault_hook": "",
+      "description": "Blocker 2(a): Under elevated fusion_price=2250, User6 submits an underpriced 1x block followed by a well-priced 3x block from the same account while User7 submits a well-priced 3x block; Tick skips BOTH User6 blocks (no height gap, used[1]=80, pending=2) and confirms User7 (used[2]=0, fp=3375).",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[899800n, 0n, 0n], [20000n, 100n, 100n], [0n, 0n, 0n], Nil{}, Nil{}, 14n, 0n, P.Spork{True{}, 9n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 200000000n, 20n, 2n, 4n, 200n, 10n, 10n, 50n, 1n, 0n, 6n}}",
+      "bend_actions": [
+        "P.Submit{2n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{2n, 20n, 40n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Submit{1n, 20n, 60n, 0n, 0n}",
+        "P.Submit{2n, 20n, 60n, 0n, 0n}",
+        "P.Tick{}"
+      ],
+      "node_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 80 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
+      "model_line": "AAAAA 899800 0 0 fused 20000 100 100 used 0 80 0 fusions 0 pending 2 h 17 spork 1 prices 3375 1000",
+      "matched": true,
+      "direct_checks": []
+    },
+    {
+      "rule": "plasma",
+      "name": "confirm-then-tick",
+      "fault_hook": "",
+      "description": "Blocker 2(b): Accepted post-spork Confirm validated via real verifier.Momentum followed immediately by Tick at both fp=1000 and fp=1500, proving stateless Confirm never mutates pending, used, or Tick's momentum pricing (fp decays 1500-\u003e1000).",
+      "scaling": {
+        "diff_scale": 1575000,
+        "plasma_scale": 1050,
+        "qsr_to_model": "qsr * 2 / 1e8"
+      },
+      "bend_initial_state": "P.State{[899800n, 0n, 0n], [20000n, 100n, 100n], [0n, 0n, 0n], Nil{}, Nil{}, 14n, 0n, P.Spork{True{}, 9n}, P.Prices{1000n, 1000n, 1000n}, 0n, 0n, P.Params{Nat.add(Nat.mul(11712n, 1000000000n), 218459498n), Nat.add(Nat.mul(5856n, 1000000000n), 109229749n), 200000000n, 1n, 90n, 10000n, 200000000n, 200000000n, 20n, 2n, 4n, 200n, 10n, 10n, 50n, 1n, 0n, 6n}}",
+      "bend_actions": [
+        "P.Confirm{2n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Submit{1n, 20n, 20n, 0n, 0n}",
+        "P.Tick{}",
+        "P.Confirm{2n, 20n, 40n, 0n, 0n}",
+        "P.Tick{}"
+      ],
+      "node_line": "AAA 899800 0 0 fused 20000 100 100 used 0 0 0 fusions 0 pending 0 h 17 spork 1 prices 1000 1000",
+      "model_line": "AAA 899800 0 0 fused 20000 100 100 used 0 0 0 fusions 0 pending 0 h 17 spork 1 prices 1000 1000",
+      "matched": true,
+      "direct_checks": []
+    }
+  ],
+  "rewards_scenarios": [
+    {
+      "rule": "rewards",
+      "name": "delegation-conservation",
+      "fault_hook": "rewards-undelegate-keeps-del",
+      "description": "Closes epoch 0, undelegates User1 (testing repeat Undelegate refusal), settles epoch 0 via H1.2 snapshot with M3.3 119/120 scaling paying User1 even after undelegation, then re-delegates to Pillar2 and refuses unknown pillar.",
+      "scaling": {
+        "reward_unit": 1,
+        "znn_unit": 50000000000
+      },
+      "bend_initial_state": "R.State{[2n, 2n, 2n, 24n, 16n, 2n, 1n, 1n], [R.Delegation{0n, 0n}, R.Delegation{1n, 1n}, R.Delegation{2n, 2n}, R.Delegation{3n, 0n}, R.Delegation{4n, 0n}, R.Delegation{5n, 1n}, R.Delegation{6n, 2n}, R.Delegation{7n, 2n}], Nil{}, [R.Entity{0n, R.Pillar{}, 0n, True{}, None{}, True{}, 119n, 120n, 0n, 0n, 0n, 100n}, R.Entity{1n, R.Pillar{}, 1n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{2n, R.Pillar{}, 2n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}], Nil{}, 0n, 0n, 0n, 0n, R.Deposits{Nil{}, Nil{}, Nil{}}, Nil{}, 0n, False{}, False{}, 50n}",
+      "bend_actions": [
+        "R.AdvanceEpoch{}",
+        "R.Undelegate{3n}",
+        "R.Undelegate{3n}",
+        "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 916666547n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
+        "R.Delegate{3n, 1n}",
+        "R.Delegate{3n, 99n}"
+      ],
+      "node_line": "AARAAR 2 2 2 24 16 2 1 1 del 50 epochs 1 1 0 0 pdeps 10487866627 10575999960 10575999960 6854400000 4569600000 576000000 288000000 288000000 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "model_line": "AARAAR 2 2 2 24 16 2 1 1 del 50 epochs 1 1 0 0 pdeps 10487866627 10575999960 10575999960 6854400000 4569600000 576000000 288000000 288000000 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "matched": true,
+      "direct_checks": [],
+      "faulted_node_line": "AAAAAR 2 2 2 24 16 2 1 1 del 50 epochs 1 1 0 0 pdeps 10487866627 10575999960 10575999960 6854400000 4569600000 576000000 288000000 288000000 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "fault_overlay_target": "vm/embedded/implementation/pillars.go: Skip delegation.Delete(context.Storage()) in UndelegateMethod.ReceiveBlock"
+    },
+    {
+      "rule": "rewards",
+      "name": "double-claim",
+      "fault_hook": "rewards-double-claim",
+      "description": "Tests empty Collect refusal (without calling CollectReward in setup), settles Pillar \u0026 Stake for epoch 1, verifies H1.3 per-contract deposit isolation on Pillar Collect, and rejects repeat Collect on both Pillar and Stake.",
+      "scaling": {
+        "reward_unit": 1,
+        "znn_unit": 50000000000
+      },
+      "bend_initial_state": "R.State{[2n, 2n, 2n, 23n, 16n, 2n, 1n, 1n, 32n], [R.Delegation{0n, 0n}, R.Delegation{1n, 1n}, R.Delegation{2n, 2n}, R.Delegation{3n, 0n}, R.Delegation{4n, 0n}, R.Delegation{5n, 1n}, R.Delegation{6n, 2n}, R.Delegation{7n, 2n}], Nil{}, [R.Entity{0n, R.Pillar{}, 0n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{1n, R.Pillar{}, 1n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{2n, R.Pillar{}, 2n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{3n, R.Stake{}, 3n, True{}, None{}, True{}, 1n, 0n, 0n, 0n, 0n, 0n}], Nil{}, 1n, 1n, 1n, 1n, R.Deposits{[Nat.add(Nat.mul(10n, 1000000000n), 497547982n), Nat.add(Nat.mul(10n, 1000000000n), 585762671n), Nat.add(Nat.mul(10n, 1000000000n), 585762671n), Nat.add(Nat.mul(6n, 1000000000n), 728542372n), Nat.add(Nat.mul(4n, 1000000000n), 647050847n), 585762711n, 292881355n, 292881355n, 0n], Nil{}, [0n, 0n, 0n, Nat.mul(1000n, 1000000000n), 0n, 0n, 0n, 0n, 0n]}, Nil{}, 0n, False{}, False{}, 50n}",
+      "bend_actions": [
+        "R.Collect{R.Pillar{}, 8n}",
+        "R.AdvanceEpoch{}",
+        "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 999999880n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
+        "R.SettleStake{Nat.mul(1000n, 1000000000n)}",
+        "R.Collect{R.Pillar{}, 3n}",
+        "R.Collect{R.Pillar{}, 3n}",
+        "R.Collect{R.Stake{}, 3n}",
+        "R.Collect{R.Stake{}, 3n}"
+      ],
+      "node_line": "RAAAARAR 2 2 2 23 16 2 1 1 32 del 49 epochs 2 2 1 2 pdeps 21085303044 21173517733 21173517733 0 9349091663 1173517813 586758906 586758906 0 sdeps 0 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 0 payouts 0 0 0 2013487726045 0 0 0 0 0",
+      "model_line": "RAAAARAR 2 2 2 23 16 2 1 1 32 del 49 epochs 2 2 1 2 pdeps 21085303044 21173517733 21173517733 0 9349091663 1173517813 586758906 586758906 0 sdeps 0 0 0 0 0 0 0 0 0 stdeps 0 0 0 0 0 0 0 0 0 payouts 0 0 0 2013487726045 0 0 0 0 0",
+      "matched": true,
+      "direct_checks": [
+        "step 4: Stake deposit preserved at 2000000000000 after Pillar Collect"
+      ],
+      "faulted_node_line": "RAAAAAAA 2 2 2 23 16 2 1 1 32 del 49 epochs 2 2 1 2 pdeps 21085303044 21173517733 21173517733 13487726045 9349091663 1173517813 586758906 586758906 0 sdeps 0 0 0 0 0 0 0 0 0 stdeps 0 0 0 2000000000000 0 0 0 0 0 payouts 0 0 0 4026975452090 0 0 0 0 0",
+      "faulted_direct_checks": [
+        "step 4: Stake deposit preserved at 2000000000000 after Pillar Collect"
+      ],
+      "fault_overlay_target": "vm/embedded/implementation/common.go: Skip deposit.Delete(context.Storage()) in CollectRewardMethod.ReceiveBlock"
+    },
+    {
+      "rule": "rewards",
+      "name": "revoked-gets-zero",
+      "fault_hook": "rewards-revoked-earns",
+      "description": "Tests Sentinel revocation (earns in rev_ep=1 with \u003e90% uptime, 0 in ep 2-3), M3.1 exact 90.0% (3240/3600s) Sentinel exclusion, unauthorized/repeat revoke \u0026 invalid \u003e100% UpdatePillar refusal, and M3.2 EpochRewardTermsSpork protecting unsettled ep 1 \u0026 in-progress ep 2 before applying new 0/0 split in ep 3.",
+      "scaling": {
+        "reward_unit": 1,
+        "znn_unit": 50000000000
+      },
+      "bend_initial_state": "R.State{[2n, 2n, 2n, 24n, 16n, 2n, 1n, 1n, 22n, 22n], [R.Delegation{0n, 0n}, R.Delegation{1n, 1n}, R.Delegation{2n, 2n}, R.Delegation{3n, 0n}, R.Delegation{4n, 0n}, R.Delegation{5n, 1n}, R.Delegation{6n, 2n}, R.Delegation{7n, 2n}], Nil{}, [R.Entity{0n, R.Pillar{}, 0n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{1n, R.Pillar{}, 1n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{2n, R.Pillar{}, 2n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{3n, R.Sentinel{}, 8n, True{}, None{}, True{}, 1n, 0n, 3480n, 3600n, 0n, 0n}, R.Entity{4n, R.Sentinel{}, 9n, True{}, None{}, True{}, 1n, 0n, 3240n, 3600n, 0n, 0n}], Nil{}, 1n, 1n, 1n, 1n, R.Deposits{[Nat.add(Nat.mul(10n, 1000000000n), 487866627n), Nat.add(Nat.mul(10n, 1000000000n), 575999960n), Nat.add(Nat.mul(10n, 1000000000n), 575999960n), Nat.add(Nat.mul(6n, 1000000000n), 854400000n), Nat.add(Nat.mul(4n, 1000000000n), 569600000n), 576000000n, 288000000n, 288000000n, 0n, 0n], Nil{}, Nil{}}, Nil{}, 0n, False{}, True{}, 50n}",
+      "bend_actions": [
+        "R.Revoke{3n, 3n}",
+        "R.Revoke{3n, 8n}",
+        "R.Revoke{3n, 8n}",
+        "R.AdvanceEpoch{}",
+        "R.Revoke{4n, 9n}",
+        "R.UpdatePillar{0n, 3n, 0n, 0n}",
+        "R.UpdatePillar{0n, 0n, 101n, 0n}",
+        "R.UpdatePillar{0n, 0n, 0n, 0n}",
+        "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 999999880n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
+        "R.SettleSentinel{Nat.add(Nat.mul(187n, 1000000000n), 200000000n)}",
+        "R.AdvanceEpoch{}",
+        "R.AdvanceEpoch{}",
+        "R.SettlePillar{Nat.add(Nat.mul(29n, 1000000000n), 999999880n), Nat.add(Nat.mul(14n, 1000000000n), 400000000n)}",
+        "R.SettleSentinel{Nat.add(Nat.mul(187n, 1000000000n), 200000000n)}"
+      ],
+      "node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 187200000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "model_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 187200000000 0 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "matched": true,
+      "direct_checks": [],
+      "faulted_node_line": "RARAARRAAAAAAA 2 2 2 24 16 2 1 1 22 22 del 50 epochs 4 4 4 1 pdeps 53735866507 42303999840 42303999840 20678400000 13785600000 2304000000 1152000000 1152000000 0 0 sdeps 0 0 0 0 0 0 0 0 374400000000 187200000000 stdeps 0 0 0 0 0 0 0 0 0 0 payouts 0 0 0 0 0 0 0 0 0 0",
+      "fault_overlay_target": "vm/embedded/implementation/sentinel.go: Ignore info.RevokeTimestamp in getWeightedSentinel so revoked sentinels keep earning"
+    },
+    {
+      "rule": "rewards",
+      "name": "epoch-ratchet",
+      "fault_hook": "rewards-epoch-resettled",
+      "description": "Starts cleanly at cur_epoch=0 (zero Update calls in setup), tests H1.1 no-op SettleStake when due==0 before and after settlement, and post-DynamicPlasmaSpork MaxRewardEpochsPerCall=2 cap draining 3 due epochs across two calls (2 then 1).",
+      "scaling": {
+        "max_ep_per_call": 2,
+        "reward_unit": 1,
+        "znn_unit": 50000000000
+      },
+      "bend_initial_state": "R.State{[2n, 2n, 2n, 23n, 16n, 2n, 1n, 1n], [R.Delegation{0n, 0n}, R.Delegation{1n, 1n}, R.Delegation{2n, 2n}, R.Delegation{3n, 0n}, R.Delegation{4n, 0n}, R.Delegation{5n, 1n}, R.Delegation{6n, 2n}, R.Delegation{7n, 2n}], Nil{}, [R.Entity{0n, R.Pillar{}, 0n, True{}, None{}, True{}, 119n, 120n, 0n, 0n, 0n, 100n}, R.Entity{1n, R.Pillar{}, 1n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{2n, R.Pillar{}, 2n, True{}, None{}, True{}, 120n, 120n, 0n, 0n, 0n, 100n}, R.Entity{3n, R.Stake{}, 3n, True{}, None{}, True{}, 1n, 0n, 0n, 0n, 0n, 0n}], Nil{}, 0n, 0n, 0n, 0n, R.Deposits{Nil{}, Nil{}, Nil{}}, Nil{}, 0n, True{}, False{}, 2n}",
+      "bend_actions": [
+        "R.SettleStake{Nat.mul(1000n, 1000000000n)}",
+        "R.AdvanceEpoch{}",
+        "R.AdvanceEpoch{}",
+        "R.AdvanceEpoch{}",
+        "R.SettleStake{Nat.mul(1000n, 1000000000n)}",
+        "R.SettleStake{Nat.mul(1000n, 1000000000n)}",
+        "R.SettleStake{Nat.mul(1000n, 1000000000n)}"
+      ],
+      "node_line": "AAAAAAA 2 2 2 23 16 2 1 1 del 49 epochs 3 0 0 3 pdeps 0 0 0 0 0 0 0 0 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 3000000000000 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "model_line": "AAAAAAA 2 2 2 23 16 2 1 1 del 49 epochs 3 0 0 3 pdeps 0 0 0 0 0 0 0 0 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 3000000000000 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "matched": true,
+      "direct_checks": [
+        "step 0: stake_ep after due==0 settle = 0",
+        "step 4: stake_ep after capped settle (cap=2) = 2",
+        "step 5: stake_ep after draining remaining epoch = 3",
+        "step 6: stake_ep after repeat due==0 settle = 3"
+      ],
+      "faulted_node_line": "AAAAAAA 2 2 2 23 16 2 1 1 del 49 epochs 3 0 0 8 pdeps 0 0 0 0 0 0 0 0 sdeps 0 0 0 0 0 0 0 0 stdeps 0 0 0 8000000000000 0 0 0 0 payouts 0 0 0 0 0 0 0 0",
+      "faulted_direct_checks": [
+        "step 0: stake_ep after due==0 settle = 2",
+        "step 4: stake_ep after capped settle (cap=2) = 4",
+        "step 5: stake_ep after draining remaining epoch = 6",
+        "step 6: stake_ep after repeat due==0 settle = 8"
+      ],
+      "fault_overlay_target": "vm/embedded/implementation/common.go: Bypass ErrEpochUpdateTooRecent in CanPerformEpochUpdate"
+    }
+  ]
+}

@@ -1,0 +1,2253 @@
+{
+  "meta": {
+    "generator": "tools/go-oracle",
+    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_branch": "dev",
+    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "domain": "consensus"
+  },
+  "go_math_rand_perms": [
+    {
+      "seed": 0,
+      "n": 1,
+      "perm": [
+        0
+      ]
+    },
+    {
+      "seed": 0,
+      "n": 5,
+      "perm": [
+        4,
+        2,
+        3,
+        0,
+        1
+      ]
+    },
+    {
+      "seed": 1,
+      "n": 3,
+      "perm": [
+        0,
+        1,
+        2
+      ]
+    },
+    {
+      "seed": 1,
+      "n": 5,
+      "perm": [
+        0,
+        4,
+        2,
+        3,
+        1
+      ]
+    },
+    {
+      "seed": 2,
+      "n": 3,
+      "perm": [
+        2,
+        0,
+        1
+      ]
+    },
+    {
+      "seed": 2,
+      "n": 5,
+      "perm": [
+        3,
+        0,
+        1,
+        2,
+        4
+      ]
+    },
+    {
+      "seed": 42,
+      "n": 15,
+      "perm": [
+        12,
+        5,
+        14,
+        9,
+        13,
+        1,
+        6,
+        0,
+        10,
+        4,
+        3,
+        11,
+        7,
+        2,
+        8
+      ]
+    },
+    {
+      "seed": 42,
+      "n": 30,
+      "perm": [
+        12,
+        5,
+        14,
+        23,
+        19,
+        17,
+        6,
+        16,
+        10,
+        4,
+        3,
+        11,
+        18,
+        22,
+        26,
+        2,
+        0,
+        1,
+        21,
+        24,
+        13,
+        7,
+        15,
+        27,
+        20,
+        25,
+        28,
+        9,
+        8,
+        29
+      ]
+    },
+    {
+      "seed": 43,
+      "n": 35,
+      "perm": [
+        25,
+        4,
+        17,
+        31,
+        34,
+        16,
+        12,
+        33,
+        22,
+        10,
+        2,
+        32,
+        0,
+        7,
+        19,
+        3,
+        9,
+        11,
+        15,
+        6,
+        26,
+        24,
+        29,
+        20,
+        28,
+        13,
+        18,
+        23,
+        21,
+        8,
+        14,
+        27,
+        5,
+        30,
+        1
+      ]
+    },
+    {
+      "seed": 100,
+      "n": 10,
+      "perm": [
+        6,
+        9,
+        5,
+        8,
+        0,
+        4,
+        3,
+        2,
+        1,
+        7
+      ]
+    },
+    {
+      "seed": 999999,
+      "n": 30,
+      "perm": [
+        18,
+        22,
+        28,
+        16,
+        24,
+        8,
+        25,
+        27,
+        2,
+        20,
+        12,
+        9,
+        0,
+        3,
+        14,
+        13,
+        10,
+        26,
+        17,
+        21,
+        7,
+        23,
+        5,
+        19,
+        15,
+        4,
+        29,
+        1,
+        11,
+        6
+      ]
+    },
+    {
+      "seed": 1000000,
+      "n": 35,
+      "perm": [
+        4,
+        16,
+        7,
+        1,
+        21,
+        15,
+        0,
+        24,
+        26,
+        29,
+        22,
+        32,
+        11,
+        2,
+        6,
+        28,
+        27,
+        19,
+        10,
+        13,
+        18,
+        23,
+        3,
+        12,
+        31,
+        5,
+        17,
+        14,
+        33,
+        8,
+        20,
+        30,
+        9,
+        25,
+        34
+      ]
+    }
+  ],
+  "election_schedules": [
+    {
+      "name": "empty_delegations_small",
+      "description": "Empty active pillar set returns ErrNoActivePillars",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 1,
+      "proof_hash": "ec587bdaf27117890984247ee12166a85be8f742db2a3314f5233b24bc1c1edc",
+      "delegations": [],
+      "error": "no active pillars to select producers from",
+      "producers": []
+    },
+    {
+      "name": "empty_delegations_alphanet",
+      "description": "Alphanet 30/15 with empty delegations returns ErrNoActivePillars",
+      "node_count": 30,
+      "rand_count": 15,
+      "proof_height": 42,
+      "proof_hash": "42bc4bfca0039120d6a099dda68369b0ede0338a656063341bce63fba3b8b457",
+      "delegations": [],
+      "error": "no active pillars to select producers from",
+      "producers": []
+    },
+    {
+      "name": "small_1_pillar_h0",
+      "description": "1 pillar \u003c NodeCount=5: fills all 5 slots with pillar_00",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 0,
+      "proof_hash": "f088f55bfd2598f383f15c12c694f5cfbc1ea3a3909238f593ed8609294e11de",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        }
+      ]
+    },
+    {
+      "name": "small_2_pillars_h1",
+      "description": "2 pillars \u003c NodeCount=5: wrap-fill via Perm(2) then shuffle",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 1,
+      "proof_hash": "99956b8a6258b5d57cda9fecf69c99175417e51311656b30c6611724657c18a0",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        }
+      ]
+    },
+    {
+      "name": "small_3_pillars_h1",
+      "description": "3 pillars \u003c NodeCount=5 at height 1",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 1,
+      "proof_hash": "dbdffdaf0b52d738a89160e499bee96dd05849999990b2c34866a415adca0284",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        }
+      ]
+    },
+    {
+      "name": "small_3_pillars_h2",
+      "description": "3 pillars \u003c NodeCount=5 at height 2 (different seed)",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 2,
+      "proof_hash": "82e7bdc136f581f9da051ee435763e47f921c34901f347229366376e78c9e6a8",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        }
+      ]
+    },
+    {
+      "name": "small_5_pillars_h100",
+      "description": "5 pillars == NodeCount=5: top 3 + random 2 from remainder, then shuffle",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 100,
+      "proof_hash": "2a7476fd1da6a06571cd1653783317d519fea4401d5465eb1d6e0bb472467c30",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        }
+      ]
+    },
+    {
+      "name": "small_6_pillars_h100",
+      "description": "6 pillars \u003e NodeCount=5: top 5 split into 3 kept + (2+1) groupB for 2 random draws",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 100,
+      "proof_hash": "ad24fe793a31abfacc3d375d67b2e247bc66dbf46fc171f74f72bf14912841bb",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        }
+      ]
+    },
+    {
+      "name": "small_10_pillars_h999999",
+      "description": "10 pillars \u003e NodeCount=5 at high height 999999",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 999999,
+      "proof_hash": "0cb8532fba4a784622df34c0ee10f131434503531d26b31644e350f0b82a1d3f",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        }
+      ]
+    },
+    {
+      "name": "small_tied_weights_unsorted_h7",
+      "description": "Unsorted delegations with tied weights (5000 \u0026 1000) verify descending-weight, ascending-name tiebreak",
+      "node_count": 5,
+      "rand_count": 2,
+      "proof_height": 7,
+      "proof_hash": "63d91eaa1c1543cbeb4d99b4e9c78375266005e204817d366fed8e4737578ed7",
+      "delegations": [
+        {
+          "name": "zeta",
+          "producing": "z1n4t6urv5x7v7s4lxxvf9d7zzn9u3r072qtjmhn",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "alpha",
+          "producing": "z1pj3hwwh272zc4nk98x6vj3lemchdfu65pkuwvu",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "mid_b",
+          "producing": "z1lp8cc27hzt47vrjvgnj34m938pzw9qkktt4lar",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "top_1",
+          "producing": "z184rpf49tp32cm9uxe0ggl5yl6jjvuld4r74236",
+          "weight_dec": "9000"
+        },
+        {
+          "name": "beta",
+          "producing": "z1pm4g6j6c62z4hctjcc9xydgsvq0u8wuhac9np6",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "low_z",
+          "producing": "z14lh3zpkrdqkctcdt94m396ukjrnd8tsfx2826v",
+          "weight_dec": "1000"
+        },
+        {
+          "name": "low_a",
+          "producing": "z1nmham23tukfdfucd62khh752qk7ltf6sgf24ap",
+          "weight_dec": "1000"
+        }
+      ],
+      "producers": [
+        {
+          "name": "zeta",
+          "producing": "z1n4t6urv5x7v7s4lxxvf9d7zzn9u3r072qtjmhn",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "beta",
+          "producing": "z1pm4g6j6c62z4hctjcc9xydgsvq0u8wuhac9np6",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "low_a",
+          "producing": "z1nmham23tukfdfucd62khh752qk7ltf6sgf24ap",
+          "weight_dec": "1000"
+        },
+        {
+          "name": "alpha",
+          "producing": "z1pj3hwwh272zc4nk98x6vj3lemchdfu65pkuwvu",
+          "weight_dec": "5000"
+        },
+        {
+          "name": "top_1",
+          "producing": "z184rpf49tp32cm9uxe0ggl5yl6jjvuld4r74236",
+          "weight_dec": "9000"
+        }
+      ]
+    },
+    {
+      "name": "alphanet_3_pillars_h1",
+      "description": "Alphanet 30/15 with 3 pillars (mock genesis count) at height 1",
+      "node_count": 30,
+      "rand_count": 15,
+      "proof_height": 1,
+      "proof_hash": "576a5398ec47cb199bb9e3712cd364653ee26a33a26b895b2fcdfb4062049cc1",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        }
+      ]
+    },
+    {
+      "name": "alphanet_30_pillars_h42",
+      "description": "Alphanet 30/15 with exactly 30 pillars at height 42",
+      "node_count": 30,
+      "rand_count": 15,
+      "proof_height": 42,
+      "proof_hash": "915193ce8d07cd04d2f96723248e305afca4a4f92953cd275dd6cd3b9cd56cb9",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_10",
+          "producing": "z13x29s3hg05ws8x75e9549z4tukn5ejstzjuyfm",
+          "weight_dec": "9900"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_13",
+          "producing": "z1frtgnx360kep83prdwr4p9zsd4z9gsa6lwhlxt",
+          "weight_dec": "9870"
+        },
+        {
+          "name": "pillar_14",
+          "producing": "z1lf8047lw87mpfng5ug5hlw9ptf3gswf5cefper",
+          "weight_dec": "9860"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_19",
+          "producing": "z1ms75myy0rceytuyj09jekpwdl4e48qnc330xky",
+          "weight_dec": "9810"
+        },
+        {
+          "name": "pillar_20",
+          "producing": "z17gqrydmsvrulp4tuz7t7l86wzv4t0hmpay3f53",
+          "weight_dec": "9800"
+        },
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_25",
+          "producing": "z1wpvk77l4zk27n9jd4y4p7tj9um0yspwqpw948e",
+          "weight_dec": "9750"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        },
+        {
+          "name": "pillar_27",
+          "producing": "z166s3zwqtwxsjrt3k2f2xsnpyf8tp5v2ez4eeuz",
+          "weight_dec": "9730"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        },
+        {
+          "name": "pillar_27",
+          "producing": "z166s3zwqtwxsjrt3k2f2xsnpyf8tp5v2ez4eeuz",
+          "weight_dec": "9730"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_19",
+          "producing": "z1ms75myy0rceytuyj09jekpwdl4e48qnc330xky",
+          "weight_dec": "9810"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        },
+        {
+          "name": "pillar_13",
+          "producing": "z1frtgnx360kep83prdwr4p9zsd4z9gsa6lwhlxt",
+          "weight_dec": "9870"
+        },
+        {
+          "name": "pillar_14",
+          "producing": "z1lf8047lw87mpfng5ug5hlw9ptf3gswf5cefper",
+          "weight_dec": "9860"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_25",
+          "producing": "z1wpvk77l4zk27n9jd4y4p7tj9um0yspwqpw948e",
+          "weight_dec": "9750"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_20",
+          "producing": "z17gqrydmsvrulp4tuz7t7l86wzv4t0hmpay3f53",
+          "weight_dec": "9800"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_10",
+          "producing": "z13x29s3hg05ws8x75e9549z4tukn5ejstzjuyfm",
+          "weight_dec": "9900"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        }
+      ]
+    },
+    {
+      "name": "alphanet_31_pillars_h42",
+      "description": "Alphanet 30/15 with 31 pillars (1 spill-over into groupB) at height 42",
+      "node_count": 30,
+      "rand_count": 15,
+      "proof_height": 42,
+      "proof_hash": "0bb999c83ee9e2c40942127ecc982f3890510155219905df630e0f86a3c3e4b1",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_10",
+          "producing": "z13x29s3hg05ws8x75e9549z4tukn5ejstzjuyfm",
+          "weight_dec": "9900"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_13",
+          "producing": "z1frtgnx360kep83prdwr4p9zsd4z9gsa6lwhlxt",
+          "weight_dec": "9870"
+        },
+        {
+          "name": "pillar_14",
+          "producing": "z1lf8047lw87mpfng5ug5hlw9ptf3gswf5cefper",
+          "weight_dec": "9860"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_19",
+          "producing": "z1ms75myy0rceytuyj09jekpwdl4e48qnc330xky",
+          "weight_dec": "9810"
+        },
+        {
+          "name": "pillar_20",
+          "producing": "z17gqrydmsvrulp4tuz7t7l86wzv4t0hmpay3f53",
+          "weight_dec": "9800"
+        },
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_25",
+          "producing": "z1wpvk77l4zk27n9jd4y4p7tj9um0yspwqpw948e",
+          "weight_dec": "9750"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        },
+        {
+          "name": "pillar_27",
+          "producing": "z166s3zwqtwxsjrt3k2f2xsnpyf8tp5v2ez4eeuz",
+          "weight_dec": "9730"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        },
+        {
+          "name": "pillar_30",
+          "producing": "z16gtfnccs5ay3veethktahk56t07ymu4fqneqnw",
+          "weight_dec": "9700"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_25",
+          "producing": "z1wpvk77l4zk27n9jd4y4p7tj9um0yspwqpw948e",
+          "weight_dec": "9750"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_19",
+          "producing": "z1ms75myy0rceytuyj09jekpwdl4e48qnc330xky",
+          "weight_dec": "9810"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_14",
+          "producing": "z1lf8047lw87mpfng5ug5hlw9ptf3gswf5cefper",
+          "weight_dec": "9860"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_20",
+          "producing": "z17gqrydmsvrulp4tuz7t7l86wzv4t0hmpay3f53",
+          "weight_dec": "9800"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_30",
+          "producing": "z16gtfnccs5ay3veethktahk56t07ymu4fqneqnw",
+          "weight_dec": "9700"
+        },
+        {
+          "name": "pillar_27",
+          "producing": "z166s3zwqtwxsjrt3k2f2xsnpyf8tp5v2ez4eeuz",
+          "weight_dec": "9730"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_10",
+          "producing": "z13x29s3hg05ws8x75e9549z4tukn5ejstzjuyfm",
+          "weight_dec": "9900"
+        },
+        {
+          "name": "pillar_13",
+          "producing": "z1frtgnx360kep83prdwr4p9zsd4z9gsa6lwhlxt",
+          "weight_dec": "9870"
+        }
+      ]
+    },
+    {
+      "name": "alphanet_50_pillars_h1000000",
+      "description": "Alphanet 30/15 with 50 pillars at height 1,000,000",
+      "node_count": 30,
+      "rand_count": 15,
+      "proof_height": 1000000,
+      "proof_hash": "01c000e7e86f85e11ea135fc132a92c873c482d9516348533c9fa2bb27da266c",
+      "delegations": [
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_03",
+          "producing": "z1secrj0zc529gwuleaa83gkeh2zx3d2gh6393jc",
+          "weight_dec": "9970"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_05",
+          "producing": "z1wdg6kh4qhe5hk9c9wr53vv0c6ex2aarl5hg2tm",
+          "weight_dec": "9950"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_08",
+          "producing": "z10hvq4y2gkycg0vy8h539ldn2eckn8ree3cul7p",
+          "weight_dec": "9920"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_10",
+          "producing": "z13x29s3hg05ws8x75e9549z4tukn5ejstzjuyfm",
+          "weight_dec": "9900"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_13",
+          "producing": "z1frtgnx360kep83prdwr4p9zsd4z9gsa6lwhlxt",
+          "weight_dec": "9870"
+        },
+        {
+          "name": "pillar_14",
+          "producing": "z1lf8047lw87mpfng5ug5hlw9ptf3gswf5cefper",
+          "weight_dec": "9860"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_19",
+          "producing": "z1ms75myy0rceytuyj09jekpwdl4e48qnc330xky",
+          "weight_dec": "9810"
+        },
+        {
+          "name": "pillar_20",
+          "producing": "z17gqrydmsvrulp4tuz7t7l86wzv4t0hmpay3f53",
+          "weight_dec": "9800"
+        },
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_25",
+          "producing": "z1wpvk77l4zk27n9jd4y4p7tj9um0yspwqpw948e",
+          "weight_dec": "9750"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        },
+        {
+          "name": "pillar_27",
+          "producing": "z166s3zwqtwxsjrt3k2f2xsnpyf8tp5v2ez4eeuz",
+          "weight_dec": "9730"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        },
+        {
+          "name": "pillar_30",
+          "producing": "z16gtfnccs5ay3veethktahk56t07ymu4fqneqnw",
+          "weight_dec": "9700"
+        },
+        {
+          "name": "pillar_31",
+          "producing": "z1l9v04al9jtm66xzmtkj4r3wym5ys9ezehtnjtu",
+          "weight_dec": "9690"
+        },
+        {
+          "name": "pillar_32",
+          "producing": "z1sv9e8emx2w5m6dcvd6equ0svuf6zak4kx3v3jp",
+          "weight_dec": "9680"
+        },
+        {
+          "name": "pillar_33",
+          "producing": "z1cws7myfmceyhedgf8rudttmrvrhz5et6gvrxsk",
+          "weight_dec": "9670"
+        },
+        {
+          "name": "pillar_34",
+          "producing": "z1gkllrzjwj9cquyzy3ne7rtcuq0m6rp2sl26s8u",
+          "weight_dec": "9660"
+        },
+        {
+          "name": "pillar_35",
+          "producing": "z1n4dxkyyjle3fx4eh7m8nehgkxjhlfutxunveee",
+          "weight_dec": "9650"
+        },
+        {
+          "name": "pillar_36",
+          "producing": "z10parfcmy7fxh0vfv9kr5ycpz84m85swhfqy2hm",
+          "weight_dec": "9640"
+        },
+        {
+          "name": "pillar_37",
+          "producing": "z109ts0u7shd3mkp8437rk3y24h0q440t2wj4288",
+          "weight_dec": "9630"
+        },
+        {
+          "name": "pillar_38",
+          "producing": "z19cymwqa7v2xkqvdcqwxxx6xqvy6wed5a704pju",
+          "weight_dec": "9620"
+        },
+        {
+          "name": "pillar_39",
+          "producing": "z1uk9h37c7ry50e9nzmz4ysg7d69yr354nlayetz",
+          "weight_dec": "9610"
+        },
+        {
+          "name": "pillar_40",
+          "producing": "z15vzwllyapx2xq4a7xtcx36hne92rpsx0tea9ut",
+          "weight_dec": "9600"
+        },
+        {
+          "name": "pillar_41",
+          "producing": "z1lv495n06jvnv7aqr89y9y7tmt4vtku0je2mk3j",
+          "weight_dec": "9590"
+        },
+        {
+          "name": "pillar_42",
+          "producing": "z1zl4znd55up349c0p32qwansz2jx4g9g3crcwz2",
+          "weight_dec": "9580"
+        },
+        {
+          "name": "pillar_43",
+          "producing": "z1vdnh5u6k2whgyfpde4n7yfa5rtcxfhgp22lkzx",
+          "weight_dec": "9570"
+        },
+        {
+          "name": "pillar_44",
+          "producing": "z1vqrx0r9aypj5a6km9mzwa9hc9cvlmtgz9t97u8",
+          "weight_dec": "9560"
+        },
+        {
+          "name": "pillar_45",
+          "producing": "z15fd4hmq97fph8ssxacttp57mq64rktufqxh7s9",
+          "weight_dec": "9550"
+        },
+        {
+          "name": "pillar_46",
+          "producing": "z1370rplq5c3a038mwupds3yslageasyajgunrg4",
+          "weight_dec": "9540"
+        },
+        {
+          "name": "pillar_47",
+          "producing": "z14cpl5zq48jgfktehs969ah32jpd5g6xm2ykznk",
+          "weight_dec": "9530"
+        },
+        {
+          "name": "pillar_48",
+          "producing": "z15gve5yaq9fqpkdcwlt83gja6y5glehph5yn72y",
+          "weight_dec": "9520"
+        },
+        {
+          "name": "pillar_49",
+          "producing": "z1cvxlyjeta6ccqp6mncapkh07dwnly32wrk4de3",
+          "weight_dec": "9510"
+        }
+      ],
+      "producers": [
+        {
+          "name": "pillar_21",
+          "producing": "z1ja2zlzsamhg5vhqt9a0f9aujdk82rlgt44lmy3",
+          "weight_dec": "9790"
+        },
+        {
+          "name": "pillar_18",
+          "producing": "z12uupfhq22wj3q2g8enmexewvx7gfyqk9xd8jce",
+          "weight_dec": "9820"
+        },
+        {
+          "name": "pillar_24",
+          "producing": "z1h28ktdpgqk45aeav66a0qv3jvtqtrsancw4ups",
+          "weight_dec": "9760"
+        },
+        {
+          "name": "pillar_16",
+          "producing": "z1ffkzxk2d8n9z8j6ky83ctlrkgs9e4y3rn95q7h",
+          "weight_dec": "9840"
+        },
+        {
+          "name": "pillar_44",
+          "producing": "z1vqrx0r9aypj5a6km9mzwa9hc9cvlmtgz9t97u8",
+          "weight_dec": "9560"
+        },
+        {
+          "name": "pillar_41",
+          "producing": "z1lv495n06jvnv7aqr89y9y7tmt4vtku0je2mk3j",
+          "weight_dec": "9590"
+        },
+        {
+          "name": "pillar_04",
+          "producing": "z19lzxlq8vj3pvphgfkv02kmqqazjvw8m6k84gvw",
+          "weight_dec": "9960"
+        },
+        {
+          "name": "pillar_32",
+          "producing": "z1sv9e8emx2w5m6dcvd6equ0svuf6zak4kx3v3jp",
+          "weight_dec": "9680"
+        },
+        {
+          "name": "pillar_49",
+          "producing": "z1cvxlyjeta6ccqp6mncapkh07dwnly32wrk4de3",
+          "weight_dec": "9510"
+        },
+        {
+          "name": "pillar_40",
+          "producing": "z15vzwllyapx2xq4a7xtcx36hne92rpsx0tea9ut",
+          "weight_dec": "9600"
+        },
+        {
+          "name": "pillar_34",
+          "producing": "z1gkllrzjwj9cquyzy3ne7rtcuq0m6rp2sl26s8u",
+          "weight_dec": "9660"
+        },
+        {
+          "name": "pillar_29",
+          "producing": "z186ktsn5vknq04wa8gphk7zrhk6dpyfwtzustv7",
+          "weight_dec": "9710"
+        },
+        {
+          "name": "pillar_09",
+          "producing": "z1075q8d2sx6j6argw87apmdhtjp235wzrp59nmn",
+          "weight_dec": "9910"
+        },
+        {
+          "name": "pillar_07",
+          "producing": "z1p6q2c5743pqr8vhydqar397v49s5mnatjmgg7x",
+          "weight_dec": "9930"
+        },
+        {
+          "name": "pillar_00",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "10000"
+        },
+        {
+          "name": "pillar_46",
+          "producing": "z1370rplq5c3a038mwupds3yslageasyajgunrg4",
+          "weight_dec": "9540"
+        },
+        {
+          "name": "pillar_36",
+          "producing": "z10parfcmy7fxh0vfv9kr5ycpz84m85swhfqy2hm",
+          "weight_dec": "9640"
+        },
+        {
+          "name": "pillar_31",
+          "producing": "z1l9v04al9jtm66xzmtkj4r3wym5ys9ezehtnjtu",
+          "weight_dec": "9690"
+        },
+        {
+          "name": "pillar_22",
+          "producing": "z19740m0qz7a89hfd2lra5q3qnt2ma87dp4wzgyw",
+          "weight_dec": "9780"
+        },
+        {
+          "name": "pillar_02",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "9980"
+        },
+        {
+          "name": "pillar_37",
+          "producing": "z109ts0u7shd3mkp8437rk3y24h0q440t2wj4288",
+          "weight_dec": "9630"
+        },
+        {
+          "name": "pillar_23",
+          "producing": "z13u5zlqf2z5mctywz09x29mkc4lw9szcslkvsr0",
+          "weight_dec": "9770"
+        },
+        {
+          "name": "pillar_01",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "9990"
+        },
+        {
+          "name": "pillar_11",
+          "producing": "z1x9d9y79syty0sz6u8l6s4ucm96x79kyjpr96ly",
+          "weight_dec": "9890"
+        },
+        {
+          "name": "pillar_12",
+          "producing": "z1us8g8qk0sssdsh9evkc3v6gwk6ulqpcfexctqk",
+          "weight_dec": "9880"
+        },
+        {
+          "name": "pillar_15",
+          "producing": "z1pwvz2xgpu270c82md4w5cpek2px0wscyjpr3sc",
+          "weight_dec": "9850"
+        },
+        {
+          "name": "pillar_28",
+          "producing": "z1rfgvue4v47flehtsekfe52pxgqu55nvdkfp4g4",
+          "weight_dec": "9720"
+        },
+        {
+          "name": "pillar_06",
+          "producing": "z1d2tlwkuld8uyhh68gtjnafmyrd2kvk9xcz2ehr",
+          "weight_dec": "9940"
+        },
+        {
+          "name": "pillar_17",
+          "producing": "z1r6ft8twu3xqyhl3r2lsgpamegm6fzgptkpx9wu",
+          "weight_dec": "9830"
+        },
+        {
+          "name": "pillar_26",
+          "producing": "z1uvuw65qz56g75z4hmna2fkc4qcsfxy5pc67xkl",
+          "weight_dec": "9740"
+        }
+      ]
+    }
+  ],
+  "points": [
+    {
+      "name": "empty_point",
+      "description": "NewEmptyPoint(h0): PrevHash == EndHash == h0, TotalWeight = 0, no pillars",
+      "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+      "end_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+      "is_empty": true,
+      "total_weight_dec": "0",
+      "pillars_sorted": [],
+      "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+      "exact_go_marshal_order": true
+    },
+    {
+      "name": "single_pillar_point",
+      "description": "Point with 1 pillar (exact Go Marshal order matches canonical sorted proto)",
+      "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+      "end_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+      "is_empty": false,
+      "total_weight_dec": "2100000000000",
+      "pillars_sorted": [
+        {
+          "name": "TEST-pillar-1",
+          "expected_num": 10,
+          "factual_num": 9,
+          "weight_dec": "2100000000000"
+        }
+      ],
+      "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a0601e8f1c1080022210a0d544553542d70696c6c61722d3115090000001d0a000000220601e8f1c10800",
+      "exact_go_marshal_order": true
+    },
+    {
+      "name": "multi_pillar_point_large_weight",
+      "description": "Point with 3 pillars including \u003eu64 weight (10^20) and 0 weight; compare decoded structs per L5",
+      "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+      "end_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+      "is_empty": false,
+      "total_weight_dec": "100000000500000000000",
+      "pillars_sorted": [
+        {
+          "name": "pillar_alpha",
+          "expected_num": 15,
+          "factual_num": 15,
+          "weight_dec": "100000000000000000000"
+        },
+        {
+          "name": "pillar_beta",
+          "expected_num": 10,
+          "factual_num": 8,
+          "weight_dec": "500000000000"
+        },
+        {
+          "name": "pillar_zero",
+          "expected_num": 5,
+          "factual_num": 0,
+          "weight_dec": "0"
+        }
+      ],
+      "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a09056bc75ea1cd62880022230a0c70696c6c61725f616c706861150f0000001d0f0000002209056bc75e2d63100000221e0a0b70696c6c61725f6265746115080000001d0a0000002205746a52880022120a0b70696c6c61725f7a65726f1d05000000",
+      "exact_go_marshal_order": false
+    }
+  ],
+  "point_left_appends": [
+    {
+      "name": "valid_left_append_overlap_and_disjoint",
+      "description": "LeftAppend merges (h0, h1] into (h1, h2], summing TotalWeight and overlapping pillar_alpha while copying disjoint pillar_beta",
+      "right": {
+        "name": "right_h1_to_h2",
+        "description": "Right range (h1, h2]",
+        "prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+        "end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+        "is_empty": false,
+        "total_weight_dec": "7000",
+        "pillars_sorted": [
+          {
+            "name": "pillar_alpha",
+            "expected_num": 10,
+            "factual_num": 9,
+            "weight_dec": "4000"
+          },
+          {
+            "name": "pillar_gamma",
+            "expected_num": 5,
+            "factual_num": 5,
+            "weight_dec": "3000"
+          }
+        ],
+        "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
+        "exact_go_marshal_order": false
+      },
+      "left": {
+        "name": "left_h0_to_h1",
+        "description": "Left range (h0, h1]",
+        "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+        "end_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+        "is_empty": false,
+        "total_weight_dec": "6000",
+        "pillars_sorted": [
+          {
+            "name": "pillar_alpha",
+            "expected_num": 10,
+            "factual_num": 10,
+            "weight_dec": "4500"
+          },
+          {
+            "name": "pillar_beta",
+            "expected_num": 5,
+            "factual_num": 4,
+            "weight_dec": "1500"
+          }
+        ],
+        "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a021770221c0a0c70696c6c61725f616c706861150a0000001d0a00000022021194221b0a0b70696c6c61725f6265746115040000001d05000000220205dc",
+        "exact_go_marshal_order": false
+      },
+      "merged": {
+        "name": "merged_h0_to_h2",
+        "description": "Merged range (h0, h2] with overlapping pillar_alpha summed and disjoint pillar_beta copied",
+        "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+        "end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+        "is_empty": false,
+        "total_weight_dec": "13000",
+        "pillars_sorted": [
+          {
+            "name": "pillar_alpha",
+            "expected_num": 20,
+            "factual_num": 19,
+            "weight_dec": "8500"
+          },
+          {
+            "name": "pillar_beta",
+            "expected_num": 5,
+            "factual_num": 4,
+            "weight_dec": "1500"
+          },
+          {
+            "name": "pillar_gamma",
+            "expected_num": 5,
+            "factual_num": 5,
+            "weight_dec": "3000"
+          }
+        ],
+        "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a0232c8221c0a0c70696c6c61725f616c70686115130000001d1400000022022134221b0a0b70696c6c61725f6265746115040000001d05000000220205dc221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
+        "exact_go_marshal_order": false
+      }
+    },
+    {
+      "name": "mismatched_end_prev_hash_error",
+      "description": "LeftAppend rejects left.EndHash != right.PrevHash",
+      "right": {
+        "name": "right_h1_to_h2",
+        "description": "Right range (h1, h2]",
+        "prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+        "end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+        "is_empty": false,
+        "total_weight_dec": "7000",
+        "pillars_sorted": [
+          {
+            "name": "pillar_alpha",
+            "expected_num": 10,
+            "factual_num": 9,
+            "weight_dec": "4000"
+          },
+          {
+            "name": "pillar_gamma",
+            "expected_num": 5,
+            "factual_num": 5,
+            "weight_dec": "3000"
+          }
+        ],
+        "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
+        "exact_go_marshal_order": false
+      },
+      "left": {
+        "name": "bad_left_h0_to_h3",
+        "description": "Discontiguous left range (h0, h3]",
+        "prev_hash": "f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff",
+        "end_hash": "6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228",
+        "is_empty": false,
+        "total_weight_dec": "100",
+        "pillars_sorted": [],
+        "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff12206ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d2281a0164",
+        "exact_go_marshal_order": true
+      },
+      "error": "failed to merge consensus points. LeftPoint is (f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff,6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228] and RightPoint is (944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7,97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762]"
+    }
+  ],
+  "point_decode_edge_cases": [
+    {
+      "name": "absent_hashes_preserve_receiver",
+      "description": "Empty EndHash/PrevHash bytes in protobuf leave receiver's existing hashes untouched (point.go:105-115)",
+      "initial_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+      "initial_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "proto_hex": "1a02303922120a02703115020000001d0300000022023039",
+      "decoded_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
+      "decoded_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "decoded_total_weight_dec": "12345",
+      "decoded_pillars_sorted": [
+        {
+          "name": "p1",
+          "expected_num": 3,
+          "factual_num": 2,
+          "weight_dec": "12345"
+        }
+      ]
+    },
+    {
+      "name": "invalid_end_hash_length",
+      "description": "Non-empty EndHash with length != 32 fails Point.Unmarshal",
+      "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proto_hex": "1203010203",
+      "error": "error hash size 3",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_total_weight_dec": "0",
+      "decoded_pillars_sorted": []
+    }
+  ],
+  "election_datas": [
+    {
+      "name": "empty_election_data",
+      "description": "Empty Producers and Delegations slices",
+      "producers": [],
+      "delegations": [],
+      "proto_hex": ""
+    },
+    {
+      "name": "single_producer_zero_weight",
+      "description": "Single pillar delegation with Weight=0 (empty big-endian bytes)",
+      "producers": [
+        "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva"
+      ],
+      "delegations": [
+        {
+          "name": "zero_pillar",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "0"
+        }
+      ],
+      "proto_hex": "0a145edde80df2211fa8ca75166d80f7782973880abc12230a145edde80df2211fa8ca75166d80f7782973880abc120b7a65726f5f70696c6c6172"
+    },
+    {
+      "name": "multi_producer_large_weights",
+      "description": "5 producer slots backed by 3 delegations including \u003eu64 weight (10^20)",
+      "producers": [
+        "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+        "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+        "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+        "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+        "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf"
+      ],
+      "delegations": [
+        {
+          "name": "TEST-pillar-1",
+          "producing": "z1tmw7sr0jyy063jn4zekcpamc99ecsz4u7dseva",
+          "weight_dec": "100000000000000000000"
+        },
+        {
+          "name": "TEST-pillar-cool",
+          "producing": "z1m9nzn4453p0ckn7xx8w9uy0jlf70yezgapghqf",
+          "weight_dec": "200000000000"
+        },
+        {
+          "name": "TEST-pillar-znn",
+          "producing": "z1hxc6e69s67tnk7atqmcu5lta2adkms40su5956",
+          "weight_dec": "150000000000"
+        }
+      ],
+      "proto_hex": "0a145edde80df2211fa8ca75166d80f7782973880abc0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf264480a14b9b1ace8b0d7973b7bab06f1ca7d7d575b6dc2af0a145edde80df2211fa8ca75166d80f7782973880abc0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf2644812300a145edde80df2211fa8ca75166d80f7782973880abc120d544553542d70696c6c61722d311a09056bc75e2d63100000122f0a14d96629d6b4885f8b4fc631dc5e11f2fa7cf264481210544553542d70696c6c61722d636f6f6c1a052e90edd000122e0a14b9b1ace8b0d7973b7bab06f1ca7d7d575b6dc2af120f544553542d70696c6c61722d7a6e6e1a0522ecb25c00"
+    }
+  ]
+}

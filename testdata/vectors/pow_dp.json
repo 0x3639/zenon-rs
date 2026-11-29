@@ -1,0 +1,1320 @@
+{
+  "meta": {
+    "generator": "tools/go-oracle",
+    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_branch": "dev",
+    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "domain": "pow_dp"
+  },
+  "constants": {
+    "account_block_base_plasma": 21000,
+    "ab_byte_data_plasma": 68,
+    "embedded_simple_plasma": 52500,
+    "embedded_w_response": 73500,
+    "embedded_w_double_response": 94500,
+    "plasma_per_fusion_unit": 2100,
+    "cost_per_fusion_unit": 100000000,
+    "pow_difficulty_per_plasma": 1500,
+    "max_data_length": 16384,
+    "pre_dp_max_fusion_units": 5000,
+    "pre_dp_max_fusion_plasma": 10500000,
+    "pre_dp_max_fused_amount": 500000000000,
+    "pre_dp_max_pow_plasma": 94500,
+    "pre_dp_max_difficulty": 141750000,
+    "post_dp_max_fusion_units": 100000000,
+    "post_dp_max_fusion_plasma": 210000000000,
+    "post_dp_max_fused_amount": 10000000000000000,
+    "post_dp_max_pow_plasma": 210000000000,
+    "post_dp_max_difficulty": 315000000000000,
+    "min_resource_price": 1000,
+    "price_scale_factor": 1000,
+    "default_max_base_plasma_in_momentum": 4200000,
+    "default_fused_plasma_target": 1050000,
+    "default_pow_plasma_target": 1050000,
+    "default_max_price_change_percent": 10,
+    "default_price_change_denominator": 20,
+    "default_max_contract_blocks": 80
+  },
+  "pow_thresholds": [
+    {
+      "name": "zero",
+      "difficulty": 0,
+      "post_dp_threshold_u64": 0,
+      "post_dp_target_le_hex": "0000000000000000",
+      "legacy_threshold_u64": 0,
+      "legacy_target_le_hex": "0000000000000000",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "one",
+      "difficulty": 1,
+      "post_dp_threshold_u64": 0,
+      "post_dp_target_le_hex": "0000000000000000",
+      "legacy_threshold_u64": 0,
+      "legacy_target_le_hex": "0000000000000000",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "two",
+      "difficulty": 2,
+      "post_dp_threshold_u64": 9223372036854775808,
+      "post_dp_target_le_hex": "0000000000000080",
+      "legacy_threshold_u64": 9223372036854775808,
+      "legacy_target_le_hex": "0000000000000080",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "ten",
+      "difficulty": 10,
+      "post_dp_threshold_u64": 16602069666338596455,
+      "post_dp_target_le_hex": "67666666666666e6",
+      "legacy_threshold_u64": 16602069666338596455,
+      "legacy_target_le_hex": "67666666666666e6",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "one_plasma_1500",
+      "difficulty": 1500,
+      "post_dp_threshold_u64": 18434446244327078582,
+      "post_dp_target_le_hex": "b63a2678304fd4ff",
+      "legacy_threshold_u64": 18434446244327078582,
+      "legacy_target_le_hex": "b63a2678304fd4ff",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "base_block_21000_plasma",
+      "difficulty": 31500000,
+      "post_dp_threshold_u64": 18446743488098628642,
+      "post_dp_target_le_hex": "2274dea677ffffff",
+      "legacy_threshold_u64": 18446743488098628642,
+      "legacy_target_le_hex": "2274dea677ffffff",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "pre_dp_max_difficulty",
+      "difficulty": 141750000,
+      "post_dp_threshold_u64": 18446743943573790955,
+      "post_dp_target_le_hex": "ebe04db3e1ffffff",
+      "legacy_threshold_u64": 18446743943573790955,
+      "legacy_target_le_hex": "ebe04db3e1ffffff",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "u32_boundary",
+      "difficulty": 4294967296,
+      "post_dp_threshold_u64": 18446744069414584320,
+      "post_dp_target_le_hex": "00000000ffffffff",
+      "legacy_threshold_u64": 18446744069414584320,
+      "legacy_target_le_hex": "00000000ffffffff",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "max_int64",
+      "difficulty": 9223372036854775807,
+      "post_dp_threshold_u64": 18446744073709551614,
+      "post_dp_target_le_hex": "feffffffffffffff",
+      "legacy_threshold_u64": 18446744073709551614,
+      "legacy_target_le_hex": "feffffffffffffff",
+      "diverges_pre_vs_post": false
+    },
+    {
+      "name": "two_pow_63_pr346",
+      "difficulty": 9223372036854775808,
+      "post_dp_threshold_u64": 18446744073709551614,
+      "post_dp_target_le_hex": "feffffffffffffff",
+      "legacy_threshold_u64": 2,
+      "legacy_target_le_hex": "0200000000000000",
+      "diverges_pre_vs_post": true
+    },
+    {
+      "name": "two_pow_63_plus_1_pr346",
+      "difficulty": 9223372036854775809,
+      "post_dp_threshold_u64": 18446744073709551615,
+      "post_dp_target_le_hex": "ffffffffffffffff",
+      "legacy_threshold_u64": 2,
+      "legacy_target_le_hex": "0200000000000000",
+      "diverges_pre_vs_post": true
+    },
+    {
+      "name": "max_uint64_minus_2_pr346",
+      "difficulty": 18446744073709551613,
+      "post_dp_threshold_u64": 18446744073709551615,
+      "post_dp_target_le_hex": "ffffffffffffffff",
+      "legacy_threshold_u64": 6148914691236517205,
+      "legacy_target_le_hex": "5555555555555555",
+      "diverges_pre_vs_post": true
+    },
+    {
+      "name": "max_uint64_minus_1_pr346",
+      "difficulty": 18446744073709551614,
+      "post_dp_threshold_u64": 18446744073709551615,
+      "post_dp_target_le_hex": "ffffffffffffffff",
+      "legacy_threshold_u64": 9223372036854775808,
+      "legacy_target_le_hex": "0000000000000080",
+      "diverges_pre_vs_post": true
+    },
+    {
+      "name": "max_uint64_pr346",
+      "difficulty": 18446744073709551615,
+      "post_dp_threshold_u64": 18446744073709551615,
+      "post_dp_target_le_hex": "ffffffffffffffff",
+      "legacy_threshold_u64": 0,
+      "legacy_target_le_hex": "0000000000000000",
+      "diverges_pre_vs_post": true
+    }
+  ],
+  "pow_nonce_checks": [
+    {
+      "name": "diff_0_zero_nonce_always_valid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 0,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": true,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "diff_1_zero_nonce_valid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 1,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": true,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "diff_10_valid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 10,
+      "nonce_hex": "0600000000000000",
+      "digest_first8_hex": "7027ca8e47be45f6",
+      "digest_le_u64": 17745799121270876016,
+      "check_pow_nonce": true,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "diff_10_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 10,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": false
+    },
+    {
+      "name": "diff_1500_valid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 1500,
+      "nonce_hex": "ec05000000000000",
+      "digest_first8_hex": "e743c6bbdf5cf8ff",
+      "digest_le_u64": 18444594389893661671,
+      "check_pow_nonce": true,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "diff_1500_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 1500,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": false
+    },
+    {
+      "name": "diff_31500_valid_21_plasma",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 31500,
+      "nonce_hex": "6261000000000000",
+      "digest_first8_hex": "ca323fde2772feff",
+      "digest_le_u64": 18446306639314105034,
+      "check_pow_nonce": true,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "diff_31500_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 31500,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": false
+    },
+    {
+      "name": "pr346_2pow63_legacy_valid_post_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 9223372036854775808,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "pr346_max_u64_minus_1_legacy_valid_post_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 18446744073709551614,
+      "nonce_hex": "0200000000000000",
+      "digest_first8_hex": "d4f586b9dbac63ca",
+      "digest_le_u64": 14583690078066243028,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": true
+    },
+    {
+      "name": "pr346_max_u64_minus_1_legacy_invalid_post_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 18446744073709551614,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": false
+    },
+    {
+      "name": "pr346_max_u64_legacy_accepts_zero_nonce_post_invalid",
+      "address": "z1qqdt06lnwz57x38rwlyutcx5wgrtl0ynkfe3kv",
+      "previous_hash": "6ec72c453aa73d6429199f90dfef9d3775487bb76af62ff4eb7f82825ca2ba69",
+      "data_hash_hex": "b69a5663365b9e38b6c25688a9a35d7a54d27db54c689d598d5d0fc566c28415",
+      "difficulty": 18446744073709551615,
+      "nonce_hex": "0000000000000000",
+      "digest_first8_hex": "7c05a2f9eaa77c75",
+      "digest_le_u64": 8465826027202020732,
+      "check_pow_nonce": false,
+      "check_pow_nonce_legacy": true
+    }
+  ],
+  "difficulty_conversions": [
+    {
+      "name": "zero",
+      "difficulty": 0,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "below_one_plasma_1499",
+      "difficulty": 1499,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "one_plasma_1500",
+      "difficulty": 1500,
+      "pre_dp_plasma": 1,
+      "post_dp_plasma": 1
+    },
+    {
+      "name": "base_block_31500000",
+      "difficulty": 31500000,
+      "pre_dp_plasma": 21000,
+      "post_dp_plasma": 21000
+    },
+    {
+      "name": "pre_dp_cap",
+      "difficulty": 141750000,
+      "pre_dp_plasma": 94500,
+      "post_dp_plasma": 94500
+    },
+    {
+      "name": "pre_dp_cap_plus_1500",
+      "difficulty": 141751500,
+      "pre_dp_plasma": 94500,
+      "post_dp_plasma": 94501
+    },
+    {
+      "name": "post_dp_mid",
+      "difficulty": 1500000000,
+      "pre_dp_plasma": 94500,
+      "post_dp_plasma": 1000000
+    },
+    {
+      "name": "post_dp_cap",
+      "difficulty": 315000000000000,
+      "pre_dp_plasma": 94500,
+      "post_dp_plasma": 210000000000
+    },
+    {
+      "name": "max_uint64",
+      "difficulty": 18446744073709551615,
+      "pre_dp_plasma": 94500,
+      "post_dp_plasma": 210000000000
+    }
+  ],
+  "required_plasma_to_difficulty": [
+    {
+      "name": "zero",
+      "required_plasma": 0,
+      "pre_dp_difficulty": 0,
+      "post_dp_difficulty": 0
+    },
+    {
+      "name": "one",
+      "required_plasma": 1,
+      "pre_dp_difficulty": 1500,
+      "post_dp_difficulty": 1500
+    },
+    {
+      "name": "base_21000",
+      "required_plasma": 21000,
+      "pre_dp_difficulty": 31500000,
+      "post_dp_difficulty": 31500000
+    },
+    {
+      "name": "pre_dp_max_94500",
+      "required_plasma": 94500,
+      "pre_dp_difficulty": 141750000,
+      "post_dp_difficulty": 141750000
+    },
+    {
+      "name": "pre_dp_max_plus_1",
+      "required_plasma": 94501,
+      "pre_dp_difficulty": 0,
+      "pre_dp_error": "forbidden parameter",
+      "post_dp_difficulty": 141751500
+    },
+    {
+      "name": "post_dp_max",
+      "required_plasma": 210000000000,
+      "pre_dp_difficulty": 0,
+      "pre_dp_error": "forbidden parameter",
+      "post_dp_difficulty": 315000000000000
+    },
+    {
+      "name": "post_dp_max_plus_1",
+      "required_plasma": 210000000001,
+      "pre_dp_difficulty": 0,
+      "pre_dp_error": "forbidden parameter",
+      "post_dp_difficulty": 0,
+      "post_dp_error": "forbidden parameter"
+    }
+  ],
+  "fused_amount_conversions": [
+    {
+      "name": "nil",
+      "amount_dec": "nil",
+      "amount_is_nil": true,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "negative_1_qsr",
+      "amount_dec": "-100000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "zero",
+      "amount_dec": "0",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "half_qsr",
+      "amount_dec": "50000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 0,
+      "post_dp_plasma": 0
+    },
+    {
+      "name": "1_qsr",
+      "amount_dec": "100000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 2100,
+      "post_dp_plasma": 2100
+    },
+    {
+      "name": "10_qsr",
+      "amount_dec": "1000000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 21000,
+      "post_dp_plasma": 21000
+    },
+    {
+      "name": "4999_qsr",
+      "amount_dec": "499900000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10497900,
+      "post_dp_plasma": 10497900
+    },
+    {
+      "name": "5000_qsr_pre_dp_cap",
+      "amount_dec": "500000000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10500000,
+      "post_dp_plasma": 10500000
+    },
+    {
+      "name": "5001_qsr",
+      "amount_dec": "500100000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10500000,
+      "post_dp_plasma": 10502100
+    },
+    {
+      "name": "100000_qsr",
+      "amount_dec": "10000000000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10500000,
+      "post_dp_plasma": 210000000
+    },
+    {
+      "name": "post_dp_cap",
+      "amount_dec": "10000000000000000",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10500000,
+      "post_dp_plasma": 210000000000
+    },
+    {
+      "name": "over_max_u64",
+      "amount_dec": "18446744073709551616",
+      "amount_is_nil": false,
+      "pre_dp_plasma": 10500000,
+      "post_dp_plasma": 210000000000
+    }
+  ],
+  "dynamic_price_steps": [
+    {
+      "name": "floor_zero_util",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "next_fusion_price": 1000,
+      "next_work_price": 1000
+    },
+    {
+      "name": "floor_exact_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 1050000,
+      "used_pow_base_plasma": 1050000,
+      "next_fusion_price": 1000,
+      "next_work_price": 1000
+    },
+    {
+      "name": "floor_50pct_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 525000,
+      "used_pow_base_plasma": 525000,
+      "next_fusion_price": 1000,
+      "next_work_price": 1000
+    },
+    {
+      "name": "floor_150pct_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 1575000,
+      "used_pow_base_plasma": 1575000,
+      "next_fusion_price": 1025,
+      "next_work_price": 1025
+    },
+    {
+      "name": "floor_200pct_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 2100000,
+      "used_pow_base_plasma": 2100000,
+      "next_fusion_price": 1050,
+      "next_work_price": 1050
+    },
+    {
+      "name": "floor_400pct_max_cap_clamped",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1000,
+      "current_work_price": 1000,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 4200000,
+      "next_fusion_price": 1100,
+      "next_work_price": 1100
+    },
+    {
+      "name": "elevated_zero_util_decay",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 10000,
+      "current_work_price": 5000,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "next_fusion_price": 9500,
+      "next_work_price": 4750
+    },
+    {
+      "name": "elevated_99pct_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 10000,
+      "current_work_price": 5000,
+      "used_fused_base_plasma": 1039500,
+      "used_pow_base_plasma": 1039500,
+      "next_fusion_price": 9995,
+      "next_work_price": 4997
+    },
+    {
+      "name": "elevated_101pct_target",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 10000,
+      "current_work_price": 5000,
+      "used_fused_base_plasma": 1060500,
+      "used_pow_base_plasma": 1060500,
+      "next_fusion_price": 10005,
+      "next_work_price": 5002
+    },
+    {
+      "name": "elevated_1000pct_clamped_10pct",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 10000,
+      "current_work_price": 5000,
+      "used_fused_base_plasma": 10500000,
+      "used_pow_base_plasma": 10500000,
+      "next_fusion_price": 11000,
+      "next_work_price": 5500
+    },
+    {
+      "name": "near_floor_clamped_to_1000",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1010,
+      "current_work_price": 1001,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "next_fusion_price": 1000,
+      "next_work_price": 1000
+    },
+    {
+      "name": "huge_price_no_u64_overflow",
+      "vars": {
+        "max_base_plasma_in_momentum": 4200000,
+        "fused_plasma_target": 1050000,
+        "pow_plasma_target": 1050000,
+        "max_price_change_percent": 10,
+        "price_change_denominator": 20
+      },
+      "current_fusion_price": 1125899906842624,
+      "current_work_price": 1125899906842624,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 0,
+      "next_fusion_price": 1238489897526886,
+      "next_work_price": 1069604911500492
+    },
+    {
+      "name": "custom_vars_fast_step_50pct_denom_2",
+      "vars": {
+        "max_base_plasma_in_momentum": 2100000,
+        "fused_plasma_target": 525000,
+        "pow_plasma_target": 525000,
+        "max_price_change_percent": 50,
+        "price_change_denominator": 2
+      },
+      "current_fusion_price": 20000,
+      "current_work_price": 20000,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 2100000,
+      "next_fusion_price": 10000,
+      "next_work_price": 30000
+    }
+  ],
+  "dynamic_price_trajectory": [
+    {
+      "step": 1,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1100,
+      "work_price": 1050
+    },
+    {
+      "step": 2,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1210,
+      "work_price": 1102
+    },
+    {
+      "step": 3,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1331,
+      "work_price": 1157
+    },
+    {
+      "step": 4,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1464,
+      "work_price": 1214
+    },
+    {
+      "step": 5,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1610,
+      "work_price": 1274
+    },
+    {
+      "step": 6,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1771,
+      "work_price": 1337
+    },
+    {
+      "step": 7,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 1948,
+      "work_price": 1403
+    },
+    {
+      "step": 8,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 2142,
+      "work_price": 1473
+    },
+    {
+      "step": 9,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 2356,
+      "work_price": 1546
+    },
+    {
+      "step": 10,
+      "used_fused_base_plasma": 4200000,
+      "used_pow_base_plasma": 2100000,
+      "fusion_price": 2591,
+      "work_price": 1623
+    },
+    {
+      "step": 11,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 2461,
+      "work_price": 1541
+    },
+    {
+      "step": 12,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 2337,
+      "work_price": 1463
+    },
+    {
+      "step": 13,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 2220,
+      "work_price": 1389
+    },
+    {
+      "step": 14,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 2109,
+      "work_price": 1319
+    },
+    {
+      "step": 15,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 2003,
+      "work_price": 1253
+    },
+    {
+      "step": 16,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 1902,
+      "work_price": 1190
+    },
+    {
+      "step": 17,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 1806,
+      "work_price": 1130
+    },
+    {
+      "step": 18,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 1715,
+      "work_price": 1073
+    },
+    {
+      "step": 19,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 1629,
+      "work_price": 1019
+    },
+    {
+      "step": 20,
+      "used_fused_base_plasma": 0,
+      "used_pow_base_plasma": 0,
+      "fusion_price": 1547,
+      "work_price": 1000
+    }
+  ],
+  "compute_base_plasma_cases": [
+    {
+      "name": "embedded_sender_always_zero",
+      "fusion_price": 2500,
+      "work_price": 4000,
+      "is_embedded_sender": true,
+      "base_plasma": 52500,
+      "fused_plasma": 0,
+      "difficulty": 0,
+      "out_fused_base_plasma": 0,
+      "out_pow_base_plasma": 0
+    },
+    {
+      "name": "pure_fused",
+      "fusion_price": 2500,
+      "work_price": 4000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 52500,
+      "difficulty": 0,
+      "out_fused_base_plasma": 21000,
+      "out_pow_base_plasma": 0
+    },
+    {
+      "name": "pure_pow",
+      "fusion_price": 2500,
+      "work_price": 4000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 0,
+      "difficulty": 126000000,
+      "out_fused_base_plasma": 0,
+      "out_pow_base_plasma": 21000
+    },
+    {
+      "name": "mixed_50_50_equal_prices",
+      "fusion_price": 1000,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 10500,
+      "difficulty": 15750000,
+      "out_fused_base_plasma": 10500,
+      "out_pow_base_plasma": 10500
+    },
+    {
+      "name": "mixed_unequal_prices_rounding",
+      "fusion_price": 3000,
+      "work_price": 1500,
+      "is_embedded_sender": false,
+      "base_plasma": 21001,
+      "fused_plasma": 20000,
+      "difficulty": 15000000,
+      "out_fused_base_plasma": 10500,
+      "out_pow_base_plasma": 10501
+    },
+    {
+      "name": "mixed_small_fused_large_pow",
+      "fusion_price": 5000,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 52500,
+      "fused_plasma": 1000,
+      "difficulty": 300000000,
+      "out_fused_base_plasma": 52,
+      "out_pow_base_plasma": 52448
+    }
+  ],
+  "valid_price_cases": [
+    {
+      "name": "v1_context_ignores_elevated_prices_uses_floor_1000",
+      "momentum_version": 1,
+      "fusion_price": 99999,
+      "work_price": 99999,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21000,
+      "difficulty": 0,
+      "valid": true
+    },
+    {
+      "name": "v2_embedded_always_valid",
+      "momentum_version": 2,
+      "fusion_price": 50000,
+      "work_price": 50000,
+      "is_embedded_sender": true,
+      "base_plasma": 52500,
+      "fused_plasma": 0,
+      "difficulty": 0,
+      "valid": true
+    },
+    {
+      "name": "v2_floor_exact_fused",
+      "momentum_version": 2,
+      "fusion_price": 1000,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21000,
+      "difficulty": 0,
+      "valid": true
+    },
+    {
+      "name": "v2_floor_one_short_fused_invalid",
+      "momentum_version": 2,
+      "fusion_price": 1000,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 20999,
+      "difficulty": 0,
+      "valid": false
+    },
+    {
+      "name": "v2_elevated_2_5x_exact_fused",
+      "momentum_version": 2,
+      "fusion_price": 2500,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 52500,
+      "difficulty": 0,
+      "valid": true
+    },
+    {
+      "name": "v2_elevated_2_5x_one_short_invalid",
+      "momentum_version": 2,
+      "fusion_price": 2500,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 52499,
+      "difficulty": 0,
+      "valid": false
+    },
+    {
+      "name": "v2_elevated_work_3x_exact_pow",
+      "momentum_version": 2,
+      "fusion_price": 1000,
+      "work_price": 3000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 0,
+      "difficulty": 94500000,
+      "valid": true
+    },
+    {
+      "name": "v2_elevated_work_3x_one_short_pow_invalid",
+      "momentum_version": 2,
+      "fusion_price": 1000,
+      "work_price": 3000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 0,
+      "difficulty": 94498500,
+      "valid": false
+    },
+    {
+      "name": "v2_mixed_fused_and_pow_valid",
+      "momentum_version": 2,
+      "fusion_price": 2000,
+      "work_price": 4000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21000,
+      "difficulty": 63000000,
+      "valid": true
+    },
+    {
+      "name": "v2_mixed_fused_and_pow_invalid",
+      "momentum_version": 2,
+      "fusion_price": 2000,
+      "work_price": 4000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21000,
+      "difficulty": 62998500,
+      "valid": false
+    },
+    {
+      "name": "v2_truncation_floor_exact_1001",
+      "momentum_version": 2,
+      "fusion_price": 1001,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21021,
+      "difficulty": 0,
+      "valid": true
+    },
+    {
+      "name": "v2_truncation_floor_minus_1_1001",
+      "momentum_version": 2,
+      "fusion_price": 1001,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 21020,
+      "difficulty": 0,
+      "valid": false
+    },
+    {
+      "name": "v2_huge_price_bigint_overflow_guard_invalid",
+      "momentum_version": 2,
+      "fusion_price": 184467440737095516,
+      "work_price": 1000,
+      "is_embedded_sender": false,
+      "base_plasma": 21000,
+      "fused_plasma": 1000000000,
+      "difficulty": 0,
+      "valid": false
+    }
+  ],
+  "higher_price_cases": [
+    {
+      "name": "a_strictly_higher_fused",
+      "fusion_price": 2000,
+      "work_price": 1000,
+      "block_a": {
+        "base_plasma": 21000,
+        "fused_plasma": 50000,
+        "difficulty": 0
+      },
+      "block_b": {
+        "base_plasma": 21000,
+        "fused_plasma": 42000,
+        "difficulty": 0
+      },
+      "result": "higher"
+    },
+    {
+      "name": "equal_ratio_different_base",
+      "fusion_price": 2000,
+      "work_price": 1000,
+      "block_a": {
+        "base_plasma": 21000,
+        "fused_plasma": 42000,
+        "difficulty": 0
+      },
+      "block_b": {
+        "base_plasma": 42000,
+        "fused_plasma": 84000,
+        "difficulty": 0
+      },
+      "result": "same",
+      "error": "block price is the same for current block"
+    },
+    {
+      "name": "a_worse_than_b",
+      "fusion_price": 2000,
+      "work_price": 1000,
+      "block_a": {
+        "base_plasma": 21000,
+        "fused_plasma": 42000,
+        "difficulty": 0
+      },
+      "block_b": {
+        "base_plasma": 21000,
+        "fused_plasma": 0,
+        "difficulty": 33000000
+      },
+      "result": "worse",
+      "error": "block price is smaller for current block"
+    },
+    {
+      "name": "mixed_prices_pow_beats_fused",
+      "fusion_price": 1000,
+      "work_price": 3000,
+      "block_a": {
+        "base_plasma": 21000,
+        "fused_plasma": 0,
+        "difficulty": 96000000
+      },
+      "block_b": {
+        "base_plasma": 21000,
+        "fused_plasma": 21000,
+        "difficulty": 0
+      },
+      "result": "higher"
+    }
+  ],
+  "block_base_plasma_cases": [
+    {
+      "name": "pre_dp_embedded_sender_zero",
+      "dp_enforced": false,
+      "block_type": 4,
+      "address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "to_address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 0
+    },
+    {
+      "name": "pre_dp_user_receive",
+      "dp_enforced": false,
+      "block_type": 3,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 21000
+    },
+    {
+      "name": "pre_dp_user_send_empty_data",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 21000
+    },
+    {
+      "name": "pre_dp_user_send_100_bytes",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 100,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 27800
+    },
+    {
+      "name": "pre_dp_user_send_max_16kb",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 16384,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 1135112
+    },
+    {
+      "name": "pre_dp_user_send_over_16kb_error",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 16385,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 0,
+      "error": "account-block data field is too big"
+    },
+    {
+      "name": "pre_dp_embedded_plasma_fuse_36_bytes",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "data_len": 36,
+      "data_hex_prefix": "5ac942e8000000000000000000000000",
+      "base_plasma": 52500
+    },
+    {
+      "name": "pre_dp_embedded_spork_create_long_args",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48",
+      "data_len": 260,
+      "data_hex_prefix": "b602e311000000000000000000000000",
+      "base_plasma": 52500
+    },
+    {
+      "name": "pre_dp_embedded_oversize_data",
+      "dp_enforced": false,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "data_len": 16385,
+      "data_hex_prefix": "5ac942e8000000000000000000000000",
+      "base_plasma": 52500
+    },
+    {
+      "name": "post_dp_embedded_sender_zero",
+      "dp_enforced": true,
+      "block_type": 4,
+      "address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "to_address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 0
+    },
+    {
+      "name": "post_dp_user_receive",
+      "dp_enforced": true,
+      "block_type": 3,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 21000
+    },
+    {
+      "name": "post_dp_user_send_empty_data",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 0,
+      "data_hex_prefix": "",
+      "base_plasma": 21000
+    },
+    {
+      "name": "post_dp_user_send_100_bytes",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 100,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 27800
+    },
+    {
+      "name": "post_dp_user_send_max_16kb",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 16384,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 1135112
+    },
+    {
+      "name": "post_dp_user_send_over_16kb_error",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qr4pexnnfaexqqz8nscjjcsajy5hdqfkgadvwx",
+      "data_len": 16385,
+      "data_hex_prefix": "00000000000000000000000000000000",
+      "base_plasma": 0,
+      "error": "account-block data field is too big"
+    },
+    {
+      "name": "post_dp_embedded_plasma_fuse_36_bytes",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "data_len": 36,
+      "data_hex_prefix": "5ac942e8000000000000000000000000",
+      "base_plasma": 54676
+    },
+    {
+      "name": "post_dp_embedded_spork_create_long_args",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxsp0rkxxxxxxxxxxxxxxxx956u48",
+      "data_len": 260,
+      "data_hex_prefix": "b602e311000000000000000000000000",
+      "base_plasma": 69908
+    },
+    {
+      "name": "post_dp_embedded_oversize_data",
+      "dp_enforced": true,
+      "block_type": 2,
+      "address": "z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz",
+      "to_address": "z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp",
+      "data_len": 16385,
+      "data_hex_prefix": "5ac942e8000000000000000000000000",
+      "base_plasma": 0,
+      "error": "account-block data field is too big"
+    }
+  ]
+}

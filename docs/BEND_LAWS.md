@@ -1,0 +1,321 @@
+# Bend Laws: Formal Verification for `zenon-rs`
+
+`test/bend/` contains formal Bend 2.0.40 models, machine-checked laws (`LAWS.bend`), proofs (`PROOF.bend`), mutant witnesses (`witness.bend`), trace printers (`trace.bend`), and the differential verification runner (`run.sh`) for `zenon-rs` (porting `go-zenon/dev` commit `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+
+Four protocol rule suites are verified — the two original `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstream) plus two new suites (`plasma`, `rewards`) covering critical `go-zenon/dev` protocol invariants:
+
+| Rule | Directory | Laws | Witnessed Mutants | Kernel (`--verdict`) | Core Protocol Invariants |
+|---|---|---|---|---|---|
+| 1. Ledger | `test/bend/ledger/` | 20 | 16 | `ALL PROOFS CHECK` | No value created, overspend refused, receive-once, addressee & confirmation checks, monotonic account heights |
+| 2. Escrow | `test/bend/escrow/` | 33 | 17 | `ALL PROOFS CHECK` | HTLC/PTLC/Stake/Fusion payout-once, pre/post-`DynamicPlasmaSpork` stake cancel, expiry windows, exact failed-call refunds |
+| 3. Plasma | `test/bend/plasma/` | 54 | 37 | `ALL PROOFS CHECK` | Fusion conservation & fixed expiry (`height + fuse_expiry`), min/unit/per-account fusion caps, zero-plasma & zero-base refusal on both `Submit` & stateless `Confirm`, pending-pool `Tick` selection with per-address skip (`content_selector.go:325-335`) releasing `used` ONLY for confirmed blocks, `MaxBasePlasmaInMomentum`, PR #346 unsigned PoW target monotonicity + pre-spork legacy replay, exact Euclidean `nextResourcePrice` (`Div` vs `Quo` floor step-down, congestion monotonicity), `DynamicPlasmaSpork` height gating (height-1 guard, delay, irreversibility) |
+| 4. Rewards | `test/bend/rewards/` | 53 | 31 | `ALL PROOFS CHECK` | Dynamic delegation weight conservation (`<= total ZNN`, no ZNN lock), re-delegation replacement, per-epoch delegation snapshots (`AdvanceEpoch` -> `SettlePillar`), `<= 100` percentage validation & `EpochRewardTermsSpork` split protection, Pillar `produced/expected` delegation scaling, post-revocation/pre-revoked/ineligible zero reward & wired Sentinel strict `> 90%` uptime, exact two-pool Pillar split, multi-epoch settlement loops (no-op when `due == 0`, `DynamicPlasmaSpork`-gated `max_ep_per_call` cap), per-contract isolated `Deposits` & claim-once `Collect{role, account}` |
+| **Total** | **4 suites** | **160** | **101** | **4 / 4 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
+
+Nothing in `test/bend/` or behind `--features bend-faults` is compiled into production `znnd` binaries.
+
+---
+
+## Prerequisites
+
+| Tool | Notes |
+|---|---|
+| Bend 2.0.40 | Either native (`${BEND_HOME:-$HOME/.bend}/bin/bend`, fast mode) or containerized via `test/bend/Dockerfile` (SHA-256 pinned release archive). `run.sh` asserts exact `bend $BEND_VERSION` (`bend 2.0.40`) equality in Step 0 (for Steps 1 & 3, native or Docker) AND inside the Step 2 verdict environment (`$VIMAGE` or host-Lean mode) when `VERDICT!=0`, exiting 1 immediately on mismatch. |
+| Docker | Used for `BEND_MODE=docker` and for Step 2 (`--verdict` with Lean 4.34.0 via `test/bend/Dockerfile.verdict`) |
+| Python 3.9+ | Standard library only (`mutants.py`, `node_faults.py`, `plus.py`) |
+| Rust / Cargo | Required for Steps 4–6 (`cargo test --package zenon-node --test bend_laws`) |
+
+---
+
+## Running `test/bend/run.sh`
+
+```sh
+# Steps 1–3 only (formal proofs, Lean 4.34.0 --verdict, all 101 witnessed mutants) using native Bend when present:
+NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+
+# Force containerized Bend 2.0.40 for steps 1–3:
+BEND_MODE=docker NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+
+# Single rule check:
+RULES=plasma NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+
+# Fast check skipping Lean kernel re-verification:
+VERDICT=0 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+
+# Full 6-step pipeline (once crates/zenon-node/tests/bend_laws.rs is implemented):
+test/bend/run.sh
+DEPTH=4 SHARDS=6 test/bend/run.sh
+```
+
+### Environment Variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BEND_VERSION` | `2.0.40` | Pinned Bend version; `run.sh` fails immediately if `bend version` does not equal `bend $BEND_VERSION` (checked for Steps 1 & 3 and again inside Step 2's verdict environment) |
+| `BEND_MODE` | `auto` | `auto` (uses native `${BEND_HOME:-$HOME/.bend}/bin/bend` if executable, else Docker), `native`, or `docker` |
+| `BEND_BIN` | `${BEND_HOME:-$HOME/.bend}/bin/bend` | Path to native Bend 2.0.40 binary |
+| `BEND_IMAGE` | `go-zenon-bend:2.0.40` (if cached) or `zenon-rs-bend:2.0.40` | Docker image containing Bend 2.0.40 |
+| `BEND_VERDICT_IMAGE` | `$BEND_IMAGE-verdict` | Docker image adding pinned Lean 4.34.0 for `bend --verdict` |
+| `BEND_VERDICT_ALLOW_HOST_LEAN` | `0` | Set to `1` to permit native `lean` in Step 2 only when host `lean --version` matches `4.34.0`; otherwise Step 2 always uses `$BEND_VERDICT_IMAGE` |
+| `RULES` | `ledger escrow plasma rewards` | Rule directories run in Steps 1–3 |
+| `VERDICT` | `1` | `0` skips Step 2 (Lean BendTT kernel recheck) |
+| `NODE` | `1` | `0` skips Step 4 (`zenon-node` differential comparison) |
+| `FAULTS` | `1` | `0` skips Step 5 (`node_faults.py` fault injection) |
+| `DEPTH` | `2` | Sequence length for Step 6 (`0` skips Step 6) |
+| `SHARDS` | `1` | Parallel shard processes for Step 6 |
+| `BEND_RANDOM` | `40` | Random scenarios per rule in Step 4 (`0` runs written scenarios only; forced to `0` by `node_faults.py`) |
+| `BEND_SEED` | `1` | Starting RNG seed for Step 4 random scenarios |
+| `OUT` | `test/bend/.scratch/out` | Output directory for logs |
+
+### The Six Verification Steps
+
+| Step | Command / Mechanism | Pass Condition |
+|---|---|---|
+| **0. version** | `bend version` (native or Docker) | Exact match to `bend $BEND_VERSION` (`bend 2.0.40`), otherwise immediate exit 1 |
+| **1. proofs** | `bend <rule>/PROOF.bend --check-only` | Exit 0 and prints `ALL PROOFS CHECK` |
+| **2. verdict** | `bend version` check + `bend <rule>/PROOF.bend --verdict` (in pinned Lean 4.34.0 container `$VIMAGE`) | Version matches `bend $BEND_VERSION`; exit 0 and prints `ALL PROOFS CHECK` through the Lean-proven BendTT kernel (rejects `@unsafe`, `?TODO`, foreign code) |
+| **3. mutants** | `mutants.py --apply` + `--check-only` + `witness.bend` + `mutants.py --judge` | Every listed mutant across all 4 suites (101 total) is `caught`: proofs fail (`SOME PROOFS FAIL`) AND its witness evaluates to `True` on the unchanged model and `False` on the mutant |
+| **4. node** | Build `bend_laws` test binary once (`--no-run --message-format=json`), then execute `"$bin" --exact $NODE_TESTS --show-output --test-threads=1` | Every expected top-level test in `NODE_TESTS` is listed by `--list`, runs, passes (`test <name> ... ok`), and agrees trace-for-trace with the Bend models |
+| **5. node faults** | `node_faults.py --run`: first verifies default-build isolation across **every selected fault (all 21)** (no `--features bend-faults`, `ZENON_BEND_FAULT=<name>` -> test passes, zero `bend-fault-armed:`), then runs each fault against the compiled `--features bend-faults` binary with `--exact --show-output --test-threads=1` and `BEND_RANDOM=0` | Default build ignores every `ZENON_BEND_FAULT`; every fault hook runs `running 1 test`, arms (`bend-fault-armed: <name>` printed on main test thread inside `---- <test> stdout ----`), fails `test <test> ... FAILED`, and matches its exact expected `(scenario, node_line, model_line)` diff tuple plus any required exact `bend-check:` regex |
+| **6. exhaustive** | Sharded direct execution of compiled `"$bin" --exact $EXHAUSTIVE_NAMES --show-output --test-threads=1` with `BEND_DEPTH=D BEND_SHARD=i/N` | Zero Cargo lock contention across shards; every sequence of length `1..depth` in every alphabet agrees between node and model, every `exhaustive:` report appears inside its own `---- <name> stdout ----` block, and each shard's SHA-256 sequence-name digest matches `summary.py` |
+
+---
+
+## Rule 1: Ledger Double-Spend & Value Conservation (`test/bend/ledger/`)
+
+Models account balances (`Bal`), account-chain heights, send blocks, confirmation via momentums (`Tick`), and per-receiver `IsReceived` marks (`Send.got`), mirroring `vm.applyTransfer`/`enoughFunds`, `accountBlockVerifier.previous`/`fromHash`, and `accountStore.MarkAsReceived`.
+
+### Laws (20)
+
+| Law(s) | Statement |
+|---|---|
+| `no_value_created` | For every state and sequence of blocks, `Bal.sum(bals) + Sends.pending(sends)` is invariant |
+| `overspend_refused` | A send exceeding sender balance is always `Refused` |
+| `receive_once` | Once an account receives a send, receiving the same send again yields `Miss` |
+| `recipient_rule_holds_the_total`, `without_recipient_rule_value_appears` | With `strict=True`, two receivers on one send keep total `10`; without it, total inflates to `15` |
+| `receive_only_by_the_addressee`, `receive_only_when_confirmed` | A receive is accepted only if addressed to the receiver and confirmed by a momentum |
+| `receive_credits_the_amount_of_the_send`, `receive_marks_only_that_send` | Accepted receive credits exact send amount to receiver and marks only that send |
+| `send_debits_the_sender`, `send_is_recorded_as_sent` | Accepted send debits exact amount from sender and records exact send entry |
+| `credit_changes_one_balance`, `debit_changes_one_balance` | Credit/debit modifies only the targeted account |
+| `momentum_only_confirms` | `Tick` confirms all sends and mutates no balances, heights, addresses, amounts, marks, or counter |
+| `send_only_at_the_next_height`, `receive_only_at_the_next_height` | Blocks are accepted only at `1 + height[account]` |
+| `send_raises_its_height`, `receive_raises_its_height` | Accepted blocks increment only their own account height by `1` |
+| `send_takes_the_next_number`, `receive_keeps_the_count` | Accepted send advances `next` by `1`; receive leaves `next` unchanged |
+
+### Mutants (16 — all witnessed)
+`no-balance-check`, `no-debit`, `no-received-check`, `no-received-mark`, `no-recipient-rule`, `double-credit`, `credit-wrong-account`, `debit-wrong-account`, `send-to-wrong-account`, `receive-unconfirmed`, `receive-confirms-others`, `momentum-redirects`, `send-keeps-number`, `no-height-check`, `height-not-raised`, `send-not-recorded`.
+
+---
+
+## Rule 2: Contract Escrow & Lock Payouts (`test/bend/escrow/`)
+
+Models contracts that custody value in entries and pay each entry once: HTLC (`Create`, `Unlock`, `Reclaim`), PTLC (`Claim`, `Reclaim`), Fusion locks (`Create`, `Reclaim`), Stake locks pre-`DynamicPlasmaSpork` (`Cancel` emptying the entry in place) and post-`DynamicPlasmaSpork` (`Reclaim` refusing repeat cancels with `ErrStakeAlreadyRevoked`), plus VM rollback refunds (`Failed`).
+
+### Laws (33)
+
+| Law(s) | Statement |
+|---|---|
+| `vault_keeps_value` | For every vault and call sequence, `Bal.sum(bals) + Entries.held(entries)` is invariant |
+| `unlock_takes_the_entry`, `reclaim_takes_the_entry`, `claim_takes_the_entry` | Every payout reduces entry count by exactly 1 |
+| `windows_do_not_overlap` | `now < expiry` and `now >= expiry` are mutually exclusive |
+| `unlock_only_in_time`, `claim_only_in_time`, `reclaim_only_when_due`, `cancel_only_when_due` | Unlock/claim pay only before expiry; reclaim/cancel pay only from expiry on |
+| `reclaim_only_by_the_maker`, `cancel_only_by_the_maker` | Only the entry maker may reclaim or cancel |
+| `unlock_needs_the_preimage`, `claim_needs_the_signature` | `key=False` always returns `Gone` |
+| `unlock_pays_what_the_entry_holds`, `claim_...`, `reclaim_...`, `cancel_...` | Payout amount equals exact entry amount |
+| `unlock_leaves_the_others`, `claim_...`, `reclaim_...`, `cancel_...` | Payout modifies only the targeted entry (removing it, or zeroing it for pre-spork cancel) |
+| `cancel_empties_the_entry` | After any accepted `Cancel`, the entry holds `0` so repeat cancels pay `0` |
+| `failed_call_changes_nothing`, `covered_failed_call_is_accepted` | Refused contract call refunds the exact amount and leaves vault unchanged |
+| `unlock_pays_once`, `reclaim_pays_once`, `claim_pays_once`, `wrong_preimage_pays_nothing`, `only_the_maker_reclaims`, `second_cancel_pays_zero`, `early_cancel_refused`, `cancel_by_another_refused`, `second_cancel_is_accepted` | End-to-end concrete verification stories |
+
+### Mutants (17 — all witnessed)
+`unlock-keeps-entry`, `reclaim-keeps-entry`, `claim-keeps-entry`, `cancel-keeps-amount`, `refund-doubled`, `refund-missing`, `payout-from-another`, `claim-after-expiry`, `failed-call-refused`, `second-cancel-refused`, `payout-doubled`, `entry-doubled`, `payout-drops-another`, `reclaim-before-expiry`, `reclaim-by-anyone`, `unlock-without-preimage`, `unlock-after-expiry`.
+
+---
+
+## Rule 3: Plasma, PoW (PR #346), Dynamic Plasma & Spork Gating (`test/bend/plasma/`)
+
+Models Zenon's plasma subsystem (`vm/plasma.go`, `vm/vm.go`, `vm/embedded/implementation/plasma.go`, `vm/embedded/implementation/spork.go`, `chain/cache/spork.go`, `dp/dp.go`, `pow/pow.go`, `verifier/account_block.go`, `verifier/momentum.go`, `pillar/worker_momentum.go`, `pillar/content_selector.go`), including a shared Euclidean division library (`test/bend/plasma/arith.bend`) proving `Nat.divmod` specification, floor bounds, cancellation, and divisor anti-monotonicity from first principles.
+
+Key `go-zenon/dev` behavioral parity captured directly in the model:
+- **Fusion admission rules (`implementation/plasma.go:46-82`, `vm/plasma.go:64,97,126`)**: `Fuse{from, beneficiary, amount}` enforces `amount > 0`, `amount >= fuse_min`, and `amount % fuse_unit == 0`, fixes `expiry = height + fuse_expiry`, and caps usable fused plasma per account at `Nat.min(fused[acc], max_fused_acc)` while conserving uncapped locked QSR.
+- **`Submit` -> `pending` -> `Tick` selection vs standalone `Confirm` separation**:
+  - `Submit` models pool admission (`vm.enoughPlasma` + `verifier.AccountBlock` with `strictPoW=true`, NO `dp.ValidPrice`), locks `used[from] += fused_req`, and enqueues the block into `pending`.
+  - `Tick` models momentum closing (`worker_momentum` + `content_selector`): selects pending blocks passing `Dp.valid_price` and `MaxBasePlasmaInMomentum` (with a per-address skipped set so once any block from `from` is skipped, every later pending block from `from` is also skipped per `pillar/content_selector.go:325-335`), attributes nominal base plasma via `Dp.compute_base`, releases `used[from]` **ONLY for confirmed/included blocks** (retaining `used[from]` and `pending` entries for unconfirmed blocks per `vm/plasma.go:76-101`), advances prices post-spork, increments `height`, and resets `mom_fused = mom_pow = 0`.
+  - `Confirm` models standalone in-momentum verification (`strictPoW=false` preserving pre-spork legacy PoW replay, plus post-spork `verifier.Momentum`'s `dp.ValidPrice` and `MaxBasePlasmaInMomentum`) without mutating `pending`, `used`, or momentum base-plasma totals; `Tick` is the sole momentum-building and pricing transition.
+- **Pre-spork vs post-spork plasma caps & genesis height-1 guard**: `Pow.to_plasma` and `Plasma.max_block` lift caps (`max_pow_pre`/`max_plasma_pre` -> `max_plasma_dp`) when `DynamicPlasmaSpork` is enforced; `Spork.enforced` enforces `height > 1` (`chain/cache/spork.go:19`), and `ActivateSpork` schedules enforcement at `height + spork_delay`.
+- **Exact `dp.nextResourcePrice` (Euclidean `Div` vs truncated `Quo`)**: returns `cur` directly at `used == target`; divides by `target` then `price_denom` (using `Nat.div_ceil` on `step_down` to match Go's Euclidean `big.Int.Div` toward $-\infty$, verified directly by `dp_step_down_euclidean_exact` and mutant `dp-step-down-uses-quo`); clamps to `[floor(cur*(100-pct)/100), floor(cur*(100+pct)/100)]`; floors at `scale` (`MinResourcePrice`).
+
+### Laws (54)
+
+| Law(s) | Statement |
+|---|---|
+| `qsr_conserved`, `fusion_plasma_balance_conserved`, `fused_equals_locked_preserved` | `Bal.sum(bals) + Fusions.held(fusions)` and `Bal.sum(bals) + Bal.sum(fused)` are invariant; `total_fused == total_locked` is preserved across every sequence |
+| `cancel_refuse_no_amplification` | Full-state story: fusing 6 QSR (fixed expiry `1 + 2 = 3`), ticking to height 3, cancelling, retrying cancel, and re-fusing 6 QSR produces exact expected state |
+| `fuse_below_min_refused`, `fuse_non_multiple_refused`, `over_account_fusion_cap_refused` | `Fuse` refuses `amount < fuse_min` or `amount % fuse_unit != 0`; `Submit` refuses `used + fused_req > max_fused_acc` even when uncapped `fused` is larger |
+| `zero_plasma_block_refused`, `zero_base_block_refused`, `below_threshold_block_refused`, `over_max_block_plasma_refused`, `unbacked_fusion_plasma_refused` | Pool admission (`Submit`) refuses zero plasma, zero base, below-threshold plasma, above-cap plasma, and unbacked fusion |
+| `confirm_zero_plasma_refused`, `confirm_zero_base_refused`, `confirm_below_threshold_refused`, `confirm_over_max_block_refused`, `confirm_unbacked_fusion_refused` | Inclusion verification (`Confirm`) enforces the same anti-spam plasma floors and fusion backing |
+| `over_max_base_in_mom_refused`, `tick_respects_max_base_in_mom` | Post-spork `Confirm` and `Tick` pending-block selection never exceed `MaxBasePlasmaInMomentum` |
+| `dp_underpriced_confirm_refused`, `dp_multiplier_refuses_1x`, `submit_admits_underpriced_to_pool`, `dp_multiplier_accepts_2x_nominal_base`, `confirm_is_stateless`, `confirm_then_tick_same_as_tick` | Post-spork `Confirm` refuses `(fused_req*wp + pow_p*fp)*scale < base*fp*wp`, accepts 2x blocks statelessly (`apply(s, Confirm{...}) == s`), and never perturbs a subsequent `Tick` (`[Confirm, Tick] == [Tick]`); `Submit` admits underpriced blocks to `pending` |
+| `select_skipped_account_stays_pending`, `tick_skips_descendant_of_skipped_account`, `tick_keeps_unconfirmed_used_and_pending`, `tick_confirms_priced_and_releases_used` | `Tick` enforces per-address skip (`content_selector.go:325-335`) so later pending blocks from a skipped account stay pending with `used` retained while other accounts confirm and release `used` |
+| `dp_tick_advances_prices_on_congestion`, `tick_resets_momentum_base_totals`, `pre_spork_tick_keeps_prices` | Post-spork `Tick` advances prices on congestion; `Tick` always resets `mom_fused`/`mom_pow` to `0`; pre-spork `Tick` never alters prices |
+| `compute_base_plasma_exact` | `Dp.compute_base` conserves base plasma exactly (`fused_base + pow_base == base`) |
+| `pow_target_monotonic`, `pow_target_legacy_inverts_at_half`, `pre_spork_confirm_uses_legacy_target` | **PR #346 theorems:** unsigned `Pow.target(space, d1) <= Pow.target(space, d2)` for `d1 <= d2`; legacy target wraps at `half`; pre-spork `Confirm` replays legacy PoW target |
+| `strict_submit_pow_cap_refused`, `post_spork_pow_cap_refused`, `post_spork_bad_nonce_refused` | `Submit` enforces `diff <= max_diff_dp` unconditionally; post-spork `Confirm` enforces both `diff <= max_diff_dp` and `digest >= Pow.target(space, diff)` |
+| `height_monotonic`, `spork_activation_irreversible`, `spork_enforcement_irreversible`, `spork_activate_sets_delay` | Height is monotonic; spork activation and enforcement are one-way; `ActivateSpork` schedules `enforce_height = height + spork_delay` |
+| `spork_inactive_not_enforced`, `spork_not_enforced_at_genesis`, `spork_not_enforced_before_height`, `spork_activate_only_by_admin`, `spork_activate_once` | Spork requires admin activation (once), is never enforced when inactive, at height `1`, or before `enforce_height` |
+| `dp_price_floor_held`, `dp_congestion_never_lowers_price`, `dp_step_down_euclidean_exact` | `Dp.next_price >= scale`, congestion never lowers price, and under-target step-down matches Euclidean `Div` (`next_price(20, 9, 10, 10, 50, 20) == 19`, rejecting truncated `Quo` which yields `20`) |
+| `cancel_takes_the_entry`, `cancel_only_by_owner`, `cancel_only_when_expired` | Fusion cancellation removes 1 entry and requires `from == owner` and `height >= expiry` |
+
+### Mutants (37 — all witnessed)
+`fuse-double-fused`, `cancel-keeps-fused`, `cancel-keeps-entry`, `cancel-by-anyone`, `cancel-before-expiry`, `fuse-below-min-accepted`, `fuse-non-multiple-accepted`, `zero-plasma-accepted`, `zero-base-accepted`, `over-max-plasma-accepted`, `unbacked-fusion-accepted`, `fusion-cap-dropped`, `dp-price-not-enforced`, `compute-base-wrong-split`, `pow-target-inverted`, `strict-pow-cap-dropped`, `post-spork-no-pow-cap`, `post-spork-bad-nonce-accepted`, `pre-spork-confirm-uses-unsigned`, `confirm-below-threshold-accepted`, `max-base-in-mom-dropped`, `tick-clears-unconfirmed-used`, `tick-never-advances-prices`, `tick-keeps-mom-totals`, `prices-move-before-spork`, `select-same-account-skip-dropped`, `select-does-not-mark-skipped`, `confirm-mutates-mom-totals`, `spork-reactivate-allowed`, `spork-unauthorized-activate`, `spork-zero-delay`, `spork-enforced-at-height-1`, `spork-enforced-before-height`, `dp-floor-dropped`, `dp-step-up-lowers`, `dp-step-down-uses-quo`, `tick-drops-height`.
+
+---
+
+## Rule 4: Epoch Rewards & Delegation Accounting (`test/bend/rewards/`)
+
+Models Zenon's epoch reward settlement and delegation accounting (`vm/embedded/implementation/pillars.go`, `sentinel.go`, `stake.go`, `common.go`, `consensus/api.go`, `consensus/points.go`), importing `test/bend/plasma/arith.bend` to prove exact proportional distribution caps under integer floor division.
+
+Key `go-zenon/dev` behavioral parity captured directly in the model:
+- **Zero-lock pointer delegation & per-epoch snapshots (`pillars.go:579, 924-1040`, `consensus/api.go:101-129`)**: `Delegate{backer, pillar}` never debits/locks ZNN, requires an active pillar, and replaces any earlier delegation in place; `Undelegate{backer}` deletes the backer's entry (refusing if absent). `AdvanceEpoch{}` snapshots `(cur_epoch, dels, znn)` into `snaps`, and `SettlePillar` reads epoch `ep`'s snapshot rather than live delegations so undelegating after an epoch closes does not forfeit rewards earned in that epoch.
+- **Two-pool Pillar split, `<= 100` validation & `EpochRewardTermsSpork` (`pillars.go:54-62, 445-495, 553-618, 757-804, 902-919`)**: `UpdatePillar` rejects `give_block > 100` or `give_del > 100`. Under `EpochRewardTermsSpork` (`spork_terms=True`), `UpdatePillar` records baseline terms at epoch 0 (if absent) and schedules the new split at `effectiveEpoch = cur_epoch + 1`, so unsettled earlier epochs retain the prior split.
+- **Pillar `produced / expected` delegation scaling (`pillars.go:659, 675-683`)**: `expected == 0` yields `0` for both `BlockReward` and `DelegationReward`; otherwise `DelegationReward = floor(floor(del_budget * produced * del_weight / expected) / total_del_weight)`.
+- **Mid-epoch vs post-revocation eligibility & wired Sentinel strict `> 90%` uptime (`sentinel.go:254`)**: `Revoke` records `rev_ep = Some{cur_epoch}` so `ep > rev_ep` earns `0`. `Sentinel.uptime_ok(active_secs, epoch_dur)` (`epoch_dur * 90 < active_secs * 100`) is wired directly into `Entity.pool_weight(Sentinel{}, ...)` inside `SettleSentinel`.
+- **Multi-epoch settlement loops & `DynamicPlasmaSpork` cap (`pillars.go:713-736`, `sentinel.go:323-339`)**: `SettlePillar`, `SettleSentinel`, and `SettleStake` each loop over all due epochs (`due = cur_epoch - contract_ep`), capped at `max_ep_per_call` (`50` on-chain) when `spork_dp == True` and unbounded pre-spork, returning `Accepted{s}` (exact no-op success) when `due == 0`.
+- **Per-contract isolated `Deposits` & `Collect{role, account}` (`common.go:168-215`)**: Pillar, Sentinel, and Stake `RewardDeposit` tables are stored independently in `Deposits{pillar_deps, sentinel_deps, stake_deps}`; `Collect{role, account}` drains only that contract's deposit table, leaving other contracts' deposits untouched, and refuses when zero.
+
+### Laws (53)
+
+| Law(s) | Statement |
+|---|---|
+| `znn_balances_conserved`, `unique_backers_preserved`, `delegation_weight_bounded_by_znn` | `L.Bal.sum(znn)` is strictly conserved; unique backers are preserved; `Dels.total_weight(dels, znn) <= L.Bal.sum(znn)` |
+| `redelegate_sets_target_pillar`, `redelegate_preserves_total_weight`, `undelegate_removes_backer`, `undelegate_subtracts_weight`, `delegate_revoked_pillar_refused` | Re-delegation replaces cleanly without duplicating weight; undelegation leaves zero ghost weight; delegating to revoked/unknown pillar is refused |
+| `invalid_pillar_give_block_refused`, `invalid_pillar_give_del_refused`, `valid_pcts_preserved`, `valid_prod_preserved`, `terms_valid_pcts_preserved` | `UpdatePillar` refuses `> 100`; entity percentages, `produced <= expected`, and scheduled reward terms validity are preserved across every sequence |
+| `post_revocation_pillar_block_zero`, `post_revocation_pillar_del_zero`, `post_revocation_pool_zero`, `pre_revoked_pool_zero`, `ineligible_pool_zero`, `zero_expected_pillar_block_zero`, `zero_expected_pillar_del_zero` | Post-revocation (`ep > rev_ep`), pre-revoked, ineligible, and `expected == 0` entities always receive `0` |
+| `sentinel_exact_90_pct_ineligible`, `sentinel_exact_90_pct_pool_zero`, `sentinel_uptime_wired_in_settle` | Exact 90% uptime fails `Sentinel.uptime_ok`, yields `0` in `Entity.pool_reward(Sentinel{}, ...)`, and is excluded inside `SettleSentinel` |
+| `pillar_split_exact`, `pillar_budget_cap`, `sentinel_budget_cap`, `stake_budget_cap`, `total_rewards_bounded_by_budget`, `payouts_bounded_by_budget` | Two-pool split is exact; Pillar (with `Terms.resolve` + `produced/expected`), Sentinel, and Stake pools never exceed authorized epoch budgets across arbitrary multi-epoch settlements |
+| `no_double_claim`, `collect_zero_refused`, `collect_conserves_rewards`, `collect_credits_exact_amount`, `collect_role_isolation` | `Bal.drain` prevents double-claim; `Collect{role, acc}` refuses zero, conserves total rewards, credits exact deposit, and leaves every other contract's deposit table untouched |
+| `pillar_epoch_monotonic`, `sentinel_epoch_monotonic`, `stake_epoch_monotonic`, `settle_pillar_not_due_noop`, `settle_sentinel_not_due_noop`, `settle_stake_not_due_noop`, `settle_pillar_never_exceeds_cur_epoch`, `settle_pillar_post_spork_capped`, `settle_sentinel_post_spork_capped`, `settle_stake_post_spork_capped`, `settle_pillar_pre_spork_drains_all`, `settle_pillar_advances_independently` | Ratchets are monotonic, never exceed `cur_epoch`, succeed as no-op when `due == 0`, advance at most `max_ep_per_call` post-spork, drain all due epochs pre-spork, and advance independently per contract |
+| `revoke_only_by_owner`, `revoke_only_when_active`, `revoke_sets_inactive` | Only owner can revoke an active entity, setting `active=False` |
+| `settle_uses_epoch_snapshot`, `epoch_reward_terms_protects_unsettled_epoch`, `pillar_produced_expected_factor_story`, `epoch_lifecycle_story` | Concrete stories proving snapshot payout after `Undelegate`, `EpochRewardTermsSpork` protection of unsettled epochs, `produced/expected` scaling, and full end-to-end multi-epoch lifecycle state equality |
+
+### Mutants (31 — all witnessed)
+`redelegate-duplicates-entry`, `undelegate-keeps-del`, `delegate-revoked-pillar`, `invalid-pillar-pct-accepted`, `post-revocation-earns`, `pre-revoked-earns`, `ineligible-entity-earns`, `zero-expected-pillar-earns`, `sentinel-90-pct-accepted`, `sentinel-uptime-unwired`, `pillar-split-overpays`, `pillar-double-budget`, `sentinel-double-budget`, `stake-double-budget`, `double-claim-leaves-deposit`, `collect-zero-accepted`, `collect-double-payout`, `collect-wrong-account`, `collect-drains-other-contract`, `settle-pillar-not-due`, `settle-sentinel-not-due`, `settle-stake-not-due`, `settle-ignores-spork-cap`, `pillar-ratchet-stuck`, `revoke-by-anyone`, `revoke-twice-allowed`, `revoke-keeps-active`, `settle-uses-live-dels`, `terms-spork-ignored`, `terms-schedule-immediate`, `pillar-ignores-produced-ratio`.
+
+---
+
+## Rust Verification Harness Contract (`crates/zenon-node/tests/bend_laws.rs`)
+
+Steps 4, 5, and 6 of `test/bend/run.sh` drive the integration test target `bend_laws` in crate `zenon-node`. Implementers of `zenon-node` must match this exact CLI, naming, trace, and fault-injection contract so `test/bend/run.sh` passes end-to-end.
+
+### 1. Required Top-Level Test Function Names
+
+All `#[test]` functions in `crates/zenon-node/tests/bend_laws.rs` **MUST be top-level functions** (not nested inside `mod ... { ... }`), so `bend_laws --list` prints bare `<name>: test` matching `^[A-Za-z0-9_]+: test$`. `run.sh` compiles `bend_laws` once via `--no-run --message-format=json`, runs `"$bin" --list`, and requires **exact** set equality on non-exhaustive tests (`NODE_TESTS`) and exhaustive tests (`EXHAUSTIVE_TESTS`):
+
+**Step 4 (`NODE_TESTS` — 10 tests):**
+- `ledger_model_matches_node` (BL-1: written + `BEND_RANDOM` random scenarios vs `ledger/trace.bend`)
+- `replacement_spends_once` (BL-2: pending height replacement spends at most once)
+- `rollback_keeps_total` (BL-3: chain rollback conserves balances + transit and drops orphaned receives)
+- `escrow_model_matches_htlc` (BE-1: written + random HTLC & refund scenarios vs `escrow/trace.bend`)
+- `escrow_model_matches_ptlc` (BE-2: written + random PTLC & refund scenarios vs `escrow/trace.bend`)
+- `escrow_model_matches_stake` (BE-3: pre-`DynamicPlasmaSpork` Stake vs `escrow/trace.bend` `Cancel`)
+- `escrow_model_matches_stake_after_spork` (BE-5: post-`DynamicPlasmaSpork` Stake vs `escrow/trace.bend` `Reclaim`)
+- `escrow_model_matches_fusion` (BE-4: Fusion locks vs `escrow/trace.bend` `Reclaim`)
+- `plasma_model_matches_node` (BP-1: fusion conservation/min/unit/cap, zero/below-threshold/unbacked refusal, Submit->pending->Tick selection vs Confirm separation, PR #346 PoW target & cap, Dynamic Plasma multiplier & `ComputeBasePlasma`, `DynamicPlasmaSpork` gating vs `plasma/trace.bend`)
+- `rewards_model_matches_node` (BR-1: Pillar/Sentinel/Stake multi-epoch settlement & spork cap, dynamic delegation & epoch snapshots, `<= 100` & `EpochRewardTermsSpork`, Pillar `produced/expected`, post-revocation/Sentinel >90% uptime, per-contract isolated `CollectReward` vs `rewards/trace.bend`)
+
+**Step 6 (`EXHAUSTIVE_TESTS` — 8 tests, `name:alphabet_size:extra_depth:tag`):**
+- `exhaustive_ledger:11:0:x`
+- `exhaustive_ledger_after_send:11:0:y`
+- `exhaustive_htlc:9:0:x`
+- `exhaustive_ptlc:9:0:x`
+- `exhaustive_stake:6:1:x`
+- `exhaustive_fusion:6:1:x`
+- `exhaustive_plasma:8:0:x`
+- `exhaustive_rewards:8:0:x`
+
+### 2. Bend Trace Formats (`trace.bend`)
+
+Each rule's `trace.bend` defines `Trace.run(...) -> String`, which the Go oracle (`tools/go-oracle/`) and Rust harness invoke (respecting `BEND_MODE`, `BEND_BIN`, `BEND_IMAGE`, `BEND_SCRATCH`) in chunks (recommended <= 400 scenarios per Bend invocation) and compare line-for-line against the node output:
+
+| Rule | `Trace.run` Output Format |
+|---|---|
+| `ledger` | `<A\|R marks> <bal0> <bal1> ...` |
+| `escrow` | `<A\|R marks (Tick omitted)> <bal0> <bal1> ... entries <count>` |
+| `plasma` | `<A\|R marks (Tick omitted)> <qsr0> ... fused <f0> ... used <u0> ... fusions <count> pending <count> h <height> spork <0\|1> prices <fp> <wp>` |
+| `rewards` | `<A\|R marks> <znn0> ... del <total_del_weight> epochs <cur> <pillar> <sentinel> <stake> pdeps <p0> ... sdeps <s0> ... stdeps <st0> ... payouts <pay0> ...` |
+
+### 3. Structured Stdout Protocol (Steps 4, 5, 6 — `--show-output`)
+
+`run.sh` and `node_faults.py` invoke the compiled `bend_laws` binary directly with `--exact <tests...> --show-output --test-threads=1` (NOT `--nocapture`, so libtest never interleaves `test <name> ... ` with stdout lines and always places each test's stdout inside a dedicated `---- <name> stdout ----` section).
+
+The harness MUST emit these plain lines via `println!` on the main test thread (stdout, NOT `eprintln!`):
+
+- **Scenario mismatch (required on any disagreement; `node_faults.py` checks exact `(scenario, node, model)` tuple equality):**
+  ```text
+  bend-diff: <scenario-name>: the node and the model disagree
+    node:  <node trace line>
+    model: <model trace line>
+  ```
+- **Direct node-state invariant check failure (e.g., entry still present after accepted unlock, refund amount mismatch, beneficiary fused plasma drift):**
+  ```text
+  bend-check: <scenario-name> step <idx>: <details>
+  ```
+- **Unreadable call/state (causes `node_faults.py` to classify run as `ERROR`, never `caught`):**
+  ```text
+  bend-unreadable: <scenario-name>: the call could not be read back: <reason>
+  ```
+- **Armed fault acknowledgement (required inside `---- <test> stdout ----` by `node_faults.py` to prevent stale hooks; MUST be printed on the main test thread from the shared armed-faults registry — see §4):**
+  ```text
+  bend-fault-armed: <fault-name>
+  ```
+- **Step 6 exhaustive summary line (one per test per shard, printed inside `---- <rust_test_name> stdout ----`):**
+  ```text
+  exhaustive: test=<rust_test_name> shard=<i>/<n> depth=<d> steps=<k> compared=<c> names=<sha256_hex> different=<diff>
+  ```
+  where `names` is the lowercase hex SHA-256 of `"\n"`-joined sequence names (`<tag>-<s0>.<s1>...`) in the shard's exact deterministic order (`length = 1..=d`, lexicographic, `count % n == i`).
+
+### 4. Step 5 Fault-Injection Contract (`--features bend-faults`)
+
+`node_faults.py` first builds `zenon-node`'s `bend_laws` test binary **without** `--features bend-faults` and verifies feature isolation across **every selected fault (all 21)** — running each fault's test with `ZENON_BEND_FAULT=<name>` and `BEND_RANDOM=0` and asserting it passes cleanly with zero `bend-fault-armed:` output. It then compiles `bend_laws` **once** with `--features bend-faults` and executes each of the 21 faults, requiring an exact match on the expected `(scenario, node_line, model_line)` diff tuple and any required exact `bend-check:` regex (mirroring upstream `go-zenon/dev/test/bend/node_faults.py`).
+
+All 21 fault hooks live in **`crates/zenon-vm`** (`zenon_vm::{verifier,vm,embedded}`), gated strictly behind `#[cfg(feature = "bend-faults")]` (`bend-faults` is declared exclusively in `crates/zenon-vm/Cargo.toml` and forwarded by `crates/zenon-node/Cargo.toml`; NEVER enabled by default or in release builds).
+
+**Thread-safe stdout capture rule (preventing `STALE` false failures):** Because `println!` from background/worker threads bypasses Rust `libtest`'s per-test stdout capture, fault hooks MUST NOT call `println!` directly. Instead, hooks record their activation via `zenon_vm::bend_faults::record_armed(name)` into a shared thread-safe set (`OnceLock<Mutex<BTreeSet<&'static str>>>`), and the `bend_laws` test harness drains that set and prints `bend-fault-armed: <name>` once per armed fault on the **main test thread** (e.g. via a RAII drop guard before the test panics/returns) so `libtest --show-output` captures it deterministically inside `---- <test> stdout ----`.
+
+| Fault Name | Target Crate & Module | Broken Check | Rust Test | Expected Failing Scenario |
+|---|---|---|---|---|
+| `overspend-accepted` | `zenon-vm` (`vm`) | Accepts send above balance | `ledger_model_matches_node` | `overspend` |
+| `no-received-check` | `zenon-vm` (`verifier::account_block`) | Skips `IsReceived` check | `ledger_model_matches_node` | `double-receive` |
+| `no-recipient-rule` | `zenon-vm` (`verifier::account_block`) | Skips send recipient check | `ledger_model_matches_node` | `two-receivers` |
+| `htlc-unlock-keeps-entry` | `zenon-vm` (`embedded::htlc`) | Omits HTLC entry delete on unlock | `escrow_model_matches_htlc` | `unlock-twice` |
+| `htlc-expired-unlock-succeeds` | `zenon-vm` (`embedded::htlc`) | Returns `Ok` on expired HTLC unlock | `escrow_model_matches_htlc` | `expiry-edge-reclaim` |
+| `htlc-reclaim-before-expiry` | `zenon-vm` (`embedded::htlc`) | Skips HTLC expiry check on reclaim | `escrow_model_matches_htlc` | `expiry-edge-reclaim` |
+| `htlc-reclaim-by-anyone` | `zenon-vm` (`embedded::htlc`) | Skips HTLC maker check on reclaim | `escrow_model_matches_htlc` | `reclaim-twice` |
+| `ptlc-unlock-keeps-entry` | `zenon-vm` (`embedded::ptlc`) | Omits PTLC entry delete on unlock | `escrow_model_matches_ptlc` | `unlock-twice` |
+| `stake-cancel-keeps-amount` | `zenon-vm` (`embedded::stake`) | Does not zero `StakeInfo.Amount` | `escrow_model_matches_stake` | `cancel-twice` |
+| `stake-cancel-twice-after-spork` | `zenon-vm` (`embedded::stake`) | Skips post-spork `ErrStakeAlreadyRevoked` | `escrow_model_matches_stake_after_spork` | `cancel-twice` |
+| `fusion-cancel-keeps-entry` | `zenon-vm` (`embedded::plasma`) | Omits `FusionInfo` delete on cancel | `escrow_model_matches_fusion` | `cancel-twice` |
+| `refund-missing` | `zenon-vm` (`vm`) | Skips refund on failed embedded call | `escrow_model_matches_htlc` | `refund-from-funds` |
+| `refund-doubled` | `zenon-vm` (`vm`) | Refunds 2x on failed embedded call | `escrow_model_matches_htlc` | `refund-from-funds` |
+| `plasma-zero-accepted` | `zenon-vm` (`vm`) | Accepts 0-plasma user account block | `plasma_model_matches_node` | `zero-plasma` |
+| `plasma-cancel-keeps-fused` | `zenon-vm` (`embedded::plasma`) | Omits debit of beneficiary `FusedAmount` | `plasma_model_matches_node` | `cancel-refuse-no-amplification` |
+| `plasma-post-spork-no-pow-cap` | `zenon-vm` (`verifier::account_block`) | Drops strict/post-spork PoW difficulty cap | `plasma_model_matches_node` | `post-spork-pow-cap` |
+| `plasma-dp-price-skipped` | `zenon-vm` (`verifier::momentum`) | Skips `dp.ValidPrice` check during momentum verification post-spork | `plasma_model_matches_node` | `dp-multiplier` |
+| `rewards-double-claim` | `zenon-vm` (`embedded::common`) | Omits `RewardDeposit` delete on `CollectReward` | `rewards_model_matches_node` | `double-claim` |
+| `rewards-revoked-earns` | `zenon-vm` (`embedded::sentinel`) | Ignores `RevokeTimestamp` so revoked sentinels earn post-revocation rewards | `rewards_model_matches_node` | `revoked-gets-zero` |
+| `rewards-undelegate-keeps-del` | `zenon-vm` (`embedded::pillars`) | Omits `DelegationInfo` delete on `Undelegate` | `rewards_model_matches_node` | `delegation-conservation` |
+| `rewards-epoch-resettled` | `zenon-vm` (`embedded::common`) | Bypasses `ErrEpochUpdateTooRecent` in `CanPerformEpochUpdate` | `rewards_model_matches_node` | `epoch-ratchet` |
+
+---
+
+## What a Pass Means (and Does Not Mean)
+
+- **Steps 1–3 passing** proves mathematically (double-checked by the Lean 4.34.0-proven BendTT kernel) that all 160 laws hold universally over all natural-number inputs for all four Bend models, and that every one of the 101 deliberate protocol faults both breaks the proofs and falsifies a concrete law witness.
+- **Steps 4–6 passing** provides strong empirical evidence (written scenarios, seeded random scenarios, 21 injected node faults with verified default-build isolation across all 21 faults, and exhaustive bounded sequences) that `zenon-rs` conforms to the proven Bend models, but does not constitute a direct formal proof over the Rust compiler or network layer.
+- Bend executable traces (`trace.bend` / `witness.bend`) operate on numbers below `2^48`; the universal proofs in `PROOF.bend` hold over unbounded Peano `Nat`.
+
+## Adding a Law or Rule
+
+1. Read `${BEND_HOME:-$HOME/.bend}/guide/GUIDE.md` (or run `bend guide`) before editing any `.bend` file.
+2. Never weaken `LAWS.bend`, insert `@unsafe` or `?TODO`, or drop a mutant to obtain a green check.
+3. To add a law: add the claim to `<rule>/LAWS.bend`, prove `def Laws.<name>` in `<rule>/PROOF.bend`, add a corresponding mutant to `mutants.py` and its computed witness to `<rule>/witness.bend`, and run `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` to confirm Steps 1, 2 (`--verdict`), and 3 (`caught`) all pass.

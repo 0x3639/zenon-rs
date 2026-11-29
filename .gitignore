@@ -1,0 +1,20 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local editor / OS metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Test scratch / logs / runtime node data
+/test/bend/.scratch/
+test/bend/.oracle-h3-*
+/.zenon/
+*.log
+*.profraw
+*.profdata

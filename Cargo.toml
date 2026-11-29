@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zenon-common",
+    "crates/zenon-abi",
+    "crates/zenon-nom",
+    "crates/zenon-wallet",
+    "crates/zenon-p2p",
+    "crates/zenon-pow",
+    "crates/zenon-chain",
+    "crates/zenon-consensus",
+    "crates/zenon-vm",
+    "crates/zenon-genesis",
+    "crates/zenon-protocol",
+    "crates/zenon-pillar",
+    "crates/zenon-node",
+    "crates/zenon-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/zenon-network/go-zenon"
+
+[workspace.dependencies]
+# Internal workspace crates (strictly acyclic DAG; see PORTING.md)
+zenon-common = { path = "crates/zenon-common" }
+zenon-abi = { path = "crates/zenon-abi" }
+zenon-nom = { path = "crates/zenon-nom" }
+zenon-wallet = { path = "crates/zenon-wallet" }
+zenon-p2p = { path = "crates/zenon-p2p" }
+zenon-pow = { path = "crates/zenon-pow" }
+zenon-chain = { path = "crates/zenon-chain" }
+zenon-consensus = { path = "crates/zenon-consensus" }
+zenon-vm = { path = "crates/zenon-vm" }
+zenon-genesis = { path = "crates/zenon-genesis" }
+zenon-protocol = { path = "crates/zenon-protocol" }
+zenon-pillar = { path = "crates/zenon-pillar" }
+zenon-node = { path = "crates/zenon-node" }
+
+# Cryptography & encodings
+sha3 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+ripemd = "0.1"
+blake2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+curve25519-dalek = "4"
+k256 = { version = "0.13", features = ["ecdsa", "schnorr", "ecdh", "arithmetic"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+aes = "0.8"
+ctr = "0.9"
+bip39 = { version = "2", features = ["zeroize"] }
+bech32 = "0.11"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+hex = "0.4"
+base64 = "0.22"
+regex = "1"
+alloy-rlp = { version = "0.3", features = ["derive"] }
+
+# Numerics, serialization & pure-Rust Send+Sync LSM storage
+num-bigint = { version = "0.4", features = ["serde"] }
+num-traits = "0.2"
+num-integer = "0.1"
+prost = "0.13"
+prost-build = "0.13"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fjall = "3"
+
+# Async runtime, concurrency, networking, RPC, CLI & observability
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+futures = "0.3"
+parking_lot = "0.12"
+arc-swap = "1"
+lru = "0.12"
+libp2p = { version = "0.54", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "autonat", "upnp", "secp256k1", "dns", "macros"] }
+libp2p-stream = "0.2.0-alpha"
+axum = { version = "0.8", features = ["ws"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio-tungstenite = "0.26"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+fs2 = "0.4"
+tempfile = "3"

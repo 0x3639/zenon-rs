@@ -1,0 +1,28 @@
+[package]
+name = "zenon-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+zenon-common.workspace = true
+zenon-genesis.workspace = true
+zenon-node.workspace = true
+zenon-p2p.workspace = true
+zenon-wallet.workspace = true
+
+[[bin]]
+name = "znnd"
+path = "src/bin/znnd.rs"
+
+[[bin]]
+name = "devnet-keygen"
+path = "src/bin/devnet_keygen.rs"
+
+[[bin]]
+name = "genesishash"
+path = "src/bin/genesishash.rs"
