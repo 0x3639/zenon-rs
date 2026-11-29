@@ -4144,6 +4144,15 @@ dependencies = [
 name = "zenon-genesis"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "hex",
+ "num-bigint",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
@@ -4269,6 +4278,26 @@ dependencies = [
 name = "zenon-vm"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "hex",
+ "k256",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "parking_lot",
+ "rand 0.8.8",
+ "regex",
+ "ripemd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sha3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
