@@ -1,0 +1,272 @@
+//! Protocol manager integration test suites (1:1 port of Go's non-mock
+//! `protocol/*_test.go` suites).
+
+pub mod handler_broadcast_test;
+pub mod handler_budget_test;
+pub mod handler_getblocks_test;
+pub mod handler_lifecycle_test;
+pub mod readiness_test;
+pub mod unproductive_peer_test;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use tokio::sync::mpsc;
+use zenon_common::types::Hash;
+use zenon_nom::{AccountBlock, DetailedMomentum, Momentum};
+use zenon_p2p::discover::NodeId;
+use zenon_p2p::{
+    Cap, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError, Peer as P2pPeer,
+    RemoteAddr,
+};
+
+use crate::clock::SteppedClock;
+use crate::error::Error;
+use crate::handler::ProtocolManager;
+use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
+use crate::peer::Peer;
+
+pub fn hash_of(b: u8) -> Hash {
+    let mut raw = [0u8; 32];
+    raw[0] = b;
+    Hash::from_bytes(&raw).unwrap()
+}
+
+pub fn node_id_of(b: u8) -> NodeId {
+    let mut raw = [0u8; 64];
+    raw[0] = b;
+    NodeId(raw)
+}
+
+/// No-op [`ChainBridge`] (`stubChainBridge`).
+#[derive(Default)]
+pub struct StubChainBridge;
+
+impl TxPool for StubChainBridge {
+    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_transactions(&self) -> Vec<AccountBlock> {
+        Vec::new()
+    }
+}
+
+impl ChainManager for StubChainBridge {
+    fn has_block(&self, _hash: Hash) -> bool {
+        false
+    }
+    fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
+    }
+    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
+        None
+    }
+    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
+        Ok(None)
+    }
+    fn current_block(&self) -> Momentum {
+        Momentum::default()
+    }
+    fn status(&self) -> (u64, Hash, Hash) {
+        (0, Hash::ZERO, Hash::ZERO)
+    }
+    fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+        (0, None)
+    }
+    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
+        (0, false, None)
+    }
+    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Stub `p2p::Peer` with a fixed node ID and optional disconnect channel/hook.
+pub struct StubP2pPeer {
+    pub id: NodeId,
+    pub discs: Option<mpsc::UnboundedSender<DiscReason>>,
+    pub on_disc: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl fmt::Debug for StubP2pPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StubP2pPeer").field("id", &self.id).finish()
+    }
+}
+
+impl fmt::Display for StubP2pPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "stub-{}", self.id)
+    }
+}
+
+impl StubP2pPeer {
+    pub fn new(id_byte: u8) -> Arc<Self> {
+        Arc::new(Self {
+            id: node_id_of(id_byte),
+            discs: None,
+            on_disc: parking_lot::Mutex::new(None),
+        })
+    }
+
+    pub fn with_disconnect(
+        id_byte: u8,
+        on_disc: Option<Box<dyn FnOnce() + Send>>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DiscReason>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                id: node_id_of(id_byte),
+                discs: Some(tx),
+                on_disc: parking_lot::Mutex::new(on_disc),
+            }),
+            rx,
+        )
+    }
+}
+
+impl P2pPeer for StubP2pPeer {
+    fn id(&self) -> NodeId {
+        self.id
+    }
+    fn name(&self) -> String {
+        "stub".into()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Custom {
+            network: "tcp".into(),
+            addr: "0.0.0.0:0".into(),
+        }
+    }
+    fn disconnect(&self, reason: DiscReason) {
+        if let Some(tx) = &self.discs {
+            let _ = tx.send(reason);
+        }
+        let cb = self.on_disc.lock().take();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+}
+
+/// `MsgReadWriter` whose reads immediately error and writes succeed.
+pub struct ErrorReadRw;
+
+impl MsgReader for ErrorReadRw {
+    fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
+        Box::pin(async { Err(P2pError::other("no messages")) })
+    }
+}
+
+impl MsgWriter for ErrorReadRw {
+    fn write_msg(&self, _msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl MsgReadWriter for ErrorReadRw {}
+
+pub fn new_stub_peer(id_byte: u8) -> Arc<Peer> {
+    Arc::new(Peer::new(
+        1,
+        1,
+        StubP2pPeer::new(id_byte),
+        Arc::new(ErrorReadRw),
+    ))
+}
+
+/// Stub bridge with settable frontier height, moved flag, and optional insert failure.
+pub struct ReadinessBridge {
+    pub height: AtomicU64,
+    pub moved: AtomicBool,
+    pub fail_insert: AtomicBool,
+}
+
+impl ReadinessBridge {
+    pub fn new(height: u64) -> Arc<Self> {
+        Arc::new(Self {
+            height: AtomicU64::new(height),
+            moved: AtomicBool::new(false),
+            fail_insert: AtomicBool::new(false),
+        })
+    }
+}
+
+impl TxPool for ReadinessBridge {
+    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_transactions(&self) -> Vec<AccountBlock> {
+        Vec::new()
+    }
+}
+
+impl ChainManager for ReadinessBridge {
+    fn has_block(&self, _hash: Hash) -> bool {
+        false
+    }
+    fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
+        Ok(Vec::new())
+    }
+    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
+        None
+    }
+    fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
+        Ok(None)
+    }
+    fn current_block(&self) -> Momentum {
+        Momentum {
+            height: self.height.load(Ordering::SeqCst),
+            ..Default::default()
+        }
+    }
+    fn status(&self) -> (u64, Hash, Hash) {
+        (0, Hash::ZERO, Hash::ZERO)
+    }
+    fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+        if self.fail_insert.load(Ordering::SeqCst) {
+            (0, Some(Error::msg("injected import failure")))
+        } else {
+            (0, None)
+        }
+    }
+    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
+        let moved = self.moved.load(Ordering::SeqCst);
+        let err = if self.fail_insert.load(Ordering::SeqCst) {
+            Some(Error::msg("injected import failure"))
+        } else {
+            None
+        };
+        (0, moved, err)
+    }
+    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+pub fn add_peer(pm: &ProtocolManager, id_byte: u8, td: u64) -> Arc<Peer> {
+    let p = new_stub_peer(id_byte);
+    p.set_td(td);
+    pm.peers.register(Arc::clone(&p)).expect("register peer");
+    p
+}
+
+pub fn new_readiness_manager(
+    min_peers: usize,
+    height: u64,
+    clock: &Arc<SteppedClock>,
+) -> (Arc<ProtocolManager>, Arc<ReadinessBridge>) {
+    let bridge = ReadinessBridge::new(height);
+    let pm = ProtocolManager::new_with_clock(
+        min_peers,
+        1,
+        Arc::clone(&bridge) as Arc<dyn ChainBridge>,
+        clock.now_fn(),
+    );
+    (pm, bridge)
+}

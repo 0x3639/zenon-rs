@@ -1,0 +1,127 @@
+//! Protocol-facing interfaces (`protocol/interfaces.go`): sync state reporting,
+//! the [`ChainBridge`] adapter consumed by the protocol manager, and the
+//! [`Broadcaster`] used by the pillar producer.
+
+use std::fmt;
+use std::sync::Arc;
+
+use zenon_chain::ChainError;
+use zenon_common::types::Hash;
+use zenon_nom::{
+    AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
+};
+
+use crate::error::Error;
+
+/// How far momentum synchronisation with the network has progressed
+/// (`protocol.SyncState`). Exposed over RPC (`stats.syncInfo`), so the numeric
+/// values are part of the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(i32)]
+pub enum SyncState {
+    /// Zero value; never reported.
+    #[default]
+    Unknown = 0,
+    /// The local frontier is behind the best peer's advertised height.
+    Syncing = 1,
+    /// The local frontier has caught up.
+    SyncDone = 2,
+    /// Fewer peers are connected than the configured minimum (overrides both).
+    NotEnoughPeers = 3,
+}
+
+impl SyncState {
+    /// The RPC numeric value.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+impl fmt::Display for SyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", *self as i32)
+    }
+}
+
+/// A snapshot of momentum synchronisation progress (`protocol.SyncInfo`).
+///
+/// `current_height` is the local frontier momentum height and `target_height`
+/// is the frontier height advertised by the best-known peer, or 0 when no
+/// peers are connected. JSON field names: `state`, `currentHeight`,
+/// `targetHeight`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncInfo {
+    pub state: SyncState,
+    pub current_height: u64,
+    pub target_height: u64,
+}
+
+/// Go `InsertChain` return value: `(index, err)`. On failure `index` is the
+/// position of the momentum that failed (or the batch verdict position).
+pub type InsertChainResult = (usize, Option<Error>);
+
+/// Peer-gossiped account block exchange (`protocol.txPool`).
+pub trait TxPool: Send + Sync {
+    /// Validates and inserts peer-gossiped account blocks into the uncommitted
+    /// pool. Stale embedded-address blocks beyond the peer acknowledgement window
+    /// are skipped without aborting subsequent blocks in the batch; when that
+    /// happens, the returned policy error is informational even though later
+    /// blocks in the batch may have been applied.
+    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error>;
+
+    /// Returns pending transactions. The vector is owned by the caller.
+    fn get_transactions(&self) -> Vec<AccountBlock>;
+}
+
+/// Momentum serving and insertion (`protocol.chainManager`).
+pub trait ChainManager: Send + Sync {
+    fn has_block(&self, hash: Hash) -> bool;
+    fn get_block_hashes_from_hash(&self, hash: Hash, amount: u64) -> Result<Vec<Hash>, Error>;
+    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>>;
+    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error>;
+    fn current_block(&self) -> Momentum;
+    /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
+    fn status(&self) -> (u64, Hash, Hash);
+
+    fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult;
+    /// [`ChainManager::insert_chain`] that also reports whether the canonical
+    /// frontier is different after the call, read under the insert lock the call
+    /// holds: false for a batch the node already had and for a replacement that
+    /// was rejected and restored, true when new momentums stayed on the chain,
+    /// with or without a later error.
+    fn insert_chain_moved(&self, chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>);
+    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), Error>;
+}
+
+/// Adapts the chain for the protocol layer (`protocol.ChainBridge`).
+///
+/// The [`ChainManager`] side serves and inserts momentums — in eth/61 terms a
+/// momentum is a block and `status` reports the frontier momentum height as the
+/// total difficulty — while the [`TxPool`] side exchanges uncommitted account
+/// blocks, the protocol's transactions.
+pub trait ChainBridge: TxPool + ChainManager {}
+
+impl<T: TxPool + ChainManager + ?Sized> ChainBridge for T {}
+
+/// How the rest of the node hands locally produced blocks to the network
+/// (`protocol.Broadcaster`): blocks are inserted into the chain first and relayed
+/// to peers only if the insertion succeeds. It also reports sync progress, since
+/// producers must not act on a stale frontier.
+pub trait Broadcaster: Send + Sync {
+    fn sync_info(&self) -> SyncInfo;
+
+    /// The producer's gate: false while too few peers are connected, while
+    /// downloaded blocks are being imported, and while the node is behind a
+    /// higher advertised height or a download session towards one is running,
+    /// unless nothing has been imported for the stall window.
+    fn ready_to_produce(&self) -> bool;
+
+    /// Inserts a momentum produced by this node into the chain (cache first) and
+    /// broadcasts it. Failures are logged; a canonical-state-uncertain failure
+    /// invokes the fatal handler.
+    fn create_momentum(&self, transaction: MomentumTransaction, detailed: DetailedMomentum);
+
+    /// Inserts an account block produced by this node and broadcasts it,
+    /// returning the insert error to the caller.
+    fn create_account_block(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError>;
+}
