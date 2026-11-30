@@ -109,7 +109,8 @@ pub fn can_perform_epoch_update(
     let end_unix = system_time_to_unix_secs(current_epoch_end_time);
 
     if frontier_unix < end_unix.saturating_add(context.params().reward_time_limit)
-        && !bend_faults::is_fault_armed(bend_faults::REWARDS_EPOCH_RESETTLED)
+        && !(bend_faults::is_fault_armed(bend_faults::REWARDS_EPOCH_RESETTLED)
+            && context.is_dynamic_plasma_spork_enforced())
     {
         return Err(VmError::EpochUpdateTooRecent.into());
     }

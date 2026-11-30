@@ -1795,3 +1795,24 @@ fn test_get_unreceived_blocks_by_address_exactly_at_scan_bound() {
     assert_eq!(err.message(), err_page_index_param_too_big().message());
     f.mock.stop_panic();
 }
+
+#[test]
+fn test_check_token_id_valid_unknown_returns_data_non_existent() {
+    let mock = MockZenonImpl::new();
+    let chain = mock.chain();
+
+    // Known token (ZNN) and zero token succeed.
+    assert!(crate::rpc::api::check_token_id_valid(&chain, Some(ZNN_TOKEN_STANDARD)).is_ok());
+    assert!(crate::rpc::api::check_token_id_valid(&chain, Some(ZenonTokenStandard::ZERO)).is_ok());
+    assert!(crate::rpc::api::check_token_id_valid(&chain, None).is_ok());
+
+    // Unknown token standard propagates `data non existent` matching Go `rpc/api/utils.go:72-74`.
+    let unknown = ZenonTokenStandard::from_bytes(&[0xab; 10]).unwrap();
+    let err = crate::rpc::api::check_token_id_valid(&chain, Some(unknown)).unwrap_err();
+    assert!(
+        err.message().contains("data non existent"),
+        "expected 'data non existent', got {:?}",
+        err.message()
+    );
+    mock.stop_panic();
+}

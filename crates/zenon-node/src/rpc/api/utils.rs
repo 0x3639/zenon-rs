@@ -75,17 +75,8 @@ pub fn check_token_id_valid(
     let store = chain
         .get_frontier_momentum_store()
         .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-    match store.get_token_info_by_ts(ts) {
-        Ok(_) => Ok(()),
-        Err(zenon_chain::ChainError::Definition(zenon_abi::definition::DefinitionError::Vm(
-            zenon_abi::constants::ERR_DATA_NON_EXISTENT,
-        ))) => Err(RpcCallError::default_code("ts doesn\u{2019}t exist")),
-        Err(err) => {
-            if err.to_string().contains("data non existent") {
-                Err(RpcCallError::default_code("ts doesn\u{2019}t exist"))
-            } else {
-                Err(RpcCallError::from_display(err))
-            }
-        }
-    }
+    store
+        .get_token_info_by_ts(ts)
+        .map(|_| ())
+        .map_err(RpcCallError::from_display)
 }
