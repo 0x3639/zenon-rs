@@ -27,9 +27,9 @@ pub fn system_time_to_unix_secs(t: SystemTime) -> i64 {
             let d = err.duration();
             let secs = d.as_secs() as i64;
             if d.subsec_nanos() == 0 {
-                -secs
+                secs.wrapping_neg()
             } else {
-                -secs - 1
+                secs.wrapping_neg().wrapping_sub(1)
             }
         }
     }
@@ -116,5 +116,13 @@ mod tests {
         assert_eq!(system_time_to_unix_secs(t), -10);
         let t_sub = UNIX_EPOCH - Duration::from_millis(500);
         assert_eq!(system_time_to_unix_secs(t_sub), -1);
+    }
+
+    #[test]
+    fn min_i64_unix_secs_roundtrip_no_panic() {
+        let t = unix_secs_to_system_time(i64::MIN);
+        assert_eq!(system_time_to_unix_secs(t), i64::MIN);
+        let t_sub = UNIX_EPOCH - Duration::new(i64::MAX as u64, 500_000_000);
+        assert_eq!(system_time_to_unix_secs(t_sub), i64::MIN);
     }
 }
