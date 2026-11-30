@@ -4232,6 +4232,16 @@ dependencies = [
 name = "zenon-pillar"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
+ "hex",
+ "num-bigint",
+ "num-traits",
+ "parking_lot",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
@@ -4264,6 +4274,19 @@ dependencies = [
 name = "zenon-protocol"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
+ "bytes",
+ "futures",
+ "hex",
+ "lru",
+ "num-bigint",
+ "parking_lot",
+ "rand 0.8.8",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
