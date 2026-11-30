@@ -1,0 +1,650 @@
+//! `"ledger"` JSON-RPC namespace (`rpc/api/ledger.go`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use zenon_chain::store::{Account as AccountStore, AccountMailbox};
+use zenon_chain::Chain;
+use zenon_common::time::unix_secs_to_system_time;
+use zenon_common::types::{is_embedded_address, Address, Hash};
+use zenon_vm::new_supervisor_with_params;
+
+use crate::rpc::api::errors::{
+    err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
+    err_page_index_param_too_big, err_page_size_param_too_big, err_param_is_null,
+};
+use crate::rpc::api::ledger_types::{
+    detailed_momentums_by_height, ledger_account_block_to_rpc, ledger_account_blocks_to_rpc,
+    ledger_account_blocks_to_rpc_with_store, ledger_momentum_to_rpc, ledger_momentums_to_rpc,
+    ledger_token_info_to_rpc, AccountBlock, AccountBlockList, AccountInfo, BalanceInfo,
+    DetailedMomentumList, Momentum, MomentumList, DETAILED_MOMENTUMS_BYTE_BUDGET,
+};
+use crate::rpc::api::utils::{
+    check_token_id_valid, get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
+};
+use crate::rpc::server::{
+    check_max_args, decode_arg, decode_opt_arg_with, RpcCallError, RpcService, ServiceBuilder,
+};
+use crate::zenon::Zenon;
+
+/// Limits specific to `ledger.getUnreceivedBlocksByAddress`.
+pub const UNRECEIVED_MAX_PAGE_SIZE: u32 = 50;
+pub const UNRECEIVED_QUERY_SIZE: u64 = 500;
+pub const UNRECEIVED_MAX_SCAN: u64 = 10_000;
+
+/// Implements the `"ledger"` JSON-RPC namespace.
+pub struct LedgerApi {
+    z: Arc<dyn Zenon>,
+    chain: Arc<dyn Chain>,
+    detailed_momentums_byte_budget: usize,
+}
+
+impl LedgerApi {
+    pub fn new(z: Arc<dyn Zenon>) -> Self {
+        let chain = z.chain();
+        Self {
+            z,
+            chain,
+            detailed_momentums_byte_budget: DETAILED_MOMENTUMS_BYTE_BUDGET,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_detailed_budget(mut self, budget: usize) -> Self {
+        self.detailed_momentums_byte_budget = budget;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_chain(mut self, chain: Arc<dyn Chain>) -> Self {
+        self.chain = chain;
+        self
+    }
+
+    /// `ledger.string` (exposed in Go because `LedgerApi.String()` is an exported method).
+    pub fn string_name(&self) -> &'static str {
+        "LedgerApi"
+    }
+
+    /// `ledger.publishRawTransaction`
+    pub fn publish_raw_transaction(&self, block: Option<AccountBlock>) -> Result<(), RpcCallError> {
+        let Some(block) = block else {
+            return Err(err_param_is_null().into());
+        };
+
+        let node_chain_id = self.chain.chain_identifier();
+        if block.block.chain_identifier != 0 && block.block.chain_identifier != node_chain_id {
+            return Err(RpcCallError::default_code(format!(
+                "the block has a different network Id ({}) from the node ({})",
+                block.block.chain_identifier, node_chain_id
+            )));
+        }
+
+        let mut lb = block.to_ledger_block();
+        if is_embedded_address(lb.address) {
+            return Err(err_embedded_address_not_allowed().into());
+        }
+        check_token_id_valid(&self.chain, Some(lb.token_standard))?;
+
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("failed to get latest momentum"))?;
+        let frontier = store
+            .get_frontier_momentum()
+            .map_err(RpcCallError::from_display)?;
+        if frontier.is_none() {
+            return Err(RpcCallError::default_code("failed to get latest momentum"));
+        }
+
+        let supervisor = new_supervisor_with_params(
+            Some(self.z.chain()),
+            Some(self.z.consensus()),
+            self.z.params(),
+        );
+        let transaction = supervisor
+            .apply_block(&mut lb)
+            .map_err(RpcCallError::from_display)?;
+
+        self.z
+            .broadcaster()
+            .create_account_block(transaction)
+            .map_err(RpcCallError::from_display)
+    }
+
+    /// `ledger.getUnconfirmedBlocksByAddress`
+    pub fn get_unconfirmed_blocks_by_address(
+        &self,
+        address: Address,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<AccountBlockList, RpcCallError> {
+        if page_size > RPC_MAX_PAGE_SIZE {
+            return Err(err_page_size_param_too_big().into());
+        }
+
+        let uncommitted = self
+            .chain
+            .get_uncommitted_account_blocks_by_address(address);
+        let (start, end) = get_range(page_index, page_size, uncommitted.len() as u32);
+        let list = ledger_account_blocks_to_rpc(&self.chain, &uncommitted[start..end])?;
+
+        Ok(AccountBlockList {
+            list,
+            count: uncommitted.len(),
+            more: false,
+        })
+    }
+
+    /// `ledger.getFrontierAccountBlock`
+    pub fn get_frontier_account_block(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountBlock>, RpcCallError> {
+        let account_store = self.chain.get_frontier_account_store(address);
+        let Some(block) = account_store
+            .frontier()
+            .map_err(RpcCallError::from_display)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ledger_account_block_to_rpc(&self.chain, &block)?))
+    }
+
+    /// `ledger.getAccountBlockByHash`
+    pub fn get_account_block_by_hash(
+        &self,
+        block_hash: Hash,
+    ) -> Result<Option<AccountBlock>, RpcCallError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let Some(block) = store
+            .get_account_block_by_hash(block_hash)
+            .map_err(RpcCallError::from_display)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ledger_account_block_to_rpc(&self.chain, &block)?))
+    }
+
+    /// `ledger.getAccountBlocksByHeight`
+    pub fn get_account_blocks_by_height(
+        &self,
+        address: Address,
+        height: u64,
+        count: u64,
+    ) -> Result<AccountBlockList, RpcCallError> {
+        if height == 0 {
+            return Err(err_height_param_is_zero().into());
+        }
+        if count > RPC_MAX_COUNT_SIZE {
+            return Err(err_count_param_too_big().into());
+        }
+
+        let account_store = self.chain.get_frontier_account_store(address);
+        let Some(frontier) = account_store
+            .frontier()
+            .map_err(RpcCallError::from_display)?
+        else {
+            return Ok(AccountBlockList {
+                list: Vec::new(),
+                count: 0,
+                more: false,
+            });
+        };
+
+        let blocks = account_store
+            .more_by_height(height, count)
+            .map_err(RpcCallError::from_display)?;
+        let list = ledger_account_blocks_to_rpc(&self.chain, &blocks)?;
+
+        Ok(AccountBlockList {
+            list,
+            count: frontier.height as usize,
+            more: false,
+        })
+    }
+
+    /// `ledger.getAccountBlocksByPage`
+    pub fn get_account_blocks_by_page(
+        &self,
+        address: Address,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<AccountBlockList, RpcCallError> {
+        if page_size > RPC_MAX_PAGE_SIZE {
+            return Err(err_page_size_param_too_big().into());
+        }
+
+        let account_store = self.chain.get_frontier_account_store(address);
+        let Some(frontier) = account_store
+            .frontier()
+            .map_err(RpcCallError::from_display)?
+        else {
+            return Ok(AccountBlockList {
+                list: Vec::new(),
+                count: 0,
+                more: false,
+            });
+        };
+
+        let mut start_height =
+            (frontier.height as i64) - ((page_index as i64) + 1) * (page_size as i64) + 1;
+        let mut count = page_size as i64;
+        let too_much = 1 - start_height;
+        if too_much > 0 {
+            start_height = 1;
+            count -= too_much;
+        }
+        if count < 1 {
+            return Ok(AccountBlockList {
+                count: frontier.height as usize,
+                more: false,
+                list: Vec::new(),
+            });
+        }
+
+        let mut ans =
+            self.get_account_blocks_by_height(address, start_height as u64, count as u64)?;
+        ans.list.reverse();
+        ans.more = start_height > 1;
+        Ok(ans)
+    }
+
+    /// `ledger.getAccountInfoByAddress`
+    pub fn get_account_info_by_address(
+        &self,
+        address: Address,
+    ) -> Result<AccountInfo, RpcCallError> {
+        let momentum_store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let account_store = self.chain.get_frontier_account_store(address);
+        let frontier_block = account_store
+            .frontier()
+            .map_err(RpcCallError::from_display)?;
+        let total_num = frontier_block.as_ref().map(|b| b.height).unwrap_or(0);
+
+        let balance_map = account_store
+            .get_balance_map()
+            .map_err(RpcCallError::from_display)?;
+        let mut balance_info_map = BTreeMap::new();
+        for (zts, balance) in balance_map {
+            if let Ok(token_info) = momentum_store.get_token_info_by_ts(zts) {
+                balance_info_map.insert(
+                    zts,
+                    BalanceInfo {
+                        token_info: Some(ledger_token_info_to_rpc(&token_info)),
+                        balance,
+                    },
+                );
+            }
+        }
+
+        Ok(AccountInfo {
+            address,
+            account_height: total_num,
+            balance_info_map,
+        })
+    }
+
+    /// `ledger.getUnreceivedBlocksByAddress`
+    pub fn get_unreceived_blocks_by_address(
+        &self,
+        address: Address,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<AccountBlockList, RpcCallError> {
+        if page_size > UNRECEIVED_MAX_PAGE_SIZE {
+            return Err(err_page_size_param_too_big().into());
+        }
+        let offset = (page_index as u64) * (page_size as u64);
+        if offset >= UNRECEIVED_MAX_SCAN {
+            return Err(err_page_index_param_too_big().into());
+        }
+
+        // Pin account store FIRST, then momentum store (matching Go ledger.go:419-420).
+        let account_store = self.chain.get_frontier_account_store(address);
+        let momentum_store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+
+        let mailbox = momentum_store.get_account_mailbox(address);
+        let (unreceived, more) = scan_unreceived(
+            mailbox.as_ref(),
+            account_store.as_ref(),
+            offset + (page_size as u64),
+        )?;
+
+        if page_size > 0 && (unreceived.len() as u64) <= offset && more {
+            return Err(err_page_index_param_too_big().into());
+        }
+
+        let (start, end) = get_range(page_index, page_size, unreceived.len() as u32);
+        let mut block_list = Vec::with_capacity(end - start);
+        for &hash in &unreceived[start..end] {
+            if let Some(block) = momentum_store
+                .get_account_block_by_hash(hash)
+                .map_err(RpcCallError::from_display)?
+            {
+                block_list.push(block);
+            }
+        }
+
+        let list =
+            ledger_account_blocks_to_rpc_with_store(&self.chain, &momentum_store, &block_list)?;
+
+        Ok(AccountBlockList {
+            list,
+            count: unreceived.len(),
+            more,
+        })
+    }
+
+    /// `ledger.getFrontierMomentum`
+    pub fn get_frontier_momentum(&self) -> Result<Option<Momentum>, RpcCallError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let m = store
+            .get_frontier_momentum()
+            .map_err(RpcCallError::from_display)?;
+        Ok(m.map(ledger_momentum_to_rpc))
+    }
+
+    /// `ledger.getMomentumBeforeTime`
+    pub fn get_momentum_before_time(
+        &self,
+        timestamp: i64,
+    ) -> Result<Option<Momentum>, RpcCallError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        if timestamp < 0 {
+            return Ok(None);
+        }
+        let target = unix_secs_to_system_time(timestamp);
+        let m = store
+            .get_momentum_before_time(target)
+            .map_err(RpcCallError::from_display)?;
+        Ok(m.map(ledger_momentum_to_rpc))
+    }
+
+    /// `ledger.getMomentumByHash`
+    pub fn get_momentum_by_hash(&self, hash: Hash) -> Result<Option<Momentum>, RpcCallError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let m = store
+            .get_momentum_by_hash(hash)
+            .map_err(RpcCallError::from_display)?;
+        Ok(m.map(ledger_momentum_to_rpc))
+    }
+
+    /// `ledger.getMomentumsByHeight`
+    pub fn get_momentums_by_height(
+        &self,
+        height: u64,
+        count: u64,
+    ) -> Result<MomentumList, RpcCallError> {
+        if height == 0 {
+            return Err(err_height_param_is_zero().into());
+        }
+        if count > RPC_MAX_COUNT_SIZE {
+            return Err(err_count_param_too_big().into());
+        }
+
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let frontier = store
+            .get_frontier_momentum()
+            .map_err(RpcCallError::from_display)?
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+
+        let momentums = store
+            .get_momentums_by_height(height, true, count)
+            .map_err(RpcCallError::from_display)?;
+
+        Ok(MomentumList {
+            list: ledger_momentums_to_rpc(momentums),
+            count: frontier.height as usize,
+        })
+    }
+
+    /// `ledger.getMomentumsByPage`
+    pub fn get_momentums_by_page(
+        &self,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<MomentumList, RpcCallError> {
+        if page_size > RPC_MAX_PAGE_SIZE {
+            return Err(err_page_size_param_too_big().into());
+        }
+
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let frontier = store
+            .get_frontier_momentum()
+            .map_err(RpcCallError::from_display)?
+            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+
+        let mut start_height =
+            (frontier.height as i64) - ((page_index as i64) + 1) * (page_size as i64) + 1;
+        let mut count = page_size as i64;
+        let too_much = 1 - start_height;
+        if too_much > 0 {
+            start_height = 1;
+            count -= too_much;
+        }
+        if count < 1 {
+            return Ok(MomentumList {
+                count: frontier.height as usize,
+                list: Vec::new(),
+            });
+        }
+
+        let mut ans = self.get_momentums_by_height(start_height as u64, count as u64)?;
+        ans.list.reverse();
+        Ok(ans)
+    }
+
+    /// `ledger.getDetailedMomentumsByHeight`
+    pub fn get_detailed_momentums_by_height(
+        &self,
+        height: u64,
+        count: u64,
+    ) -> Result<DetailedMomentumList, RpcCallError> {
+        if count > RPC_MAX_COUNT_SIZE {
+            return Err(err_count_param_too_big().into());
+        }
+        if height == 0 {
+            return Err(err_height_param_is_zero().into());
+        }
+        detailed_momentums_by_height(
+            &self.chain,
+            height,
+            count,
+            self.detailed_momentums_byte_budget,
+        )
+    }
+}
+
+fn scan_unreceived(
+    mailbox: &dyn AccountMailbox,
+    account_store: &dyn AccountStore,
+    need: u64,
+) -> Result<(Vec<Hash>, bool), RpcCallError> {
+    let mut unreceived = Vec::new();
+    let mut examined = 0u64;
+    let mut more = false;
+    mailbox
+        .for_each_unreceived_account_block_hash(&mut |hash| {
+            examined += 1;
+            if !account_store.is_received(hash) {
+                unreceived.push(hash);
+            }
+            if examined == UNRECEIVED_MAX_SCAN
+                || (examined >= UNRECEIVED_QUERY_SIZE && (unreceived.len() as u64) >= need)
+            {
+                more = true;
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .map_err(RpcCallError::from_display)?;
+    Ok((unreceived, more))
+}
+
+impl RpcService for LedgerApi {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        let z = Arc::clone(&self.z);
+        let budget = self.detailed_momentums_byte_budget;
+        let make = move || LedgerApi {
+            chain: z.chain(),
+            z: Arc::clone(&z),
+            detailed_momentums_byte_budget: budget,
+        };
+
+        builder.method("string", |_ctx, args| {
+            check_max_args(&args, 0)?;
+            Ok(serde_json::Value::String("LedgerApi".to_owned()))
+        });
+
+        let m = make.clone();
+        builder.method("publishRawTransaction", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let block: Option<AccountBlock> =
+                decode_opt_arg_with(&args, 0, |raw| AccountBlock::unmarshal_json(raw.as_bytes()))?;
+            m().publish_raw_transaction(block)?;
+            Ok(serde_json::Value::Null)
+        });
+
+        let m = make.clone();
+        builder.method("getUnconfirmedBlocksByAddress", move |_ctx, args| {
+            check_max_args(&args, 3)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            let page_index: u32 = decode_arg(&args, 1)?;
+            let page_size: u32 = decode_arg(&args, 2)?;
+            Ok(serde_json::to_value(
+                m().get_unconfirmed_blocks_by_address(addr, page_index, page_size)?,
+            )?)
+        });
+
+        let m = make.clone();
+        builder.method("getFrontierAccountBlock", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            Ok(serde_json::to_value(m().get_frontier_account_block(addr)?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getAccountBlockByHash", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let hash: Hash = decode_arg(&args, 0)?;
+            Ok(serde_json::to_value(m().get_account_block_by_hash(hash)?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getAccountBlocksByHeight", move |_ctx, args| {
+            check_max_args(&args, 3)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            let height: u64 = decode_arg(&args, 1)?;
+            let count: u64 = decode_arg(&args, 2)?;
+            Ok(serde_json::to_value(
+                m().get_account_blocks_by_height(addr, height, count)?,
+            )?)
+        });
+
+        let m = make.clone();
+        builder.method("getAccountBlocksByPage", move |_ctx, args| {
+            check_max_args(&args, 3)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            let page_index: u32 = decode_arg(&args, 1)?;
+            let page_size: u32 = decode_arg(&args, 2)?;
+            Ok(serde_json::to_value(m().get_account_blocks_by_page(
+                addr, page_index, page_size,
+            )?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getAccountInfoByAddress", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            Ok(serde_json::to_value(
+                m().get_account_info_by_address(addr)?,
+            )?)
+        });
+
+        let m = make.clone();
+        builder.method("getUnreceivedBlocksByAddress", move |_ctx, args| {
+            check_max_args(&args, 3)?;
+            let addr: Address = decode_arg(&args, 0)?;
+            let page_index: u32 = decode_arg(&args, 1)?;
+            let page_size: u32 = decode_arg(&args, 2)?;
+            Ok(serde_json::to_value(
+                m().get_unreceived_blocks_by_address(addr, page_index, page_size)?,
+            )?)
+        });
+
+        let m = make.clone();
+        builder.method("getFrontierMomentum", move |_ctx, args| {
+            check_max_args(&args, 0)?;
+            Ok(serde_json::to_value(m().get_frontier_momentum()?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getMomentumBeforeTime", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let ts: i64 = decode_arg(&args, 0)?;
+            Ok(serde_json::to_value(m().get_momentum_before_time(ts)?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getMomentumByHash", move |_ctx, args| {
+            check_max_args(&args, 1)?;
+            let hash: Hash = decode_arg(&args, 0)?;
+            Ok(serde_json::to_value(m().get_momentum_by_hash(hash)?)?)
+        });
+
+        let m = make.clone();
+        builder.method("getMomentumsByHeight", move |_ctx, args| {
+            check_max_args(&args, 2)?;
+            let height: u64 = decode_arg(&args, 0)?;
+            let count: u64 = decode_arg(&args, 1)?;
+            Ok(serde_json::to_value(
+                m().get_momentums_by_height(height, count)?,
+            )?)
+        });
+
+        let m = make.clone();
+        builder.method("getMomentumsByPage", move |_ctx, args| {
+            check_max_args(&args, 2)?;
+            let page_index: u32 = decode_arg(&args, 0)?;
+            let page_size: u32 = decode_arg(&args, 1)?;
+            Ok(serde_json::to_value(
+                m().get_momentums_by_page(page_index, page_size)?,
+            )?)
+        });
+
+        let m = make;
+        builder.method("getDetailedMomentumsByHeight", move |_ctx, args| {
+            check_max_args(&args, 2)?;
+            let height: u64 = decode_arg(&args, 0)?;
+            let count: u64 = decode_arg(&args, 1)?;
+            Ok(serde_json::to_value(
+                m().get_detailed_momentums_by_height(height, count)?,
+            )?)
+        });
+    }
+}

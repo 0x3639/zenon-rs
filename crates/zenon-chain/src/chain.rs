@@ -507,6 +507,11 @@ impl Chain for ChainImpl {
         // Prime acknowledgement recency rule once cache is up.
         self.account_pool.prime_acknowledgement();
 
+        // Verbatim stdout line from Go `chain/chain.go:126` (consumed by `test/e2e/sporkhalt_test.go`).
+        println!(
+            "Initialized NoM. Height: {}, Hash: {}",
+            frontier.height, frontier.hash
+        );
         tracing::info!(
             target: targets::CHAIN,
             identifier = ?frontier.identifier(),

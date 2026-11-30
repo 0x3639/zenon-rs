@@ -1,0 +1,242 @@
+#![forbid(unsafe_code)]
+
+//! Node lifecycle [`Manager`] for the standalone `znnd` CLI binary.
+//!
+//! 1:1 behavioral port of Go `app/manager.go` (`!libznn`) with SIGINT/SIGTERM
+//! graceful shutdown per `OWNERSHIP.tsv`.
+
+use std::fmt;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use zenon_common::logs::targets;
+use zenon_node::node::{Config, Node};
+
+use crate::config::{init_process_logging, make_config};
+use crate::goflag::ParsedFlags;
+
+/// Owns the [`Node`] for the lifetime of the process: builds the node from CLI
+/// matches or an explicit [`Config`], starts it, handles graceful shutdown
+/// signals, and stops it cleanly (`app.Manager`).
+pub struct Manager {
+    node: Option<Arc<Node>>,
+}
+
+impl fmt::Debug for Manager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Manager")
+            .field("has_node", &self.node.is_some())
+            .finish()
+    }
+}
+
+impl Manager {
+    /// Creates an empty manager with no underlying [`Node`] (a no-op on `stop`/`wait`).
+    ///
+    /// Mirrors Go's bare `&Manager{}` sentinel used in lifecycle guard tests.
+    pub fn empty() -> Self {
+        Self { node: None }
+    }
+
+    /// Builds the node configuration from parsed CLI `flags` ([`make_config`]) and
+    /// constructs the [`Node`] (locking the data directory and opening the wallet,
+    /// without starting networking or RPC yet) (`app.NewNodeManager`).
+    pub fn new(flags: &ParsedFlags) -> Result<Self> {
+        let node_config = make_config(flags)?;
+        let new_node = Node::new(node_config).map_err(|err| {
+            tracing::error!(target: targets::ZENON, reason = %err, "failed to create the node");
+            err
+        })?;
+        Ok(Self {
+            node: Some(new_node),
+        })
+    }
+
+    /// Builds a [`Manager`] directly from an explicit [`Config`], bypassing CLI
+    /// flag parsing (`app.NewNodeManagerFromConfig`).
+    ///
+    /// Performs the same config initialization as [`make_config`] (mutating
+    /// `node_config` in place via `make_paths_absolute` and configuring file
+    /// logging) so that a bare `default_node_config()` with an empty `wallet_path`
+    /// works cleanly.
+    pub fn from_config(node_config: &mut Config) -> Result<Self> {
+        node_config.make_paths_absolute()?;
+        init_process_logging(&node_config.data_path, &node_config.log_level);
+
+        let new_node = Node::new(node_config.clone()).map_err(|err| {
+            tracing::error!(target: targets::ZENON, reason = %err, "failed to create the node");
+            err
+        })?;
+        Ok(Self {
+            node: Some(new_node),
+        })
+    }
+
+    /// Returns a reference to the underlying [`Node`], if present.
+    pub fn node(&self) -> Option<&Arc<Node>> {
+        self.node.as_ref()
+    }
+
+    /// Brings the node online, prints status (producer coinbase and any RPC
+    /// exposure warnings), installs SIGINT/SIGTERM handlers, and awaits node
+    /// shutdown (`Manager.Start` in CLI mode).
+    pub async fn start(&self) -> Result<()> {
+        self.start_node().await?;
+
+        let Some(node) = self.node.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+
+        let signal_task = spawn_shutdown_signal_handler(Arc::clone(&node));
+
+        // Wait for the node to finish shutting down.
+        node.wait().await;
+        signal_task.abort();
+
+        Ok(())
+    }
+
+    /// Performs the non-blocking startup sequence — `node.start()`, status
+    /// printout, and RPC exposure warnings — and returns immediately without
+    /// installing signal handlers or blocking in `wait()` (`Manager.startNode`).
+    pub async fn start_node(&self) -> Result<()> {
+        let Some(node) = self.node.as_ref() else {
+            return Ok(());
+        };
+
+        tracing::info!(target: targets::ZENON, "starting znnd");
+        if let Err(err) = node.start().await {
+            println!("failed to start node; reason:{err}");
+            tracing::error!(target: targets::ZENON, reason = %err, "failed to start node");
+            return Err(anyhow!("failed to start node: {err}"));
+        }
+
+        println!("znnd successfully started");
+        println!("*** Node status ***");
+        let coinbase = node
+            .zenon()
+            .ok()
+            .and_then(|z| z.producer())
+            .and_then(|p| p.get_coin_base());
+        match coinbase {
+            None => println!("* No Pillar configured for current node"),
+            Some(address) => println!("* Producer address detected: {address}"),
+        }
+        for warning in node.rpc_exposure_warnings() {
+            println!("* WARNING: {warning}");
+        }
+
+        Ok(())
+    }
+
+    /// Shuts the node down (`Manager.Stop`).
+    ///
+    /// A failure to stop is logged and not returned; an empty manager is a no-op.
+    pub async fn stop(&self) -> Result<()> {
+        tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+        let Some(node) = self.node.as_ref() else {
+            return Ok(());
+        };
+        if let Err(err) = node.stop().await {
+            tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+        }
+        Ok(())
+    }
+
+    /// Waits until the underlying node has stopped (no-op for an empty manager).
+    pub async fn wait(&self) {
+        if let Some(node) = self.node.as_ref() {
+            node.wait().await;
+        }
+    }
+}
+
+/// Spawns an OS signal handler listening for SIGINT and SIGTERM (Unix) / Ctrl-C
+/// (all platforms) that triggers graceful [`Node::stop`] on the first signal and
+/// warns on subsequent interrupts, matching Go `app/manager.go:86-103`.
+fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigint = match signal(SignalKind::interrupt()) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::error!(target: targets::ZENON, error = %err, "failed to install SIGINT handler");
+                    return;
+                }
+            };
+            let mut sigterm = match signal(SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::error!(target: targets::ZENON, error = %err, "failed to install SIGTERM handler");
+                    return;
+                }
+            };
+
+            let recv_signal = async |sigint: &mut tokio::signal::unix::Signal,
+                                     sigterm: &mut tokio::signal::unix::Signal|
+                   -> bool {
+                tokio::select! {
+                    s = sigint.recv() => s.is_some(),
+                    s = sigterm.recv() => s.is_some(),
+                }
+            };
+
+            if !recv_signal(&mut sigint, &mut sigterm).await {
+                return;
+            }
+            println!("Shutting down znnd");
+
+            let stop_node = Arc::clone(&node);
+            tokio::spawn(async move {
+                tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+                if let Err(err) = stop_node.stop().await {
+                    tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+                }
+            });
+
+            for i in (1..=10).rev() {
+                if !recv_signal(&mut sigint, &mut sigterm).await {
+                    break;
+                }
+                if i > 1 {
+                    tracing::warn!(
+                        target: targets::ZENON,
+                        times = i - 1,
+                        "Please DO NOT interrupt the shutdown process, panic may occur."
+                    );
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            println!("Shutting down znnd");
+
+            let stop_node = Arc::clone(&node);
+            tokio::spawn(async move {
+                tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+                if let Err(err) = stop_node.stop().await {
+                    tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+                }
+            });
+
+            for i in (1..=10).rev() {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    break;
+                }
+                if i > 1 {
+                    tracing::warn!(
+                        target: targets::ZENON,
+                        times = i - 1,
+                        "Please DO NOT interrupt the shutdown process, panic may occur."
+                    );
+                }
+            }
+        }
+    })
+}

@@ -1,0 +1,694 @@
+#![forbid(unsafe_code)]
+
+//! Node configuration loading, JSON overlay, and CLI flag overrides.
+//!
+//! 1:1 behavioral port of Go `app/config.go`, `app/config_test.go`,
+//! `app/config_select_test.go`, and `app/flags_test.go`.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+use serde_json::ser::PrettyFormatter;
+use zenon_common::logs::{self, targets, LogInitError};
+use zenon_node::node::{default_node_config, Config};
+
+use crate::flags::{
+    CONFIG_FILE_FLAG, DATA_PATH_FLAG, GENESIS_FILE_FLAG, IDENTITY_FLAG, LISTEN_HOST_FLAG,
+    LISTEN_PORT_FLAG, LOG_LVL_FLAG, MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG, RPC_ENABLED_FLAG,
+    RPC_LISTEN_ADDR_FLAG, RPC_PORT_FLAG, WALLET_DIR_FLAG, WS_ENABLED_FLAG, WS_LISTEN_ADDR_FLAG,
+    WS_PORT_FLAG,
+};
+use crate::goflag::ParsedFlags;
+
+/// Default configuration filename searched under `<data_path>` when `--config` is omitted.
+pub const DEFAULT_NODE_CONFIG_FILE_NAME: &str = "config.json";
+
+/// Serializes `value` with 4-space indentation matching Go's `json.MarshalIndent(v, "", "    ")`.
+pub(crate) fn to_json_indent_4<T: Serialize>(value: &T) -> serde_json::Result<String> {
+    let mut buf = Vec::new();
+    let formatter = PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
+    value.serialize(&mut ser)?;
+    Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
+}
+
+/// Initializes global file logging under `<data_path>/log`, ignoring
+/// `SetGlobalDefault` if a subscriber is already installed.
+pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
+    match logs::init_logging(Path::new(data_path), log_level) {
+        Ok(_handle) => {}
+        Err(LogInitError::SetGlobalDefault(_)) => {}
+        Err(LogInitError::Io(err)) => {
+            tracing::warn!(
+                target: targets::ZENON,
+                data_path = data_path,
+                error = %err,
+                "failed to initialize file logging"
+            );
+        }
+    }
+}
+
+/// Builds the effective [`Config`] for the parsed CLI `flags` (`app.MakeConfig`).
+///
+/// 1. Starts from a fresh [`default_node_config()`].
+/// 2. Overlays the JSON config file (`--config` or `<data>/config.json`).
+/// 3. Applies overriding command-line flags.
+/// 4. Resolves directory paths to absolute form (`make_paths_absolute`).
+/// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
+///    configuration (with `Producer.Password` redacted).
+pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
+    let mut stdout = io::stdout().lock();
+    make_config_inner(flags, &mut stdout, LoggingMode::Global)
+}
+
+#[derive(Clone, Copy)]
+enum LoggingMode {
+    Global,
+    #[cfg(test)]
+    ScopedFile,
+    #[cfg(test)]
+    None,
+}
+
+fn make_config_inner<W: Write>(
+    flags: &ParsedFlags,
+    out: &mut W,
+    logging_mode: LoggingMode,
+) -> Result<Config> {
+    let mut cfg = default_node_config();
+
+    // 1: Load config file.
+    read_config_from_file(flags, &mut cfg)?;
+
+    // 2: Apply flags, overriding the configuration file values.
+    apply_flags_to_config(flags, &mut cfg);
+
+    // 3: Make dir paths absolute.
+    cfg.make_paths_absolute()?;
+
+    // 4 & 5: Configure file logging and print/log the effective config.
+    let log_and_print = |out: &mut W| {
+        if let Ok(json_str) = to_json_indent_4(&cfg) {
+            let _ = writeln!(out, "Using the following znnd config: {json_str}");
+        }
+        tracing::info!(target: targets::ZENON, config = ?cfg, "using znnd config");
+    };
+
+    match logging_mode {
+        LoggingMode::Global => {
+            init_process_logging(&cfg.data_path, &cfg.log_level);
+            log_and_print(out);
+        }
+        #[cfg(test)]
+        LoggingMode::ScopedFile => {
+            let (subscriber, handle) =
+                logs::build_logging_subscriber(Path::new(&cfg.data_path), &cfg.log_level)?;
+            tracing::subscriber::with_default(subscriber, || {
+                log_and_print(out);
+            });
+            handle.flush()?;
+        }
+        #[cfg(test)]
+        LoggingMode::None => {
+            log_and_print(out);
+        }
+    }
+
+    Ok(cfg)
+}
+
+/// Applies explicitly provided CLI flags onto `cfg` (`app.applyFlagsToConfig`).
+///
+/// Mirrors Go line for line: string flags apply when `ctx.IsSet(name) && len(value) > 0`,
+/// integer flags when `ctx.IsSet(name)` using `ctx.Int(name)` (64-bit Go `int`), and
+/// boolean flags when `ctx.IsSet(name)` using `ctx.Bool(name)`. Omitted flags never
+/// overwrite values read from `config.json`.
+pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
+    let set_string = |name: &str| -> Option<String> {
+        let value = flags.string(name);
+        (flags.is_set(name) && !value.is_empty()).then_some(value)
+    };
+
+    if let Some(data_dir) = set_string(DATA_PATH_FLAG) {
+        cfg.data_path = data_dir;
+    }
+
+    // Wallet
+    if let Some(wallet_dir) = set_string(WALLET_DIR_FLAG) {
+        cfg.wallet_path = wallet_dir;
+    }
+
+    if let Some(genesis_file) = set_string(GENESIS_FILE_FLAG) {
+        cfg.genesis_file = genesis_file;
+    }
+
+    // Network Config
+    if let Some(identity) = set_string(IDENTITY_FLAG) {
+        cfg.name = identity;
+    }
+
+    if flags.is_set(MAX_PEERS_FLAG) {
+        cfg.net.max_peers = flags.int(MAX_PEERS_FLAG);
+    }
+
+    if flags.is_set(MAX_PENDING_PEERS_FLAG) {
+        cfg.net.max_pending_peers = flags.int(MAX_PENDING_PEERS_FLAG);
+    }
+
+    if let Some(listen_host) = set_string(LISTEN_HOST_FLAG) {
+        cfg.net.listen_host = listen_host;
+    }
+
+    if flags.is_set(LISTEN_PORT_FLAG) {
+        cfg.net.listen_port = flags.int(LISTEN_PORT_FLAG);
+    }
+
+    // Http Config
+    if flags.is_set(RPC_ENABLED_FLAG) {
+        cfg.rpc.enable_http = flags.bool(RPC_ENABLED_FLAG);
+    }
+
+    if let Some(http_host) = set_string(RPC_LISTEN_ADDR_FLAG) {
+        cfg.rpc.http_host = http_host;
+    }
+
+    if flags.is_set(RPC_PORT_FLAG) {
+        cfg.rpc.http_port = flags.int(RPC_PORT_FLAG);
+    }
+
+    // WS Config
+    if flags.is_set(WS_ENABLED_FLAG) {
+        cfg.rpc.enable_ws = flags.bool(WS_ENABLED_FLAG);
+    }
+
+    if let Some(ws_host) = set_string(WS_LISTEN_ADDR_FLAG) {
+        cfg.rpc.ws_host = ws_host;
+    }
+
+    if flags.is_set(WS_PORT_FLAG) {
+        cfg.rpc.ws_port = flags.int(WS_PORT_FLAG);
+    }
+
+    // Log Level Config
+    if let Some(log_level) = set_string(LOG_LVL_FLAG) {
+        cfg.log_level = log_level;
+    }
+}
+
+/// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`).
+///
+/// - An explicit non-empty `--config` names the file; read or parse errors fail.
+/// - Without `--config` (or with `--config=`), reads `<data_path>/config.json`:
+///   an entry that genuinely does not exist logs a warning and keeps defaults,
+///   while an existing entry that cannot be read or parsed (including a dangling
+///   symlink) returns an error naming the config file.
+pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
+    let file = flags.string(CONFIG_FILE_FLAG);
+    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {
+        let file = file.as_str();
+        let json_conf = fs::read(file).map_err(|err| {
+            tracing::error!(
+                target: targets::ZENON,
+                configPath = file,
+                error = %err,
+                "Config file given with --config cannot be read"
+            );
+            anyhow!("read {file}: {err}")
+        })?;
+        cfg.apply_json_overlay(&json_conf).map_err(|err| {
+            tracing::error!(
+                target: targets::ZENON,
+                configPath = file,
+                error = %err,
+                "Config malformed: cannot unmarshal the config file content"
+            );
+            anyhow!("parse {file}: {err}")
+        })?;
+        return Ok(());
+    }
+
+    // Second: read default settings from `<data_path>/config.json`.
+    // Go reads `ctx.String(DataPathFlag.Name)`, i.e. the flag's value or its default.
+    let mut data_path = cfg.data_path.clone();
+    let data_dir = flags.string(DATA_PATH_FLAG);
+    if !data_dir.is_empty() {
+        data_path = data_dir;
+    }
+
+    let config_path = Path::new(&data_path).join(DEFAULT_NODE_CONFIG_FILE_NAME);
+    let config_path_display = config_path.display().to_string();
+
+    let json_conf = match fs::read(&config_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // A dangling symlink also reports NotFound on open/read, but the
+            // directory entry itself is present via lstat (`symlink_metadata`).
+            match fs::symlink_metadata(&config_path) {
+                Err(lstat_err) if lstat_err.kind() == io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        target: targets::ZENON,
+                        configPath = %config_path_display,
+                        "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
+                    );
+                    return Ok(());
+                }
+                _ => {
+                    let wrapped = anyhow!(
+                        "config file {} exists but cannot be read (a symlink to a missing target?): {err}",
+                        config_path_display
+                    );
+                    tracing::error!(
+                        target: targets::ZENON,
+                        configPath = %config_path_display,
+                        error = %wrapped,
+                        "Config file exists but cannot be read"
+                    );
+                    return Err(wrapped);
+                }
+            }
+        }
+        Err(err) => {
+            tracing::error!(
+                target: targets::ZENON,
+                configPath = %config_path_display,
+                error = %err,
+                "Config file exists but cannot be read"
+            );
+            return Err(anyhow!("read {config_path_display}: {err}"));
+        }
+    };
+
+    cfg.apply_json_overlay(&json_conf).map_err(|err| {
+        tracing::error!(
+            target: targets::ZENON,
+            error = %err,
+            "Config malformed: please check"
+        );
+        anyhow!("parse {config_path_display}: {err}")
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tracing_subscriber::layer::SubscriberExt;
+    use zenon_common::logs::SaveLogs;
+    use zenon_common::time::RealClock;
+
+    use super::*;
+    use crate::flags::parse_root_flags;
+
+    fn parse_znnd(args: &[&str]) -> ParsedFlags {
+        parse_root_flags(args.iter().copied()).unwrap()
+    }
+
+    fn write_name_config(path: &Path, name: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, format!(r#"{{"Name":"{name}"}}"#)).unwrap();
+    }
+
+    fn read_logs(data_path: &Path) -> String {
+        let mut all = String::new();
+        fn visit(dir: &Path, out: &mut String) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        visit(&p, out);
+                    } else if let Ok(text) = fs::read_to_string(&p) {
+                        out.push_str(&text);
+                    }
+                }
+            }
+        }
+        visit(&data_path.join("log"), &mut all);
+        all
+    }
+
+    // ------------------------------------------------------------------------
+    // 1:1 port of Go `app/config_test.go`
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn test_make_config_does_not_reveal_producer_password() {
+        const SENTINEL: &str = "sentinel-producer-password-7f3a";
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path();
+        let cfg_path = data_path.join("config.json");
+        let file = json!({
+            "DataPath": data_path.to_str().unwrap(),
+            "Producer": {
+                "Address": "z1qqjnwjjpnue8xmmpanz6csze6tcmtzzdtfsww7",
+                "Index": 0,
+                "KeyFilePath": "producer",
+                "Password": SENTINEL,
+            }
+        });
+        fs::write(&cfg_path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let matches = parse_znnd(&["--config", cfg_path.to_str().unwrap()]);
+        let mut stdout_buf = Vec::new();
+        let cfg = make_config_inner(&matches, &mut stdout_buf, LoggingMode::ScopedFile).unwrap();
+        let out = String::from_utf8(stdout_buf).unwrap();
+
+        assert!(
+            out.contains("Using the following znnd config"),
+            "configuration was not printed: {out:?}"
+        );
+        assert!(
+            !out.contains(SENTINEL),
+            "stdout reveals the producer password:\n{out}"
+        );
+        assert!(
+            out.contains("\"KeyFilePath\""),
+            "stdout lost the producer section:\n{out}"
+        );
+
+        let log_contents = read_logs(data_path);
+        assert!(
+            log_contents.contains("using znnd config"),
+            "configuration was not logged:\n{log_contents}"
+        );
+        assert!(
+            !log_contents.contains(SENTINEL),
+            "log file reveals the producer password:\n{log_contents}"
+        );
+
+        // The value is still available for the unlock.
+        let producer = cfg.producer.as_ref().expect("producer should be present");
+        assert_eq!(producer.password.expose(), SENTINEL);
+    }
+
+    // ------------------------------------------------------------------------
+    // 1:1 port of Go `app/config_select_test.go`
+    // ------------------------------------------------------------------------
+
+    // `TestConfig_WithoutConfigFlagIgnoresTheWorkingDirectory` changes the working
+    // directory, so it runs as a `znnd` subprocess with its own working directory in
+    // `tests/cli_smoke.rs` (`config_without_config_flag_ignores_the_working_directory`).
+
+    #[test]
+    fn test_config_explicit_config_flag_wins() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_name_config(&data_dir.path().join("config.json"), "operator");
+        let named_dir = tempfile::tempdir().unwrap();
+        let named = named_dir.path().join("named.json");
+        write_name_config(&named, "named");
+
+        let matches = parse_znnd(&[
+            "--config",
+            named.to_str().unwrap(),
+            "--data",
+            data_dir.path().to_str().unwrap(),
+        ]);
+        let mut sink = Vec::new();
+        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        assert_eq!(cfg.name, "named");
+    }
+
+    #[test]
+    fn test_config_explicit_missing_config_is_an_error() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_name_config(&data_dir.path().join("config.json"), "operator");
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing = missing_dir.path().join("missing.json");
+
+        let matches = parse_znnd(&[
+            "--config",
+            missing.to_str().unwrap(),
+            "--data",
+            data_dir.path().to_str().unwrap(),
+        ]);
+        let mut sink = Vec::new();
+        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+
+        // A read error other than absence, deterministically: a directory.
+        let a_dir = tempfile::tempdir().unwrap();
+        let matches = parse_znnd(&[
+            "--config",
+            a_dir.path().to_str().unwrap(),
+            "--data",
+            data_dir.path().to_str().unwrap(),
+        ]);
+        let mut sink = Vec::new();
+        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+    }
+
+    #[test]
+    fn test_config_empty_explicit_config_falls_back_to_the_data_path() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_name_config(&data_dir.path().join("config.json"), "operator");
+
+        let matches = parse_znnd(&["--config=", "--data", data_dir.path().to_str().unwrap()]);
+        let mut sink = Vec::new();
+        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        assert_eq!(cfg.name, "operator");
+    }
+
+    #[test]
+    fn test_config_missing_implicit_config_is_only_a_warning() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let matches = parse_znnd(&["--data", data_dir.path().to_str().unwrap()]);
+
+        let saver = SaveLogs::new(Arc::new(RealClock));
+        let subscriber = tracing_subscriber::registry().with(saver.clone());
+        let mut sink = Vec::new();
+        let cfg = tracing::subscriber::with_default(subscriber, || {
+            make_config_inner(&matches, &mut sink, LoggingMode::None)
+        })
+        .unwrap();
+
+        assert_eq!(cfg.name, default_node_config().name);
+        let logged = saver.contents();
+        assert!(
+            logged.contains("Config file missing"),
+            "missing-config warning was not logged:\n{logged}"
+        );
+    }
+
+    fn require_implicit_config_error(data_path: &Path) {
+        let matches = parse_znnd(&["--data", data_path.to_str().unwrap()]);
+        let mut sink = Vec::new();
+        let err = make_config_inner(&matches, &mut sink, LoggingMode::None)
+            .expect_err("expected implicit config read error");
+        assert!(
+            err.to_string().contains(DEFAULT_NODE_CONFIG_FILE_NAME),
+            "error {err:?} does not name the config file"
+        );
+    }
+
+    #[test]
+    fn test_config_unreadable_implicit_config_is_an_error() {
+        // Subcase 1: directory at config.json
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME)).unwrap();
+        require_implicit_config_error(dir.path());
+
+        // Subcase 2: permission denied (Unix)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
+            write_name_config(&path, "from-the-data-path");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            struct RestorePerms(std::path::PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600));
+                }
+            }
+            let _restore = RestorePerms(path.clone());
+            if fs::read(&path).is_err() {
+                require_implicit_config_error(dir.path());
+            }
+        }
+    }
+
+    #[test]
+    fn test_config_dangling_symlink_implicit_config_is_an_error() {
+        // Missing file falls back to defaults.
+        let dir = tempfile::tempdir().unwrap();
+        let matches = parse_znnd(&["--data", dir.path().to_str().unwrap()]);
+        let mut sink = Vec::new();
+        let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
+        assert_eq!(cfg.name, default_node_config().name);
+
+        // Dangling symlink is an error.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let target = target_dir.path().join("gone.json");
+            std::os::unix::fs::symlink(&target, dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME))
+                .unwrap();
+            require_implicit_config_error(dir.path());
+        }
+    }
+
+    #[test]
+    fn test_config_malformed_explicit_config_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("named.json");
+        fs::write(&named, r#"{"Name":"#).unwrap();
+
+        let matches = parse_znnd(&["--config", named.to_str().unwrap()]);
+        let mut sink = Vec::new();
+        assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
+    }
+
+    // ------------------------------------------------------------------------
+    // 1:1 port of Go `app/flags_test.go`
+    // ------------------------------------------------------------------------
+
+    fn file_config() -> Config {
+        let mut cfg = default_node_config();
+        cfg.net.listen_host = "10.1.1.1".to_string();
+        cfg.net.listen_port = 41000;
+        cfg.rpc.http_host = "10.2.2.2".to_string();
+        cfg.rpc.http_port = 42000;
+        cfg.rpc.ws_host = "10.3.3.3".to_string();
+        cfg.rpc.ws_port = 43000;
+        cfg
+    }
+
+    fn apply_args(mut initial: Config, args: &[&str]) -> Config {
+        let matches = parse_znnd(args);
+        apply_flags_to_config(&matches, &mut initial);
+        initial
+    }
+
+    #[test]
+    fn test_listen_flags_map_to_their_fields() {
+        type Mutator = fn(&mut Config);
+        let cases: &[(&str, &str, Mutator)] = &[
+            (LISTEN_HOST_FLAG, "10.0.0.5", |c| {
+                c.net.listen_host = "10.0.0.5".to_string()
+            }),
+            (LISTEN_PORT_FLAG, "40000", |c| c.net.listen_port = 40000),
+            (RPC_LISTEN_ADDR_FLAG, "10.0.0.6", |c| {
+                c.rpc.http_host = "10.0.0.6".to_string()
+            }),
+            (RPC_PORT_FLAG, "40001", |c| c.rpc.http_port = 40001),
+            (WS_LISTEN_ADDR_FLAG, "10.0.0.7", |c| {
+                c.rpc.ws_host = "10.0.0.7".to_string()
+            }),
+            (WS_PORT_FLAG, "40002", |c| c.rpc.ws_port = 40002),
+        ];
+
+        for (flag, arg, mutate) in cases {
+            let long = format!("--{flag}");
+            for initial in [default_node_config(), file_config()] {
+                let mut want = initial.clone();
+                mutate(&mut want);
+                let got = apply_args(initial, &[&long, arg]);
+                assert_eq!(got, want, "{long} {arg}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_omitted_listen_flags_preserve_the_configuration() {
+        for initial in [default_node_config(), file_config()] {
+            assert_eq!(apply_args(initial.clone(), &[]), initial);
+        }
+    }
+
+    #[test]
+    fn test_listen_flags_with_default_values_still_apply() {
+        let def = default_node_config();
+        let mut want = file_config();
+        want.net.listen_host = def.net.listen_host.clone();
+        want.net.listen_port = def.net.listen_port;
+        let port_str = def.net.listen_port.to_string();
+        let got = apply_args(
+            file_config(),
+            &["--host", &def.net.listen_host, "--port", &port_str],
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_listen_flags_combined() {
+        let mut want = file_config();
+        want.net.listen_host = "10.0.0.5".to_string();
+        want.net.listen_port = 40000;
+        want.rpc.http_host = "10.0.0.6".to_string();
+        want.rpc.http_port = 40001;
+        want.rpc.ws_host = "10.0.0.7".to_string();
+        want.rpc.ws_port = 40002;
+        let got = apply_args(
+            file_config(),
+            &[
+                "--host",
+                "10.0.0.5",
+                "--port",
+                "40000",
+                "--http-addr",
+                "10.0.0.6",
+                "--http-port",
+                "40001",
+                "--ws-addr",
+                "10.0.0.7",
+                "--ws-port",
+                "40002",
+            ],
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_empty_host_flags_are_ignored() {
+        let initial = file_config();
+        let got = apply_args(
+            initial.clone(),
+            &["--host", "", "--http-addr", "", "--ws-addr", ""],
+        );
+        assert_eq!(got, initial);
+    }
+
+    #[test]
+    fn test_all_remaining_flags_override_config() {
+        let initial = default_node_config();
+        let got = apply_args(
+            initial,
+            &[
+                "--data",
+                "/tmp/custom-data",
+                "--wallet",
+                "/tmp/custom-wallet",
+                "--genesis",
+                "/tmp/custom-genesis.json",
+                "--name",
+                "custom-node",
+                "--max-peers",
+                "25",
+                "--max-pending-peers",
+                "5",
+                "--http=false",
+                "--ws=false",
+                "--loglevel",
+                "debug",
+            ],
+        );
+        assert_eq!(got.data_path, "/tmp/custom-data");
+        assert_eq!(got.wallet_path, "/tmp/custom-wallet");
+        assert_eq!(got.genesis_file, "/tmp/custom-genesis.json");
+        assert_eq!(got.name, "custom-node");
+        assert_eq!(got.net.max_peers, 25);
+        assert_eq!(got.net.max_pending_peers, 5);
+        assert!(!got.rpc.enable_http);
+        assert!(!got.rpc.enable_ws);
+        assert_eq!(got.log_level, "debug");
+    }
+}
