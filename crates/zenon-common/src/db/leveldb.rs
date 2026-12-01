@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use fjall::config::{PartitioningPolicy, PinningPolicy};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use fs2::FileExt;
 use parking_lot::{Mutex, RwLock};
@@ -190,12 +191,27 @@ pub struct FjallDb {
     sync_batch_count: AtomicU64,
 }
 
+/// Block cache size for the main ledger (`nom`) DB (lazy-allocated via `quick_cache`).
+const LEDGER_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+/// Block cache size for consensus/cache DBs (lazy-allocated via `quick_cache`).
+const CONSENSUS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Block cache size for small auxiliary DBs (peerstore/discovery).
+const AUX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn default_worker_threads(max_threads: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, max_threads.max(1))
+}
+
 impl FjallDb {
-    /// Opens or creates a `fjall` database at `dir` with the specified open-file limit,
-    /// acquiring an exclusive OS lock on `<dir>/ZENON.LOCK` before opening `fjall`.
-    pub fn open_with_max_open_files(
+    fn open_with_options(
         dir: impl AsRef<Path>,
         max_open_files: usize,
+        cache_bytes: u64,
+        worker_threads: usize,
+        pin_metadata_blocks: bool,
     ) -> Result<Arc<Self>, DbError> {
         let dir_path = dir.as_ref();
         std::fs::create_dir_all(dir_path).map_err(|e| {
@@ -220,10 +236,28 @@ impl FjallDb {
         })?;
 
         let database = Database::builder(dir_path)
+            .cache_size(cache_bytes)
             .max_cached_files(Some(max_open_files.max(10)))
-            .worker_threads(1)
+            .worker_threads(worker_threads.max(1))
             .open()?;
-        let keyspace = database.keyspace(DEFAULT_KEYSPACE_NAME, KeyspaceCreateOptions::default)?;
+        let keyspace = database.keyspace(DEFAULT_KEYSPACE_NAME, move || {
+            let opts = KeyspaceCreateOptions::default();
+            if pin_metadata_blocks {
+                // Pin index and bloom filter blocks across L0..L3 (and top-level indexes at L4+)
+                // so hot point lookups avoid repeated disk `pread` + `xxh3` checksum verification
+                // on uncached index/filter blocks, matching `goleveldb`'s table-cache behavior.
+                opts.index_block_pinning_policy(PinningPolicy::all(true))
+                    .filter_block_pinning_policy(PinningPolicy::all(true))
+                    .index_block_partitioning_policy(PartitioningPolicy::new([
+                        false, false, false, false, true,
+                    ]))
+                    .filter_block_partitioning_policy(PartitioningPolicy::new([
+                        false, false, false, false, true,
+                    ]))
+            } else {
+                opts
+            }
+        })?;
         Ok(Arc::new(Self {
             state: RwLock::new(Some(FjallOpenState {
                 snapshots: SnapshotRevoker::new(),
@@ -236,14 +270,36 @@ impl FjallDb {
         }))
     }
 
-    /// Opens or creates a `fjall` database at `dir` with default ledger file-handle limits.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Self>, DbError> {
-        Self::open_with_max_open_files(dir, ledger_open_files_cache_capacity())
+    /// Opens or creates a `fjall` database at `dir` with the specified open-file limit,
+    /// acquiring an exclusive OS lock on `<dir>/ZENON.LOCK` before opening `fjall`.
+    pub fn open_with_max_open_files(
+        dir: impl AsRef<Path>,
+        max_open_files: usize,
+    ) -> Result<Arc<Self>, DbError> {
+        Self::open_with_options(dir, max_open_files, AUX_CACHE_BYTES, 1, false)
     }
 
-    /// Opens or creates a `fjall` database at `dir` with consensus/cache file-handle limits.
+    /// Opens or creates a `fjall` database at `dir` with default ledger file-handle limits,
+    /// block cache, compaction workers, and pinned index/filter blocks.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Self>, DbError> {
+        Self::open_with_options(
+            dir,
+            ledger_open_files_cache_capacity(),
+            LEDGER_CACHE_BYTES,
+            default_worker_threads(4),
+            true,
+        )
+    }
+
+    /// Opens or creates a `fjall` database at `dir` with consensus/cache limits.
     pub fn open_consensus(dir: impl AsRef<Path>) -> Result<Arc<Self>, DbError> {
-        Self::open_with_max_open_files(dir, consensus_open_files_cache_capacity())
+        Self::open_with_options(
+            dir,
+            consensus_open_files_cache_capacity(),
+            CONSENSUS_CACHE_BYTES,
+            default_worker_threads(2),
+            true,
+        )
     }
 
     /// Reads the raw value for `key` at the last published batch watermark
@@ -455,9 +511,11 @@ impl FjallSnapshot {
     }
 }
 
-/// Number of key-value pairs buffered per streaming window in [`FjallIterator`].
-/// Keeps memory usage O(1) while allowing `FjallIterator` to be `Send` without `unsafe`.
-const ITER_CHUNK_SIZE: usize = 256;
+/// Initial and maximum streaming window sizes in [`FjallIterator`].
+/// Starting small avoids copying 256 KV pairs on single-entry lookups (such as `last()` for
+/// frontier queries) while ramping up geometrically to `ITER_MAX_CHUNK_SIZE` on full scans.
+const ITER_INITIAL_CHUNK_SIZE: usize = 4;
+const ITER_MAX_CHUNK_SIZE: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkDir {
@@ -487,6 +545,7 @@ struct FjallIterator {
     buf: Vec<(Vec<u8>, Vec<u8>)>,
     buf_dir: Option<ChunkDir>,
     buf_hit_end: bool,
+    chunk_size: usize,
     err: Option<DbError>,
 }
 
@@ -499,6 +558,7 @@ impl FjallIterator {
             buf: Vec::new(),
             buf_dir: None,
             buf_hit_end: false,
+            chunk_size: ITER_INITIAL_CHUNK_SIZE,
             err: None,
         }
     }
@@ -511,6 +571,7 @@ impl FjallIterator {
             buf: Vec::new(),
             buf_dir: None,
             buf_hit_end: true,
+            chunk_size: ITER_INITIAL_CHUNK_SIZE,
             err: Some(err),
         }
     }
@@ -527,7 +588,13 @@ impl FjallIterator {
         prefix_upper_bound(&self.prefix)
     }
 
-    fn fill_chunk(&mut self, dir: ChunkDir, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> bool {
+    fn fill_chunk(
+        &mut self,
+        dir: ChunkDir,
+        lower: Bound<Vec<u8>>,
+        upper: Bound<Vec<u8>>,
+        limit: usize,
+    ) -> bool {
         let Some(ref snap) = self.snapshot else {
             self.pos = FjallIterPos::Released;
             return false;
@@ -556,13 +623,14 @@ impl FjallIterator {
             return false;
         }
 
-        let mut raw_chunk = Vec::with_capacity(ITER_CHUNK_SIZE);
+        let limit = limit.max(1);
+        let mut raw_chunk = Vec::with_capacity(limit);
         let range = fj_snap.range(ks, (lower, upper));
         let mut hit_err: Option<DbError> = None;
 
         match dir {
             ChunkDir::Forward => {
-                for guard in range.take(ITER_CHUNK_SIZE) {
+                for guard in range.take(limit) {
                     match guard.into_inner() {
                         Ok((k, v)) => raw_chunk.push((k.to_vec(), v.to_vec())),
                         Err(e) => {
@@ -573,7 +641,7 @@ impl FjallIterator {
                 }
             }
             ChunkDir::Reverse => {
-                for guard in range.rev().take(ITER_CHUNK_SIZE) {
+                for guard in range.rev().take(limit) {
                     match guard.into_inner() {
                         Ok((k, v)) => raw_chunk.push((k.to_vec(), v.to_vec())),
                         Err(e) => {
@@ -594,7 +662,7 @@ impl FjallIterator {
             return false;
         }
 
-        if raw_chunk.len() < ITER_CHUNK_SIZE {
+        if raw_chunk.len() < limit {
             self.buf_hit_end = true;
         }
 
@@ -615,6 +683,17 @@ impl FjallIterator {
                 };
                 false
             }
+        }
+    }
+
+    fn next_limit_for(&mut self, dir: ChunkDir) -> usize {
+        if self.buf_dir == Some(dir) {
+            let limit = self.chunk_size;
+            self.chunk_size = (self.chunk_size * 4).min(ITER_MAX_CHUNK_SIZE);
+            limit
+        } else {
+            self.chunk_size = (ITER_INITIAL_CHUNK_SIZE * 4).min(ITER_MAX_CHUNK_SIZE);
+            ITER_INITIAL_CHUNK_SIZE
         }
     }
 
@@ -657,7 +736,8 @@ impl StorageIterator for FjallIterator {
             FjallIterPos::AfterLast | FjallIterPos::Released => return false,
         };
         let upper = self.upper_bound();
-        self.fill_chunk(ChunkDir::Forward, lower, upper)
+        let limit = self.next_limit_for(ChunkDir::Forward);
+        self.fill_chunk(ChunkDir::Forward, lower, upper, limit)
     }
 
     fn prev(&mut self) -> bool {
@@ -683,7 +763,8 @@ impl StorageIterator for FjallIterator {
             FjallIterPos::BeforeFirst | FjallIterPos::Released => return false,
         };
         let lower = self.lower_bound();
-        self.fill_chunk(ChunkDir::Reverse, lower, upper)
+        let limit = self.next_limit_for(ChunkDir::Reverse);
+        self.fill_chunk(ChunkDir::Reverse, lower, upper, limit)
     }
 
     fn last(&mut self) -> bool {
@@ -695,7 +776,8 @@ impl StorageIterator for FjallIterator {
         }
         let lower = self.lower_bound();
         let upper = self.upper_bound();
-        if self.fill_chunk(ChunkDir::Reverse, lower, upper) {
+        self.chunk_size = ITER_INITIAL_CHUNK_SIZE;
+        if self.fill_chunk(ChunkDir::Reverse, lower, upper, 1) {
             true
         } else {
             if self.err.is_none() {

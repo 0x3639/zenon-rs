@@ -3349,3 +3349,131 @@ fn test_memdb_manager_clone_from_stopped_starts_active() {
     assert_eq!(get_frontier_identifier(&*clone.frontier().unwrap()), id2);
     expect_value(&*clone.frontier().unwrap(), "k2", "v2");
 }
+
+#[test]
+fn test_merged_db_get_avoids_redundant_has_cascade() {
+    use super::interfaces::RawDb;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRawDb {
+        inner: Arc<dyn RawDb>,
+        gets: Arc<AtomicUsize>,
+        hases: Arc<AtomicUsize>,
+    }
+
+    impl RawDb for CountingRawDb {
+        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(key)
+        }
+        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
+            self.hases.fetch_add(1, Ordering::SeqCst);
+            self.inner.has(key)
+        }
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
+            self.inner.delete(key)
+        }
+        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
+            self.inner.new_iterator(prefix)
+        }
+        fn changes_internal(&self, prefix: &[u8]) -> Result<Patch, DbError> {
+            self.inner.changes_internal(prefix)
+        }
+    }
+
+    let base_raw = new_mem_db_internal();
+    base_raw.put(b"k_base", &[0x00, b'o', b'k']).unwrap();
+    base_raw.put(b"k_del", &[0x00, b'o', b'l', b'd']).unwrap();
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let hases = Arc::new(AtomicUsize::new(0));
+    let counting: Arc<dyn RawDb> = Arc::new(CountingRawDb {
+        inner: base_raw,
+        gets: Arc::clone(&gets),
+        hases: Arc::clone(&hases),
+    });
+
+    // Mirror LdbManager::get()'s 3-deep nested MergedDb stack.
+    let mid_overlay = new_mem_db_internal();
+    mid_overlay.put(b"k_del", &[]).unwrap(); // EnableDelete tombstone shadowing base
+    let nested = MergedDb::new(vec![
+        new_mem_db_internal(),
+        SkipDeletedDb::new(MergedDb::new(vec![
+            mid_overlay,
+            MergedDb::new(vec![new_mem_db_internal(), counting]),
+        ])),
+    ]);
+    let db = enable_delete(nested, false);
+
+    // 1. Key only in bottom layer: must probe bottom layer ONCE (0 has(), 1 get()).
+    assert_eq!(db.get(b"k_base").unwrap(), b"ok");
+    assert_eq!(hases.load(Ordering::SeqCst), 0);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+
+    // 2. Absent key: still probes bottom layer ONCE (0 has(), 1 get()).
+    assert!(db.get(b"k_missing").unwrap_err().is_not_found());
+    assert_eq!(hases.load(Ordering::SeqCst), 0);
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+
+    // 3. Tombstoned key in middle layer shadows base without touching bottom layer at all.
+    assert!(db.get(b"k_del").unwrap_err().is_not_found());
+    assert_eq!(hases.load(Ordering::SeqCst), 0);
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_fjall_iterator_adaptive_chunking_forward_reverse_and_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = FjallDb::open(dir.path()).unwrap();
+    let mut batch = WriteBatch::new();
+    for i in 0..600u32 {
+        batch.put(
+            format!("p:{i:04}").into_bytes(),
+            format!("v:{i:04}").into_bytes(),
+        );
+    }
+    raw.write_batch(&batch, false).unwrap();
+
+    // Forward scan crosses adaptive chunk boundaries (4 -> 16 -> 64 -> 256 -> 256).
+    let mut it = raw.new_raw_iterator(b"p:");
+    let mut fwd = Vec::new();
+    while it.next() {
+        fwd.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+    }
+    assert_eq!(fwd.len(), 600);
+    assert_eq!(fwd[0].0, b"p:0000");
+    assert_eq!(fwd[599].0, b"p:0599");
+
+    // Reverse from AfterLast back to BeforeFirst.
+    let mut rev_from_end = Vec::new();
+    while it.prev() {
+        rev_from_end.push(it.key().unwrap().to_vec());
+    }
+    assert_eq!(rev_from_end.len(), 600);
+    assert_eq!(rev_from_end[0], b"p:0599");
+    assert_eq!(rev_from_end[599], b"p:0000");
+    it.release();
+
+    // `last()` fetches 1 item cleanly, then `prev()` scans all remaining 599 items.
+    let mut it2 = raw.new_raw_iterator(b"p:");
+    assert!(it2.last());
+    assert_eq!(it2.key().unwrap(), b"p:0599");
+    let mut rev_after_last = vec![it2.key().unwrap().to_vec()];
+    while it2.prev() {
+        rev_after_last.push(it2.key().unwrap().to_vec());
+    }
+    assert_eq!(rev_after_last.len(), 600);
+    assert_eq!(rev_after_last[599], b"p:0000");
+    // Reversing direction mid-stream works seamlessly.
+    assert!(it2.next());
+    assert_eq!(it2.key().unwrap(), b"p:0000");
+    assert!(it2.next());
+    assert_eq!(it2.key().unwrap(), b"p:0001");
+    assert!(it2.prev());
+    assert_eq!(it2.key().unwrap(), b"p:0000");
+    it2.release();
+    raw.close().unwrap();
+}

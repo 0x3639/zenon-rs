@@ -23,8 +23,10 @@ impl MergedDb {
 impl RawDb for MergedDb {
     fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
         for layer in &self.dbs {
-            if layer.has(key)? {
-                return layer.get(key);
+            match layer.get(key) {
+                Ok(val) => return Ok(val),
+                Err(DbError::NotFound) => continue,
+                Err(e) => return Err(e),
             }
         }
         Err(DbError::NotFound)

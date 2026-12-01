@@ -5,10 +5,10 @@
 
 use std::fmt::{self, Write as FmtWrite};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
@@ -193,13 +193,19 @@ pub struct RotatingFileWriter {
     inner: Arc<Mutex<RotatingFileState>>,
 }
 
+/// Buffer capacity for [`RotatingFileWriter`] (batches per-line log writes to cut `write(2)` syscalls).
+const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
+/// Maximum time buffered log lines wait before flushing automatically so `tail -f` stays live.
+const LOG_AUTO_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
 struct RotatingFileState {
     path: PathBuf,
     max_size_bytes: u64,
     max_backups: usize,
     max_age: Duration,
     current_size: u64,
-    file: Option<File>,
+    last_flush: Instant,
+    file: Option<BufWriter<File>>,
 }
 
 impl RotatingFileWriter {
@@ -232,16 +238,18 @@ impl RotatingFileWriter {
                 max_backups,
                 max_age,
                 current_size,
-                file: Some(file),
+                last_flush: Instant::now(),
+                file: Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, file)),
             })),
         })
     }
 
-    /// Flushes the underlying file handle.
+    /// Flushes the underlying buffered file handle.
     pub fn flush(&self) -> io::Result<()> {
         let mut st = self.inner.lock();
         if let Some(ref mut f) = st.file {
             f.flush()?;
+            st.last_flush = Instant::now();
         }
         Ok(())
     }
@@ -258,11 +266,15 @@ impl RotatingFileState {
                 .append(true)
                 .open(&self.path)?;
             self.current_size = f.metadata()?.len();
-            self.file = Some(f);
+            self.file = Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, f));
         }
         let f = self.file.as_mut().expect("file opened above");
         let n = f.write(buf)?;
         self.current_size += n as u64;
+        if self.last_flush.elapsed() >= LOG_AUTO_FLUSH_INTERVAL {
+            f.flush()?;
+            self.last_flush = Instant::now();
+        }
         Ok(n)
     }
 
@@ -283,7 +295,8 @@ impl RotatingFileState {
             .append(true)
             .open(&self.path)?;
         self.current_size = 0;
-        self.file = Some(f);
+        self.last_flush = Instant::now();
+        self.file = Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, f));
         self.prune_old_backups();
         Ok(())
     }
@@ -561,6 +574,9 @@ where
         let line = collect_event_logfmt(&*self.clock, event, &ctx);
         let mut w = self.writer.make_writer();
         let _ = w.write_all(line.as_bytes());
+        if *event.metadata().level() <= Level::WARN {
+            let _ = w.flush();
+        }
     }
 }
 
