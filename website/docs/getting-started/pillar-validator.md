@@ -1,0 +1,76 @@
+---
+id: pillar-validator
+title: Pillar Validator Setup
+sidebar_position: 3
+---
+
+# Pillar Validator Setup
+
+`zenon-rs` supports full Pillar momentum production, dynamic content selection (`content_selector`), and hot-synced consensus schedules alongside `go-zenon` Pillars.
+
+:::warning Early Beta Validator Advisory
+Before pointing a mainnet Pillar producer key at an early beta build, test extensively on a local devnet or testnet and keep verified offline backups of your keyfiles. Never run two nodes simultaneously with the same Pillar producer key.
+:::
+
+## 1. Place the Producer Keyfile
+
+Place your encrypted Argon2id + AES-256-GCM producer keyfile (compatible 1:1 with `go-zenon` and Syrius) inside your node's wallet directory (default: `<DataPath>/wallet/`).
+
+## 2. Configure `config.json`
+
+Create `<DataPath>/config.json`:
+
+```json
+{
+  "DataPath": "/var/lib/znn-rs",
+  "Name": "pillar-zenon-rs",
+  "LogLevel": "info",
+  "Producer": {
+    "Address": "z1q...",
+    "Index": 0,
+    "KeyFilePath": "producer-keyfile",
+    "Password": "your-keyfile-password"
+  },
+  "RPC": {
+    "EnableHTTP": true,
+    "EnableWS": true,
+    "HTTPHost": "127.0.0.1",
+    "HTTPPort": 35997,
+    "WSHost": "127.0.0.1",
+    "WSPort": 35998,
+    "HTTPVirtualHosts": ["localhost"]
+  },
+  "Net": {
+    "ListenHost": "0.0.0.0",
+    "ListenPort": 35995,
+    "P2PBackend": "",
+    "MinPeers": 8,
+    "MinConnectedPeers": 16,
+    "MaxPeers": 60,
+    "MaxPendingPeers": 10
+  }
+}
+```
+
+:::info Secret Redaction
+`Producer.Password` is wrapped in `zenon_node::node::Secret`, which automatically prints `[redacted]` in startup config banners, debug logs, and serialized diagnostics.
+:::
+
+## 3. Launch & Verify Production
+
+```bash
+./target/release/znnd --config /var/lib/znn-rs/config.json
+```
+
+Verify peer connectivity and Pillar momentum counts via RPC:
+
+```bash
+curl -s http://127.0.0.1:35997 \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"embedded.pillar.getAll","params":[0,50]}'
+```
+
+## Quorum & Spork Safety
+
+- **Peer Quorum (`MinConnectedPeers`):** Momentum production pauses automatically if connected peers drop below `Net.MinConnectedPeers` (default `16` on mainnet) to prevent isolated single-node forks.
+- **Unknown Spork Fail-Closed Halt:** If an unimplemented spork is activated on-chain, `zenon-rs` refuses to produce or accept blocks past `enforcementHeight - 1`, matching `go-zenon`'s emergency halt behavior identically.

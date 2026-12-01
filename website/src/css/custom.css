@@ -1,0 +1,539 @@
+/* ==========================================================================
+ * zenon-rs Documentation Theme
+ * Styled directly after the Syrius redesign language (syrius.zenon.foo):
+ *   - Surfaces: --page / --bg / --card / --card2 / --card3 / --line
+ *   - Brand palette: ZNN Alien Green (#4fd166), QSR Blue (#006aff),
+ *     Plasma Pink (#f91690), Plasma gradient
+ *   - Typography: Space Grotesk (UI & body) + JetBrains Mono (labels, tables,
+ *     code, tabular numbers)
+ *   - Precision hairlines, 8px radius, 2px left ZNN accent active indicators
+ * ========================================================================== */
+
+:root {
+  /* Syrius Light Theme tokens */
+  --znn-page: #dcdddc;
+  --znn-bg: #eaeaea;
+  --znn-card: #f6f7f6;
+  --znn-card2: #ffffff;
+  --znn-card3: #eef0ee;
+  --znn-line: #d5d8d5;
+  --znn-fg: #141614;
+  --znn-dim: #535853;
+  --znn-faint: #858a85;
+  --znn: #4fd166;
+  --znn-ink: #168a35;
+  --znn-on: #06230d;
+  --qsr: #006aff;
+  --qsr-ink: #0058d6;
+  --pink: #f91690;
+  --pink-ink: #d92f8c;
+  --err: #d40037;
+  --warn: #93700a;
+  --glass: rgba(246, 247, 246, 0.88);
+  --r: 8px;
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --spring: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --plasma: linear-gradient(100deg, var(--znn), #35b7a0 55%, var(--qsr));
+
+  /* Infima mappings */
+  --ifm-font-family-base: 'Space Grotesk', ui-sans-serif, system-ui, 'Segoe UI',
+    sans-serif;
+  --ifm-heading-font-family: 'Space Grotesk', ui-sans-serif, system-ui,
+    'Segoe UI', sans-serif;
+  --ifm-font-family-monospace: 'JetBrains Mono', ui-monospace, Consolas,
+    monospace;
+  --ifm-font-size-base: 15px;
+  --ifm-line-height-base: 1.55;
+  --ifm-code-font-size: 90%;
+
+  --ifm-color-primary: #168a35;
+  --ifm-color-primary-dark: #137a2f;
+  --ifm-color-primary-darker: #11732c;
+  --ifm-color-primary-darkest: #0e5f24;
+  --ifm-color-primary-light: #1a9a3c;
+  --ifm-color-primary-lighter: #1ca23f;
+  --ifm-color-primary-lightest: #21ba49;
+
+  --ifm-background-color: var(--znn-bg);
+  --ifm-background-surface-color: var(--znn-card);
+  --ifm-font-color-base: var(--znn-fg);
+  --ifm-font-color-secondary: var(--znn-dim);
+  --ifm-heading-color: var(--znn-fg);
+  --ifm-color-emphasis-300: var(--znn-line);
+  --ifm-color-emphasis-600: var(--znn-dim);
+  --ifm-color-emphasis-700: var(--znn-fg);
+  --ifm-toc-border-color: var(--znn-line);
+  --ifm-hr-border-color: var(--znn-line);
+  --ifm-global-radius: var(--r);
+  --ifm-code-border-radius: 6px;
+  --ifm-code-background: var(--znn-card3);
+  --ifm-pre-background: var(--znn-card2);
+  --ifm-navbar-background-color: var(--glass);
+  --ifm-navbar-shadow: none;
+  --ifm-navbar-height: 58px;
+  --ifm-footer-background-color: var(--znn-bg);
+  --ifm-footer-color: var(--znn-dim);
+  --ifm-footer-link-color: var(--znn-dim);
+  --ifm-footer-link-hover-color: var(--znn-fg);
+  --ifm-footer-title-color: var(--znn-faint);
+  --ifm-menu-color: var(--znn-dim);
+  --ifm-menu-color-active: var(--znn-fg);
+  --ifm-menu-color-background-active: var(--znn-card2);
+  --ifm-menu-color-background-hover: var(--znn-card);
+  --ifm-card-background-color: var(--znn-card);
+  --ifm-table-border-color: var(--znn-line);
+  --ifm-table-stripe-background: transparent;
+  --docusaurus-highlighted-code-line-bg: color-mix(
+    in srgb,
+    var(--znn) 14%,
+    transparent
+  );
+}
+
+[data-theme='dark'] {
+  /* Syrius Dark Theme tokens (default) */
+  --znn-page: #121312;
+  --znn-bg: #1b1c1b;
+  --znn-card: #262726;
+  --znn-card2: #2e302e;
+  --znn-card3: #363836;
+  --znn-line: #383a38;
+  --znn-fg: #f1f4f1;
+  --znn-dim: #a5aaa5;
+  --znn-faint: #717671;
+  --znn: #4fd166;
+  --znn-ink: #4fd166;
+  --znn-on: #06230d;
+  --qsr: #006aff;
+  --qsr-ink: #5b9dff;
+  --pink: #f91690;
+  --pink-ink: #ff5fb3;
+  --err: #f40442;
+  --warn: #dab544;
+  --glass: rgba(27, 28, 27, 0.86);
+
+  --ifm-color-primary: #4fd166;
+  --ifm-color-primary-dark: #38ca52;
+  --ifm-color-primary-darker: #32c04b;
+  --ifm-color-primary-darkest: #299e3e;
+  --ifm-color-primary-light: #66d87a;
+  --ifm-color-primary-lighter: #72db85;
+  --ifm-color-primary-lightest: #95e4a3;
+
+  --ifm-background-color: var(--znn-page);
+  --ifm-background-surface-color: var(--znn-card);
+  --ifm-code-background: var(--znn-card2);
+  --ifm-pre-background: var(--znn-bg);
+  --ifm-footer-background-color: var(--znn-bg);
+  --docusaurus-highlighted-code-line-bg: color-mix(
+    in srgb,
+    var(--znn) 18%,
+    transparent
+  );
+}
+
+html,
+body {
+  background: var(--ifm-background-color);
+  color: var(--znn-fg);
+  font-feature-settings: 'cv02', 'cv03', 'cv04';
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- Glass Top Navbar (Syrius chrome) ---------- */
+.navbar {
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--znn-line);
+}
+
+.navbar__title {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--znn-fg);
+}
+
+.navbar__link {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--znn-dim);
+  transition: color 150ms var(--ease);
+}
+
+.navbar__link:hover,
+.navbar__link--active {
+  color: var(--znn-fg);
+}
+
+/* ---------- Sidebar (Syrius .list precision navigation) ---------- */
+.theme-doc-sidebar-container {
+  background: var(--znn-bg);
+  border-right: 1px solid var(--znn-line) !important;
+}
+
+.menu {
+  padding: 14px 10px 24px !important;
+}
+
+.menu__list-item-collapsible > .menu__link {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+  padding: 8px 8px 4px;
+}
+
+.menu__list-item-collapsible:hover {
+  background: transparent;
+}
+
+.menu__list-item-collapsible > .menu__link:hover {
+  color: var(--znn-dim);
+  background: transparent;
+}
+
+.menu__link {
+  border-radius: 6px;
+  font-size: 13.5px;
+  color: var(--znn-dim);
+  padding: 6px 10px;
+  transition: background 150ms var(--ease), color 150ms var(--ease);
+}
+
+.menu__link:hover {
+  color: var(--znn-fg);
+  background: var(--znn-card);
+}
+
+.menu__link--active:not(.menu__link--sublist) {
+  color: var(--znn-fg);
+  background: var(--znn-card2);
+  box-shadow: inset 2px 0 0 var(--znn);
+  font-weight: 500;
+}
+
+/* ---------- Right Table of Contents ---------- */
+.table-of-contents {
+  font-size: 12.5px;
+  border-left: 1px solid var(--znn-line);
+}
+
+.table-of-contents__link {
+  color: var(--znn-dim);
+  transition: color 150ms var(--ease);
+}
+
+.table-of-contents__link:hover,
+.table-of-contents__link--active {
+  color: var(--znn-ink);
+  font-weight: 500;
+}
+
+/* ---------- Main Article Typography & Hairline Tables ---------- */
+.markdown h1 {
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin-bottom: 1rem;
+}
+
+.markdown h2 {
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--znn-line);
+  margin-top: 2.25rem;
+}
+
+.markdown h3 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-top: 1.5rem;
+}
+
+.markdown p,
+.markdown li {
+  color: var(--znn-dim);
+}
+
+.markdown strong {
+  color: var(--znn-fg);
+  font-weight: 600;
+}
+
+.markdown a {
+  color: var(--znn-ink);
+  text-decoration: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--znn) 35%, transparent);
+  transition: border-color 150ms var(--ease);
+}
+
+.markdown a:hover {
+  border-bottom-color: var(--znn-ink);
+  text-decoration: none;
+}
+
+/* Tables styled like Syrius .motion / data tables */
+.markdown table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  overflow: hidden;
+  font-size: 13.5px;
+}
+
+.markdown table thead tr {
+  background: var(--znn-bg);
+  border-bottom: 1px solid var(--znn-line);
+}
+
+.markdown table th {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+  text-align: left;
+  border: 0;
+  padding: 10px 14px;
+}
+
+.markdown table td {
+  border: 0;
+  border-top: 1px solid var(--znn-line);
+  padding: 9px 14px;
+  color: var(--znn-dim);
+  vertical-align: top;
+}
+
+.markdown table td:first-child {
+  color: var(--znn-fg);
+}
+
+/* Inline code & Code blocks */
+code {
+  font-family: var(--ifm-font-family-monospace);
+  border: 1px solid var(--znn-line);
+  background: var(--ifm-code-background);
+  color: var(--znn-fg);
+  padding: 0.1rem 0.35rem;
+}
+
+pre code {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.theme-code-block {
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r) !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+
+.theme-code-block .codeBlockTitle_node_modules-\@docusaurus-theme-classic-lib-theme-CodeBlock-Content-styles-module,
+div[class*='codeBlockTitle'] {
+  background: var(--znn-card);
+  border-bottom: 1px solid var(--znn-line);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11.5px;
+  color: var(--znn-dim);
+}
+
+/* ---------- Admonitions matching Syrius .chip palette ---------- */
+.alert {
+  border: 1px solid var(--znn-line);
+  border-left-width: 3px;
+  border-radius: var(--r);
+  box-shadow: none;
+  background: var(--znn-card);
+  color: var(--znn-dim);
+}
+
+.alert--info,
+.alert--secondary {
+  border-left-color: var(--qsr);
+  background: color-mix(in srgb, var(--qsr) 8%, var(--znn-card));
+}
+
+.alert--success {
+  border-left-color: var(--znn);
+  background: color-mix(in srgb, var(--znn) 9%, var(--znn-card));
+}
+
+.alert--warning {
+  border-left-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--znn-card));
+}
+
+.alert--danger {
+  border-left-color: var(--err);
+  background: color-mix(in srgb, var(--err) 10%, var(--znn-card));
+}
+
+/* ---------- Tabs (Syrius .tabs green bottom indicator) ---------- */
+.tabs {
+  border-bottom: 1px solid var(--znn-line);
+}
+
+.tabs__item {
+  border-radius: 0;
+  color: var(--znn-dim);
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-bottom: 2px solid transparent;
+}
+
+.tabs__item:hover {
+  background: transparent;
+  color: var(--znn-fg);
+}
+
+.tabs__item--active {
+  color: var(--znn-fg);
+  border-bottom-color: var(--znn);
+}
+
+/* ---------- Pagination & Breadcrumbs ---------- */
+.pagination-nav__link {
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  transition: border-color 150ms var(--ease), background 150ms var(--ease);
+}
+
+.pagination-nav__link:hover {
+  border-color: var(--znn);
+  background: var(--znn-card2);
+}
+
+.pagination-nav__sublabel {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+}
+
+.pagination-nav__label {
+  color: var(--znn-fg);
+  font-weight: 600;
+}
+
+.breadcrumbs__link {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11.5px;
+  color: var(--znn-dim);
+}
+
+.breadcrumbs__item--active .breadcrumbs__link {
+  background: var(--znn-card);
+  color: var(--znn-fg);
+}
+
+/* ---------- Footer (Syrius flat precision surface) ---------- */
+.footer {
+  border-top: 1px solid var(--znn-line);
+  background: var(--znn-bg);
+}
+
+.footer__title {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+  font-weight: 500;
+}
+
+.footer__link-item {
+  font-size: 13.5px;
+  color: var(--znn-dim);
+}
+
+.footer__link-item:hover {
+  color: var(--znn-ink);
+  text-decoration: none;
+}
+
+.footer__copyright {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11.5px;
+  color: var(--znn-faint);
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--znn-line);
+}
+
+/* ---------- Reusable Syrius Utility Classes ---------- */
+.znn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--znn-line);
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11.5px;
+  color: var(--znn-dim);
+  white-space: nowrap;
+}
+
+.znn-chip-ok {
+  color: var(--znn-ink);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--znn) 14%, transparent);
+}
+
+.znn-chip-wait {
+  color: var(--qsr-ink);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--qsr) 14%, transparent);
+}
+
+.znn-chip-pink {
+  color: var(--pink-ink);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--pink) 14%, transparent);
+}
+
+.znn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--znn);
+  display: inline-block;
+  flex: none;
+  animation: znn-pulse 2.4s var(--ease) infinite;
+}
+
+@keyframes znn-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--znn) 60%, transparent);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+
+kbd {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11px;
+  border: 1px solid var(--znn-line);
+  border-radius: 4px;
+  padding: 1px 6px;
+  background: var(--znn-card2);
+  color: var(--znn-dim);
+  box-shadow: none;
+}

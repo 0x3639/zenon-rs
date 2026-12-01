@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="znn-plasma" x1="3" y1="4" x2="33" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4fd166"/>
+      <stop offset="55%" stop-color="#35b7a0"/>
+      <stop offset="100%" stop-color="#006aff"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="33" height="33" rx="8" fill="#1b1c1b" stroke="#383a38" stroke-width="1.5"/>
+  <path d="M10.5 11.5H25.5L11.5 24.5H25.5" stroke="url(#znn-plasma)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="25.5" cy="11.5" r="2.1" fill="#4fd166"/>
+  <circle cx="10.5" cy="24.5" r="2.1" fill="#006aff"/>
+</svg>

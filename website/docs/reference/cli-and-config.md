@@ -1,0 +1,55 @@
+---
+id: cli-and-config
+title: CLI, Config & libznn FFI
+sidebar_position: 3
+---
+
+# CLI, Configuration & `libznn` FFI
+
+## CLI Usage
+
+```bash
+znnd [FLAGS] [SUBCOMMAND]
+```
+
+### Subcommands
+
+| Subcommand | Description |
+|---|---|
+| `version` | Prints `znnd` version, architecture, Rust version, OS, and commit hash |
+| `license` | Prints the GPL-3.0 license notice matching `go-zenon` |
+| `help` / `h` | Displays root or per-subcommand usage |
+
+### Flags
+
+`znnd` parses all 19 flags from `go-zenon/app/flags.go` with Go `flag.FlagSet` semantics (`-flag` or `--flag`):
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--config` | string | `DataPath/config.json` | JSON node configuration file |
+| `--data` | string | Platform default | Main Zenon data directory |
+| `--wallet` | string | `DataPath/wallet` | Wallet keyfile directory |
+| `--genesis` | string | `DataPath/genesis.json` | Custom `genesis.json` override |
+| `--name` | string | `znn-node` | Node identity advertised to peers |
+| `--host` | string | `0.0.0.0` | P2P listen address (IPv4 or bracketed IPv6) |
+| `--port` | int | `35995` | P2P listen port |
+| `--max-peers` | uint | `60` | Max peers (`0` disables P2P networking) |
+| `--max-pending-peers` | uint | `10` | Max concurrent dial/handshake attempts |
+| `--http` | bool | `false` | Enable HTTP JSON-RPC server |
+| `--http-addr` | string | `127.0.0.1` | HTTP JSON-RPC bind interface |
+| `--http-port` | int | `35997` | HTTP JSON-RPC listen port |
+| `--ws` | bool | `false` | Enable WebSocket JSON-RPC server |
+| `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
+| `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
+| `--loglevel` | string | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--pprof`, `--pprof.addr`, `--pprof.port` | bool / str / u64 | `false` / `127.0.0.1` / `6060` | Accepted for CLI parity (logged as Go-specific) |
+
+## `libznn` C-FFI Shared Library
+
+`zenon-app` builds both an `rlib` and a `cdylib` (`libzenon_app.so` / `libzenon_app.dylib` / `zenon_app.dll`, packaged as `libznn-*` in release archives) exposing the embedded node C ABI:
+
+```c
+int RunNodeWithConfig(const char* config_json);
+```
+
+This matches `go-zenon/cmd/libznn` for embedding an in-process Zenon node in desktop/mobile wallet clients such as Syrius.

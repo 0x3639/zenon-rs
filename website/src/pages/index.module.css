@@ -1,0 +1,390 @@
+/* Landing page layout & components matching syrius.zenon.foo */
+
+.page {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 28px 20px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Hero card styled after Syrius .card.hero with drifting ZNN/QSR/Pink aurora */
+.heroCard {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: 10px;
+  padding: 36px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.heroCard::before {
+  content: '';
+  position: absolute;
+  inset: -40%;
+  z-index: -1;
+  opacity: 0.45;
+  filter: blur(48px);
+  background: radial-gradient(
+      closest-side at 24% 38%,
+      color-mix(in srgb, var(--znn) 45%, transparent),
+      transparent
+    ),
+    radial-gradient(
+      closest-side at 76% 62%,
+      color-mix(in srgb, var(--qsr) 45%, transparent),
+      transparent
+    ),
+    radial-gradient(
+      closest-side at 52% 90%,
+      color-mix(in srgb, var(--pink) 36%, transparent),
+      transparent
+    );
+  animation: heroDrift 18s ease-in-out infinite alternate;
+}
+
+@keyframes heroDrift {
+  from {
+    transform: translate(-3%, -2%) rotate(0deg);
+  }
+  to {
+    transform: translate(3%, 2%) rotate(6deg);
+  }
+}
+
+.heroTop {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.heroMain {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 28px;
+  align-items: center;
+}
+
+@media (max-width: 880px) {
+  .heroMain {
+    grid-template-columns: 1fr;
+  }
+  .heroCard {
+    padding: 24px 20px;
+  }
+}
+
+.heroTitle {
+  font-size: clamp(2rem, 4vw, 2.85rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+  margin: 0 0 12px;
+  color: var(--znn-fg);
+}
+
+.heroAccent {
+  background: var(--plasma);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.heroSub {
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--znn-dim);
+  margin: 0 0 22px;
+  max-width: 58ch;
+}
+
+.heroActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* Syrius pill buttons (.btn & .btn.go) */
+.btnPrimary {
+  font-weight: 600;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 20px;
+  border-radius: 999px;
+  background: var(--plasma);
+  color: #04140a !important;
+  text-decoration: none !important;
+  position: relative;
+  overflow: hidden;
+  border: 0;
+}
+
+.btnPrimary::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 70%
+  );
+  transform: translateX(-120%);
+  transition: transform 600ms var(--ease);
+}
+
+.btnPrimary:hover::after {
+  transform: translateX(120%);
+}
+
+.btnSecondary {
+  font-weight: 600;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid var(--znn-line);
+  background: var(--znn-card2);
+  color: var(--znn-fg) !important;
+  text-decoration: none !important;
+  transition: border-color 150ms var(--ease), background 150ms var(--ease);
+}
+
+.btnSecondary:hover {
+  border-color: var(--znn-faint);
+  background: var(--znn-card3);
+}
+
+/* Terminal Quickstart box inside Hero */
+.termCard {
+  background: var(--znn-bg);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  overflow: hidden;
+}
+
+.termHd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--znn-line);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+}
+
+.termBody {
+  margin: 0;
+  padding: 14px 16px;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--znn-fg);
+  background: transparent;
+  overflow-x: auto;
+}
+
+.termPrompt {
+  color: var(--znn-ink);
+  user-select: none;
+}
+
+.termComment {
+  color: var(--znn-faint);
+}
+
+/* Strip Card matching Syrius .stripcard */
+.stripCard {
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  padding: 16px 20px;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .stripCard {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .stripCard {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.statLabel {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+}
+
+.statValue {
+  font-family: var(--ifm-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--znn-fg);
+}
+
+.statZnn {
+  color: var(--znn-ink);
+}
+
+.statQsr {
+  color: var(--qsr-ink);
+}
+
+.statPink {
+  color: var(--pink-ink);
+}
+
+/* Card Grid styled after Syrius .card / .hd / .bd */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 960px) {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.card {
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  display: flex;
+  flex-direction: column;
+  text-decoration: none !important;
+  color: inherit;
+  transition: border-color 160ms var(--ease), background 160ms var(--ease),
+    transform 180ms var(--spring);
+}
+
+.card:hover {
+  border-color: var(--znn);
+  background: var(--znn-card2);
+  transform: translateY(-2px);
+}
+
+.cardHd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--znn-line);
+  font-weight: 600;
+  font-size: 14.5px;
+  color: var(--znn-fg);
+}
+
+.cardTag {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+  font-weight: 500;
+}
+
+.cardBd {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+}
+
+.cardDesc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--znn-dim);
+  flex: 1;
+}
+
+.cardLink {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 12px;
+  color: var(--znn-ink);
+}
+
+/* Verification Matrix Summary Card */
+.matrixCard {
+  background: var(--znn-card);
+  border: 1px solid var(--znn-line);
+  border-radius: var(--r);
+  overflow: hidden;
+}
+
+.matrixTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.matrixTable th {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--znn-faint);
+  text-align: left;
+  padding: 10px 16px;
+  background: var(--znn-bg);
+}
+
+.matrixTable td {
+  padding: 10px 16px;
+  border-top: 1px solid var(--znn-line);
+  color: var(--znn-dim);
+}
+
+.matrixTable td:first-child {
+  color: var(--znn-fg);
+  font-weight: 500;
+}
+
+.mono {
+  font-family: var(--ifm-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+}
