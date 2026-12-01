@@ -1,0 +1,117 @@
+name: Test
+
+# Runs workspace lint, format, feature-gate, test, golden-vector, security
+# audit, and release-script checks.
+#
+# NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
+# builds. Only PRs and pushes to `main`, `testnet`, and `release/**` (plus
+# manual workflow_dispatch) trigger CI.
+on:
+  pull_request:
+    branches:
+      - main
+      - testnet
+      - "release/**"
+  push:
+    branches:
+      - main
+      - testnet
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel superseded PR runs; never cancel push runs on protected branches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  lint:
+    name: Format, Clippy & Workspace DAG
+    needs: harden_security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Verify acyclic workspace metadata
+        run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
+      - name: Check workspace all targets
+        run: cargo check --locked --workspace --all-targets
+      - name: Check bend-faults feature build
+        run: cargo check --locked --package zenon-node --features bend-faults --all-targets
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test:
+    name: Workspace & Golden-Vector Tests
+    needs: harden_security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run full workspace test suite
+        run: cargo test --locked --workspace
+
+  security_audit:
+    name: RustSec Advisory Audit
+    needs: harden_security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit
+      - name: Run cargo audit
+        continue-on-error: true
+        run: cargo audit
+
+  version_script_test:
+    name: Verify release version calculation
+    needs: harden_security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run version calculation tests
+        run: bash .github/scripts/determine-version.test.sh
