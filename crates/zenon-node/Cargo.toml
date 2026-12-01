@@ -52,6 +52,7 @@ zenon-vm.workspace = true
 zenon-wallet.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 bip39.workspace = true
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
