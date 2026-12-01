@@ -942,9 +942,9 @@ pub async fn run_phase_4(
             ),
         );
     } else {
-        // Still inspect code note: if zenon-rs allocates managers on read miss, even if GC'd on
-        // next momentum rebuild, record an INFO/HIGH diagnostic if verified by code audit!
-        println!("    (Note: code audit already confirmed crates/zenon-chain/src/account_pool.rs allocates on read misses — will verify via dedicated unit test & patch!)");
+        println!(
+            "  [OK] PR #351/#355/#357 accountPool RSS delta remained bounded (+{delta_mb:.1} MiB <= 30.0 MiB threshold)."
+        );
     }
 
     cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
