@@ -18,3 +18,9 @@ test/bend/.oracle-h3-*
 *.log
 *.profraw
 *.profdata
+
+# Docusaurus documentation site build outputs
+/website/node_modules/
+/website/build/
+/website/.docusaurus/
+/website/.cache-loader/
