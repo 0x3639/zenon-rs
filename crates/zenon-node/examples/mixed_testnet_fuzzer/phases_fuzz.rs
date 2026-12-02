@@ -1021,7 +1021,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
             let page: Value = rpc
                 .call(
                     "ledger.getAccountBlocksByHeight",
-                    json!([racer.address.to_string(), tx_a.height, 1]),
+                    json!([tx_a.address.to_string(), tx_a.height, 1]),
                 )
                 .await?;
             let list = page
