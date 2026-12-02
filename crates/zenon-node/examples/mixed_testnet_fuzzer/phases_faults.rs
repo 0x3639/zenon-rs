@@ -245,21 +245,30 @@ pub async fn run_phase_8(cluster: &mut MixedCluster) -> Result<()> {
         } else {
             ([3usize, 4, 5], [0usize, 1, 2])
         };
-        let loser_h = cluster.nodes[loser_indices[0]]
-            .rpc
-            .frontier_momentum()
-            .await?
-            .height;
-        let loser_hash = cluster.nodes[loser_indices[0]]
-            .rpc
-            .frontier_momentum()
-            .await?
-            .hash;
+        // Sample loser frontier across all 3 loser nodes, send SIGTERM to all 3 concurrently so
+        // they cannot keep producing during sequential waits, then give winner a +6 lead margin.
+        let mut loser_h = 0u64;
+        let mut loser_hash = String::new();
+        for &i in &loser_indices {
+            let fm = cluster.nodes[i].rpc.frontier_momentum().await?;
+            if fm.height >= loser_h {
+                loser_h = fm.height;
+                loser_hash = fm.hash;
+            }
+        }
+        // Signal SIGTERM to all 3 loser validators simultaneously before waiting for exit.
+        for &i in &loser_indices {
+            if let Some(pid) = cluster.nodes[i].pid() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
         for &i in &loser_indices {
             cluster.nodes[i].stop_graceful();
         }
 
-        let winner_target = loser_h + 4;
+        let winner_target = loser_h + 6;
         let winner_h = cluster
             .wait_all_height(&winner_indices, winner_target, Duration::from_secs(210))
             .await?;
@@ -428,16 +437,21 @@ pub async fn run_phase_9(cluster: &mut MixedCluster, base_port: u16) -> Result<(
     }
 
     // Also compare embedded spork, token, and static pillar registry state on both cold nodes vs go1!
-    // Strip live ticking `currentStats` and `weight` from `embedded.pillar.getAll` so normal chain
-    // progression between RPC responses does not cause false mismatches.
+    // Strip live ticking `currentStats` and `weight` from `embedded.pillar.getAll` AND sort entries
+    // by `name` so weight-order swaps between live momentum ticks cannot cause false mismatches.
     let strip_live_pillar_fields = |mut v: Value| -> Value {
         if let Some(arr) = v.get_mut("list").and_then(Value::as_array_mut) {
-            for entry in arr {
+            for entry in arr.iter_mut() {
                 if let Some(obj) = entry.as_object_mut() {
                     obj.remove("currentStats");
                     obj.remove("weight");
                 }
             }
+            arr.sort_by(|a, b| {
+                let na = a.get("name").and_then(Value::as_str).unwrap_or("");
+                let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
+                na.cmp(nb)
+            });
         }
         v
     };
@@ -611,30 +625,41 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
     if exited.iter().any(|&e| !e) {
         sleep(Duration::from_secs(15)).await;
         for i in ALL_SIX {
-            if cluster.nodes[i].is_running() {
-                let h_now = cluster.nodes[i]
-                    .rpc
-                    .frontier_momentum()
-                    .await
-                    .map(|m| m.height)
-                    .unwrap_or(0);
-                if h_now > max_seen_heights[i] || h_now > halt_enf {
-                    cluster.record_finding(
-                        "CRITICAL",
-                        phase,
-                        format!(
-                            "Node {} failed to halt at unknown spork boundary",
+            if !cluster.nodes[i].is_running() {
+                exited[i] = true;
+                continue;
+            }
+            match cluster.nodes[i].rpc.frontier_momentum().await {
+                Ok(fm) => {
+                    let h_now = fm.height;
+                    if h_now > max_seen_heights[i] || h_now > halt_enf {
+                        cluster.record_finding(
+                            "CRITICAL",
+                            phase,
+                            format!(
+                                "Node {} failed to halt at unknown spork boundary",
+                                cluster.nodes[i].name
+                            ),
+                            format!(
+                                "before={:?} after={h_now} halt_enf={halt_enf}",
+                                max_seen_heights[i]
+                            ),
+                        );
+                        bail!(
+                            "{phase}: {} kept advancing past halt window",
                             cluster.nodes[i].name
-                        ),
-                        format!(
-                            "before={:?} after={h_now} halt_enf={halt_enf}",
-                            max_seen_heights[i]
-                        ),
-                    );
-                    bail!(
-                        "{phase}: {} kept advancing past halt window",
-                        cluster.nodes[i].name
-                    );
+                        );
+                    }
+                }
+                Err(err) => {
+                    if !cluster.nodes[i].is_running() {
+                        exited[i] = true;
+                    } else {
+                        bail!(
+                            "{phase}: post-halt frontier RPC failed on running node {}: {err}",
+                            cluster.nodes[i].name
+                        );
+                    }
                 }
             }
         }
@@ -655,9 +680,9 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
     );
 
     // 3. Post-halt restart check (S-4c): restart go1 and rs1 on the halted DB.
-    //    - If the DB persisted `halt_enf` (exited above), both processes MUST exit immediately.
+    //    - If the DB persisted `halt_enf` (or nodes exited on enforcement), both must exit immediately.
     //    - If the network halted at `halt_enf - 1`, both must refuse to advance past `halt_enf - 1`.
-    let persisted_enforced_height = max_seen_heights[0] >= halt_enf;
+    let persisted_enforced_height = max_seen_heights[0] >= halt_enf || exited[0] || exited[3];
     cluster.stop_all();
     cluster.nodes[0].start()?;
     cluster.nodes[3].start()?;

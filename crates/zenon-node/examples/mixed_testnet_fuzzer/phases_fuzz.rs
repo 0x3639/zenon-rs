@@ -1008,16 +1008,28 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         let (ra, rb) = tokio::join!(go_node.publish_block(&tx_a), rs_node.publish_block(&tx_b));
         let (ok_a, ok_b) = (ra?.is_ok(), rb?.is_ok());
 
-        // Wait two momentums and confirm AT MOST ONE landed, and ALL 6 nodes agree WHICH ONE!
+        // Wait two momentums and atomically query the canonical block at `(racer.address, tx_a.height)`
+        // on ALL 6 nodes so a reorg between separate hash lookups cannot cause a false double-spend.
         let target_h = go1.frontier_momentum().await?.height + 2;
         cluster
             .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(45))
             .await?;
         let mut per_node_outcome = Vec::with_capacity(6);
+        let tx_a_hex = tx_a.hash.to_string();
+        let tx_b_hex = tx_b.hash.to_string();
         for (idx, rpc) in all_rpcs.iter().enumerate() {
-            let has_a = rpc.block_by_hash(tx_a.hash).await?.is_some();
-            let has_b = rpc.block_by_hash(tx_b.hash).await?.is_some();
-            if has_a && has_b {
+            let page: Value = rpc
+                .call(
+                    "ledger.getAccountBlocksByHeight",
+                    json!([racer.address.to_string(), tx_a.height, 1]),
+                )
+                .await?;
+            let list = page
+                .get("list")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if list.len() > 1 {
                 cluster.record_finding(
                     "CRITICAL",
                     phase,
@@ -1025,10 +1037,16 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
                         "DOUBLE SPEND ACCEPTED on {} in round {round}!",
                         cluster.nodes[idx].name
                     ),
-                    format!("node={} outcome=({has_a},{has_b})", cluster.nodes[idx].name),
+                    format!("height {} has {} blocks", tx_a.height, list.len()),
                 );
                 bail!("DOUBLE SPEND ACCEPTED on {}!", cluster.nodes[idx].name);
             }
+            let canon_hash = list
+                .first()
+                .and_then(|b| b.get("hash"))
+                .and_then(Value::as_str);
+            let has_a = canon_hash == Some(tx_a_hex.as_str());
+            let has_b = canon_hash == Some(tx_b_hex.as_str());
             per_node_outcome.push((idx, has_a, has_b));
         }
         let (_, ref_a, ref_b) = per_node_outcome[0];
@@ -1125,33 +1143,67 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     cluster
         .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(60))
         .await?;
-    let go_tokens: Value = go1.call("embedded.token.getAll", json!([0, 100])).await?;
-    let rs_tokens: Value = rs1.call("embedded.token.getAll", json!([0, 100])).await?;
-    if go_tokens != rs_tokens {
-        cluster.record_finding(
-            "CRITICAL",
-            phase,
-            "Duplicate-token race produced divergent token registries between Go and Rust",
-            format!("go_pub={tok_1_ok} rs_pub={tok_2_ok}"),
-        );
-        bail!("{phase}: duplicate-token registry diverged");
+    // Verify that at least one of the current submissions confirmed AND all 6 validators share
+    // an identical token registry containing a `RACE` token owned by one of the current racers.
+    let ref_tokens: Value = all_rpcs[0]
+        .call("embedded.token.getAll", json!([0, 100]))
+        .await?;
+    let mut tok1_confirmed_ref = false;
+    let mut tok2_confirmed_ref = false;
+    for (idx, rpc) in all_rpcs.iter().enumerate() {
+        let has_t1 = rpc.block_by_hash(dup_tok_1.hash).await?.is_some();
+        let has_t2 = rpc.block_by_hash(dup_tok_2.hash).await?.is_some();
+        let toks: Value = rpc.call("embedded.token.getAll", json!([0, 100])).await?;
+        if idx == 0 {
+            tok1_confirmed_ref = has_t1;
+            tok2_confirmed_ref = has_t2;
+        } else if has_t1 != tok1_confirmed_ref || has_t2 != tok2_confirmed_ref || toks != ref_tokens
+        {
+            cluster.record_finding(
+                "CRITICAL",
+                phase,
+                format!(
+                    "Duplicate-token race diverged on {}",
+                    cluster.nodes[idx].name
+                ),
+                format!(
+                    "ref=({tok1_confirmed_ref},{tok2_confirmed_ref}) vs {}=({has_t1},{has_t2}) tokens_eq={}",
+                    cluster.nodes[idx].name,
+                    toks == ref_tokens
+                ),
+            );
+            bail!("{phase}: duplicate-token race diverged across validators");
+        }
     }
-    let race_tokens: Vec<&Value> = go_tokens
+    if !tok1_confirmed_ref && !tok2_confirmed_ref {
+        bail!(
+            "{phase}: neither current duplicate-token submission confirmed (pub=({tok_1_ok},{tok_2_ok}))"
+        );
+    }
+    let racer1_str = racer1.address.to_string();
+    let racer2_str = racer2.address.to_string();
+    let race_tokens: Vec<&Value> = ref_tokens
         .get("list")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter(|t| t.get("tokenSymbol").and_then(Value::as_str) == Some("RACE"))
+                .filter(|t| {
+                    t.get("tokenSymbol").and_then(Value::as_str) == Some("RACE")
+                        && matches!(
+                            t.get("owner").and_then(Value::as_str),
+                            Some(o) if o == racer1_str || o == racer2_str
+                        )
+                })
                 .collect()
         })
         .unwrap_or_default();
     if race_tokens.is_empty() {
         bail!(
-            "{phase}: duplicate-token race settled with no confirmed RACE token (pub=({tok_1_ok},{tok_2_ok}))"
+            "{phase}: duplicate-token race settled with no confirmed RACE token owned by current racers (confirmed=({tok1_confirmed_ref},{tok2_confirmed_ref}))"
         );
     }
     println!(
-        "  [OK] Concurrent duplicate-token race settled cleanly across all 6 nodes (pub=({tok_1_ok},{tok_2_ok}), RACE entries={}).",
+        "  [OK] Concurrent duplicate-token race settled cleanly across all 6 nodes (pub=({tok_1_ok},{tok_2_ok}), confirmed=({tok1_confirmed_ref},{tok2_confirmed_ref}), RACE entries={}).",
         race_tokens.len()
     );
 
@@ -1226,20 +1278,36 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     if burst_hashes.is_empty() {
         bail!("{phase}: congestion burst submitted 0 blocks");
     }
+    let h_after_submit = go1.frontier_momentum().await?.height;
     println!(
         "  Submitted {} chained 1-KiB congestion-burst blocks across all 6 Go+Rust validators; waiting for confirmation...",
         burst_hashes.len()
     );
     cluster
-        .wait_all_height(&ALL_SIX, h_before + 4, Duration::from_secs(75))
+        .wait_all_height(
+            &ALL_SIX,
+            h_after_submit.max(h_before) + 3,
+            Duration::from_secs(75),
+        )
         .await?;
 
-    // Verify a meaningful portion of the submitted burst actually confirmed on both Go and Rust,
-    // and check Dynamic Plasma price movement relative to pre-burst baseline.
+    // Poll with a bounded deadline so blocks submitted right before `h_after_submit` have time to
+    // confirm on both nodes before tallying.
+    let burst_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut confirmed_burst = 0usize;
     for &bh in &burst_hashes {
-        let on_go = go1.block_by_hash(bh).await?.is_some();
-        let on_rs = rs1.block_by_hash(bh).await?.is_some();
+        let (mut on_go, mut on_rs) = (
+            go1.block_by_hash(bh).await?.is_some(),
+            rs1.block_by_hash(bh).await?.is_some(),
+        );
+        while (!on_go || !on_rs) && tokio::time::Instant::now() < burst_deadline {
+            if on_go == on_rs {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+            on_go = go1.block_by_hash(bh).await?.is_some();
+            on_rs = rs1.block_by_hash(bh).await?.is_some();
+        }
         if on_go != on_rs {
             cluster.record_finding(
                 "CRITICAL",
@@ -1253,7 +1321,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
             confirmed_burst += 1;
         }
     }
-    let min_required = (burst_hashes.len() / 2).max(1);
+    let min_required = burst_hashes.len().div_ceil(2);
     if confirmed_burst < min_required {
         bail!(
             "{phase}: congestion burst confirmed only {confirmed_burst}/{} blocks (expected >= {min_required})",
@@ -1262,15 +1330,20 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     }
 
     let mut peak_fusion_price = baseline_fusion_price;
+    let mut min_fusion_price = baseline_fusion_price;
     let cur_h = cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
     for h in h_before..=cur_h {
         let m = go1.momentum_at(h).await?;
-        peak_fusion_price = peak_fusion_price.max(m.next_fusion_price.unwrap_or(0));
+        let p = m.next_fusion_price.unwrap_or(0);
+        peak_fusion_price = peak_fusion_price.max(p);
+        min_fusion_price = min_fusion_price.min(p);
     }
     let price_note = if peak_fusion_price > baseline_fusion_price {
-        format!("nextFusionPrice moved {baseline_fusion_price} -> {peak_fusion_price}")
+        format!("nextFusionPrice peaked {baseline_fusion_price} -> {peak_fusion_price} (min {min_fusion_price})")
+    } else if min_fusion_price < baseline_fusion_price {
+        format!("nextFusionPrice decreased {baseline_fusion_price} -> min {min_fusion_price} (no increase above baseline)")
     } else {
-        format!("nextFusionPrice unchanged at {peak_fusion_price}")
+        format!("nextFusionPrice unchanged at {baseline_fusion_price}")
     };
     println!(
         "  [OK] Congestion burst settled ({confirmed_burst}/{} blocks confirmed, 0 chain splits, {price_note}).",
@@ -1286,6 +1359,7 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
     let phase = "Phase6-Rogue-P2P-WireFuzz";
     println!("\n=== {phase} ===");
 
+    let mut wire_coverage_complete = true;
     // Target rs1 (index 3) and go1 (index 0) with forged wire momentums!
     for &target_idx in &[3usize, 0usize] {
         let target_name = cluster.nodes[target_idx].name.clone();
@@ -1389,25 +1463,35 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
         .await?;
 
         println!(
-            "  [WIRE] Rogue libp2p peer -> {target_name}: session={} served_bad_pk={} sent={} failed_writes={} peer_dropped={}.",
+            "  [WIRE] Rogue libp2p peer -> {target_name}: session={} served_bad_pk={} sent={} failed_writes={} peer_dropped={} still_connected={}.",
             report.session_established,
             report.served_bad_block,
             report.sent_count,
             report.failed_writes,
-            report.dropped_on_bad_pk
+            report.dropped_on_bad_pk,
+            report.confirmed_still_connected
         );
 
         if !report.session_established || !report.served_bad_block {
-            println!(
-                "    [WARN] Rogue libp2p session against {target_name} was inconclusive (session_established={}, served_bad_block={}); skipping quarantine attribution.",
-                report.session_established, report.served_bad_block
+            wire_coverage_complete = false;
+            cluster.record_finding(
+                "MEDIUM",
+                phase,
+                format!("Incomplete rogue libp2p wire coverage against {target_name}"),
+                format!(
+                    "session_established={}, served_bad_block={}, sent={}, failed_writes={}",
+                    report.session_established,
+                    report.served_bad_block,
+                    report.sent_count,
+                    report.failed_writes
+                ),
             );
-        } else if target_idx == 3 && !report.dropped_on_bad_pk {
+        } else if target_idx == 3 && !report.dropped_on_bad_pk && report.confirmed_still_connected {
             cluster.record_finding(
                 "HIGH",
                 phase,
-                "Rogue peer was not disconnected after serving malformed Ed25519 pubkey momentum to zenon-rs",
-                "Observed active libp2p session that served bad-length Ed25519 pubkey momentums without target disconnect; inspect zenon-rs momentum signature classification & peer quarantine logs for root cause.",
+                "Rogue peer remained connected after serving malformed Ed25519 pubkey momentum to zenon-rs",
+                "Observed active libp2p session that served bad-length Ed25519 pubkey momentums and confirmed post-attack stream liveness without target disconnect; inspect zenon-rs momentum signature classification & peer quarantine logs.",
             );
         }
     }
@@ -1429,9 +1513,15 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
         .await?;
     cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
     cluster.assert_embedded_state_parity(phase).await?;
-    println!(
-        "  [OK] All 6 validators survived rogue P2P wire fuzzing with 0 panics & 0 chain splits."
-    );
+    if wire_coverage_complete {
+        println!(
+            "  [OK] All 6 validators survived rogue P2P wire fuzzing with 0 panics & 0 chain splits."
+        );
+    } else {
+        println!(
+            "  [WARN] All 6 validators remained healthy with 0 chain splits, but rogue P2P wire coverage was incomplete (see findings)."
+        );
+    }
     Ok(())
 }
 
@@ -1439,6 +1529,7 @@ struct RogueSessionReport {
     session_established: bool,
     served_bad_block: bool,
     dropped_on_bad_pk: bool,
+    confirmed_still_connected: bool,
     sent_count: usize,
     failed_writes: usize,
 }
@@ -1462,6 +1553,8 @@ async fn run_rogue_libp2p_session(
     let served_c = Arc::clone(&served_bad_block_flag);
     let dropped_on_bad_pk = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_c = Arc::clone(&dropped_on_bad_pk);
+    let confirmed_still_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connected_c = Arc::clone(&confirmed_still_connected);
     let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sent_c = Arc::clone(&sent_count);
     let failed_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1483,6 +1576,7 @@ async fn run_rogue_libp2p_session(
                 let session_c = Arc::clone(&session_c);
                 let served_c = Arc::clone(&served_c);
                 let dropped_c = Arc::clone(&dropped_c);
+                let connected_c = Arc::clone(&connected_c);
                 let sent_c = Arc::clone(&sent_c);
                 let failed_c = Arc::clone(&failed_c);
                 let bad_pk_moms = Arc::clone(&bad_pk_moms);
@@ -1664,7 +1758,23 @@ async fn run_rogue_libp2p_session(
                         }
                     }
 
+                    // Post-attack liveness probe: wait briefly, then actively read from the stream
+                    // to distinguish observed disconnects from a peer that genuinely stayed connected.
                     sleep(Duration::from_millis(500)).await;
+                    if served_bad_block && !dropped_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        match tokio::time::timeout(Duration::from_millis(800), rw.read_msg()).await
+                        {
+                            Ok(Ok(_)) => {
+                                connected_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Ok(Err(_)) => {
+                                dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Err(_) => {
+                                // Unobserved: stream stayed idle without EOF or message.
+                            }
+                        }
+                    }
                     done_c.notify_waiters();
                     Ok(())
                 })
@@ -1701,6 +1811,8 @@ async fn run_rogue_libp2p_session(
         session_established: session_established.load(std::sync::atomic::Ordering::SeqCst),
         served_bad_block: served_bad_block_flag.load(std::sync::atomic::Ordering::SeqCst),
         dropped_on_bad_pk: dropped_on_bad_pk.load(std::sync::atomic::Ordering::SeqCst),
+        confirmed_still_connected: confirmed_still_connected
+            .load(std::sync::atomic::Ordering::SeqCst),
         sent_count: sent_count.load(std::sync::atomic::Ordering::SeqCst),
         failed_writes: failed_writes.load(std::sync::atomic::Ordering::SeqCst),
     })

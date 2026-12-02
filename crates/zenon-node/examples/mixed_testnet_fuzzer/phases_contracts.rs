@@ -334,6 +334,40 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
         "  [OK] Live Libp2pSpork cutover at h={libp2p_enf} succeeded — all 6 mixed Go+Rust nodes peered on libp2p!"
     );
 
+    // Pre-stage S-7 / S-7b funding & plasma fusion for fresh account `user-19` BEFORE
+    // DynamicPlasmaSpork activates so `fund_tx` confirms at `h <= dp_enf - 1`. That guarantees
+    // the post-spork `UserReceive` with `stale_ack = dp_enf - 1` satisfies `check_from_hash`
+    // and isolates the S-7 acknowledgement-recency rule cleanly.
+    let funder = cluster.funder.clone();
+    let fresh = cluster.users[19].clone();
+    let fuse_data = pack(
+        &ABI_PLASMA,
+        FUSE_METHOD_NAME,
+        &[AbiValue::Address(fresh.address)],
+    )?;
+    let (_, _) = funder
+        .send_and_confirm_both(
+            &go1,
+            &rs1,
+            PLASMA_CONTRACT,
+            qsr(),
+            coins(2_000),
+            fuse_data,
+            CONFIRM_TIMEOUT,
+        )
+        .await?;
+    let (fund_tx, fund_conf_h) = funder
+        .send_and_confirm_both(
+            &rs1,
+            &go1,
+            fresh.address,
+            znn(),
+            coins(10),
+            Vec::new(),
+            CONFIRM_TIMEOUT,
+        )
+        .await?;
+
     // 2. Live DynamicPlasmaSpork activation (v1 -> v2 momentums + pricing cutover!).
     let dp_enf = activate_spork_live(
         cluster,
@@ -386,36 +420,13 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
     );
 
     // S-7 / S-7b (PR #280 / #333): Fresh account user-19 acknowledging h = dp_enf - 1 MUST be refused!
-    let funder = cluster.funder.clone();
-    let fresh = cluster.users[19].clone();
-    // Fuse plasma for fresh and send it 10 ZNN so it has an unreceived send.
-    let fuse_data = pack(
-        &ABI_PLASMA,
-        FUSE_METHOD_NAME,
-        &[AbiValue::Address(fresh.address)],
-    )?;
-    let (_, _) = funder
-        .send_and_confirm_both(
-            &go1,
-            &rs1,
-            PLASMA_CONTRACT,
-            qsr(),
-            coins(2_000),
-            fuse_data,
-            CONFIRM_TIMEOUT,
-        )
-        .await?;
-    let (fund_tx, _) = funder
-        .send_and_confirm_both(
-            &rs1,
-            &go1,
-            fresh.address,
-            znn(),
-            coins(10),
-            Vec::new(),
-            CONFIRM_TIMEOUT,
-        )
-        .await?;
+    // `fund_tx` was confirmed at `fund_conf_h <= dp_enf - 1`, so `from_block_hash` is visible at `stale_ack`.
+    if fund_conf_h > dp_enf.saturating_sub(1) {
+        bail!(
+            "{phase}: S-7 setup error: fund_tx confirmed at h={fund_conf_h} > dp_enf - 1 ({})",
+            dp_enf.saturating_sub(1)
+        );
+    }
     let stale_m = go1.momentum_at(dp_enf - 1).await?;
     let stale_ack = HashHeight {
         hash: Hash::from_hex_panic(&stale_m.hash),
