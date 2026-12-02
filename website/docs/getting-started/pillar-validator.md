@@ -72,5 +72,5 @@ curl -s http://127.0.0.1:35997 \
 
 ## Quorum & Spork Safety
 
-- **Peer Quorum (`MinConnectedPeers`):** Momentum production pauses automatically if connected peers drop below `Net.MinConnectedPeers` (default `16` on mainnet) to prevent isolated single-node forks.
-- **Unknown Spork Fail-Closed Halt:** If an unimplemented spork is activated on-chain, `zenon-rs` refuses to produce or accept blocks past `enforcementHeight - 1`, matching `go-zenon`'s emergency halt behavior identically.
+- **Peer Quorum (`MinPeers`):** If connected peers drop below `Net.MinPeers` (default `8` on mainnet), sync state transitions to `NotEnoughPeers` and Pillar momentum production pauses until peer quorum recovers. (`Net.MinConnectedPeers`, default `16`, controls outbound peer dialing targets.)
+- **Unknown Spork Fail-Closed Halt:** If an unimplemented spork is activated on-chain, `zenon-rs` refuses to commit or produce blocks at `enforcementHeight` (rolling back any tentative `enforcementHeight` momentum and halting at `enforcementHeight - 1`), matching `go-zenon`'s emergency halt behavior identically.

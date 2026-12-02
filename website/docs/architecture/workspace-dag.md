@@ -33,7 +33,8 @@ flowchart TD
     L3 --> L4
     L1C & L2 & L3 & L4 --> L5
     L5 --> L6A
-    L1D & L5 --> L6B
+    L1D & L3 & L4 & L5 --> L6B
+    L6A -. dev .-> L6B
     L5 & L6B --> L7
     L6A & L6B & L7 --> L8
     L8 --> L9

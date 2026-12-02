@@ -29,16 +29,16 @@ znnd [FLAGS] [SUBCOMMAND]
 | `--config` | string | `DataPath/config.json` | JSON node configuration file |
 | `--data` | string | Platform default | Main Zenon data directory |
 | `--wallet` | string | `DataPath/wallet` | Wallet keyfile directory |
-| `--genesis` | string | `DataPath/genesis.json` | Custom `genesis.json` override |
+| `--genesis` | string | *(embedded mainnet genesis)* | Explicit path to a custom `genesis.json` (when omitted and `GenesisFile` is unset, the built-in mainnet genesis is used; `DataPath/genesis.json` is not auto-loaded) |
 | `--name` | string | `znn-node` | Node identity advertised to peers |
 | `--host` | string | `0.0.0.0` | P2P listen address (IPv4 or bracketed IPv6) |
 | `--port` | int | `35995` | P2P listen port |
 | `--max-peers` | uint | `60` | Max peers (`0` disables P2P networking) |
 | `--max-pending-peers` | uint | `10` | Max concurrent dial/handshake attempts |
-| `--http` | bool | `false` | Enable HTTP JSON-RPC server |
+| `--http` | bool | `true` *(effective; pass `--http=false` to disable)* | Enable/disable HTTP JSON-RPC server (omitting the flag keeps the node config default, which enables HTTP on `127.0.0.1:35997`) |
 | `--http-addr` | string | `127.0.0.1` | HTTP JSON-RPC bind interface |
 | `--http-port` | int | `35997` | HTTP JSON-RPC listen port |
-| `--ws` | bool | `false` | Enable WebSocket JSON-RPC server |
+| `--ws` | bool | `true` *(effective; pass `--ws=false` to disable)* | Enable/disable WebSocket JSON-RPC server (omitting the flag keeps the node config default, which enables WS on `127.0.0.1:35998`) |
 | `--ws-addr` | string | `127.0.0.1` | WebSocket JSON-RPC bind interface |
 | `--ws-port` | int | `35998` | WebSocket JSON-RPC listen port |
 | `--loglevel` | string | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |

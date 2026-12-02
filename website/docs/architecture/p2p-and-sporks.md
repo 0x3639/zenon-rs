@@ -36,4 +36,4 @@ All eight implemented protocol sporks match `go-zenon/dev` activation heights, d
 
 ### Emergency Unknown-Spork Halt
 
-If `SporkAddress` activates a spork ID not implemented in the binary, both `go-zenon` and `zenon-rs` fail closed at `enforcementHeight - 1`, halting momentum progression and refusing to advance on restart until operators upgrade.
+If `SporkAddress` activates a spork ID not implemented in the binary, `add_momentum_transaction` rolls back momentum `enforcementHeight` before committing (leaving the canonical frontier at `enforcementHeight - 1`), halting momentum progression identically across `go-zenon` and `zenon-rs` until operators upgrade.

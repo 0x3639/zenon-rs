@@ -61,5 +61,9 @@ cargo build --release --locked -p zenon-app --bin znnd
 Early beta testing binaries for `linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `darwin-universal`, and `windows-amd64` (with `SHA256CHECKSUMS.txt`) are published on the [GitHub Releases](https://github.com/0x3639/zenon-rs/releases) page for tagged beta releases. Always verify checksums before running downloaded archives:
 
 ```bash
+# Linux
 sha256sum -c SHA256CHECKSUMS.txt --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256CHECKSUMS.txt --ignore-missing
 ```

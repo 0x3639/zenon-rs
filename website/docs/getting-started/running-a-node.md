@@ -24,7 +24,7 @@ sidebar_position: 2
 |---|---|
 | Data directory (Linux / Unix) | `$HOME/.znn` |
 | Data directory (macOS) | `$HOME/Library/znn` |
-| Data directory (Windows) | `%APPDATA%\znn` (fallback `%LOCALAPPDATA%\znn`) |
+| Data directory (Windows) | `%HOME%\AppData\Roaming\znn` (if non-empty or `%LOCALAPPDATA%` is unset), otherwise `%LOCALAPPDATA%\znn` |
 | P2P listen address | `0.0.0.0:35995` |
 | HTTP JSON-RPC | `127.0.0.1:35997` |
 | WebSocket JSON-RPC | `127.0.0.1:35998` |
@@ -67,4 +67,4 @@ On networks where `Libp2pSpork` is already active and legacy DevP2P peers are no
 
 ## Clean Shutdown
 
-Send `SIGINT` (`Ctrl+C`) or `SIGTERM` to flush `fjall` write buffers and close P2P/RPC listeners cleanly. Abrupt power loss (`SIGKILL`) is also handled safely via the `fjall` write-ahead log (verified in Phase 7A of the mixed-validator fuzz suite).
+Send `SIGINT` (`Ctrl+C`) or `SIGTERM` to flush `fjall` write buffers and close P2P/RPC listeners cleanly. Abrupt process termination (`SIGKILL`) recovers from the `fjall` write-ahead log (tested in Phase 7A of the mixed-validator fuzz suite). Hardware power-loss recovery is not exercised by that test, and writes committed without an explicit `fsync` can still be lost on sudden power failure.

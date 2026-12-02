@@ -16,6 +16,10 @@ To stress-test real cross-implementation consensus before mainnet Pillar deploym
 
 ## Running the 10-Phase Suite
 
+:::note Branch Availability
+The `mixed_testnet_fuzzer` example binary is introduced by [PR #6](https://github.com/0x3639/zenon-rs/pull/6) (`fuzz/mixed-validator-testnet`). Ensure PR #6 is merged into your checkout (or check out `fuzz/mixed-validator-testnet`) before building the example target.
+:::
+
 ```bash
 # 1. Build reference go-zenon binary
 git clone https://github.com/zenon-network/go-zenon.git /tmp/go-zenon-ref

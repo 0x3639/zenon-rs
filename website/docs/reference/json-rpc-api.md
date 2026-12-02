@@ -60,4 +60,10 @@ Default RPC limits (configurable in `config.json` under `"RPC"`):
 | `MaxWSConnections` | `1024` |
 | `MaxSubscriptionsPerConn` | `64` |
 | `MaxSubscriptions` | `4096` |
-| `MaxBatchSize` | Enforced parity with `go-zenon` PR `#89` |
+
+### Fixed Protocol & Codec Limits
+
+In addition to configurable `"RPC"` fields, the JSON-RPC codec enforces fixed built-in caps matching `go-zenon` (not overridable via `config.json`):
+
+- **Max batch requests per call (`MAX_BATCH_REQUESTS`):** `1,000` (PR `#89`).
+- **Max batch response size (`MAX_BATCH_RESPONSE_BYTES`):** `25,000,000` bytes.
