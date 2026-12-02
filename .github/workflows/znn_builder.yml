@@ -1,0 +1,292 @@
+name: Build and release znnd and libznn (Early Beta)
+
+# Builds cross-platform early-beta testing binaries (znnd + libznn) across
+# Linux (amd64/arm64), macOS (amd64/arm64 + universal lipo), and Windows (amd64)
+# with SHA256CHECKSUMS.txt, mirroring go-zenon's znn_builder.yml.
+#
+# Pull requests (including PRs targeting develop/dev) and regular branch pushes
+# NEVER trigger this workflow. Builds run explicitly on `v*` tag pushes or
+# manual `workflow_dispatch` from the Actions tab.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Early Beta pre-release (false = upload Actions artifacts only)"
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  version:
+    name: Determine version
+    needs: harden_security
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_name: ${{ steps.version.outputs.release_name }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || '' }}
+        run: bash .github/scripts/determine-version.sh
+
+  test:
+    name: Workspace tests & lint gate
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Format & Clippy check
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --exclude zenon-node
+          cargo test --locked -p zenon-node --lib
+          cargo test --locked -p zenon-node --doc
+          for t in crates/zenon-node/tests/*.rs; do
+            name="$(basename "$t" .rs)"
+            [ "$name" = "bend_laws" ] && continue
+            cargo test --locked -p zenon-node --test "$name"
+          done
+
+  vulnerability:
+    name: Vulnerability scan (cargo-audit)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit
+      - name: Check RustSec advisories
+        continue-on-error: true
+        run: cargo audit
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: [version, test, vulnerability]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            znnd_out: znnd-linux-amd64
+            lib_src: libzenon_app.so
+            lib_out: libznn-linux-amd64.so
+            archive: tar.gz
+            smoke: "true"
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            znnd_out: znnd-linux-arm64
+            lib_src: libzenon_app.so
+            lib_out: libznn-linux-arm64.so
+            archive: tar.gz
+            smoke: "true"
+          - label: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            znnd_out: znnd-darwin-arm64
+            lib_src: libzenon_app.dylib
+            lib_out: libznn-darwin-arm64.dylib
+            archive: tar.gz
+            smoke: "true"
+          - label: darwin-amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            znnd_out: znnd-darwin-amd64
+            lib_src: libzenon_app.dylib
+            lib_out: libznn-darwin-amd64.dylib
+            archive: tar.gz
+            smoke: "false"
+          - label: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            znnd_out: znnd-windows-amd64.exe
+            lib_src: zenon_app.dll
+            lib_out: libznn-windows-amd64.dll
+            archive: zip
+            smoke: "true"
+    runs-on: ${{ matrix.os }}
+    env:
+      ZENON_VERSION: ${{ needs.version.outputs.version }}
+      ZENON_VERSION_LIBZNN: ${{ needs.version.outputs.version }}-libznn
+      ZENON_GIT_COMMIT: ${{ github.sha }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.label }}
+      - name: Build release znnd & libznn
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "${{ matrix.target }}" -p zenon-app --bin znnd --lib
+          mkdir -p dist
+          if [ "${{ matrix.label }}" = "windows-amd64" ]; then
+            cp "target/${{ matrix.target }}/release/znnd.exe" "dist/${{ matrix.znnd_out }}"
+          else
+            cp "target/${{ matrix.target }}/release/znnd" "dist/${{ matrix.znnd_out }}"
+            chmod +x "dist/${{ matrix.znnd_out }}"
+          fi
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_src }}" "dist/${{ matrix.lib_out }}"
+      - name: Smoke test built znnd binary
+        if: matrix.smoke == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "./dist/${{ matrix.znnd_out }}" version
+          "./dist/${{ matrix.znnd_out }}" version | grep -F "Version:${ZENON_VERSION}"
+          "./dist/${{ matrix.znnd_out }}" version | grep -F "Commit hash:${ZENON_GIT_COMMIT}"
+      - name: Upload built slice
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: slice-${{ matrix.label }}
+          path: dist/*
+
+  package_and_release:
+    name: Create universal Darwin, package, checksum & release
+    needs: [version, build]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all built slices
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: slice-*
+          path: raw
+          merge-multiple: true
+      - name: Create universal Darwin binaries with lipo
+        run: |
+          set -euo pipefail
+          lipo -create \
+            raw/znnd-darwin-amd64 \
+            raw/znnd-darwin-arm64 \
+            -output raw/znnd-darwin-universal
+          lipo -create \
+            raw/libznn-darwin-amd64.dylib \
+            raw/libznn-darwin-arm64.dylib \
+            -output raw/libznn-darwin-universal.dylib
+          chmod +x raw/znnd-darwin-* raw/libznn-darwin-*.dylib raw/znnd-linux-* raw/libznn-linux-*.so
+      - name: Archive binaries & libraries
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for bin in znnd-linux-amd64 znnd-linux-arm64 znnd-darwin-amd64 znnd-darwin-arm64 znnd-darwin-universal; do
+            tar -czf "release-assets/${bin}.tar.gz" -C raw "${bin}"
+          done
+          for lib in libznn-linux-amd64.so libznn-linux-arm64.so libznn-darwin-amd64.dylib libznn-darwin-arm64.dylib libznn-darwin-universal.dylib; do
+            base="${lib%.*}"
+            tar -czf "release-assets/${base}.tar.gz" -C raw "${lib}"
+          done
+          (cd raw && zip -q "../release-assets/znnd-windows-amd64.zip" znnd-windows-amd64.exe)
+          (cd raw && zip -q "../release-assets/libznn-windows-amd64.zip" libznn-windows-amd64.dll)
+      - name: Generate and verify SHA256CHECKSUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C shasum -a 256 *.tar.gz *.zip > SHA256CHECKSUMS.txt
+          shasum -a 256 -c SHA256CHECKSUMS.txt
+          cat SHA256CHECKSUMS.txt
+      - name: Upload packaged testing artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zenon-rs-${{ needs.version.outputs.version }}
+          path: release-assets/*
+      - name: Generate release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          > **Early Beta Testing Release**
+          >
+          > \`zenon-rs\` (\`${VERSION}\`, commit \`${GIT_SHA}\`) is an **early beta** pure-Rust full-node and Pillar validator implementation of the Zenon Network of Momentum (\`go-zenon/dev\` \`175f305\` parity).
+          >
+          > These binaries are published for **testing, syncing, and verification**. Do not run production Pillar keys without independent review and verified cold backups.
+          >
+          > **Storage note:** \`zenon-rs\` uses a pure-Rust \`fjall\` LSM database rather than \`goleveldb\`. Always point \`znnd --data <dir>\` at a fresh data directory separate from \`go-zenon\`.
+
+          ### Artifacts Included
+          - \`znnd-linux-amd64.tar.gz\`, \`znnd-linux-arm64.tar.gz\`
+          - \`znnd-darwin-amd64.tar.gz\`, \`znnd-darwin-arm64.tar.gz\`, \`znnd-darwin-universal.tar.gz\`
+          - \`znnd-windows-amd64.zip\`
+          - \`libznn-*\` shared libraries for all targets above
+          - \`SHA256CHECKSUMS.txt\`
+
+          ### Verify Checksums
+          \`\`\`sh
+          shasum -a 256 -c SHA256CHECKSUMS.txt --ignore-missing
+          \`\`\`
+          EOF
+      - name: Publish GitHub Release
+        if: needs.version.outputs.publish == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.version.outputs.release_tag }}
+          name: ${{ needs.version.outputs.release_name }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          files: release-assets/*
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}

@@ -1,0 +1,115 @@
+name: Bend laws
+
+# Checks all four formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
+# escrow, plasma, rewards — 160 laws, 101 witnessed mutants, 21 Rust fault
+# hooks, and exhaustive trace equivalence; see docs/BEND_LAWS.md).
+#
+# Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
+# `develop` or `dev` intentionally do NOT trigger this workflow.
+on:
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  push:
+    branches:
+      - main
+      - "release/**"
+  workflow_dispatch:
+    inputs:
+      depth:
+        description: "Step 6: exhaustive sequence length (2 on PRs; 4 takes ~45-60 min)"
+        default: "4"
+        required: true
+      shards:
+        description: "Step 6: parallel shard processes"
+        default: "4"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  bend:
+    name: Bend laws (160 proofs, 101 mutants, 21 faults)
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 90 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Did the Bend files change
+        id: changed
+        # Step 2 (Lean 4.34.0 --verdict) builds a large Lean container image.
+        # A Bend proof can only stop checking when files under test/bend change,
+        # so run Step 2 whenever test/bend or this workflow changes (and always
+        # on manual workflow_dispatch or pushes to main/release). Steps 1 and
+        # 3–6 (proofs, 101 mutants, Rust node differential, 21 fault hooks,
+        # exhaustive traces) run unconditionally.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
+            echo "verdict=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "verdict=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Proofs, mutants, node differential, faults & exhaustive traces
+        env:
+          VERDICT: ${{ steps.changed.outputs.verdict }}
+          OUT: ${{ runner.temp }}/bend
+          DEPTH_INPUT: ${{ inputs.depth }}
+          SHARDS_INPUT: ${{ inputs.shards }}
+        run: |
+          DEPTH="${DEPTH_INPUT:-2}"
+          SHARDS="${SHARDS_INPUT:-1}"
+          for v in "$DEPTH" "$SHARDS"; do
+            case "$v" in
+              ""|*[!0-9]*|???*|0?*)
+                echo "depth and shards must be whole numbers below 100 without a leading zero (got '$v')"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$DEPTH" != 0 ] && [ "$SHARDS" -lt 1 ]; then
+            echo "shards must be at least 1 when depth > 0"
+            exit 1
+          fi
+          DEPTH="$DEPTH" SHARDS="$SHARDS" test/bend/run.sh
+      - name: Dump failure logs
+        if: failure()
+        env:
+          OUT: ${{ runner.temp }}/bend
+        run: |
+          for f in proofs verdict mutants mutants-detail node-faults node-faults-detail exhaustive; do
+            if [ -f "$OUT/$f.log" ]; then
+              echo "::group::$f.log"
+              cat "$OUT/$f.log"
+              echo "::endgroup::"
+            fi
+          done
