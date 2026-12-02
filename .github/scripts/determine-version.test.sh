@@ -125,7 +125,7 @@ assert_matches "develop bases off v0.2.0" "^v0\.2\.0-dev-${count_d}-g[0-9a-f]+\$
 echo "== Case 4: explicit tags classified accurately (v0.* & beta/rc are prerelease; v1.0.0 is stable) =="
 new_repo
 commit "base"
-for t in v0.1.0 v0.1.0-beta.1 v1.0.0-rc1 v1.0.0-dev v1.0.0-testnet v1.0.0-dev-5-gabc1234 v1.0.0-testnet-5-gabc1234; do
+for t in v0.1.0 v0.1.0-beta.1 v1.0.0-rc1 v1.0.0-dev v1.0.0-dev.1 v1.0.0-testnet v1.0.0-testnet.1 v1.0.0-dev-5-gabc1234 v1.0.0-testnet-5-gabc1234; do
   run_determine_version tag "$t"
   assert_eq "$t prerelease" "true" "$OUT_PRERELEASE"
   assert_eq "$t publish" "true" "$OUT_PUBLISH"
