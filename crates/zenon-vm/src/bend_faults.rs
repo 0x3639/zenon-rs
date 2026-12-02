@@ -71,6 +71,25 @@ pub const ALL_FAULT_NAMES: [&str; 21] = [
     REWARDS_EPOCH_RESETTLED,
 ];
 
+/// `true` when this build compiles the fault-injection hooks in (Cargo feature `bend-faults`).
+///
+/// Cargo unifies features across every package in one build, so a workspace-wide
+/// `cargo build --workspace --all-features` enables `bend-faults` in every binary that links
+/// `zenon-vm`, including `znnd` and `libznn`, where `ZENON_BEND_FAULT=<name>` would then switch
+/// off consensus checks (for example the balance check). Production entry points check this
+/// flag and refuse to run a node.
+pub const COMPILED_IN: bool = cfg!(feature = "bend-faults");
+
+// The hooks exist only so `test/bend/node_faults.py` can prove that the Bend models catch
+// deliberate consensus faults, and every such build is an unoptimized `cargo test` build.
+// Refuse to compile them into an optimized build, which is what gets packaged and deployed.
+#[cfg(all(feature = "bend-faults", not(debug_assertions)))]
+compile_error!(
+    "the `bend-faults` feature compiles deliberate consensus-fault hooks (armed through \
+     ZENON_BEND_FAULT) for test/bend and must never be enabled in a release build; build \
+     without it (avoid `--all-features` on workspace-wide release builds)"
+);
+
 #[cfg(feature = "bend-faults")]
 mod imp {
     #[cfg(test)]
@@ -205,6 +224,11 @@ mod tests {
     fn fault_catalog_has_21_unique_names() {
         let set: std::collections::BTreeSet<&str> = ALL_FAULT_NAMES.into_iter().collect();
         assert_eq!(set.len(), 21);
+    }
+
+    #[test]
+    fn compiled_in_tracks_the_feature() {
+        assert_eq!(COMPILED_IN, cfg!(feature = "bend-faults"));
     }
 
     #[cfg(not(feature = "bend-faults"))]

@@ -12,7 +12,7 @@ Four protocol rule suites are verified — the two original `go-zenon` suites (`
 | 4. Rewards | `test/bend/rewards/` | 53 | 31 | `ALL PROOFS CHECK` | Dynamic delegation weight conservation (`<= total ZNN`, no ZNN lock), re-delegation replacement, per-epoch delegation snapshots (`AdvanceEpoch` -> `SettlePillar`), `<= 100` percentage validation & `EpochRewardTermsSpork` split protection, Pillar `produced/expected` delegation scaling, post-revocation/pre-revoked/ineligible zero reward & wired Sentinel strict `> 90%` uptime, exact two-pool Pillar split, multi-epoch settlement loops (no-op when `due == 0`, `DynamicPlasmaSpork`-gated `max_ep_per_call` cap), per-contract isolated `Deposits` & claim-once `Collect{role, account}` |
 | **Total** | **4 suites** | **160** | **101** | **4 / 4 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
 
-Nothing in `test/bend/` or behind `--features bend-faults` is compiled into production `znnd` binaries.
+Nothing in `test/bend/` or behind `--features bend-faults` is compiled into production `znnd` binaries. This is enforced, not just a convention: Cargo unifies features across a build, so a workspace-wide `cargo build --workspace --all-features` would otherwise link the hooks into `znnd` and `libznn`. An optimized (release) build with `bend-faults` therefore fails to compile, and `znnd`/`libznn` refuse to start a node whenever the hooks are linked (`zenon_node::BEND_FAULTS_COMPILED_IN`).
 
 ---
 
