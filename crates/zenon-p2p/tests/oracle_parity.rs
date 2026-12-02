@@ -14,7 +14,8 @@ use serde::Deserialize;
 use sha3::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use zenon_p2p::config::generate_key;
 use zenon_p2p::discover::database::{
@@ -265,43 +266,43 @@ async fn rlpx_live_loopback_all_9_oracle_messages() {
 async fn libp2p_live_loopback_all_9_oracle_messages() {
     let vectors = load_p2p_vectors();
     let (recv_tx, mut recv_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
-    let done_notify = Arc::new(Notify::new());
+    let done = CancellationToken::new();
 
     let vecs_len = vectors.len();
-    let done_a = Arc::clone(&done_notify);
+    let done_a = done.clone();
     let proto_a = Protocol {
         name: "znn".to_owned(),
         version: 61,
         length: 9,
         run: Arc::new(move |_peer, rw| {
             let recv_tx = recv_tx.clone();
-            let done_a = Arc::clone(&done_a);
+            let done_a = done_a.clone();
             Box::pin(async move {
                 for _ in 0..vecs_len {
                     let mut msg = rw.read_msg().await?;
                     let _ = recv_tx.send((msg.code, msg.read_all().to_vec()));
                 }
-                done_a.notified().await;
+                done_a.cancelled().await;
                 Ok(())
             })
         }),
     };
 
     let vecs_b = vectors.clone();
-    let done_b = Arc::clone(&done_notify);
+    let done_b = done.clone();
     let proto_b = Protocol {
         name: "znn".to_owned(),
         version: 61,
         length: 9,
         run: Arc::new(move |_peer, rw| {
             let vecs_b = vecs_b.clone();
-            let done_b = Arc::clone(&done_b);
+            let done_b = done_b.clone();
             Box::pin(async move {
                 for v in &vecs_b {
                     let rlp = hex::decode(&v.rlp_hex).expect("hex");
                     rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
                 }
-                done_b.notified().await;
+                done_b.cancelled().await;
                 Ok(())
             })
         }),
@@ -348,9 +349,13 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
         );
     }
 
-    done_notify.notify_waiters();
-    srv_b.stop_server().await;
-    srv_a.stop_server().await;
+    done.cancel();
+    tokio::time::timeout(Duration::from_secs(10), srv_b.stop_server())
+        .await
+        .expect("stop server B timeout");
+    tokio::time::timeout(Duration::from_secs(10), srv_a.stop_server())
+        .await
+        .expect("stop server A timeout");
 }
 
 /// Verifies live two-node loopback `LegacyServer` exchanging all 9 `p2p_eth61_messages`
@@ -359,43 +364,43 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
 async fn legacy_server_live_loopback_all_9_oracle_messages() {
     let vectors = load_p2p_vectors();
     let (recv_tx, mut recv_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
-    let done_notify = Arc::new(Notify::new());
+    let done = CancellationToken::new();
 
     let vecs_len = vectors.len();
-    let done_a = Arc::clone(&done_notify);
+    let done_a = done.clone();
     let proto_a = Protocol {
         name: "znn".to_owned(),
         version: 61,
         length: 9,
         run: Arc::new(move |_peer, rw| {
             let recv_tx = recv_tx.clone();
-            let done_a = Arc::clone(&done_a);
+            let done_a = done_a.clone();
             Box::pin(async move {
                 for _ in 0..vecs_len {
                     let mut msg = rw.read_msg().await?;
                     let _ = recv_tx.send((msg.code, msg.read_all().to_vec()));
                 }
-                done_a.notified().await;
+                done_a.cancelled().await;
                 Ok(())
             })
         }),
     };
 
     let vecs_b = vectors.clone();
-    let done_b = Arc::clone(&done_notify);
+    let done_b = done.clone();
     let proto_b = Protocol {
         name: "znn".to_owned(),
         version: 61,
         length: 9,
         run: Arc::new(move |_peer, rw| {
             let vecs_b = vecs_b.clone();
-            let done_b = Arc::clone(&done_b);
+            let done_b = done_b.clone();
             Box::pin(async move {
                 for v in &vecs_b {
                     let rlp = hex::decode(&v.rlp_hex).expect("hex");
                     rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
                 }
-                done_b.notified().await;
+                done_b.cancelled().await;
                 Ok(())
             })
         }),
@@ -438,9 +443,13 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
         );
     }
 
-    done_notify.notify_waiters();
-    srv_b.stop_server().await;
-    srv_a.stop_server().await;
+    done.cancel();
+    tokio::time::timeout(Duration::from_secs(10), srv_b.stop_server())
+        .await
+        .expect("stop server B timeout");
+    tokio::time::timeout(Duration::from_secs(10), srv_a.stop_server())
+        .await
+        .expect("stop server A timeout");
 }
 
 // ===========================================================================
