@@ -84,8 +84,17 @@ jobs:
           toolchain: stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run full workspace test suite
-        run: cargo test --locked --workspace
+      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --exclude zenon-node
+          cargo test --locked -p zenon-node --lib
+          cargo test --locked -p zenon-node --doc
+          for t in crates/zenon-node/tests/*.rs; do
+            name="$(basename "$t" .rs)"
+            [ "$name" = "bend_laws" ] && continue
+            cargo test --locked -p zenon-node --test "$name"
+          done
 
   security_audit:
     name: RustSec Advisory Audit

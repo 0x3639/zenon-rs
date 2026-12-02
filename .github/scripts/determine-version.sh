@@ -31,7 +31,7 @@ if [ "${REF_TYPE}" = "tag" ]; then
   VERSION="${REF_NAME}"
   PUBLISH="true"
   case "${REF_NAME}" in
-    v0.* | *-alpha* | *-beta* | *-rc* | *-dev-* | *-testnet-*)
+    v0.* | *-alpha* | *-beta* | *-rc* | *-dev | *-dev-* | *-testnet | *-testnet-*)
       PRERELEASE="true"
       ;;
     *)

@@ -55,7 +55,7 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          PUBLISH_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release || '' }}
+          PUBLISH_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || '' }}
         run: bash .github/scripts/determine-version.sh
 
   test:
@@ -78,8 +78,17 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Run full workspace test suite
-        run: cargo test --locked --workspace
+      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --exclude zenon-node
+          cargo test --locked -p zenon-node --lib
+          cargo test --locked -p zenon-node --doc
+          for t in crates/zenon-node/tests/*.rs; do
+            name="$(basename "$t" .rs)"
+            [ "$name" = "bend_laws" ] && continue
+            cargo test --locked -p zenon-node --test "$name"
+          done
 
   vulnerability:
     name: Vulnerability scan (cargo-audit)
