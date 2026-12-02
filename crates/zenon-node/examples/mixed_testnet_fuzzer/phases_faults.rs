@@ -19,7 +19,7 @@ use zenon_abi::definition::{ABI_SPORK, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_
 use zenon_common::types::SPORK_CONTRACT;
 
 use crate::cluster::{MixedCluster, NodeImpl};
-use crate::rpc_client::{coins, znn};
+use crate::rpc_client::{coins, znn, RpcClient};
 
 const ALL_SIX: [usize; 6] = [0, 1, 2, 3, 4, 5];
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(75);
@@ -493,6 +493,34 @@ pub async fn run_phase_9(cluster: &mut MixedCluster, base_port: u16) -> Result<(
     Ok(())
 }
 
+/// Polls `embedded.spork.getAll` on `node` until `spork_id` is reported activated with a
+/// non-zero enforcement height and returns that height, or `None` once `deadline` has passed.
+async fn wait_for_spork_enforcement_height(
+    node: &RpcClient,
+    spork_id: &str,
+    deadline: Instant,
+) -> Option<u64> {
+    loop {
+        if let Ok(sporks) = node.sporks().await {
+            let enforcement_height = sporks
+                .iter()
+                .find(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(spork_id)
+                        && s.get("activated").and_then(Value::as_bool) == Some(true)
+                })
+                .and_then(|s| s.get("enforcementHeight").and_then(Value::as_u64))
+                .filter(|&height| height > 0);
+            if enforcement_height.is_some() {
+                return enforcement_height;
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Phase 10: Unknown Spork Creation + Activation Emergency Halt & Post-Halt Restart Refusal (S-4 / X-4).
 pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
     let phase = "Phase10-UnknownSporkHalt";
@@ -546,27 +574,33 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
         )
         .await?;
 
-    // Read enforcement height before the nodes halt!
-    let mut halt_enf = 0u64;
-    for _ in 0..20 {
-        if let Ok(sporks) = go1.sporks().await {
-            for s in sporks {
-                if s.get("id").and_then(Value::as_str) == Some(&unknown_spork_id.to_string())
-                    && s.get("activated").and_then(Value::as_bool) == Some(true)
-                {
-                    halt_enf = s
-                        .get("enforcementHeight")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    break;
-                }
-            }
-        }
-        if halt_enf > 0 {
-            break;
-        }
-        sleep(Duration::from_millis(500)).await;
+    // Read the enforcement height from both implementations before the nodes halt. The
+    // activation only takes effect once the spork contract's receive block lands in a later
+    // momentum, so a confirmed send block does not mean the spork reads as activated yet: wait
+    // up to CONFIRM_TIMEOUT rather than about one momentum interval. If the activation cannot be
+    // observed, every height check below would compare against 0 and blame whichever node is
+    // checked first, so stop with an inconclusive harness error instead of a node finding.
+    let spork_id = unknown_spork_id.to_string();
+    let deadline = Instant::now() + CONFIRM_TIMEOUT;
+    let go_enf_opt = wait_for_spork_enforcement_height(&go1, &spork_id, deadline).await;
+    let rs_enf_opt = wait_for_spork_enforcement_height(&rs1, &spork_id, deadline).await;
+    let (Some(go_enf), Some(rs_enf)) = (go_enf_opt, rs_enf_opt) else {
+        bail!(
+            "{phase}: harness could not observe the unknown spork activation within {}s \
+             (go1={go_enf_opt:?}, rs1={rs_enf_opt:?}); the halt check is inconclusive",
+            CONFIRM_TIMEOUT.as_secs()
+        );
+    };
+    if go_enf != rs_enf {
+        cluster.record_finding(
+            "CRITICAL",
+            phase,
+            "Go and Rust scheduled different enforcement heights for the unknown spork",
+            format!("go1={go_enf}, rs1={rs_enf}"),
+        );
+        bail!("{phase}: unknown spork enforcement height diverged (go1={go_enf}, rs1={rs_enf})");
     }
+    let halt_enf = go_enf;
     println!(
         "  Activated unknown spork at h={act_h} -> scheduled emergency halt at h={halt_enf}. Waiting for all 6 nodes to reach & halt..."
     );
