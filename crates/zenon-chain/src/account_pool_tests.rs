@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
@@ -405,7 +406,7 @@ fn replacement_and_duplicate_accepted_at_cap() {
         .unwrap();
 
     let frontier = ap
-        .get_frontier_account_store_locked(&mut inner, address)
+        .get_frontier_account_store_locked(&inner, address)
         .frontier()
         .unwrap()
         .unwrap();
@@ -2938,11 +2939,21 @@ fn uncommitted_listing_committed_state_advances_before_manager_is_created() {
 
     let stable = ListingStable::new(Arc::clone(&states[1]), vec![Arc::clone(&states[2])]);
     let ap = new_account_pool(stable as Arc<dyn Stable>);
+    // With no manager pooled, uncommitted listing returns empty without reading stable DB
+    // or allocating an empty manager (upstream PR #357).
     expect_listing(&ap.get_uncommitted_account_blocks_by_address(address), &[]);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // Subsequent frontier reads observe advancing stable state directly (still no manager pooled).
+    assert_eq!(
+        ap.get_frontier_account_store(address).identifier(),
+        blocks[0].identifier()
+    );
     assert_eq!(
         ap.get_frontier_account_store(address).identifier(),
         blocks[1].identifier()
     );
+    assert!(ap.changes.lock().managers.is_empty());
 }
 
 #[test]
@@ -2992,6 +3003,12 @@ fn uncommitted_listing_at_u64_max_does_not_overflow() {
     .unwrap();
     let stable = ListingStable::new(Arc::clone(&max_db), Vec::new());
     let ap = new_account_pool(stable as Arc<dyn Stable>);
+    // Create the manager explicitly (as a writer would) so the listing walk reaches the
+    // `frontier_height == u64::MAX` overflow guard rather than short-circuiting on a miss.
+    {
+        let mut inner = ap.changes.lock();
+        let _ = ap.get_account_manager_locked(&mut inner, address);
+    }
 
     // Frontier == stable == u64::MAX -> empty without overflow.
     expect_listing(&ap.get_uncommitted_account_blocks_by_address(address), &[]);
@@ -3669,4 +3686,123 @@ fn unreadable_requirement_refuses_admission() {
         }),
     )
     .unwrap();
+}
+
+// ============================================================================
+// Upstream PRs #351, #355, #357: read paths must not allocate managers on miss
+// ============================================================================
+
+struct CountingStable {
+    inner: Arc<dyn Stable>,
+    account_db_opens: AtomicUsize,
+}
+
+impl CountingStable {
+    fn new(inner: Arc<dyn Stable>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            account_db_opens: AtomicUsize::new(0),
+        })
+    }
+
+    fn opens(&self) -> usize {
+        self.account_db_opens.load(Ordering::SeqCst)
+    }
+
+    fn reset_opens(&self) {
+        self.account_db_opens.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Stable for CountingStable {
+    fn get_stable_account_db(&self, address: Address) -> Arc<dyn Db> {
+        self.account_db_opens.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_stable_account_db(address)
+    }
+
+    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
+        self.inner.get_frontier_momentum_store()
+    }
+}
+
+#[test]
+fn account_pool_read_paths_do_not_allocate_manager_on_miss() {
+    let blocks = listing_chain(2);
+    let known = blocks[0].address;
+    let unseen = addr_u8(0, 200);
+    let states = committed_states(&blocks);
+
+    let base_stable = ListingStable::new(Arc::clone(&states[1]), Vec::new());
+    let counting = CountingStable::new(base_stable as Arc<dyn Stable>);
+    let ap = new_account_pool(Arc::clone(&counting) as Arc<dyn Stable>);
+
+    // 1. PR #351: get_patch on an unseen address returns None, opens 0 DBs, allocates 0 managers.
+    counting.reset_opens();
+    assert!(ap.get_patch(unseen, blocks[1].identifier()).is_none());
+    assert_eq!(counting.opens(), 0);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // 2. PR #355: get_account_store on an unseen address for an unknown identifier returns None,
+    //    opens the stable account DB exactly ONCE, and allocates 0 managers.
+    counting.reset_opens();
+    assert!(ap
+        .get_account_store(unseen, blocks[1].identifier())
+        .is_none());
+    assert_eq!(counting.opens(), 1);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // Control: stable-frontier hit still succeeds in 1 open and allocates 0 managers.
+    counting.reset_opens();
+    let stable_hit = ap
+        .get_account_store(known, blocks[0].identifier())
+        .expect("stable frontier hit");
+    assert_eq!(stable_hit.identifier(), blocks[0].identifier());
+    assert_eq!(counting.opens(), 1);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // 3. PR #357: get_frontier_account_store on an unseen address falls back to stable in 1 open
+    //    and allocates 0 managers.
+    counting.reset_opens();
+    let frontier = ap.get_frontier_account_store(unseen);
+    assert_eq!(frontier.identifier(), blocks[0].identifier());
+    assert_eq!(counting.opens(), 1);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // 4. PR #357: get_uncommitted_account_blocks_by_address on an unseen address returns empty
+    //    with 0 DB opens and allocates 0 managers.
+    counting.reset_opens();
+    assert!(ap
+        .get_uncommitted_account_blocks_by_address(unseen)
+        .is_empty());
+    assert_eq!(counting.opens(), 0);
+    assert!(ap.changes.lock().managers.is_empty());
+
+    // 5. Control: once a write creates a pooled manager for `known`, all 4 read paths return the
+    //    pooled state, and asking for an unknown identifier on `known` does not grow the pool.
+    let guard = InsertGuard::standalone("test");
+    ap.add_account_block_transaction(&guard, pool_tx(&blocks[1]))
+        .unwrap();
+    assert_eq!(ap.changes.lock().managers.len(), 1);
+    assert!(ap.get_patch(known, blocks[1].identifier()).is_some());
+    assert!(ap
+        .get_account_store(known, blocks[1].identifier())
+        .is_some());
+    assert!(ap
+        .get_account_store(
+            known,
+            HashHeight {
+                hash: Hash::new(b"unknown"),
+                height: 99,
+            }
+        )
+        .is_none());
+    assert_eq!(
+        ap.get_frontier_account_store(known).identifier(),
+        blocks[1].identifier()
+    );
+    expect_listing(
+        &ap.get_uncommitted_account_blocks_by_address(known),
+        &[&blocks[1]],
+    );
+    assert_eq!(ap.changes.lock().managers.len(), 1);
 }

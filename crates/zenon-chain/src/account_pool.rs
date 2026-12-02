@@ -268,6 +268,19 @@ impl AccountPoolImpl {
         Some(DynamicPlasma::new(&previous, config))
     }
 
+    /// Returns the existing pooled [`AccountManager`] for `address`, if any, without opening
+    /// a stable account DB snapshot or allocating an empty manager on a miss.
+    ///
+    /// Read paths (`get_patch`, `get_account_store`, `get_frontier_account_store`,
+    /// `get_uncommitted_account_blocks_by_address`) MUST use this helper; only write paths
+    /// (`add_account_block_transaction`, rollback) should call [`Self::get_account_manager_locked`].
+    fn lookup_account_manager_locked(
+        inner: &AccountPoolInner,
+        address: Address,
+    ) -> Option<&AccountManager> {
+        inner.managers.get(&address)
+    }
+
     fn get_account_manager_locked<'a>(
         &self,
         inner: &'a mut AccountPoolInner,
@@ -289,11 +302,13 @@ impl AccountPoolImpl {
 
     fn get_frontier_account_store_locked(
         &self,
-        inner: &mut AccountPoolInner,
+        inner: &AccountPoolInner,
         address: Address,
     ) -> Arc<dyn AccountStoreTrait> {
-        let db = self
-            .get_account_manager_locked(inner, address)
+        let Some(manager) = Self::lookup_account_manager_locked(inner, address) else {
+            return self.get_stable_account_store(address);
+        };
+        let db = manager
             .db
             .frontier()
             .expect("account manager frontier is unavailable");
@@ -1244,11 +1259,13 @@ impl AccountPoolImpl {
 
     fn get_uncommitted_account_blocks_by_address_locked(
         &self,
-        inner: &mut AccountPoolInner,
+        inner: &AccountPoolInner,
         address: Address,
     ) -> Vec<AccountBlock> {
+        let Some(manager) = Self::lookup_account_manager_locked(inner, address) else {
+            return Vec::new();
+        };
         let stable_height = self.get_stable_account_store(address).identifier().height;
-        let manager = self.get_account_manager_locked(inner, address);
         let frontier_height = manager
             .db
             .frontier()
@@ -1408,8 +1425,8 @@ impl AccountPool for AccountPoolImpl {
     }
 
     fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
-        let mut inner = self.changes.lock();
-        self.get_account_manager_locked(&mut inner, address)
+        let inner = self.changes.lock();
+        Self::lookup_account_manager_locked(&inner, address)?
             .db
             .get_patch(identifier)
     }
@@ -1419,7 +1436,7 @@ impl AccountPool for AccountPoolImpl {
         address: Address,
         identifier: HashHeight,
     ) -> Option<Arc<dyn AccountStoreTrait>> {
-        let mut inner = self.changes.lock();
+        let inner = self.changes.lock();
 
         let stable = self.get_stable_account_store(address);
         let stable_identifier = stable.identifier();
@@ -1437,7 +1454,17 @@ impl AccountPool for AccountPoolImpl {
             return None;
         }
 
-        let manager = self.get_account_manager_locked(&mut inner, address);
+        let Some(manager) = Self::lookup_account_manager_locked(&inner, address) else {
+            tracing::info!(
+                target: targets::CHAIN,
+                module = "account-pool",
+                address = %address,
+                frontier_identifier = ?stable_identifier,
+                reason = "missing-db",
+                "unable to get account store"
+            );
+            return None;
+        };
         let account_db = manager.db.get(identifier);
         let Some(account_db) = account_db else {
             let frontier = manager
@@ -1459,8 +1486,8 @@ impl AccountPool for AccountPoolImpl {
     }
 
     fn get_frontier_account_store(&self, address: Address) -> Arc<dyn AccountStoreTrait> {
-        let mut inner = self.changes.lock();
-        self.get_frontier_account_store_locked(&mut inner, address)
+        let inner = self.changes.lock();
+        self.get_frontier_account_store_locked(&inner, address)
     }
 
     fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
@@ -1469,19 +1496,18 @@ impl AccountPool for AccountPoolImpl {
     }
 
     fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        let mut inner = self.changes.lock();
+        let inner = self.changes.lock();
         let addresses: Vec<Address> = inner.managers.keys().copied().collect();
         let mut blocks = Vec::new();
         for address in addresses {
-            blocks
-                .extend(self.get_uncommitted_account_blocks_by_address_locked(&mut inner, address));
+            blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&inner, address));
         }
         blocks
     }
 
     fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        let mut inner = self.changes.lock();
-        self.get_uncommitted_account_blocks_by_address_locked(&mut inner, address)
+        let inner = self.changes.lock();
+        self.get_uncommitted_account_blocks_by_address_locked(&inner, address)
     }
 
     fn snapshot_uncommitted(
