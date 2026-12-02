@@ -40,8 +40,8 @@ if [ "${REF_TYPE}" = "tag" ]; then
   esac
 else
   BASE_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' \
-    --exclude '*-dev' --exclude '*-dev-*' \
-    --exclude '*-testnet' --exclude '*-testnet-*' \
+    --exclude '*-dev' --exclude '*-dev-*' --exclude '*-dev.*' \
+    --exclude '*-testnet' --exclude '*-testnet-*' --exclude '*-testnet.*' \
     --exclude '*-beta-*' 2>/dev/null || true)"
   if [ -n "$BASE_TAG" ]; then
     BASE_VERSION="${BASE_TAG%-alphanet}"

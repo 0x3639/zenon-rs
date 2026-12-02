@@ -121,6 +121,12 @@ commit "d2"
 count_d="$(count_since v0.2.0)"
 run_determine_version branch develop
 assert_matches "develop bases off v0.2.0" "^v0\.2\.0-dev-${count_d}-g[0-9a-f]+\$" "$OUT_VERSION"
+tag "v0.2.0-testnet.1"
+tag "v0.2.0-dev.1"
+commit "m1"
+count_m="$(count_since v0.2.0)"
+run_determine_version branch main
+assert_matches "main ignores dotted dev/testnet tags and bases off v0.2.0" "^v0\.2\.0-beta-${count_m}-g[0-9a-f]+\$" "$OUT_VERSION"
 
 echo "== Case 4: explicit tags classified accurately (v0.* & beta/rc are prerelease; v1.0.0 is stable) =="
 new_repo
