@@ -160,10 +160,20 @@ impl RpcClient {
             .await
             .with_context(|| format!("{} read body {method}", self.name))?;
         if !status.is_success() {
-            return Ok(Err(RpcErrorObj {
-                code: status.as_u16() as i64,
-                message: format!("HTTP {status}: {text}"),
-            }));
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
+                    let rpc_err: RpcErrorObj =
+                        serde_json::from_value(err.clone()).unwrap_or_else(|_| RpcErrorObj {
+                            code: status.as_u16() as i64,
+                            message: err.to_string(),
+                        });
+                    return Ok(Err(rpc_err));
+                }
+            }
+            bail!(
+                "{} HTTP {status} transport/protocol failure for {method}: {text}",
+                self.name
+            );
         }
         let parsed: Value = serde_json::from_str(&text)
             .with_context(|| format!("{} invalid JSON for {method}: {text}", self.name))?;
@@ -175,7 +185,21 @@ impl RpcClient {
                 });
             return Ok(Err(rpc_err));
         }
-        Ok(Ok(parsed.get("result").cloned().unwrap_or(Value::Null)))
+        let resp_id = parsed.get("id").and_then(Value::as_u64);
+        if resp_id != Some(id) {
+            bail!(
+                "{} JSON-RPC response id mismatch for {method}: expected {id}, got {:?} (body={text})",
+                self.name,
+                parsed.get("id")
+            );
+        }
+        let Some(result) = parsed.get("result") else {
+            bail!(
+                "{} invalid JSON-RPC success envelope missing `result` for {method}: {text}",
+                self.name
+            );
+        };
+        Ok(Ok(result.clone()))
     }
 
     pub async fn post_raw_body(&self, raw_body: &str) -> Result<(u16, String)> {

@@ -320,12 +320,26 @@ impl MixedCluster {
         base_port: u16,
         reuse_existing: bool,
     ) -> Result<Self> {
+        const WORKDIR_SENTINEL: &str = ".mixed_testnet_fuzzer_workdir";
         if !reuse_existing {
             if work_dir.exists() {
+                let is_empty = fs::read_dir(&work_dir)
+                    .with_context(|| format!("inspect workdir {:?}", work_dir))?
+                    .next()
+                    .is_none();
+                let is_owned = work_dir.join(WORKDIR_SENTINEL).exists();
+                if !is_empty && !is_owned {
+                    bail!(
+                        "refusing to delete non-empty --work-dir {:?} without {:?} marker; pass an empty/new directory or remove it manually",
+                        work_dir,
+                        WORKDIR_SENTINEL
+                    );
+                }
                 fs::remove_dir_all(&work_dir)
                     .with_context(|| format!("clean previous workdir {:?}", work_dir))?;
             }
             fs::create_dir_all(&work_dir)?;
+            fs::write(work_dir.join(WORKDIR_SENTINEL), "mixed_testnet_fuzzer\n")?;
         } else if !work_dir.join("genesis.json").exists() {
             bail!(
                 "--start-phase > 1 requires existing {:?}",
@@ -1064,6 +1078,25 @@ impl MixedCluster {
             let mut per_node: Vec<(usize, Vec<RpcMomentum>)> = Vec::with_capacity(indices.len());
             for &i in indices {
                 let list = self.nodes[i].rpc.momentums_by_height(h, count).await?;
+                if list.len() != count as usize {
+                    bail!(
+                        "{phase}: {} returned {} momentums for range {}..={} (expected {count})",
+                        self.nodes[i].name,
+                        list.len(),
+                        h,
+                        h + count - 1
+                    );
+                }
+                for (offset, m) in list.iter().enumerate() {
+                    let expected_h = h + offset as u64;
+                    if m.height != expected_h {
+                        bail!(
+                            "{phase}: {} returned height {} at offset {offset} (expected {expected_h})",
+                            self.nodes[i].name,
+                            m.height
+                        );
+                    }
+                }
                 per_node.push((i, list));
             }
             let base_idx = per_node[0].0;

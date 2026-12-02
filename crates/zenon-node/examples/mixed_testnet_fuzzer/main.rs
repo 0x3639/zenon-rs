@@ -126,6 +126,12 @@ fn parse_args() -> Result<CliArgs> {
         }
     }
 
+    if !(1..=10).contains(&start_phase) || !(1..=10).contains(&max_phase) || start_phase > max_phase
+    {
+        bail!(
+            "invalid phase range: require 1 <= --start-phase ({start_phase}) <= --max-phase ({max_phase}) <= 10"
+        );
+    }
     if !go_znnd.exists() {
         bail!("go-znnd binary not found at {:?}", go_znnd);
     }

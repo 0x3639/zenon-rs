@@ -424,12 +424,12 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
     let stale_blk = fresh
         .build_block(
             &go1,
-            BLOCK_TYPE_USER_SEND,
-            cluster.users[1].address,
-            znn(),
-            coins(1),
+            BLOCK_TYPE_USER_RECEIVE,
+            Address::ZERO,
+            zenon_common::types::ZenonTokenStandard::ZERO,
+            BigInt::ZERO,
             Vec::new(),
-            Hash::ZERO,
+            fund_tx.hash,
             Some(BlockMutator {
                 before_hash: Some(Box::new(move |b| {
                     b.momentum_acknowledged = stale_ack;

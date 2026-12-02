@@ -218,13 +218,25 @@ pub async fn run_phase_8(cluster: &mut MixedCluster) -> Result<()> {
         assert_eq!(tx_go_fork.height, tx_rs_fork.height);
         assert_ne!(tx_go_fork.hash, tx_rs_fork.hash);
 
-        // 3. Let BOTH islands advance so BOTH forks contain their conflicting tx and diverge!
-        let _ = cluster
+        // 3. Require BOTH islands to advance and confirm their conflicting tx so a genuine competing fork forms!
+        cluster
             .wait_all_height(&[0, 1, 2], fork_base_h + 2, Duration::from_secs(150))
-            .await;
-        let _ = cluster
+            .await
+            .map_err(|e| anyhow!("{phase} ({dir_label}): Go island failed to advance: {e}"))?;
+        cluster
             .wait_all_height(&[3, 4, 5], fork_base_h + 2, Duration::from_secs(150))
-            .await;
+            .await
+            .map_err(|e| anyhow!("{phase} ({dir_label}): Rust island failed to advance: {e}"))?;
+        go1.wait_confirmed(tx_go_fork.hash, Duration::from_secs(45))
+            .await
+            .map_err(|e| {
+                anyhow!("{phase} ({dir_label}): tx_go_fork not confirmed on Go island: {e}")
+            })?;
+        rs1.wait_confirmed(tx_rs_fork.hash, Duration::from_secs(45))
+            .await
+            .map_err(|e| {
+                anyhow!("{phase} ({dir_label}): tx_rs_fork not confirmed on Rust island: {e}")
+            })?;
 
         // Pause the LOSING island briefly while the WINNING island gets +3..4 momentums ahead
         // (guaranteed strictly longer fork AND safely inside the 30-momentum rollback cap!).
@@ -262,21 +274,22 @@ pub async fn run_phase_8(cluster: &mut MixedCluster) -> Result<()> {
             &winner_hash[..12]
         );
 
-        // Verify the two islands genuinely forked (different hashes at height loser_h)!
+        // Require the two islands to have genuinely forked (different hashes at height loser_h)!
         let winner_at_loser_h = cluster.nodes[winner_indices[0]]
             .rpc
             .momentum_at(loser_h)
             .await?
             .hash;
         if winner_at_loser_h == loser_hash {
-            println!("    (Note: islands happened to match at h={loser_h}; winner still ahead by {} blocks.)", winner_h - loser_h);
-        } else {
-            println!(
-                "    Confirmed TRUE COMPETING FORK at h={loser_h}: loser={}.. vs winner={}..!",
-                &loser_hash[..12],
-                &winner_at_loser_h[..12]
+            bail!(
+                "{phase} ({dir_label}): competing fork was not established at h={loser_h} (both islands share hash {loser_hash})"
             );
         }
+        println!(
+            "    Confirmed TRUE COMPETING FORK at h={loser_h}: loser={}.. vs winner={}..!",
+            &loser_hash[..12],
+            &winner_at_loser_h[..12]
+        );
 
         // 4. HEAL THE PARTITION! Rewrite full 6-node mesh config on all nodes and restart!
         cluster.stop_all();
@@ -322,21 +335,26 @@ pub async fn run_phase_8(cluster: &mut MixedCluster) -> Result<()> {
             .block_by_hash(tx_rs_fork.hash)
             .await?
             .is_some();
-        if go_has_go_tx != rs_has_go_tx
-            || go_has_rs_tx != rs_has_rs_tx
-            || (go_has_go_tx && go_has_rs_tx)
+        let (expect_go_tx, expect_rs_tx) = (!rust_wins, rust_wins);
+        let winner_hash_preserved = canon_at_winner_h == winner_hash;
+        if go_has_go_tx != expect_go_tx
+            || rs_has_go_tx != expect_go_tx
+            || go_has_rs_tx != expect_rs_tx
+            || rs_has_rs_tx != expect_rs_tx
+            || !winner_hash_preserved
         {
             cluster.record_finding(
                 "CRITICAL",
                 phase,
-                format!("Post-reorg double-spend or tx mismatch ({dir_label})"),
-                format!("go=({go_has_go_tx},{go_has_rs_tx}) rs=({rs_has_go_tx},{rs_has_rs_tx})"),
+                format!("Post-reorg winner mismatch ({dir_label})"),
+                format!(
+                    "expected=(go_tx:{expect_go_tx},rs_tx:{expect_rs_tx},winner_hash:{winner_hash}) got go=({go_has_go_tx},{go_has_rs_tx}) rs=({rs_has_go_tx},{rs_has_rs_tx}) canon={canon_at_winner_h}"
+                ),
             );
-            bail!("Post-reorg divergence!");
+            bail!("Post-reorg winner mismatch in {dir_label}!");
         }
         println!(
-            "  [OK] {dir_label}: ALL 6 nodes reorged & converged cleanly at h={heal_target} (winner_hash_preserved={}, go_tx={go_has_go_tx}, rs_tx={go_has_rs_tx}).",
-            canon_at_winner_h == winner_hash
+            "  [OK] {dir_label}: ALL 6 nodes reorged & converged onto the expected winning fork at h={heal_target} (winner_hash_preserved=true, go_tx={go_has_go_tx}, rs_tx={go_has_rs_tx})."
         );
     }
 
@@ -409,18 +427,36 @@ pub async fn run_phase_9(cluster: &mut MixedCluster, base_port: u16) -> Result<(
         h += count;
     }
 
-    // Also compare embedded spork, pillar, token state on both cold nodes vs go1!
+    // Also compare embedded spork, token, and static pillar registry state on both cold nodes vs go1!
+    // Strip live ticking `currentStats` and `weight` from `embedded.pillar.getAll` so normal chain
+    // progression between RPC responses does not cause false mismatches.
+    let strip_live_pillar_fields = |mut v: Value| -> Value {
+        if let Some(arr) = v.get_mut("list").and_then(Value::as_array_mut) {
+            for entry in arr {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.remove("currentStats");
+                    obj.remove("weight");
+                }
+            }
+        }
+        v
+    };
     for method in [
         "embedded.spork.getAll",
         "embedded.pillar.getAll",
         "embedded.token.getAll",
     ] {
         let params = serde_json::json!([0, 100]);
-        let (v_ref, v_rs, v_go) = tokio::try_join!(
+        let (mut v_ref, mut v_rs, mut v_go) = tokio::try_join!(
             go1.call::<Value>(method, params.clone()),
             rs_cold.call::<Value>(method, params.clone()),
             go_cold.call::<Value>(method, params),
         )?;
+        if method == "embedded.pillar.getAll" {
+            v_ref = strip_live_pillar_fields(v_ref);
+            v_rs = strip_live_pillar_fields(v_rs);
+            v_go = strip_live_pillar_fields(v_go);
+        }
         if v_ref != v_rs || v_ref != v_go {
             cluster.record_finding(
                 "CRITICAL",
@@ -543,9 +579,9 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
         "  Post-enforcement status (halt_enf={halt_enf}): exited={exited:?}, max_heights={max_seen_heights:?}"
     );
 
-    // Verify NO node advanced past `halt_enf` and that Go and Rust halted at the exact same height!
-    let go_max = max_seen_heights[0..3].iter().copied().max().unwrap_or(0);
-    let rs_max = max_seen_heights[3..6].iter().copied().max().unwrap_or(0);
+    // Verify NO node advanced past `halt_enf`, EVERY node reached at least `halt_enf - 1`,
+    // and all 6 nodes genuinely halted (either exited or stayed frozen for 15s across election slots).
+    let expected_pre_halt = halt_enf.saturating_sub(1);
     for i in ALL_SIX {
         if max_seen_heights[i] > halt_enf {
             cluster.record_finding(
@@ -562,26 +598,70 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
                 cluster.nodes[i].name
             );
         }
+        if max_seen_heights[i] < expected_pre_halt {
+            bail!(
+                "{phase}: {} never reached unknown spork halt boundary (max_seen={}, expected >= {expected_pre_halt})",
+                cluster.nodes[i].name,
+                max_seen_heights[i]
+            );
+        }
     }
-    if go_max != rs_max || exited[0..3] != exited[3..6] {
+    // Positive halt evidence: if any nodes stayed alive (because no upgraded node produced `halt_enf`),
+    // sleep 15s (> 1 momentum slot) and verify ZERO alive nodes advance past `max_seen_heights`.
+    if exited.iter().any(|&e| !e) {
+        sleep(Duration::from_secs(15)).await;
+        for i in ALL_SIX {
+            if cluster.nodes[i].is_running() {
+                let h_now = cluster.nodes[i]
+                    .rpc
+                    .frontier_momentum()
+                    .await
+                    .map(|m| m.height)
+                    .unwrap_or(0);
+                if h_now > max_seen_heights[i] || h_now > halt_enf {
+                    cluster.record_finding(
+                        "CRITICAL",
+                        phase,
+                        format!(
+                            "Node {} failed to halt at unknown spork boundary",
+                            cluster.nodes[i].name
+                        ),
+                        format!(
+                            "before={:?} after={h_now} halt_enf={halt_enf}",
+                            max_seen_heights[i]
+                        ),
+                    );
+                    bail!(
+                        "{phase}: {} kept advancing past halt window",
+                        cluster.nodes[i].name
+                    );
+                }
+            }
+        }
+    }
+    let all_heights_equal = max_seen_heights.iter().all(|&h| h == max_seen_heights[0]);
+    if !all_heights_equal || exited[0..3] != exited[3..6] {
         cluster.record_finding(
             "HIGH",
             phase,
-            "Unknown spork halt behavior diverged between Go and Rust validators",
-            format!("go_max={go_max} rs_max={rs_max} exited={exited:?}"),
+            "Unknown spork halt behavior diverged across validators",
+            format!("heights={max_seen_heights:?} exited={exited:?}"),
         );
-    } else {
-        println!(
-            "  [OK] All 6 validators halted identically at h={go_max} (refusing to cross unknown spork h={halt_enf})."
-        );
+        bail!("{phase}: unknown spork halt diverged across validators");
     }
+    println!(
+        "  [OK] All 6 validators halted identically at h={} (refusing to cross unknown spork h={halt_enf}).",
+        max_seen_heights[0]
+    );
 
-    // 3. Post-halt restart refusal check (S-4c): attempting to restart go1 and rs1 on the halted DB
-    // MUST fail-closed (exit without advancing past halt_enf)!
+    // 3. Post-halt restart check (S-4c): restart go1 and rs1 on the halted DB.
+    //    - If the DB persisted `halt_enf` (exited above), both processes MUST exit immediately.
+    //    - If the network halted at `halt_enf - 1`, both must refuse to advance past `halt_enf - 1`.
+    let persisted_enforced_height = max_seen_heights[0] >= halt_enf;
     cluster.stop_all();
     cluster.nodes[0].start()?;
     cluster.nodes[3].start()?;
-    sleep(Duration::from_secs(8)).await;
+    sleep(Duration::from_secs(12)).await;
     let go_restarted_alive = cluster.nodes[0].is_running();
     let rs_restarted_alive = cluster.nodes[3].is_running();
     let go_h_after = cluster.nodes[0]
@@ -597,21 +677,29 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
         .map(|m| m.height)
         .unwrap_or(0);
     println!(
-        "  [S-4c] Post-halt restart check: go1 alive={go_restarted_alive} (h={go_h_after}), rs1 alive={rs_restarted_alive} (h={rs_h_after})."
+        "  [S-4c] Post-halt restart check (persisted_enforced={persisted_enforced_height}): go1 alive={go_restarted_alive} (h={go_h_after}), rs1 alive={rs_restarted_alive} (h={rs_h_after})."
     );
-    if go_restarted_alive != rs_restarted_alive
-        || go_h_after > halt_enf + 1
-        || rs_h_after > halt_enf + 1
-    {
+    let restart_failed = if persisted_enforced_height {
+        // DB already contains enforcementHeight -> both processes must fail-closed & exit.
+        go_restarted_alive || rs_restarted_alive
+    } else {
+        // Halted at halt_enf - 1 -> neither may advance past halt_enf - 1, and behavior must match.
+        go_restarted_alive != rs_restarted_alive
+            || go_h_after != max_seen_heights[0]
+            || rs_h_after != max_seen_heights[3]
+    };
+    if restart_failed {
         cluster.record_finding(
             "HIGH",
             phase,
-            "S-4c Post-halt restart behavior diverged between Go and Rust",
-            format!("go1(alive={go_restarted_alive},h={go_h_after}) vs rs1(alive={rs_restarted_alive},h={rs_h_after})"),
+            "S-4c Post-halt restart check failed",
+            format!(
+                "persisted_enforced={persisted_enforced_height} go1(alive={go_restarted_alive},h={go_h_after}) vs rs1(alive={rs_restarted_alive},h={rs_h_after})"
+            ),
         );
-    } else {
-        println!("  [OK] Unknown spork emergency halt & S-4c post-halt refusal matched across Go & Rust!");
+        bail!("{phase}: S-4c post-halt restart check failed");
     }
+    println!("  [OK] Unknown spork emergency halt & S-4c post-halt refusal verified identically across Go & Rust!");
 
     cluster.stop_all();
     Ok(())

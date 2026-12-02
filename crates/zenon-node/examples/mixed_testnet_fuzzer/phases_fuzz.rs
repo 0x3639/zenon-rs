@@ -114,6 +114,19 @@ pub async fn run_phase_4(
     };
 
     // --- 4A. Verifier Account Block Rules (B-5a..B-5n, B-10..B-14, PRs #67, #179, #182, #248, #327) ---
+    // Confirm the unreceived send from `a` to `b` BEFORE capturing `a`'s frontier so every
+    // verifier candidate built on `a` targets `a`'s live frontier (prevents stale-predecessor masking).
+    let (send_for_b, _) = a
+        .send_and_confirm_both(
+            &rs1,
+            &go1,
+            b.address,
+            znn(),
+            coins(1),
+            Vec::new(),
+            CONFIRM_TIMEOUT,
+        )
+        .await?;
     let frontier_a = go1
         .frontier_account_block(a.address)
         .await?
@@ -224,18 +237,7 @@ pub async fn run_phase_4(
         )
         .await?,
     ));
-    // B-4 / PR #182: Receive by wrong recipient
-    let (send_for_b, _) = a
-        .send_and_confirm_both(
-            &rs1,
-            &go1,
-            b.address,
-            znn(),
-            coins(1),
-            Vec::new(),
-            CONFIRM_TIMEOUT,
-        )
-        .await?;
+    // B-4 / PR #182: Receive by wrong recipient (uses `send_for_b` confirmed above before frontier capture)
     verifier_cases.push((
         "B-4/PR#182 receive by wrong recipient",
         cluster.users[9]
@@ -801,9 +803,12 @@ pub async fn run_phase_4(
             abi_both_rejected += 1;
         } else {
             abi_both_accepted += 1;
-            // Wait for confirmation if a valid mutation happened to pass both nodes so frontier stays synced!
-            let _ = go1.wait_confirmed(blk.hash, Duration::from_secs(30)).await;
-            let _ = rs1.wait_confirmed(blk.hash, Duration::from_secs(30)).await;
+            // Require confirmation on BOTH Go and Rust before reusing `fuzz_acct` so both nodes
+            // evaluate the next mutation against identical account frontiers.
+            go1.wait_confirmed(blk.hash, Duration::from_secs(45))
+                .await?;
+            rs1.wait_confirmed(blk.hash, Duration::from_secs(45))
+                .await?;
         }
     }
     println!(
@@ -1003,35 +1008,47 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
         let (ra, rb) = tokio::join!(go_node.publish_block(&tx_a), rs_node.publish_block(&tx_b));
         let (ok_a, ok_b) = (ra?.is_ok(), rb?.is_ok());
 
-        // Wait one momentum (12s) and confirm AT MOST ONE landed, and ALL 6 nodes agree WHICH ONE!
+        // Wait two momentums and confirm AT MOST ONE landed, and ALL 6 nodes agree WHICH ONE!
         let target_h = go1.frontier_momentum().await?.height + 2;
         cluster
             .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(45))
             .await?;
-        let in_a_go = go1.block_by_hash(tx_a.hash).await?.is_some();
-        let in_b_go = go1.block_by_hash(tx_b.hash).await?.is_some();
-        let in_a_rs = rs1.block_by_hash(tx_a.hash).await?.is_some();
-        let in_b_rs = rs1.block_by_hash(tx_b.hash).await?.is_some();
-
-        if (in_a_go && in_b_go) || (in_a_rs && in_b_rs) {
+        let mut per_node_outcome = Vec::with_capacity(6);
+        for (idx, rpc) in all_rpcs.iter().enumerate() {
+            let has_a = rpc.block_by_hash(tx_a.hash).await?.is_some();
+            let has_b = rpc.block_by_hash(tx_b.hash).await?.is_some();
+            if has_a && has_b {
+                cluster.record_finding(
+                    "CRITICAL",
+                    phase,
+                    format!(
+                        "DOUBLE SPEND ACCEPTED on {} in round {round}!",
+                        cluster.nodes[idx].name
+                    ),
+                    format!("node={} outcome=({has_a},{has_b})", cluster.nodes[idx].name),
+                );
+                bail!("DOUBLE SPEND ACCEPTED on {}!", cluster.nodes[idx].name);
+            }
+            per_node_outcome.push((idx, has_a, has_b));
+        }
+        let (_, ref_a, ref_b) = per_node_outcome[0];
+        if per_node_outcome
+            .iter()
+            .any(|&(_, a_ok, b_ok)| a_ok != ref_a || b_ok != ref_b)
+        {
+            let detail: Vec<String> = per_node_outcome
+                .iter()
+                .map(|&(idx, a_ok, b_ok)| format!("{}({a_ok},{b_ok})", cluster.nodes[idx].name))
+                .collect();
             cluster.record_finding(
                 "CRITICAL",
                 phase,
-                format!("DOUBLE SPEND ACCEPTED in round {round}!"),
-                format!("go=({in_a_go},{in_b_go}) rs=({in_a_rs},{in_b_rs})"),
+                format!("Double-spend resolution diverged across validators (round {round})"),
+                format!("outcomes=[{}] pub=({ok_a},{ok_b})", detail.join(", ")),
             );
-            bail!("DOUBLE SPEND ACCEPTED!");
+            bail!("Double-spend resolution diverged across validators!");
         }
-        if in_a_go != in_a_rs || in_b_go != in_b_rs {
-            cluster.record_finding(
-                "CRITICAL",
-                phase,
-                format!("Double-spend resolution diverged between Go and Rust (round {round})"),
-                format!("go=({in_a_go},{in_b_go}) rs=({in_a_rs},{in_b_rs}) pub=({ok_a},{ok_b})"),
-            );
-            bail!("Double-spend resolution diverged!");
-        }
-        if in_a_go || in_b_go {
+        if ref_a || ref_b {
             ds_confirmed += 1;
         } else {
             ds_both_rejected += 1;
@@ -1098,15 +1115,51 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
             None,
         )
         .await?;
-    let _ = tokio::join!(go1.publish_block(&dup_tok_1), rs1.publish_block(&dup_tok_2));
+    let (pub_tok_1, pub_tok_2) =
+        tokio::join!(go1.publish_block(&dup_tok_1), rs1.publish_block(&dup_tok_2));
+    let (tok_1_ok, tok_2_ok) = (pub_tok_1?.is_ok(), pub_tok_2?.is_ok());
+    if !tok_1_ok && !tok_2_ok {
+        bail!("{phase}: both duplicate-token race publishes failed unexpectedly");
+    }
     let target_h = go1.frontier_momentum().await?.height + 3;
     cluster
         .wait_all_height(&ALL_SIX, target_h, Duration::from_secs(60))
         .await?;
-    println!("  [OK] Concurrent duplicate-token race settled cleanly across all 6 nodes.");
+    let go_tokens: Value = go1.call("embedded.token.getAll", json!([0, 100])).await?;
+    let rs_tokens: Value = rs1.call("embedded.token.getAll", json!([0, 100])).await?;
+    if go_tokens != rs_tokens {
+        cluster.record_finding(
+            "CRITICAL",
+            phase,
+            "Duplicate-token race produced divergent token registries between Go and Rust",
+            format!("go_pub={tok_1_ok} rs_pub={tok_2_ok}"),
+        );
+        bail!("{phase}: duplicate-token registry diverged");
+    }
+    let race_tokens: Vec<&Value> = go_tokens
+        .get("list")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| t.get("tokenSymbol").and_then(Value::as_str) == Some("RACE"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if race_tokens.is_empty() {
+        bail!(
+            "{phase}: duplicate-token race settled with no confirmed RACE token (pub=({tok_1_ok},{tok_2_ok}))"
+        );
+    }
+    println!(
+        "  [OK] Concurrent duplicate-token race settled cleanly across all 6 nodes (pub=({tok_1_ok},{tok_2_ok}), RACE entries={}).",
+        race_tokens.len()
+    );
 
     // --- 5C. Rapid Multi-Block Congestion Burst (Pushes Dynamic Plasma Pricing & Content Selector Budgets!) ---
     // 6 accounts each fire 12 chained unconfirmed sends (72 blocks in ~3 seconds!) across all 6 nodes!
+    let baseline_fm = go1.frontier_momentum().await?;
+    let baseline_fusion_price = baseline_fm.next_fusion_price.unwrap_or(0);
+    let h_before = baseline_fm.height;
     let mut burst_hashes = Vec::new();
     let mut burst_tasks = Vec::new();
     for worker in 0..6usize {
@@ -1170,24 +1223,58 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     for t in burst_tasks {
         burst_hashes.extend(t.await??);
     }
+    if burst_hashes.is_empty() {
+        bail!("{phase}: congestion burst submitted 0 blocks");
+    }
     println!(
         "  Submitted {} chained 1-KiB congestion-burst blocks across all 6 Go+Rust validators; waiting for confirmation...",
         burst_hashes.len()
     );
-    let h_before = go1.frontier_momentum().await?.height;
     cluster
         .wait_all_height(&ALL_SIX, h_before + 4, Duration::from_secs(75))
         .await?;
 
-    // Check if Dynamic Plasma prices moved and matched 100% across all 6 nodes!
-    let mut peak_fusion_price = 0u64;
+    // Verify a meaningful portion of the submitted burst actually confirmed on both Go and Rust,
+    // and check Dynamic Plasma price movement relative to pre-burst baseline.
+    let mut confirmed_burst = 0usize;
+    for &bh in &burst_hashes {
+        let on_go = go1.block_by_hash(bh).await?.is_some();
+        let on_rs = rs1.block_by_hash(bh).await?.is_some();
+        if on_go != on_rs {
+            cluster.record_finding(
+                "CRITICAL",
+                phase,
+                format!("Congestion burst confirmation diverged on {bh}"),
+                format!("on_go={on_go} vs on_rs={on_rs}"),
+            );
+            bail!("{phase}: congestion burst confirmation mismatch on {bh}");
+        }
+        if on_go {
+            confirmed_burst += 1;
+        }
+    }
+    let min_required = (burst_hashes.len() / 2).max(1);
+    if confirmed_burst < min_required {
+        bail!(
+            "{phase}: congestion burst confirmed only {confirmed_burst}/{} blocks (expected >= {min_required})",
+            burst_hashes.len()
+        );
+    }
+
+    let mut peak_fusion_price = baseline_fusion_price;
     let cur_h = cluster.assert_no_chain_split(phase, &ALL_SIX, None).await?;
     for h in h_before..=cur_h {
         let m = go1.momentum_at(h).await?;
         peak_fusion_price = peak_fusion_price.max(m.next_fusion_price.unwrap_or(0));
     }
+    let price_note = if peak_fusion_price > baseline_fusion_price {
+        format!("nextFusionPrice moved {baseline_fusion_price} -> {peak_fusion_price}")
+    } else {
+        format!("nextFusionPrice unchanged at {peak_fusion_price}")
+    };
     println!(
-        "  [OK] Congestion burst settled with 0 chain splits across all 6 nodes (peak nextFusionPrice={peak_fusion_price})."
+        "  [OK] Congestion burst settled ({confirmed_burst}/{} blocks confirmed, 0 chain splits, {price_note}).",
+        burst_hashes.len()
     );
 
     cluster.assert_embedded_state_parity(phase).await?;
@@ -1288,8 +1375,9 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
         }
 
         // Launch a rogue libp2p peer that dials `target_multiaddr`, completes `STATUS_MSG`
-        // handshake, blasts all attacks, and checks whether the target disconnects/quarantines us!
-        let (reoffer_disconnected, attacks_sent) = run_rogue_libp2p_session(
+        // handshake, blasts all attacks, and reports observed outcomes without conflating
+        // unanswered timeouts or failed writes with target-side decisions.
+        let report = run_rogue_libp2p_session(
             &target_multiaddr,
             genesis_hash,
             head_hash,
@@ -1301,16 +1389,25 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
         .await?;
 
         println!(
-            "  [WIRE] Rogue libp2p peer -> {target_name}: sent {attacks_sent} malformed wire attacks (bad-pubkey-reoffer peer-drop={reoffer_disconnected})."
+            "  [WIRE] Rogue libp2p peer -> {target_name}: session={} served_bad_pk={} sent={} failed_writes={} peer_dropped={}.",
+            report.session_established,
+            report.served_bad_block,
+            report.sent_count,
+            report.failed_writes,
+            report.dropped_on_bad_pk
         );
 
-        // Check PR #350 specifically on rs1!
-        if target_idx == 3 && !reoffer_disconnected {
+        if !report.session_established || !report.served_bad_block {
+            println!(
+                "    [WARN] Rogue libp2p session against {target_name} was inconclusive (session_established={}, served_bad_block={}); skipping quarantine attribution.",
+                report.session_established, report.served_bad_block
+            );
+        } else if target_idx == 3 && !report.dropped_on_bad_pk {
             cluster.record_finding(
                 "HIGH",
                 phase,
-                "PR #350 confirmed on zenon-rs: bad Ed25519 pubkey momentum not classified as validation error",
-                "crates/zenon-vm/src/verifier/momentum.rs::momentum_static maps verify_signature Err to VerifierError::Internal instead of VerifierError::MSignatureInvalid, bypassing rejectedCandidates memory and peer quarantine!",
+                "Rogue peer was not disconnected after serving malformed Ed25519 pubkey momentum to zenon-rs",
+                "Observed active libp2p session that served bad-length Ed25519 pubkey momentums without target disconnect; inspect zenon-rs momentum signature classification & peer quarantine logs for root cause.",
             );
         }
     }
@@ -1338,8 +1435,16 @@ pub async fn run_phase_6(cluster: &mut MixedCluster) -> Result<()> {
     Ok(())
 }
 
+struct RogueSessionReport {
+    session_established: bool,
+    served_bad_block: bool,
+    dropped_on_bad_pk: bool,
+    sent_count: usize,
+    failed_writes: usize,
+}
+
 /// Connects a real rogue libp2p peer to `target_multiaddr`, completes `STATUS_MSG`, blasts
-/// malformed momentums/protobufs/GetBlocksMsg/side-chains, and reports `(dropped_on_bad_pk, count)`.
+/// malformed momentums/protobufs/GetBlocksMsg/side-chain announcements, and returns observed outcomes.
 async fn run_rogue_libp2p_session(
     target_multiaddr: &str,
     genesis_hash: Hash,
@@ -1348,13 +1453,19 @@ async fn run_rogue_libp2p_session(
     bad_pk_moms: Vec<DetailedMomentum>,
     tampered_dm: DetailedMomentum,
     side_chain: Vec<DetailedMomentum>,
-) -> Result<(bool, usize)> {
+) -> Result<RogueSessionReport> {
     let done = Arc::new(Notify::new());
     let done_c = Arc::clone(&done);
+    let session_established = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_c = Arc::clone(&session_established);
+    let served_bad_block_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let served_c = Arc::clone(&served_bad_block_flag);
     let dropped_on_bad_pk = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_c = Arc::clone(&dropped_on_bad_pk);
     let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sent_c = Arc::clone(&sent_count);
+    let failed_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failed_c = Arc::clone(&failed_writes);
 
     let bad_pk_moms = Arc::new(bad_pk_moms);
     let tampered_dm = Arc::new(tampered_dm);
@@ -1369,14 +1480,17 @@ async fn run_rogue_libp2p_session(
                   rw: Arc<dyn MsgReadWriter>|
                   -> BoxFuture<'static, Result<(), zenon_p2p::P2pError>> {
                 let done_c = Arc::clone(&done_c);
+                let session_c = Arc::clone(&session_c);
+                let served_c = Arc::clone(&served_c);
                 let dropped_c = Arc::clone(&dropped_c);
                 let sent_c = Arc::clone(&sent_c);
+                let failed_c = Arc::clone(&failed_c);
                 let bad_pk_moms = Arc::clone(&bad_pk_moms);
                 let tampered_dm = Arc::clone(&tampered_dm);
                 let side_chain = Arc::clone(&side_chain);
                 Box::pin(async move {
                     // 1. Send valid STATUS_MSG advertising `bad_pk_moms[0]` one block ahead so the
-                    // target's downloader requests hashes & blocks from us (exercising PR #350 quarantine!).
+                    // target's downloader requests hashes & blocks from us.
                     let bad_head = bad_pk_moms[0].momentum.hash;
                     let status = StatusData {
                         protocol_version: PROTOCOL_VERSIONS[0],
@@ -1387,9 +1501,24 @@ async fn run_rogue_libp2p_session(
                     };
                     let mut status_buf = Vec::new();
                     status.encode(&mut status_buf);
-                    let _ = rw.write_msg(Msg::from_bytes(STATUS_MSG, status_buf)).await;
-                    // Read remote STATUS_MSG.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), rw.read_msg()).await;
+                    if rw
+                        .write_msg(Msg::from_bytes(STATUS_MSG, status_buf))
+                        .await
+                        .is_err()
+                    {
+                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        done_c.notify_waiters();
+                        return Ok(());
+                    }
+                    // Read remote STATUS_MSG to confirm protocol session establishment.
+                    if let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_secs(5), rw.read_msg()).await
+                    {
+                        session_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        done_c.notify_waiters();
+                        return Ok(());
+                    }
 
                     // 2. Attack 1 (PR #350): Serve bad Ed25519 pubkey-length momentum via downloader
                     // sync (GET_BLOCK_HASHES -> BLOCK_HASHES, GET_BLOCKS -> BLOCKS_MSG) AND gossip!
@@ -1407,7 +1536,11 @@ async fn run_rogue_libp2p_session(
                                         .await
                                         .is_err()
                                     {
-                                        dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        if served_bad_block {
+                                            dropped_c
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
                                         break;
                                     }
                                     sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1419,11 +1552,18 @@ async fn run_rogue_libp2p_session(
                                             .await
                                             .is_err()
                                         {
-                                            dropped_c
-                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                            failed_c
+                                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            if served_bad_block {
+                                                dropped_c.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                            }
                                             break;
                                         }
                                         served_bad_block = true;
+                                        served_c.store(true, std::sync::atomic::Ordering::SeqCst);
                                         sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     }
                                 }
@@ -1450,37 +1590,59 @@ async fn run_rogue_libp2p_session(
                                 .await
                                 .is_err()
                             {
-                                dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if served_bad_block {
+                                    dropped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
                                 break;
                             }
+                            served_bad_block = true;
+                            served_c.store(true, std::sync::atomic::Ordering::SeqCst);
                             sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
 
                     // 3. Attack 2: Tampered ChangesHash momentum.
                     if let Ok(enc) = encode_detailed_momentum(&tampered_dm) {
-                        let _ = rw.write_msg(Msg::from_bytes(NEW_BLOCK_MSG, enc)).await;
-                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if rw
+                            .write_msg(Msg::from_bytes(NEW_BLOCK_MSG, enc))
+                            .await
+                            .is_ok()
+                        {
+                            sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        } else {
+                            failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
 
                     // 4. Attack 3 (PR #84/#129): Oversized GetBlocksMsg with 1,024 duplicate hashes!
                     let mut dup_hashes = Vec::new();
                     let list: Vec<Hash> = vec![head_hash; 1024];
                     list.encode(&mut dup_hashes);
-                    let _ = rw
+                    if rw
                         .write_msg(Msg::from_bytes(GET_BLOCKS_MSG, dup_hashes))
-                        .await;
-                    sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        .await
+                        .is_ok()
+                    {
+                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
 
-                    // 5. Attack 4 (PR #83/#175/#244): Offer bogus side-chain via NEW_BLOCK_HASHES + BLOCKS_MSG!
+                    // 5. Attack 4 (PR #83/#175/#244): Announce bogus side-chain hashes via NEW_BLOCK_HASHES_MSG.
                     let side_hashes: Vec<Hash> =
                         side_chain.iter().map(|d| d.momentum.hash).collect();
                     let mut sh_buf = Vec::new();
                     side_hashes.encode(&mut sh_buf);
-                    let _ = rw
+                    if rw
                         .write_msg(Msg::from_bytes(NEW_BLOCK_HASHES_MSG, sh_buf))
-                        .await;
-                    sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        .await
+                        .is_ok()
+                    {
+                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
 
                     // 6. Attack 5 (PR #141/#154): Corrupted/truncated Protobuf inside NEW_BLOCK_MSG, BLOCKS_MSG, TX_MSG!
                     for &(code, garbage) in &[
@@ -1491,8 +1653,15 @@ async fn run_rogue_libp2p_session(
                         ),
                         (TX_MSG, &[0xC3u8, 0x82, 0xFF, 0x00][..]),
                     ] {
-                        let _ = rw.write_msg(Msg::from_bytes(code, garbage.to_vec())).await;
-                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if rw
+                            .write_msg(Msg::from_bytes(code, garbage.to_vec()))
+                            .await
+                            .is_ok()
+                        {
+                            sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        } else {
+                            failed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
 
                     sleep(Duration::from_millis(500)).await;
@@ -1528,8 +1697,11 @@ async fn run_rogue_libp2p_session(
     let _ = tokio::time::timeout(Duration::from_secs(12), done.notified()).await;
     srv.stop().await;
 
-    Ok((
-        dropped_on_bad_pk.load(std::sync::atomic::Ordering::SeqCst),
-        sent_count.load(std::sync::atomic::Ordering::SeqCst),
-    ))
+    Ok(RogueSessionReport {
+        session_established: session_established.load(std::sync::atomic::Ordering::SeqCst),
+        served_bad_block: served_bad_block_flag.load(std::sync::atomic::Ordering::SeqCst),
+        dropped_on_bad_pk: dropped_on_bad_pk.load(std::sync::atomic::Ordering::SeqCst),
+        sent_count: sent_count.load(std::sync::atomic::Ordering::SeqCst),
+        failed_writes: failed_writes.load(std::sync::atomic::Ordering::SeqCst),
+    })
 }
