@@ -591,7 +591,7 @@ pub fn momentum_static(momentum: Option<&NomMomentum>) -> Result<(), VerifierErr
         momentum.hash.bytes(),
         &momentum.signature,
     )
-    .map_err(internal_error)?;
+    .map_err(|_| VerifierError::MSignatureInvalid)?;
     if !verified {
         return Err(VerifierError::MSignatureInvalid);
     }
@@ -1546,11 +1546,27 @@ mod tests {
             Err(VerifierError::MSignatureInvalid)
         );
 
-        let mut bad_pk_len = m;
-        bad_pk_len.public_key = vec![1, 2, 3];
-        assert!(momentum_static(Some(&bad_pk_len))
-            .unwrap_err()
-            .is_internal());
+        // Upstream PR #350: malformed Ed25519 public-key lengths (1, 31, 33, 64 bytes) are
+        // deterministic wire validation errors (`MSignatureInvalid`), not `Internal`, so the
+        // protocol layer remembers rejected candidates and quarantines peers serving them.
+        for bad_len in [1usize, 31, 33, 64] {
+            let mut bad_pk_len = m.clone();
+            bad_pk_len.public_key = vec![0xaa; bad_len];
+            let err = momentum_static(Some(&bad_pk_len)).unwrap_err();
+            assert_eq!(
+                err,
+                VerifierError::MSignatureInvalid,
+                "bad pubkey len {bad_len} must classify as MSignatureInvalid"
+            );
+            assert!(
+                is_validation_error(&err),
+                "bad pubkey len {bad_len} must be a validation error"
+            );
+            assert!(
+                !err.is_internal(),
+                "bad pubkey len {bad_len} must not be classified as internal"
+            );
+        }
 
         // Regression (F1 + F2): exact Go `time.Unix(sec, 0).After(now.Add(10s))` internal
         // wraparound parity across BOTH `timestamp: None` AND `ensure_cache()` (`Some(...)`),

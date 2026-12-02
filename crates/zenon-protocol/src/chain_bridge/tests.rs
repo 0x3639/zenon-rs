@@ -1114,3 +1114,89 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
         fork[1].momentum.identifier()
     );
 }
+
+#[test]
+fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extension() {
+    let f = BridgeFixture::new();
+    // Canonical chain at height 4.
+    f.insert_momentums_to(4, 10);
+    let original = f.snapshot_hashes();
+
+    // 1. Side-chain path: fork from height 3 to height 5, with bad 31-byte pubkey on fork[0].
+    let mut fork = build_fork_branch(3, 5, 10, 13);
+    let mut bad_side = fork[0].momentum.clone();
+    bad_side.public_key = vec![0xab; 31];
+    bad_side.hash = bad_side.compute_hash();
+    let mut side_tail = fork[1].momentum.clone();
+    side_tail.previous_hash = bad_side.hash;
+    side_tail.hash = side_tail.compute_hash();
+    side_tail.signature = USER1.sign(side_tail.hash.bytes()).to_vec();
+    side_tail.public_key = USER1.public.to_vec();
+    fork[0] = Arc::new(DetailedMomentum::new(bad_side, Vec::new()));
+    fork[1] = Arc::new(DetailedMomentum::new(side_tail, Vec::new()));
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+
+    let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
+    assert_eq!(idx, 0);
+    assert!(!moved);
+    let err = err.expect("side-chain bad pubkey len must reject");
+    assert!(
+        err.find::<SideChainRejected>().is_some(),
+        "side-chain bad pubkey len must return SideChainRejected, got {err}"
+    );
+    assert_eq!(
+        err.find::<VerifierError>(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
+    assert_eq!(
+        f.wrapper.rollback_calls(),
+        0,
+        "pre-rollback static check must not roll back"
+    );
+    assert_eq!(f.snapshot_hashes(), original);
+
+    // Re-offering the same bad-key side-chain returns ERR_SIDE_CHAIN_KNOWN_INVALID.
+    let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
+    assert_eq!(idx, 0);
+    assert!(!moved);
+    let err = err.expect("re-offered side-chain must reject");
+    assert!(err.find::<SideChainRejected>().is_some());
+    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert_eq!(f.wrapper.rollback_calls(), 0);
+
+    // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
+    let frontier = f.bridge.current_block();
+    let mut bad_ext = frontier.clone();
+    bad_ext.height = frontier.height + 1;
+    bad_ext.previous_hash = frontier.hash;
+    bad_ext.timestamp_unix = frontier.timestamp_unix + 10;
+    bad_ext.public_key = vec![0xcd; 33];
+    bad_ext.signature = vec![0xee; 64];
+    bad_ext.hash = bad_ext.compute_hash();
+    let ext_batch = vec![Arc::new(DetailedMomentum::new(bad_ext, Vec::new()))];
+    f.clock
+        .set_unix((ext_batch[0].momentum.timestamp_unix + 100) as i64);
+
+    let (idx, moved, err) = f.bridge.insert_chain_moved(&ext_batch);
+    assert_eq!(idx, 0);
+    assert!(!moved);
+    let err = err.expect("extension bad pubkey len must reject");
+    assert!(
+        err.find::<SideChainRejected>().is_some(),
+        "extension bad pubkey len must return SideChainRejected, got {err}"
+    );
+    assert_eq!(
+        err.find::<VerifierError>(),
+        Some(&VerifierError::MSignatureInvalid)
+    );
+    assert_eq!(f.snapshot_hashes(), original);
+
+    // Re-offering the exact same bad-key extension returns ERR_SIDE_CHAIN_KNOWN_INVALID.
+    let (idx, moved, err) = f.bridge.insert_chain_moved(&ext_batch);
+    assert_eq!(idx, 0);
+    assert!(!moved);
+    let err = err.expect("re-offered extension must reject");
+    assert!(err.find::<SideChainRejected>().is_some());
+    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+}
