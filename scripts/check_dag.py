@@ -9,7 +9,7 @@ Runs `cargo metadata --no-deps --format-version 1` and parses `Cargo.toml` + `Ca
      (normal, dev, or build), and is NEVER listed in any crate's normal `[dependencies]`
      or `[build-dependencies]` (strictly `[dev-dependencies]` only).
   4. Optional dependency budget ceilings via `--max-direct-deps`, `--max-lock-external`,
-     `--max-lock-dups`, and `--phase <pre0|0..8>`.
+     `--max-lock-dups`, and `--phase <pre0|0a|0..8>`.
   5. GitHub Actions full 40-char commit-SHA pin enforcement across `.github/workflows/*.yml`
      (enabled by default via `--check-workflow-pins`; opt out with `--no-check-workflow-pins`).
 """
@@ -52,10 +52,12 @@ LAYER_RANKS: Dict[str, float] = {
 }
 
 # Locked v2 phase budgets from docs/ARCHITECTURE_UPGRADE_PLAN.md:
-#   53 (C0/pre0) -> 47 (P0) -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 43 (P6) -> 17 (P7) -> 15 (P8)
+#   53 (C0/pre0) -> 48 (sub-phase P0a, before `argon2` removal in P0b reaches 47) -> 47 (P0)
+#   -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 43 (P6) -> 17 (P7) -> 15 (P8)
 # Explicit --max-* flags always override phase defaults.
 PHASE_BUDGETS: Dict[str, Dict[str, Optional[int]]] = {
     "pre0": {"max_direct_deps": 53, "max_lock_external": None, "max_lock_dups": None},
+    "0a": {"max_direct_deps": 48, "max_lock_external": None, "max_lock_dups": None},
     "0": {"max_direct_deps": 47, "max_lock_external": None, "max_lock_dups": None},
     "1": {"max_direct_deps": 48, "max_lock_external": None, "max_lock_dups": None},
     "2": {"max_direct_deps": 48, "max_lock_external": None, "max_lock_dups": None},
@@ -608,8 +610,9 @@ def run_self_tests() -> None:
     )
     assert len(b_errs) == 3, f"expected 3 budget violations, got {b_errs}"
 
-    # 7. Verify phase budget trajectory (pre0=53, 0=47, ..., 6=43, 7=17, 8=15)
+    # 7. Verify phase budget trajectory (pre0=53, 0a=48, 0=47, ..., 6=43, 7=17, 8=15)
     assert PHASE_BUDGETS["pre0"]["max_direct_deps"] == 53
+    assert PHASE_BUDGETS["0a"]["max_direct_deps"] == 48
     assert PHASE_BUDGETS["0"]["max_direct_deps"] == 47
     assert PHASE_BUDGETS["6"]["max_direct_deps"] == 43
     assert PHASE_BUDGETS["7"]["max_direct_deps"] == 17
@@ -645,9 +648,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--phase",
         type=str,
-        choices=["pre0", "0", "1", "2", "3", "4", "5", "6", "7", "8"],
+        choices=["pre0", "0a", "0", "1", "2", "3", "4", "5", "6", "7", "8"],
         default=None,
-        help="Enforce locked v2 phase budget defaults (pre0 for Commit 0, 0..8 for Phases 0..8)",
+        help="Enforce locked v2 phase budget defaults (pre0 for Commit 0, 0a/0..8 for Phases 0..8)",
     )
     parser.add_argument(
         "--max-direct-deps",

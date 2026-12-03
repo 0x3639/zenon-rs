@@ -1,0 +1,128 @@
+[
+  {
+    "name": "int_floor_div_becomes_trunc_div",
+    "file": "crates/zenon-common/src/math/int.rs",
+    "find": "self.euclidean_div_rem(rhs).map(|(q, _)| q)",
+    "replace": "self.trunc_div(rhs)",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "math::int::tests"
+  },
+  {
+    "name": "base64_rejects_crlf",
+    "file": "crates/zenon-common/src/encoding/base64.rs",
+    "find": "if b == b'\\r' || b == b'\\n' {",
+    "replace": "if false {",
+    "package": "zenon-common",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_base64_std"
+  },
+  {
+    "name": "bech32_decode_pad_false",
+    "file": "crates/zenon-common/src/types/bech32.rs",
+    "find": "let payload = convert_bits(&data[..data.len() - 6], 5, 8, true)?;",
+    "replace": "let payload = convert_bits(&data[..data.len() - 6], 5, 8, false)?;",
+    "package": "zenon-common",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_bech32_pad_and_bech32m_decode"
+  },
+  {
+    "name": "ripemd160_wrong_word_endian",
+    "file": "crates/zenon-common/src/crypto/ripemd160.rs",
+    "find": "x[i] = u32::from_le_bytes(*chunk);",
+    "replace": "x[i] = u32::from_be_bytes(*chunk);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "crypto::ripemd160::tests"
+  },
+  {
+    "name": "blake2b_corrupt_iv0",
+    "file": "crates/zenon-common/src/crypto/blake2b.rs",
+    "find": "0x6a09_e667_f3bc_c908,",
+    "replace": "0x6a09_e667_f3bc_c909,",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "crypto::blake2b::tests"
+  },
+  {
+    "name": "wyhash_fixed_default_secret",
+    "file": "crates/zenon-common/src/hash.rs",
+    "find": "*PROCESS_WYHASH_SECRET.get_or_init(generate_random_secret)",
+    "replace": "DEFAULT_WYHASH_SECRETS",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "hash::tests"
+  },
+  {
+    "name": "uint_shl_bits_drops_cross_limb_carry",
+    "file": "crates/zenon-common/src/math/uint.rs",
+    "find": "self.0[i - limb_shift - 1] >> inv",
+    "replace": "0",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "math::uint::tests"
+  },
+  {
+    "name": "uint_shr_bits_drops_cross_limb_carry",
+    "file": "crates/zenon-common/src/math/uint.rs",
+    "find": "self.0[i + limb_shift + 1] << inv",
+    "replace": "0",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "math::uint::tests"
+  },
+  {
+    "name": "int_cmp_inverts_two_negatives",
+    "file": "crates/zenon-common/src/math/int.rs",
+    "find": "(true, true) => other.mag.cmp(&self.mag),",
+    "replace": "(true, true) => self.mag.cmp(&other.mag),",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "math::int::tests"
+  },
+  {
+    "name": "wire_int_oversized_low_u64_reads_high_bytes",
+    "file": "crates/zenon-common/src/math/wire_int.rs",
+    "find": "arr.copy_from_slice(&mag_be[n - 8..]);",
+    "replace": "let _ = n; arr.copy_from_slice(&mag_be[..8]);",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "math::wire_int::tests"
+  },
+  {
+    "name": "bech32_max_length_90_to_91",
+    "file": "crates/zenon-common/src/types/bech32.rs",
+    "find": "if bytes.len() < 8 || bytes.len() > 90 {",
+    "replace": "if bytes.len() < 8 || bytes.len() > 91 {",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "types::bech32::tests"
+  },
+  {
+    "name": "go_json_scanner_allows_neg_leading_zero",
+    "file": "crates/zenon-common/src/go_json.rs",
+    "find": "StepState::Neg => match c {\n                b'0' => {\n                    self.state = StepState::Zero;",
+    "replace": "StepState::Neg => match c {\n                b'0' => {\n                    self.state = StepState::One;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "go_json::tests"
+  },
+  {
+    "name": "protowire_decode_tag_allows_over_u32_max",
+    "file": "crates/zenon-common/src/protowire.rs",
+    "find": "if raw > u64::from(u32::MAX) {\n        return Err(ProtoError::InvalidTag);\n    }",
+    "replace": "let _ = raw;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "protowire::tests"
+  },
+  {
+    "name": "cancel_child_token_skips_locked_recheck",
+    "file": "crates/zenon-common/src/cancel.rs",
+    "find": "let mut guard = self.inner.children.lock();\n        if self.is_cancelled() {\n            return Self {\n                inner: CancelInner::new(true, None),\n            };\n        }",
+    "replace": "let mut guard = self.inner.children.lock();",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "cancel::tests"
+  }
+]

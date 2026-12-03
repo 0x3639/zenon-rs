@@ -1,16 +1,19 @@
 name: Bend laws
 
-# Checks all four formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
-# escrow, plasma, rewards — 160 laws, 101 witnessed mutants, 21 Rust fault
-# hooks, and exhaustive trace equivalence; see docs/BEND_LAWS.md).
+# Checks all five formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
+# escrow, plasma, rewards, arith_abi — 178 laws, 113 witnessed mutants,
+# layer-local Rust trace parity tests, 21 Rust fault hooks, and exhaustive
+# trace equivalence; see docs/BEND_LAWS.md).
 #
 # Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
 # `develop` or `dev` intentionally do NOT trigger this workflow.
 # On `main` and `release/**`, all 6 steps (proofs, Lean verdict, mutants,
-# node differential, fault hooks, exhaustive traces) ALWAYS run unconditionally.
+# node differential, fault hooks, exhaustive traces) plus layer-local Bend
+# differential suites ALWAYS run unconditionally.
 # On `refactor/**` during Phases 0-6, setting `PHASE_CRATES` (without `zenon-node`)
-# runs proofs, verdict (when test/bend changes), and witnessed mutants (`NODE=0
-# FAULTS=0 DEPTH=0`) without requiring unmigrated `zenon-node` to compile.
+# runs proofs, verdict (when test/bend changes), witnessed mutants (`NODE=0
+# FAULTS=0 DEPTH=0`), and migrated layer-local Bend trace tests without
+# requiring unmigrated `zenon-node` to compile.
 on:
   pull_request:
     branches:
@@ -44,7 +47,7 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full test/bend/run.sh (always enforced on main/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** mirror PHASE_CRATES from test.yml.
-  PHASE_CRATES: ""
+  PHASE_CRATES: "zenon-testkit zenon-common"
 
 jobs:
   harden_security:
@@ -59,7 +62,7 @@ jobs:
         uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
 
   bend:
-    name: Bend laws (160 proofs, 101 mutants, 21 faults)
+    name: Bend laws (178 proofs, 113 mutants, 21 faults)
     needs: harden_security
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 90 }}
@@ -80,9 +83,10 @@ jobs:
         # Step 2 (Lean 4.34.0 --verdict) builds a large Lean container image.
         # A Bend proof can only stop checking when files under test/bend change,
         # so run Step 2 whenever test/bend or this workflow changes (and always
-        # on manual workflow_dispatch or pushes to main/release). Steps 1 and
-        # 3–6 (proofs, 101 mutants, Rust node differential, 21 fault hooks,
-        # exhaustive traces) run unconditionally on main/release/**.
+        # on manual workflow_dispatch or pushes to main/release). Steps 1, 3–6
+        # (proofs, 113 mutants, Rust node differential, 21 fault hooks,
+        # exhaustive traces), and layer-local Bend differential suites run
+        # unconditionally on main/release/**.
         run: |
           is_refactor_push=0
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
@@ -102,6 +106,7 @@ jobs:
           DEPTH_INPUT: ${{ inputs.depth }}
           SHARDS_INPUT: ${{ inputs.shards }}
         run: |
+          set -euo pipefail
           is_refactor=0
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
@@ -133,6 +138,16 @@ jobs:
             exit 1
           fi
           DEPTH="$DEPTH" SHARDS="$SHARDS" test/bend/run.sh
+      - name: Layer-local Bend trace parity (zenon-common::bend_arith_abi)
+        run: |
+          set -euo pipefail
+          BEND_VERSION="${BEND_VERSION:-2.0.40}"
+          BEND_IMG="zenon-rs-bend:${BEND_VERSION}"
+          if command -v docker >/dev/null 2>&1 && docker image inspect "go-zenon-bend:${BEND_VERSION}" >/dev/null 2>&1; then
+            BEND_IMG="go-zenon-bend:${BEND_VERSION}"
+          fi
+          BEND_MODE="${BEND_MODE:-auto}" BEND_IMAGE="$BEND_IMG" \
+            cargo test --locked -p zenon-common --test bend_arith_abi -- --nocapture
       - name: Dump failure logs
         if: failure()
         env:

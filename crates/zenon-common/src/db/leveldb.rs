@@ -9,7 +9,6 @@
 //! - Wrapper constructors [`new_leveldb`], [`new_leveldb_wrapper`],
 //!   [`new_leveldb_wrapper_with_full_delete`], and [`new_leveldb_snapshot_wrapper`].
 
-use std::fs::{File, OpenOptions};
 use std::ops::Bound;
 use std::path::Path;
 #[cfg(test)]
@@ -18,8 +17,9 @@ use std::sync::{Arc, Weak};
 
 use fjall::config::{PartitioningPolicy, PinningPolicy};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
-use fs2::FileExt;
-use parking_lot::{Mutex, RwLock};
+
+use crate::fs_lock::DirLock;
+use crate::sync::{Mutex, RwLock};
 
 use super::enable_delete::enable_delete;
 use super::interfaces::{Db, DbError, RawDb, StorageIterator};
@@ -157,14 +157,6 @@ impl Drop for SnapshotRevoker {
     }
 }
 
-struct LockFileGuard(File);
-
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
-    }
-}
-
 struct FjallOpenState {
     // Field drop order is declaration order:
     // 1. `snapshots` revokes all live `SnapshotCell` handles so no view/iterator retains fjall.
@@ -174,12 +166,12 @@ struct FjallOpenState {
     snapshots: SnapshotRevoker,
     keyspace: Keyspace,
     database: Database,
-    _lock_file: LockFileGuard,
+    _lock_file: DirLock,
 }
 
 /// Thread-safe pure-Rust LSM database handle backed by `fjall` 3.
 ///
-/// Holds an exclusive OS file lock on `<dir>/ZENON.LOCK` via `fs2` (in addition to `fjall 3`'s
+/// Holds an exclusive OS file lock on `<dir>/ZENON.LOCK` via [`DirLock`] (in addition to `fjall 3`'s
 /// built-in `<dir>/lock`, providing immediate non-blocking rejection matching `goleveldb`'s `LOCK`
 /// contract) for the open lifetime of the database. Operations take a shared read lock on
 /// `state`; [`FjallDb::close`] takes an exclusive write lock, revokes all live snapshot cells so
@@ -220,15 +212,7 @@ impl FjallDb {
                 dir_path.display()
             ))
         })?;
-        let lock_path = dir_path.join(ZENON_LOCK_FILE_NAME);
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| DbError::Other(format!("open lock file {}: {e}", lock_path.display())))?;
-        lock_file.try_lock_exclusive().map_err(|e| {
+        let lock_file = DirLock::acquire(dir_path, ZENON_LOCK_FILE_NAME).map_err(|e| {
             DbError::Other(format!(
                 "database directory {} is already locked: {e}",
                 dir_path.display()
@@ -263,7 +247,7 @@ impl FjallDb {
                 snapshots: SnapshotRevoker::new(),
                 keyspace,
                 database,
-                _lock_file: LockFileGuard(lock_file),
+                _lock_file: lock_file,
             })),
             #[cfg(test)]
             sync_batch_count: AtomicU64::new(0),

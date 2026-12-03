@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use crate::bytes::join_bytes;
+use crate::encoding::hex::encode_hex;
 use crate::types::Hash;
 
 use super::interfaces::{Db, DbError, PatchReplayer, RawDb};
@@ -278,12 +279,12 @@ pub fn debug_patch(patch: &Patch) -> String {
     impl PatchReplayer for Printer {
         fn put(&mut self, key: &[u8], value: &[u8]) {
             self.dump
-                .push_str(&format!("{} - {}\n", hex::encode(key), hex::encode(value)));
+                .push_str(&format!("{} - {}\n", encode_hex(key), encode_hex(value)));
         }
 
         fn delete(&mut self, key: &[u8]) {
             self.dump
-                .push_str(&format!("{} - DELETE\n", hex::encode(key)));
+                .push_str(&format!("{} - DELETE\n", encode_hex(key)));
         }
     }
 
@@ -309,7 +310,7 @@ pub fn debug_db(db: &dyn Db) -> String {
         let Some(key) = iter.key() else {
             continue;
         };
-        s.push_str(&format!("{} - {}\n", hex::encode(key), hex::encode(value)));
+        s.push_str(&format!("{} - {}\n", encode_hex(key), encode_hex(value)));
     }
     if let Some(err) = iter.error() {
         panic!("debug_db iterator error: {err}");
@@ -511,7 +512,7 @@ pub fn rollback_patch(db: &dyn Db, patch: &Patch) -> Result<Patch, DbError> {
                 Err(e) => {
                     self.err = Some(DbError::Other(format!(
                         "can't read {} to build the rollback patch: {e}",
-                        hex::encode(key)
+                        encode_hex(key)
                     )));
                 }
             }

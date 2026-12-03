@@ -5,12 +5,12 @@
 use std::fmt;
 use std::str::FromStr;
 
-use alloy_rlp::{BufMut, Decodable, Encodable};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto;
+use crate::rlp::{self, RlpError};
 
-use super::bech32_codec::{format_bech32, parse_bech32};
+use super::bech32::{format_bech32, parse_bech32};
 use super::proto::AddressProto;
 use super::TypeError;
 
@@ -275,20 +275,24 @@ impl<'de> Deserialize<'de> for Address {
     }
 }
 
-impl Encodable for Address {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.0.as_slice().encode(out);
+impl Address {
+    /// Encodes this 20-byte address as an RLP byte string (`0x94 || bytes[20]`).
+    #[inline]
+    pub fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(&self.0, out);
     }
 
-    fn length(&self) -> usize {
-        self.0.as_slice().length()
+    /// Returns the exact RLP-encoded byte length (`21`).
+    #[inline]
+    #[must_use]
+    pub const fn rlp_encoded_len(&self) -> usize {
+        rlp::bytes_encoded_len(&self.0)
     }
-}
 
-impl Decodable for Address {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let arr: [u8; ADDRESS_SIZE] = Decodable::decode(buf)?;
-        Ok(Self(arr))
+    /// Decodes a 20-byte address from an RLP byte string.
+    #[inline]
+    pub fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(Self(rlp::decode_fixed_bytes::<ADDRESS_SIZE>(buf)?))
     }
 }
 

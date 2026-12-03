@@ -67,30 +67,30 @@
 | 28 | `zenon-chain` | `crates/zenon-chain/src/account/store.rs` | `inline_cfg_test` | 11 | 293 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 29 | `zenon-chain` | `crates/zenon-chain/src/account/mailbox/mailbox.rs` | `inline_cfg_test` | 10 | 176 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 30 | `zenon-chain` | `crates/zenon-chain/tests/oracle_parity.rs` | `integration_test` | 4 | 980 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
-| 31 | `zenon-common` | `crates/zenon-common/src/bytes.rs` | `inline_cfg_test` | 4 | 79 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 32 | `zenon-common` | `crates/zenon-common/src/crypto.rs` | `inline_cfg_test` | 7 | 181 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 33 | `zenon-common` | `crates/zenon-common/src/errors.rs` | `inline_cfg_test` | 4 | 79 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 7 | 236 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 35 | `zenon-common` | `crates/zenon-common/src/math.rs` | `inline_cfg_test` | 3 | 55 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 36 | `zenon-common` | `crates/zenon-common/src/metadata.rs` | `inline_cfg_test` | 1 | 12 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 37 | `zenon-common` | `crates/zenon-common/src/params.rs` | `inline_cfg_test` | 2 | 138 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 38 | `zenon-common` | `crates/zenon-common/src/task.rs` | `inline_cfg_test` | 7 | 146 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 39 | `zenon-common` | `crates/zenon-common/src/ticker.rs` | `inline_cfg_test` | 5 | 78 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 40 | `zenon-common` | `crates/zenon-common/src/time.rs` | `inline_cfg_test` | 3 | 30 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 41 | `zenon-common` | `crates/zenon-common/src/types/account_header.rs` | `inline_cfg_test` | 5 | 127 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 42 | `zenon-common` | `crates/zenon-common/src/types/address.rs` | `inline_cfg_test` | 4 | 98 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 43 | `zenon-common` | `crates/zenon-common/src/types/base_plasma.rs` | `inline_cfg_test` | 3 | 31 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 44 | `zenon-common` | `crates/zenon-common/src/types/bech32_codec.rs` | `inline_cfg_test` | 1 | 27 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 45 | `zenon-common` | `crates/zenon-common/src/types/hash.rs` | `inline_cfg_test` | 4 | 43 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 46 | `zenon-common` | `crates/zenon-common/src/types/hash_height.rs` | `inline_cfg_test` | 2 | 23 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 47 | `zenon-common` | `crates/zenon-common/src/types/mod.rs` | `inline_cfg_test` | 2 | 157 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 48 | `zenon-common` | `crates/zenon-common/src/types/pillar_delegation.rs` | `inline_cfg_test` | 2 | 91 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 49 | `zenon-common` | `crates/zenon-common/src/types/tokenstandard.rs` | `inline_cfg_test` | 1 | 31 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 50 | `zenon-common` | `crates/zenon-common/src/db/leveldb.rs` | `inline_cfg_test` | 0 | 34 | `ACTIVE_V1` | PORTED -> `crates/zenon-store` (Phase 1: rewrite against `HeightLog`+`RedbEngine`+`FlatOverlay`+`patch_db.json`) |
+| 31 | `zenon-common` | `crates/zenon-common/src/bytes.rs` | `inline_cfg_test` | 4 | 88 | `PORTED_V2` | Phase 0a: ported 4/4 tests onto `WireInt`/`U256`/`I512` (zero `BigInt`; zero weakened assertions) |
+| 32 | `zenon-common` | `crates/zenon-common/src/crypto.rs` | `inline_cfg_test` | 7 | 181 | `PORTED -> crates/zenon-common/src/crypto/{mod,blake2b,ripemd160}.rs` | Phase 0a: expanded 7 -> 10 tests (`8` in `crypto/mod.rs` + `1` RFC 7693 BLAKE2b + `1` official RIPEMD-160 vectors) |
+| 33 | `zenon-common` | `crates/zenon-common/src/errors.rs` | `inline_cfg_test` | 5 | 115 | `PORTED_V2` | Phase 0a: ported 4/4 + added `define_error!` (`#[from]`/`#[source]`) test (`5` unit + `1` doctest; zero `thiserror`) |
+| 34 | `zenon-common` | `crates/zenon-common/src/logs.rs` | `inline_cfg_test` | 9 | 274 | `PORTED_V2` | Phase 0a: ported 7/7 (exact v1 `parse_log_level` `dbug`/`warn`, `%.3f` & multi-event `LogScope` assertions) + lazy-eval + non-LIFO `!Send` `LogScope` drop tests (`9` tests; zero `tracing`) |
+| 35 | `zenon-common` | `crates/zenon-common/src/math.rs` | `inline_cfg_test` | 3 | 55 | `PORTED -> crates/zenon-common/src/math/{mod,uint,int,wire_int}.rs` | Phase 0a: expanded 3 -> 16 unit & `zenon-testkit` shrinking property tests (`1` `mod` + `7` `uint` + `5` `int` + `3` `wire_int`) |
+| 36 | `zenon-common` | `crates/zenon-common/src/metadata.rs` | `inline_cfg_test` | 1 | 12 | `PORTED_V2` | Phase 0a: kept 1/1 unchanged |
+| 37 | `zenon-common` | `crates/zenon-common/src/params.rs` | `inline_cfg_test` | 2 | 138 | `PORTED_V2` | Phase 0a: kept 2/2 unchanged |
+| 38 | `zenon-common` | `crates/zenon-common/src/task.rs` | `inline_cfg_test` | 12 | 311 | `PORTED_V2` | Phase 0a: ported 7/7 + `TaskGroup` lifecycle/pruning + async & OS-thread panic-preservation across pruning + held-handle panic retention without double-raise tests (`12` tests; zero `tokio-util`/`parking_lot`) |
+| 39 | `zenon-common` | `crates/zenon-common/src/ticker.rs` | `inline_cfg_test` | 5 | 78 | `PORTED_V2` | Phase 0a: ported 5/5 onto `define_error!` (zero `thiserror`) |
+| 40 | `zenon-common` | `crates/zenon-common/src/time.rs` | `inline_cfg_test` | 3 | 30 | `PORTED_V2` | Phase 0a: ported 3/3 onto `crate::sync::RwLock` (zero `parking_lot`) |
+| 41 | `zenon-common` | `crates/zenon-common/src/types/account_header.rs` | `inline_cfg_test` | 5 | 132 | `PORTED_V2` | Phase 0a: ported 5/5 onto `protowire` + `zenon_common::rlp` nested 2-element list |
+| 42 | `zenon-common` | `crates/zenon-common/src/types/address.rs` | `inline_cfg_test` | 4 | 98 | `PORTED_V2` | Phase 0a: ported 4/4 onto `types::bech32` + `protowire` + `zenon_common::rlp` |
+| 43 | `zenon-common` | `crates/zenon-common/src/types/base_plasma.rs` | `inline_cfg_test` | 3 | 31 | `PORTED_V2` | Phase 0a: kept 3/3 unchanged |
+| 44 | `zenon-common` | `crates/zenon-common/src/types/bech32_codec.rs` | `inline_cfg_test` | 1 | 27 | `PORTED -> crates/zenon-common/src/types/bech32.rs` | Phase 0a: expanded 1 -> 4 tests (BIP-173/350 decode, `pad=true` T6, max-len 90 vs 91 boundary, `zenon-testkit` roundtrip property) |
+| 45 | `zenon-common` | `crates/zenon-common/src/types/hash.rs` | `inline_cfg_test` | 4 | 48 | `PORTED_V2` | Phase 0a: ported 4/4 onto `encoding::hex` + `protowire` + `zenon_common::rlp` |
+| 46 | `zenon-common` | `crates/zenon-common/src/types/hash_height.rs` | `inline_cfg_test` | 2 | 28 | `PORTED_V2` | Phase 0a: ported 2/2 onto `protowire` + `zenon_common::rlp` |
+| 47 | `zenon-common` | `crates/zenon-common/src/types/mod.rs` | `inline_cfg_test` | 2 | 157 | `PORTED_V2` | Phase 0a: kept 2/2 JSON parity tests unchanged |
+| 48 | `zenon-common` | `crates/zenon-common/src/types/pillar_delegation.rs` | `inline_cfg_test` | 2 | 91 | `PORTED_V2` | Phase 0a: ported 2/2 onto stack `I512` (zero `BigInt`; preserves `-42`, `2^256`, quoted-string rejection) |
+| 49 | `zenon-common` | `crates/zenon-common/src/types/tokenstandard.rs` | `inline_cfg_test` | 1 | 32 | `PORTED_V2` | Phase 0a: ported 1/1 onto `types::bech32` + `encoding::hex` + `zenon_common::rlp` |
+| 50 | `zenon-common` | `crates/zenon-common/src/db/leveldb.rs` | `inline_cfg_test` | 0 | 34 | `ACTIVE_V1` | Phase 0a: swapped to `DirLock`/`sync`; PORTED -> `crates/zenon-store` in Phase 1 |
 | 51 | `zenon-common` | `crates/zenon-common/src/db/mod.rs` | `inline_cfg_test` | 0 | 2 | `ACTIVE_V1` | PORTED -> `crates/zenon-store` (Phase 1: rewrite against `HeightLog`+`RedbEngine`+`FlatOverlay`+`patch_db.json`) |
-| 52 | `zenon-common` | `crates/zenon-common/src/db/tests.rs` | `src_test_mod` | 63 | 3479 | `ACTIVE_V1` | PORTED -> `crates/zenon-store` (Phase 1: rewrite against `HeightLog`+`RedbEngine`+`FlatOverlay`+`patch_db.json`) |
-| 53 | `zenon-common` | `crates/zenon-common/src/db/versioned_db.rs` | `inline_cfg_test` | 0 | 127 | `ACTIVE_V1` | PORTED -> `crates/zenon-store` (Phase 1: rewrite against `HeightLog`+`RedbEngine`+`FlatOverlay`+`patch_db.json`) |
-| 54 | `zenon-common` | `crates/zenon-common/tests/oracle_parity.rs` | `integration_test` | 14 | 1413 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
+| 52 | `zenon-common` | `crates/zenon-common/src/db/tests.rs` | `src_test_mod` | 63 | 3480 | `ACTIVE_V1` | Phase 0a: swapped to `WyRand`/`ScratchDir`/`encoding::hex` (63/63 passing); PORTED -> `crates/zenon-store` in Phase 1 |
+| 53 | `zenon-common` | `crates/zenon-common/src/db/versioned_db.rs` | `inline_cfg_test` | 0 | 127 | `ACTIVE_V1` | Phase 0a: swapped to `LruMap`/`sync`; PORTED -> `crates/zenon-store` in Phase 1 |
+| 54 | `zenon-common` | `crates/zenon-common/tests/oracle_parity.rs` | `integration_test` | 14 | 1417 | `PORTED_V2` | Phase 0a: ported 14/14 golden-vector suites onto `WireInt`/`I512`/`protowire`/`encoding::hex` (0 assertions weakened) |
 | 55 | `zenon-consensus` | `crates/zenon-consensus/src/api.rs` | `inline_cfg_test` | 1 | 33 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 56 | `zenon-consensus` | `crates/zenon-consensus/src/consensus.rs` | `inline_cfg_test` | 1 | 38 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 57 | `zenon-consensus` | `crates/zenon-consensus/src/election_algorithm.rs` | `inline_cfg_test` | 4 | 200 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
@@ -252,3 +252,30 @@
 | 213 | `zenon-wallet` | `crates/zenon-wallet/src/lib.rs` | `inline_cfg_test` | 0 | 2 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 214 | `zenon-wallet` | `crates/zenon-wallet/src/tests.rs` | `src_test_mod` | 37 | 1403 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 215 | `zenon-wallet` | `crates/zenon-wallet/tests/oracle_parity.rs` | `integration_test` | 6 | 594 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
+
+## 4. New v2 Test Modules Added (Phases 0–8)
+
+| # | Phase | Crate | File / Module | Kind | Test Count | Test LOC | Coverage Scope |
+|---:|---|---|---|---|---:|---:|---|
+| N1 | Commit 0 | `zenon-testkit` | `crates/zenon-testkit/src/lib.rs` | `inline_cfg_test` | 12 | 313 | Zero-dep `WyRand` + tape-based shrinking property engine |
+| N2 | Phase 0a | `zenon-common` | `crates/zenon-common/src/ascii.rs` | `inline_cfg_test` | 3 | 102 | Zero-regex pillar/token/domain (128B & empty-exempt)/URL/BIP-44/ABI validators |
+| N3 | Phase 0a | `zenon-common` | `crates/zenon-common/src/atomic_view.rs` | `inline_cfg_test` | 2 | 50 | Zero-`unsafe` 16-stripe `AtomicView<T>` concurrency & RCU |
+| N4 | Phase 0a | `zenon-common` | `crates/zenon-common/src/cancel.rs` | `inline_cfg_test` | 5 | 162 | Sticky `CancellationToken`, dropped-intermediate cascade, `Arc::into_inner` iterative `Drop` (`200k` chain), pruning, locked re-check race |
+| N5 | Phase 0a | `zenon-common` | `crates/zenon-common/src/crypto/blake2b.rs` | `inline_cfg_test` | 1 | 44 | Pure-Rust RFC 7693 BLAKE2b (`1..=64B`) vectors & streaming boundaries |
+| N6 | Phase 0a | `zenon-common` | `crates/zenon-common/src/crypto/ripemd160.rs` | `inline_cfg_test` | 1 | 46 | Pure-Rust RIPEMD-160 official test vectors |
+| N7 | Phase 0a | `zenon-common` | `crates/zenon-common/src/encoding/base64.rs` | `inline_cfg_test` | 2 | 86 | Go `StdEncoding` Base64 (T5: `\r`/`\n` skip, permissive trailing pad bits) |
+| N8 | Phase 0a | `zenon-common` | `crates/zenon-common/src/encoding/hex.rs` | `inline_cfg_test` | 2 | 48 | Branchless hex codec + `encode_hex_stack` + property roundtrip |
+| N9 | Phase 0a | `zenon-common` | `crates/zenon-common/src/fs_lock.rs` | `inline_cfg_test` | 1 | 18 | Rust 1.90 `File::try_lock()` `DirLock` contention & `ScratchDir` RAII |
+| N10 | Phase 0a | `zenon-common` | `crates/zenon-common/src/go_json.rs` | `inline_cfg_test` | 4 | 248 | Iterative Go JSON scanner (`K`/`ſ`, `-01` reject, `Eof` vs `UnexpectedEof`, `parse_go_amount_string` 77-char limit) |
+| N11 | Phase 0a | `zenon-common` | `crates/zenon-common/src/hash.rs` | `inline_cfg_test` | 1 | 58 | C6 HashDoS separation (`PeerHashMap` vs random-secret `WyHash64`) |
+| N12 | Phase 0a | `zenon-common` | `crates/zenon-common/src/lru.rs` | `inline_cfg_test` | 3 | 114 | Contiguous slab `LruMap` + `zenon-testkit` model-equivalence property |
+| N13 | Phase 0a | `zenon-common` | `crates/zenon-common/src/math/int.rs` | `inline_cfg_test` | 5 | 131 | `Int<N>` `floor_div` (`Div`) vs `trunc_div` (`Quo`), negative `Ord`, `to_u256_twos_complement` |
+| N14 | Phase 0a | `zenon-common` | `crates/zenon-common/src/math/mod.rs` | `inline_cfg_test` | 1 | 16 | Restored `min_i64` / `max_i64` parity tests |
+| N15 | Phase 0a | `zenon-common` | `crates/zenon-common/src/math/uint.rs` | `inline_cfg_test` | 7 | 288 | `Uint<N>` Knuth D `div_rem`, cross-limb `shl_bits`/`shr_bits`, `widening_mul`, `U768::mul_div`, shrinking props |
+| N16 | Phase 0a | `zenon-common` | `crates/zenon-common/src/math/wire_int.rs` | `inline_cfg_test` | 3 | 99 | `WireInt` inline/oversized boundary, oversized `low_u64`/`low_i64`, `BigIntToBytes` non-truncation, serde |
+| N17 | Phase 0a | `zenon-common` | `crates/zenon-common/src/protowire.rs` | `inline_cfg_test` | 3 | 166 | Iterative Proto3 `protowire` (`10,001` nested groups, `i32::MAX` group tags, `decode_tag > u32::MAX` rejection) |
+| N18 | Phase 0a | `zenon-common` | `crates/zenon-common/src/rand.rs` | `inline_cfg_test` | 1 | 22 | `WyRand` entropy seeding, determinism, `range_u64`, `shuffle` |
+| N19 | Phase 0a | `zenon-common` | `crates/zenon-common/src/rlp.rs` | `inline_cfg_test` | 3 | 108 | Canonical iterative L0 RLP (`MAX_RLP_DEPTH=10,000`, `MAX_RLP_FRAME=10 MiB`) |
+| N20 | Phase 0a | `zenon-common` | `crates/zenon-common/src/sync.rs` | `inline_cfg_test` | 7 | 121 | Poison-proof `Mutex`/`RwLock`/`Condvar` + sound non-LIFO `lock_rank` order checks + rank-free `Debug` |
+| N21 | Phase 0a | `zenon-common` | `crates/zenon-common/src/types/bech32.rs` | `inline_cfg_test` | 4 | 106 | Pure-Rust BIP-173/350 Bech32 (`pad=true` T6, len 90/91 boundary) + `zenon-testkit` roundtrip |
+| N22 | Phase 0a | `zenon-common` | `crates/zenon-common/tests/bend_arith_abi.rs` | `integration_test` | 3 | 348 | Layer-local Bend 2.0.40 `arith_abi/trace.bend` differential parity (`floor_div`/`trunc_div`, `bech32`, `wrap`/`u256`) |

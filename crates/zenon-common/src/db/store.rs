@@ -50,7 +50,7 @@ pub fn read_frontier_identifier(db: &dyn Db) -> Result<HashHeight, DbError> {
         Ok(d) => d,
         Err(DbError::NotFound) => return Ok(HashHeight::ZERO),
         Err(e) => {
-            tracing::error!(
+            crate::zerror!(
                 target: targets::CHAIN,
                 store = "common/db",
                 key = ?get_frontier_identifier_key(),
@@ -61,7 +61,7 @@ pub fn read_frontier_identifier(db: &dyn Db) -> Result<HashHeight, DbError> {
         }
     };
     deserialize_hash_height(&data).map_err(|e| {
-        tracing::error!(
+        crate::zerror!(
             target: targets::CHAIN,
             store = "common/db",
             key = ?get_frontier_identifier_key(),

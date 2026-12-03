@@ -11,11 +11,12 @@ use std::collections::HashSet;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use zenon_testkit::WyRand;
 
 use crate::bytes::{join_bytes, uint64_to_bytes};
+use crate::encoding::hex::{decode_hex, encode_hex};
 use crate::errors::{expect_bytes, expect_string};
+use crate::fs_lock::ScratchDir;
 use crate::types::{Hash, HashHeight};
 
 use super::enable_delete::enable_delete;
@@ -90,7 +91,7 @@ impl Transaction for MockTransaction {
 
 fn new_mock_transaction(seed: u64, db: &dyn Db) -> MockTransaction {
     let frontier = get_frontier_identifier(db);
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = WyRand::new(seed);
     for _ in 0..5 {
         let k = uint64_to_bytes(rng.next_u64());
         let v = uint64_to_bytes(rng.next_u64());
@@ -322,7 +323,7 @@ fn test_enable_delete_present_empty_payload_vs_tombstone() {
 
 #[test]
 fn test_leveldb_manager_pop_tombstone_iterator() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut tx1 = keyed_transaction(&*m.frontier().unwrap(), "k1", "v1");
@@ -349,7 +350,7 @@ fn test_leveldb_manager_pop_tombstone_iterator() {
 
 #[test]
 fn test_leveldb_manager_pop_tombstone_iterator_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     {
         let m = new_leveldb_manager(dir.path()).unwrap();
         let mut tx1 = keyed_transaction(&*m.frontier().unwrap(), "k1", "v1");
@@ -402,7 +403,7 @@ fn test_stress_memdb() {
     for tid in 0..threads {
         let d = Arc::clone(&concurrent_db);
         handles.push(thread::spawn(move || {
-            let mut rng = StdRng::seed_from_u64(tid + 1);
+            let mut rng = WyRand::new(tid + 1);
             for _ in 0..per_thread {
                 let k = uint64_to_bytes(rng.next_u64());
                 let v = uint64_to_bytes(rng.next_u64());
@@ -419,7 +420,7 @@ fn test_stress_memdb() {
     for tid in 0..4 {
         let d = Arc::clone(&sub_db);
         sub_handles.push(thread::spawn(move || {
-            let mut rng = StdRng::seed_from_u64(100 + tid);
+            let mut rng = WyRand::new(100 + tid);
             for _ in 0..500 {
                 let k = uint64_to_bytes(rng.next_u64());
                 let v = uint64_to_bytes(rng.next_u64());
@@ -739,7 +740,7 @@ fn test_patch_hash_matches_go_versioned_db_golden_hashes() {
         ("8866cb397916001e", "9408d2ac22c4d294"),
         ("d5104dc76695721d", "b80704bb7b4d7c03"),
     ] {
-        p1.put(&hex::decode(k).unwrap(), &hex::decode(v).unwrap());
+        p1.put(&decode_hex(k).unwrap(), &decode_hex(v).unwrap());
     }
     let ch1 = patch_hash(&p1);
     assert_eq!(
@@ -760,7 +761,7 @@ fn test_patch_hash_matches_go_versioned_db_golden_hashes() {
         ("b6666b02a03da270", "1a634384d0ba8f10"),
         ("cea06b688be116ca", "f6bd65cefe8c20dc"),
     ] {
-        p2.put(&hex::decode(k).unwrap(), &hex::decode(v).unwrap());
+        p2.put(&decode_hex(k).unwrap(), &decode_hex(v).unwrap());
     }
     let ch2 = patch_hash(&p2);
     assert_eq!(
@@ -781,7 +782,7 @@ fn test_patch_hash_matches_go_versioned_db_golden_hashes() {
         ("dc2864602be7fb85", "d38967f931a50490"),
         ("f25f4b21eef64b43", "9c0a8a2bfc0914df"),
     ] {
-        p3.put(&hex::decode(k).unwrap(), &hex::decode(v).unwrap());
+        p3.put(&decode_hex(k).unwrap(), &decode_hex(v).unwrap());
     }
     let ch3 = patch_hash(&p3);
     assert_eq!(
@@ -824,7 +825,7 @@ fn test_get_frontier_identifier_not_found() {
 
 #[test]
 fn test_leveldb_manager_metadata() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let manager = new_leveldb_manager(dir.path()).unwrap();
 
     assert_eq!(manager.get_metadata(b"key").unwrap(), None);
@@ -855,8 +856,8 @@ fn test_leveldb_manager_metadata() {
 
 #[test]
 fn test_leveldb_manager_metadata_outside_versions() {
-    let d1 = tempfile::tempdir().unwrap();
-    let d2 = tempfile::tempdir().unwrap();
+    let d1 = ScratchDir::new("zenon_db").unwrap();
+    let d2 = ScratchDir::new("zenon_db").unwrap();
     let with_meta = new_leveldb_manager(d1.path()).unwrap();
     let without = new_leveldb_manager(d2.path()).unwrap();
 
@@ -898,7 +899,7 @@ fn test_leveldb_manager_metadata_outside_versions() {
 
 #[test]
 fn test_leveldb_manager_metadata_write_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     m.set_write_sync_hook(Some(Arc::new(|_| {
         Err(DbError::Other("injected sync failure".into()))
@@ -961,7 +962,7 @@ fn test_memdb_manager_clone_diverges_independently() {
 
 #[test]
 fn test_leveldb_manager_add_write_failure_is_atomic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let before = get_frontier_identifier(&*m.frontier().unwrap());
     let mut tx = new_mock_transaction(1, &*m.frontier().unwrap());
@@ -987,7 +988,7 @@ fn test_leveldb_manager_add_write_failure_is_atomic() {
 
 #[test]
 fn test_leveldb_manager_pop_write_failure_is_atomic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let mut tx = new_mock_transaction(1, &*m.frontier().unwrap());
     m.add(&mut tx).unwrap();
@@ -1017,7 +1018,7 @@ fn test_leveldb_manager_pop_write_failure_is_atomic() {
 fn golden_tx(pairs: &[(&str, &str)], db: &dyn Db) -> MockTransaction {
     let frontier = get_frontier_identifier(db);
     for (k, v) in pairs {
-        db.put(&hex::decode(k).unwrap(), &hex::decode(v).unwrap())
+        db.put(&decode_hex(k).unwrap(), &decode_hex(v).unwrap())
             .unwrap();
     }
     let changes = db.changes().unwrap();
@@ -1040,7 +1041,7 @@ fn golden_tx(pairs: &[(&str, &str)], db: &dyn Db) -> MockTransaction {
 /// `DebugDB(v01)` golden dumps.
 #[test]
 fn test_versioned_db_concurrent_snapshots_and_stale_add() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let v0 = m.frontier().unwrap();
@@ -1172,7 +1173,7 @@ d5104dc76695721d - b80704bb7b4d7c03
 dc2864602be7fb85 - d38967f931a50490
 f25f4b21eef64b43 - 9c0a8a2bfc0914df";
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let (f1, f2, f3) = {
         let m = new_leveldb_manager(dir.path()).unwrap();
 
@@ -1295,7 +1296,7 @@ f25f4b21eef64b43 - 9c0a8a2bfc0914df",
 
 #[test]
 fn test_leveldb_manager_add_rejects_non_frontier_previous() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut t1 = new_mock_transaction(1, &*m.frontier().unwrap());
@@ -1736,7 +1737,7 @@ fn test_memdb_manager_add_rechecks_frontier_at_commit() {
 
 #[test]
 fn test_leveldb_manager_historical_view_hides_later_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut t1 = keyed_transaction(&*m.frontier().unwrap(), "k1", "v1");
@@ -1775,7 +1776,7 @@ fn test_leveldb_manager_pop_invalidates_rollback_caches() {
     ];
 
     for (name, above, read_between) in cases {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon_db").unwrap();
         let m = new_leveldb_manager(dir.path()).unwrap();
 
         let mut t1 = keyed_transaction(&*m.frontier().unwrap(), "shared", "at-1");
@@ -1829,7 +1830,7 @@ fn test_leveldb_manager_pop_invalidates_rollback_caches() {
 #[test]
 fn test_manager_stop_is_idempotent() {
     // LevelDB manager: stop releases lock so directory can be reopened, second stop is Ok(())
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let mut tx = new_mock_transaction(1, &*m.frontier().unwrap());
     m.add(&mut tx).unwrap();
@@ -1854,7 +1855,7 @@ fn test_manager_stop_is_idempotent() {
 
 #[test]
 fn test_leveldb_manager_stop_after_failed_close() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let raw = m.raw_handle().unwrap();
     raw.close().unwrap();
@@ -1923,7 +1924,7 @@ fn test_memdb_manager_stop_during_add() {
 
 #[test]
 fn test_leveldb_manager_add_inverse_read_failure_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let before = get_frontier_identifier(&*m.frontier().unwrap());
 
@@ -1940,7 +1941,7 @@ fn test_leveldb_manager_add_inverse_read_failure_writes_nothing() {
 
 #[test]
 fn test_leveldb_manager_l2_cache_byte_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut early = [HashHeight::ZERO; 4];
@@ -2050,7 +2051,7 @@ fn test_leveldb_manager_l2_cache_byte_budget() {
 
 #[test]
 fn test_leveldb_manager_l2_cache_interrupted_replay_keeps_accounting_consistent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut early = [HashHeight::ZERO; 2];
@@ -2122,7 +2123,7 @@ fn test_leveldb_manager_l2_cache_interrupted_replay_keeps_accounting_consistent(
 
 #[test]
 fn test_fjall_iterator_multichunk_bidirectional_and_full_delete() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let (wrapped, raw) = new_leveldb(dir.path()).unwrap();
 
     // Insert 600 keys (> 2 * ITER_CHUNK_SIZE=256) under prefix 0xAA, plus outside-prefix keys
@@ -2196,7 +2197,7 @@ fn test_fjall_iterator_multichunk_bidirectional_and_full_delete() {
 
 #[test]
 fn test_ldb_manager_compact_and_disable_not_found() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m: Arc<LdbManager> = new_leveldb_manager(dir.path()).unwrap();
 
     for i in 0..10 {
@@ -2230,7 +2231,7 @@ fn test_fjall_write_batch_atomicity_and_snapshot_immutability() {
     const NUM_KEYS: usize = 64;
     const NUM_GENERATIONS: u64 = 120;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let db = FjallDb::open(dir.path()).unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let start = Arc::new(Barrier::new(5));
@@ -2343,7 +2344,7 @@ fn test_fjall_write_batch_atomicity_and_snapshot_immutability() {
 #[test]
 fn test_fjall_and_ldb_manager_exclusive_lock() {
     // 1. Raw FjallDb exclusive LOCK enforcement
-    let dir1 = tempfile::tempdir().unwrap();
+    let dir1 = ScratchDir::new("zenon_db").unwrap();
     let db1 = FjallDb::open(dir1.path()).unwrap();
     let err = match FjallDb::open(dir1.path()) {
         Ok(_) => panic!("second FjallDb::open on locked dir must fail"),
@@ -2360,7 +2361,7 @@ fn test_fjall_and_ldb_manager_exclusive_lock() {
     db1_reopened.close().unwrap();
 
     // 2. LdbManager exclusive LOCK enforcement
-    let dir2 = tempfile::tempdir().unwrap();
+    let dir2 = ScratchDir::new("zenon_db").unwrap();
     let mgr1 = new_leveldb_manager(dir2.path()).unwrap();
     let err = match new_leveldb_manager(dir2.path()) {
         Ok(_) => panic!("second LdbManager::open on locked dir must fail"),
@@ -2476,7 +2477,7 @@ fn test_iterator_soi_eoi_reversal_parity_memdb_and_fjall() {
     );
 
     // 2. FjallDb small set with tombstones at both boundaries
-    let dir_small = tempfile::tempdir().unwrap();
+    let dir_small = ScratchDir::new("zenon_db").unwrap();
     let (fj_small, raw_small) = new_leveldb(dir_small.path()).unwrap();
     assert_empty_iterator_boundaries(&*fj_small, b"p");
     fj_small.put(b"p0", b"del-first").unwrap();
@@ -2494,7 +2495,7 @@ fn test_iterator_soi_eoi_reversal_parity_memdb_and_fjall() {
     raw_small.close().unwrap();
 
     // 3. FjallDb exact chunk boundary (256 live keys = ITER_CHUNK_SIZE)
-    let dir_exact = tempfile::tempdir().unwrap();
+    let dir_exact = ScratchDir::new("zenon_db").unwrap();
     let (fj_exact, raw_exact) = new_leveldb(dir_exact.path()).unwrap();
     let mut keys_256 = Vec::with_capacity(256);
     for i in 0u16..256 {
@@ -2507,7 +2508,7 @@ fn test_iterator_soi_eoi_reversal_parity_memdb_and_fjall() {
     raw_exact.close().unwrap();
 
     // 4. FjallDb multi-chunk (> 256 keys) with tombstones at both ends
-    let dir_multi = tempfile::tempdir().unwrap();
+    let dir_multi = ScratchDir::new("zenon_db").unwrap();
     let (fj_multi, raw_multi) = new_leveldb(dir_multi.path()).unwrap();
     fj_multi.put(&[0x66, 0x00, 0x00], b"tomb-start").unwrap();
     fj_multi.delete(&[0x66, 0x00, 0x00]).unwrap();
@@ -2526,7 +2527,7 @@ fn test_iterator_soi_eoi_reversal_parity_memdb_and_fjall() {
 
 #[test]
 fn test_fjall_compact_flushes_active_memtable_and_deletes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let raw = FjallDb::open(dir.path()).unwrap();
     let db = new_leveldb_wrapper_with_full_delete(Arc::clone(&raw));
 
@@ -2615,7 +2616,7 @@ impl PatchReplayer for PatchRecorder {
 /// 1:1 port of Go `TestLevelDBManagerMetadataWriteIsSynced` (`metadata_test.go:130-148`).
 #[test]
 fn test_leveldb_manager_metadata_write_is_synced() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let raw = m.raw_handle().unwrap();
 
@@ -2653,23 +2654,23 @@ fn test_patch_dump_baseline_is_independent_of_later_mutation() {
 
     let patch = m.get_patch(id1).unwrap();
     let copied = patch.dump().to_vec();
-    let expected_hex = hex::encode(patch.dump());
+    let expected_hex = encode_hex(patch.dump());
     assert!(!copied.is_empty(), "patch has no bytes to compare");
 
     // Mutating a cloned Patch must never affect the manager's stored patch or baselines.
     let mut mutated_patch = patch.clone();
     mutated_patch.put(b"extra", b"mutation");
     assert_eq!(m.get_patch(id1).unwrap().dump(), copied.as_slice());
-    assert_eq!(hex::encode(m.get_patch(id1).unwrap().dump()), expected_hex);
+    assert_eq!(encode_hex(m.get_patch(id1).unwrap().dump()), expected_hex);
     assert_ne!(mutated_patch.dump(), copied.as_slice());
 
     // Flipping a serialized byte in an independent buffer must be detected by both baselines.
     let mut altered = copied.clone();
     altered[0] ^= 0xff;
     assert_eq!(altered[0], copied[0] ^ 0xff);
-    assert_eq!(hex::encode(&copied), expected_hex);
+    assert_eq!(encode_hex(&copied), expected_hex);
     assert_ne!(copied, altered);
-    assert_ne!(hex::encode(&altered), expected_hex);
+    assert_ne!(encode_hex(&altered), expected_hex);
 }
 
 /// 1:1 port of Go `TestRebase_InterleavedAddCommitBoundedDepth`
@@ -3140,7 +3141,7 @@ fn test_memdb_manager_stop_concurrent_with_add() {
 /// (`versioned_db_test.go:2111-2136`).
 #[test]
 fn test_leveldb_manager_patch_reads_release_snapshots() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let raw = m.raw_handle().unwrap();
 
@@ -3173,7 +3174,7 @@ fn test_leveldb_manager_patch_reads_release_snapshots() {
 /// (`versioned_db_test.go:2432-2461`).
 #[test]
 fn test_leveldb_manager_get_early_returns_release_snapshots() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
     let raw = m.raw_handle().unwrap();
 
@@ -3214,7 +3215,7 @@ fn test_leveldb_manager_get_early_returns_release_snapshots() {
 /// stale handles remain in scope.
 #[test]
 fn test_ldb_manager_stop_revokes_live_views_and_allows_immediate_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let m = new_leveldb_manager(dir.path()).unwrap();
 
     let mut t1 = keyed_transaction(&*m.frontier().unwrap(), "alpha", "v1");
@@ -3271,7 +3272,7 @@ fn test_ldb_manager_stop_revokes_live_views_and_allows_immediate_reopen() {
 /// keeping the database healthy across reopen.
 #[test]
 fn test_fjall_rejects_empty_and_oversized_keys_without_bricking_db() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let raw = FjallDb::open(dir.path()).unwrap();
 
     let empty: &[u8] = &[];
@@ -3426,7 +3427,7 @@ fn test_merged_db_get_avoids_redundant_has_cascade() {
 
 #[test]
 fn test_fjall_iterator_adaptive_chunking_forward_reverse_and_last() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon_db").unwrap();
     let raw = FjallDb::open(dir.path()).unwrap();
     let mut batch = WriteBatch::new();
     for i in 0..600u32 {

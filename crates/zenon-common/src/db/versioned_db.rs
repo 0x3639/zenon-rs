@@ -6,14 +6,12 @@
 //! `OWNERSHIP.tsv` lines 3–5 and `PORTING.md` §2.2.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use lru::LruCache;
-use parking_lot::Mutex;
-
 use crate::bytes::{join_bytes, uint64_to_bytes};
+use crate::lru::LruMap;
+use crate::sync::Mutex;
 use crate::types::HashHeight;
 
 use super::enable_delete::enable_delete;
@@ -511,15 +509,16 @@ struct RollbackCacheEntry {
 
 /// Byte-budgeted L2 rollback cache mirroring `ldbManager.l2Cache` + `l2Bytes` + `l2MaxBytes`.
 struct L2RollbackCache {
-    lru: LruCache<HashHeight, RollbackCacheEntry>,
+    lru: LruMap<HashHeight, RollbackCacheEntry>,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl L2RollbackCache {
     fn new(capacity: usize, max_bytes: usize) -> Self {
+        assert!(capacity > 0, "non-zero l2 capacity");
         Self {
-            lru: LruCache::new(NonZeroUsize::new(capacity).expect("non-zero l2 capacity")),
+            lru: LruMap::new(capacity),
             bytes: 0,
             max_bytes,
         }
@@ -539,7 +538,7 @@ impl L2RollbackCache {
         if let Some(old) = self.lru.pop(&key) {
             self.bytes -= old.size;
         }
-        while self.bytes + entry.size > self.max_bytes || self.lru.len() >= self.lru.cap().get() {
+        while self.bytes + entry.size > self.max_bytes || self.lru.len() >= self.lru.cap() {
             let Some((_, evicted)) = self.lru.pop_lru() else {
                 break;
             };
@@ -572,7 +571,7 @@ type RollbackPatchHook = Arc<dyn Fn(&dyn Db, &Patch) -> Result<Patch, DbError> +
 
 struct LdbInner {
     ldb: Option<Arc<FjallDb>>,
-    l1_cache: LruCache<HashHeight, RollbackCacheEntry>,
+    l1_cache: LruMap<HashHeight, RollbackCacheEntry>,
     l2_cache: L2RollbackCache,
     write_hook: Option<WriteHook>,
     write_sync_hook: Option<WriteHook>,
@@ -611,7 +610,7 @@ impl LdbManager {
             location,
             changes: Mutex::new(LdbInner {
                 ldb: Some(ldb),
-                l1_cache: LruCache::new(NonZeroUsize::new(L1_CACHE_SIZE).expect("non-zero l1")),
+                l1_cache: LruMap::new(L1_CACHE_SIZE),
                 l2_cache: L2RollbackCache::new(L2_CACHE_SIZE, L2_CACHE_MAX_BYTES),
                 write_hook: None,
                 write_sync_hook: None,

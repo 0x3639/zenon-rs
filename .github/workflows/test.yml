@@ -37,10 +37,10 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
-  PHASE_CRATES: ""
+  PHASE_CRATES: "zenon-testkit zenon-common"
   # Dependency budget phase enforced unconditionally by scripts/check_dag.py:
-  # "pre0" at Commit 0 (53 external deps), "0".."8" across Phases 0-8 ("8" = 15 direct / <=60 lock / 0 dups).
-  PHASE_NUM: "pre0"
+  # "pre0" at Commit 0 (53), "0a" at Commit P0a (48), "0".."8" across Phases 0-8 ("8" = 15 direct / <=60 lock / 0 dups).
+  PHASE_NUM: "0a"
 
 jobs:
   harden_security:
@@ -154,9 +154,21 @@ jobs:
           toolchain: stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run workspace / phase-prefix test suite (excluding bend_laws covered by bend.yml)
+      - name: Run workspace / phase-prefix test suite (excluding bend_* covered by bend.yml)
         run: |
           set -euo pipefail
+          run_pkg_without_bend_tests() {
+            local pkg="$1"
+            local skip_test="$2"
+            cargo test --locked -p "$pkg" --lib
+            cargo test --locked -p "$pkg" --doc
+            for t in "crates/$pkg/tests/"*.rs; do
+              [ -f "$t" ] || continue
+              name="$(basename "$t" .rs)"
+              [ "$name" = "$skip_test" ] && continue
+              cargo test --locked -p "$pkg" --test "$name"
+            done
+          }
           is_refactor=0
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
@@ -165,27 +177,22 @@ jobs:
           fi
           if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
             for pkg in $PHASE_CRATES; do
-              if [ "$pkg" = "zenon-node" ]; then
-                cargo test --locked -p zenon-node --lib
-                cargo test --locked -p zenon-node --doc
-                for t in crates/zenon-node/tests/*.rs; do
-                  name="$(basename "$t" .rs)"
-                  [ "$name" = "bend_laws" ] && continue
-                  cargo test --locked -p zenon-node --test "$name"
-                done
-              else
-                cargo test --locked -p "$pkg"
-              fi
+              case "$pkg" in
+                zenon-common)
+                  run_pkg_without_bend_tests zenon-common bend_arith_abi
+                  ;;
+                zenon-node)
+                  run_pkg_without_bend_tests zenon-node bend_laws
+                  ;;
+                *)
+                  cargo test --locked -p "$pkg"
+                  ;;
+              esac
             done
           else
-            cargo test --locked --workspace --exclude zenon-node
-            cargo test --locked -p zenon-node --lib
-            cargo test --locked -p zenon-node --doc
-            for t in crates/zenon-node/tests/*.rs; do
-              name="$(basename "$t" .rs)"
-              [ "$name" = "bend_laws" ] && continue
-              cargo test --locked -p zenon-node --test "$name"
-            done
+            cargo test --locked --workspace --exclude zenon-common --exclude zenon-node
+            run_pkg_without_bend_tests zenon-common bend_arith_abi
+            run_pkg_without_bend_tests zenon-node bend_laws
           fi
       - name: Verify source-overlay mutation harness (mutate_check.py)
         run: python3 scripts/mutate_check.py --self-test

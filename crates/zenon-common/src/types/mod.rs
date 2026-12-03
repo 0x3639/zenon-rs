@@ -5,7 +5,7 @@
 pub mod account_header;
 pub mod address;
 pub mod base_plasma;
-pub(crate) mod bech32_codec;
+pub mod bech32;
 pub mod hash;
 pub mod hash_height;
 pub mod pillar_delegation;
@@ -42,36 +42,59 @@ pub use tokenstandard::{
 };
 
 /// Errors returned by parsing or deserializing foundational NoM types.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeError {
-    #[error("error hash size {0}")]
     InvalidHashSize(usize),
-    #[error("error hex hash size {0}")]
     InvalidHexHashSize(usize),
-    #[error("invalid hex: {0}")]
     InvalidHex(String),
-    #[error("error address size {0}")]
     InvalidAddressSize(usize),
-    #[error("invalid address prefix {0}")]
     InvalidAddressPrefix(String),
-    #[error("invalid ZTS size error {0}")]
     InvalidZtsSize(usize),
-    #[error("invalid ZTS String prefix {0}")]
     InvalidZtsPrefix(String),
-    #[error("invalid bech32: {0}")]
     Bech32(String),
-    #[error("invalid DeProto - nil {0} proto")]
     DeProtoNil(String),
-    #[error("invalid DeProto - wanted {kind} size {expected} but got {got}")]
     DeProtoWrongSize {
         kind: &'static str,
         expected: usize,
         got: usize,
     },
-    #[error("invalid address: {0}")]
-    InvalidAccountHeaderAddress(#[source] Box<TypeError>),
-    #[error("protobuf decode error: {0}")]
+    InvalidAccountHeaderAddress(Box<TypeError>),
     Protobuf(String),
+}
+
+impl std::fmt::Display for TypeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidHashSize(n) => write!(f, "error hash size {n}"),
+            Self::InvalidHexHashSize(n) => write!(f, "error hex hash size {n}"),
+            Self::InvalidHex(s) => write!(f, "invalid hex: {s}"),
+            Self::InvalidAddressSize(n) => write!(f, "error address size {n}"),
+            Self::InvalidAddressPrefix(s) => write!(f, "invalid address prefix {s}"),
+            Self::InvalidZtsSize(n) => write!(f, "invalid ZTS size error {n}"),
+            Self::InvalidZtsPrefix(s) => write!(f, "invalid ZTS String prefix {s}"),
+            Self::Bech32(s) => write!(f, "invalid bech32: {s}"),
+            Self::DeProtoNil(s) => write!(f, "invalid DeProto - nil {s} proto"),
+            Self::DeProtoWrongSize {
+                kind,
+                expected,
+                got,
+            } => write!(
+                f,
+                "invalid DeProto - wanted {kind} size {expected} but got {got}"
+            ),
+            Self::InvalidAccountHeaderAddress(e) => write!(f, "invalid address: {e}"),
+            Self::Protobuf(s) => write!(f, "protobuf decode error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for TypeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidAccountHeaderAddress(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

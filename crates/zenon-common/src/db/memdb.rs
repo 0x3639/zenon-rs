@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use crate::sync::RwLock;
 
 use super::enable_delete::enable_delete;
 use super::interfaces::{Db, DbError, RawDb, StorageIterator};
@@ -18,7 +18,7 @@ struct MemDbInner {
     byte_size: usize,
 }
 
-/// Thread-safe in-memory raw KV store backed by a `BTreeMap` under `parking_lot::RwLock`.
+/// Thread-safe in-memory raw KV store backed by a `BTreeMap` under [`crate::sync::RwLock`].
 pub(crate) struct MemDbRaw {
     inner: RwLock<MemDbInner>,
 }

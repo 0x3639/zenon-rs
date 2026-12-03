@@ -16,7 +16,7 @@ CRITICAL SAFETY INVARIANT (C5 / hardlink safety):
     1. Calls `os.unlink(dst)` to sever the hardlink.
     2. Creates a brand-new file with `os.open(dst, O_WRONLY | O_CREAT | O_EXCL)`
        (kernel-enforced impossibility of overwriting through a hardlink).
-    3. Asserts `os.stat(src).st_ino != os.stat(dst).st_ino`.
+    3. Asserts `(st_dev, st_ino)` of `src` differs from `(st_dev, st_ino)` of `dst`.
     4. Bumps `os.utime(dst, ...)` by >= +2.0s so Cargo never skips recompilation
        within 1-second mtime granularity.
     5. NEVER hardlinks `Cargo.lock` into the mirror (always copies as an

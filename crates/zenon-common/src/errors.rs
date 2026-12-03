@@ -1,7 +1,8 @@
-//! Coded JSON-RPC errors (`RpcError`, `ErrorWithCode`), panic stack logging (`recover_stack`),
+//! Coded JSON-RPC errors (`RpcError`, `CodedError`, `ErrorWithCode`), declarative
+//! [`define_error!`] macro (replacing `thiserror`), panic stack logging (`recover_stack`),
 //! and snapshot test utilities (`Expecter`, `expect_*`).
-//!
-//! 1:1 port of Go `common/errors.go`, decoupling `RpcError` from `rpc/server` per `PORTING.md` §1.
+
+#![forbid(unsafe_code)]
 
 use std::any::Any;
 use std::backtrace::Backtrace;
@@ -9,12 +10,243 @@ use std::fmt;
 use std::io;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
-use num_bigint::BigInt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::ser::{CharEscape, Formatter, PrettyFormatter};
 
-/// JSON-RPC error interface decoupled from `rpc/server` (`PORTING.md` §1).
+use crate::encoding::hex;
+
+/// Declarative zero-proc-macro error enum generator replacing `thiserror::Error`.
+///
+/// Supports unit variants, single/multi-field tuple variants (with named bindings for
+/// format strings), struct variants, and `#[from]` / `#[source]` error-chaining attributes.
+///
+/// # Example
+/// ```
+/// use std::error::Error;
+/// zenon_common::define_error! {
+///     #[derive(Debug)]
+///     pub enum MyError {
+///         Empty => "input is empty",
+///         InvalidLen(got: usize) => "invalid length: {got}",
+///         Mismatch { expected: usize, got: usize } => "expected {expected}, got {got}",
+///         #[from]
+///         Io(err: std::io::Error) => "i/o failure: {err}",
+///     }
+/// }
+/// assert_eq!(MyError::Empty.to_string(), "input is empty");
+/// assert_eq!(MyError::InvalidLen(3).to_string(), "invalid length: 3");
+/// assert_eq!(
+///     MyError::Mismatch { expected: 4, got: 2 }.to_string(),
+///     "expected 4, got 2"
+/// );
+/// let io_err: MyError = std::io::Error::new(std::io::ErrorKind::Other, "disk").into();
+/// assert!(io_err.source().is_some());
+/// ```
+#[macro_export]
+macro_rules! define_error {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $body:tt )*
+        }
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $(#[$meta])* $vis enum $name ],
+            name: $name,
+            fmt: f,
+            variants: [],
+            display: [],
+            sources: [],
+            froms: [],
+            rest: [ $( $body )* ]
+        );
+    };
+
+    // Base case: emit enum, Display, Error (with source()), and From impls.
+    (@munch
+        header: [ $(#[$meta:meta])* $vis:vis enum $name:ident ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $( $vitem:tt )* ],
+        display: [ $( $darm:tt )* ],
+        sources: [ $( $sarm:tt )* ],
+        froms: [ $( $fimpl:item )* ],
+        rest: []
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $( $vitem )*
+        }
+
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, $f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                match self {
+                    $( $darm )*
+                }
+            }
+        }
+
+        impl ::std::error::Error for $name {
+            fn source(&self) -> ::std::option::Option<&(dyn ::std::error::Error + 'static)> {
+                #[allow(unreachable_patterns)]
+                match self {
+                    $( $sarm )*
+                    _ => ::std::option::Option::None,
+                }
+            }
+        }
+
+        $( $fimpl )*
+    };
+
+    // `#[from]` single-field tuple variant (generates both `From<$tty>` and `Error::source()`).
+    (@munch
+        header: [ $($hdr:tt)* ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $($vars:tt)* ],
+        display: [ $($disp:tt)* ],
+        sources: [ $($srcs:tt)* ],
+        froms: [ $($froms:item)* ],
+        rest: [
+            $(#[doc = $doc:expr])*
+            #[from]
+            $variant:ident ( $tbind:ident : $tty:ty $(,)? ) => $fmt:literal
+            $( , $($tail:tt)* )?
+        ]
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $($hdr)* ],
+            name: $ename,
+            fmt: $f,
+            variants: [ $($vars)* $(#[doc = $doc])* $variant ( $tty ), ],
+            display: [ $($disp)* $ename::$variant ( $tbind ) => { write!($f, $fmt) } ],
+            sources: [ $($srcs)* $ename::$variant ( $tbind ) => ::std::option::Option::Some($tbind), ],
+            froms: [
+                $($froms)*
+                impl ::std::convert::From<$tty> for $ename {
+                    #[inline]
+                    fn from(err: $tty) -> Self {
+                        Self::$variant(err)
+                    }
+                }
+            ],
+            rest: [ $( $($tail)* )? ]
+        );
+    };
+
+    // `#[source]` single-field tuple variant (preserves `Error::source()` without `From`).
+    (@munch
+        header: [ $($hdr:tt)* ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $($vars:tt)* ],
+        display: [ $($disp:tt)* ],
+        sources: [ $($srcs:tt)* ],
+        froms: [ $($froms:item)* ],
+        rest: [
+            $(#[doc = $doc:expr])*
+            #[source]
+            $variant:ident ( $tbind:ident : $tty:ty $(,)? ) => $fmt:literal
+            $( , $($tail:tt)* )?
+        ]
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $($hdr)* ],
+            name: $ename,
+            fmt: $f,
+            variants: [ $($vars)* $(#[doc = $doc])* $variant ( $tty ), ],
+            display: [ $($disp)* $ename::$variant ( $tbind ) => { write!($f, $fmt) } ],
+            sources: [ $($srcs)* $ename::$variant ( $tbind ) => ::std::option::Option::Some($tbind), ],
+            froms: [ $($froms)* ],
+            rest: [ $( $($tail)* )? ]
+        );
+    };
+
+    // Regular tuple variant.
+    (@munch
+        header: [ $($hdr:tt)* ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $($vars:tt)* ],
+        display: [ $($disp:tt)* ],
+        sources: [ $($srcs:tt)* ],
+        froms: [ $($froms:item)* ],
+        rest: [
+            $(#[doc = $doc:expr])*
+            $variant:ident ( $( $tbind:ident : $tty:ty ),+ $(,)? ) => $fmt:literal
+            $( , $($tail:tt)* )?
+        ]
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $($hdr)* ],
+            name: $ename,
+            fmt: $f,
+            variants: [ $($vars)* $(#[doc = $doc])* $variant ( $( $tty ),+ ), ],
+            display: [ $($disp)* $ename::$variant ( $( $tbind ),+ ) => { write!($f, $fmt) } ],
+            sources: [ $($srcs)* ],
+            froms: [ $($froms)* ],
+            rest: [ $( $($tail)* )? ]
+        );
+    };
+
+    // Struct variant.
+    (@munch
+        header: [ $($hdr:tt)* ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $($vars:tt)* ],
+        display: [ $($disp:tt)* ],
+        sources: [ $($srcs:tt)* ],
+        froms: [ $($froms:item)* ],
+        rest: [
+            $(#[doc = $doc:expr])*
+            $variant:ident { $( $sbind:ident : $sty:ty ),+ $(,)? } => $fmt:literal
+            $( , $($tail:tt)* )?
+        ]
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $($hdr)* ],
+            name: $ename,
+            fmt: $f,
+            variants: [ $($vars)* $(#[doc = $doc])* $variant { $( $sbind : $sty ),+ }, ],
+            display: [ $($disp)* $ename::$variant { $( $sbind ),+ } => { write!($f, $fmt) } ],
+            sources: [ $($srcs)* ],
+            froms: [ $($froms)* ],
+            rest: [ $( $($tail)* )? ]
+        );
+    };
+
+    // Unit variant.
+    (@munch
+        header: [ $($hdr:tt)* ],
+        name: $ename:ident,
+        fmt: $f:ident,
+        variants: [ $($vars:tt)* ],
+        display: [ $($disp:tt)* ],
+        sources: [ $($srcs:tt)* ],
+        froms: [ $($froms:item)* ],
+        rest: [
+            $(#[doc = $doc:expr])*
+            $variant:ident => $fmt:literal
+            $( , $($tail:tt)* )?
+        ]
+    ) => {
+        $crate::define_error!(@munch
+            header: [ $($hdr)* ],
+            name: $ename,
+            fmt: $f,
+            variants: [ $($vars)* $(#[doc = $doc])* $variant, ],
+            display: [ $($disp)* $ename::$variant => { write!($f, $fmt) } ],
+            sources: [ $($srcs)* ],
+            froms: [ $($froms)* ],
+            rest: [ $( $($tail)* )? ]
+        );
+    };
+}
+
+/// JSON-RPC / subsystem coded error interface decoupled from `rpc/server` (`PORTING.md` §1).
 ///
 /// Mirrors Go's `rpc/server.Error` (`ErrorCode() int`).
 pub trait RpcError: std::error::Error + Send + Sync {
@@ -22,12 +254,12 @@ pub trait RpcError: std::error::Error + Send + Sync {
     fn error_code(&self) -> i32;
 }
 
+/// Alias for [`RpcError`] used across v2 subsystems (`§3.3.8`).
+pub use RpcError as CodedError;
+
 /// Sentinel error carrying a stable numeric JSON-RPC error code alongside its message.
 ///
 /// Matches Go's `common.ErrorWCode` / `common.NewErrorWCode`.
-/// `add_detail` returns a new `ErrorWithCode` with the same `code` and message
-/// `"{base};{detail}"` without mutating the base sentinel. The detailed error does not
-/// compare equal to the base sentinel (`PartialEq`), matching Go's `==` semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorWithCode {
     code: i32,
@@ -87,16 +319,16 @@ pub fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Logs a captured panic payload together with a stack backtrace via `tracing::error!`,
+/// Logs a captured panic payload together with a stack backtrace via [`crate::logs`],
 /// matching Go's `common.RecoverStack` diagnostic side effect.
 pub fn log_panic_payload(payload: &(dyn Any + Send)) {
     let err_msg = format_panic_payload(payload);
     let bt = Backtrace::force_capture();
-    tracing::error!(
-        target: "zenon::common",
-        err = %err_msg,
-        withstack = %bt,
-        "panic"
+    crate::logs::emit(
+        crate::logs::Level::ERROR,
+        "zenon::common",
+        "panic",
+        &[("err", &err_msg), ("withstack", &bt.to_string())],
     );
 }
 
@@ -119,6 +351,8 @@ where
 
 /// Panics if `result` is `Err` (logging the panic stack via [`recover_stack`]), mirroring
 /// Go's `common.DealWithErr`.
+///
+/// Retained strictly through Phase 3; retired in Phase 4 under `docs/DEAL_WITH_ERR_LEDGER.md`.
 #[track_caller]
 pub fn deal_with_err<T, E: fmt::Debug>(result: Result<T, E>) -> T {
     recover_stack(|| match result {
@@ -205,7 +439,7 @@ fn replace_base64_sig_88(s: &str) -> String {
 /// U+2028 -> `\u2028`, U+2029 -> `\u2029`).
 struct GoHtmlPrettyFormatter<'a>(PrettyFormatter<'a>);
 
-impl<'a> Formatter for GoHtmlPrettyFormatter<'a> {
+impl Formatter for GoHtmlPrettyFormatter<'_> {
     fn write_null<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
         self.0.write_null(writer)
     }
@@ -386,7 +620,7 @@ pub fn expect_u64(current: u64, expected: u64) {
 
 /// Fails unless `current` and `expected` are numerically equal (`common.ExpectAmount`).
 #[track_caller]
-pub fn expect_amount(current: &BigInt, expected: &BigInt) {
+pub fn expect_amount<T: PartialEq + fmt::Display>(current: &T, expected: &T) {
     if current != expected {
         expect_string(&current.to_string(), &expected.to_string());
     }
@@ -415,7 +649,7 @@ pub fn expect_string(current: &str, expected: &str) {
 /// (`common.ExpectBytes`).
 #[track_caller]
 pub fn expect_bytes(current: &[u8], expected_hex_0x: &str) {
-    let got = format!("0x{}", hex::encode(current));
+    let got = format!("0x{}", hex::encode_hex(current));
     expect_string(&got, expected_hex_0x);
 }
 
@@ -541,7 +775,45 @@ fn resolve_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::U256;
     use serde::Deserialize;
+
+    define_error! {
+        #[derive(Debug)]
+        enum DemoErr {
+            Unit => "unit error",
+            Tuple(v: u32) => "bad value: {v}",
+            Struct { expected: usize, got: usize } => "expected {expected}, got {got}",
+            #[from]
+            Io(err: io::Error) => "io failure: {err}",
+            #[source]
+            Wrapped(err: Box<io::Error>) => "wrapped: {err}",
+        }
+    }
+
+    #[test]
+    fn define_error_macro_formats_all_variant_kinds() {
+        use std::error::Error as _;
+
+        assert_eq!(DemoErr::Unit.to_string(), "unit error");
+        assert!(DemoErr::Unit.source().is_none());
+        assert_eq!(DemoErr::Tuple(7).to_string(), "bad value: 7");
+        assert_eq!(
+            DemoErr::Struct {
+                expected: 32,
+                got: 5
+            }
+            .to_string(),
+            "expected 32, got 5"
+        );
+        let io_err: DemoErr = io::Error::other("disk full").into();
+        assert_eq!(io_err.to_string(), "io failure: disk full");
+        assert_eq!(io_err.source().unwrap().to_string(), "disk full");
+
+        let wrapped = DemoErr::Wrapped(Box::new(io::Error::other("broken pipe")));
+        assert_eq!(wrapped.to_string(), "wrapped: broken pipe");
+        assert_eq!(wrapped.source().unwrap().to_string(), "broken pipe");
+    }
 
     #[test]
     fn error_with_code_add_detail_preserves_base_and_code() {
@@ -577,7 +849,6 @@ mod tests {
         Expecter::late_caller(|| Err("boom".to_string())).expect_error(Some("boom"));
         Expecter::string("ok").expect_error(None);
 
-        // L5: Go HTML escaping (<, >, &) in to_tab_indented_json
         #[derive(Serialize)]
         struct Full {
             keep: String,
@@ -595,10 +866,9 @@ mod tests {
             .sub_json::<Sub>()
             .equals("{\n\t\"keep\": \"\\u003ca\\u0026b\\u003e\"\n}");
 
-        // L5: Expect* helpers
         expect_true(true);
         expect_u64(42, 42);
-        expect_amount(&BigInt::from(1000), &BigInt::from(1000));
+        expect_amount(&U256::from(1000u64), &U256::from(1000u64));
         expect("abc", "\nabc\n");
         let e1 = new_error_with_code(1, "same");
         let e2 = new_error_with_code(1, "same");

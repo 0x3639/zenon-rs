@@ -4,17 +4,17 @@
 
 use std::time::{Duration, SystemTime};
 
-/// Error returned by [`Ticker::tick_multiplier`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TickerError {
-    #[error("ticker error - start time is different - can't convert ticks")]
-    DifferentStartTime,
-    #[error("ticker error - callee has bigger thick duration than argument")]
-    CalleeHasBiggerDuration,
-    #[error(
-        "ticker error - can't convert - small duration(ns) {small_ns} - big duration(ns) {big_ns}"
-    )]
-    IndivisibleDurations { small_ns: u128, big_ns: u128 },
+use crate::define_error;
+
+define_error! {
+    /// Error returned by [`Ticker::tick_multiplier`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TickerError {
+        DifferentStartTime => "ticker error - start time is different - can't convert ticks",
+        CalleeHasBiggerDuration => "ticker error - callee has bigger thick duration than argument",
+        IndivisibleDurations { small_ns: u128, big_ns: u128 } =>
+            "ticker error - can't convert - small duration(ns) {small_ns} - big duration(ns) {big_ns}",
+    }
 }
 
 /// Converts timestamps into discrete tick numbers and back.

@@ -4,34 +4,31 @@
 
 use std::sync::Arc;
 
+use crate::define_error;
 use crate::types::HashHeight;
 
 use super::patch::Patch;
 
-/// Errors returned by database operations, patch decoding, and versioned managers.
-#[derive(Debug, thiserror::Error)]
-pub enum DbError {
-    /// Missing key sentinel matching Go's `leveldb.ErrNotFound`.
-    #[error("leveldb: not found")]
-    NotFound,
-    /// Closed database sentinel matching Go's `leveldb.ErrClosed`.
-    #[error("leveldb: closed")]
-    Closed,
-    /// Malformed serialized patch dump.
-    #[error("invalid patch dump: {0}")]
-    InvalidPatchDump(String),
-    /// Reverse iteration attempted on a [`super::merged::MergedIterator`].
-    #[error("mergedIterator does not support reverse iteration")]
-    ReverseIterationNotSupported,
-    /// Operation unsupported by this DB backend (e.g., `Changes` on raw on-disk DB).
-    #[error("unsupported operation: {0}")]
-    Unsupported(String),
-    /// Underlying `fjall` LSM storage error.
-    #[error("fjall error: {0}")]
-    Fjall(#[from] fjall::Error),
-    /// General storage / manager error with context message.
-    #[error("{0}")]
-    Other(String),
+define_error! {
+    /// Errors returned by database operations, patch decoding, and versioned managers.
+    #[derive(Debug)]
+    pub enum DbError {
+        /// Missing key sentinel matching Go's `leveldb.ErrNotFound`.
+        NotFound => "leveldb: not found",
+        /// Closed database sentinel matching Go's `leveldb.ErrClosed`.
+        Closed => "leveldb: closed",
+        /// Malformed serialized patch dump.
+        InvalidPatchDump(msg: String) => "invalid patch dump: {msg}",
+        /// Reverse iteration attempted on a [`super::merged::MergedIterator`].
+        ReverseIterationNotSupported => "mergedIterator does not support reverse iteration",
+        /// Operation unsupported by this DB backend (e.g., `Changes` on raw on-disk DB).
+        Unsupported(msg: String) => "unsupported operation: {msg}",
+        /// Underlying `fjall` LSM storage error.
+        #[from]
+        Fjall(err: fjall::Error) => "fjall error: {err}",
+        /// General storage / manager error with context message.
+        Other(msg: String) => "{msg}",
+    }
 }
 
 impl DbError {
