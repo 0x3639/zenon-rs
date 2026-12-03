@@ -1,0 +1,9 @@
+# Frozen rustfmt configuration for zenon-rs (v2 refactor Commit 0).
+# Matches default Rust 2021 rustfmt settings so scripts/loc_audit.py measures
+# code-only LOC against an invariant, non-gameable formatting standard.
+edition = "2021"
+max_width = 100
+hard_tabs = false
+tab_spaces = 4
+newline_style = "Unix"
+use_small_heuristics = "Default"

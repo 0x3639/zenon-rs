@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zenon-testkit",
     "crates/zenon-common",
     "crates/zenon-abi",
     "crates/zenon-nom",
@@ -26,6 +27,7 @@ repository = "https://github.com/zenon-network/go-zenon"
 
 [workspace.dependencies]
 # Internal workspace crates (strictly acyclic DAG; see PORTING.md)
+zenon-testkit = { path = "crates/zenon-testkit" }
 zenon-common = { path = "crates/zenon-common" }
 zenon-abi = { path = "crates/zenon-abi" }
 zenon-nom = { path = "crates/zenon-nom" }

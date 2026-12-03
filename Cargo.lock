@@ -5010,6 +5010,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-testkit"
+version = "0.1.0"
+
+[[package]]
 name = "zenon-vm"
 version = "0.1.0"
 dependencies = [

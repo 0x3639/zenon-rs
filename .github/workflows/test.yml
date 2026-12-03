@@ -4,19 +4,25 @@ name: Test
 # audit, and release-script checks.
 #
 # NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
-# builds. Only PRs and pushes to `main`, `testnet`, and `release/**` (plus
-# manual workflow_dispatch) trigger CI.
+# builds. PRs and pushes to `main`, `testnet`, `release/**`, and `refactor/**`
+# (plus manual workflow_dispatch) trigger CI.
+# On `main`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
+# On `refactor/**` during Phases 0-6, set `PHASE_CRATES` below to the migrated
+# crate prefix (e.g. "zenon-testkit zenon-common zenon-abi zenon-nom zenon-wallet");
+# leave empty at Commit 0 and Phases 7-8 for full-workspace verification.
 on:
   pull_request:
     branches:
       - main
       - testnet
       - "release/**"
+      - "refactor/**"
   push:
     branches:
       - main
       - testnet
       - "release/**"
+      - "refactor/**"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +35,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
+  # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
+  PHASE_CRATES: ""
+  # Dependency budget phase enforced unconditionally by scripts/check_dag.py:
+  # "pre0" at Commit 0 (53 external deps), "0".."8" across Phases 0-8 ("8" = 15 direct / <=60 lock / 0 dups).
+  PHASE_NUM: "pre0"
 
 jobs:
   harden_security:
@@ -62,14 +74,69 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Verify acyclic workspace metadata
-        run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
-      - name: Check workspace all targets
-        run: cargo check --locked --workspace --all-targets
+      - name: Verify acyclic workspace DAG, workflow SHA pins & LOC audit
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --locked --format-version 1 > /dev/null
+          python3 scripts/check_dag.py --phase "${PHASE_NUM}"
+          python3 scripts/loc_audit.py --self-test
+      - name: Check workspace / phase-prefix targets
+        run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            pkg_args=()
+            for pkg in $PHASE_CRATES; do
+              pkg_args+=(-p "$pkg")
+            done
+            cargo check --locked "${pkg_args[@]}" --all-targets
+          else
+            cargo check --locked --workspace --all-targets
+          fi
       - name: Check bend-faults feature build
-        run: cargo check --locked --package zenon-node --features bend-faults --all-targets
+        run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            case " $PHASE_CRATES " in
+              *" zenon-node "*)
+                cargo check --locked --package zenon-node --features bend-faults --all-targets
+                ;;
+              *)
+                echo "Skipping zenon-node --features bend-faults during refactor prefix phase ($PHASE_CRATES)"
+                ;;
+            esac
+          else
+            cargo check --locked --package zenon-node --features bend-faults --all-targets
+          fi
       - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            pkg_args=()
+            for pkg in $PHASE_CRATES; do
+              pkg_args+=(-p "$pkg")
+            done
+            cargo clippy --locked "${pkg_args[@]}" --all-targets -- -D warnings
+          else
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+          fi
 
   test:
     name: Workspace & Golden-Vector Tests
@@ -87,17 +154,41 @@ jobs:
           toolchain: stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+      - name: Run workspace / phase-prefix test suite (excluding bend_laws covered by bend.yml)
         run: |
           set -euo pipefail
-          cargo test --locked --workspace --exclude zenon-node
-          cargo test --locked -p zenon-node --lib
-          cargo test --locked -p zenon-node --doc
-          for t in crates/zenon-node/tests/*.rs; do
-            name="$(basename "$t" .rs)"
-            [ "$name" = "bend_laws" ] && continue
-            cargo test --locked -p zenon-node --test "$name"
-          done
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            for pkg in $PHASE_CRATES; do
+              if [ "$pkg" = "zenon-node" ]; then
+                cargo test --locked -p zenon-node --lib
+                cargo test --locked -p zenon-node --doc
+                for t in crates/zenon-node/tests/*.rs; do
+                  name="$(basename "$t" .rs)"
+                  [ "$name" = "bend_laws" ] && continue
+                  cargo test --locked -p zenon-node --test "$name"
+                done
+              else
+                cargo test --locked -p "$pkg"
+              fi
+            done
+          else
+            cargo test --locked --workspace --exclude zenon-node
+            cargo test --locked -p zenon-node --lib
+            cargo test --locked -p zenon-node --doc
+            for t in crates/zenon-node/tests/*.rs; do
+              name="$(basename "$t" .rs)"
+              [ "$name" = "bend_laws" ] && continue
+              cargo test --locked -p zenon-node --test "$name"
+            done
+          fi
+      - name: Verify source-overlay mutation harness (mutate_check.py)
+        run: python3 scripts/mutate_check.py --self-test
 
   security_audit:
     name: RustSec Advisory Audit

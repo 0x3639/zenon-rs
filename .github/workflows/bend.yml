@@ -6,15 +6,22 @@ name: Bend laws
 #
 # Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
 # `develop` or `dev` intentionally do NOT trigger this workflow.
+# On `main` and `release/**`, all 6 steps (proofs, Lean verdict, mutants,
+# node differential, fault hooks, exhaustive traces) ALWAYS run unconditionally.
+# On `refactor/**` during Phases 0-6, setting `PHASE_CRATES` (without `zenon-node`)
+# runs proofs, verdict (when test/bend changes), and witnessed mutants (`NODE=0
+# FAULTS=0 DEPTH=0`) without requiring unmigrated `zenon-node` to compile.
 on:
   pull_request:
     branches:
       - main
       - "release/**"
+      - "refactor/**"
   push:
     branches:
       - main
       - "release/**"
+      - "refactor/**"
   workflow_dispatch:
     inputs:
       depth:
@@ -35,6 +42,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty = full test/bend/run.sh (always enforced on main/release/**, Commit 0,
+  # and Phases 7-8). Phases 0-6 on refactor/** mirror PHASE_CRATES from test.yml.
+  PHASE_CRATES: ""
 
 jobs:
   harden_security:
@@ -72,9 +82,15 @@ jobs:
         # so run Step 2 whenever test/bend or this workflow changes (and always
         # on manual workflow_dispatch or pushes to main/release). Steps 1 and
         # 3–6 (proofs, 101 mutants, Rust node differential, 21 fault hooks,
-        # exhaustive traces) run unconditionally.
+        # exhaustive traces) run unconditionally on main/release/**.
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
+          is_refactor_push=0
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor_push=1 ;; esac
+          fi
+          if { [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$is_refactor_push" = "1" ]; } \
+             && git rev-parse --verify -q HEAD^1 >/dev/null \
+             && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
             echo "verdict=0" >> "$GITHUB_OUTPUT"
           else
             echo "verdict=1" >> "$GITHUB_OUTPUT"
@@ -86,6 +102,22 @@ jobs:
           DEPTH_INPUT: ${{ inputs.depth }}
           SHARDS_INPUT: ${{ inputs.shards }}
         run: |
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            case " $PHASE_CRATES " in
+              *" zenon-node "*) ;;
+              *)
+                echo "Running Bend proofs + mutants (NODE=0 FAULTS=0 DEPTH=0) during refactor prefix phase ($PHASE_CRATES)"
+                NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+                exit 0
+                ;;
+            esac
+          fi
           DEPTH="${DEPTH_INPUT:-2}"
           SHARDS="${SHARDS_INPUT:-1}"
           for v in "$DEPTH" "$SHARDS"; do

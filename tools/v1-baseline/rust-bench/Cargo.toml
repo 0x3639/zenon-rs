@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "zenon-v1-rust-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+zenon-common = { path = "../../../crates/zenon-common" }
+zenon-abi = { path = "../../../crates/zenon-abi" }
+zenon-nom = { path = "../../../crates/zenon-nom" }
+zenon-wallet = { path = "../../../crates/zenon-wallet" }
+zenon-pow = { path = "../../../crates/zenon-pow" }
+zenon-chain = { path = "../../../crates/zenon-chain" }
+zenon-consensus = { path = "../../../crates/zenon-consensus" }
+zenon-vm = { path = "../../../crates/zenon-vm" }
+zenon-genesis = { path = "../../../crates/zenon-genesis" }
+zenon-protocol = { path = "../../../crates/zenon-protocol" }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16

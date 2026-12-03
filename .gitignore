@@ -12,6 +12,7 @@
 *~
 
 # Test scratch / logs / runtime node data
+/test/.scratch/
 /test/bend/.scratch/
 test/bend/.oracle-h3-*
 /.zenon/

@@ -50,3 +50,25 @@ cargo fmt --all -- --check
 - **NEVER run `git stash`, `git reset --hard`, `git checkout --`, or `git clean -fd`.** Other agents or tasks may have active changes in the working tree.
 - Do NOT modify the read-only `go-zenon-dev` reference snapshot.
 - Do NOT edit files outside your assigned ownership slice in multi-agent workflows.
+
+## 6. v2 Refactor Branch Rules (`refactor/v2-architecture`)
+
+All rules in Sections 1–5 remain strictly binding. On `refactor/v2-architecture` (and `refactor/**` branches), the following Commit 0–Phase 8 execution rules apply in addition:
+
+- **Governing Spec & Commit-0 Ledgers:** [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) governs the v2 bottom-up re-architecture (`Phases 0–8`) while preserving 100% byte-for-byte consensus, wire, storage-key, `ChangesHash`, crypto, spork, and Bend 2.0.40 parity with [`PORTING.md`](PORTING.md). Consult the committed Commit-0 ledgers before editing their domains:
+  - [`docs/NUMERIC_BOUNDS.md`](docs/NUMERIC_BOUNDS.md) — proved bit-widths, `Div` vs `Quo` sites, and `Uint<N>`/`Int<N>`/`WireInt` rules.
+  - [`docs/DEAL_WITH_ERR_LEDGER.md`](docs/DEAL_WITH_ERR_LEDGER.md) — all 252 Go `DealWithErr` sites mapped to 3-way `ExecError` (`Revert` / `VmRunPanic` / `FatalStore`) and the 7 retained `Supervisor` `catch_unwind` boundaries (Phase 4 gate).
+  - [`docs/BUG_CATALOG.md`](docs/BUG_CATALOG.md) — subject-anchored + full-history `go-zenon` & `zenon-rs` bug catalog with explicit `INCLUDE`/`EXCLUDE` verdicts.
+  - [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) — complete test inventory across all workspace crates.
+  - [`docs/BASELINE_MANIFEST.md`](docs/BASELINE_MANIFEST.md) — pre-Phase-0 Go & v1 benchmark baselines, deterministic archives, and falsifiable pass-line floors.
+- **v2 Subsystem Replacement Schedule:**
+  - Starting in **Phase 1**, `crates/zenon-store` (`HeightLog` + `AtomicSnapFile` + `redb 5.0` CoW B+Tree + `FlatOverlay` + `HotStateCache` + double-buffered Stage-5 flusher, gated by the Phase 1 tip-scale exit gate) replaces `fjall` and `zenon-common::db`.
+  - Starting in **Phase 0**, const-generic `Uint<N>`/`Int<N>` (`U256`/`U512`/`U768`/`I512`) and `WireInt` replace `num_bigint::BigInt`, canonical RLP lives in `zenon-common::rlp` (`L0`), and `crates/zenon-testkit` (`L-1`, zero external/internal deps, dev-only) provides tape-based shrinking property tests.
+  - Keep `crates/zenon-vm/src/bend_faults.rs` (and `--features bend-faults`) AND `rust-libp2p` (as the in-process 3-way live interop reference) intact through Phases 0–7; remove both atomically in **Phase 8** when `test/bend/node_faults.py` cuts over to transient source-overlay mutation (unlink + copy + mtime bump, never mutating through hardlinks) and 3-way P2P interop is signed off.
+- **Prefix-Gated Verification (Phases 0–6) -> Full Workspace (Phases 7–8):**
+  - During **Phases 0–6**, validate the migrated crate prefix `L0..Lk` with `cargo check/clippy/test --locked -p <crate>... --all-targets`, `cargo fmt --all -- --check` (using frozen `rustfmt.toml`), `python3 scripts/check_dag.py --phase <pre0|0..8>`, `python3 scripts/mutate_check.py --self-test` (or `--spec <spec>`), `python3 scripts/loc_audit.py`, and `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` (plus layer-local Bend trace runners). Unmigrated upper crates (`Lk+1..L9.5`) may be temporarily broken until their phase lands.
+  - Starting in **Phase 7**, restore full Section 4 `--workspace` checks across all crates; **Phase 8** enforces all 5 release gates in `docs/ARCHITECTURE_UPGRADE_PLAN.md` §8.3.
+- **Test Migration Ledger & Non-Gameable LOC Discipline:**
+  - **NEVER** delete, weaken, or skip any test without updating its row in [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) (`PORTED -> <target>` or `OBSOLETE (<reason + behavioral replacement>)`) and receiving Fable 5.2 review sign-off.
+  - Non-test code-only LOC (`scripts/loc_audit.py` under frozen `rustfmt.toml`) is a reported target (`-50%` aspirational); it **NEVER** justifies dropping a test, Bend law, mutant, validation check, or parity guard.
+- **Mandatory Adversarial Review Gate:** Every commit / phase PR on `refactor/v2-architecture` requires **Fable 5.2 xHigh adversarial review sign-off** before advancing to the next phase.

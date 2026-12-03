@@ -1,9 +1,11 @@
 # `zenon-rs` v2 Architecture Upgrade Specification & Implementation Plan
 
-- **Baseline Reference:** `github.com/zenon-network/go-zenon` (`dev`, commit `175f30560fa7347880f0c98cabb1ad27ba849f06`, Go 1.26) & `zenon-rs` v1 (`main`, commit `0ebd972`, Rust 1.90, 14 workspace crates, `222,087` `.rs` LOC)
-- **Architectural Target:** `zenon-rs` v2 — First-Principles Systems Re-Architecture Incorporating All `go-zenon-v1` Innovations + Purpose-Built Pure-Rust Storage (`zenon-store`: `HeightLog` + `AtomicSnapFile` + `redb 5.0` CoW B+Tree) + Wire-Exact Hand-Rolled Post-`Libp2pSpork` P2P + Ruthless 3rd-Party Dependency Purge (**`53 -> 15` direct workspace dependencies**; **`459 -> ~56` external crates in `Cargo.lock` (`0` duplicates, `-88%`)**)
-- **Accepted ADR Baseline (`§2`):** **`D1 = S-B` (`redb 5.0`)**, **`D2 = P2P-A` (Hand-Rolled `Noise XX + Yamux + Kad + /znn/eth/1`)**, **`D3 = C-A` (`11` RustCrypto/CSPRNG Crates)**, **`D4 = E-A` (Bottom-Up Phases 0–8)** — **ALL ACCEPTED**
+- **Baseline Reference:** `github.com/zenon-network/go-zenon` (`dev`, commit `175f30560fa7347880f0c98cabb1ad27ba849f06`, `go1.27.1` / module `go 1.26.0`), `go-zenon-v1` (`main`, commit `124b4ced598e39431c4238c963b331a33f3d1d06`), & `zenon-rs` v1 (`main`, commit `b2ffbd0`, Rust `1.90` MSRV / host `rustc 1.100.1`, 14 validator crates, frozen `scripts/loc_audit.py` + `rustfmt.toml` baseline: **`85,035` non-test validator code LOC** / `103,532` prod raw / `111,409` test LOC / `7,146` examples / `222,087` total validator LOC; dev-only `zenon-testkit` excluded separately)
+- **Reference Benchmark Host (`docs/BASELINE_MANIFEST.md`):** Apple M5 Max (`18` cores: `6P + 12E`), `48 GiB` RAM, `macOS 26.5.1 (25F80)`, `rustc 1.100.1`, `go1.27.1 darwin/arm64`
+- **Architectural Target:** `zenon-rs` v2 — First-Principles Systems Re-Architecture Incorporating All `go-zenon-v1` Innovations + Purpose-Built Pure-Rust Storage (`zenon-store`: `HeightLog` + `AtomicSnapFile` + `redb 5.0` CoW B+Tree + Double-Buffered Stage-5 Flusher) + Wire-Exact Hand-Rolled Post-`Libp2pSpork` P2P + Ruthless 3rd-Party Dependency Purge (**`53 -> 15` direct workspace dependencies**; **`459 -> ~56` external crates in `Cargo.lock` (`0` duplicates, `-88%`)**)
+- **Accepted ADR Baseline (`§2`):** **`D1 = S-B` (`redb 5.0.1` + Phase 1 Tip-Scale Exit Gate)**, **`D2 = P2P-A` (Hand-Rolled `Noise XX + Yamux + Kad + /znn/eth/1`, keeping `rust-libp2p` until Phase 8 3-way interop)**, **`D3 = C-A` (`11` RustCrypto/CSPRNG Crates)**, **`D4 = E-A` (Commit 0 + Bottom-Up Phases 0–8)** — **ALL ACCEPTED (Fable 5.2 xHigh AGREED with C1–C6)**
 - **Consensus & Wire Contract:** **100% Byte-for-Byte Consensus, Wire (RLP / Protobuf / JSON-RPC), Crypto, Spork, and Formal Bend 2.0.40 Parity** (`0` consensus divergences from `go-zenon/dev` and `go-zenon-v1`)
+- **Commit-0 Committed Ledgers:** [`docs/NUMERIC_BOUNDS.md`](NUMERIC_BOUNDS.md), [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md), [`docs/BUG_CATALOG.md`](BUG_CATALOG.md), [`docs/TEST_MIGRATION_LEDGER.md`](TEST_MIGRATION_LEDGER.md), [`docs/BASELINE_MANIFEST.md`](BASELINE_MANIFEST.md)
 
 ---
 
@@ -12,55 +14,64 @@
 1. [Executive Summary & Architectural Diagnosis](#1-executive-summary--architectural-diagnosis)
 2. [Architectural Decision Record (Accepted D1–D4 Baseline)](#2-architectural-decision-record-accepted-d1d4-baseline)
 3. [Pillar 1 — Hand-Rolled Primitives & 3rd-Party Dependency Purge (`53 -> 15` Direct Deps)](#3-pillar-1--hand-rolled-primitives--3rd-party-dependency-purge-53---15-direct-deps)
-4. [Pillar 2 — First-Principles Storage Architecture (`zenon-store`, `FlatOverlay`, `HotStateCache`, `BatchCommitter`)](#4-pillar-2--first-principles-storage-architecture-zenon-store-flatoverlay-hotstatecache-batchcommitter)
-5. [Pillar 3 — Refined Acyclic Crate DAG (`L0`–`L9`), Type-Safe Errors & Zero-Alloc Core/VM](#5-pillar-3--refined-acyclic-crate-dag-l0l9-type-safe-errors--zero-alloc-corevm)
-6. [Pillar 4 — 4-Stage Multi-Core Sync Pipeline, O(1) Materialized Indexes & Consensus Seams](#6-pillar-4--4-stage-multi-core-sync-pipeline-o1-materialized-indexes--consensus-seams)
+4. [Pillar 2 — First-Principles Storage Architecture (`zenon-store`, `FlatOverlay`, `HotStateCache`, `BatchCommitter` & Stage-5 Flusher)](#4-pillar-2--first-principles-storage-architecture-zenon-store-flatoverlay-hotstatecache-batchcommitter--stage-5-flusher)
+5. [Pillar 3 — Refined Acyclic Crate DAG (`L-1`–`L9.5`), 3-Way `ExecError` & Zero-Alloc Core/VM](#5-pillar-3--refined-acyclic-crate-dag-l-1l95-3-way-execerror--zero-alloc-corevm)
+6. [Pillar 4 — Multi-Core Sync Pipeline (Stages 1–5 + 4b), O(1) Materialized Indexes & Consensus Boundaries](#6-pillar-4--multi-core-sync-pipeline-stages-15--4b-o1-materialized-indexes--consensus-boundaries)
 7. [Pillar 5 — Concurrency Rank Collapse (`L0`–`L7`), P2P, Pillar, Hardened RPC & Deterministic `MockNode`](#7-pillar-5--concurrency-rank-collapse-l0l7-p2p-pillar-hardened-rpc--deterministic-mocknode)
-8. [Non-Negotiable Consensus Parity Invariants & 11-Suite Formal Verification Upgrade](#8-non-negotiable-consensus-parity-invariants--11-suite-formal-verification-upgrade)
-9. [Phased Implementation Roadmap (Phases 0–8)](#9-phased-implementation-roadmap-phases-08)
+8. [Non-Negotiable Consensus Parity Invariants, Ledgers & 11-Suite Formal Verification Upgrade](#8-non-negotiable-consensus-parity-invariants-ledgers--11-suite-formal-verification-upgrade)
+9. [Phased Implementation Roadmap (Commit 0 + Phases 0–8)](#9-phased-implementation-roadmap-commit-0--phases-08)
 
 ---
 
 ## 1. Executive Summary & Architectural Diagnosis
 
-### 1.1 Live Alphanet Genesis-to-Tip Benchmark & Micro-Latency Baseline
+### 1.1 Live Alphanet Baseline & Falsifiable 3-Tier Performance Targets
 
-`zenon-rs` v1 (`0ebd972`) successfully completed Phase 1 of the **Bun-in-Rust** methodology: a 1:1 behavioral port of all 56 Go packages in `go-zenon/dev` into 14 acyclic Rust crates with zero consensus divergences, validated against 13 golden-vector suites (`25,343` lines), 4 Bend 2.0.40 formal proof suites (`160` laws, `101` mutants, `21` fault hooks), and a 6-node mixed Go+Rust adversarial testnet fuzzer.
+`zenon-rs` v1 (`b2ffbd0`) successfully completed Phase 1 of the **Bun-in-Rust** methodology: a 1:1 behavioral port of all 56 Go packages in `go-zenon/dev` into 14 acyclic Rust crates with zero consensus divergences, validated against 13 golden-vector suites (`25,343` lines), 4 Bend 2.0.40 formal proof suites (`160` laws, `101` mutants, `21` fault hooks), and a 6-node mixed Go+Rust adversarial testnet fuzzer.
 
-However, live Alphanet Genesis-to-Tip benchmarks (18-core Apple Silicon, identical peer set) demonstrate that **translating Go line-for-line into Rust only achieved a `1.56x–2.0x` speedup over legacy `go-zenon`**, whereas redesigning the execution, storage, caching, indexing, and sync architecture (`go-zenon-v1`) achieved a **`~4.5x` speedup over `zenon-rs` v1 (`~7x–10x` over `go-zenon`)** even in garbage-collected Go:
+However, live Alphanet Genesis-to-Tip observations (18-core Apple Silicon, identical peer set) demonstrated that **translating Go line-for-line into Rust only achieved a `~1.56x–2.0x` speedup over legacy `go-zenon`**, whereas redesigning execution, storage, caching, indexing, and pipelined sync (`go-zenon-v1`) achieved **`~4.5x` over `zenon-rs` v1 (`~7x–10x` over `go-zenon`)** even in garbage-collected Go:
 
-| Client Implementation | Language & Storage Engine | Height Reached (Same Window) | Sustained Sync Rate (Populated / Early Empty) | Effective Latency / Momentum | Full Alphanet Sync (`14.8M+`) | Consensus Diffs |
-|---|---|---:|---|---:|---|---:|
-| **`go-zenon`** (`dev` `175f305`) | Go 1.26 / `syndtr/goleveldb` | `2,096,937` | `~540–600 mom/s` (periodic L0 stalls) | `~1,760 µs` | `~7–9 hours` | `0` |
-| **`zenon-rs` v1** (`64eb6a7` / `0ebd972`) | Rust 1.90 / 5x `fjall 3.1.13` | `3,276,636` | `~1,110–1,230 mom/s` | `~820 µs` | `~3.5–4 hours` | `0` |
-| **`go-zenon-v1`** (reference redesign) | Go 1.26 / `cockroachdb/pebble/v2` | **`14,769,798` (live tip)** | `~5,800 mom/s` / `8,000–15,000+ mom/s` | **`~172 µs`** | **`< 30–45 min`** | `0` |
-| **`zenon-rs` v2 (Target)** | Rust 1.90 / `zenon-store` (`HeightLog` + `redb 5.0` CoW B+Tree) | **Live Tip** | **`6,000–10,000+ mom/s`** / `15,000–25,000+ mom/s` | **`~100–150 µs`** | **`< 20–30 min`** | **`0`** |
+| Client Implementation | Language & Storage Engine | Historical Live Reference Window | Sustained Sync Rate | Effective Latency / Momentum | Consensus Diffs |
+|---|---|---|---|---:|---:|
+| **`go-zenon`** (`dev` `175f3056`) | Go 1.26 / `syndtr/goleveldb` | `2,096,937` | `~540–600 mom/s` (L0 stalls) | `~1,760 µs` | `0` |
+| **`zenon-rs` v1** (`b2ffbd0`) | Rust 1.90 / 5x `fjall 3.1.13` | `3,276,636` | `~1,110–1,230 mom/s` | `~820 µs` | `0` |
+| **`go-zenon-v1`** (`124b4ced`) | Go 1.26 / `cockroachdb/pebble/v2` | `14,769,798` (live tip) | `~5,800 mom/s` (populated) | `~172 µs` | `0` |
 
-#### Per-Momentum Micro-Latency Breakdown (10 User Blocks + 2 Contract Receives, ~180 KV Ops)
+#### Falsifiable 3-Tier Performance Gate Contract (`B7 + C3`, Anchored to `docs/BASELINE_MANIFEST.md`)
 
-| Execution Stage | `go-zenon/dev` | `zenon-rs` v1 (`0ebd972`) | `go-zenon-v1` | `zenon-rs` v2 Target & Mechanism |
-|---|---:|---:|---:|---|
-| **1. RLP/Proto Decode + `ComputeHash` + PoW** | `180 µs` | `85 µs` | `22 µs` (Stage-2 pool) | **`12–16 µs` effective** (`std::thread` CPU pool, `[u8; 306]`/`[u8; 176]` stack hash, `u128` PoW) |
-| **2. Signature Verification (11 Ed25519 sigs)** | `440 µs` | `290 µs` | `45 µs` (Stage-2 pool) | **`25–35 µs` effective** (Stage-2 parallel `ed25519-dalek` / SIMD verification + `PreverifiedFlags`) |
-| **3. State Reads (`AccountStore`, `Mailbox`, `Spork`, `Cache`)** | `520 µs` | `140 µs` | `35 µs` | **`20–28 µs`** (Stage-3 8-thread MVCC prefetcher + 256-shard `HotStateCache` + O(1) `SporkIndex`) |
-| **4. VM Execution + 256-bit Math + `ChangesHash`** | `210 µs` | `110 µs` (`BigInt`, `BTreeMap`) | `40 µs` | **`22–30 µs`** (Copy `[u64; 4]` `U256`/`I512`, lock-free `FlatOverlay` arena, `[u8; 128]` stack keys) |
-| **5. `RollbackPatch` + Durable Commit (`nom`+`cache`+`consensus`)** | `410 µs` | `195 µs` (3 unfsynced `fjall` writes) | `30 µs` amortized | **`18–25 µs` amortized** (0-miss in-RAM `staged` inverse + 256-mom single-DB CoW `fdatasync` + `HeightLog`) |
-| **Total Effective Latency / Momentum** | **`~1,760 µs`** | **`~820 µs`** | **`~172 µs`** | **`~97–134 µs` (`~7,400–10,300 mom/s`)** |
+Rather than unanchored marketing ranges, `zenon-rs` v2 is gated on reproducible pre-Phase-0 baselines captured on the exact reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM, macOS 26.5.1, `rustc 1.100.1`, `go1.27.1`**) in [`docs/BASELINE_MANIFEST.md`](BASELINE_MANIFEST.md), with explicit **Pass-Line Floors** (hard release gates) and **Stretch Targets**:
+
+| Tier | Workload & Determinism Scope | Exact Measured Baseline (`docs/BASELINE_MANIFEST.md`) | **Pass-Line Floor (Release Gate)** | **Stretch Target** |
+|---|---|---|---|---|
+| **Tier 1** | **Per-Primitive Micro-Benchmarks** (`--release`, ns/op) | Go `175f3056` vs v1 `b2ffbd0`:<br>• `BigInt` 256 Add: `24.50` vs `18.43 ns`; 512/256 Div: `130.40` vs `186.92 ns`; Go DP: `140.40 ns` (`11 allocs`) vs v1 `52.52 ns`<br>• `PatchHashOnly14KB`: `12.15` vs `14.10 µs` (v1 lacked `sha3/asm`)<br>• `Proto` `AccountBlock` enc/dec: `465/698` vs `543/744 ns`<br>• `Ed25519` cofactorless `verify` cold vs cached key: `23.17 µs` (Go) vs **`18.06 µs` / `16.12 µs`** (v1, **`+10.7%` cached gain**)<br>• `GetAllDefinedSporks` (`h=30k`): `8,447` vs `1,975 ns`<br>• `GetMomentumBeforeTime` (`h=30k`): `2.04 ms` vs `1.31 ms` | **Hardware-bound crypto:** Cofactorless RFC 8032 `VerifyingKey::verify` (NEVER `verify_strict`!): cold `<= 18.5 µs`, cached `<= 16.5 µs` (**per-thread raw-32B `VerifyingKey` LRU w/ negative entries RETAINED per B6** after `10.7% > 5%` unbiased gain!); `PatchHashOnly14KB <= 10.0 µs` (`>= 1.4x` v1 via `sha3/asm`).<br>**Alloc/math/index/codec ops:** `U256` Add `<= 2.0 ns`, 512/256 Div `<= 30.0 ns`, DP `<= 15.0 ns`, `Proto` `AccountBlock` `<= 90/130 ns`, `SporkIndex <= 15 ns` (`>= 131x` v1), `TimestampIndex <= 50 ns` (`>= 26,126x` v1); full 37-row table in `BASELINE_MANIFEST.md`. | `PatchHashOnly14KB <= 5.0 µs`; `U256` Add `<= 1.0 ns`; `SporkIndex <= 5 ns`; `TimestampIndex <= 20 ns`; `0` heap allocs on all Tier-1 hot primitives. |
+| **Tier 2a** | **Alphanet-Distribution Offline Replay** (`alphanet_archive.bin`, `2..=30,000`: `29,999` moms / `16,278` blks, `0` P2P variance) | **Full `2..=30k`:** Go **`400.4 mom/s`** (`2,497.7 µs/mom`) vs v1 **`728.7 mom/s`** (`1,372.3 µs/mom`, `1.82x` Go)<br>• Sparse `2..=10,001` (`10,000` moms): Go `1,702.4` vs v1 `3,105.9 mom/s`<br>• Populated `10,002..=30,000` (`19,999` moms): Go `289.6` vs v1 `527.0 mom/s` | **Full `2..=30k`:** **`>= 15,000 mom/s`** (`<= 66.7 µs/mom`; `>= 20.6x` v1, `>= 37.5x` Go) **AND** `>= 2.0x` `go-zenon-v1` on `alphanet_archive.bin`, `0` diffs.<br>• Sparse `2..=10,001`: `>= 30,000 mom/s`; Populated `10,002..=30,000`: `>= 10,000 mom/s`. | **Full `2..=30k`:** **`>= 50,000 mom/s`** (`<= 20.0 µs/mom`, `>= 124.9x` Go); Sparse `>= 80,000 mom/s`; Populated `>= 35,000 mom/s`. |
+| **Tier 2b** | **Dense 10-Block/Momentum Offline Replay** (`dense_stress_archive.bin`, `2..=1,001`: `1,000` moms / `10,019` blks, `10.02` blk/mom, `0` P2P variance) | Go **`250.9 mom/s`** (`3,986.4 µs/mom`, `2,514 blk/s`) vs v1 **`712.6 mom/s`** (`1,403.3 µs/mom`, `7,140 blk/s`, `2.84x` Go) | **`>= 8,000 mom/s`** (`<= 125.0 µs/mom`, `>= 80,000 blk/s`; `>= 11.2x` v1, `>= 31.9x` Go), `0` diffs. | **`>= 25,000 mom/s`** (`<= 40.0 µs/mom`, `>= 250,000 blk/s`; `>= 99.6x` Go — Stage-4 serial VM + Ed25519 Amdahl ceiling). |
+| **Tier 3** | **Multi-Node Network Sync** (local deterministic peer-set gate + public Alphanet reported) | Local `2`-seed loopback peer-set serving `alphanet_archive.bin` + live public Alphanet historical reference (`go-zenon` `~540–600`, v1 `~1,110–1,230`, `go-zenon-v1` `~5,800 mom/s`) | **Local peer-set gate:** **`>= 10,000 mom/s`** (`<= 100 µs/mom`) sustained over full archive, `0` diffs / `0` false quarantines / `0` stalls.<br>**Public Alphanet:** reported (`0` diffs; non-gating due to WAN/peer variance; target `>= 6,000 mom/s`, `< 35–40 min`). | Local peer-set **`>= 25,000 mom/s`**; Public Alphanet **`>= 10,000 mom/s`** (`< 25 min`). |
+
+#### Per-Momentum Pipeline Latency Budget (Dense 10-Block Stress Momentum, ~180 KV Ops)
+
+| Execution Stage | `go-zenon/dev` | `zenon-rs` v1 (`b2ffbd0`) | `zenon-rs` v2 Architecture Mechanism |
+|---|---:|---:|---|
+| **Stage 2: Decode + `ComputeHash` + PoW + ~9–11 Ed25519 Sigs** | `620 µs` | `375 µs` | Dedicated `NumCPU` OS pool, `[u8; 306]`/`[u8; 176]` stack hash w/ `sha3/asm`, `u128` PoW, parallel cofactorless RFC 8032 `ed25519-dalek` `VerifyingKey::verify` (**NO `"batch"`, NEVER `verify_strict`**) + **per-thread raw-32B `VerifyingKey` LRU w/ negative entries** (RETAINED per B6: `18.06 -> 16.12 µs`, `+10.7%`, scaling across `14+` Stage-2 cores to `~10.4 µs/mom`!) |
+| **Stage 3: State Reads (`AccountStore`, `Mailbox`, `Spork`, `Cache`)** | `520 µs` | `140 µs` | 8-thread MVCC prefetcher warming 256-shard `HotStateCache` (version-matched to `commit_tx_id`) + O(1) `SporkIndex`/`TimestampIndex`/`DelegationIndex` |
+| **Stage 4 + 4b: Serial VM Execution + Off-Thread `ChangesHash`** | `210 µs` | `110 µs` | Stack `Uint<N>`/`Int<N>` (`U256`/`U512`/`U768`/`I512`), lock-free `FlatOverlay` arena, `[u8; 128]` stack keys, **Stage 4b** off-thread streaming `ChangesHash` verification (ordered verdicts) |
+| **Stage 5: Double-Buffered Async Flush (`HeightLog` + `redb`)** | `410 µs` | `195 µs` | Single FIFO flusher thread (`B_frozen` in flight alongside `B_staging`), `0`-miss in-RAM `rb_patch`, coalesced `HeightLog` + single-DB CoW `fdatasync` off Stage 4's critical path |
+| **Measured Dense 10-Block Baseline -> v2 Target** | **`3,986 µs` (`250.9 mom/s`)** | **`1,403 µs` (`712.6 mom/s`)** | **`<= 125.0 µs` pass-line (`>= 8,000 mom/s`) / `<= 40.0 µs` stretch (`>= 25,000 mom/s`)** |
 
 ---
 
 ### 1.2 Why `zenon-rs` v1 Hit a Structural Ceiling
 
-#### Quantitative Baseline of `zenon-rs` v1 (`0ebd972`)
+#### Quantitative Baseline of `zenon-rs` v1 (`b2ffbd0`)
 
 | Workspace Metric | Current `zenon-rs` v1 Value | Root Architectural Issue |
 |---|---:|---|
-| **Total Rust LOC (`crates/**/*.rs`)** | `222,087` (`140,294` prod `src/` in 310 files; `74,647` test in 81 files; `7,146` examples in 6 files) | Bloated by Go-idiom shims: 7,135-LOC custom RPC/HTTP server over `axum`, 2,400-LOC Go flag/JSON emulators, duplicated `ProtoRw` |
-| **Direct External `[workspace.dependencies]`** | **`53`** (`52` referenced; `4` 100% dead/unused) | Hybrid duplication: hand-rolled codecs, Argon2id, CLI flags, NAT, and log formatting *without* removing superseded crates |
-| **Total Packages in `Cargo.lock`** | **`473`** (`14` workspace + **`459` external**, `33` duplicate versions up to 4x) | `libp2p` (`349` crates = 76%), `reqwest`/`axum`/`tokio-tungstenite`/`tower*`/`url` (`~185` crates), `fjall` (`66` crates) |
+| **Frozen Validator Rust LOC (`scripts/loc_audit.py` + `rustfmt.toml`)** | **`85,035` non-test validator code LOC** (`103,532` prod raw [`8,277` comments, `10,220` blanks]; **`111,409` test LOC** [`36,321` inline + `46,665` mod + `28,423` integration]; `7,146` examples; **`222,087` total validator LOC**; dev-only `zenon-testkit` excluded separately: `1,170` prod code / `1,763` total) | Bloated by Go-idiom shims: 7,135-LOC custom RPC/HTTP server over `axum`, 2,400-LOC Go flag/JSON emulators, `2,280` prod LOC (+ `1,878` inline tests) `SwarmShared` glue in `zenon-p2p/src/libp2p/server.rs`, duplicated `ProtoRw`. *(Note: `-50%` code-only LOC is a reported target that NEVER justifies dropping a test, Bend proof, or check.)* |
+| **Direct External `[workspace.dependencies]`** | **`53`** (`67` total entries incl. `14` internal workspace crates; `4` external 100% dead/unused) | Hybrid duplication: hand-rolled codecs, Argon2id, CLI flags, NAT, and log formatting *without* removing superseded crates |
+| **Total Packages in `Cargo.lock`** | **`474`** (`15` workspace incl. `0`-dep `zenon-testkit` + **`459` external**, `421` unique external names, `33` duplicate crate names / `+38` extra instances up to 4x `hashbrown`) | `libp2p` (`349` crates = 76%), `reqwest`/`axum`/`tokio-tungstenite`/`tower*`/`url` (`~185` crates), `fjall` (`66` crates) |
 | **Concurrent LSM Engines per `znnd` Process** | **`5` separate `FjallDb` instances** | `nom`, `cache`, `consensus`, `nodeDB` (`<5 MiB`), `peerDB` (`<500 KiB`) — ~10 compaction threads, `448 MiB` fragmented caches |
 | **Dynamic Trait-Object Dispatches (L0–L5 `src/` only)** | **`317` `Arc<dyn ...>` + `18` `Box<dyn ...>`** | 3-to-5-layer `EnableDeleteDb -> MergedDb -> SkipDeletedDb -> SubDb -> FjallRoRaw` decorator stacks per KV lookup |
-| **Panic-as-Control-Flow Call Sites (L0–L5 `src/` only)** | **`268` `deal_with_err` + `12` `catch_unwind`** | Mechanical port of Go's `common.DealWithErr` + `Supervisor` `defer RecoverStack()` (`Backtrace::force_capture()` on unwind) |
+| **Panic-as-Control-Flow Call Sites (`docs/DEAL_WITH_ERR_LEDGER.md`)** | **`281` Rust v1 `deal_with_err` sites** (mapped to **`252` core + `41` outer = `293` Go `DealWithErr` sites**) + **`12` `catch_unwind`** | Mechanical port of Go's `common.DealWithErr` + `Supervisor` `defer RecoverStack()` (`Backtrace::force_capture()` on unwind) |
 | **Synchronous Lock Nesting Depth** | **6 levels under `chain.insert`** (`21` `parking_lot` locks in L0–L5) | Mutex-gated snapshot reads (`LdbManager::changes`), re-entrant `MomentumPool -> EventHub -> AccountPool -> ChainCache` callbacks |
 
 #### Tier-1 Fixes vs. Preserved Tier-2 Bottlenecks
@@ -79,27 +90,27 @@ However, live Alphanet Genesis-to-Tip benchmarks (18-core Apple Silicon, identic
 
 ## 2. Architectural Decision Record (Accepted D1–D4 Baseline)
 
-All four strategic architectural boundaries (`D1`–`D4`) have been **explicitly accepted** and lock in the single dependency, storage, networking, cryptographic, and migration baseline for `zenon-rs` v2 (**`53 -> 15` direct workspace dependencies**, **`459 -> ~56` external crates in `Cargo.lock`**, **`0` duplicate crate versions**, and **100% wire, RPC, `ChangesHash`, and Bend formal parity**):
+All four strategic architectural boundaries (`D1`–`D4`) have been **explicitly accepted** (Fable 5.2 xHigh **AGREED** with corrections `C1`–`C6`) and lock in the single dependency, storage, networking, cryptographic, and migration baseline for `zenon-rs` v2 (**`53 -> 15` direct workspace dependencies**, **`459 -> ~56` external crates in `Cargo.lock`**, **`0` duplicate crate versions**, and **100% wire, RPC, `ChangesHash`, and Bend formal parity**):
 
 | ID | Decision Domain | Status & Accepted Baseline | Non-Selected / Contingency Alternatives | Locked Dependency Impact | Consensus / Wire Impact |
 |---|---|---|---|---|---|
-| **D1** | **Mutable State DB Engine** *(paired with hand-rolled `HeightLog` + `AtomicSnapFile`)* | **ACCEPTED — Option S-B:** `redb 5.0` pure-Rust CoW B+Tree (`1` external crate, `0` `unsafe` mmap, `0` compaction threads, `~220` LOC `RedbEngine` behind `StateBackend` in `crates/zenon-store`) for the unified 5-table `state.db` | *Option S-A (Contingency):* Hand-rolled 4 KiB `CowBTree` (`0` crates, `~1,450` LOC behind `StateBackend`).<br>*Option S-C (Rejected):* Tuned `fjall 3.1.13` (`66` crates, `10x–30x` write amp, `FjallIterator` re-seek) | `fjall` (`66` crates) -> **`1` crate (`redb = "5"`)** + `0`-crate `HeightLog` & `AtomicSnapFile` | **None (`0` diffs).** Physical DB layout is node-local (`< 30 min` fresh sync); `ChangesHash` is computed purely in RAM via `FlatOverlay`. |
-| **D2** | **Post-`Libp2pSpork` P2P Transport** | **ACCEPTED — Option P2P-A:** Hand-rolled wire-exact libp2p-compatible stack (`TCP + /multistream/1.0.0 + Noise_XX_25519_ChaChaPoly_SHA256 [RFC 8439 ChaCha20-Poly1305] + /yamux/1.0.0 + /ipfs/ping/1.0.0 + /ipfs/id/1.0.0 + /znn/kad/1.0.0 + /znn/eth/1`, `~2,060` LOC, `0` extra crates) | *Option P2P-B (Contingency):* Trimmed `rust-libp2p` isolated behind `ModernBackend` in `zenon-p2p` (`~245` lockfile crates) | `libp2p` + `libp2p-stream` (`349` subtree / `251` exclusive crates) -> **`0` crates** (`Cargo.lock` drops **`459 -> ~56` external crates, `-88%`**) | **100% Wire-Identical** with `go-zenon` (`go-libp2p`) & `go-zenon-v1`; verified on Yamux `256 KiB` flow control, `go-libp2p-kad-dht` `FIND_NODE`, and 6-node `mixed-testnet-fuzzer`. |
-| **D3** | **Cryptographic Primitives Boundary** | **ACCEPTED — Option C-A:** Retain the `11` constant-time / hardware-accelerated (`ARMv8 CE` / `SHA-NI` / `AES-NI`) RustCrypto + OS CSPRNG crates (`sha3`, `sha2`, `hmac`, `ed25519-dalek`, `curve25519-dalek`, `k256`, `aes-gcm`, `aes`, `ctr`, `zeroize`, `getrandom`) + hand-roll `ripemd160`, `blake2b`, `argon2id`, `bip39`, `bech32` | *Option C-B (Rejected):* Hand-rolling scalar `Keccak-f[1600]` (`-sha3`), `Edwards` PTLC decompress, `secp256k1` verify/recover, and `BIP-340` (`~1,085` LOC, forfeits `4x–8x` hardware SHA3 intrinsics) | Locks **`11` crypto/CSPRNG direct crates** (`+ serde`, `serde_json`, `tokio`, `redb` = **`15` total direct workspace deps**) | **100% Parity.** Wrapped behind consensus-pinned `zenon-common::crypto` adapters locked down by golden vectors + `arith_abi`/`bridge_swap` Bend laws. |
-| **D4** | **Upgrade Execution Strategy** | **ACCEPTED — Option E-A (`spec/10` Bun Lesson #1):** Clean bottom-up topological migration (`Phases 0–8`, `L0 -> L9.5`) as sequential phase-gated PRs verifying migrated crate prefix `L0..Lk` + layer-local Bend suites | *Option E-B (Rejected):* Incremental in-place patching across legacy `Arc<dyn Db>` / `BigInt` traits (`~8,000+` LOC of throwaway conversion shims) | Deterministic single-trajectory eviction: **`53 -> 47 -> 48 -> 48 -> 47 -> 47 -> 45 -> 41 -> 15`** direct deps | Phases `0..6` gate `cargo check/clippy/test -p <L0..Lk>`, golden vectors, and layer-local Bend 2.0.40 `--verdict`; Phase 7 unlocks full `--workspace`. |
+| **D1** | **Mutable State DB Engine** *(paired with hand-rolled `HeightLog` + `AtomicSnapFile` + Stage-5 Flusher)* | **ACCEPTED — Option S-B:** `redb 5.0.1` pure-Rust CoW B+Tree (`1` external crate, `0` `unsafe` mmap, `0` compaction threads, `~220` LOC `RedbEngine` behind `StateBackend` in `crates/zenon-store`), gated by the **Phase 1 Tip-Scale Exit Gate (`B4 + C5`)** | *Option S-A (Contingency):* Hand-rolled 4 KiB `CowBTree` (`0` crates, `~1,450` LOC behind `StateBackend`).<br>*Option S-C (Rejected):* Tuned `fjall 3.1.13` (`66` crates, `10x–30x` write amp, `FjallIterator` re-seek) | `fjall` (`66` crates) -> **`1` crate (`redb = "5"`)** + `0`-crate `HeightLog` & `AtomicSnapFile` | **None (`0` diffs).** Physical DB layout is node-local; `ChangesHash` is computed purely in RAM via `FlatOverlay`; monotonic `commit_tx_id: u64` persisted in `NomMeta`. |
+| **D2** | **Post-`Libp2pSpork` P2P Transport** | **ACCEPTED — Option P2P-A:** Hand-rolled wire-exact libp2p-compatible stack (`TCP + /multistream/1.0.0 + Noise_XX_25519_ChaChaPoly_SHA256 [RFC 8439 + Wycheproof] + /yamux/1.0.0 + /ipfs/ping/1.0.0 + /ipfs/id/1.0.0 + /znn/kad/1.0.0 + /znn/eth/1`, `~2,060` LOC, `0` extra crates). **`rust-libp2p` is RETAINED until Phase 8** as the in-process reference for 3-way live interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`). | *Option P2P-B (Contingency):* Trimmed `rust-libp2p` isolated behind `ModernBackend` in `zenon-p2p` (`~245` lockfile crates) | `libp2p` + `libp2p-stream` (`349` subtree / `251` exclusive crates) evicted in **Phase 8** -> **`0` crates** (`Cargo.lock` drops **`459 -> ~56` external crates, `-88%`**) | **100% Wire-Identical** with `go-zenon` (`go-libp2p`) & `go-zenon-v1`; accepts both secp256k1 and Ed25519 peer identities in Noise XX; verified on Yamux `256 KiB` flow control, `go-libp2p-kad-dht` `FIND_NODE`, and 3-way interop before Phase 8 removal. |
+| **D3** | **Cryptographic Primitives Boundary** | **ACCEPTED — Option C-A:** Retain the `11` constant-time / hardware-accelerated (`ARMv8 CE` / `SHA-NI` / `AES-NI`) RustCrypto + OS CSPRNG crates (`sha3 [asm]`, `sha2`, `hmac`, `ed25519-dalek` [NO `batch`], `curve25519-dalek`, `k256`, `aes-gcm [no-default: aes,alloc]`, `aes`, `ctr`, `zeroize`, `getrandom`) + hand-roll `ripemd160`, `blake2b`, `argon2id`, `bip39`, `bech32` | *Option C-B (Rejected):* Hand-rolling scalar `Keccak-f[1600]` (`-sha3`), `Edwards` PTLC decompress, `secp256k1` verify/recover, and `BIP-340` (`~1,085` LOC, forfeits `4x–8x` hardware SHA3 intrinsics) | Locks **`11` crypto/CSPRNG direct crates** (`+ serde`, `serde_json`, `tokio [7 features]`, `redb` = **`15` total direct workspace deps**) | **100% Parity.** Wrapped behind consensus-pinned `zenon-common::crypto` adapters locked down by golden vectors + `arith_abi`/`bridge_swap` Bend laws. |
+| **D4** | **Upgrade Execution Strategy** | **ACCEPTED — Option E-A (`spec/10` Bun Lesson #1):** Commit 0 foundation ledgers & tooling + clean bottom-up topological migration (`Phases 0–8`, `L0 -> L9.5`) on `refactor/v2-architecture` with prefix-gated CI (`PHASE_CRATES`) & per-commit Fable 5.2 xHigh sign-off | *Option E-B (Rejected):* Incremental in-place patching across legacy `Arc<dyn Db>` / `BigInt` traits (`~8,000+` LOC of throwaway conversion shims) | Deterministic single-trajectory eviction: **`53 -> 47 (P0) -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 43 (P6) -> 17 (P7) -> 15 (P8)`** direct deps | Phases `0..6` gate `cargo check/clippy/test -p <L0..Lk>`, golden vectors, and Bend proofs/mutants; Phase 5 gates headless replay (`L0–L6.5`); Phase 7 unlocks full `--workspace`; Phase 8 performs atomic `bend_faults.rs` overlay + `rust-libp2p` eviction. |
 
 ### Architectural Rationale & Historical Notes on Accepted Baseline (`D1`–`D4`)
 
-1. **`D1 = S-B` (`redb 5.0` CoW B+Tree + `HeightLog` + `AtomicSnapFile`):**
-   - **85%+ of on-disk bytes** (`0x66` forward patches, `0x77` rollback patches, `0x02` `MomentumProto` commits) move out of the B-tree into our ~350-LOC hand-rolled **`HeightLog`** (`1.0x` write amplification, zero compaction), and `nodeDB`/`peerDB` move into ~120-LOC **`AtomicSnapFile`**. Only the `~200–600 MiB` mutable KV state lives in the unified 5-table `state.db` CoW B+Tree.
-   - `redb 5.0.1` brings **only 1 normal transitive dependency** (`libc` on Unix / `windows-sys` on Windows — already pulled by `std`/`tokio`), `0` proc-macros, `0` `unsafe` `mmap` hazards, `0` background compaction threads, native `DoubleEndedIterator`, and battle-tested dual-slot `fdatasync` crash safety — slashing storage crates from `66` (`fjall`) to `1` (`redb`). Because `RedbEngine` sits strictly behind `zenon_store::engine::StateBackend`, *Option S-A* (`CowBTree`, summarized in §4.3.3) remains a clean module-local zero-crate contingency if ever needed without branching workspace counts.
-2. **`D2 = P2P-A` (Wire-Exact Hand-Rolled Stack & Rust L1 Industry Precedent):**
-   - **Industry Precedent:** Modern production Rust L1 clients have systematically moved away from monolithic `rust-libp2p` for focused wire stacks — notably **Polkadot/Parity (`litep2p`)** replacing `rust-libp2p` in the Polkadot SDK, **Paradigm's Reth** owning its DevP2P/RLPx/discv4 stack directly, and **Commonware** building minimal zero-bloat P2P primitives.
-   - **Why Zenon Fits Purpose-Built P2P:** `libp2p 0.54` + `libp2p-stream` accounts for **`349` of `459` external crates (`76.0%` of `Cargo.lock`)** and `4,158` LOC of `SwarmShared` adapter glue (`zenon-p2p/src/libp2p/server.rs`), yet Zenon uses **zero** Gossipsub, QUIC, Relay, AutoNAT, WebRTC, or Bitswap — only stream-oriented `/znn/eth/1` and `/znn/kad/1.0.0` (`FIND_NODE`) plus `/ipfs/id/1.0.0` and `/ipfs/ping/1.0.0` over `TCP + /multistream/1.0.0 + Noise_XX_25519_ChaChaPoly_SHA256 + /yamux/1.0.0`. Implementing those exact 6 wire protocols in `~2,060` LOC (reusing `curve25519-dalek` X25519 + `k256` + `sha2` + ~160-LOC RFC 8439 `ChaCha20-Poly1305`, `0` extra crates) collapses `Cargo.lock` to **`~56` external crates total**, paired with dedicated Phase 6 verification on **Yamux `256 KiB` window flow control** and **`go-libp2p-kad-dht` `FIND_NODE` interop**.
+1. **`D1 = S-B` (`redb 5.0.1` CoW B+Tree + `HeightLog` + `AtomicSnapFile` + Phase 1 Tip-Scale Exit Gate):**
+   - **Measured Mainnet Census (`h = 14,506,513`, `docs/BASELINE_MANIFEST.md` §3: `85,563,762` total keys, `20.89 GiB` uncompressed):** Sequential height-indexed logs (`0x66`: `14.51M` keys / `9.58 GiB` [`45.85%`], `0x77`: `14.51M` keys / `3.92 GiB` [`18.75%`], and `0x02`: `14.51M` keys / `3.37 GiB`) represent **`80.7%` of all DB bytes** and move cleanly out of the B-tree into our ~350-LOC hand-rolled **`HeightLog`** (`1.0x` write amplification, zero compaction), while `nodeDB`/`peerDB` move into ~120-LOC **`AtomicSnapFile`**. Meanwhile, hot mutable account state (`22,319` accounts) is only **`86,764` keys (`5.04 MiB`)**, whereas write-once random-hash indexes (`0x01`, `0x05`, `0x09`, `0x03||0x01`, `0x03||0x06`, `0x04||0x04`, `0x04||0x06`) account for **`28,136,765` keys (`49.75%` of ALL frontier keys, `1.53 GiB`)**! The **Phase 1 Tip-Scale Exit Gate (§4.3.3)** empirically replays `kv_trace_alphanet.bin` against a tip-scale preloaded `zenon-store` at batch sizes `256` / `1024` / `4096` (bounded by `64 MiB`) to decide whether immutable hash indexes and/or `0x03||0x02` account block bodies (`1.45 GiB`) move out of `redb` and lock cache/batch sizes from measured data.
+   - `redb 5.0.1` (`edition = "2024"`, MSRV `1.90`) brings **only 1 normal transitive dependency** (`libc ^0.2.174` on Unix/WASI, `0` on Windows), `0` proc-macros, `0` `unsafe` `mmap` hazards, `0` background compaction threads, native `DoubleEndedIterator` (`ReadOnlyTable::range_owned()`), and dual-slot `fdatasync` crash safety. Because `RedbEngine` sits strictly behind `zenon_store::engine::StateBackend`, *Option S-A* (`CowBTree`, §4.3.3) remains a module-local zero-crate contingency without branching workspace counts.
+2. **`D2 = P2P-A` (Wire-Exact Hand-Rolled Stack + Retained `rust-libp2p` Interop Harness Until Phase 8):**
+   - **Industry Precedent:** Modern production Rust L1 clients have systematically moved away from monolithic `rust-libp2p` for focused wire stacks — notably **Polkadot/Parity (`litep2p`)**, **Paradigm's Reth**, and **Commonware**.
+   - **Why Zenon Fits Purpose-Built P2P:** `libp2p 0.54` + `libp2p-stream` accounts for **`349` of `459` external crates (`76.0%` of `Cargo.lock`)** and `2,280` prod LOC (`+ 1,878` inline tests) of `SwarmShared` adapter glue (`zenon-p2p/src/libp2p/server.rs`), yet Zenon uses **zero** Gossipsub, QUIC, Relay, AutoNAT, WebRTC, or Bitswap — only stream-oriented `/znn/eth/1` and `/znn/kad/1.0.0` (`FIND_NODE`) plus `/ipfs/id/1.0.0` and `/ipfs/ping/1.0.0` over `TCP + /multistream/1.0.0 + Noise_XX_25519_ChaChaPoly_SHA256 + /yamux/1.0.0`. Because `Libp2pSpork` is not yet active on mainnet, `rust-libp2p` is **kept in-tree through Phase 7** so Phase 6–8 can run live 3-way interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`) across both secp256k1 and Ed25519 peer identities before evicting `libp2p`/`libp2p-stream` in Phase 8.
 3. **`D3 = C-A` (Hardware-Accelerated Constant-Time RustCrypto Core):**
-   - Unlike Go (`crypto/ed25519`, `crypto/sha256`, `crypto/aes` in stdlib), Rust's `std` ships zero cryptographic primitives. Retaining the `11` minimal RustCrypto + OS CSPRNG crates preserves constant-time secret-key execution (`Ed25519` Pillar signing, `secp256k1` RLPx/Noise identity, `AES-256-GCM` wallet encryption) and `4x–8x` `ARMv8 CE` / `SHA-NI` / `AES-NI` hardware intrinsics, while hand-rolling `ripemd160`, `blake2b`, `argon2id`, `bip39`, `bech32`, `U256`/`I512`, `protowire`, `RLP`, `hex`, and Go `base64` eliminates every consensus-quirk crate.
-4. **`D4 = E-A` (Bottom-Up Topological Migration Without Adapter Shims):**
-   - Upgrading strictly bottom-up (`L0 -> L9.5` across Phases `0–8`) avoids ~8,000+ LOC of throwaway `BigInt <-> U256` and `Arc<dyn Db> <-> FlatOverlay` shims, verifies each migrated prefix `L0..Lk` with golden vectors and layer-local Bend suites, and evicts each dependency in the exact phase its final consumer crate migrates.
+   - Unlike Go (`crypto/ed25519`, `crypto/sha256`, `crypto/aes` in stdlib), Rust's `std` ships zero cryptographic primitives. Retaining the `11` minimal RustCrypto + OS CSPRNG crates preserves constant-time secret-key execution (`Ed25519` Pillar signing, `secp256k1` RLPx/Noise identity, `AES-256-GCM` wallet encryption) and `ARMv8 CE` / `SHA-NI` / `AES-NI` / `sha3` `asm` hardware acceleration, while hand-rolling `ripemd160`, `blake2b`, `argon2id`, `bip39`, `bech32`, `Uint<N>`/`Int<N>`/`WireInt`, `protowire`, `RLP` (`zenon-common::rlp`), `hex`, and Go `base64` eliminates every consensus-quirk crate.
+4. **`D4 = E-A` (Commit 0 Ledgers + Bottom-Up Topological Migration Without Adapter Shims):**
+   - Landing all five Commit-0 ledgers, `crates/zenon-testkit`, `scripts/{loc_audit,check_dag,mutate_check}.py`, `rustfmt.toml`, and `refactor/**` CI before Phase 0 establishes a falsifiable baseline. Upgrading strictly bottom-up (`L0 -> L9.5` across Phases `0–8`) avoids ~8,000+ LOC of throwaway shims, gates each phase on prefix `L0..Lk` + Fable 5.2 xHigh adversarial review, and validates end-to-end execution early at Phase 5's headless replay harness (`L0–L6.5`).
 
 ---
 
@@ -129,26 +140,26 @@ Audit of `crates/*/src` revealed that `zenon-rs` v1 **already wrote custom Go-ex
 
 #### 3. Zero-Allocation Hot Paths (`0 allocs/op`) & Lockfile Collapse
 
-Replacing heap-allocated `num_bigint::BigInt` (`Vec<u32>`), `SubDb` prefix `Vec<u8>` joins, `BTreeMap` overlays, and boxed futures/iterators with stack-value `[u64; 4]` `U256`, `[u8; 306]`/`[u8; 176]` hash buffers, `[u8; 128]` key buffers, and contiguous-arena `FlatOverlay` eliminates **tens of thousands of allocator calls per momentum** while collapsing `Cargo.lock` from **473 packages (`459` external, `33` duplicates)** to **`~71` total packages (`~56` external + `15` workspace, `0` duplicates, `-88%` external crates)** under the accepted `D1=S-B + D2=P2P-A + D3=C-A` baseline.
+Replacing heap-allocated `num_bigint::BigInt` (`Vec<u32>`), `SubDb` prefix `Vec<u8>` joins, `BTreeMap` overlays, and boxed futures/iterators with stack-value `[u64; 4]` `U256`, `[u8; 306]`/`[u8; 176]` hash buffers, `[u8; 128]` key buffers, and contiguous-arena `FlatOverlay` eliminates **tens of thousands of allocator calls per momentum** while collapsing `Cargo.lock` from **474 packages (`15` workspace incl. `0`-dep `zenon-testkit` + `459` external, `33` duplicate names)** to **`~72` total packages (`~56` external + `16` workspace, `0` duplicates, `-88%` external crates)** under the accepted `D1=S-B + D2=P2P-A + D3=C-A` baseline.
 
 ---
 
 ### 3.2 Complete 53-Crate Master Audit & Disposition Table
 
-Every one of the **53 external entries** in `/Users/user/Github/zenon-rs/Cargo.toml` (`lines 44–100`) is accounted for below:
+Every one of the **53 external entries** in `Cargo.toml` (`lines 44–100`) is accounted for below:
 
 | # | Workspace Crate & Current Spec (`Cargo.toml`) | Lockfile Subtree / Excl | Current Usage in `zenon-rs` v1 | Disposition | Concrete v2 Replacement & Target Module (`LOC`) |
 |---:|---|---:|---|---|---|
-| 1 | `sha3 = "0.10"` | `40` / `~2` | `Sha3_256` (`0x06`) & `Keccak256` (`0x01`) across all hashing & RLPx MACs | **Retain (`D3=C-A`)** | Retain hardware-accelerated `sha3` (`ARMv8 SHA3` / assembly) behind `zenon_common::crypto` value-cloning MAC/hash wrappers |
+| 1 | `sha3 = "0.10"` | `40` / `~2` | `Sha3_256` (`0x06`) & `Keccak256` (`0x01`) across all hashing & RLPx MACs | **Retain (`D3=C-A`, +`"asm"`)** | `sha3 = { version = "0.10", features = ["asm"] }` (verified `keccak 0.1.6` has `asm = []`, `build = false`, `0` extra crates) behind `zenon_common::crypto` value-cloning MAC/hash wrappers |
 | 2 | `sha2 = "0.10"` | `39` / `~2` | `Sha256` (HTLC, Swap, RLPx KDF, BIP-39) & `Sha512` (SLIP-0010, PBKDF2) | **Retain** | Retain hardware-accelerated `sha2` (SHA-NI / ARMv8 CE) in `zenon-common`, `zenon-wallet`, `zenon-p2p` |
 | 3 | `hmac = "0.12"` | `38` / `1` | `Hmac<Sha256>` (RLPx ECIES) & `Hmac<Sha512>` (SLIP-0010, BIP-39 PBKDF2) | **Retain** | Retain `hmac` (shares `digest` core with `sha2`/`sha3`, `1` thin crate) |
 | 4 | `ripemd = "0.1"` | `38` / `1` | `Swap` & `Pillar.RegisterLegacy` Bitcoin `Hash160(pk)` (`zenon-common/src/crypto.rs`) | **Hand-Roll** | Pure-Rust 80-round `ripemd160` in `crates/zenon-common/src/crypto/ripemd160.rs` (`~140` LOC) |
 | 5 | `blake2 = "0.10"` | `38` / `1` | `blake2b_256`/`blake2b_512` for Argon2id `H'` (`zenon-common/src/crypto.rs`) | **Hand-Roll** | Pure-Rust RFC 7693 12-round `blake2b` in `crates/zenon-common/src/crypto/blake2b.rs` (`~100` LOC) |
-| 6 | `ed25519-dalek = { version = "2", features = ["rand_core"] }` | `54` / `~6` | Block/Momentum signing & RFC 8032 cofactorless `verify`, PTLC witness | **Retain** *(drop `"rand_core"` feature)* | Construct `SigningKey::from_bytes(&seed)` via `getrandom`; keep constant-time signing & batch/parallel verify |
+| 6 | `ed25519-dalek = { version = "2", features = ["rand_core"] }` | `54` / `~6` | Block/Momentum signing & RFC 8032 cofactorless `verify`, PTLC witness | **Retain** *(drop `"rand_core"`; **NO `"batch"`**)* | Construct `SigningKey::from_bytes(&seed)` via `getrandom`; **STRIKE `"batch"` / `batch_invert`** (consensus-unsound for cofactorless RFC 8032); strictly cofactorless `VerifyingKey::verify` (NEVER `verify_strict`) + **RETAIN per-thread raw-32B `VerifyingKey` LRU w/ negative entries** (per B6: unbiased `docs/BASELINE_MANIFEST.md` measured `18.06 µs` cold vs `16.12 µs` cached = **`+10.7%` > 5%**) |
 | 7 | `curve25519-dalek = "4"` | `43` / `0` | PTLC `CompressedEdwardsY::decompress()` + `mul_by_cofactor()` (+ P2P-A Noise X25519) | **Retain** | Shared `ed25519-dalek` base; also provides Montgomery X25519 ECDH for P2P-A Noise XX (`0` extra crates!) |
 | 8 | `k256 = { version = "0.13", features = ["ecdsa", "schnorr", "ecdh", "arithmetic"] }` | `56` / `~14` | Bridge/Swap high-S ECDSA recover, BIP-340 `verify_raw`, PTLC scalar mult, RLPx/Noise secp256k1 | **Retain** | Constant-time pure-Rust `secp256k1` wrapped behind strict high-S / `verify_raw` adapters in `zenon_common::crypto` |
 | 9 | `argon2 = "0.5"` | `42` / `4` | Duplicate KDF in `zenon-wallet/src/password.rs:45-57` (fails on `<8B` salts!) | **Eliminate (0 new LOC!)** | Delete crate; promote existing `derive_argon2id_rfc9106` (`password.rs:62-431`) to sole Argon2id implementation |
-| 10 | `aes-gcm = "0.10"` | `45` / `~6` | Wallet `KeyFile` `aes-256-gcm` (`aad = b"zenon"`, 12B nonce) | **Retain** | Constant-time AES-NI / ARMv8 PMULL authenticated encryption for wallet keys |
+| 10 | `aes-gcm = "0.10"` | `45` / `~6` | Wallet `KeyFile` `aes-256-gcm` (`aad = b"zenon"`, 12B nonce) | **Retain (`default-features = false`)** | `aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }` (eliminates duplicate `getrandom 0.2`!) |
 | 11 | `aes = "0.8"` | `37` / `0` | RLPx `AES-128-CTR` / `AES-256-CTR` frame & ECIES cipher | **Retain** | Already transitive dependency of `aes-gcm` (`0` extra crates) |
 | 12 | `ctr = "0.9"` | `36` / `1` | RLPx `Ctr128BE` stream cipher mode (`zenon-p2p/src/legacy/rlpx.rs`) | **Retain** | Thin generic CTR mode over `aes::cipher` (`1` tiny crate, `0` allocs) |
 | 13 | `bip39 = { version = "2", features = ["zeroize"] }` | `16` / `4` | Mnemonic <-> entropy & seed in `zenon-wallet/src/keystore.rs` | **Hand-Roll** | Static `include_str!` 2048-word table + SHA-256 checksum + 25-LOC `PBKDF2-HMAC-SHA512` (`ZeroizeOnDrop`, `~115` LOC) |
@@ -158,24 +169,24 @@ Every one of the **53 external entries** in `/Users/user/Github/zenon-rs/Cargo.t
 | 17 | `hex = "0.4"` | `1` / `1` | Hex encode/decode across `Hash`, RPC, CLI, tests | **Hand-Roll** | Const 256-byte LUT `encode_hex`/`decode_hex` into stack arrays or `String` (`zenon-common/src/encoding/hex.rs`, `~45` LOC) |
 | 18 | `base64 = "0.22"` | `1` / `1` (x2 in lock!) | Bridge/Swap pubkeys & sigs, `AccountBlock.data`, RPC byte fields | **Hand-Roll** | Go `StdEncoding`-exact `\r\n`-stripping + permissive-trailing-bit codec (`zenon-common/src/encoding/base64.rs`, `~110` LOC) |
 | 19 | `regex = "1"` | `5` / `5` | 7 trivial ASCII validation patterns across `abi`, `wallet`, `vm` (pillars, token, accelerator) | **Hand-Roll** | Pure-ASCII `const`/slice byte validators in `zenon-common/src/ascii.rs` & `zenon-abi` (`~90` LOC, `0` allocs) |
-| 20 | `alloy-rlp = { version = "0.3", features = ["derive"] }` | `8` / `4` | Header helpers in `zenon-nom/src/rlp.rs` (already manual!) & `zenon-p2p` frames | **Hand-Roll** | Canonical RLP header/scalar/iterative codec in `zenon-abi/src/rlp.rs` (or `zenon-common::rlp`, `~180` LOC) |
-| 21 | `num-bigint = { version = "0.4", features = ["serde"] }` | `11` / `~4` | Heap `BigInt` across 129 files (`Amount`, balances, weights, rewards, PoW, DP) | **Hand-Roll** | Stack `Copy` `U256([u64; 4])` + `U512([u64; 8])` + `I512` + `WireUint` (`zenon-common/src/math/uint256.rs`, `~450` LOC) |
-| 22 | `num-traits = "0.2"` | `2` / `1` | `Zero`/`One`/`ToPrimitive` traits for `BigInt` | **Eliminate** | Inherent `const ZERO`, `const ONE`, `is_zero()`, `low_u64()` methods on `U256`/`U512`/`I512` (`0` LOC) |
-| 23 | `num-integer = "0.1"` | `3` / `1` | `Integer::div_floor` for `dp::next_resource_price` | **Eliminate** | Explicit `I512::floor_div` (`Div` toward $-\infty$) vs `I512::trunc_div` (`Quo` toward `0`) (`0` extra LOC) |
+| 20 | `alloy-rlp = { version = "0.3", features = ["derive"] }` | `8` / `4` | Header helpers in `zenon-nom/src/rlp.rs` (already manual!) & `zenon-p2p` frames | **Hand-Roll (`L0`)** | Canonical RLP header/scalar/iterative codec in **`zenon-common::rlp`** (`L0`, `~180` LOC) — removes `zenon-p2p -> zenon-abi` DAG edge! |
+| 21 | `num-bigint = { version = "0.4", features = ["serde"] }` | `11` / `~4` | Heap `BigInt` across 129 files (`Amount`, balances, weights, rewards, PoW, DP) | **Hand-Roll** | Const-generic stack `Copy` `Uint<const N: usize>` + `Int<const N: usize>` (`U256`/`U512`/`U768`/`I512`) + `WireInt` (`zenon-common/src/math/uint.rs`, `~500` LOC; `docs/NUMERIC_BOUNDS.md`) |
+| 22 | `num-traits = "0.2"` | `2` / `1` | `Zero`/`One`/`ToPrimitive` traits for `BigInt` | **Eliminate** | Inherent `const ZERO`, `const ONE`, `is_zero()`, `low_u64()` methods on `Uint<N>`/`Int<N>` (`0` LOC) |
+| 23 | `num-integer = "0.1"` | `3` / `1` | `Integer::div_floor` for `dp::next_resource_price` | **Eliminate** | Explicit `Int<N>::floor_div` (`Div` toward $-\infty$) vs `Int<N>::trunc_div` (`Quo` toward `0`) (`0` extra LOC) |
 | 24 | `prost = "0.13"` | `10` / `4` (x2 in lock!) | Wire varint/tag helpers (`zenon-nom/src/proto.rs` is already hand-rolled!) + 8 tiny structs | **Hand-Roll** | `protowire` LEB128 + wire-type `0`/`1`/`2`/`3`/`4`/`5` (`fixed32`) codec (`zenon-common/src/protowire.rs`, `~180` LOC) |
 | 25 | `prost-build = "0.13"` | `0` (orphaned) | **0 crates reference `prost-build`!** | **Eliminate (0 LOC)** | Delete orphaned entry from root `Cargo.toml` immediately |
 | 26 | `bytes = "1"` | `1` / `0` | Buffer views in `prost`/`axum`/`tokio` | **Eliminate Direct** | Use `&[u8]` / `Box<[u8]>` / `Arc<[u8]>` directly across workspace crates (`tokio` keeps internal dep if needed) |
 | 27 | `serde = { version = "1", features = ["derive"] }` | `5` / `~3` | Typed JSON serialization across 78 RPC schemas, `config.json`, golden vector tests | **Retain** | Zero-cost static visitor codegen for 78 RPC DTOs and golden-vector test suites |
 | 28 | `serde_json = "1"` | `6` / `~4` | JSON-RPC payloads, `KeyFile`, `genesis.json`, `testdata/vectors/*.json` | **Retain** | Fast battle-tested JSON serializer paired with our Go-exact iterative `nom` / `config` pre-validators |
-| 29 | `fjall = "3"` | **`66` / `20+`** | 5 LSM instances (`nom`, `cache`, `consensus`, `nodeDB`, `peerDB`) | **Replace w/ `redb` (`D1=S-B`)** | Replace all 5 `FjallDb` instances with `crates/zenon-store`: `HeightLog` (`~350` LOC, `0` crates) + `AtomicSnapFile` (`~120` LOC, `0` crates) + `redb = "5"` (`1` crate) unified 5-table `state.db` |
-| 30 | `tokio = { version = "1", features = ["full"] }` | `24` -> **`9`** | Async I/O in `p2p`, `protocol`, `pillar`, `node`, `app` | **Trim & Isolate** | Trim to `features = ["rt-multi-thread", "net", "time", "sync", "signal"]` (`9` crates total; drops `tokio-macros`, `parking_lot`, `fs`, `process`); evict from `L0`–`L6` |
+| 29 | `fjall = "3"` | **`66` / `20+`** | 5 LSM instances (`nom`, `cache`, `consensus`, `nodeDB`, `peerDB`) | **Replace w/ `redb` (`D1=S-B`)** | Replace all 5 `FjallDb` instances with `crates/zenon-store`: `HeightLog` (`~350` LOC, `0` crates) + `AtomicSnapFile` (`~120` LOC, `0` crates) + `redb = "5"` (`1` crate) unified 5-table `state.db` (gated by Phase 1 tip-scale exit gate) |
+| 30 | `tokio = { version = "1", features = ["full"] }` | `24` -> **`11`** | Async I/O in `p2p`, `protocol`, `pillar`, `node`, `app` | **Trim & Isolate** | Trim prod features to `["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"]` (+ `"test-util"` in `[dev-dependencies]` only); evict from `L0`–`L6` |
 | 31 | `tokio-util = { version = "0.7", features = ["rt", "codec"] }` | `34` / `~3` | Only `CancellationToken` (45 files) & `Framed` | **Hand-Roll** | `CancellationToken` over `Arc<(AtomicBool, tokio::sync::Notify)>` (`zenon-common/src/cancel.rs`, `~60` LOC) |
 | 32 | `futures = "0.3"` | `16` / `~6` | `BoxFuture`, `futures::select!`, stream combinators | **Eliminate** | Native `tokio::select!`, RPITIT / concrete `TransportStream` enum, `std::future::Future` (`0` external crates) |
 | 33 | `parking_lot = "0.12"` | `10` / `~6` | Sync `Mutex`/`RwLock`/`Condvar` across 93 files | **Hand-Roll Wrapper** | Poison-proof `std::sync::{Mutex, RwLock, Condvar}` newtypes (`zenon-common/src/sync.rs`, `~65` LOC; futex-backed in Rust 1.90!) |
-| 34 | `arc-swap = "1"` | `2` / `2` | `SwitcherServer` active backend & `FrontierView` pointer | **Hand-Roll** | `AtomicView<T>` + 2-phase QSBR deferred retirement (`zenon-common/src/atomic_view.rs`, `~90` LOC) |
-| 35 | `lru = "0.12"` | `5` / `1` | Small bounded caches in `common`, `chain`, `consensus`, `protocol` | **Hand-Roll** | Contiguous slab-indexed `LruMap<K, V>` (`zenon-common/src/lru.rs`, `~100` LOC, `0` per-insert node allocs) |
-| 36 | `libp2p = { version = "0.54", ... }` | **`349` / `251`** | Post-`Libp2pSpork` transport in `zenon-p2p/src/libp2p/` | **Eliminate via `P2P-A` (`D2`)** | Hand-roll wire-exact `Multistream 1.0 + Noise XX [RFC 8439 ChaCha20-Poly1305] + Yamux + Identify/Ping + /znn/kad/1.0.0 + /znn/eth/1` in `crates/zenon-p2p/src/modern/` (`~2,060` LOC, `-251` lockfile crates) |
-| 37 | `libp2p-stream = "0.2.0-alpha"` | *(in #36)* | Raw `/znn/eth/1` stream opening on `libp2p` | **Eliminate via `P2P-A` (`D2`)** | Deleted under `D2 = P2P-A` — `/znn/eth/1` opens native Yamux streams directly (`0` adapter crates) |
+| 34 | `arc-swap = "1"` | `2` / `2` | `SwitcherServer` active backend & `FrontierView` pointer | **Hand-Roll (0 `unsafe`)** | Zero-`unsafe` 16-slot cache-line-padded `RwLock<Arc<T>>` (`zenon-common/src/atomic_view.rs`, `~70` LOC — replaces hand-rolled QSBR!) |
+| 35 | `lru = "0.12"` | `5` / `1` | Small bounded caches in `common`, `chain`, `consensus`, `protocol` | **Hand-Roll** | Contiguous slab-indexed `LruMap<K, V>` (`zenon-common/src/lru.rs`, `~100` LOC, `0` per-insert node allocs; `RandomState` for peer-keyed maps!) |
+| 36 | `libp2p = { version = "0.54", ... }` | **`349` / `251`** | Post-`Libp2pSpork` transport in `zenon-p2p/src/libp2p/` | **Evict in Phase 8 (`P2P-A`)** | Hand-roll `P2P-A` in `crates/zenon-p2p/src/modern/` (`~2,060` LOC) in Phase 6; **retain `rust-libp2p` until Phase 8** as in-process 3-way live interop reference (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`), then evict (`-251` lockfile crates) |
+| 37 | `libp2p-stream = "0.2.0-alpha"` | *(in #36)* | Raw `/znn/eth/1` stream opening on `libp2p` | **Evict in Phase 8 (`P2P-A`)** | Evicted alongside `libp2p` in Phase 8 after 3-way live interop sign-off |
 | 38 | `socket2 = { version = "0.5", features = ["all"] }` | `12` / `1` (dup `0.5` vs `0.6`!) | UDP/TCP `SO_REUSEADDR` / buffer sizing in `zenon-p2p` | **Eliminate Direct** | `25`-LOC `libc::setsockopt` (`ws2_32` on Windows) helper in `zenon-p2p/src/net_opts.rs` (eliminates `socket2` 0.5/0.6 duplicate!) |
 | 39 | `axum = { version = "0.8", features = ["ws"] }` | `108` / `~25` | HTTP `35997` & WS `35998` wrapper in `zenon-node/src/node/rpcstack.rs` | **Hand-Roll** | Minimal HTTP/1.1 + RFC 6455 WS server over `tokio::net::TcpListener` (`zenon-node/src/rpc/transport.rs`, `~650` LOC) |
 | 40 | `tower = "0.5"` | `44` / `0` | **0 `.rs` imports anywhere in workspace!** | **Eliminate (0 LOC)** | Delete dead dependency from `Cargo.toml` immediately |
@@ -185,33 +196,34 @@ Every one of the **53 external entries** in `/Users/user/Github/zenon-rs/Cargo.t
 | 44 | `clap = { version = "4", features = ["derive", "env"] }` | `21` / `14` | **100% dead code** in `zenon-app/src/action_{license,version}.rs` (`goflag.rs` parses CLI!) | **Eliminate (0 LOC)** | Delete 2 unused functions & remove `clap` from `Cargo.toml` |
 | 45 | `thiserror = "2"` | `6` / `2` (x2 in lock!) | `#[derive(Error)]` in 22 files | **Hand-Roll Macro** | Declarative `define_error!` macro in `zenon-common/src/errors.rs` (`~40` LOC; `0` proc-macros, drops `thiserror-impl`/`syn`) |
 | 46 | `anyhow = "1"` | `1` / `1` | Generic `Result` in 11 files in `zenon-app` | **Eliminate** | Typed `AppError` enum in `zenon-app` (`0` external crates) |
-| 47 | `tracing = "0.1"` | `10` / `2` | Log macros (`logs.rs` already implements custom `log15` formatting!) | **Hand-Roll** | Lock-free `4,096`-slot `RingLogger` + `zinfo!`/`zwarn!`/`zerror!` macros (`zenon-common/src/logs.rs`, `~220` LOC) |
-| 48 | `tracing-subscriber = { version = "0.3", ... }` | `26` / `6` | Global subscriber + brittle `MockTracingSubscriber` string-scraping in `MockZenon` | **Eliminate** | Replaced by `RingLogger` per-instance `LogSink` + typed `ExecutionReceipt` in `MockNode` |
+| 47 | `tracing = "0.1"` | `10` / `2` | Log macros (`logs.rs` already implements custom `log15` formatting!) | **Hand-Roll (0 `unsafe`)** | Bounded `std::sync::mpsc::sync_channel(4096)` `ChannelLogger` + `zinfo!`/`zwarn!`/`zerror!` macros (`zenon-common/src/logs.rs`, `~200` LOC) |
+| 48 | `tracing-subscriber = { version = "0.3", ... }` | `26` / `6` | Global subscriber + brittle `MockTracingSubscriber` string-scraping in `MockZenon` | **Eliminate** | Replaced by `ChannelLogger` per-instance `LogSink` + typed `ExecutionReceipt` in `MockNode` |
 | 49 | `fs2 = "0.4"` | `5` / `1` | DataDir `.lock` / `ZENON.LOCK` exclusive file locking (3 files) | **Eliminate (Stdlib!)** | Rust 1.90 stdlib `std::fs::File::try_lock()` (`zenon-common/src/fs_lock.rs`, `~15` LOC, `0` crates!) |
 | 50 | `flate2 = "1"` | `7` / `3` | Optional HTTP `Accept-Encoding: gzip` on JSON-RPC responses (`rpcstack.rs`) | **Hand-Roll** | ~240-LOC RFC 1952 gzip + RFC 1951 fixed-Huffman LZ77 compressor in `zenon-node/src/rpc/gzip.rs` (`0` crates) |
 | 51 | `sysinfo = "0.33"` | `32` / `10` | Single RPC endpoint `stats.osInfo` (`rpc/api/stats.rs`) | **Hand-Roll** | ~120-LOC `uname`/`sysctl` (macOS), `/proc/meminfo` (Linux), `GlobalMemoryStatusEx` (Windows) in `zenon-node/src/os_info.rs` |
 | 52 | `url = "2"` | `36` / `~14` | Only **3 `Url::parse` calls** in `rpc/server/{client,http,websocket}.rs` | **Hand-Roll** | ~50-LOC `http://` & `ws://` host/port/path parser (eliminates `idna` + ICU Unicode tables!) |
 | 53 | `tempfile = "3"` | `35` / `~5` | Leaked into prod `[dependencies]` of `zenon-wallet` (`keyfile.rs`) & `fjall` | **Evict from Prod** | `KeyFile` already writes `.keyfile-<rand>.tmp` in `wallet_dir`; replace test tempdir with 40-LOC RAII `ScratchDir` (`0` crates) |
 
-#### Locked Target `[workspace.dependencies]` Manifest (`15` Direct Crates)
+#### Locked Target `[workspace.dependencies]` Manifest (`15` Direct Crates After Phase 8)
 
 ```toml
 # Locked zenon-rs v2 [workspace.dependencies] manifest (Accepted D1=S-B + D2=P2P-A + D3=C-A):
 # 15 direct external crates -> ~56 external crates in Cargo.lock (0 duplicate versions, -88% vs v1's 459!)
-sha3 = "0.10"
+# (Plus zero-dep dev-only `zenon-testkit` in crates/zenon-testkit; `libp2p`+`libp2p-stream` held until Phase 8.)
+sha3 = { version = "0.10", features = ["asm"] } # Verified keccak 0.1.6 asm=[], build=false, 0 extra crates
 sha2 = "0.10"
 hmac = "0.12"
-ed25519-dalek = "2" # Defaults to ["fast", "std", "zeroize"] without "rand_core"
+ed25519-dalek = "2" # Defaults to ["fast", "std", "zeroize"]; NO "rand_core", NO "batch"!
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 k256 = { version = "0.13", default-features = false, features = ["std", "precomputed-tables", "ecdsa", "schnorr", "ecdh", "arithmetic"] }
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] } # Eliminates dup getrandom 0.2
 aes = "0.8"
 ctr = "0.9"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] } # "test-util" dev-deps only!
 redb = "5"
 ```
 
@@ -219,50 +231,55 @@ redb = "5"
 
 ### 3.3 Exact Engineering Specifications for Every Hand-Rolled Primitive
 
-#### 3.3.1 Fixed-Width Stack Consensus Arithmetic: `U256`, `U512`, `I512` & `WireUint` (`crates/zenon-common/src/math/uint256.rs`, `~450` LOC)
+#### 3.3.1 Fixed-Width Stack Consensus Arithmetic: `Uint<N>`, `Int<N>` & `WireInt` (`crates/zenon-common/src/math/uint.rs`, `~500` LOC — B5 & `docs/NUMERIC_BOUNDS.md`)
 
-Replaces `num-bigint`, `num-integer`, and `num-traits` across all 129 files with **zero heap allocations (`Copy`, stack-resident)**:
+Replaces `num-bigint`, `num-integer`, and `num-traits` across all 129 files with **zero heap allocations (`Copy`, stack-resident)** over a single const-generic representation backed by one shared slice-based Knuth Algorithm D `div_rem` kernel (stable Rust compatible via explicit output-width signatures + `const` asserts; every callsite bit-width is mechanically proven in [`docs/NUMERIC_BOUNDS.md`](NUMERIC_BOUNDS.md)):
 
 ```rust
-/// Unsigned 256-bit integer in little-endian u64 limbs: value = sum(limbs[i] * 2^(64*i)).
+/// Fixed-width unsigned integer in little-endian u64 limbs: value = sum(limbs[i] * 2^(64*i)).
+/// Shared slice-based Knuth Algorithm D `div_rem_slices` handles all widths with zero code duplication.
 #[repr(C)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, Hash)]
-pub struct U256(pub [u64; 4]);
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Uint<const N: usize>(pub [u64; N]);
 
-/// Unsigned 512-bit intermediate for reward settlement (amount * duration * budget) and DP math.
-#[repr(C)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, Hash)]
-pub struct U512(pub [u64; 8]);
+pub type U256 = Uint<4>;   // Canonical balances, prices, ABI uint256
+pub type U512 = Uint<8>;   // Reward / stake / bridge / swap / DP intermediates (up to 448 bits)
+pub type U768 = Uint<12>;  // Extreme Liquidity reward intermediate (liquidity.rs:1020, up to 528 bits)
 
-/// Signed 512-bit intermediate for Dynamic Plasma signed deltas and ABI two's-complement math.
-#[derive(Copy, Clone, Default, Eq, PartialEq)]
-pub struct I512 {
-    pub neg: bool, // Invariant: false when mag == U512::ZERO
-    pub mag: U512,
+/// Fixed-width signed magnitude integer for Dynamic Plasma deltas, chainPlasma, and ABI two's-complement math.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct Int<const N: usize> {
+    pub neg: bool, // Invariant: false when mag == Uint::<N>::ZERO
+    pub mag: Uint<N>,
 }
+pub type I512 = Int<8>;
 
-/// Wire-exact unsigned integer for AccountBlock.amount:
-/// inline stack U256 for 99.9999% of values (< 2^256), rare Box<[u8]> fallback ONLY for >= 2^256
-/// untrusted wire inputs so BigIntToBytes never truncates >= 2^256 (PORTING.md §2.1 & §4).
+/// Wire-exact signed/arbitrary-width integer for `AccountBlock.amount` and `GenesisConfig`:
+/// inline stack U256 + `neg: bool` for 99.9999% of inputs, rare Box<[u8]> fallback ONLY for >= 2^256
+/// untrusted wire inputs so `BigIntToBytes` never truncates >= 2^256 and verifier/RLP/genesis can
+/// reject negative (`ErrABAmountNegative`, `RlpNegativeAmount`) and > 2^256-1 values identically to Go.
 #[derive(Clone, Eq, PartialEq)]
-pub enum WireUint {
-    Inline(U256),
-    OversizedBe(Box<[u8]>), // Canonical minimal big-endian, len > 32, leading byte != 0
+pub enum WireInt {
+    Inline { neg: bool, mag: U256 },
+    OversizedBe { neg: bool, be_mag: Box<[u8]> }, // Canonical minimal big-endian, len > 32, leading byte != 0
 }
 ```
 
-**Mandatory Behavioral Contracts (`Bend arith_abi` Verified):**
-1. **Comparison (`Ord`):** Lexicographic from most-significant limb `limbs[3]` down to `limbs[0]`.
-2. **Checked & Widening Arithmetic:**
-   - `U256::checked_add`, `checked_sub`, `saturating_sub`, `widening_mul(self, rhs: U256) -> U512` (schoolbook 4x4 `u128` MAC, `0` branches).
-   - `U512::div_rem(self, divisor: U512) -> (U512, U512)`: Knuth Algorithm D over `u64` limbs using `u128` trial quotients; panics only on `divisor == 0` (callers guard `0` explicitly).
-3. **`trunc_div` (`Quo`) vs. `floor_div` (`Div`) — Explicit Named Methods (`NO` ambiguous `std::ops::Div` on `I512`!):**
+**Mandatory Behavioral Contracts (`docs/NUMERIC_BOUNDS.md` & `Bend arith_abi` Verified):**
+1. **Comparison (`Ord`):** Lexicographic from most-significant limb `limbs[N - 1]` down to `limbs[0]`.
+2. **Checked & Explicit-Width Widening Arithmetic (NO Silent Overflow!):**
+   - `Uint<N>::checked_add`, `checked_sub`, `saturating_sub`, `widening_mul_into<const M: usize, const R: usize>(self: Uint<N>, rhs: Uint<M>) -> Uint<R>` with `const { assert!(R >= N + M); }` (stable Rust compatible!).
+   - `Uint<N>::div_rem(self, divisor: Uint<N>) -> (Uint<N>, Uint<N>)`: shared slice-based Knuth Algorithm D over `u64` limbs using `u128` trial quotients; panics only on `divisor == 0` (callers guard `0` explicitly).
+   - **Hard-Error Overflow Law & Single Allowed Wrap Boundary:** Wrapping modulo `2^256` is permitted **ONLY** at `abi::pack` (`U256(n)` masking e.g. `LiquidityStakeMethod`'s 259-bit `12 * amount`, matching `go-zenon/vm/abi/numbers.go:44-46`). Any unexpected numeric-bound overflow anywhere else returns **`ExecError::VmRunPanic` / hard error (NEVER `Revert`, NEVER silent wrap)**!
+   - **`GenesisConfig` Validation (`check_genesis`):** Uses `WireInt` so `check_genesis` rejects `None`, negative values (`neg == true`), and `> 2^256 - 1` (`OversizedBe`) identically to Go.
+   - **`add_chain_plasma` (`chain/account/plasma.rs:24`):** Stored value is 32-byte unsigned (`U256`), addend is signed `i64` -> compute wide signed sum in `I512` and store the resulting magnitude (`sum.mag.to_bytes32()`), matching Go's `BigIntToBytes` magnitude encoding.
+3. **`trunc_div` (`Quo`) vs. `floor_div` (`Div`) — Explicit Named Methods (`NO` ambiguous `std::ops::Div` on `Int<N>`!):**
    - `I512::trunc_div(self, rhs: I512) -> I512` (**Go `big.Int.Quo`**, truncates toward `0`): `q_mag = self.mag / rhs.mag`, `neg = (self.neg ^ rhs.neg) && !q_mag.is_zero()`. Used in `zenon-pow`.
    - `I512::floor_div(self, rhs: I512) -> I512` (**Go `big.Int.Div` when `rhs > 0`**, Euclidean division $0 \le r < |b|$): compute `(q, r) = self.mag.div_rem(rhs.mag)`. When `self.neg && !rhs.neg && !r.is_zero()`, return `-(q + 1)`! Mandatory in `dp::next_resource_price` (`used_plasma < target_plasma`).
 4. **Byte & Limb Conversions:**
    - `U256::to_bytes32(self) -> [u8; 32]`: Big-endian 32-byte left-padded (`0 -> [0u8; 32]`), matching `common.BigIntToBytes` for all canonical state balances (`[0x08]`, `[0x03]||zts`, `[0x05]` plasma) and `AccountBlockProto.amount`.
    - `U256::to_minimal_be<'a>(&self, scratch: &'a mut [u8; 32]) -> &'a [u8]`: Writes big-endian bytes and strips leading `0x00`s (`0 -> &[]`), matching `big.Int.Bytes()` for `ConsensusPointProto.weight`/`totalWeight`, `PillarDelegationProto.weight`, RLP `Amount`, and pre-`DynamicPlasmaSpork` ECDSA coordinates (PR #347).
-   - `U256::low_u64(self) -> u64`: Returns `self.0[0]` (`x mod 2^64`), matching Go `big.Int.Uint64()` without failing above `u64::MAX`.
+   - `Uint<N>::low_u64(self) -> u64`: Returns `self.0[0]` (`|x| mod 2^64`), matching Go `big.Int.Uint64()` (magnitude-only wraparound, B11 `#1`) without failing above `u64::MAX`.
    - **PR #346 PoW Target Math (`zenon-pow/src/pow.rs`):**
      - `difficulty == 0 -> [0u8; 8]`.
      - Unsigned (`check_pow_nonce`): `const TWO_64: u128 = 1u128 << 64; let q = TWO_64 / (difficulty as u128); let target = TWO_64.wrapping_sub(q) as u64;` (`to_le_bytes()`).
@@ -275,9 +292,9 @@ Replaces `prost` and `prost-build`:
 - **Supported Wire Types:** `0` (`Varint`), `1` (`Fixed64`), `2` (`Bytes`), `3`/`4` (`StartGroup`/`EndGroup` — skipped iteratively with an independent `MAX_GROUP_DEPTH = 10_000` counter), `5` (`Fixed32` — 4-byte little-endian `u32`, required for `ProducerDetailProto.{factual_num, expected_num}`).
 - **Proto3 & `go-zenon` Parity Rules:** Omit default scalars (`0`, `""`, `&[]`); unknown field tags and mismatched wire types skip cleanly via `skip_field_iterative`; `AccountBlockProto` skips tag `16` (`15 = fused_plasma`, `17 = difficulty`); `AccountBlockProto::decode` uses an explicit heap `Vec<DecodeFrame>` work-stack capped at `MAX_DESCENDANT_DEPTH = 10_000` (`0` recursion on thread stack).
 
-#### 3.3.3 Canonical Iterative RLP Codec (`crates/zenon-abi/src/rlp.rs`, `~180` LOC)
+#### 3.3.3 Canonical Iterative RLP Codec (`crates/zenon-common/src/rlp.rs`, `~180` LOC — `L0`)
 
-Replaces `alloy-rlp` (`0.3` + `alloy-rlp-derive`):
+Replaces `alloy-rlp` (`0.3` + `alloy-rlp-derive`) and lives in **`zenon-common::rlp` (`L0`)** so `zenon-p2p` (`L2`) does NOT depend on `zenon-abi` (`L1`):
 - **Header Byte Decoding (`decode_header`):**
   - `0x00..=0x7f`: 1-byte string payload (`b`).
   - `0x80..=0xb7`: string of length `len = b - 0x80`; **if `len == 1 && next_byte < 0x80`, reject (`NonCanonicalSingleByte`)**.
@@ -313,17 +330,17 @@ Replaces `axum`, `tower`, `tower-http`, `tokio-tungstenite`, `reqwest`, `url`, a
 - **RFC 6455 WebSocket Server (`ws_transport.rs`, `~330` LOC):** Handles `Upgrade: websocket` (`Sec-WebSocket-Version: 13`, computing `Base64(SHA1(key || "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))` via a 45-LOC FIPS 180-4 SHA-1 helper used exclusively for RFC 6455). Enforces per-IP connection cap (`WsConnLimiter`), mandatory client masking bit (`1002 Protocol Error` if unmasked), fragmented frame continuation up to **`15 MiB`** (`1009 Message Too Big` above `15 MiB`), interleaved `Ping` -> `Pong` (`<= 125B`) and `Close` handshake, strict UTF-8 check on `Text` frames, and split reader/writer halves connected via bounded `mpsc` notification queue (never holding any lock across socket `.await`).
 - **Localhost HTTP/WS Test & Fuzzer Client (`client_transport.rs`, `~80` LOC):** Lightweight JSON-RPC 2.0 client over `tokio::net::TcpStream` supporting `http://` POST and `ws://` subscriptions for in-repo tests and `mixed-testnet-fuzzer` (`0` TLS/rustls/ring bloat).
 
-#### 3.3.8 Stdlib Concurrency, `AtomicView` (QSBR), `LruMap`, `RingLogger`, `DirLock` & `define_error!` (`crates/zenon-common/src/`, `~590` LOC Total)
+#### 3.3.8 Zero-`unsafe` Stdlib Concurrency, Striped `AtomicView`, `LruMap`, `ChannelLogger`, `DirLock` & `define_error!` (`crates/zenon-common/src/`, `~550` LOC Total)
 
 - **`sync.rs` (`~65` LOC):** `pub struct Mutex<T>(std::sync::Mutex<T>);` and `pub struct RwLock<T>(std::sync::RwLock<T>);` recovering poison via `.unwrap_or_else(PoisonError::into_inner)` + optional debug-build `LockRank` tracking (§7.1).
 - **`cancel.rs` & `task.rs` (`~140` LOC):** `CancellationToken` (`AtomicBool` + `tokio::sync::Notify` + child propagation) and `TaskGroup` (explicit `spawn_async` / `spawn_os_thread` with deterministic `cancel_and_join_all()`).
-- **`atomic_view.rs` (`~90` LOC):** Lock-free reader load (`AtomicPtr` / epoch-counted `Arc<T>`) + 2-phase QSBR deferred retirement queue (`100ms` idle debounce, `256` soft / `512` hard pending snapshot threshold) so readers never block writers and writers never close an active snapshot.
-- **`lru.rs` (`~100` LOC):** Contiguous `Vec<LruNode<K, V>>` doubly-linked via `u32` indices + `HashMap<K, u32>`, `0` heap allocations after warm-up.
-- **`logs.rs` (`~220` LOC):** `RingLogger` with a `4,096`-slot lock-free MPSC ring buffer drained by one background OS thread holding a `64 KiB` write buffer (`250ms` periodic flush; immediate synchronous flush on `WARN`/`ERROR`/`CRIT`), plus an optional per-node `Arc<dyn LogSink>` for tests.
+- **`atomic_view.rs` (`~70` LOC — Zero-`unsafe` Striped `RwLock<Arc<T>>`):** Replaces `arc-swap` AND hand-rolled QSBR `AtomicPtr` with **`[CacheLinePadded<RwLock<Arc<T>>>; 16]`**: readers select a stripe by thread-local index, take an uncontended shared read lock for 1 `Arc::clone`, and drop immediately; writers update all 16 stripes sequentially on `store(new_arc)` (infrequent batch commit / switcher cutover). `0` lines of `unsafe`, zero ABA/reclamation hazards, and natural `Arc` drop lifetime for pinned `FrontierView` snapshots!
+- **`lru.rs` (`~100` LOC):** Contiguous `Vec<LruNode<K, V>>` doubly-linked via `u32` indices + `HashMap<K, u32, S>`, `0` heap allocations after warm-up (`S = RandomState` by default for peer-keyed / network-reachable caches; randomized `WyHash64` only for trusted internal caches per §3.3.9 C6).
+- **`logs.rs` (`~200` LOC — Zero-`unsafe` Bounded Channel Logger):** `ChannelLogger` backed by **`std::sync::mpsc::sync_channel(4096)`** (replacing the hand-rolled lock-free ring buffer) drained by one background OS thread holding a `64 KiB` write buffer (`250ms` periodic flush; immediate flush on `WARN`/`ERROR`/`CRIT`; non-blocking `try_send` drops debug/info bursts with an atomic drop counter rather than stalling callers), plus an optional per-node `Arc<dyn LogSink>` for tests.
 - **`fs_lock.rs` (`~15` LOC):** Exclusive non-blocking file lock via Rust 1.90 `std::fs::File::try_lock()` (`FileLockError::Contended`).
 - **`errors.rs` (`~40` LOC):** Declarative `define_error!` macro implementing `Display`, `Error`, `From`, and `CodedError { fn error_code(&self) -> i32 }`.
 
-#### 3.3.9 `GoRandV1` Deterministic Consensus PRNG (`crates/zenon-consensus/src/go_rand.rs`, `360` LOC) & Non-Crypto `WyRand` (`~35` LOC)
+#### 3.3.9 `GoRandV1` Deterministic Consensus PRNG (`crates/zenon-consensus/src/go_rand.rs`, `360` LOC), `WyRand` (`~35` LOC) & Hash Flooding Defense (`C6`)
 
 - **`GoRandV1` (Already hand-rolled & retained 1:1 for Pillar Elections):** Exact port of Go `math/rand` v1 Mitchell–Reeds additive lagged Fibonacci generator (`LEN = 607`, `TAP = 273`, `MASK = (1i64 << 63) - 1`, `A = 48271`, `Q = 44488`, `R = 3399`, `RNG_COOKED: [i64; 607]`):
   - `seed(proof_height as i64)`: normalizes `s = seed % 2_147_483_647; if s < 0 { s += 2_147_483_647; } if s == 0 { s = 89_482_311; }`, runs Park–Miller Lehmer warm-up XOR-multiplying against `RNG_COOKED`, and initializes `tap = 0`, `feed = LEN - TAP` (`334`).
@@ -331,6 +348,10 @@ Replaces `axum`, `tower`, `tower-http`, `tokio-tungstenite`, `reqwest`, `url`, a
   - `int31n(n: i32) -> i32`: power-of-two fast path `if n & (n - 1) == 0 { return self.int31() & (n - 1); }`, else rejection-samples `v = self.int31()` against `max = i32::MAX - (1u32 << 31).wrapping_rem(n as u32) as i32`.
   - **CRITICAL `perm(n)` Tap Law:** Loops `for i in 0..n { let j = self.int31n((i + 1) as i32) as usize; m[i] = m[j]; m[j] = i; }` — **at `i = 0`, `int31n(1)` MUST execute to consume 1 PRNG tap** before `i = 1`!
 - **`WyRand` (`zenon-common/src/rand.rs`, `~35` LOC):** Seeded from `getrandom::fill`, provides `u64` non-cryptographic jitter/shuffling in P2P/RPC (`0` `rand` crates).
+- **Hash Flooding Defense (`C6` — Mandatory Split Between Network-Reachable and Internal Maps):**
+  - **ALL peer-keyed and network-reachable maps** (P2P `PeerSet`, `BroadcastQueue` known-hash LRUs, `Downloader` rings, `rejected_candidates`, `AccountPool` mempool maps, RPC subscription/session tables, `NodeDb`/`PeerDb`, and per-thread raw-32B `VerifyingKey` LRU) **MUST use `std::collections::hash_map::RandomState`** (SipHash-1-3, completely immune to the WyHash `first_8_bytes == secret[1]` zero-multiply collision family!).
+  - **Internal trusted-key maps** (`HotStateCache` shard keys, `FlatOverlay::OpenIndex`) use `WyHash64` with **all 4 secret words (`secret[0..4]`) randomized per process from `getrandom::fill`** (forcing valid odd/Hamming-weight secret constants at init — never static hardcoded WyHash constants!).
+  - **Mandatory Regression Test:** Unit suite in `zenon-common` MUST include an explicit regression test constructing keys targeting the `first_8_bytes == secret[1]` zero-multiply family and verifying both `RandomState` immunity and randomized-secret `WyHash64` collision resistance.
 
 #### 3.3.10 Zero-Regex ASCII Validators (`~90` LOC), URL Parser (`~50` LOC), Platform `osInfo` (`~120` LOC) & RFC 8439 `ChaCha20-Poly1305` (`~160` LOC)
 
@@ -344,11 +365,11 @@ Replaces `axum`, `tower`, `tower-http`, `tokio-tungstenite`, `reqwest`, `url`, a
   7. **ABI Type Specifier:** Exact lexer for `(u?int)(8|16|...|256)`, `bytes(1..=32)?`, `address`, `tokenStandard`, `hash`, `bool`, `string`, and `[N]` / `[]` array suffixes.
 - **HTTP/WS Endpoint URL Parser (`zenon-node/src/rpc/url.rs`, `~50` LOC, replacing `url` #52):** Splits `(scheme @ ("http" | "ws"), host_or_ipv6_bracket, port_u16, path_str)` without pulling `idna`/ICU tables.
 - **Platform `osInfo` (`zenon-node/src/os_info.rs`, `~120` LOC, replacing `sysinfo` #51 for `stats.osInfo`):** Populates `os`, `platform`, `platformVersion`, `kernelVersion`, `memoryTotal`, `memoryFree`, `numCPU`, and `numGoroutine` via `libc::uname` + `sysctlbyname` (`hw.memsize`, `kern.osproductversion`, `vm_statistics64`) on macOS, `/proc/meminfo` + `/etc/os-release` + `/proc/version` on Linux, and `GlobalMemoryStatusEx` + `RtlGetVersion` on Windows (`numGoroutine` reports `Node`'s active `TaskGroup` counter).
-- **RFC 8439 `ChaCha20-Poly1305` AEAD (`zenon-p2p/src/modern/chacha20poly1305.rs`, `~160` LOC for P2P-A `/noise`):** 20-round `[u32; 16]` ChaCha20 block function (`counter = 0` derives one-time Poly1305 `(r, s)` key with `r &= 0x0ffffffc0ffffffc0ffffffc0fffffff`; `counter >= 1` XOR-streams payload), 5x26-bit limb `GF(2^130 - 5)` Poly1305 MAC over `pad16(aad) || pad16(ciphertext) || le_u64(aad.len()) || le_u64(ct.len())`, constant-time 16-byte tag verification (`0` secret-dependent branches), and `Zeroize` on key schedules (`0` extra crates).
+- **RFC 8439 `ChaCha20-Poly1305` AEAD (`zenon-p2p/src/modern/chacha20poly1305.rs`, `~160` LOC for P2P-A `/noise`):** 20-round `[u32; 16]` ChaCha20 block function (`counter = 0` derives one-time Poly1305 `(r, s)` key with `r &= 0x0ffffffc0ffffffc0ffffffc0fffffff`; `counter >= 1` XOR-streams payload), 5x26-bit limb `GF(2^130 - 5)` Poly1305 MAC over `pad16(aad) || pad16(ciphertext) || le_u64(aad.len()) || le_u64(ct.len())`, constant-time 16-byte tag verification (`0` secret-dependent branches), and `Zeroize` on key schedules (`0` extra crates). **Mandatory Verification:** MUST pass the full **RFC 8439 test vectors AND Project Wycheproof `chacha20_poly1305_test.json` vectors** (truncated tags, modified AAD/CT/nonce, edge counter values, empty plaintext/AAD) before Phase 6 sign-off!
 
 ---
 
-## 4. Pillar 2 — First-Principles Storage Architecture (`zenon-store`, `FlatOverlay`, `HotStateCache`, `BatchCommitter`)
+## 4. Pillar 2 — First-Principles Storage Architecture (`zenon-store`, `FlatOverlay`, `HotStateCache`, `BatchCommitter` & Stage-5 Flusher)
 
 ### 4.1 Ground-Truth Workload Analysis Across All Five Stores
 
@@ -356,7 +377,7 @@ Inspecting `crates/zenon-common/src/db/{leveldb,versioned_db,patch,enable_delete
 
 | # | v1 DB Instance | Physical Key Layout | Actual Write Pattern | Actual Read / Iteration / Rollback Pattern | 15M-Momentum Size |
 |---:|---|---|---|---|---|
-| **1** | **`nom`** (`LdbManager`) | `0x55 \|\| logical_key` (frontier)<br>`0x66 \|\| be_u64(h)` (`Patch.Dump()`)<br>`0x77 \|\| be_u64(h)` (`RollbackPatch.Dump()`)<br>`0x6d \|\| meta_key` (`genesis-spork-address`) | Single writer (`InsertGuard`).<br>**85%+ of bytes** (`0x66`, `0x77`, `0x55\|\|0x02\|\|be_u64(h)` `MomentumProto`, hash indexes `0x01`/`0x05`/`0x09`, account blocks) are **monotonically append-only** (truncated only at tail on `<=30`-block reorg `pop()`).<br>Only balances (`0x08`, `0x03\|\|zts`), frontiers (`0x00`), mailbox pending (`0x05`), `chainPlasma`, and contract rows (`0x04`) mutate in place. | Hot point `get`s on mutable account/contract state; forward prefix scans (`new_iterator`) on contract tables; `0x77` read only on `pop()` or historical `MA` (`<=360` heights, cached in L1/L2). | **Mutable state:** `~150–400 MiB` (fits in RAM!)<br>**Immutable history:** `~15–35 GiB` |
+| **1** | **`nom`** (`LdbManager`) | `0x55 \|\| logical_key` (frontier)<br>`0x66 \|\| be_u64(h)` (`Patch.Dump()`)<br>`0x77 \|\| be_u64(h)` (`RollbackPatch.Dump()`)<br>`0x6d \|\| meta_key` (`genesis-spork-address`) | Single writer (`InsertGuard`).<br>**Measured mainnet census (`h=14,506,513`, `85.56M` keys, `20.89 GiB`):** `0x66` (`9.58 GiB`, `45.85%`) + `0x77` (`3.92 GiB`, `18.75%`) + `0x02` (`3.37 GiB`) = **`80.7%` of DB bytes** -> `HeightLog`. Write-once random-hash indexes = **`28.14M` keys (`49.75%` of frontier**, `1.53 GiB`). `0x04\|\|0x05` (`1.66M` keys, avg val `0.2 B`) is ~98% dead `EnableDeleteDb` tombstones. | Hot point `get`s on mutable account/contract state; forward prefix scans (`new_iterator`) on contract tables; `0x77` read only on `pop()` or historical `MA` (`<=360` heights, cached in L1/L2). | **Hot mutable accounts (`22,319`):** `86,764` keys (**`5.04 MiB`**)<br>**Contract state (`0x03\|\|0x04`):** `878 MiB`<br>**Whole `nom` DB (`h=14.51M`):** `20.89 GiB` uncompressed (`10 GiB` Snappy) |
 | **2** | **`cache`** (`CacheDbManager`) | `0x55 \|\| 0x00` (frontier)<br>`0x55 \|\| 0x03,0x00 \|\| addr[20] \|\| be_u64(h)` (fused QSR)<br>`0x55 \|\| 0x03,0x01 \|\| addr[20] \|\| be_u64(h)` (`chainPlasma`)<br>`0x55 \|\| 0x04,0x00 \|\| spork[32] \|\| be_u64(h)`<br>`0x77 \|\| be_u64(h)` (**last `100` heights only!**) | Single writer; `full_delete = true`; empty `[]` value marks `0` balance at `>= h`; `prune_account_cache` deletes expired `< ack_h` entries; `0x77` deletes `h - 100` every step; auto-realigned from `nom` on startup. | **Reverse prefix seek (`last()` + `prev()`)** in `CacheStore::find_value` (`cache/store.rs:48-77`) + forward prefix scan in `find_expired_keys`. | **`< 50–150 MiB`** |
 | **3** | **`consensus`** (`ConsensusDb`) | `0x00 \|\| be_u64(period_tick)` (`Point`)<br>`0x01 \|\| be_u64(epoch_tick)` (`Point`)<br>`0x0a \|\| proof_hash[32]` (`ElectionData`) | **1 write per 300s** (`~288/day`) + 1 write/day (`epoch`); point delete on reorg. Fronted by in-RAM LRUs. | Point `get` by `be_u64(tick)` or `hash[32]` on LRU miss. **Zero range iteration!** | **`< 200 MiB`** |
 | **4** | **`nodeDB`** (`discover`) | `"version"`, `"n:" \|\| id[64] \|\| ":discover*"` | Low-rate UDPv4 ping/pong timestamps + hourly expiry sweep. | Point `get`/`put` + occasional seed scan. | **`< 5 MiB`** |
@@ -391,9 +412,9 @@ flowchart TD
 
     subgraph MemLayer["In-Memory Execution & MVCC Layer (zenon-store)"]
         FO["FlatOverlay (Zero-Lock Arena + UndoEntry Stack)"]
-        HSC["HotStateCache (256 Shards, 128 MiB, Pos/Neg Hits)"]
-        BC["BatchCommitter (Up to 256 Heights Coalesced in RAM)"]
-        AV["AtomicView of FrontierView (Lock-Free MVCC + 2-Phase QSBR)"]
+        HSC["HotStateCache (256 Shards, committed_tx_id Matched, Pos/Neg Hits)"]
+        BC["Stage 4 -> Stage 5 Double-Buffered Flusher (B_staging + B_frozen, 64 MiB Cap)"]
+        AV["AtomicView of FrontierView (Zero-Unsafe 16-Slot RwLock<Arc<T>>)"]
     end
 
     subgraph DiskLayer["Physical Disk Engines (zenon-store)"]
@@ -436,9 +457,10 @@ Physically stores all height-indexed history (`0x66 || be_u64(h)` forward `Patch
 - **Transparent `[0x02] || be_u64(h)` Routing Parity (`versioned_db.rs:897-920`):**
   - During `BatchCommitter` staging, `set_frontier` keys (`[0x00]`, `[0x01]||hash`, `[0x02]||be_u64(h)`) are still appended to `patch_dump` and `rb_dump` so `get_changes(h)` and `patch_db.json` golden vectors remain byte-identical.
   - Physically, `[0x00]` and `[0x01]||hash[32]` live in the `nom_state` B+Tree, while `[0x02]||be_u64(h)` (`MomentumProto`) is served directly from `HeightLog` (`h <= view.frontier.height`) via `pread` (`FileExt::read_exact_at` on Unix / `FileExt::seek_read` on Windows) with **zero mutexes, `1.0x` write amplification, and zero B+Tree page splits**.
-- **`O(1)` Reorg Truncation & Crash Reconciliation:**
+- **`O(1)` Reorg Truncation & Crash-Safe `pop()` Ordering:**
+  - **MANDATORY `pop()` Commit-Before-Truncate Order:** On rollback `pop()` (after the Stage-5 drain barrier), the `redb` rollback `WriteTransaction` (`Durability::Immediate` `fdatasync`, restoring `NomState`/`ChainCache`/`Consensus` to `target_height` and bumping `commit_tx_id`) **MUST commit BEFORE `HeightLog::pop_above(target_height)` truncates segments!** That guarantees a crash mid-`pop()` leaves `HeightLog` intact with all rollback patches above `target_height` if `redb` has not yet committed, and cleanly truncates any trailing segments on restart via `HeightLog::reconcile_to(btree_frontier_height)` if `redb` already committed!
   - `pop_above(target_height: u64)` truncates `heights.idx` to `target_height * 16` via `File::set_len`, truncates the active `seg_<N>.dat` to the end of `target_height`'s record, unlinks any empty trailing segment files, and calls `fdatasync`.
-  - On startup, **the CoW B+Tree's committed `frontier.height` is the single source of truth**: `HeightLog::reconcile_to(btree_frontier_height)` automatically truncates any uncommitted tail bytes left in `seg_*.dat` or `heights.idx` by an interrupted batch before the B+Tree root superblock committed.
+  - On startup, **the CoW B+Tree's committed `frontier.height` is the single source of truth**: `HeightLog::reconcile_to(btree_frontier_height)` automatically truncates any uncommitted tail bytes left in `seg_*.dat` or `heights.idx` by an interrupted batch commit OR an interrupted `pop()` after `redb` committed.
 
 #### 4.3.2 Component 2: `AtomicSnapFile` (`crates/zenon-store/src/snap_file.rs`, `~120` LOC, `0` Crates)
 
@@ -446,31 +468,39 @@ Replaces the `nodeDB` and `peerDB` `FjallDb` instances in `zenon-p2p`:
 - Binary envelope: `[b"ZSNP" (4B) || version: u32_le || payload_len: u32_le || sha3_256: [u8; 32] || payload]`.
 - `PeerDb` (`<= 2,000` records, protecting `>= 24h` tenured peers) and `NodeDb` keep all records in an in-RAM `HashMap` (microsecond reads, zero blocking disk I/O on Tokio tasks!) and flush dirty snapshots via `write(".tmp", 0600) -> sync_all() -> rename() -> dir.sync_all()` every `30s` (if dirty) and unconditionally on `stop()`.
 
-#### 4.3.3 Component 3: Unified 5-Table CoW B+Tree State Engine (`StateBackend` — Accepted `D1 = S-B`: `RedbEngine`)
+#### 4.3.3 Component 3: Unified 5-Table CoW B+Tree State Engine (`StateBackend` — Accepted `D1 = S-B`: `RedbEngine` + Phase 1 Tip-Scale Exit Gate)
 
-Consolidating `nom_state`, `nom_meta` (`0x6d` `genesis-spork-address`), `chain_cache` (live `0x03`/`0x04` height-keyed entries + 100-height `cache_rb` ring), and `consensus_store` (`0x00`, `0x01`, `0x0a`) into **five isolated tables inside ONE `redb 5.0` CoW B+Tree database** (`<DataDir>/state.db`) eliminates multi-DB non-atomic commits: a 256-momentum commit updates `nom_state`, `chain_cache`, `chain_cache_rb`, and `consensus_store` in **one atomic dual-superblock transaction** (`0` cross-DB frontier skew on `SIGKILL`!).
+Consolidating `nom_state`, `nom_meta` (`0x6d` `genesis-spork-address` + monotonic `commit_tx_id: u64`), `chain_cache` (live `0x03`/`0x04` height-keyed entries + 100-height `cache_rb` ring), and `consensus_store` (`0x00`, `0x01`, `0x0a`) into **five isolated tables inside ONE `redb 5.0.1` CoW B+Tree database** (`<DataDir>/state.db`) eliminates multi-DB non-atomic commits: a coalesced batch commit updates `nom_state`, `nom_meta`, `chain_cache`, `chain_cache_rb`, and `consensus_store` in **one atomic dual-superblock transaction** (`0` cross-DB frontier skew on `SIGKILL`!).
 
 ```rust
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TableId {
     NomState = 0,       // Logical nom frontier keys (native delete, no 0x55 or [0x00] prefix!)
-    NomMeta = 1,        // Node-local metadata (e.g. b"genesis-spork-address")
+    NomMeta = 1,        // Node-local metadata (e.g. b"genesis-spork-address", b"commit-tx-id")
     ChainCache = 2,     // Derived fused/plasma/spork cache (1-byte PreserveEmptyValues tag!)
     ChainCacheRb = 3,   // Last 100 height rollback dumps for ChainCache
     Consensus = 4,      // 0x00||be_u64(period), 0x01||be_u64(epoch), 0x0a||hash[32]
 }
 
 pub trait StateSnapshot: Send + Sync + 'static {
-    fn tx_id(&self) -> u64;
+    /// Monotonic transaction ID read from `NomMeta[b"commit-tx-id"]` inside this snapshot!
+    /// (NEVER uses momentum height because reorgs revisit heights.)
+    fn commit_tx_id(&self) -> u64;
     fn get(&self, table: TableId, key: &[u8]) -> Result<Option<SmallBytes>, StoreError>;
     fn range<'a>(&'a self, table: TableId, start: &[u8], end: &[u8]) -> Result<BTreeCursor<'a>, StoreError>;
 }
 ```
 
 - **Primary Implementation — `RedbEngine` (`crates/zenon-store/src/engine/redb_engine.rs`, `~220` LOC, `1` External Crate `redb = "5"`, Accepted `D1 = S-B`):**
-  - Opens `redb::Builder::new().set_cache_size(256 * 1024 * 1024).create(path)` (`0` `unsafe` `mmap`, `0` background compaction threads) with 5 `TableDefinition<&[u8], &[u8]>` matching `TableId`.
-  - `StateSnapshot` wraps `redb::ReadTransaction` (`Send + Sync`, zero reader mutexes). `BTreeCursor<'a>` wraps `redb::Range<'a, &[u8], &[u8]>` implementing native `DoubleEndedIterator` (`next()` and `next_back()`) with **zero chunked re-seeks** and arbitrary `u32` key sizes (eliminating `fjall`'s `u16` key panic and 275-LOC `FjallIterator` workaround).
-  - `commit_batch` opens one `WriteTransaction`, sets `Durability::Immediate` (`fdatasync` dual-slot CoW commit), applies sorted table mutations across all 5 tables, and commits atomically.
+  - Opens `redb::Builder::new().set_cache_size(cfg.redb_cache_bytes).create(path)` (`0` `unsafe` `mmap`, `0` background compaction threads; cache split between `HotStateCache` and `redb` calibrated by the Phase 1 exit gate below) with 5 `TableDefinition<&[u8], &[u8]>` matching `TableId`.
+  - **Monotonic `commit_tx_id` Persistence (`C1`):** `redb 5.0.1` exposes **no public `tx_id()` on `ReadTransaction`**. Therefore every `redb` write transaction (both coalesced commits AND `pop()` reorg commits!) increments and persists a strictly monotonic `u64` counter at `NomMeta[b"commit-tx-id"]` (`u64::to_be_bytes()`), and every opened `ReadTransaction` snapshot reads `NomMeta[b"commit-tx-id"]` once at construction to populate `StateSnapshot::commit_tx_id()`. **NEVER** use momentum height as a cache version because reorgs revisit heights!
+  - `StateSnapshot` wraps `redb::ReadTransaction` (`Send + Sync`, zero reader mutexes). `BTreeCursor<'a>` wraps `ReadOnlyTable::range_owned()` (`OwnedRange: DoubleEndedIterator`) supporting native `next()` / `next_back()` with **zero chunked re-seeks** and arbitrary key sizes (eliminating `fjall`'s `u16` key panic and 275-LOC `FjallIterator` workaround).
+  - `commit_batch` opens one `WriteTransaction`, sets `Durability::Immediate` (`fdatasync` dual-slot CoW commit), applies sorted table mutations across all 5 tables + bumps `NomMeta[b"commit-tx-id"]`, and commits atomically.
+- **Mandatory Phase 1 Tip-Scale Exit Gate (`B4 + C5`):**
+  - **Measured Mainnet Workload (`docs/BASELINE_MANIFEST.md` §3, `h = 14,506,513`):** While `0x66` + `0x77` + `0x02` (`80.7%` of all `20.89 GiB` uncompressed DB bytes) move cleanly to `HeightLog` and true hot mutable account state (`22,319` accounts) is only **`86,764` keys (`5.04 MiB`)**, write-once random-hash indexes (`0x01`, `0x05`, `0x09`, `0x03||0x01`, `0x03||0x06`, `0x04||0x04`, `0x04||0x06`) account for **`28,136,765` keys (`49.75%` of ALL frontier keys, `1.53 GiB`)**, alongside `3,291,991` `[0x03||0x02]` account block bodies (`1.45 GiB`). Inserting uniformly random 32B hashes into a `28M+`-key CoW B+Tree dirties ~1 leaf page per key per commit if unmitigated.
+  - **Empirical Gate Before Phase 2:** Before closing Phase 1, run a standalone `zenon-store` tip-scale replay benchmark preloaded to tip-scale key cardinality (`28.14M` random-hash keys + `7.73M` `[0x03||0x04]` + `87K` hot keys) replaying all `20,000` real mainnet `Patch.Dump()` records from `kv_trace_alphanet.bin` (`docs/BASELINE_MANIFEST.md` §5) at batch sizes **`256`**, **`1,024`**, and **`4,096`** (each bounded by the **`64 MiB` hard staging cap**). Use the measured write-amp, commit latency, and cache hit-rate data to:
+    1. Empirically decide whether immutable write-once hash indexes (`[0x01]`, `[0x05]`, `[0x09]`, `[0x03||0x01]`) and/or `[0x03||0x02]` account block bodies stay in `redb` or split into dedicated append/hash storage (split if tip-scale write-amp threatens the `>= 15,000 mom/s` Tier 2a floor); and
+    2. Lock the production defaults for `HotStateCache` capacity (candidate default `min(512 MiB, RAM / 16)` vs `128 MiB` `redb` cache) and Stage-5 batch `max_count`.
 - *Contingency Reference — Non-Selected Option S-A (`CowBTree`, `0` External Crates):* Because `RedbEngine` is encapsulated strictly behind `zenon_store::engine::StateBackend`, a hand-rolled 4 KiB page-slotted CoW B+Tree (`meta_a`/`meta_b` alternating superblocks with `SHA3-256` checksums, chained overflow pages `> 1,024B`, 2-`fdatasync` page-then-root commit, and `[PageFrame; 8]` bidirectional cursor, `~1,450` LOC) remains a drop-in module-local contingency if upstream `redb` ever diverges from project requirements, with zero impact on callers outside `crates/zenon-store/src/engine/`.
 
 #### 4.3.4 Physical Delete Rules: Native `NomState` Deletes vs. `ChainCache` 1-Byte Empty-Value Tag
@@ -482,7 +512,7 @@ pub trait StateSnapshot: Send + Sync + 'static {
 
 ---
 
-### 4.4 In-Memory Execution & Commit Pipeline (`FlatOverlay`, `HotStateCache`, `BatchCommitter`)
+### 4.4 In-Memory Execution & Double-Buffered Commit Pipeline (`FlatOverlay`, `HotStateCache`, `BatchCommitter` & Stage-5 Flusher)
 
 #### 4.4.1 Lock-Free Single-Owner `FlatOverlay` (`crates/zenon-store/src/overlay.rs`, `~380` LOC)
 
@@ -490,8 +520,8 @@ Replaces `MemDb(RwLock<BTreeMap>)`, `MergedDb`, `EnableDeleteDb`, `SkipDeletedDb
 
 ```rust
 pub enum StateView<'base> {
-    Frontier(&'base FrontierView),           // Live committed tip (HotStateCache -> StateSnapshot + HeightLog)
-    Staged(&'base StagedBatchView<'base>),   // Intra-batch view over h_0..h_{i-1} uncommitted BatchCommitter state!
+    Frontier(&'base FrontierView),           // Live committed tip (HotStateCache[T] -> StateSnapshot[T] + HeightLog)
+    Staged(&'base StagedBatchView<'base>),   // Stage-4 view: B_staging -> B_frozen -> HotStateCache -> durable StateSnapshot!
     Historical(&'base HistoricalView),       // Lock-free reconstructed ancestor view (MA / historical RPC)
 }
 
@@ -503,7 +533,7 @@ pub enum ValueSpan {
 pub struct FlatOverlay<'base> {
     base: StateView<'base>,
     arena: Vec<u8>,                          // Pooled contiguous key/value byte slab (reset with clear(), 0 reallocs)
-    index: OpenIndex,                        // Open-addressed hash table mapping key hash -> u32 slot in entries
+    index: OpenIndex,                        // Open-addressed hash table (per-process randomized WyHash64, §3.3.9 C6)
     entries: Vec<OverlayEntry>,              // { key_off: u32, key_len: u32, val: Option<ValueSpan> /* None = untouched! */ }
     undo_log: Vec<UndoEntry>,                // { entry_idx: u32, prev_val: Option<ValueSpan> }
     saved_cp: Option<usize>,                 // Cleared to None by BOTH reset() and done()!
@@ -514,74 +544,93 @@ pub struct FlatOverlay<'base> {
 
 - **Zero-Alloc `[u8; 128]` Stack Key Assembly (`AccountKeyBuf`):** All `AccountStore` (`[0x03] || addr[20] || sub`), `Mailbox` (`[0x04] || addr[20] || sub`), and embedded contract keys (`<= 96` bytes for 99.99% of keys; `SmallVec` fallback if `> 128` bytes) format directly into a stack `[u8; 128]` buffer, eliminating all `SubDb::join_bytes` heap allocations.
 - **`O(1)` `save()` / `O(Δ)` `reset()` / `done()` & Untouched-vs-Tombstone Exactness:**
-  - `save()` records `self.saved_cp = Some(self.undo_log.len())`.
+  - `save()` records `self.saved_cp = Some(self.undo_log.len())`. Every `put`/`delete` pushes `UndoEntry { entry_idx, prev_val }` onto `undo_log`, and `reset()` replays `undo_log` **in reverse order** back to `saved_cp`.
   - **Both `reset()` AND `done()` clear `self.saved_cp = None`** (`if saved_cp.is_none()`, `reset()` is a strict no-op, preserving `vm/vm.go:459-461,487` and `TestReset_TwiceKeepsTheRestoredStore`).
-  - **CRITICAL `ChangesHash` Rollback Rule:** `OverlayEntry.val` is `Option<ValueSpan>` where `None` means *untouched in this overlay*. If key `k` was `None` before `save()`, mutated after `save()`, and rolled back via `reset()`, `entries[entry_idx].val` reverts to **`None` (completely omitted from `into_sorted_patch` and `prefix_iter`)** — NEVER `Some(ValueSpan::Deleted)`! Conversely, an explicit `overlay.delete(k)` outside a rolled-back checkpoint sets `Some(ValueSpan::Deleted)` and **unconditionally emits `0x00 || uvarint(|k|) || k` in `into_sorted_patch()` even when `k` was absent in `base`**, preserving 100% parity with `EnableDeleteDb(full_delete=false)` + `MemDb::changes()`.
-- **Exact `ChangesHash` Generation:** `into_sorted_patch(&mut self)` filters `entries` where `val.is_some()`, sorts them by `arena[key_off..key_off+key_len]` in ascending lexicographical byte order, and emits exact `goleveldb.Batch.Dump()` bytes (`0x01 || uvarint(|k|) || k || uvarint(|v|) || v` for `Some(Live)`, `0x00 || uvarint(|k|) || k` for `Some(Deleted)`).
+  - **`get()` Fall-Through Invariant:** When `FlatOverlay::get(k)` hits an existing slot in `index` whose `entries[idx].val == None` (an entry rolled back by `reset()` that remains indexed in `OpenIndex`), it **MUST fall through to `self.base.get(k)`** — NEVER treat `None` as `NotFound`!
+  - **CRITICAL `ChangesHash` Rollback Rule:** `OverlayEntry.val` is `Option<ValueSpan>` where `None` means *untouched in this overlay*. If key `k` was `None` before `save()`, mutated after `save()`, and rolled back via `reset()`, `entries[entry_idx].val` reverts to **`None` (completely omitted from `into_sorted_patch` and `prefix_iter`)** — NEVER `Some(ValueSpan::Deleted)`! Conversely, an explicit `overlay.delete(k)` outside a rolled-back checkpoint sets `Some(ValueSpan::Deleted)` and **unconditionally emits `0x00 || uvarint(|k|) || k` in `into_sorted_patch()` even when `k` was absent in `base`**, preserving 100% parity with `EnableDeleteDb(full_delete=false)` + `MemDb::changes()` (verified against `testdata/vectors/patch_db.json:375-426`).
+- **Exact Streaming `ChangesHash` Generation:** `into_sorted_patch(&mut self)` (or zero-alloc streaming hasher for Stage 4b) filters `entries` where `val.is_some()`, sorts them by `arena[key_off..key_off+key_len]` in ascending lexicographical byte order, and emits exact `goleveldb.Batch.Dump()` bytes (`0x01 || uvarint(|k|) || k || uvarint(|v|) || v` for `Some(Live)`, `0x00 || uvarint(|k|) || k` for `Some(Deleted)`).
 - **Lazy Merged Prefix Iteration:** 99% of blocks perform only point `get`/`put`/`delete` and never sort `entries`. When a contract calls `prefix_iter(prefix)`, `FlatOverlay` sorts `sorted_indices` (entries with `val.is_some()`) once if `sorted_dirty` and runs a 2-way merge iterator between `sorted_indices` and `base.range(prefix_start, prefix_end)` (suppressing `Some(ValueSpan::Deleted)` keys while passing `None` untouched keys transparently from `base`).
 - **Lock-Free `HistoricalView` (`crates/zenon-store/src/historical.rs`, `~190` LOC):** Reconstructs any ancestor state `h_target <= frontier_height` **without holding any global store lock across disk I/O**:
-  - If `h_target` lies inside an active 256-momentum batch `h_0..h_{i-1}`, folds `BatchCommitter`'s in-RAM `rb_patch`es `(i - 1) down to target` over `StagedBatchView`.
+  - If `h_target` lies inside `B_staging` or in-flight `B_frozen`, folds in-RAM `rb_patch`es down to `h_target` over `StagedBatchView`.
   - For committed heights, probes a sharded lock-free rollback cache (`L1 = 400` recent height delta maps covering the full `360`-momentum `AcknowledgementRequirement` window + `L2 = 16` folded overlays capped at `32 MiB`, purged on `pop()` before `FrontierView` publish), or reads `rb_dump` slices from `HeightLog` via lock-free `pread` and folds them over the pinned `FrontierView` `StateSnapshot`.
 
-#### 4.4.2 256-Shard `128 MiB` `HotStateCache` (`crates/zenon-store/src/hot_cache.rs`, `~260` LOC)
+#### 4.4.2 256-Shard `HotStateCache` — Exact `commit_tx_id` & Single-Writer Contract (`crates/zenon-store/src/hot_cache.rs`, `~260` LOC — `C1`)
 
-- **Structure:** `[CacheLinePadded<Mutex<LruShard>>; 256]` (`512 KiB` byte budget per shard = `128 MiB` total), keyed by `WyHash64(logical_key)`.
-- **Positive & Negative Caching:** Stores `CachedState::Present(InlineOrArcBytes)` **and** `CachedState::Absent`. Caching `Absent` turns guaranteed-miss probes on newly created block hashes (`0x01`, `0x05`, `0x09`), first-time sender/receiver mailboxes, and `rollback_patch` lookups into `~25 ns` L1 RAM hits instead of B-tree disk reads.
-- **Deterministic Rewind Before `FrontierView` Publish:** Only the single writer (`InsertGuard`) mutates `HotStateCache` on commit or reorg. On `pop()`, `BatchCommitter` replays `rb_patch` directly into `HotStateCache` (`Put(k, v) -> Present(v)`, `Delete(k) -> Absent`) **before** publishing the rewound `FrontierView` via `AtomicView` — guaranteeing concurrent readers never observe stale post-reorg cache entries.
+- **Structure:** `[CacheLinePadded<Mutex<LruShard>>; 256]` (total capacity locked by the Phase 1 tip-scale exit gate — candidate default `512 MiB` / `min(512 MiB, RAM / 16)`), keyed by `WyHash64(logical_key)` with **all 4 secret words randomized per process via `getrandom` (§3.3.9 C6)**. Each shard stores `committed_tx_id: u64` at the shard level (**zero per-entry version tags!**).
+- **Positive & Negative Caching:** Stores `CachedState::Present(InlineOrArcBytes)` **and** `CachedState::Absent`. Caching `Absent` turns guaranteed-miss probes on newly created block hashes (`0x01`, `0x05`, `0x09`), first-time sender/receiver mailboxes, and `rollback_patch` lookups into `~25 ns` RAM hits instead of B-tree reads.
+- **Exact Single-Writer & Coherence Contract (`C1` — 5 Mandatory Rules):**
+  1. **Single Writer:** `HotStateCache` mutations are performed **exclusively by the Stage-5 flusher thread on batch commit**, and by **Stage 4 ONLY on `pop()` after a full Stage-5 drain barrier** (when `B_frozen` is empty and no flusher write is in flight).
+  2. **All-256-Shard `committed_tx_id` Bump:** On every durable batch commit (from `T -> T + 1`) AND on every `pop()` (replaying `rb_patch` into `HotStateCache` before advancing `T -> T + 1`), the writer acquires each of the **256 shard locks** in ascending shard order (`0..256`), applies any mutations belonging to that shard, and **bumps `shard.committed_tx_id = new_tx_id` across ALL 256 shards — even shards with zero mutated keys!** This eliminates per-entry version tags and guarantees global shard-epoch coherence.
+  3. **Stage-3 Prefetcher Fill Rule:** Stage-3 prefetcher threads load their `FrontierView(snap_tx_id)` snapshot and pass `snap_tx_id` on cache fill. Under the target shard lock, a prefetcher fill is **discarded unconditionally unless `snap_tx_id == shard.committed_tx_id`** (preventing a stale prefetcher read from ever overwriting a newer committed value or tombstone!).
+  4. **Reader Coherence Rule (`FrontierView(T)`):** Any concurrent reader (RPC, Stage-3 prefetcher, Stage-4 executor base lookup) holding `FrontierView(T)` (where `T = snap.commit_tx_id()`, read from `NomMeta[b"commit-tx-id"]`) **may read a `HotStateCache` shard ONLY when `shard.committed_tx_id == T`**; if `shard.committed_tx_id != T` (e.g. a newer commit or `pop()` is mid-rollout or has already advanced past `T`), the reader **bypasses the cache and reads directly from its pinned `StateSnapshot`** (`0` stale reads, `0` races!).
+  5. **Stage-4 Atomic Swap at Momentum Boundary:** When Stage 5 finishes committing `B_frozen` (`fdatasync` -> all 256 `HotStateCache` shards bumped to `T + 1` -> `AtomicView<FrontierView>` swapped to `T + 1`), Stage 4 **drops `B_frozen` and swaps its base `StateSnapshot` to `FrontierView(T + 1)` in ONE atomic step at a momentum boundary** (between `h_i` and `h_{i+1}`), so `StagedBatchView` never observes a gap or double-applied state.
 
-#### 4.4.3 256-Momentum Coalesced `BatchCommitter` & `ChainCache::add_coalesced_batch` (`crates/zenon-store/src/batch_committer.rs`, `~420` LOC)
+#### 4.4.3 Double-Buffered `BatchCommitter` & Stage-5 FIFO Flusher (`crates/zenon-store/src/batch_committer.rs`, `~480` LOC — `B3 + C1`)
 
-Replaces the 768 unfsynced DB commits per 256 momentums with **one `HeightLog` `fdatasync` + one atomic CoW B+Tree `fdatasync`**:
+Decouples disk `fdatasync` completely from Stage 4's serial execution thread while preserving single-writer determinism, zero lost commits on `SIGKILL`, and exact read visibility across all stores:
 
-1. **In-RAM Staging (`StagedBatchView`) & 0-Miss `rb_patch` Synthesis:**
-   - Holds `base_snap: Arc<dyn StateSnapshot>`, `staged: HashMap<SmallBytes, ValueState>`, and `staged_momentums: Vec<(u64, SmallBytes, Patch)>` across up to `256` consecutive heights `h_0..h_k`.
-   - Exposes **`StagedBatchView<'_>`** (`StateView::Staged`) to subsequent heights `h_i` (`i > 0`) inside the same batch: point `get(k)` checks `staged` first (`Live(v) -> Ok(Some(v))`, `Deleted -> Ok(None)`), then `HotStateCache`, then `base_snap`; `[0x02]||be_u64(h)` for `h in h_0..h_{i-1}` resolves directly from `staged_momentums`; `range(start, end)` lazily merges sorted `staged` entries in `[start, end)` with `base_snap.range(...)` so cross-momentum state reads inside a 256-block batch are 100% consistent before disk flush!
-   - For each height `h`: appends `[0x00] -> HashHeightProto`, `[0x01]||hash -> be_u64(h)`, and `[0x02]||be_u64(h) -> mom_proto` directly to `patch` (zero `new_mem_db()`!).
-   - Synthesizes `rb_patch` for height `h` by looking up every mutated key `k` in: (a) `staged` (`0` I/O if modified earlier in this 256-block batch!), else (b) `HotStateCache` (`0` I/O on cached `Present` or `Absent`!), else (c) `base_snap.get(NomState, k)`. Updates `staged[k]` with the new state.
-2. **Per-Height Fail-Closed Spork Enforcement Guard:**
-   - At **every individual height `h`** inside the batch, verifies `spork_index.all_enforced_implemented(h, &params.implemented_sporks)`. If height `h` reaches the enforcement height of an unimplemented spork, `BatchCommitter` immediately commits only the valid prefix `h_0..(h - 1)` (`enforcement_height - 1`), syncs to disk, and returns `ErrUnknownActiveSpork` (never committing across an unimplemented spork boundary!).
-3. **`ChainCache::add_coalesced_batch`:**
-   - Maintains a bounded `16,384`-entry `last_plasma: LruMap<Address, U256>` in RAM so `[0x05]` chain-plasma updates do not trigger reverse B+Tree iterator scans per block, coalesces height-keyed `0x03`/`0x04` writes and inline baseline-preserving account prunes (`retaining highest entry <= ack_height`), and updates the 100-height `ChainCacheRb` ring in the same CoW transaction.
-4. **Two-Step Crash-Consistent Flush (`< 1%` Sync Overhead):**
-   - Step A: Append all `N` height records to `HeightLog` and call `fdatasync` (`seg_*.dat` + `heights.idx`).
-   - Step B: Apply deduplicated `staged` (`NomState`), `ChainCache`, `ChainCacheRb`, and `Consensus` mutations in **one CoW B+Tree write transaction** and `fdatasync` root superblock.
-   - Step C: Apply `staged` into `HotStateCache` and atomically swap `AtomicView<FrontierView>` (scheduling old `FrontierView` for 2-phase QSBR idle-debounced retirement).
+1. **Double-Buffered Staging Architecture (`B_staging` + `B_frozen`):**
+   - **Single FIFO Flusher Thread (Stage 5):** Owns all disk writes (`HeightLog` + `redb` `WriteTransaction`). At most **1 frozen batch (`B_frozen`)** is in flight in Stage 5 while Stage 4 actively builds **1 staging batch (`B_staging`)**. If Stage 4 hits a batch-close trigger while `B_frozen` is still flushing, Stage 4 blocks cleanly on the 1-slot handoff channel until Stage 5 finishes `B_frozen` (natural backpressure, bounded RAM!).
+   - **Exact Stage-4 Read Order (`StagedBatchView`):**
+     **`FlatOverlay -> B_staging -> B_frozen -> HotStateCache (only if shard.committed_tx_id == base_snap.commit_tx_id()) -> durable StateSnapshot`**.
+   - **Full Store Coverage:** `StagedBatchView` covers **all three domains**:
+     1. **`NomState` + Staged `HeightLog` (`[0x02]||h`):** Mutated frontier keys + in-RAM `staged_momentums` for `[0x02]||be_u64(h)` + `0`-miss in-RAM `rb_patch` synthesis (`staged` -> `B_frozen` -> `HotStateCache` -> `base_snap`);
+     2. **`ChainCache`:** Derived height-keyed `0x03`/`0x04` patches, bounded `16,384`-entry `last_plasma: LruMap<Address, U256>`, baseline-preserving account prunes, `100`-height `ChainCacheRb` ring, plus in-RAM `SporkIndex` / `TimestampIndex` / `DelegationIndex`;
+     3. **`Consensus` / concrete `SealVerifier`:** Staged period/epoch `Point`s and `ElectionData` (`0x00`, `0x01`, `0x0a`).
+2. **Unified Batch-Close Triggers (Zero IBD-vs-Tip Mode Switch!):**
+   Stage 4 closes `B_staging` and hands it off to Stage 5 whenever **any** of four uniform conditions fires:
+   - `count >= max_count` (calibrated empirically in Phase 1 exit gate across `256` / `1024` / `4096`);
+   - `staged_bytes >= 64 MiB` (**hard memory cap** bounding `B_staging` + `B_frozen` to `<= 128 MiB` combined);
+   - Stage 3->4 input queue is empty (at live tip, single momentums flush immediately with sub-millisecond latency without any IBD/tip heuristic flag!); or
+   - `batch_age >= 50 ms` (bounds commit latency under trickle traffic).
+3. **Mandatory Stage-5 Drain Barriers:**
+   Stage 4 flushes `B_staging` (if non-empty) and waits for Stage 5 to fully drain `B_frozen` before executing any of four barrier events:
+   1. **Reorg (`pop()`) below the frozen boundary** (guarantees Stage 4 is the sole writer to `HotStateCache` and `redb` during `pop()`);
+   2. **Unknown-spork fail-closed halt** (per-height `spork_index.all_enforced_implemented(h)` commits strictly valid prefix `..=(enforcement_height - 1)` and drains before halting with `ErrUnknownActiveSpork`);
+   3. **Graceful `Node::stop()` shutdown**;
+   4. **Local Pillar momentum production** (ensures canonical state is durable before signing/broadcasting a Pillar block).
+4. **Two-Step Crash-Consistent Stage-5 Flush Order (`B_frozen` Lifetime):**
+   - **Step A:** Append all `N` height records of `B_frozen` to `HeightLog` and call `fdatasync` (`seg_*.dat` + `heights.idx`).
+   - **Step B:** Apply deduplicated `NomState`, `ChainCache`, `ChainCacheRb`, `Consensus`, and incremented `NomMeta[b"commit-tx-id"] = T + 1` in **one `redb` `WriteTransaction`** with `Durability::Immediate` (`fdatasync` dual-superblock commit).
+   - **Step C:** Update `HotStateCache` and bump `committed_tx_id = T + 1` across **all 256 shards** (§4.4.2 Rule 2), open `FrontierView(T + 1)` over the newly committed `ReadTransaction`, and swap `AtomicView<FrontierView>` (16-slot `RwLock<Arc<FrontierView>>`).
+   - **Step D:** Signal Stage 4 completion — Stage 4 drops `B_frozen` and swaps its base snapshot to `FrontierView(T + 1)` **only after Step C finishes**, at the next momentum boundary!
 
 ---
 
-## 5. Pillar 3 — Refined Acyclic Crate DAG (`L0`–`L9`), Type-Safe Errors & Zero-Alloc Core/VM
+## 5. Pillar 3 — Refined Acyclic Crate DAG (`L-1`–`L9.5`), 3-Way `ExecError` & Zero-Alloc Core/VM
 
-### 5.1 Upgraded 10-Layer (`L0`–`L9`) Acyclic Workspace DAG (15 Crates)
+### 5.1 Upgraded Acyclic Workspace DAG (`15` Production Crates + Dev-Only `zenon-testkit`)
 
-`zenon-rs` v2 upgrades the workspace topology to match `go-zenon-v1`'s clean `L0`–`L9` domain separation by:
-1. Extracting physical & overlay storage out of `zenon-common::db` into **`crates/zenon-store` (`L1`)**, leaving `zenon-common` (`L0`) 100% pure in-memory types, fixed-width math, crypto, error codes, sync primitives, and `ProtocolParams` (`0` disk or async network dependencies).
-2. **Eliminating the `zenon-pow -> zenon-wallet` coupling wart:** Moving OS CSPRNG byte generation (`fill_random_bytes` via `getrandom`) into `zenon-common::crypto` removes `zenon-wallet` from `zenon-pow/Cargo.toml`.
-3. **Eliminating the `zenon-vm -> zenon-wallet` & `zenon-genesis -> zenon-wallet` coupling warts:** Moving stateless Ed25519 signature verification (`verify_ed25519`) and public-key-to-address derivation into `zenon-common::crypto` restricts `zenon-wallet` (keystore/Argon2id/AES-GCM) strictly to `zenon-pillar`, `zenon-node`, and `zenon-app`!
+`zenon-rs` v2 upgrades the workspace topology to match `go-zenon-v1`'s clean domain separation while enforcing strict acyclic layering across both `[dependencies]` and `[dev-dependencies]`:
+1. Adding **`crates/zenon-testkit` (`L-1`, zero external AND zero internal dependencies, strictly `[dev-dependencies]` only)** so every crate from `zenon-common` up can run deterministic tape-based shrinking property tests without introducing any external test framework crates or DAG cycles.
+2. Extracting physical & overlay storage out of `zenon-common::db` into **`crates/zenon-store` (`L1`)** in Phase 1, leaving `zenon-common` (`L0`) pure in-memory types, `Uint<N>`/`Int<N>`/`WireInt`, crypto, `protowire`, **canonical RLP (`zenon-common::rlp`)**, error codes, sync primitives, and `ProtocolParams` (`0` disk or async network dependencies). Moving RLP to `L0` **eliminates the `zenon-p2p -> zenon-abi` edge**!
+3. **Eliminating `zenon-pow`/`zenon-vm`/`zenon-genesis` -> `zenon-wallet` coupling warts:** Moving OS CSPRNG (`fill_random_bytes` via `getrandom`), stateless Ed25519 verification (`verify_ed25519`), and public-key-to-address derivation into `zenon-common::crypto` restricts `zenon-wallet` (keystore/Argon2id/AES-GCM) strictly to `zenon-pillar`, `zenon-node`, and `zenon-app`!
 
 ```mermaid
 flowchart TD
-    L0["L0: zenon-common (types, U256/I512, crypto, protowire, errors, sync, RingLogger, ProtocolParams)"]
-    L1A["L1: zenon-abi (ABI, RLP, constants, 12 embedded definitions)"]
-    L1S["L1: zenon-store (HeightLog, redb 5.0 CoW B+Tree, AtomicSnapFile, FlatOverlay, HotStateCache, BatchCommitter)"]
+    LM1["L-1: zenon-testkit (dev-only: 0 external deps, 0 internal deps, WyRand + tape shrinking property harness)"]
+    L0["L0: zenon-common (types, Uint<N>/Int<N>/WireInt, crypto, protowire, rlp, errors, sync, ChannelLogger, 16-slot AtomicView, ProtocolParams)"]
+    L1A["L1: zenon-abi (ABI, constants, 12 embedded definitions)"]
+    L1S["L1: zenon-store (HeightLog, redb 5.0.1 CoW B+Tree, AtomicSnapFile, FlatOverlay, HotStateCache, Stage-5 Flusher)"]
     L2N["L2: zenon-nom (AccountBlock, Momentum, DetailedMomentum, iterative Proto/RLP/JSON)"]
     L2W["L2: zenon-wallet (BIP-39, SLIP-0010, Argon2id, AES-256-GCM KeyStore)"]
-    L2P["L2: zenon-p2p (DevP2P RLPx/UDPv4, Modern /znn/eth/1 + Kad, SwitcherServer)"]
+    L2P["L2: zenon-p2p (DevP2P RLPx/UDPv4, Modern P2P-A /znn/eth/1 + Kad, SwitcherServer)"]
     L3["L3: zenon-pow (CheckPoWNonce, PR #346 Legacy PoW, DynamicPlasma)"]
     L4["L4: zenon-chain (Chain, Pools, ChainCache, SporkIndex, TimestampIndex, DelegationIndex)"]
-    L5["L5: zenon-consensus (GoRandV1, Elections, Points, LegacyDposV1, ConsensusSwitcher)"]
-    L6["L6: zenon-vm (Ordered Verifier, Typestate VmContext, Stateless Supervisor, 12 Contracts)"]
+    L5["L5: zenon-consensus (GoRandV1, Elections, Points, Concrete SealVerifier, FinalityWatermark)"]
+    L6["L6: zenon-vm (Ordered Verifier, Typestate VmContext, 3-Way ExecError Supervisor, 12 Contracts)"]
     L7G["L6.5: zenon-genesis (Alphanet Embedded Genesis & Mock Genesis)"]
-    L7P["L7: zenon-protocol (eth/61 Handler, 4-Stage Sync Pipeline, 30-Block Reorg, Quarantine)"]
+    L7P["L7: zenon-protocol (eth/61 Handler, Stages 1-5 + 4b Sync Pipeline, 30-Block Reorg, Quarantine)"]
     L8["L8: zenon-pillar (PillarWorker, K-Way Max-Heap ContentSelector)"]
     L9N["L9: zenon-node (Node, Hardened HTTP/WS JSON-RPC 2.0, Subscribe, Deterministic MockNode)"]
     L9A["L9.5: zenon-app (znnd, libznn cdylib, devnet-keygen, genesishash)"]
 
+    L0 -.->|dev| LM1
     L1A --> L0
     L1S --> L0
     L2N --> L1A
     L2N --> L0
     L2W --> L0
-    L2P --> L1A
     L2P --> L1S
     L2P --> L0
     L3 --> L2N
@@ -640,34 +689,47 @@ flowchart TD
     L9A --> L0
 ```
 
-*(Note: `L9N` [`zenon-node`] directly depends on all `L0`–`L8` crates in `Cargo.toml`; transitive arrows from `L9N` to `L0`–`L6` are elided above strictly for visual legibility. Assigning `zenon-genesis` rank `L6.5` and `zenon-app` rank `L9.5` ensures `zenon-protocol` `[dev-dependencies] -> zenon-genesis` and `zenon-app -> zenon-node` satisfy strict `rank(dep) < rank(crate)` with **zero** special-case exceptions!)*
+*(Note: `L9N` [`zenon-node`] directly depends on all `L0`–`L8` crates in `Cargo.toml`; transitive arrows from `L9N` to `L0`–`L6` and dev-only arrows to `L-1` are elided above strictly for visual legibility. Assigning `zenon-testkit = -1`, `zenon-genesis = 6.5`, and `zenon-app = 9.5` ensures every `[dependencies]` AND `[dev-dependencies]` edge satisfies strict `rank(dep) < rank(crate)` with **zero** special-case exceptions!)*
 
-**CI Acyclic Layer Gate (`scripts/check_dag.py` over `cargo metadata --no-deps`):** Enforces strict `rank(dep) < rank(crate)` across **both `[dependencies]` AND `[dev-dependencies]`** with zero exceptions. All cross-layer integration suites requiring `MockNode` or `rpc` remain strictly in `crates/zenon-node/tests/`.
+**CI Acyclic Layer Gate (`scripts/check_dag.py` over `cargo metadata --no-deps`):** Enforces strict `rank(dep) < rank(crate)` across **both `[dependencies]` AND `[dev-dependencies]`** with zero exceptions, verifies `zenon-testkit` has 0 external / 0 internal deps and is never in any crate's normal `[dependencies]`, and verifies dependency budget caps per phase. All cross-layer integration suites requiring `MockNode` or `rpc` remain strictly in `crates/zenon-node/tests/`.
 
 ---
 
-### 5.2 Eliminating All 268 `deal_with_err` Panics, 12 `catch_unwind` Boundaries & `GoError` `&dyn Any` Reflection
+### 5.2 3-Way `ExecError`, Retained `Supervisor` `catch_unwind` Boundaries & `docs/DEAL_WITH_ERR_LEDGER.md` (`B1 + C2`)
 
-In `zenon-rs` v1, 268 call sites (`58` in `zenon-abi/src/definition/*`, `13` in `zenon-chain`, `197` in `zenon-vm`) call `deal_with_err(...)` to panic on storage/decode errors, relying on 7 `std::panic::catch_unwind` wrappers in `Supervisor` (`supervisor.rs:246..476`) that call `Backtrace::force_capture()` and convert panics into `VmError::VmRunPanic`! Worse, `zenon-protocol/src/error.rs` (383 LOC) emulates Go's `errors.Is`/`errors.As` via pointer-identity `Sentinel`s and `&dyn Any` downcasting over `Arc<dyn GoError>`.
+In `zenon-rs` v1, **`281` `deal_with_err` call sites** (mapped to **`252` core tracked Go `DealWithErr` sites** [`vm`: `221`, `chain`: `29`, `consensus`: `2`, `verifier`: `0`] + **`41` outer Go sites** = **`293` total Go sites** in [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md)) panic on storage/invariant/decode errors, relying on 7 `std::panic::catch_unwind` wrappers in `Supervisor` (`supervisor.rs:246..476`) to map panics to `ErrVmRunPanic`! Meanwhile, `zenon-protocol/src/error.rs` (383 LOC) emulates Go's `errors.Is`/`errors.As` via pointer-identity `Sentinel`s and `&dyn Any` downcasting over `Arc<dyn GoError>`.
 
-**`zenon-rs` v2 Type-Safe Error Separation Law:**
-1. **Consensus Rejection vs. Fatal Storage I/O Split:**
+Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would silently break Go consensus parity: in `go-zenon`, `ErrVmRunPanic` behaves **distinctly** from BOTH normal `Revert` (does NOT roll back to `saved_cp` to emit a status-2 receive/refund — discards the whole overlay and produces no block!) AND normal consensus rejections (excluded from `rejected_candidates` & peer quarantine per `sidechain_rejection.go:128`).
+
+**`zenon-rs` v2 Mandatory 3-Way `ExecError` Law (Gated on [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md) in Phase 4):**
+1. **Strict 3-Way Error Separation:**
    ```rust
-   /// Distinguishes deterministic consensus contract rejections (which roll back FlatOverlay to
-   /// saved_cp and emit a status-2 failed ContractReceive / refund!) from fatal local disk/corrupt
-   /// errors (which MUST abort momentum execution immediately and NEVER commit a bogus status-2 block!).
-   pub enum VmOutcomes<T> {
-       Ok(T),
-       ConsensusReject(VmError),   // All 148 deterministic verifier/VM/embedded error codes
-       FatalStore(StoreError),     // Disk I/O, CRC32 mismatch, corrupt B+Tree page -> abort batch!
+   /// Exact 3-way execution outcome preserving 100% parity with go-zenon's RecoverStack /
+   /// sidechain_rejection.go:128 semantics while eliminating panic-as-control-flow.
+   pub enum ExecError {
+       /// 1. Deterministic consensus contract rejection (all 148 verifier/VM/embedded error codes).
+       ///    Rolls back `FlatOverlay` to `saved_cp` and emits a status-2 failed ContractReceive / refund!
+       Revert(VmError),
+
+       /// 2. VM invariant violation / recovered panic (e.g., `SubBalance` underflow, unexpected
+       ///    numeric-bound overflow, or caught defense-in-depth panic inside `Supervisor`).
+       ///    WHOLE momentum/block overlay is discarded (NEVER checkpoint reset!), NO block is produced,
+       ///    and the candidate is EXCLUDED from `rejected_candidates` & peer quarantine (`sidechain_rejection.go:128`).
+       VmRunPanic(String),
+
+       /// 3. Fatal local disk I/O, CRC-32C mismatch, or corrupt B+Tree page.
+       ///    Aborts batch execution immediately (NEVER commits a status-2 block or corrupt state!).
+       FatalStore(StoreError),
    }
    ```
-   *(Note: Implemented cleanly as `Result<Result<T, VmError>, StoreError>` or `Result<T, ExecError>` where `ExecError::Revert(VmError)` rolls back the contract call while `ExecError::Store(StoreError)` propagates straight out of `Supervisor` via `?`!)*
-2. **Fallible Storage & Context Signatures (Deleting `deal_with_err`):**
-   - All `zenon-abi::definition::*` storage helpers (`get_*`, `save`, `delete`), `AccountStore` methods (`is_received`, `sequencer_pop_front`, `get_balance`, `set_balance`), `Mailbox` (`sequencer_push_back`), and `VmContext` methods (`add_balance`, `sub_balance`, `is_spork_enforced`) return `Result<_, StoreError>` / `Result<_, ExecError>`.
-   - Delete `zenon_common::errors::deal_with_err` completely (`#Cargo clippy::disallowed_methods` bans `unwrap`, `expect`, and `catch_unwind` across `zenon-vm`, `zenon-chain`, `zenon-consensus`, and `zenon-protocol` `src/`).
-3. **Typed `ProtocolError` Enum (Deleting `zenon-protocol/src/error.rs` `GoError`/`Sentinel`):**
-   - Replace `Arc<dyn GoError>` + `Sentinel` pointer comparisons with a flat `#[derive(Debug, Clone, Eq, PartialEq)] pub enum ProtocolError` carrying structured variants (`Verifier(VerifierError)`, `Vm(VmError)`, `UncommittedBody { inner: Box<ProtocolError>, peer_id: PeerId }`, `SideChainRejected(SideChainReason)`, `UnknownActiveSpork(Hash)`, `ImportDeferred { until: Instant }`, `Store(StoreError)`), with deterministic `quarantine_disposition(&self)` and `poisons_candidate_hash(&self) -> bool` methods.
+2. **Fallible Storage + Complete `docs/DEAL_WITH_ERR_LEDGER.md` Disposition (Phase 4 Gate):**
+   - Every single one of the **252 Go `DealWithErr` sites** is audited in [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md) with its exact `Go File:Line`, `Rust File:Line`, calling paths, Go recover boundary, Go outcome, and mandated Rust v2 disposition (`ExecError::VmRunPanic`, `ExecError::FatalStore`, `RpcError`, or background-task error log). Phase 4 cannot land without resolving every row of `docs/DEAL_WITH_ERR_LEDGER.md`.
+   - All `zenon-abi::definition::*` storage helpers (`get_*`, `save`, `delete`), `AccountStore` methods, `Mailbox`, and `VmContext` methods return `Result<_, StoreError>` / `Result<_, ExecError>`. `zenon_common::errors::deal_with_err` is deleted in Phase 4.
+   - **Numeric-bound overflow law:** Any unexpected intermediate numeric overflow outside `abi::pack`'s explicit mod-`2^256` mask returns **`ExecError::VmRunPanic` / hard error (NEVER `ExecError::Revert`)**.
+3. **Retained Defense-in-Depth `catch_unwind` at the 7 `Supervisor` Entry Points (`C2`):**
+   - Retain **exactly 1 defense-in-depth `std::panic::catch_unwind` boundary at each of the 7 `Supervisor` entry points** (`supervisor.rs`). Any unexpected panic caught there is logged at `ERROR` level and mapped strictly to **`ExecError::VmRunPanic(msg)` (NEVER `ExecError::Revert`)**, guaranteeing zero silent status-2 fabrication while matching Go's `defer RecoverStack()` safety net if an unanticipated bug panics in production.
+4. **Typed `ProtocolError` Enum (Deleting `zenon-protocol/src/error.rs` `GoError`/`Sentinel`):**
+   - Replace `Arc<dyn GoError>` + `Sentinel` pointer comparisons with a flat `#[derive(Debug, Clone, Eq, PartialEq)] pub enum ProtocolError` carrying structured variants (`Verifier(VerifierError)`, `Vm(VmError)`, `VmRunPanic(String)`, `UncommittedBody { inner: Box<ProtocolError>, peer_id: PeerId }`, `SideChainRejected(SideChainReason)`, `UnknownActiveSpork(Hash)`, `ImportDeferred { until: Instant }`, `Store(StoreError)`), with deterministic `quarantine_disposition(&self)` and `poisons_candidate_hash(&self) -> bool` methods (`VmRunPanic` returns `false` per `sidechain_rejection.go:128`).
 
 ---
 
@@ -675,13 +737,13 @@ In `zenon-rs` v1, 268 call sites (`58` in `zenon-abi/src/definition/*`, `13` in 
 
 #### 1. Fixed Stack-Buffer `ComputeHash` (`0` Heap Allocations)
 - **`AccountBlock::compute_hash(&self) -> Hash` (`crates/zenon-nom/src/account_block.rs`):**
-  - When `self.amount` is `WireUint::Inline(u256)` (100% of canonical blocks), assembles all 16 fields directly into a single **`let mut buf = [0u8; 306];`** stack array:
-    `[0..8] version || [8..16] chain_id || [16..24] block_type || [24..56] prev_hash || [56..64] height || [64..104] MA(40B) || [104..124] addr(20B) || [124..144] to_addr(20B) || [144..176] amount.to_bytes32() || [176..186] zts(10B) || [186..218] from_hash || [218..250] desc_hash || [250..282] data_hash || [282..290] fused_plasma || [290..298] difficulty || [298..306] nonce(8B)` -> `sha3_256(&buf)`.
+  - When `self.amount` is `WireInt::Inline { neg: false, mag }` (100% of canonical blocks), assembles all 16 fields directly into a single **`let mut buf = [0u8; 306];`** stack array:
+    `[0..8] version || [8..16] chain_id || [16..24] block_type || [24..56] prev_hash || [56..64] height || [64..104] MA(40B) || [104..124] addr(20B) || [124..144] to_addr(20B) || [144..176] mag.to_bytes32() || [176..186] zts(10B) || [186..218] from_hash || [218..250] desc_hash || [250..282] data_hash || [282..290] fused_plasma || [290..298] difficulty || [298..306] nonce(8B)` -> `sha3_256(&buf)`.
   - `descendant_blocks_hash()` streams `d.hash` (`[u8; 32]`) directly into a stack `Sha3_256` state (`0` `Vec` concat; `0` descendants -> `SHA3_256(b"")` const `EMPTY_SHA3`). `data_hash` uses `EMPTY_SHA3` when `data.is_empty()`.
 - **`Momentum::compute_hash(&self) -> Hash` (`crates/zenon-nom/src/momentum.rs`):**
   - Assembles fields into **`let mut buf = [0u8; 176];`**: hashes `buf[..160]` when `self.version < 2`, or `buf[..176]` (appending `be_u64(next_fusion_price)` + `be_u64(next_work_price)`) when `self.version >= 2`.
   - `content.hash()` streams each 60-byte `AccountHeader::to_bytes()` (`addr[20] || be_u64(height) || hash[32]`) **in exact slice order without sorting** into a stack `Sha3_256` hasher (`0` heap allocations).
-- **Cached Wire Sizes on `AccountBlock`:** `AccountBlock` caches `rlp_len: AtomicU32` and `proto_len: AtomicU32` (populated on decode or first query) so `AccountPool` and `ContentSelector` check byte budgets in `O(1)` without re-serializing blocks into throwaway `Vec<u8>`s.
+- **Cached Wire Sizes on `AccountBlock` (Strict Mutation Invalidation):** `AccountBlock` caches `rlp_len: AtomicU32` and `proto_len: AtomicU32` (`0` = uncached, populated on decode or first query) so `AccountPool` and `ContentSelector` check byte budgets in `O(1)` without re-serializing blocks into throwaway `Vec<u8>`s. **Mandatory Invalidation Rule:** EVERY mutator on `AccountBlock` (updating `data`, `hash`, `signature`, `public_key`, `nonce`, `fused_plasma`, `difficulty`, `descendant_blocks`, `changes_hash`, etc., or exposing `&mut` via setter helpers) **MUST reset BOTH `rlp_len` and `proto_len` to `0`** so stale cached wire lengths can never violate `ContentSelector` budgets!
 
 #### 2. Immutable `&AccountBlock` Verification (PR #339 Without `&mut` Mutation or Clones!)
 In `zenon-rs` v1, all 84 `EmbeddedMethod::validate_send_block` implementations take `&mut AccountBlock` and overwrite `block.data` with canonically re-packed ABI bytes, forcing `Supervisor::apply_block_with_status` to deep-clone `AccountBlock` beforehand and recompute `block.compute_hash() != pre_hash` afterward.
@@ -710,11 +772,11 @@ Capabilities are enforced at compile time rather than panicking via `.expect("..
 
 ---
 
-## 6. Pillar 4 — 4-Stage Multi-Core Sync Pipeline, O(1) Materialized Indexes & Consensus Seams
+## 6. Pillar 4 — Multi-Core Sync Pipeline (Stages 1–5 + 4b), O(1) Materialized Indexes & Consensus Boundaries
 
-### 6.1 The 4-Stage Concurrent Sync Pipeline (`crates/zenon-protocol/src/pipeline/`)
+### 6.1 The Multi-Core Sync Pipeline (`crates/zenon-protocol/src/pipeline/` — Stages 1–5 + Stage 4b)
 
-Replaces the single-peer sequential `Downloader` (`10ms`/`100ms` sleep loops + single-thread `ChainBridge` execution) with `go-zenon-v1`'s bounded 4-stage pipeline, using dedicated OS worker threads (`std::thread`) for CPU/prefetch work so Tokio network reactor tasks never stall:
+Replaces the single-peer sequential `Downloader` (`10ms`/`100ms` sleep loops + single-thread `ChainBridge` execution) with a bounded multi-stage pipeline using dedicated OS worker threads (`std::thread`) for CPU, prefetch, off-thread `ChangesHash` verification (Stage 4b), and asynchronous double-buffered disk flushing (Stage 5) so Tokio network reactor tasks and Stage 4's serial execution loop never stall on disk I/O:
 
 ```mermaid
 flowchart LR
@@ -723,20 +785,25 @@ flowchart LR
     C12["Bounded Channel (cap = 512 DetailedMomentums)"]
     S2["Stage 2 (NumCPU OS Threads): Stateless Pre-Verifier (Decode, Hash, Ed25519, PoW, Static ABI -> PreverifiedFlags)"]
     C23["Ordered Reassembly Buffer (cap = 512 PreverifiedMomentums)"]
-    S3["Stage 3 (8 OS Reader Threads): MVCC Snapshot Prefetcher (Warms 256-Shard HotStateCache)"]
-    C34["Coalesced Batch Queue (up to 256 Momentums/Batch)"]
-    S4["Stage 4 (Single-Writer L1 InsertGuard): FlatOverlay + Verifier + VM + 256-Mom BatchCommitter"]
+    S3["Stage 3 (8 OS Reader Threads): MVCC Snapshot Prefetcher (Warms 256-Shard HotStateCache @ snap_tx_id)"]
+    C34["Coalesced Batch Queue"]
+    S4["Stage 4 (Single-Writer L1 InsertGuard): FlatOverlay + Verifier + VM -> B_staging"]
+    S4B["Stage 4b (Off-Thread Workers): Streaming ChangesHash Verification (Strict Lower-Height Ordering)"]
+    S5["Stage 5 (Single FIFO Flusher Thread): B_frozen -> HeightLog + redb fdatasync -> 256-Shard HotStateCache + FrontierView(T+1)"]
 
     Peers <--> S1
     S1 --> C12 --> S2 --> C23 --> S3 --> C34 --> S4
+    S4 -.->|"Sorted Patch Streams"| S4B
+    S4B -.->|"Ordered Verdicts (<= i)"| S4
+    S4 -->|"B_staging -> B_frozen (1 In-Flight, <=64 MiB)"| S5
 ```
 
 #### Stage 1 — Async Multi-Peer Windowed Coordinator (`pipeline/fetcher_stage.rs`)
-- Finds common ancestor via binary search, then pipelines **`4 x 512` concurrent header windows** across top RTT/throughput-scored peers into a lock-free/fine-grained `4,096`-slot body assembly ring (`0` sleep-poll loops; event-driven `Notify` wakeups).
+- Finds common ancestor via binary search, then pipelines **`4 x 512` concurrent header windows** across top RTT/throughput-scored peers into a lock-free/fine-grained `4,096`-slot body assembly ring (`0` sleep-poll loops; event-driven `Notify` wakeups). All peer-keyed maps/rings use `std::collections::hash_map::RandomState` (§3.3.9 C6).
 - **Inbound Per-Peer Dual Token Buckets (`request_budget.rs`):** Enforces `8,192 lookups/s` (`32,768` burst, **`8x` cost penalty on DB miss** to defeat random-hash DoS!) and `16 MiB/s` outbound reply bandwidth (`64 MiB` burst) per peer.
 
 #### Stage 2 — Dedicated `NumCPU` Stateless Parallel Pre-Verifier (`pipeline/preverify_stage.rs`)
-- Runs on `std::thread::available_parallelism()` OS threads. Decodes wire frames (if raw), computes `Momentum::compute_hash()` and `AccountBlock::compute_hash()` (recursive descendants), runs Ed25519 signature checks (enforcing **PR #350**: `pub_key.len() != 32 || sig.len() != 64` -> `SIG_INVALID`, never panic!), secp256k1/BIP-340 checks, non-spork-gated PoW (`difficulty < 1 << 63`), and static ABI unpack/repack checks.
+- Runs on `std::thread::available_parallelism()` OS threads. Decodes wire frames (if raw), computes `Momentum::compute_hash()` and `AccountBlock::compute_hash()` (recursive descendants), runs cofactorless RFC 8032 Ed25519 `VerifyingKey::verify` (**NO `"batch"` feature, NEVER `verify_strict`**) fronted by a **per-thread raw-32B `VerifyingKey` LRU cache (`RandomState`, C6) with negative entries** (RETAINED per B6 after unbiased `docs/BASELINE_MANIFEST.md` measured `18.06 µs` cold vs `16.12 µs` cached = **`+10.7%` > 5%**; enforcing **PR #350**: `pub_key.len() != 32 || sig.len() != 64` -> `SIG_INVALID`, never panic!), secp256k1/BIP-340 checks, non-spork-gated PoW (`difficulty < 1 << 63`), and static ABI unpack/repack checks.
 - **MANDATORY Error-Precedence Preservation Contract (`PreverifiedMomentum`):**
   ```rust
   /// Unforgeable crate-private bitfield recording stateless crypto/hash/PoW results.
@@ -772,16 +839,26 @@ flowchart LR
   — Stage 4 wraps the error in `ProtocolError::UncommittedBody` (`poisons_candidate_hash() == false`). The delivering peer is quarantined for `1h`, **without** inserting `Momentum.Hash` into `rejected_candidates` (`4,096` cap, `1h` TTL), so a malicious peer cannot poison a valid canonical momentum hash for honest peers!
 
 #### Stage 3 — 8-Thread MVCC Snapshot State Prefetcher (`pipeline/prefetch_stage.rs`)
-- `8` OS threads acquire the latest lock-free `AtomicView<FrontierView>` snapshot (`1` atomic load, `0` mutexes) and pre-populate `HotStateCache` with positive/negative entries for every `Address`, `from_block_hash`, `[0x05]` mailbox key, and `ContractReceive` ancestor touched by the upcoming 256-momentum batch.
+- `8` OS threads acquire the latest zero-`unsafe` 16-slot `AtomicView<FrontierView>` snapshot (`snap_tx_id = view.commit_tx_id()`) and pre-populate `HotStateCache` with positive/negative entries for every `Address`, `from_block_hash`, `[0x05]` mailbox key, and `ContractReceive` ancestor touched by the upcoming batch. Every cache fill passes `snap_tx_id` and is discarded under the shard lock unless `snap_tx_id == shard.committed_tx_id` (§4.4.2 C1).
 
-#### Stage 4 — Single-Writer `InsertGuard` 256-Momentum Coalesced Executor (`pipeline/commit_stage.rs`)
-- Acquires `chain_insert_mu` (`L1`) once per batch (up to `256` momentums) and executes all momentums sequentially against a pooled `mom_overlay: FlatOverlay` (layered over `StateView::Staged(&committer.staged_view())`) + `BatchCommitter`:
+#### Stage 4 — Single-Writer `InsertGuard` Executor, Stage 4b Off-Thread `ChangesHash`, & Stage 5 Flusher (`pipeline/commit_stage.rs`)
+- Acquires `chain_insert_mu` (`L1`) and executes momentums sequentially against a pooled `mom_overlay: FlatOverlay` (layered over `StateView::Staged` reading `FlatOverlay -> B_staging -> B_frozen -> HotStateCache[T] -> durable StateSnapshot[T]`):
   1. **`AccountPool` IBD Fast-Path (`uncommitted_count == 0`) & Exact Intra-Momentum Account Chaining:**
      - `AccountPool` maintains `uncommitted_count: AtomicUsize`. When `uncommitted_count == 0`, Stage 4 skips `snapshot_uncommitted`, `AccountManager` map cloning, and `AccountPool::force_add_account_block_transaction`, and consumes `PreverifiedMomentum.detailed` by value (`0` `copy_account_blocks` clones!). Read misses on `AccountPool` return a stack `StableAccountView` without mutating `managers`.
-     - **Intra-Momentum Same-Address Chaining:** Within a single momentum `h_i`, multiple sequential blocks for the **same `Address`** chain directly through `mom_overlay`: each `AccountBlock` `b` (plus any `descendant_blocks`) executes in a block-scoped `block_overlay: FlatOverlay` reading `[0x03]||b.address` state from `&mom_overlay`; finalizes unprefixed `AccountBlock.ChangesHash` (`block_overlay.into_sorted_patch()`, **excluding** account `[0x00..0x02]` frontier keys) and checks `computed == b.changes_hash`; then writes `[0x03]||b.address||subkey` mutations **plus** account `set_frontier` keys (`[0x03]||addr||[0x00]`, `[0x03]||addr||[0x01]||hash`, `[0x03]||addr||[0x02]||be_u64(acct_h)` for `b` and descendants), `[0x08]||addr` ZNN balance mirrors, `[0x09]||hash -> AccountHeaderProto`, `[0x05]||hash -> be_u64(mom_h)`, and `[0x04]||to_addr` mailbox updates directly into `mom_overlay`! Thus the next block for `b.address` in `h_i` (and `apply_momentum`) observes all prior blocks' mutated state and `[0x00..0x02]` frontiers immediately. Once `Momentum.ChangesHash` is verified from `mom_overlay.into_sorted_patch()`, `mom_overlay` hands its patch to `BatchCommitter::stage_height(h_i)` (populating `StagedBatchView` for `h_{i+1}`) and calls `mom_overlay.clear()` (`0` arena reallocations).
-  2. **Clean Prefix `0..i` Commit on Mid-Batch Error & Non-Blocking `ImportDeferred` Handoff:**
-     - If momentum `i` (`0 <= i < N`) fails stateful verification, hits `ErrUnknownActiveSpork`, or encounters a side-chain fork, Stage 4 **flushes and commits valid prefix `0..i`** via `BatchCommitter::flush_prefix(i)` (`0` wasted work) and quarantines `batch[i].source_peer` (if attributable).
-     - If `EmbeddedReceiveCache` raises `ProtocolError::ImportDeferred { until }` (30s cooldown on repeated far-ancestor `ContractReceive` reconstruction) at index `i`, Stage 4 **never calls `sleep_until` on the OS worker thread** — it commits `0..i` and sends `PipelineControl::DeferSync { peer, resume_at: until, from_height: h_i }` back to Stage 1's async Tokio coordinator, which parks only that peer/session timer asynchronously via `tokio::time::sleep_until(until)`.
+     - **Intra-Momentum Same-Address Chaining:** Within a single momentum `h_i`, multiple sequential blocks for the **same `Address`** chain directly through `mom_overlay`: each `AccountBlock` `b` (plus any `descendant_blocks`) executes in a block-scoped `block_overlay: FlatOverlay` reading `[0x03]||b.address` state from `&mom_overlay`; extracts its sorted unprefixed patch (excluding account `[0x00..0x02]` frontier keys) for `AccountBlock.ChangesHash` verification (inline or Stage 4b); then writes `[0x03]||b.address||subkey` mutations **plus** account `set_frontier` keys (`[0x03]||addr||[0x00]`, `[0x03]||addr||[0x01]||hash`, `[0x03]||addr||[0x02]||be_u64(acct_h)` for `b` and descendants), `[0x08]||addr` ZNN balance mirrors, `[0x09]||hash -> AccountHeaderProto`, `[0x05]||hash -> be_u64(mom_h)`, and `[0x04]||to_addr` mailbox updates directly into `mom_overlay`! Thus the next block for `b.address` in `h_i` (and `apply_momentum`) observes all prior blocks' mutated state and `[0x00..0x02]` frontiers immediately. Once `mom_overlay` hands its patch to `B_staging` (`StagedBatchView` for `h_{i+1}`) and schedules `ChangesHash` verification in Stage 4b, `mom_overlay.clear()` reuses the arena with `0` reallocations.
+  2. **Stage 4b — Off-Thread Streaming `ChangesHash` Verification & Strict Ordering Law (`B7 + C3`):**
+     - Offloads `SHA3_256(Patch::dump())` computation for `AccountBlock.ChangesHash` and `Momentum.ChangesHash` onto worker threads within the current `B_staging` batch so SHA3 hashing does not stall Stage 4's serial VM loop.
+     - **MANDATORY Ordering Law (Zero Error-Precedence or Side-Effect Drift):**
+       1. **No action for height `j` before all lower heights (`< j`) clear Stage 4b:** Nothing for height `j` — neither error reporting, peer quarantine, `rejected_candidates` insertion, nor handoff of `B_staging` to Stage 5 — is acted upon until **all lower-height (`< j`) Stage-4b hash verdicts have returned `Ok`**!
+       2. **Exact within-height error precedence for height `j`:** Whenever a check that fails at height `j` executes **after** `changesHash` in `go-zenon` (for example, `producer` verification in `verifier/momentum.go`!), Stage 4 **waits for height `j`'s Stage-4b `changesHash` verdict before reporting that post-`changesHash` error**, guaranteeing the exact Go sentinel error and quarantine/poisoning disposition!
+       3. **Exact rewind & split error disposition on Stage-4b mismatch at height `i` (`C3`):** If Stage 4b detects a `ChangesHash` mismatch at height `i`, Stage 4 **discards `B_staging` entries for all heights `>= i`**, **unwinds all in-RAM materialized indexes (`SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`) for `>= i`**, flushes only the verified prefix `0..i` to Stage 5, and dispatches the exact error disposition matching `go-zenon` / `go-zenon-v1`:
+          - **`AccountBlock.ChangesHash` mismatch** (excluded from `AccountBlock.compute_hash()`) -> non-poisoning **`ProtocolError::UncommittedBody`** (`poisons_candidate_hash() == false`: quarantine delivering peer, do NOT insert `Momentum.Hash` into `rejected_candidates`).
+          - **`Momentum.ChangesHash` mismatch** (committed under `Momentum.compute_hash()`, yet commits to stored `AccountBlockProto` bytes including `AccountBlock.signature`, which is excluded from `AccountBlock.compute_hash()`!) -> **remembered validation error (`VerifierError::MChangesHashInvalid`, poisoning `rejected_candidates` per `go-zenon/verifier/errors.go:170`) ONLY when `Content.is_empty()`**; whenever **`Content.len() > 0`**, **ALWAYS** wrap in non-poisoning **`ProtocolError::UncommittedBody`** (`poisons_candidate_hash() == false`) unconditionally (matching `go-zenon-v1/internal/vm/supervisor/momentum_vm.go:238-242` — preventing an account owner from re-signing an included block with an alternate valid signature so all per-block checks pass while poisoning `Momentum.Hash`!).
+          Proven equivalent to serial execution by Bend law **`stage4b_changes_hash_matches_serial`** in `sync_reorg` (shaped like `parallel_preverify_matches_serial`), including an explicit **alternate-valid-signature witness and mutant** verifying non-empty-content `Momentum.ChangesHash` mismatches never poison `rejected_candidates`.
+  3. **Clean Prefix `0..i` Commit, Stage-5 Hand-Off & Non-Blocking `ImportDeferred`:**
+     - Before closing `B_staging` (on any unified trigger: `count >= max_count`, `staged_bytes >= 64 MiB`, input queue empty, or `age >= 50 ms`), Stage 4 drains all pending Stage-4b verdicts for `B_staging`, then hands `B_staging` to Stage 5 as `B_frozen` (at most 1 `B_frozen` in flight). When Stage 5 signals completion of `B_frozen` (post-`fdatasync` + all-256-shard `HotStateCache` bump + `FrontierView(T+1)` swap), Stage 4 swaps out `B_frozen` and advances its base snapshot atomically at a momentum boundary (§4.4.2–4.4.3).
+     - On mid-batch verification failure, `ExecError::VmRunPanic` (whole momentum overlay discarded, excluded from `rejected_candidates` & quarantine per `sidechain_rejection.go:128`), `ErrUnknownActiveSpork` (with Stage-5 drain barrier!), or side-chain fork at index `i`, Stage 4 verifies Stage-4b verdicts for `0..i`, commits valid prefix `0..i`, and quarantines `batch[i].source_peer` only when attributable.
+     - If `EmbeddedReceiveCache` raises `ProtocolError::ImportDeferred { until }` at index `i`, Stage 4 **never calls `sleep_until` on the OS worker thread** — it commits `0..i` and sends `PipelineControl::DeferSync { peer, resume_at: until, from_height: h_i }` back to Stage 1's async Tokio coordinator, which parks only that peer/session timer asynchronously via `tokio::time::sleep_until(until)`.
 
 ---
 
@@ -791,52 +868,19 @@ Eliminates every O(N) storage prefix scan and disk binary search on the consensu
 
 | Index Struct | Memory at 15M Heights | Exact Data Structure & Update Rule | Replaced v1 Bottleneck & Speedup |
 |---|---|---|---|
-| **`SporkIndex`** (`spork_index.rs`, `~140` LOC) | `< 4 KiB` | `frontier_mask: AtomicU64` (bitmask of enforced `ImplementedSpork`s at current frontier) + `Arc<SporkTable>` mapping `spork_id -> (activated, enforcement_height)`. Enforces **`height == 1 -> false`** and legacy **`Htlc -> BridgeAndLiquidity -> Accelerator`** implication ladder. Updated on `SporkContract` state writes & `pop()`. | Replaces `0x04\|\|0x00` DB/cache scans on every momentum & `AcknowledgementRequirement` check -> **`~3 ns` (`1` atomic load, `0` allocs)**. |
-| **`TimestampIndex`** (`time_index.rs`, `~130` LOC) | `~120 MiB` (`8B x 15M`) | Append-only paged array `Vec<Box<[u64; 65536]>>` indexed by `height` storing `timestamp_unix`. Bootstrapped sequentially from `HeightLog` in `< 150 ms` on open; `push` on commit, `truncate` on `pop()`. | Replaces `MomentumStore::get_momentum_before_time` disk `MomentumProto` binary search (`~15–24` DB reads) -> **`~40 ns` RAM `partition_point` (`0` DB reads)**. |
-| **`DelegationIndex`** (`delegation_index.rs`, `~380` LOC) | `~8–20 MiB` | `active_pillars: HashMap<String, PillarEntry>`, `backer_to_pillar: HashMap<Address, String>`, delegator-scoped `znn_balances: HashMap<Address, U256>`, materialized `pillar_weights: HashMap<String, U256>`, **`512`-height `VecDeque<DelegationUndo>`** ring buffer, + `4`-entry `epoch_delegations` LRU snapshot cache. Updated incrementally by inspecting `Momentum` `Patch` deltas (`PillarInfo`, `DelegationInfo`, `[0x08]\|\|backer`). | Replaces full-DB prefix scans every 300s election tick **AND** eliminates the 288-tick loop in `get_pillar_delegations_by_epoch` (`api_impl.rs:109-142`) -> **`< 20 µs` (`0` DB scans)**, proven equivalent by Bend theorem `delegation_index_matches_full_scan`. |
+| **`SporkIndex`** (`spork_index.rs`, `~140` LOC) | `< 4 KiB` | `frontier_mask: AtomicU64` (bitmask of enforced `ImplementedSpork`s at current frontier) + `Arc<SporkTable>` mapping `spork_id -> (activated, enforcement_height)`. Enforces **`height == 1 -> false`** and legacy **`Htlc -> BridgeAndLiquidity -> Accelerator`** implication ladder. Updated on `SporkContract` state writes & unwound on `pop()` / Stage-4b discard. | Replaces `0x04\|\|0x00` DB/cache scans on every momentum & `AcknowledgementRequirement` check -> **`~3 ns` (`1` atomic load, `0` allocs)**. |
+| **`TimestampIndex`** (`time_index.rs`, `~130` LOC) | `~120 MiB` (`8B x 15M`) | Append-only paged array `Vec<Box<[u64; 65536]>>` indexed by `height` storing `timestamp_unix`. Bootstrapped sequentially from `HeightLog` in `< 150 ms` on open; `push` on stage/commit, `truncate` on `pop()` / Stage-4b discard. | Replaces `MomentumStore::get_momentum_before_time` disk `MomentumProto` binary search (`~15–24` DB reads) -> **`~40 ns` RAM `partition_point` (`0` DB reads)**. |
+| **`DelegationIndex`** (`delegation_index.rs`, `~380` LOC) | `~8–20 MiB` | `active_pillars: HashMap<String, PillarEntry>`, `backer_to_pillar: HashMap<Address, String>`, delegator-scoped `znn_balances: HashMap<Address, U256>`, materialized `pillar_weights: HashMap<String, U256>`, **`512`-height `VecDeque<DelegationUndo>`** ring buffer, + `4`-entry `epoch_delegations` LRU snapshot cache. Updated incrementally by inspecting `Momentum` `Patch` deltas (`PillarInfo`, `DelegationInfo`, `[0x08]\|\|backer`) and unwound via `DelegationUndo` on `pop()` / Stage-4b discard. | Replaces full-DB prefix scans every 300s election tick **AND** eliminates the 288-tick loop in `get_pillar_delegations_by_epoch` (`api_impl.rs:109-142`) -> **`< 20 µs` (`0` DB scans)**, proven equivalent by Bend theorem `delegation_index_matches_full_scan`. |
 
 ---
 
-### 6.3 Four Pluggable Consensus Seams for Future Narwhal & Tusk (`ConsensusV2Spork`)
+### 6.3 Concrete Consensus Boundaries (Zero Speculative Single-Impl Traits)
 
-To make `zenon-rs` v2 architecture-ready for DAG-BFT (`Narwhal & Tusk` under a future `ConsensusV2Spork`) without touching `zenon-store`, `zenon-vm`, the 12 embedded contracts, or the 78 RPC endpoints later, `zenon-consensus` and `zenon-protocol` introduce four explicit zero-cost trait/adapter seams:
+To avoid speculative single-implementation trait abstraction (`YAGNI`) while keeping consensus verification cleanly decoupled from storage and protocol mechanics:
 
-```rust
-// Seam 1: ConsensusEngine & ConsensusSwitcher (crates/zenon-consensus/src/engine.rs)
-pub trait SealVerifier: Send + Sync {
-    fn verify_seal(&self, mom: &Momentum, parent: &FrontierView) -> Result<(), VerifierError>;
-    fn max_reorg_depth(&self) -> u64; // 30 for LegacyDposV1; 0 (instant QC finality) for NarwhalTuskV2
-}
-
-pub trait EpochStatsProvider: Send + Sync {
-    fn epoch_pillar_stats(&self, epoch: u64) -> Result<Arc<EpochStats>, StoreError>;
-    fn epoch_delegations(&self, epoch: u64) -> Result<Arc<Vec<PillarDelegation>>, StoreError>;
-}
-
-// Seam 2: MempoolDisseminator (crates/zenon-protocol/src/disseminator.rs)
-pub trait MempoolDisseminator: Send + Sync {
-    fn broadcast_local_tx(&self, block: Arc<AccountBlock>);
-    fn on_confirmed_headers(&self, headers: &[AccountHeader]);
-    // GossipMempoolV1 uses eth/61 TxMsg + AccountPool;
-    // NarwhalMempoolV2 swaps in /znn/narwhal/worker/1 batch certs + /znn/narwhal/primary/1 headers.
-}
-
-// Seam 3: OrderedSubDag -> DetailedMomentum Determinism Adapter (crates/zenon-consensus/src/subdag.rs)
-pub struct OrderedSubDag {
-    pub anchor_round: u64,
-    pub timestamp_unix: u64,
-    pub quorum_cert_bytes: Vec<u8>,
-    pub causal_blocks: Vec<Arc<AccountBlock>>,
-}
-// SubDagAdapter::into_detailed_momentum deduplicates (Address, Height) keeping first-seen in causal
-// order, executes the EXACT same Supervisor + MomentumVm + DynamicPlasma rules, and synthesizes a
-// canonical DetailedMomentum (Momentum.version = 3, QC in seal) -> 0 changes to Store/Cache/VM/RPC!
-
-// Seam 4: FinalityWatermark on VersionedStore (crates/zenon-store/src/versioned.rs)
-// VersionedStore::set_finalized_height(h: u64) atomically advances finalized_height; reorgs clamp
-// allowed rollback depth to min(seal_verifier.max_reorg_depth(), frontier_height - finalized_height)
-// (formally proven in Bend suite `elections_index`: finality_watermark_clamps_reorg_depth).
-```
+- **Concrete `SealVerifier` (`crates/zenon-consensus/src/seal_verifier.rs`):** Implements `LegacyDposV1` momentum seal & producer verification directly as a concrete struct over `StagedBatchView` / `FrontierView` (no `ConsensusSwitcher`, `MempoolDisseminator`, or `OrderedSubDag` speculative traits!).
+- **`EpochStatsProvider`:** Concrete methods on `Consensus` backed by `DelegationIndex` + `TimestampIndex` + `Consensus` table (`3 x 2,016` sharded LRUs).
+- **`FinalityWatermark` on `VersionedStore` (`crates/zenon-store/src/versioned.rs`):** Kept **ONLY as a default-`0` `AtomicU64`** (`finalized_height: AtomicU64::new(0)`), **never set in production** in v2. Explicitly tested (both unit tests and Bend `elections_index::finality_watermark_clamps_reorg_depth`) to leave the existing **30-deep reorg cap at `chain_bridge.rs:51`** 100% unchanged when `finalized_height == 0`!
 
 ---
 
@@ -849,32 +893,32 @@ pub struct OrderedSubDag {
 | Rank | Lock Owner & Field | Sync Type | Protected State & Acquisition Law |
 |---:|---|---|---|
 | **`L0`** | `Node::lifecycle_mu` + `DirLock` | `tokio::sync::Mutex` + OS `File::try_lock` | Serializes `Node::start()`, `unwind_start()`, and `Node::stop()`. Held only during node lifecycle transitions; `unwind_start()` calls internal unlock-free helpers (never re-locking `L0`). |
-| **`L1`** | `MomentumPool::chain_insert_mu` (`InsertGuard`) | `std::sync::Mutex<()>` | Single-writer canonical chain mutation token. Held **only** by Stage-4 coalesced committer, tip insert, or `PillarWorker` candidate commit (**released before P2P broadcast!**). |
-| **`L2`** | `SwitcherServer::p2p_mu`, `RpcServer::sub_mu`, `PillarWorker::working_mu` | `tokio::sync::Mutex` / `std::sync::Mutex` | Subsystem slot/cutover serialization. `PillarWorker` acquires `L2` for its 10s producer slot, briefly acquires `L1` to commit its generated momentum, and **drops `L1` before broadcasting over P2P (`L3`)**. |
-| **`L3`** | `PeerSet::peers_mu` -> `Peer::state_mu` | `std::sync::RwLock` -> `std::sync::Mutex` | Active P2P/protocol peer table -> per-peer head/known-LRU state. **Never** hold `L3` across `peer.disconnect()` or bounded channel sends. |
+| **`L1`** | `MomentumPool::chain_insert_mu` (`InsertGuard`) | `std::sync::Mutex<()>` | Single-writer canonical chain mutation token. Held **only** by Stage-4 executor, tip insert, `pop()` (after Stage-5 drain barrier), or `PillarWorker` candidate commit (**released before P2P broadcast!**). |
+| **`L2`** | `SwitcherServer::p2p_mu`, `RpcServer::sub_mu`, `PillarWorker::working_mu` | `tokio::sync::Mutex` / `std::sync::Mutex` | Subsystem slot/cutover serialization. `PillarWorker` acquires `L2` for its 10s producer slot, triggers Stage-5 drain barrier + briefly acquires `L1` to commit its generated momentum, and **drops `L1` before broadcasting over P2P (`L3`)**. |
+| **`L3`** | `PeerSet::peers_mu` -> `Peer::state_mu` | `std::sync::RwLock` -> `std::sync::Mutex` | Active P2P/protocol peer table (`RandomState` maps, C6) -> per-peer head/known-LRU state. **Never** hold `L3` across `peer.disconnect()` or bounded channel sends. |
 | **`L4`** | `AccountPool::ap_mu` | `std::sync::Mutex<PoolState>` | Uncommitted per-address `FlatOverlay` chains + `DynamicPlasma` state (merged into `PoolState`, eliminating the `accountPool.changes` vs `plasmaMu` ordering hazard!). |
-| **`L5`** | `VersionedStore::commit_mu`, `ConsensusStore::cache_mu` | `std::sync::Mutex` (sharded) | Disk superblock commit serialization; `ConsensusStore` uses `3 x 2,016` sharded point/election `LruMap`s + `4`-entry `epoch_delegations` `LruMap` (**readers never touch `commit_mu`** — they load `AtomicView<FrontierView>` lock-free!). |
-| **`L6`** | `HotStateCache` (256 shards), `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `WalletManager` | Leaf `Mutex` / `RwLock` / `AtomicU64` | **Strict leaf locks:** code holding an `L6` guard **MUST NEVER** acquire any `L0`–`L6` lock (`only L7 RingLogger` permitted). `WalletManager` scrubs keys via `Zeroize` on lock/drop. |
-| **`L7`** | `RingLogger` (`4,096`-slot MPSC ring) | Lock-free atomic ring | **Terminal leaf:** non-blocking atomic slot claim; safe to invoke from any rank `L0`–`L6`. (`EventPrinter` formats asynchronously via `RingLogger`, never calling `println!` under `L1`.) |
+| **`L5`** | `VersionedStore::commit_mu` (Stage-5 flusher / post-drain `pop()`), `ConsensusStore::cache_mu`, `AtomicView` 16-slot `RwLock<Arc<T>>` | `std::sync::Mutex` / striped `std::sync::RwLock` | Disk superblock commit serialization (`HeightLog` + `redb` `WriteTransaction`); `ConsensusStore` uses `3 x 2,016` sharded point/election `LruMap`s + `4`-entry `epoch_delegations` `LruMap` (**readers never touch `commit_mu`** — they clone `Arc<FrontierView>` from a striped zero-`unsafe` 16-slot `RwLock`!). |
+| **`L6`** | `HotStateCache` (256 shards, ascending `0..256`), `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `WalletManager` | Leaf `Mutex` / `RwLock` / `AtomicU64` | **Strict leaf locks:** code holding an `L6` guard **MUST NEVER** acquire any `L0`–`L6` lock (`only L7 ChannelLogger` permitted). `HotStateCache` is written ONLY by Stage-5 flusher on commit and Stage 4 on `pop()` post-drain (§4.4.2 C1). `WalletManager` scrubs keys via `Zeroize` on lock/drop. |
+| **`L7`** | `ChannelLogger` (`std::sync::mpsc::sync_channel(4096)`) | Zero-`unsafe` bounded MPSC channel | **Terminal leaf:** non-blocking `try_send` safe to invoke from any rank `L0`–`L6`. (`EventPrinter` formats asynchronously via `ChannelLogger`, never calling `println!` under `L1`.) |
 
 #### Mandatory Unlock-Before-Callback Law
 Event hubs (`MomentumEventHub`, `ConsensusEventManager`, `SubscribeServer`, `PeerSet`) store `Arc<[Arc<dyn Listener>]>` slices (copy-on-write on rare register/unregister), clone the `Arc` pointer in `O(1)`, **drop all locks**, and only then dispatch notifications. No lock in `MomentumPool`, `AccountPool`, `Consensus`, or `PeerSet` is ever held across listener callbacks, socket `.await` writes, or blocking channel sends.
 
-#### Deterministic `Start` & `Stop` Ordering (Including 5-Second Graceful RPC Drain!)
+#### Deterministic `Start` & `Stop` Ordering (Including Stage-5 Drain & 5-Second Graceful RPC Drain!)
 - **Startup (`Node::start`):**
   1. Acquire exclusive `DirLock` (`<DataDir>/.lock` via `File::try_lock()`) + verify no legacy LevelDB (`MANIFEST-*`/`*.ldb`) or v1 `fjall` (`keyspaces/`) files exist in `<DataDir>`.
   2. Raise process `RLIMIT_NOFILE` to `>= 2,048` (`min(hard_limit, 16_384)` on macOS/Linux).
-  3. Start `RingLogger` background flusher.
-  4. Open `zenon-store` (`StateBackend` + `HeightLog` crash reconciliation) -> initialize `Chain` (`Genesis`, `SporkIndex`, `TimestampIndex`, `DelegationIndex`, fail-closed startup check for unimplemented active sporks).
+  3. Start `ChannelLogger` background flusher.
+  4. Open `zenon-store` (`StateBackend` + `HeightLog` crash reconciliation + Stage-5 FIFO flusher thread) -> initialize `Chain` (`Genesis`, `SporkIndex`, `TimestampIndex`, `DelegationIndex`, fail-closed startup check for unimplemented active sporks).
   5. Start `Consensus` -> `WalletManager` -> `SubscribeServer` & `RpcServer` (`:35997` HTTP, `:35998` WS) -> `PillarManager`.
   6. Start **`ProtocolManager` + `SwitcherServer` (`:35995` P2P) LAST** so inbound peers never hit uninitialized subsystems.
-- **Shutdown (`Node::stop` — Reverse Order with RPC Pre-Close Drain):**
+- **Shutdown (`Node::stop` — Reverse Order with RPC Pre-Close & Stage-5 Drain):**
   1. Stop `PillarManager` (cancel active slot & join worker task).
-  2. **Gracefully stop `RpcServer` & `SubscribeServer` with a `5s` bounded drain timeout BEFORE closing storage** — stops accepting new HTTP/WS requests, cancels subscriptions, and waits up to `5s` for in-flight RPC handlers to drop their `FrontierView` snapshots so no handler ever reads a closed DB!
-  3. Stop `ProtocolManager` (terminate 4-stage pipeline, drain OS worker pools) -> stop `SwitcherServer` & flush `AtomicSnapFile` (`peerDB`/`nodeDB`).
+  2. **Gracefully stop `RpcServer` & `SubscribeServer` with a `5s` bounded drain timeout BEFORE closing storage** — stops accepting new HTTP/WS requests, cancels subscriptions, and waits up to `5s` for in-flight RPC handlers to drop their `Arc<FrontierView>` snapshots so no handler ever reads a closed DB!
+  3. Stop `ProtocolManager` (terminate Stages 1–4b pipeline & join OS worker pools) -> stop `SwitcherServer` & flush `AtomicSnapFile` (`peerDB`/`nodeDB`).
   4. Stop `Consensus` -> close & `Zeroize` `WalletManager`.
-  5. Flush & close `Chain` / `zenon-store` (draining 2-phase QSBR pending snapshots).
-  6. Flush & join `RingLogger` -> release `DirLock`.
+  5. **Drain Stage-5 FIFO flusher barrier** (`B_staging` + `B_frozen` flushed & `fdatasync`'d cleanly, thread joined) and close `Chain` / `zenon-store`.
+  6. Flush & join `ChannelLogger` -> release `DirLock`.
 
 ---
 
@@ -883,21 +927,23 @@ Event hubs (`MomentumEventHub`, `ConsensusEventManager`, `SubscribeServer`, `Pee
 1. **Zero-`BoxFuture` Transport & Unified `ProtoRw` (`crates/zenon-p2p/src/proto_rw.rs`):**
    - Replace trait-object `BoxFuture<'_, ...>` per-frame heap allocations (`server.rs:14-32`, `message.rs:176-249`) with native Rust 1.90 `async fn` in internal traits + a concrete `FrameIo` enum (`LegacyRlpx(RlpxIo)` | `ModernStream(LengthPrefixedIo)` | `TestPipe(MsgPipeRw)`).
    - **Delete copy-pasted `ProtoRw` & redundant Go `wstart`/`werr` token channels** (`legacy/peer.rs:142-255` and `libp2p/peer.rs:70-186`): a single shared `ProtoRw` acquires `writer_mu: tokio::sync::Mutex<FrameWriter>` directly (`-2` channel roundtrips and `-1` async mutex per outbound P2P frame!).
-2. **Transport-Neutral `PeerIdentity` & Preserved DevP2P Hardening:**
+2. **Transport-Neutral `PeerIdentity`, Hash-Flooding Protection (`C6`) & Preserved DevP2P Hardening:**
    - Replace leaky 64-byte secp256k1 `discover::Node` on `p2p::Server`/`Peer` with `PeerIdentity { id: PeerKey, endpoint: SocketAddr, transport: TransportKind }`.
+   - **All peer-keyed & network-reachable maps** (`PeerSet`, `BroadcastQueue` known-hash LRUs, `NodeDb`, `PeerDb`, Kad routing tables, inbound origin counters) **MUST use `std::collections::hash_map::RandomState`** (§3.3.9 C6).
    - Preserve 100% of DevP2P security & wire rules: `handshakeFrameSize = 2,057B` verifying egress/ingress MAC **before** decrypting frame length, stack-cloned `Sha3_256` running MACs (`0` allocs), disconnect code `0x0c` (`DiscSubprotocolError`), and PR #353 `enode://` validation.
    - Preserve outbound per-peer `BroadcastQueue` (`1,024` messages / `16 MiB` byte budget: `TxMsg` overflow disconnects peer with `DiscUselessPeer`; momentum overflow drops message **without** marking hash known).
 3. **Event-Driven Zero-Gap `SwitcherServer` Cutover (`crates/zenon-p2p/src/switcher/`):**
    - Deletes the `1s` timer-polling loop (`switcher/server.rs:367-495`). Subscribes directly to `SporkIndex::watch_libp2p_activation()` (`tokio::sync::watch`).
    - On activation at `Libp2pSpork` `enforcement_height`: pre-builds `ModernServer` state (loading `PeerDb` `AtomicSnapFile` and secp256k1 identity), **stops `LegacyServer` OUTSIDE `p2p_mu`** so TCP/UDP `:35995` unbinds cleanly without blocking readers, binds `ModernServer` on `:35995`, and atomically swaps `AtomicView<ActiveBackend>` (`< 5 ms` transition window).
-4. **Post-`Libp2pSpork` Wire-Exact Transport Specification (Accepted `D2 = P2P-A`, `~2,060` LOC in `crates/zenon-p2p/src/modern/`, `0` Extra Crates):**
-   - **Why Purpose-Built Over `rust-libp2p` (L1 Precedent):** Following the same systems rationale as **Polkadot/Parity's `litep2p`** (which replaced `rust-libp2p` in the Polkadot SDK), **Reth**, and **Commonware**, Zenon's post-`Libp2pSpork` network uses **zero** Gossipsub, QUIC, Relay, AutoNAT, WebRTC, or Bitswap — only stream-oriented `/znn/eth/1` and `/znn/kad/1.0.0` (`FIND_NODE`) plus `/ipfs/id/1.0.0` and `/ipfs/ping/1.0.0` over `TCP + /multistream/1.0.0 + Noise XX + /yamux/1.0.0`. Implementing this exact surface directly eliminates `rust-libp2p`'s `349`-crate (`76%` lockfile) footprint and `4,158` LOC of `SwarmShared` adapter glue (`zenon-p2p/src/libp2p/server.rs`).
+4. **Post-`Libp2pSpork` Wire-Exact Transport Specification (Accepted `D2 = P2P-A`, `~2,060` LOC in `crates/zenon-p2p/src/modern/`, `0` Extra Crates; `rust-libp2p` Retained Until Phase 8):**
+   - **Why Purpose-Built Over `rust-libp2p` (L1 Precedent):** Following **Polkadot/Parity's `litep2p`**, **Reth**, and **Commonware**, Zenon's post-`Libp2pSpork` network uses **zero** Gossipsub, QUIC, Relay, AutoNAT, WebRTC, or Bitswap — only stream-oriented `/znn/eth/1` and `/znn/kad/1.0.0` (`FIND_NODE`) plus `/ipfs/id/1.0.0` and `/ipfs/ping/1.0.0` over `TCP + /multistream/1.0.0 + Noise XX + /yamux/1.0.0`. Replacing `rust-libp2p` eliminates its `349`-crate (`76%` lockfile) footprint and `2,280` prod LOC (`+ 1,878` inline tests) of `SwarmShared` adapter glue (`zenon-p2p/src/libp2p/server.rs`).
+   - **Mandatory Retention of `rust-libp2p` Until Phase 8 for 3-Way Live Interop:** Because `Libp2pSpork` is not yet active on mainnet, `rust-libp2p` (`libp2p` + `libp2p-stream`) stays in-tree through Phase 7 as an in-process reference backend so Phases 6–8 can verify **3-way live interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`)** before evicting `libp2p`/`libp2p-stream` in Phase 8!
    - **Primary Implementation Modules (`P2P-A`):**
      - `multistream.rs` (`~120` LOC): `/multistream/1.0.0` varint-length-prefixed `\n`-terminated protocol negotiation (`ls` / exact match / `na`).
-     - `chacha20poly1305.rs` (`~160` LOC) + `noise_xx.rs` (`~350` LOC): `Noise_XX_25519_ChaChaPoly_SHA256` 3-message handshake (`-> e`, `<- e, ee, s, es + payload`, `-> s, se + payload`) using `curve25519-dalek` Montgomery X25519, `sha2::Sha256` HKDF, our hand-rolled ~160-LOC RFC 8439 `ChaCha20-Poly1305` AEAD (§3.3.10, `0` extra crates), and `libp2p` `NoiseHandshakePayload` protobuf (`PublicKey { Type = Secp256k1 (2), Data = compressed_33B }` + ECDSA signature over `"noise-libp2p-static-key:" || static_x25519_pub`), deriving exact `PeerId` (`0x00 || 0x25 || PublicKeyProto` identity multihash!).
+     - `chacha20poly1305.rs` (`~160` LOC) + `noise_xx.rs` (`~350` LOC): `Noise_XX_25519_ChaChaPoly_SHA256` 3-message handshake (`-> e`, `<- e, ee, s, es + payload`, `-> s, se + payload`) using `curve25519-dalek` Montgomery X25519, `sha2::Sha256` HKDF, our hand-rolled ~160-LOC RFC 8439 `ChaCha20-Poly1305` AEAD (**validated against full RFC 8439 + Wycheproof test vectors**, `0` extra crates), and `libp2p` `NoiseHandshakePayload` protobuf accepting **BOTH `Secp256k1 (2)` (33B compressed + ECDSA sig) AND `Ed25519 (1)` (32B pubkey + Ed25519 sig) remote peer identities** over `"noise-libp2p-static-key:" || static_x25519_pub`, deriving exact `PeerId` identity multihashes (`0x00 || varint(len) || PublicKeyProto`)!
      - `yamux.rs` (`~650` LOC): `/yamux/1.0.0` 12-byte big-endian frame header (`version=0, type, flags, stream_id, length`), `256 KiB` initial stream flow-control windows with `WindowUpdate` backpressure, `Ping`/`GoAway`, max `256` concurrent streams/peer.
      - `protocols.rs` (`~780` LOC): `/ipfs/ping/1.0.0` (32B echo), `/ipfs/id/1.0.0` / `/znn/id/1.0.0` (`Identify` protobuf), `/znn/kad/1.0.0` (Kademlia `FIND_NODE` protobuf RPC + 256 k-buckets, `alpha = 3`, `k = 20`), and `/znn/eth/1` (`[be_u32(code) || be_u32(len) || RLP(payload)]`). Enforces `maxPeers = 60`, `reservedOut = 16`, `maxInPerOrigin = 11` per `/16` IPv4 or `/48` IPv6 subnet, and existing hand-rolled UPnP/NAT-PMP.
-   - **Explicit Phase 6 Interop & Flow-Control Verification Focus:** Dedicated differential & stress tests validate **(a) Yamux `256 KiB` window flow control** (`WindowUpdate` replenishment thresholds, multi-window `<= 10 MiB` RLP body transfers without head-of-line deadlock, `SYN`/`FIN`/`RST` half-close state machine, and rogue `GoAway`/zero-window slow-loris peers) and **(b) `go-libp2p-kad-dht` `FIND_NODE` interop** (exact protobuf `Message` wire encoding, 256-bit SHA-256 XOR closeness routing, `alpha = 3` iterative lookup convergence, and `k = 20` `Peer` multiaddr synthesis against live `go-zenon` and `go-zenon-v1` nodes).
+   - **Explicit Phase 6–8 Interop & Flow-Control Verification Focus:** Dedicated differential & stress tests validate **(a) Yamux `256 KiB` window flow control** (`WindowUpdate` replenishment thresholds, multi-window `<= 10 MiB` RLP body transfers without head-of-line deadlock, `SYN`/`FIN`/`RST` half-close state machine, and rogue `GoAway`/zero-window slow-loris peers), **(b) `go-libp2p-kad-dht` `FIND_NODE` interop** (exact protobuf `Message` wire encoding, 256-bit SHA-256 XOR closeness routing, `alpha = 3` iterative lookup convergence, and `k = 20` `Peer` multiaddr synthesis), and **(c) 3-way live interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`)** covering both secp256k1 and Ed25519 peer identities before `rust-libp2p` is deleted in Phase 8.
    - *Contingency Reference — Non-Selected Option P2P-B:* `ModernBackend` isolates `crates/zenon-p2p/src/modern/` cleanly so trimmed `rust-libp2p` (`0.54`, without `upnp`/`autonat`/`macros`) remains a non-selected contingency reference with zero `zenon-protocol` surface impact.
 
 ---
@@ -927,112 +973,134 @@ Event hubs (`MomentumEventHub`, `ConsensusEventManager`, `SubscribeServer`, `Pee
 
 ---
 
-## 8. Non-Negotiable Consensus Parity Invariants & 11-Suite Formal Verification Upgrade
+## 8. Non-Negotiable Consensus Parity Invariants, Ledgers & 11-Suite Formal Verification Upgrade
 
-### 8.1 Master Consensus Parity Checklist (Zero Regressions Permitted)
+### 8.1 Master Consensus Parity Checklist & B11 Counterexample Classifications (Zero Regressions Permitted)
 
 Every single phase PR MUST preserve 100% byte-for-byte parity on all protocol invariants below:
 
 | Domain | Non-Negotiable Invariant (`go-zenon/dev` @ `175f3056` + PRs #339, #344, #346, #347, #350, #353) |
 |---|---|
-| **Protobuf Wire** | 4 schemas with exact tags: **`AccountBlockProto` skips tag `16`** (`15: fusedPlasma`, `17: difficulty`); `ProducerDetailProto.{factualNum,expectedNum}` use **`fixed32` (wire type 5)**; `AccountBlockProto.amount` = 32B BE left-padded (`>=2^256` un-truncated, `0 -> [0;32]`); `ConsensusPointProto` & `PillarDelegationProto` weights = **minimal BE** (`0 -> []`); `ConsensusPointProto.{prevHash,endHash}` decode `[] -> Hash::ZERO` (all other `HashProto`/`AddressProto` require exact `32B`/`20B`); deterministic `Point.content` sorted by `name`; iterative `MAX_DESCENDANT_DEPTH = 10_000`. |
-| **RLP & P2P Wire** | Iterative stack-safe RLP (`<= 10 MiB`); `AccountHeader` = nested `[Addr[20], [Hash[32], Height]]`; `Nonce` = `[[8B]]` (`0xc9 0x88 \|\| 8B`); `Amount` = minimal unsigned BE (`0 -> 0x80`, negative rejected); `Momentum` omits `Timestamp`/`producer` & trims trailing `0` `NextFusionPrice`/`NextWorkPrice`; `DetailedMomentum` rejects `0x80` nil; `/znn/eth/1` = `[be_u32(code) \|\| be_u32(len) \|\| RLP]`; `/znn/kad/1.0.0` DHT. |
+| **Protobuf Wire** | 4 schemas with exact tags: **`AccountBlockProto` skips tag `16`** (`15: fusedPlasma`, `17: difficulty`); `ProducerDetailProto.{factualNum,expectedNum}` use **`fixed32` (wire type 5)**; `AccountBlockProto.amount` = 32B BE left-padded (`>=2^256` un-truncated via `WireInt`, `0 -> [0;32]`); `ConsensusPointProto` & `PillarDelegationProto` weights = **minimal BE** (`0 -> []`); `ConsensusPointProto.{prevHash,endHash}` decode `[] -> Hash::ZERO` (all other `HashProto`/`AddressProto` require exact `32B`/`20B`); deterministic `Point.content` sorted by `name`; iterative `MAX_DESCENDANT_DEPTH = 10_000`. |
+| **RLP & P2P Wire** | Iterative stack-safe RLP in `zenon-common::rlp` (`L0`, `<= 10 MiB`); `AccountHeader` = nested `[Addr[20], [Hash[32], Height]]`; `Nonce` = `[[8B]]` (`0xc9 0x88 \|\| 8B`); `Amount` = minimal unsigned BE (`0 -> 0x80`, negative rejected); `Momentum` omits `Timestamp`/`producer` & trims trailing `0` `NextFusionPrice`/`NextWorkPrice`; `DetailedMomentum` rejects `0x80` nil; `/znn/eth/1` = `[be_u32(code) \|\| be_u32(len) \|\| RLP]`; `/znn/kad/1.0.0` DHT. |
 | **JSON Wire** | Iterative `MAX_DESCENDANT_DEPTH = 10_000`; `MAX_AMOUNT_DIGITS = 77` pre-parse guard; `"data":""` empty normalization (`DetailedMomentum` rejects `null` entries in `accountBlocks`); Unicode simple case-folding (`K -> k`, `ſ -> s`, last-key-wins); `"exceptedBlockNum"` preserved. |
 | **Preimage Hashes** | `HashHeight.bytes()` (40B) = `hash[32] \|\| be_u64(height)` vs **`AccountHeader.bytes()` (60B) = `addr[20] \|\| be_u64(height) \|\| hash[32]`**; empty `data`/`descendants`/`content` hash to **`SHA3_256(b"")` (`a7ffc6f8...`), NEVER `Hash::ZERO`**; `Momentum::compute_hash` hashes `content` **in exact list order without sorting** and includes `next_fusion_price`/`next_work_price` **ONLY when `version >= 2`**. |
 | **`ChangesHash` & Keys** | `SHA3_256(Patch::dump())` matches `goleveldb.Batch.Dump()` (`0x01 \|\| uvarint(\|k\|) \|\| k \|\| uvarint(\|v\|) \|\| v` Put, `0x00 \|\| uvarint(\|k\|) \|\| k` Delete); per-block overlay keys sorted lexicographically (`AccountBlock.ChangesHash` excludes `[0x00..0x02]`; `Momentum.ChangesHash` includes `[0x03]\|\|addr` sub-patches *with* account `[0x00..0x02]`, excludes momentum top-level `[0x00..0x02]`). |
 | **`le_u64` vs `be_u64` Keys** | **`RewardDepositHistory` (`[132] \|\| addr[20] \|\| le_u64(epoch)`)** and **`PillarEpochHistory` (`[0x05] \|\| le_u64(epoch) \|\| name`)** use **Little-Endian `u64` (`to_le_bytes()`)**! **`PillarEpochTerms` (`[0x06] \|\| SHA3_256(name) \|\| be_u64(effective_epoch)`)**, `bridge`, `chain`, `cache`, and `consensus` use **Big-Endian `u64` (`to_be_bytes()`)**. |
 | **`ChainCache` Semantics** | `CacheExtractor::delete` writes a **present 0-byte value** (`[0x01]` 1-byte tag in `ChainCache` B+Tree table) shadowing prior heights `< h`, whereas `pop()` and `prune_account_cache` issue physical B+Tree deletes (`NotFound`). |
-| **Zenon ABI & PR #339** | Selectors = **FIPS-202 `SHA3-256[0..4]`**; `int` widths `> 64` (`int256`) unpack **unsigned**; dirty padding ignored on scalars/addr/zts/`bytesN` **except `bool`** (strict); `T[N]` of dynamic `string[N]`/`bytes[N]` encodes **inline without outer offset word**; Issue #269 cumulative `decoded <= output.len()` aliasing guard; PR #339 post-DP trailing bytes -> `ErrABDataTrailingBytes`, non-canonical padding -> `ErrABHashInvalid` pre- and post-DP. |
-| **Crypto & PRNG** | `Sha3_256` (`0x06`) vs `Keccak256` (`0x01`) strict domain separation; Bech32 encode (`1`), decode Bech32 (`1`) + Bech32m (`0x2bc830a3`) + `convert_bits(5,8,pad=true)`; Ed25519 cofactorless RFC 8032 + PR #350 (`len(pub)!=32 -> ErrMSignatureInvalid`) + PTLC ZIP-215 & `[8]P != O`; secp256k1 **high-$S$** recovery (`recid 0..=3`, `header.wrapping_sub(31)`); BIP-340 **`verify_raw` 32B digest**; Base64 `\r\n` strip + trailing pad bits; Argon2id `0..7B` salts; `GoRandV1` 607-tap PRNG (`Perm(n)` consumes 1 tap at `i=0`). |
-| **Math, PoW & Sporks** | `I512::floor_div` (`Div` toward $-\infty$) in `dp::next_resource_price` vs `trunc_div` (`Quo`) in `pow`; `low_u64` wraparound; **Height-1 rule** (`is_spork_active(1) == false`); legacy ladder `Htlc -> BridgeAndLiquidity -> Accelerator`; `ReceiverMismatchEnforcementHeight = 10_109_240` (`chain_id == 1` only); `CommunitySporkAddress` windows `[10_109_240, 13_243_712)` & `[14_567_887, 19_791_986)`; `contractReceiveRules >= 14_567_887`; swapped chain-ID verifier sentinels; PR #346 unsigned vs legacy `>= 2^63` PoW; PR #347 `ChangeTssECDSAPubKey` curve check & `<65B` pre-DP vs `65B` post-DP; Issue #271 `EmbeddedRefundSpork`. |
+| **Zenon ABI & PR #339** | Selectors = **FIPS-202 `SHA3-256[0..4]`**; `int` widths `> 64` (`int256`) unpack **unsigned**; dirty padding ignored on scalars/addr/zts/`bytesN` **except `bool`** (strict); `T[N]` of dynamic `string[N]`/`bytes[N]` encodes **inline without outer offset word**; Issue #269 cumulative `decoded <= output.len()` aliasing guard; PR #339 post-DP trailing bytes -> `ErrABDataTrailingBytes`, non-canonical padding -> `ErrABHashInvalid` pre- and post-DP; wrapping mod `2^256` ONLY at `abi::pack` (`U256(n)`). |
+| **Crypto & PRNG** | `Sha3_256` (`0x06`) vs `Keccak256` (`0x01`) strict domain separation; Bech32 encode (`1`), decode Bech32 (`1`) + Bech32m (`0x2bc830a3`) + `convert_bits(5,8,pad=true)`; Ed25519 cofactorless RFC 8032 (**NO `"batch"` feature**) + PR #350 (`len(pub)!=32 -> ErrMSignatureInvalid`) + PTLC ZIP-215 & `[8]P != O`; secp256k1 **high-$S$** recovery (`recid 0..=3`, `header.wrapping_sub(31)`); BIP-340 **`verify_raw` 32B digest**; Base64 `\r\n` strip + trailing pad bits; Argon2id `0..7B` salts; `GoRandV1` 607-tap PRNG (`Perm(n)` consumes 1 tap at `i=0`); `RandomState` on all network-reachable maps & randomized 4-word `WyHash64` on internal maps (C6). |
+| **Math, PoW & Sporks** | `I512::floor_div` (`Div` toward $-\infty$) in `dp::next_resource_price` vs `trunc_div` (`Quo`) in `pow`; `low_u64` magnitude wraparound; **Height-1 rule** (`is_spork_active(1) == false`); legacy ladder `Htlc -> BridgeAndLiquidity -> Accelerator`; `ReceiverMismatchEnforcementHeight = 10_109_240` (`chain_id == 1` only); `CommunitySporkAddress` windows `[10_109_240, 13_243_712)` & `[14_567_887, 19_791_986)`; `contractReceiveRules >= 14_567_887`; swapped chain-ID verifier sentinels; PR #346 unsigned vs legacy `>= 2^63` PoW; PR #347 `ChangeTssECDSAPubKey` curve check & `<65B` pre-DP vs `65B` post-DP; Issue #271 `EmbeddedRefundSpork`. |
+
+#### Explicit B11 Counterexample Classifications (Consensus-Preserving Parity Rules)
+1. **B11 `#1` (Final `.Uint64()` Wraparound):** Preserve Go's low-64-bit magnitude wraparound (`Uint<N>::low_u64()`, `|x| mod 2^64`) at the final `.Uint64()` conversion sites (e.g., PoW target extraction & DP/plasma conversions) — never saturate or reject with `None` where Go truncates mod `2^64`.
+2. **B11 `#6` (`EndHash` Validation):** Keep strict `EndHash` validation on consensus point/header boundaries intact (do NOT loosen or skip `EndHash` checks during refactoring).
+3. **B11 `#7` (Background Crash Isolation):** Fix ONLY the background-task crash (log & recover cleanly without bringing down the process) — do NOT alter any consensus-visible state transitions or block validity outcomes.
+4. **B11 `#2`, `#3`, `#5`, `#8`–`#13` (Unchecked Edge Cases):** Preserve exact `go-zenon/dev` consensus-visible behavior for all unchecked cases (`#2`, `#3`, `#5`, `#8`–`#13`); never "fix" or reject historical/valid inputs where `go-zenon` accepts them!
+
+#### Commit-0 Verification Ledgers & Frozen Tooling Contract (`B9`, `B10`, `C4`, `C5`)
+- **Zero-Dep Property Testing (`crates/zenon-testkit`, `L-1`):** Dev-only crate with `0` external and `0` internal dependencies providing deterministic `WyRand` + tape-based shrinking (`Tape`, `Gen`, `check_prop`) so every crate `L0..L9` runs shrunk property tests with 1-command `ZENON_PROP_SEED` reproduction.
+- **Phase-0 Mutation Checking (`scripts/mutate_check.py`):** Hardlinked overlay mutation runner (`test/.scratch/overlay-ws/`, unlink + write fresh copy + `+2s` mtime bump, verifying working-tree SHA-256 unchanged) proving tests actively catch injected faults starting in Phase 0.
+- **Frozen Code-Only LOC Counter (`scripts/loc_audit.py` + `rustfmt.toml`):** Token-accurate Rust lexer tracking non-test, non-comment, non-blank code lines under frozen `rustfmt.toml` defaults (`edition = "2021"`, `max_width = 100`). The `-50%` code-only LOC goal is a **reported metric only** and NEVER justifies dropping a test, Bend law/mutant, or protocol check.
+- **Committed Ledgers Governing Phases 0–8:**
+  - [`docs/NUMERIC_BOUNDS.md`](NUMERIC_BOUNDS.md) — all **`173`** real Go `math/big.Int` sites mapped 1:1 to Rust (`26` `u128`/`i128`, `56` `U256`, `20` `I512`, `63` `U512`, `6` `U768`, `2` `WireInt`).
+  - [`docs/DEAL_WITH_ERR_LEDGER.md`](DEAL_WITH_ERR_LEDGER.md) — all **`252` core + `41` outer = `293` Go `DealWithErr` sites** mapped semantically to all **`281` Rust v1 `deal_with_err` sites** with unambiguous `StoreError`-kind dispatch (`StoreError::Io | Corrupt -> FatalStore`; `NotFound`/decode/underflow -> `VmRunPanic`) + `7` retained `Supervisor` `catch_unwind` boundaries (Phase 4 gate).
+  - [`docs/BUG_CATALOG.md`](BUG_CATALOG.md) — **100%** of `go-zenon@175f3056` non-merge commits (**`773`**: `247` Pass 1 [`189` `^fix(`, `45` `^fix:`, `13` `^Fix`] + `526` Pass 2) + **`24`** `zenon-rs` fixes (`RS-01..RS-24`) = **`797` entries** (**`391 INCLUDE`**, **`406 EXCLUDE`**).
+  - [`docs/TEST_MIGRATION_LEDGER.md`](TEST_MIGRATION_LEDGER.md) — complete v1 test inventory across all 14 v1 crates (**`215` files/modules, `1,644` `#[test]`/`#[tokio::test]` functions, `111,409` test LOC** per `scripts/loc_audit.py` [`111,377` inventoried test LOC + `32` `#[cfg(test)]` helper-hook lines], plus `6` fuzzer examples / `7,146` LOC); **NO test may be deleted or weakened without updating its row here and obtaining Fable 5.2 review sign-off**.
+  - [`docs/BASELINE_MANIFEST.md`](BASELINE_MANIFEST.md) — pre-Phase-0 Go & v1 benchmark numbers on Apple M5 Max (`18` cores, `48 GiB` RAM, macOS `26.5.1`), frozen archive SHA-256 checksums, and full `h = 14,506,513` mainnet census (`85.56M` keys, `20.89 GiB`).
 
 ---
 
-### 8.2 Upgrading `test/bend/` From 4 Suites (`160` Laws) to 11 Phase-Scoped Suites (`300` Laws, `195` Mutants, `48` Overlay Faults)
+### 8.2 Upgrading `test/bend/` From 4 Suites (`160` Laws) to 11 Phase-Scoped Suites (`301` Laws, `197` Mutants, `48` Overlay Faults)
 
 In `zenon-rs` v1, `test/bend/` covers only 4 rules (`ledger`, `escrow`, `plasma`, `rewards` = `160` laws) and requires building the entire `zenon-node` (`MockZenon`) binary before any trace can execute, while embedding 21 `#[cfg(feature = "bend-faults")]` hooks directly inside `crates/zenon-vm/src/`.
 
-`zenon-rs` v2 upgrades `test/bend/` to `go-zenon-v1`'s complete **11-suite formal verification matrix (`300` universal laws, `195` witnessed mutants, `48` node fault injections)**, verified by **Bend 2.0.40 (`--check-only`) + Lean 4.34.0 BendTT kernel (`--verdict`, zero `@unsafe` / `?TODO`)**:
+`zenon-rs` v2 upgrades `test/bend/` to `go-zenon-v1`'s complete **11-suite formal verification matrix (`301` universal laws, `197` witnessed mutants, `48` node fault injections)**, verified by **Bend 2.0.40 (`--check-only`) + Lean 4.34.0 BendTT kernel (`--verdict`, zero `@unsafe` / `?TODO`)**:
 
 | # | Bend Rule Suite | Target Layer / Phase | Laws | Witnessed Mutants | Overlay Faults | Core Proven Protocol & Architecture Invariants |
 |---:|---|---|---:|---:|---:|---|
-| 1 | **`arith_abi`** *(New)* | `L0`–`L2` (Phase 0) | `18` | `12` | `4` | `U256`/`I512` `floor_div` vs `trunc_div`, `low_u64` wrap, Bech32 `pad=true` 5-to-8 bit conversion, Issue #269 ABI aliasing bound & PR #339 canonical repack |
-| 2 | **`storage_overlay`** *(New)* | `L1`/`L4` (Phase 1) | `24` | `16` | `5` | `FlatOverlay` nested `save`/`reset` undo-log exactness, lexicographic `ChangesHash` sort, `BatchCommitter` in-RAM `rb_patch` left-inverse across native `Delete`, `ChainCache` 1-byte empty-value baseline prune, `HotStateCache` rewind |
+| 1 | **`arith_abi`** *(New)* | `L0`–`L2` (Phase 0) | `18` | `12` | `4` | `Uint<N>`/`I512` `floor_div` vs `trunc_div`, `low_u64` wrap, Bech32 `pad=true` 5-to-8 bit conversion, Issue #269 ABI aliasing bound & PR #339 canonical repack |
+| 2 | **`storage_overlay`** *(New)* | `L1`/`L4` (Phase 1) | `24` | `16` | `5` | `FlatOverlay` nested `save`/`reset` undo-log & `None` fall-through exactness, lexicographic `ChangesHash` sort, Stage-5 double-buffered `rb_patch` left-inverse across native `Delete`, `ChainCache` 1-byte empty-value baseline prune, 256-shard `commit_tx_id` `HotStateCache` coherence & rewind |
 | 3 | **`plasma`** *(Existing)* | `L3`/`L6` (Phase 2/5) | `54` | `37` | `4` *(of 7)* | QSR fusion conservation/caps, Submit vs Confirm vs Tick per-address skip (`content_selector.go:325`), PR #346 unsigned/legacy PoW monotonicity, Euclidean `dp::next_resource_price`, `DynamicPlasmaSpork` height-1 & delay gates |
 | 4 | **`pool_recency`** *(New)* | `L4` (Phase 2) | `20` | `14` | `3` *(of 7)* | `AccountPool` same-height `<` hash replacement spending once, atomic `ContractReceive`+descendant batch pop/rebase, `AcknowledgementRequirement` window & `uncommitted_count == 0` IBD fast-path equivalence |
-| 5 | **`elections_index`** *(New)* | `L4`/`L5` (Phase 3) | `22` | `15` | `4` | **Master equivalence theorem `delegation_index_matches_full_scan`** across arbitrary transfers/delegations/revocations/reorgs + **`finality_watermark_clamps_reorg_depth`** (`min(30, frontier - finalized)`) |
+| 5 | **`elections_index`** *(New)* | `L4`/`L5` (Phase 3) | `22` | `15` | `4` | **Master equivalence theorem `delegation_index_matches_full_scan`** across arbitrary transfers/delegations/revocations/reorgs + **`finality_watermark_clamps_reorg_depth`** (`finalized_height == 0` preserves exact 30-deep cap) |
 | 6 | **`ledger`** *(Existing)* | `L6` (Phase 4/5) | `20` | `16` | `3` *(of 10)* | Value conservation (`Bal.sum + Sends.pending`), overspend refusal, receive-once, recipient rule, confirmation & monotonic height checks |
 | 7 | **`rewards`** *(Existing)* | `L6` (Phase 5) | `53` | `31` | `7` *(of 10)* | Zero-lock delegation conservation, epoch snapshot settlement, `<=100` split & `EpochRewardTermsSpork`, Pillar `produced/expected`, Sentinel strict `> 90%` uptime, `max_ep_per_call = 50` post-DP cap, isolated `Collect` |
 | 8 | **`escrow`** *(Existing)* | `L6` (Phase 5) | `33` | `17` | `9` *(of 11)* | HTLC/PTLC/Stake/Fusion payout-once, non-overlapping expiry windows, pre-DP `Cancel` vs post-DP `Reclaim` (`ErrStakeAlreadyRevoked`), exact status-2 VM rollback refunds (`EmbeddedRefundSpork`) |
 | 9 | **`bridge_swap`** *(New)* | `L6` (Phase 5) | `22` | `15` | `2` *(of 11)* | Bridge `t`-of-`n` guardian majority fix (post-DP), `TimeChallenge` delay windows, PR #347 `ChangeTssECDSAPubKey` curve/padding rules, `Wrap`/`Unwrap` nonce uniqueness & `Swap` claim-once conservation |
-| 10 | **`sync_reorg`** *(New)* | `L2`/`L7` (Phase 6) | `18` | `12` | `4` | **`parallel_preverify_matches_serial`** (exact sentinel error precedence under `PreverifiedFlags`), `UncommittedBodyError` anti-poisoning, strict `>` 30-block reorg & prefix `0..i` batch commit + uncommitted restoration |
+| 10 | **`sync_reorg`** *(New)* | `L2`/`L7` (Phase 6) | `19` | `14` | `4` | **`parallel_preverify_matches_serial`** (exact sentinel error precedence under `PreverifiedFlags`), **`stage4b_changes_hash_matches_serial`** (`C3`: strict lower-height & post-`changesHash` ordering, `>= i` unwind, `AccountBlock.ChangesHash` & all `Content.len() > 0` `Momentum.ChangesHash` mismatches -> non-poisoning `UncommittedBody` [incl. explicit **alternate-valid-signature witness & mutant**], `Content.is_empty()` `Momentum.ChangesHash` -> poisoning `MChangesHashInvalid`), `UncommittedBodyError` anti-poisoning, strict `>` 30-block reorg & prefix `0..i` batch commit |
 | 11 | **`selector_rpc`** *(New)* | `L8`/`L9` (Phase 7) | `16` | `10` | `3` | `ContentSelector` all 5 budgets, atomic contract-receive+descendant inclusion, `>` vs `<` hash tie-break polarity, and JSON-RPC `25 MB` batch response cap (`-32003`) |
-| **Total** | **11 Suites** | **Layers `L0`–`L9`** | **`300`** | **`195`** | **`48`** | **100% Lean 4.34.0 `--verdict` kernel-checked, `0` `@unsafe`, `0` `?TODO`, 100% mutant & fault catch rate** |
+| **Total** | **11 Suites** | **Layers `L0`–`L9`** | **`301`** | **`197`** | **`48`** | **100% Lean 4.34.0 `--verdict` kernel-checked, `0` `@unsafe`, `0` `?TODO`, 100% mutant & fault catch rate** |
 
-#### Migrating `bend-faults` Out of Production Source Into Transient Source-Overlay Mutations (`test/bend/node_faults.py`)
-- **Zero Production Fault Code:** Delete `crates/zenon-vm/src/bend_faults.rs`, all 21 `#[cfg(feature = "bend-faults")]` blocks in `zenon-vm`, the `bend-faults` feature from `zenon-vm/Cargo.toml` and `zenon-node/Cargo.toml`, and `BEND_FAULTS_COMPILED_IN`! Production `crates/**` ships **zero fault-injection code**.
-- **How `node_faults.py` Transient Source-Overlay Works in Rust:**
-  1. `node_faults.py` materializes a lightweight hardlink/copy source mirror under `test/bend/.scratch/overlay-ws/` pointing `CARGO_TARGET_DIR` at a shared `test/bend/.scratch/target-faults/` incremental build cache.
-  2. Each of the 48 fault specifications in `node_faults.py` declares `(fault_name, crate_rel_file, exact_unique_anchor_snippet, mutated_snippet_emitting_armed_marker, target_test, expected_diff_tuple)`.
-  3. Because Cargo caches all unchanged upstream dependencies in `target-faults/`, mutating 1 line in e.g. `zenon-vm` or `zenon-store` incrementally recompiles only that leaf crate + test binary in `~1.5–3.0s`, emits `bend-fault-armed: <fault-name>` via the test-thread registry inside `test/bend/.scratch/overlay-ws/`, and verifies exact `(scenario, node_line, model_line)` diff equality!
+#### Atomic Phase-8 Cutover of `bend-faults` From Production Source Into Transient Source-Overlay Mutations (`test/bend/node_faults.py`)
+- **CRITICAL Transition Invariant (Keep `bend_faults.rs` Through Phase 7!):** `crates/zenon-vm/src/bend_faults.rs`, the `--features bend-faults` feature flag in `zenon-vm`/`zenon-node`, and `test/bend/run.sh`'s existing fault harness **MUST remain intact through Phases 0–7** so `test.yml` and `bend.yml` never break mid-migration! Only in **Phase 8** do we **atomically** delete `bend_faults.rs` + `bend-faults` feature flags and cut over `node_faults.py`, `run.sh`, `zenon-node`, `zenon-app`, and `.github/workflows/test.yml` in a single PR.
+- **How `node_faults.py` Transient Source-Overlay Works Safely in Rust (Hardlink & Mtime Invariant):**
+  1. `node_faults.py` materializes a lightweight hardlink mirror under `test/bend/.scratch/overlay-ws/` pointing `CARGO_TARGET_DIR` at a shared `test/bend/.scratch/target-faults/` incremental build cache.
+  2. **MANDATORY HARDLINK SAFETY:** Before writing any mutated `.rs` file inside `overlay-ws/`, `node_faults.py` (like `scripts/mutate_check.py`) **MUST `os.unlink(dst)` first and write a brand-new file — NEVER overwrite through a hardlink (which would silently corrupt the working tree!) — and bump `os.utime` by `+2s`** so Cargo never skips recompilation within 1-second filesystem mtime granularity!
+  3. Each of the 48 fault specifications declares `(fault_name, crate_rel_file, exact_unique_anchor_snippet, mutated_snippet_emitting_armed_marker, target_test, expected_diff_tuple)`. Mutating 1 line incrementally recompiles only that leaf crate + test binary in `~1.5–3.0s`, emits `bend-fault-armed: <fault-name>` via the test-thread registry inside `overlay-ws/`, and verifies exact `(scenario, node_line, model_line)` diff equality.
   4. **100% `run.sh` Backward Compatibility:** `crates/zenon-node/tests/bend_laws.rs` retains all 10 existing top-level `NODE_TESTS` and 8 `EXHAUSTIVE_TESTS` names alongside the 7 new suite top-level tests and exact `--show-output` markers (`bend-diff:`, `bend-check:`, `bend-unreadable:`, `bend-fault-armed:`, `exhaustive:`).
 
 ---
 
 ### 8.3 The 5-Gate Phase & Release Acceptance Protocol (+ 12 Fuzz Targets)
 
-Under accepted topological bottom-up migration (**`D4 = Option E-A`**), **Phases `0..6` enforce Gates 1–3 across the migrated crate prefix `L0..Lk`** (`cargo check/clippy/test -p <crate>` for every crate in `L0..Lk` + layer-local Bend 2.0.40 proof & trace runners that execute directly against `zenon-common`/`zenon-abi`/`zenon-store`/`zenon-chain`/`zenon-consensus`/`zenon-vm`/`zenon-protocol` without needing `zenon-node`!), and **Phases `7..8` enforce all 5 Gates across the entire `--workspace`**:
+Under accepted topological bottom-up migration (**`D4 = Option E-A`**) on branch `refactor/v2-architecture`, **Phases `0..6` enforce Gates 1–3 across the migrated crate prefix `L0..Lk`** (`PHASE_CRATES` in `.github/workflows/{test,bend}.yml`: `cargo check/clippy/test --locked -p <crate>` for every crate in `L0..Lk`, `scripts/check_dag.py`, `scripts/mutate_check.py`, `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh`, plus layer-local Bend trace runners), **Phase 5 gates end-to-end execution via the Headless Replay Harness (`L0–L6.5`)**, **Phase 7 restores full `--workspace`**, and **Phase 8 enforces all 5 Gates + atomic `bend_faults.rs`/`rust-libp2p` removal**:
 
 1. **Gate 1 — Build, Lint, Strict DAG & Dependency Budget:**
-   - `cargo fmt --all -- --check`
-   - Phases `0..6`: `cargo clippy -p <migrated_L0..Lk> --all-targets -- -D warnings`; Phases `7..8`: `cargo clippy --workspace --all-targets -- -D warnings`
-   - `python3 scripts/check_dag.py` (`cargo metadata --no-deps` strict `rank(dep) < rank(crate)` across prod **and** dev deps; in Phases `7..8`, asserts `15` direct `[workspace.dependencies]`, `Cargo.lock` external crate count `<= 60` (`~56` target), and **`0` duplicate crate versions**; GitHub Actions full-SHA pin check).
-2. **Gate 2 — Differential Golden-Vector & Coverage-Guided Fuzz Parity:**
-   - Phases `0..6`: `cargo test --locked -p <migrated_L0..Lk>` against all `testdata/vectors/*.json` suites for `L0..Lk`; Phases `7..8`: `cargo test --locked --workspace` (all 13 `testdata/vectors/*.json` suites from `tools/go-oracle/` with `0` `#[ignore]` tests).
-   - **12 `cargo-fuzz` / property targets** (`protowire_nom`, `rlp_nom`, `json_nom`, `zenon_abi`, `bech32_base64`, `uint256_div`, `patch_dump`, `state_backend_ops`, `http_ws_rpc`, `rlpx_frame`, `noise_yamux`, `preverify_equiv`).
+   - `cargo fmt --all -- --check` (using frozen `rustfmt.toml`)
+   - Phases `0..6`: `cargo clippy --locked -p <migrated_L0..Lk> --all-targets -- -D warnings`; Phases `7..8`: `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - `python3 scripts/check_dag.py` (`cargo metadata --no-deps` strict `rank(dep) < rank(crate)` across prod **and** dev deps; verifies `zenon-testkit` is dev-only with 0 external/internal deps; in Phase 8 asserts `15` direct `[workspace.dependencies]`, `Cargo.lock` external crate count `<= 60` (`~56` target), and **`0` duplicate crate versions**; GitHub Actions full-SHA pin check).
+   - `python3 scripts/loc_audit.py` + `docs/TEST_MIGRATION_LEDGER.md` updated & Fable 5.2 xHigh signed off on every commit.
+2. **Gate 2 — Differential Golden-Vector, Property (`zenon-testkit`) & Fuzz Parity:**
+   - Phases `0..6`: `cargo test --locked -p <migrated_L0..Lk>` + `python3 scripts/mutate_check.py`; Phases `7..8`: `cargo test --locked --workspace` (all 13 `testdata/vectors/*.json` suites from `tools/go-oracle/` with `0` `#[ignore]` tests).
+   - **12 `cargo-fuzz` / `zenon-testkit` property targets** (`protowire_nom`, `rlp_nom`, `json_nom`, `zenon_abi`, `bech32_base64`, `uint_div`, `patch_dump`, `state_backend_ops`, `http_ws_rpc`, `rlpx_frame`, `noise_yamux`, `preverify_equiv`).
 3. **Gate 3 — Formal Verification (`test/bend/run.sh`):**
-   - Bend 2.0.40 `--check-only` + Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK` across all unlocked suites up to `300` laws), `100%` of `195` witnessed mutants `caught`, layer-local trace runners in Phases `0..6`, and full `48` source-overlay node faults + sharded `DEPTH=4 SHARDS=6` exhaustive search in Phases `7..8`.
-4. **Gate 4 — `SIGKILL` Crash-Durability Chaos & 100k-Momentum Live Alphanet Replay (Phase 1 unit store chaos + Phase 8 full `znnd`):**
-   - Subprocess chaos test spawning `znnd`, feeding momentums + random `kill -9` (`SIGKILL`) at arbitrary points during `BatchCommitter` flush, restarting `znnd`, and asserting **`0` lost committed momentums, `0` corrupt superblocks/segments, and `nom == cache == consensus` frontier equality**.
-   - 100,000-momentum Alphanet archive replay asserting **100% identical `Momentum.Hash` and `Momentum.ChangesHash` at every height**.
-5. **Gate 5 — 3-Way 6-Node `mixed-testnet-fuzzer` & Full Alphanet Genesis-to-Tip Benchmark (Phase 8):**
+   - Bend 2.0.40 `--check-only` + Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK` across all unlocked suites up to `301` laws), `100%` of `197` witnessed mutants `caught`, layer-local trace runners in Phases `0..6`, and full `48` source-overlay node faults + sharded `DEPTH=4 SHARDS=6` exhaustive search in Phase 8.
+4. **Gate 4 — `SIGKILL` Crash-Durability Chaos & Deterministic Offline Archive Replay (`Phase 1` + `Phase 5` + `Phase 8`):**
+   - **Phase 1 Exit Gate (`B4 + C5`):** Standalone `zenon-store` tip-scale replay & `SIGKILL` store chaos over `docs/BASELINE_MANIFEST.md` key traces at `256` / `1024` / `4096` batch sizes (64 MiB cap).
+   - **Phase 5 Exit Gate:** **Headless Replay Harness (`L0–L6.5`)** replaying `docs/BASELINE_MANIFEST.md` archives (`alphanet_archive.bin` + `dense_stress_archive.bin`) without P2P/RPC and asserting **100% identical `Momentum.Hash` and `Momentum.ChangesHash` at every single height**!
+   - **Phase 8 Full `znnd` Gate:** Subprocess `SIGKILL` chaos (`kill -9` mid-Stage-5 flush -> restart -> `0` lost committed momentums, `nom == cache == consensus` frontier equality) + **Tier 2a & Tier 2b offline replay pass-line floors** (§1.1 & `docs/BASELINE_MANIFEST.md`).
+5. **Gate 5 — 3-Way Interop, 6-Node `mixed-testnet-fuzzer` & Tier-3 Sync Benchmark (Phase 8):**
+   - 3-way live post-`Libp2pSpork` interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`, secp256k1 + Ed25519 identities) signed off prior to evicting `libp2p`/`libp2p-stream`.
    - 6-node cluster (`2 go-zenon/dev + 2 go-zenon-v1 + 2 zenon-rs v2` + cold syncers + rogue `/znn/eth/1` peer) passing all 10 adversarial phases (DevP2P -> live `Libp2pSpork` cutover, Dynamic Plasma v1->v2, all 12 contracts, 240 ABI mutations, double-spend races, rogue wire attacks, `SIGKILL` recovery, 3v3 partition reorgs, cold sync, unknown-spork halt at `enforcementHeight - 1`).
-   - Live Alphanet `1 -> tip` (`14.8M+`) sync achieving **`>= 6,000 mom/s` sustained** (`< 30 min` total wall-clock) with `0` consensus diffs.
+   - **Tier 3 Sync Gate:** Local deterministic peer-set sync `>= 10,000 mom/s` sustained (`0` diffs) + public Alphanet Genesis-to-Tip run reported.
 
 ---
 
-## 9. Phased Implementation Roadmap (Phases 0–8)
+## 9. Phased Implementation Roadmap (Commit 0 + Phases 0–8)
 
-Following Accepted Decision **`D4 = Option E-A` (`spec/10` Bun Lesson #1)**, implementation proceeds strictly bottom-up (`L0 -> L9.5`) across **9 self-contained, phase-gated PRs (`Phases 0–8`)**, pairing each phase with `1 Implementer + 2 Adversarial Reviewers + 1 Fixer`. **Mechanical `Cargo.toml` Rule:** Each migrated crate drops superseded 3rd-party dependencies from its own `crates/<name>/Cargo.toml` in its phase, while root `[workspace.dependencies]` deletes each external crate **in the exact phase where its LAST consumer crate is migrated** — driving the locked trajectory **`53 -> 47 (P0) -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 41 (P6) -> 15 (P7)`** while keeping `cargo metadata` valid at every commit!
+Following Accepted Decision **`D4 = Option E-A` (`spec/10` Bun Lesson #1)**, implementation proceeds strictly bottom-up (`Commit 0`, then `L0 -> L9.5` across **9 phase-gated PRs `Phases 0–8`**) on branch `refactor/v2-architecture`, with **per-commit Fable 5.2 xHigh adversarial review sign-off**. **Mechanical `Cargo.toml` Rule:** Each migrated crate drops superseded 3rd-party dependencies from its own `crates/<name>/Cargo.toml` in its phase, while root `[workspace.dependencies]` deletes each external crate **in the exact phase where its LAST consumer crate is migrated** (keeping `libp2p` + `libp2p-stream` until Phase 8 3-way interop sign-off!) — driving the locked trajectory **`53 (C0) -> 47 (P0) -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 43 (P6) -> 17 (P7) -> 15 (P8)`** while keeping `cargo metadata` valid at every commit!
 
 ```mermaid
 flowchart LR
-    P0["Phase 0 (L0-L2): Foundation Math, Codecs & Wallet Primitives"]
-    P1["Phase 1 (L1): zenon-store (HeightLog + redb 5.0 CoW B+Tree + FlatOverlay + HotStateCache + BatchCommitter)"]
+    C0["Commit 0: Ledgers, zenon-testkit, Scripts, rustfmt.toml, Baseline & CI"]
+    P0["Phase 0 (L0-L2): Uint<N>/Int<N>/WireInt, RLP in L0, Codecs, C6, Wallet"]
+    P1["Phase 1 (L1): zenon-store, commit_tx_id, HotStateCache C1, Stage-5 Flusher & Tip-Scale Gate"]
     P2["Phase 2 (L3-L4): zenon-pow & zenon-chain (O(1) Indexes, IBD Fast-Path, Coalesced Cache)"]
-    P3["Phase 3 (L5): zenon-consensus (DelegationIndex Wiring & 4 Narwhal/Tusk Seams)"]
-    P4["Phase 4 (L6a): Type-Safe Errors (0 deal_with_err / catch_unwind) & Ordered Verifier"]
-    P5["Phase 5 (L6b-L6.5): Typestate VmContext, Immutable ValidateSendBlock, 12 Contracts & Genesis"]
-    P6["Phase 6 (L2/L7): P2P Modernization (P2P-A Wire-Exact Stack + Switcher) & 4-Stage Sync Pipeline"]
-    P7["Phase 7 (L8-L9.5): Pillar Max-Heap Selector, Minimal HTTP/WS RPC, FFI & MockNode"]
-    P8["Phase 8 (All): 11-Suite Bend Overlay Cutover, Docs/Docusaurus Sync & 5-Gate Benchmark"]
+    P3["Phase 3 (L5): zenon-consensus (DelegationIndex, Concrete SealVerifier, FinalityWatermark=0)"]
+    P4["Phase 4 (L6a): 3-Way ExecError, DEAL_WITH_ERR_LEDGER, 7 catch_unwind & Ordered Verifier"]
+    P5["Phase 5 (L6b-L6.5): Typestate VmContext, Immutable ValidateSendBlock, 12 Contracts, Genesis & Headless Replay Gate"]
+    P6["Phase 6 (L2/L7): P2P-A (+ rust-libp2p ref) & Stages 1-5 + 4b Pipeline"]
+    P7["Phase 7 (L8-L9.5): Pillar Selector, Minimal HTTP/WS RPC, FFI & MockNode (Full Workspace)"]
+    P8["Phase 8 (All): Atomic bend_faults Overlay Cutover, 3-Way Interop -> Evict rust-libp2p, Docs & 5-Gate Release"]
 
-    P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8
+    C0 --> P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8
 ```
 
 ### Detailed Work-Package Breakdown by Phase
 
-| Phase | Layer & Migrated Crate Prefix | Key Engineering Deliverables *(Cross-Ref to `go-zenon-v1` 8-Stage)* | Root `[workspace.dependencies]` Evictions *(Locked `53 -> 15` Trajectory!)* | Phase Gate (`L0..Lk` Prefix -> Full Workspace in P7) |
+| Phase | Layer & Migrated Crate Prefix | Key Engineering Deliverables | Root `[workspace.dependencies]` Evictions *(Locked `53 -> 15` Trajectory!)* | Phase Gate (`L0..Lk` Prefix -> Full Workspace in P7) |
 |---|---|---|---|---|
-| **Phase 0**<br>*Foundation, Math & Codecs* | `L0`–`L2`: `zenon-common`, `zenon-abi`, `zenon-nom`, `zenon-wallet` *(+ dead-dep trim in `node`/`app`)* | 1. Delete 0-import `tower`/`tower-http` lines from `zenon-node/Cargo.toml` & dead `clap` fns from `zenon-app`.<br>2. Implement stack `U256`/`U512`/`I512`/`WireUint` (`trunc_div` vs `floor_div`), `[u8; 306]`/`[u8; 176]` stack `ComputeHash`, cached `rlp_len`/`proto_len` *(Stage 7 math/hash)*.<br>3. Implement `protowire`, canonical RLP, Bech32/Bech32m (`pad=true`), `hex`, Go `base64`, `ripemd160`, `blake2b`, `bip39`, 7 ASCII validators, `std::sync` wrappers, `CancellationToken`, `TaskGroup`, `LruMap`, `AtomicView`, `RingLogger`, `DirLock`, `define_error!`.<br>4. Evict superseded deps from `common`/`abi`/`nom`/`wallet` manifests (`D3 = C-A`). | **Net `-6` (`53 -> 47`)**: `-7` (`prost-build` [0 users], `tower` & `tower-http` [0 `.rs` imports], `clap` [dead `app` fns], `argon2` [`wallet`], `blake2` [`common`], `bech32` [`common`]) `+1` (`getrandom`) | `cargo test -p {zenon-common,zenon-abi,zenon-nom,zenon-wallet}` + golden vectors + layer-local **Bend Suite #1: `arith_abi` (`18` laws, `12` mutants, `4` faults)** |
-| **Phase 1**<br>*`zenon-store` & MVCC Engine* | `L1`: new `crates/zenon-store` (replacing `zenon-common::db`) | 1. Build `HeightLog` (`256 MiB` segments + `16B/h` index, `1.0x` amp, `O(1)` `pread`/`ftruncate`).<br>2. Build `AtomicSnapFile` (`.tmp -> fsync -> rename`).<br>3. Build unified 5-table CoW B+Tree `StateBackend` via `RedbEngine` (`redb 5.0`, Accepted `D1 = S-B`), native `NomState` deletes + 1-byte `ChainCache` `PreserveEmptyValues` tag *(Stage 1 + Stage 3)*.<br>4. Build lock-free `FlatOverlay` (`Option<ValueSpan>`, `StateView::Staged`, `HistoricalView`), 256-shard `128 MiB` `HotStateCache` *(Stage 4)*, and 256-height `BatchCommitter` (`fdatasync` + `AtomicView<FrontierView>` QSBR) *(Stage 2)*. | **`+1` (`47 -> 48`: `+redb`)** *(Note: `fjall` stays in root `Cargo.toml` until its final consumer `zenon-node` migrates in Phase 7!)* | `cargo test -p zenon-store` + `patch_db.json` vectors + `SIGKILL` store chaos + layer-local **Bend Suite #2: `storage_overlay` (`24` laws, `16` mutants, `5` faults)** |
-| **Phase 2**<br>*PoW, Chain, Pools & O(1) Indexes* | `L3`–`L4`: `zenon-pow`, `zenon-chain` | 1. Port `zenon-pow` & `DynamicPlasma` onto `U256`/`I512` (`floor_div` vs `u128`/`i128` PoW); remove `zenon-wallet` from `zenon-pow`.<br>2. Rewire `MomentumStore`, `AccountStore`, `Mailbox`, `ChainCache` (`add_coalesced_batch` + `16,384` `last_plasma` LRU) onto `zenon-store` (`0` `Arc<dyn Db>`).<br>3. Build O(1) **`SporkIndex`**, **`TimestampIndex`**, and **`DelegationIndex`** (`512`-height undo ring) *(Stage 6)*.<br>4. Upgrade `AccountPool` (`ap_mu` rank `L4`, `uncommitted_count == 0` IBD fast-path, `StableAccountView`, explicit batch IDs) *(Stage 7)*. | **`0` (`48 -> 48`)**: per-crate manifest evictions of `fjall`, `prost`, `num-*`, `parking_lot`, `lru`, `tracing`, `thiserror` from `zenon-pow` & `zenon-chain` (`48` root deps) | `cargo test -p {zenon-pow,zenon-chain}` + `pow_dp.json`, `chain.json` + layer-local **Bend Suites #3 (`plasma`) & #4 (`pool_recency`: `20` laws, `14` mutants)** |
-| **Phase 3**<br>*Consensus & DAG-BFT Seams* | `L5`: `zenon-consensus` | 1. Wire `ElectionManager`, `Points`, and `ConsensusApi` (`get_pillar_delegations_by_epoch` `0`-loop lookup!) to `DelegationIndex`, `TimestampIndex`, and `zenon-store` `Consensus` table (`3 x 2,016` sharded LRUs, rank `L5`).<br>2. Replace dedicated OS `Condvar` thread with structured timer/task; retain `GoRandV1` (`Perm(n)` `i=0` tap).<br>3. Implement the **4 Pluggable Consensus Seams** (`SealVerifier`/`ConsensusSwitcher`, `MempoolDisseminator`, `OrderedSubDag -> DetailedMomentum` adapter, `FinalityWatermark`). | **`-1` (`48 -> 47`: `-prost` — `consensus` was last of `[common, nom, chain, consensus]`!)** | `cargo test -p zenon-consensus` + `consensus.json` + layer-local **Bend Suite #5: `elections_index` (`22` laws, `15` mutants, `4` faults)** |
-| **Phase 4**<br>*Type-Safe Errors & Verifier* | `L6a`: `zenon-abi` (defs), `zenon-vm::verifier` | 1. Eliminate **all 268 `deal_with_err` sites** and `zenon_common::errors::deal_with_err`, separating `ExecError::Revert(VmError)` from fatal `ExecError::Store(StoreError)`.<br>2. Port `AccountBlockVerifier` & `MomentumVerifier` onto `StateView`, `SporkIndex`, `U256`, and optional `PreverifiedMomentum` bit consultation (removing `zenon-wallet` from `zenon-vm`; preserving swapped chain-ID sentinels, PR #346, PR #350, height gates). | **`0` (`47 -> 47`)**: `deal_with_err` deleted; `#![deny(clippy::unwrap_used)]` enabled on `zenon-vm::verifier` (`47` root deps) | Verifier unit/oracle suites + layer-local **Bend Suite #6: `ledger` (`20` laws, `16` mutants)** |
-| **Phase 5**<br>*Zero-Alloc VM, 12 Contracts & Genesis* | `L6b`–`L6.5`: `zenon-vm`, `zenon-genesis` | 1. Replace `AccountVmContextImpl` + `Supervisor` `7` `catch_unwind` blocks with typestate `UserVmCtx` / `EmbeddedVmCtx` / `PlasmaVmCtx` / `GenesisVmCtx` over `FlatOverlay`; delete `zenon-vm/src/bend_faults.rs`.<br>2. Refactor all 84 `EmbeddedMethod::validate_send_block` fns to take **immutable `&AccountBlock`** returning `CalldataCheck` (PR #339 parity with `0` clones/mutations).<br>3. Port all 12 embedded contracts to `U256`/`U512`/`I512` & fallible storage.<br>4. Make `zenon-genesis` zero-clone (`&Momentum`), drop `zenon-wallet` dep, & unify JSON loader. | **`-2` (`47 -> 45`: `-ripemd` `[common, vm]`, `-regex` `[abi, wallet, vm]`)** | `cargo test -p {zenon-vm,zenon-genesis}` + `vm_scenarios.json`, `genesis.json` + layer-local **Bend Suites #7 (`rewards`), #8 (`escrow`), #9 (`bridge_swap`: `22` laws, `15` mutants)** |
-| **Phase 6**<br>*P2P Modernization & 4-Stage Sync Pipeline* | `L2` & `L7`: `zenon-p2p`, `zenon-protocol` | 1. Unify `ProtoRw` (delete `wstart`/`werr`), eliminate `BoxFuture`, migrate `NodeDb`/`PeerDb` to `AtomicSnapFile`, make `SwitcherServer` event-driven (stop legacy outside `p2p_mu`), and implement **Accepted `D2 = P2P-A`** (`~2,060`-LOC `Multistream 1.0 + Noise XX [RFC 8439 ChaCha20-Poly1305] + Yamux [256 KiB window flow control] + /znn/kad/1.0.0 [go-libp2p-kad-dht FIND_NODE interop] + /znn/eth/1`).<br>2. Delete `GoError`/`Sentinel` (`error.rs`); implement **4-Stage Sync Pipeline** (`Stage 1` `4x512` async fetch + dual token buckets + async `DeferSync` -> `Stage 2` `std::thread` `PreverifiedMomentum` + `UncommittedBodyError` -> `Stage 3` 8-thread MVCC prefetcher -> `Stage 4` intra-momentum chained `FlatOverlay` + `BatchCommitter` + `0..i` prefix commit) *(Stage 5)*. | **`-4` (`45 -> 41`: `-arc-swap`, `-socket2`, `-libp2p`, `-libp2p-stream` [sole user `zenon-p2p`], `-251` lockfile crates!)** + trim `tokio` to 5 features | `cargo test -p {zenon-p2p,zenon-protocol}` + `p2p.json` vectors + Yamux `256 KiB` window & `go-libp2p-kad-dht` `FIND_NODE` interop tests + layer-local **Bend Suite #10: `sync_reorg` (`18` laws, `12` mutants, `4` faults)** |
-| **Phase 7**<br>*Pillar, Minimal HTTP/WS RPC, FFI & `MockNode`* | `L8`–`L9.5`: `zenon-pillar`, `zenon-node`, `zenon-app` *(Full 15-Crate Workspace Complete!)* | 1. Upgrade `PillarWorker` & zero-copy `Arc<AccountBlock>` K-way max-heap `ContentSelector` (`>` vs `<` tie-break, 5 budgets).<br>2. Share single `Arc<Supervisor>`; fix `ConsensusCache` cold-start bug; update `legacy_db::check_data_dir` for LevelDB + `fjall`.<br>3. Replace 7.1k-LOC `axum`/`tokio-tungstenite`/`reqwest` RPC stack with ~970-LOC minimal `tokio` HTTP/1.1 + RFC 6455 WS transport + lock-free `FrontierView` RPC dispatch (`5s` graceful stop drain before DB close) + ~120-LOC platform `osInfo`.<br>4. Enforce `libznn` no-`exit` FFI safety; replace `MockZenonImpl` log-scraping/double-exec with typed `ExecutionReceipt` `MockNode`. | **`-26` final evictions (`41 -> 15`)**: `bip39`, `rand`, `hex`, `base64`, `alloy-rlp`, `num-bigint`, `num-traits`, `num-integer`, `bytes`, `fjall` [`-66` lockfile], `tokio-util`, `futures`, `parking_lot`, `lru`, `axum`, `tokio-tungstenite`, `reqwest`, `thiserror`, `anyhow`, `tracing`, `tracing-subscriber`, `fs2`, `flate2`, `sysinfo`, `url`, `tempfile` -> **Final `15` direct workspace dependencies (`~56` external crates in `Cargo.lock`, `0` duplicates, `-88%`)!** | **Full `cargo test --locked --workspace`**, `protocol_mock_tests`, `chain_tests`, `verifier_context_test` + **Bend Suite #11: `selector_rpc` (`16` laws, `10` mutants, `3` faults)** |
-| **Phase 8**<br>*Source-Overlay Faults, Docs Sync & 5-Gate Sign-Off* | `test/bend/`, `docs/`, `website/`, CI | 1. Upgrade `test/bend/node_faults.py` to transient source-overlay mutation (`48` faults across all 11 suites; `0` fault hooks in `crates/**`).<br>2. Update `PORTING.md` (fixing `embedded_tests.rs`/`e2e.rs` path drift), `OWNERSHIP.tsv` (`L0`–`L7` ranks), `AGENTS.md`, `docs/BEND_LAWS.md` (all 11 suites), `docs/MIXED_TESTNET_FUZZING.md`, and mirror into `website/docs/{architecture,verification,reference}/*` (`npm run typecheck && npm run build`).<br>3. Execute full **5-Gate Release Protocol** *(Stage 8)*. | Lockfile audited & frozen (`15` direct deps, `~56` external lockfile crates, `0` duplicates; `cargo audit` + `check_dag.py` enforced in `.github/workflows/test.yml`) | **All 5 Gates Green:** `300` Bend laws (`--verdict`), `195` mutants, `48` overlay faults, `SIGKILL` chaos, 3-way 6-node fuzzer, `6,000–10,000+ mom/s` Alphanet sync |
+| **Commit 0**<br>*Foundation Ledgers, Tooling & Baseline* | Repo-wide foundation (`L-1`: `crates/zenon-testkit`) | 1. Commit all 5 ledgers (`docs/NUMERIC_BOUNDS.md`, `docs/DEAL_WITH_ERR_LEDGER.md`, `docs/BUG_CATALOG.md`, `docs/TEST_MIGRATION_LEDGER.md`, `docs/BASELINE_MANIFEST.md`) & update `ARCHITECTURE_UPGRADE_PLAN.md`, `AGENTS.md`, `PORTING.md`.<br>2. Add zero-dep `crates/zenon-testkit` (`L-1`, tape-based shrinking property harness), `rustfmt.toml`, `scripts/{loc_audit,check_dag,mutate_check}.py`, and `refactor/**` prefix-gated CI in `.github/workflows/{test,bend}.yml`. | **`0` (`53 -> 53`)** (`zenon-testkit` adds `0` external deps!) | Full `--workspace` green (`PHASE_CRATES=""`), `check_dag.py` exit 0, `mutate_check.py` self-test green, `cargo fmt --check`, Bend proofs + 101 mutants green |
+| **Phase 0**<br>*Foundation, Math & Codecs* | `L0`–`L2`: `zenon-common`, `zenon-abi`, `zenon-nom`, `zenon-wallet` *(+ dead-dep trim in `node`/`app`; `zenon-common::db` kept until Phase 1)* | 1. Delete 0-import `tower`/`tower-http` lines from `zenon-node/Cargo.toml` & dead `clap` fns from `zenon-app`.<br>2. Implement const-generic `Uint<N>`/`Int<N>` (`U256`/`U512`/`U768`/`I512`) + `WireInt` (`trunc_div` vs `floor_div`, `low_u64`), `[u8; 306]`/`[u8; 176]` stack `ComputeHash`, cached `rlp_len`/`proto_len` invalidated to `0` on any mutation.<br>3. Implement `protowire`, **canonical RLP in `zenon-common::rlp` (`L0`)**, Bech32/Bech32m (`pad=true`), `hex`, Go `base64`, `ripemd160`, `blake2b`, `bip39`, 7 ASCII validators, `std::sync` wrappers, `CancellationToken`, `TaskGroup`, `LruMap`, **zero-`unsafe` 16-slot `RwLock<Arc<T>>` `AtomicView`**, **`sync_channel(4096)` `ChannelLogger`**, `DirLock`, `define_error!`, and **C6 hash flooding defense** (`RandomState` + 4-word randomized `WyHash64` + `secret[1]` regression test).<br>4. Pin `sha3` `features = ["asm"]`, `aes-gcm` `default-features = false, features = ["aes", "alloc"]`, `ed25519-dalek = "2"` (NO `"batch"`, NO `"rand_core"`). | **Net `-6` (`53 -> 47`)**: `-7` (`prost-build` [0 users], `tower` & `tower-http` [0 `.rs` imports], `clap` [dead `app` fns], `argon2` [`wallet`], `blake2` [`common`], `bech32` [`common`]) `+1` (`getrandom`) | `cargo test -p {zenon-testkit,zenon-common,zenon-abi,zenon-nom,zenon-wallet}` + golden vectors + `mutate_check.py` + layer-local **Bend Suite #1: `arith_abi` (`18` laws, `12` mutants)** |
+| **Phase 1**<br>*`zenon-store`, Stage-5 Flusher & Tip-Scale Exit Gate* | `L1`: new `crates/zenon-store` (retiring `zenon-common::db`) | 1. Build `HeightLog` (`256 MiB` segments + `16B/h` index, `1.0x` amp, `O(1)` `pread`/`ftruncate`) and `AtomicSnapFile`.<br>2. Build unified 5-table `RedbEngine` (`redb 5.0.1`, Accepted `D1 = S-B`) persisting monotonic **`commit_tx_id: u64` in `NomMeta`** (`C1`), native `NomState` deletes + 1-byte `ChainCache` `PreserveEmptyValues` tag.<br>3. Build `FlatOverlay` (`Option<ValueSpan>` + `None` fall-through on `get()` + reverse `undo_log`), **256-shard `HotStateCache` (`C1` single-writer + all-256-shard `committed_tx_id` bump + prefetcher `snap_tx_id` guard + reader `T == committed_tx_id` rule)**, and **Stage-5 double-buffered FIFO flusher (`B3`: `B_staging` + 1 in-flight `B_frozen`, `64 MiB` cap, unified triggers, 4 drain barriers, atomic boundary swap)**.<br>4. **Phase 1 Tip-Scale Exit Gate (`B4 + C5`):** Replay tip-scale traces from `docs/BASELINE_MANIFEST.md` through `zenon-store` at `256` / `1024` / `4096` (64 MiB cap) to empirically decide write-once hash-index placement and lock cache & batch sizes. | **`+1` (`47 -> 48`: `+redb`)** *(Note: `fjall` stays in root `Cargo.toml` until its final consumer `zenon-node` migrates in Phase 7!)* | `cargo test -p zenon-store` + `patch_db.json` vectors + `SIGKILL` store chaos + **Tip-Scale Exit Gate report** + layer-local **Bend Suite #2: `storage_overlay` (`24` laws, `16` mutants)** |
+| **Phase 2**<br>*PoW, Chain, Pools & O(1) Indexes* | `L3`–`L4`: `zenon-pow`, `zenon-chain` | 1. Port `zenon-pow` & `DynamicPlasma` onto `Uint<N>`/`I512` (`floor_div` vs `u128`/`i128` PoW; `add_chain_plasma` wide signed sum magnitude); remove `zenon-wallet` from `zenon-pow`.<br>2. Rewire `MomentumStore`, `AccountStore`, `Mailbox`, `ChainCache` (`add_coalesced_batch` + `16,384` `last_plasma` LRU) onto `zenon-store` (`0` `Arc<dyn Db>`).<br>3. Build O(1) **`SporkIndex`**, **`TimestampIndex`**, and **`DelegationIndex`** (`512`-height undo ring).<br>4. Upgrade `AccountPool` (`ap_mu` rank `L4`, `RandomState` maps, `uncommitted_count == 0` IBD fast-path, `StableAccountView`, explicit batch IDs). | **`0` (`48 -> 48`)**: per-crate manifest evictions from `zenon-pow` & `zenon-chain` (`48` root deps) | `cargo test -p {zenon-pow,zenon-chain}` + `pow_dp.json`, `chain.json` + layer-local **Bend Suites #3 (`plasma`) & #4 (`pool_recency`: `20` laws, `14` mutants)** |
+| **Phase 3**<br>*Consensus & Concrete Boundaries* | `L5`: `zenon-consensus` | 1. Wire `ElectionManager`, `Points`, and `ConsensusApi` (`get_pillar_delegations_by_epoch` `0`-loop lookup!) to `DelegationIndex`, `TimestampIndex`, and `zenon-store` `Consensus` table (`3 x 2,016` sharded LRUs, rank `L5`).<br>2. Replace dedicated OS `Condvar` thread with structured timer/task; retain `GoRandV1` (`Perm(n)` `i=0` tap) & B11 `#6` `EndHash` validation.<br>3. Implement concrete **`SealVerifier`** (no speculative Narwhal traits!) and test default-`0` **`FinalityWatermark`** `AtomicU64` leaving the 30-deep reorg cap at `chain_bridge.rs:51` unchanged. | **`-1` (`48 -> 47`: `-prost` — `consensus` was last of `[common, nom, chain, consensus]`!)** | `cargo test -p zenon-consensus` + `consensus.json` + layer-local **Bend Suite #5: `elections_index` (`22` laws, `15` mutants)** |
+| **Phase 4**<br>*3-Way `ExecError`, `DEAL_WITH_ERR_LEDGER` & Verifier* | `L6a`: `zenon-abi` (defs), `zenon-vm::verifier` | 1. **Gated on `docs/DEAL_WITH_ERR_LEDGER.md`:** Resolve all 252 Go `DealWithErr` sites onto **3-way `ExecError`** (`Revert(VmError)` / `VmRunPanic(String)` / `FatalStore(StoreError)`), delete `deal_with_err`, and **retain 1 defense-in-depth `catch_unwind` at each of the 7 `Supervisor` entry points -> `VmRunPanic` + error log (NEVER `Revert`)** (`B1 + C2`).<br>2. Port `AccountBlockVerifier` & `MomentumVerifier` onto `StateView`, `SporkIndex`, `Uint<N>`/`WireInt`, and optional `PreverifiedMomentum` bit consultation (removing `zenon-wallet` from `zenon-vm`; preserving swapped chain-ID sentinels, PR #346, PR #350, height gates). | **`0` (`47 -> 47`)**: `deal_with_err` deleted (`47` root deps) | Verifier unit/oracle suites + 100% `DEAL_WITH_ERR_LEDGER.md` audit + layer-local **Bend Suite #6: `ledger` (`20` laws, `16` mutants)** |
+| **Phase 5**<br>*Zero-Alloc VM, 12 Contracts, Genesis & Headless Replay Exit Gate* | `L6b`–`L6.5`: `zenon-vm`, `zenon-genesis` | 1. Replace `AccountVmContextImpl` with typestate `UserVmCtx` / `EmbeddedVmCtx` / `PlasmaVmCtx` / `GenesisVmCtx` over `FlatOverlay`. **KEEP `zenon-vm/src/bend_faults.rs` intact until Phase 8!**<br>2. Refactor all 84 `EmbeddedMethod::validate_send_block` fns to take **immutable `&AccountBlock`** returning `CalldataCheck` (PR #339 parity with `0` clones/mutations).<br>3. Port all 12 embedded contracts to `U256`/`U512`/`U768`/`I512` (wrapping mod `2^256` ONLY at `abi::pack`; overflow -> `VmRunPanic`) & fallible storage.<br>4. Make `zenon-genesis` zero-clone (`&Momentum`), validate via `WireInt` (`check_genesis` rejects `None`/negative/`> 2^256-1`), drop `zenon-wallet` dep.<br>5. **Phase 5 Exit Gate:** Run **Headless Replay Harness (`L0–L6.5`)** over `docs/BASELINE_MANIFEST.md` archives asserting 100% `Momentum.Hash` & `Momentum.ChangesHash` parity per height! | **`-2` (`47 -> 45`: `-ripemd` `[common, vm]`, `-regex` `[abi, wallet, vm]`)** | `cargo test -p {zenon-vm,zenon-genesis}` + `vm_scenarios.json`, `genesis.json` + **Headless Replay Harness (`L0–L6.5`)** + layer-local **Bend Suites #7 (`rewards`), #8 (`escrow`), #9 (`bridge_swap`: `22` laws, `15` mutants)** |
+| **Phase 6**<br>*P2P-A (+ `rust-libp2p` Interop Ref) & Stages 1–5 + 4b Pipeline* | `L2` & `L7`: `zenon-p2p`, `zenon-protocol` | 1. Unify `ProtoRw` (delete `wstart`/`werr`), eliminate `BoxFuture`, remove `zenon-abi` dep from `zenon-p2p` (RLP in `L0`), migrate `NodeDb`/`PeerDb` to `AtomicSnapFile`, make `SwitcherServer` event-driven (stop legacy outside `p2p_mu`), enforce `RandomState` on all peer maps (C6).<br>2. Implement **`D2 = P2P-A`** (`Multistream 1.0 + Noise XX [secp256k1 & Ed25519 peer IDs; ChaCha20-Poly1305 passing RFC 8439 + Wycheproof] + Yamux [256 KiB flow control] + /znn/kad/1.0.0 + /znn/eth/1`), **retaining `rust-libp2p` in-tree until Phase 8** for 3-way interop.<br>3. Delete `GoError`/`Sentinel` (`error.rs`); implement **Stages 1–5 + Stage 4b Sync Pipeline** (`Stage 4b` strict ordering + `>= i` unwind on mismatch; `Stage 5` double-buffered flusher wired; `VmRunPanic` excluded from `rejected_candidates` & quarantine). | **`-2` (`45 -> 43`: `-arc-swap`, `-socket2`)**; trim `tokio` to **7 prod features** (`["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"]`; `"test-util"` dev-only); **`libp2p`+`libp2p-stream` retained until Phase 8!** | `cargo test -p {zenon-p2p,zenon-protocol}` + `p2p.json` + RFC 8439/Wycheproof + Yamux `256 KiB` & `FIND_NODE` + **in-process `P2P-A <-> rust-libp2p` interop** + layer-local **Bend Suite #10: `sync_reorg` (`19` laws, `14` mutants)** |
+| **Phase 7**<br>*Pillar, Minimal HTTP/WS RPC, FFI & `MockNode`* | `L8`–`L9.5`: `zenon-pillar`, `zenon-node`, `zenon-app` *(Full 15+1 Crate Workspace Restored!)* | 1. Upgrade `PillarWorker` (Stage-5 drain barrier before produce) & zero-copy `Arc<AccountBlock>` K-way max-heap `ContentSelector` (`>` vs `<` tie-break, 5 budgets, mutation-invalidated cached wire lens).<br>2. Share single `Arc<Supervisor>`; fix `ConsensusCache` cold-start bug; update `legacy_db::check_data_dir` for LevelDB + `fjall`.<br>3. Replace 7.1k-LOC `axum`/`tokio-tungstenite`/`reqwest` RPC stack with ~970-LOC minimal `tokio` HTTP/1.1 + RFC 6455 WS transport + lock-free `FrontierView` RPC dispatch (`5s` graceful stop drain before Stage-5 drain & DB close) + ~120-LOC platform `osInfo`.<br>4. Enforce `libznn` no-`exit` FFI safety; replace `MockZenonImpl` log-scraping/double-exec with typed `ExecutionReceipt` `MockNode`. | **`-26` evictions (`43 -> 17`)**: `bip39`, `rand`, `hex`, `base64`, `alloy-rlp`, `num-bigint`, `num-traits`, `num-integer`, `bytes`, `fjall` [`-66` lockfile], `tokio-util`, `futures`, `parking_lot`, `lru`, `axum`, `tokio-tungstenite`, `reqwest`, `thiserror`, `anyhow`, `tracing`, `tracing-subscriber`, `fs2`, `flate2`, `sysinfo`, `url`, `tempfile` (`15` final + `libp2p`/`libp2p-stream` held for Phase 8 3-way interop) | **Full `cargo test --locked --workspace`** (`PHASE_CRATES=""`), `protocol_mock_tests`, `chain_tests`, `verifier_context_test` + **Bend Suite #11: `selector_rpc` (`16` laws, `10` mutants)** |
+| **Phase 8**<br>*Atomic Overlay Cutover, 3-Way Interop -> `rust-libp2p` Removal, Docs & 5-Gate Release* | `crates/zenon-vm`, `crates/zenon-p2p`, `test/bend/`, `docs/`, `website/`, CI | 1. Complete **3-way live post-`Libp2pSpork` interop sign-off (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`)**, then **evict `libp2p` & `libp2p-stream`** (`-251` lockfile crates).<br>2. **Atomic `bend-faults` Cutover:** Delete `crates/zenon-vm/src/bend_faults.rs` + `--features bend-faults` from `zenon-vm`/`zenon-node`/`test.yml` and upgrade `test/bend/node_faults.py` + `run.sh` to transient source-overlay mutation (`48` faults across 11 suites; unlink + write fresh copy + `+2s` mtime bump; `0` fault hooks in `crates/**`).<br>3. Sync `PORTING.md`, `OWNERSHIP.tsv`, `AGENTS.md`, `docs/BEND_LAWS.md`, `docs/MIXED_TESTNET_FUZZING.md`, and `website/docs/*` (`npm run typecheck && npm run build`).<br>4. Execute full **5-Gate Release Protocol** & verify Tier 1 / 2a / 2b / 3 pass-line floors against `docs/BASELINE_MANIFEST.md`. | **`-2` final evictions (`17 -> 15`: `-libp2p`, `-libp2p-stream`)** -> Lockfile audited & frozen (**`15` direct deps, `~56` external lockfile crates, `0` duplicates**; `cargo audit` + `check_dag.py` enforced in CI) | **All 5 Gates Green:** `301` Bend laws (`--verdict`), `197` mutants, `48` overlay faults, `SIGKILL` chaos, 3-way 6-node fuzzer, Tier 1/2a/2b/3 pass-line floors met |
 
 ---
 
@@ -1040,8 +1108,9 @@ flowchart LR
 
 | Risk Area | Failure Mode if Mishandled | Concrete Mitigation Built Into This Plan |
 |---|---|---|
-| **On-Disk Format Upgrade (`v1 fjall -> v2 zenon-store`)** | Operator starts `znnd` v2 against an existing Go LevelDB or `zenon-rs` v1 `fjall` `--data` directory | `legacy_db::check_data_dir` runs at Step 1 of `Node::start()` before creating any files, detecting both LevelDB (`MANIFEST-*`/`*.ldb`) and `fjall` (`keyspaces/`/`version`) markers and exiting cleanly with instructions to sync a fresh `--data` dir (`< 20–30 min` at `6,000–10,000+ mom/s`). |
-| **Subtle Numeric Overflow or `Div` vs `Quo` Drift** | Reward multiplication overflows 256 bits, or `dp::next_resource_price` uses `trunc_div` instead of `floor_div` | All intermediate reward/DP calculations type-check through `U512`/`I512` (which have **no** `std::ops::Div` trait impl, forcing explicit `.trunc_div()` vs `.floor_div()` at every call site!), verified by `pow_dp.json`, `vm_scenarios.json`, and Bend suites `arith_abi`, `plasma`, and `rewards`. |
-| **Stage-2 Parallel Pre-Verify Error-Order Drift** | Rejecting a bad signature in Stage 2 masks an earlier `version`/`chain_id`/`MA` sentinel error or misattributes peer quarantine | Stage 2 **never rejects** — it writes `BlockPreverifyBits`, and Stage 4 evaluates contextual checks in exact `go-zenon` sequence before reading precomputed crypto bits (proven by Bend `sync_reorg::parallel_preverify_matches_serial` + 12th fuzz target `preverify_equiv`). |
-| **Post-`Libp2pSpork` Yamux Flow Control & Kad Interop (`P2P-A`)** | Multi-megabyte RLP body stalls on Yamux `256 KiB` stream window or `FIND_NODE` protobuf/routing diverges against `go-libp2p-kad-dht` | Phase 6 dedicated Yamux `256 KiB` `WindowUpdate` stress tests + `go-libp2p-kad-dht` `FIND_NODE` interop suite + `noise_yamux` fuzz target + Gate 5 3-way 6-node `mixed-testnet-fuzzer` (`go-zenon` + `go-zenon-v1` + `zenon-rs` v2) across live `Libp2pSpork` cutover and rogue `/znn/eth/1` attacks (with `ModernBackend` keeping `P2P-B` strictly isolated as a contingency reference). |
-| **Mid-Batch Unknown Spork or `SIGKILL` Power Loss** | 256-momentum `BatchCommitter` commits across an unimplemented spork height or loses momentums on `kill -9` | Per-height `spork_index.all_enforced_implemented(h)` check flushes `0..(h-1)` (`enforcement_height - 1`) and halts before `h`; dual-superblock `redb` CoW `fdatasync` + `HeightLog::reconcile_to(btree_frontier)` guarantees `0` lost committed momentums under Gate 4 `SIGKILL` chaos testing. |
+| **On-Disk Format Upgrade (`v1 fjall -> v2 zenon-store`) & Tip-Scale Write Amp (`B4 + C5`)** | Operator starts `znnd` v2 against a Go LevelDB or `fjall` `--data` dir, OR write-once random-hash keys (`28.14M` keys = `49.75%` of frontier at `h=14.51M`: `0x01`/`0x05`/`0x09`/`0x03\|\|0x01`/`0x03\|\|0x06`/`0x04\|\|0x04`/`0x04\|\|0x06`) amplify `redb` CoW splits | `legacy_db::check_data_dir` rejects LevelDB/`fjall` markers at Step 1 of `Node::start()`; **Phase 1 Tip-Scale Exit Gate** empirically benchmarks `zenon-store` against real Alphanet traces (`kv_trace_alphanet.bin`, `docs/BASELINE_MANIFEST.md`) at `256`/`1024`/`4096` (64 MiB cap) before Phase 2 to lock table layout, cache size, and batch size. |
+| **Cache / Snapshot Coherence Under Stage-5 Async Flush (`C1 + B3`)** | Readers on `FrontierView(T)` observe post-commit/post-`pop()` `HotStateCache` mutations, or Stage-3 prefetcher overwrites fresh entries with stale snapshot reads | Monotonic `commit_tx_id: u64` persisted in `NomMeta` (never height!); single writer (Stage-5 flusher on commit, Stage 4 only on `pop()` post-drain); every commit/`pop()` bumps `committed_tx_id` across **all 256 shards**; readers consult shard ONLY when `shard.committed_tx_id == T`; prefetch fills discarded unless `snap_tx_id == shard.committed_tx_id`; Stage 4 swaps `B_frozen` + base snapshot atomically at momentum boundary. |
+| **Subtle Numeric Overflow or `Div` vs `Quo` Drift (`B5`)** | Reward multiplication overflows 256/512 bits, or `dp::next_resource_price` uses `trunc_div` instead of `floor_div`, or `LiquidityStake` fails instead of wrapping at `abi::pack` | Site-by-site proof table in `docs/NUMERIC_BOUNDS.md`; const-generic `Uint<N>`/`Int<N>` (`U256`/`U512`/`U768`/`I512`, no `std::ops::Div` trait!) + `WireInt`; wrapping mod `2^256` ONLY at `abi::pack`; unexpected overflow -> `ExecError::VmRunPanic` (never `Revert`); verified by `pow_dp.json`, `vm_scenarios.json`, and Bend `arith_abi`/`plasma`/`rewards`. |
+| **Stage-2 Pre-Verify & Stage-4b Off-Thread `ChangesHash` Error-Order Drift (`B7 + C3`)** | Early rejection or async `ChangesHash` verdict masks an earlier sentinel error, corrupts quarantine/poisoning, or leaks uncommitted index mutations | Stage 2 never rejects (`BlockPreverifyBits`); Stage 4b enforces strict lower-height (`< j`) and post-`changesHash` ordering and discards `B_staging` + unwinds in-RAM indexes for `>= i` on mismatch (proven by Bend `sync_reorg` laws + `preverify_equiv` fuzz target). |
+| **Post-`Libp2pSpork` Interop (`P2P-A`) & Hash Flooding (`C6`)** | Yamux `256 KiB` deadlock, `FIND_NODE` / Ed25519 Noise XX mismatch, or WyHash `secret[1]` collision DoS from adversarial peers | `rust-libp2p` retained through Phase 7 for 3-way live interop (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`) + full RFC 8439 & Wycheproof vectors on `ChaCha20-Poly1305` + `RandomState` on ALL peer-keyed maps & 4-word randomized `WyHash64` on internal maps (`secret[1]` regression test). |
+| **Mid-Batch Unknown Spork, `VmRunPanic`, or `SIGKILL` Power Loss (`B1 + C2 + B3`)** | Batch commits across an unimplemented spork, `VmRunPanic` wrongly emits status-2 block or poisons `rejected_candidates`, or `kill -9` loses committed momentums | Per-height `spork_index.all_enforced_implemented(h)` drains Stage 5 at `enforcement_height - 1`; 3-way `ExecError` + retained 7 `Supervisor` `catch_unwind` boundaries isolate `VmRunPanic` (`sidechain_rejection.go:128`); dual-superblock `redb` `fdatasync` + `HeightLog::reconcile_to(btree_frontier)` verified by Gate 4 `SIGKILL` chaos. |

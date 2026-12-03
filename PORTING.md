@@ -8,6 +8,8 @@ This document is the single source of truth for translating `go-zenon/dev` into 
 3. **Strict anti-stub policy** — **ZERO `todo!()`**, **ZERO `unimplemented!()`**, **ZERO `#[ignore]` / skipped tests**, **ZERO placeholder stubs**, and **ZERO unjustified workarounds**.
    > *"If you need a paragraph-long comment to justify why the workaround is OK, the code is wrong — fix the code."*
 
+> **v2 Refactor Architecture Note (`refactor/v2-architecture`):** Every wire, Protobuf, RLP, JSON, storage-key, `Patch::dump()`/`ChangesHash`, ABI, crypto, numeric (`Div` vs `Quo`), spork, height-gate, and PR (#339/#344/#346/#347) parity rule in Sections 2–6 below remains **100% authoritative and non-negotiable** for `zenon-rs` v2. For the v2 internal re-architecture (`crates/zenon-store` + `redb 5.0`, fixed-width `Uint<N>`/`Int<N>`/`WireInt`, 15-crate + `zenon-testkit` DAG, 3-way `ExecError`, and Commit 0–Phase 8 execution plan), see [Section 8](#8-v2-refactor-architecture-addendum-refactorv2-architecture) and [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md).
+
 ---
 
 ## 1. Acyclic Cargo Workspace Crate DAG (14 Crates)
@@ -507,3 +509,25 @@ Before marking ANY crate or module complete:
 3. Verify `cargo test -p <crate>` passes 100% with ZERO ignored tests and ZERO mutable-global races under parallel execution.
 4. Verify `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass cleanly.
 5. For ledger/escrow/plasma/rewards changes, run `test/bend/run.sh` (including `--features bend-faults` once `zenon-node` is implemented) and confirm all 160 laws across 4 rules (20 ledger, 33 escrow, 54 plasma, 53 rewards), Lean `--verdict`, 101 witnessed mutants (16 ledger, 17 escrow, 37 plasma, 31 rewards), and 21 node fault hooks pass.
+
+---
+
+## 8. v2 Refactor Architecture Addendum (`refactor/v2-architecture`)
+
+On the `refactor/v2-architecture` branch, `zenon-rs` evolves from the Phase-1 mechanical port documented in Sections 1–7 to the **v2 first-principles systems architecture** specified in [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md). **Every byte-for-byte consensus, wire, storage-key, `ChangesHash`, ABI, crypto, spork, height-gate, and PR parity invariant in Sections 2–6 remains strictly binding without modification.**
+
+The internal implementation upgrades in v2 are:
+
+1. **15-Crate + `zenon-testkit` Acyclic DAG (`L-1`–`L9.5`):**
+   - `crates/zenon-testkit` (`L-1`, zero external and zero internal dependencies, strictly dev-only) provides tape-based shrinking property tests across all layers.
+   - `crates/zenon-store` (`L1`, depending only on `zenon-common`) extracts physical and overlay storage out of `zenon-common::db` starting in Phase 1.
+   - Canonical iterative RLP moves to `zenon-common::rlp` (`L0`), eliminating the `zenon-p2p -> zenon-abi` edge; stateless Ed25519 verify / CSPRNG moves to `zenon-common::crypto`, eliminating `zenon-pow`/`zenon-vm`/`zenon-genesis` -> `zenon-wallet` edges. Enforced mechanically by `scripts/check_dag.py` across both `[dependencies]` and `[dev-dependencies]`.
+2. **Storage Engine (`crates/zenon-store` replacing `fjall` in Phase 1+):**
+   - Replaces all 5 `FjallDb` instances with `HeightLog` (`0x66`/`0x77`/`0x02` sequential segments), `AtomicSnapFile` (`nodeDB`/`peerDB`), and a unified 5-table `redb 5.0` CoW B+Tree (`NomState`, `NomMeta` carrying monotonic `commit_tx_id: u64`, `ChainCache` preserving 1-byte `[0x01]` empty-value semantics, `ChainCacheRb`, `Consensus`), subject to the Phase 1 tip-scale exit gate (`docs/BASELINE_MANIFEST.md`).
+   - Preserves exact in-RAM `FlatOverlay` `goleveldb.Batch.Dump()` (`0x01` Put / `0x00` Delete) encoding for `AccountBlock.ChangesHash` and `Momentum.ChangesHash`, plus `HotStateCache` and double-buffered Stage-5 flushing.
+3. **Fixed-Width Consensus Numerics (`docs/NUMERIC_BOUNDS.md`):**
+   - Replaces heap `num_bigint::BigInt` with const-generic stack `Uint<const N: usize>` / `Int<const N: usize>` (`U256`, `U512`, `U768`, `I512`) with explicit `floor_div` (`Div`) vs `trunc_div` (`Quo`) methods and `WireInt` (inline `U256` + `neg: bool` + rare `OversizedBe`) for `AccountBlock.amount` and `GenesisConfig`. Wrapping mod `2^256` happens **only** at `abi::pack` (`U256(n)`).
+4. **3-Way `ExecError` & `docs/DEAL_WITH_ERR_LEDGER.md` (Phase 4+):**
+   - Maps all 252 Go `DealWithErr` sites onto 3-way `ExecError` (`Revert(VmError)` | `VmRunPanic(String)` | `FatalStore(StoreError)`) while retaining defense-in-depth `catch_unwind` at the 7 `Supervisor` entry points -> `VmRunPanic`.
+5. **Transition Discipline (`docs/TEST_MIGRATION_LEDGER.md` & `docs/BUG_CATALOG.md`):**
+   - Phases 0–6 run prefix-gated CI over migrated crates `L0..Lk`; Phases 7–8 restore full `--workspace` verification. `zenon-vm/src/bend_faults.rs` and `rust-libp2p` stay intact until their atomic Phase 8 cutover/removal.
