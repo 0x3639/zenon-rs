@@ -80,14 +80,14 @@ case "$BEND_MODE" in
 esac
 
 VERDICT="${VERDICT:-1}"
-# All six rules have complete witnesses in witness.bend (step 3).
-WITNESSED="ledger escrow plasma rewards arith_abi storage_overlay"
+# All seven rules have complete witnesses in witness.bend (step 3).
+WITNESSED="ledger escrow plasma rewards arith_abi storage_overlay pool_recency"
 # Expected top-level Rust integration tests in crates/zenon-node/tests/bend_laws.rs (steps 4 & 6).
 NODE_TESTS="ledger_model_matches_node replacement_spends_once rollback_keeps_total escrow_model_matches_htlc escrow_model_matches_ptlc escrow_model_matches_stake escrow_model_matches_stake_after_spork escrow_model_matches_fusion plasma_model_matches_node rewards_model_matches_node"
 # Exhaustive tests: <rust_test_name>:<alphabet_len>:<extra_depth>:<tag_prefix>
 EXHAUSTIVE_TESTS="exhaustive_ledger:11:0:x exhaustive_ledger_after_send:11:0:y exhaustive_htlc:9:0:x exhaustive_ptlc:9:0:x exhaustive_stake:6:1:x exhaustive_fusion:6:1:x exhaustive_plasma:8:0:x exhaustive_rewards:8:0:x"
 
-RULES="${RULES:-ledger escrow plasma rewards arith_abi storage_overlay}"
+RULES="${RULES:-ledger escrow plasma rewards arith_abi storage_overlay pool_recency}"
 # Deduplicate rules while preserving order.
 RULES="$(printf '%s\n' $RULES | awk '!seen[$0]++' | tr '\n' ' ')"
 SCRATCH="$HERE/.scratch"

@@ -2458,6 +2458,80 @@ mod tests {
     }
 
     #[test]
+    fn n32_prepare_commit_binds_max_runs_cap_end_to_end() {
+        // N32: Preload 12 runs with alternating size tiers (`tier 0` = 1 key, `tier 1` = 8 keys ->
+        // 54 keys total) so NO two adjacent runs share a tier. Committing a 13th run through
+        // `prepare_commit` + `activate_committed` cannot trigger any same-tier fanout merge; ONLY
+        // the `groups.len() > WRITE_ONCE_MAX_RUNS` hard-cap branch binds `run_count() <= 12`!
+        let dir = ScratchDir::new("zenon_wo_n32_cap").unwrap();
+        let store = WriteOnceStore::open(Some(dir.path()), None).unwrap();
+        let mut expected = BTreeMap::new();
+        let mut next_key = 0u64;
+
+        // Preload oldest-to-newest (bulk_preload inserts at index 0), alternating 1 and 8 keys so
+        // the resulting `runs` order is `[t1(8), t0(1), t1(8), t0(1), ..., t0(1)]` (12 runs).
+        for idx in 0..WRITE_ONCE_MAX_RUNS {
+            let count: u64 = if idx % 2 == 0 { 1 } else { 8 };
+            let mut batch = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let k = mk_wo_hash_key(0x01, next_key);
+                let v = next_key.to_be_bytes().to_vec();
+                expected.insert(k.clone(), v.clone());
+                batch.push((k, v));
+                next_key += 1;
+            }
+            let _ = store
+                .bulk_preload_sorted_run(
+                    size_tier(count),
+                    idx as u64 + 1,
+                    idx as u64 + 1,
+                    batch.into_iter(),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.run_count(), WRITE_ONCE_MAX_RUNS);
+
+        // Commit 2 additional tier-0 runs end-to-end through `prepare_commit` + `activate_committed`:
+        // - Commit 1: 13 runs `[t0(1), t1(8), t0(1), ...]` -> zero same-tier spans -> hard cap merges
+        //   min-sum pair `t0(1)+t1(8)=t1(9)` -> 12 runs `[t1(9), t0(1), t1(8), ...]`.
+        // - Commit 2: 13 runs `[t0(1), t1(9), t0(1), t1(8), ...]` -> zero same-tier spans -> hard
+        //   cap merges interior min-sum pair `t0(1)+t1(8)=t1(9)` -> 12 runs!
+        let mut last_manifest = Vec::new();
+        for step in 1u64..=2 {
+            let k = mk_wo_hash_key(0x01, next_key);
+            let v = next_key.to_be_bytes().to_vec();
+            expected.insert(k.clone(), v.clone());
+            next_key += 1;
+            let h = WRITE_ONCE_MAX_RUNS as u64 + step;
+            let prep = store.prepare_commit(vec![(k, Some(v))], h, h).unwrap();
+            assert!(
+                prep.manifest().runs.len() <= WRITE_ONCE_MAX_RUNS,
+                "N32: prepare_commit exceeded WRITE_ONCE_MAX_RUNS ({} > {})",
+                prep.manifest().runs.len(),
+                WRITE_ONCE_MAX_RUNS
+            );
+            last_manifest = prep.manifest_bytes().to_vec();
+            store.activate_committed(prep);
+            assert!(store.run_count() <= WRITE_ONCE_MAX_RUNS);
+        }
+        drop(store);
+
+        // Reopen from persisted manifest and verify all 56 keys survive intact with <= 12 runs!
+        let reopened = WriteOnceStore::open(Some(dir.path()), Some(&last_manifest)).unwrap();
+        assert!(reopened.run_count() <= WRITE_ONCE_MAX_RUNS);
+        let snap = reopened.snapshot();
+        for (k, v) in &expected {
+            assert_eq!(snap.get(k).unwrap(), Some(Some(v.clone())));
+        }
+        let scanned: BTreeMap<Vec<u8>, Vec<u8>> = snap
+            .range(&[], &[])
+            .unwrap()
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .unwrap();
+        assert_eq!(scanned, expected);
+    }
+
+    #[test]
     fn pinned_snapshot_stays_readable_across_compaction_and_unlinks_on_drop() {
         let dir = ScratchDir::new("zenon_wo_pin").unwrap();
         let wo_dir = dir.path().join(WRITE_ONCE_DIR_NAME);

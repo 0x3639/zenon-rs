@@ -1,0 +1,92 @@
+[
+  {
+    "name": "n31_pop_to_commit_error_skips_latch",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                return Err(self.latch_fatal(\"pop_to backend commit failed\", e));",
+    "replace": "                return Err(e);",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::n31_pop_to_commit_error_latches_fatal_preventing_corrupt_frontier"
+  },
+  {
+    "name": "n32_cap_end_to_end",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {",
+    "replace": "        if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::n32_prepare_commit_binds_max_runs_cap_end_to_end"
+  },
+  {
+    "name": "prefixed_kv_skips_prefix_strip",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "            let stripped = k\n                .strip_prefix(pfx)\n                .ok_or_else(|| {\n                    KvError::Corrupt(\"prefixed iterator yielded key outside prefix scope\".into())\n                })?\n                .to_vec();\n            Ok((stripped, v))",
+    "replace": "            let _ = pfx;\n            Ok((k, v))",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prefixed_kv_isolation_and_bidirectional_iter"
+  },
+  {
+    "name": "prefixed_kv_ignores_prefix_on_get",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "impl<K: KvRead> KvRead for PrefixedKv<K> {\n    #[inline]\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        self.inner.get(&self.full_key(key))\n    }",
+    "replace": "impl<K: KvRead> KvRead for PrefixedKv<K> {\n    #[inline]\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        self.inner.get(key)\n    }",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prefixed_kv_isolation_and_bidirectional_iter"
+  },
+  {
+    "name": "pow_dp_fast_path_uses_trunc_div",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "let change = step.div_euclid(i128::from(self.config.price_change_denominator));",
+    "replace": "let change = step / i128::from(self.config.price_change_denominator);",
+    "package": "zenon-pow",
+    "lib": true,
+    "test": "dp::tests::next_resource_price_uses_euclidean_div_floor_on_negative_delta"
+  },
+  {
+    "name": "pow_dp_i512_fallback_uses_trunc_div",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "let change = num.floor_div(denom).expect(\"price_change_denominator != 0\");",
+    "replace": "let change = num.trunc_div(denom).expect(\"price_change_denominator != 0\");",
+    "package": "zenon-pow",
+    "lib": true,
+    "test": "dp::tests::degenerate_wraparound_and_boundary_inputs"
+  },
+  {
+    "name": "pow_dp_i512_target_div_uses_trunc_div",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": ".floor_div(target)",
+    "replace": ".trunc_div(target)",
+    "package": "zenon-pow",
+    "lib": true,
+    "test": "dp::tests::prop_next_resource_price_floor_div_and_bend_parity"
+  },
+  {
+    "name": "pow_dp_valid_price_skips_embedded_exemption",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "pub fn valid_price(&self, block: &AccountBlock) -> bool {\n        if is_embedded_address(block.address) {\n            return true;\n        }",
+    "replace": "pub fn valid_price(&self, block: &AccountBlock) -> bool {\n        if false && is_embedded_address(block.address) {\n            return true;\n        }",
+    "package": "zenon-pow",
+    "test_target": "oracle_parity",
+    "test": "oracle_valid_price_parity"
+  },
+  {
+    "name": "pow_dp_higher_price_swaps_cross_mul",
+    "file": "crates/zenon-pow/src/dp.rs",
+    "find": "        let a_ratio = self\n            .price_value(a)\n            .checked_mul_u64(b.base_plasma)",
+    "replace": "        let a_ratio = self\n            .price_value(a)\n            .checked_mul_u64(a.base_plasma)",
+    "package": "zenon-pow",
+    "lib": true,
+    "test": "dp::tests::prop_valid_price_higher_price_and_base_plasma_invariants"
+  },
+  {
+    "name": "pow_legacy_threshold_skips_i64_wrap",
+    "file": "crates/zenon-pow/src/pow.rs",
+    "find": "let signed_difficulty = (difficulty as i64) as i128;",
+    "replace": "let signed_difficulty = difficulty as i128;",
+    "package": "zenon-pow",
+    "test_target": "bend_plasma_dp",
+    "test": "bend_law_pow_target_legacy_inverts_at_half"
+  }
+]

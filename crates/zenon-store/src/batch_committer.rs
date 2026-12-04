@@ -1337,10 +1337,10 @@ impl VersionedStore {
     }
 
     /// Crate-private test constructor pairing `backend` and `height_log` with an in-memory
-    /// [`WriteOnceStore`] (N26: narrowed to `pub(crate)` so external callers cannot accidentally
-    /// pair a persistent `RedbEngine` with `dir = None`; use [`Self::open_redb`],
+    /// [`WriteOnceStore`] (N26/N34: gated behind `#[cfg(test)]` so production callers cannot
+    /// accidentally pair a persistent `RedbEngine` with `dir = None`; use [`Self::open_redb`],
     /// [`Self::open_mem`], or [`Self::from_parts_in_dir`] instead).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn from_parts(
         backend: Arc<dyn StateBackend>,
         height_log: Arc<HeightLog>,
@@ -2036,16 +2036,16 @@ impl VersionedStore {
         };
 
         // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!
+        // N31: Any `commit_batch` error is ambiguous (may have committed durably before returning
+        // `Err`), so ALWAYS discard the prepared write-once handle WITHOUT unlinking `.dat` files
+        // (B2) AND latch fatal immediately so in-memory state can never diverge from disk!
         let new_tx_id = match self.backend.commit_batch(wb) {
             Ok(tx_id) => tx_id,
             Err(e) => {
                 if let Some(p) = prepared_wo {
-                    // B2: NEVER unlink prepared `.dat` runs on `commit_batch` error! If the
-                    // commit actually succeeded before returning `Err`, reopen MUST find the run
-                    // intact; if it failed pre-commit, open-time orphan cleanup removes it safely.
                     self.write_once.discard_uncommitted_after_commit_error(p);
                 }
-                return Err(e);
+                return Err(self.latch_fatal("pop_to backend commit failed", e));
             }
         };
 
@@ -3058,49 +3058,70 @@ mod tests {
         }
 
         let tmp = TempDir::new("pop_order");
-        let fail_next = Arc::new(AtomicBool::new(false));
-        let raw_backend: Arc<dyn StateBackend> = Arc::new(MemEngine::new());
-        let backend: Arc<dyn StateBackend> = Arc::new(FailOnceBackend {
-            inner: raw_backend,
-            fail_next: Arc::clone(&fail_next),
-        });
-        let hlog = Arc::new(HeightLog::open(&tmp.path).unwrap());
-        let mut store = VersionedStore::from_parts(backend, hlog, StoreConfig::default()).unwrap();
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy::default(),
+        };
+        {
+            let fail_next = Arc::new(AtomicBool::new(false));
+            let raw_backend: Arc<dyn StateBackend> =
+                Arc::new(RedbEngine::open(&tmp.path, cfg.redb_cache_bytes).unwrap());
+            let backend: Arc<dyn StateBackend> = Arc::new(FailOnceBackend {
+                inner: raw_backend,
+                fail_next: Arc::clone(&fail_next),
+            });
+            let hlog = Arc::new(HeightLog::open_with(&tmp.path, cfg.height_log).unwrap());
+            let mut store =
+                VersionedStore::from_parts_in_dir(backend, hlog, Some(&tmp.path), cfg).unwrap();
 
-        for h in 1u64..=4 {
-            let mut p = Patch::new();
-            p.put(b"k", &h.to_be_bytes());
-            store
-                .stage_momentum(MomentumCommitInput::nom_only(
-                    mk_hh(h, 0x55),
-                    format!("m{h}").into_bytes(),
-                    p,
-                ))
-                .unwrap();
+            for h in 1u64..=4 {
+                let mut p = Patch::new();
+                p.put(b"k", &h.to_be_bytes());
+                store
+                    .stage_momentum(MomentumCommitInput::nom_only(
+                        mk_hh(h, 0x55),
+                        format!("m{h}").into_bytes(),
+                        p,
+                    ))
+                    .unwrap();
+            }
+            store.drain().unwrap();
+            assert_eq!(store.height_log().tip_height(), 4);
+
+            // Inject failure on redb rollback commit: HeightLog MUST NOT be truncated yet, AND N31
+            // latches fatal immediately because `commit_batch` failure is ambiguous!
+            fail_next.store(true, AtomicOrdering::Release);
+            let err = store.pop_to(2).unwrap_err();
+            assert!(err.is_fatal_io_or_corrupt());
+            assert!(store.is_fatally_halted());
+            assert_eq!(
+                store.height_log().tip_height(),
+                4,
+                "HeightLog must remain untouched when redb rollback commit fails"
+            );
+            assert!(store.height_log().read_rollback(4).is_ok());
+            assert!(store.height_log().read_rollback(3).is_ok());
+            assert!(matches!(store.stop(), Err(StoreError::Corrupt(_))));
         }
-        store.drain().unwrap();
-        assert_eq!(store.height_log().tip_height(), 4);
 
-        // Inject failure on redb rollback commit: HeightLog MUST NOT be truncated yet!
-        fail_next.store(true, AtomicOrdering::Release);
-        let err = store.pop_to(2).unwrap_err();
-        assert!(err.is_fatal_io_or_corrupt());
+        // Reopen persistent store with intact HeightLog: rollback MUST succeed cleanly!
+        let mut reopened = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        assert_eq!(reopened.durable_frontier().height, 4);
+        reopened.pop_to(2).unwrap();
+        assert_eq!(reopened.durable_frontier().height, 2);
+        assert_eq!(reopened.height_log().tip_height(), 2);
         assert_eq!(
-            store.height_log().tip_height(),
-            4,
-            "HeightLog must remain untouched when redb rollback commit fails"
-        );
-        assert!(store.height_log().read_rollback(4).is_ok());
-        assert!(store.height_log().read_rollback(3).is_ok());
-
-        // Retry after fault clears: rollback MUST succeed cleanly using intact HeightLog!
-        store.pop_to(2).unwrap();
-        assert_eq!(store.durable_frontier().height, 2);
-        assert_eq!(store.height_log().tip_height(), 2);
-        assert_eq!(
-            store.frontier_view().get(TableId::NomState, b"k").unwrap(),
+            reopened
+                .frontier_view()
+                .get(TableId::NomState, b"k")
+                .unwrap(),
             Some(2u64.to_be_bytes().to_vec())
         );
+        reopened.stop().unwrap();
     }
 
     #[test]
@@ -4260,7 +4281,7 @@ mod tests {
                 segment_max_bytes: 64 * 1024,
             },
             flush_policy: FlushPolicy {
-                max_count: 1, // 10 flushes > FANOUT=8 -> exercises real L0->L1 compaction!
+                max_count: 1, // 10 single-momentum flushes -> exercises universal size-tiered compaction (`MAX_RUNS = 12`)!
                 ..FlushPolicy::default()
             },
         };
@@ -4319,7 +4340,8 @@ mod tests {
 
             let (bloom_bytes, index_bytes) = store.write_once_ram_bytes();
             assert!(bloom_bytes > 0 && index_bytes > 0);
-            // 10 single-momentum flushes with FANOUT=8 compacted 8 L0 runs into 1 L1 run + 2 L0 runs = 3!
+            // 10 single-momentum flushes under universal size-tiered compaction (`MAX_RUNS = 12`)
+            // fold runs well below 10.
             assert!(
                 store.write_once_run_count() < 10,
                 "expected compaction, got {} runs",
@@ -4459,7 +4481,7 @@ mod tests {
         }
 
         // Stage Fork B across 6..=15 (re-inserting popped keys 6..=10 with Fork-B values +
-        // triggering another FANOUT=8 compaction!).
+        // triggering universal size-tiered compaction under `MAX_RUNS = 12`).
         let mut expected_fork_b: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         for h in 1u64..=5 {
             let hh = mk_hh(h, 0x71);
@@ -4604,8 +4626,9 @@ mod tests {
         };
 
         // 1) Genuine pre-commit failure on `pop_to`: prepared run stays harmlessly on disk (B2:
-        //    never unlinked on commit error!), retry allocates a fresh monotonic run_id without
-        //    clobbering, and `VersionedStore::open_redb` deletes the uncommitted orphan!
+        //    never unlinked on commit error!), store latches fatal immediately (N31: commit_batch
+        //    failure is ambiguous), and `VersionedStore::open_redb` deletes the uncommitted orphan
+        //    and lets rollback succeed cleanly!
         let tmp_pop = TempDir::new("wo_precommit_pop");
         let orphan_from_pop: String;
         {
@@ -4638,7 +4661,10 @@ mod tests {
             fail_next.store(true, AtomicOrdering::Release);
             let err = store.pop_to(1).unwrap_err();
             assert!(matches!(err, StoreError::Io(_)));
-            assert!(!store.is_fatally_halted());
+            assert!(
+                store.is_fatally_halted(),
+                "N31: ambiguous pop_to commit_batch error must latch fatal immediately"
+            );
 
             let files_after_fail = list_wo_files(&tmp_pop.path);
             assert_eq!(
@@ -4652,44 +4678,39 @@ mod tests {
                 .expect("prepared orphan run present")
                 .clone();
 
-            // Retry after clearing fault MUST succeed cleanly with a strictly fresh monotonic run_id!
-            store.pop_to(1).unwrap();
-            assert_eq!(store.durable_frontier().height, 1);
-            assert!(
-                list_wo_files(&tmp_pop.path).contains(&orphan_from_pop),
-                "retry must allocate a new run_id without clobbering earlier prepared run"
-            );
-            let (wo_h3, _) = write_once_prefix_keys_for_height(3);
-            assert_eq!(
-                store
-                    .frontier_view()
-                    .get(TableId::NomState, &wo_h3[1])
-                    .unwrap(),
-                None
-            );
-            store.stop().unwrap();
+            assert!(matches!(store.pop_to(1), Err(StoreError::Corrupt(_))));
+            assert!(matches!(store.stop(), Err(StoreError::Corrupt(_))));
         }
-        let reopened_pop = VersionedStore::open_redb(&tmp_pop.path, cfg).unwrap();
-        assert_eq!(reopened_pop.durable_frontier().height, 1);
-        assert!(
-            !list_wo_files(&tmp_pop.path).contains(&orphan_from_pop),
-            "open_redb must delete uncommitted orphan run {orphan_from_pop}"
-        );
-        assert_eq!(
-            list_wo_files(&tmp_pop.path).len(),
-            reopened_pop.write_once_run_count()
-        );
+        // Reopen cleans up the uncommitted orphan run while keeping committed frontier 3 intact,
+        // and executing `pop_to(1)` on the clean reopened store succeeds and persists!
+        {
+            let mut reopened_pop = VersionedStore::open_redb(&tmp_pop.path, cfg).unwrap();
+            assert_eq!(reopened_pop.durable_frontier().height, 3);
+            assert!(
+                !list_wo_files(&tmp_pop.path).contains(&orphan_from_pop),
+                "open_redb must delete uncommitted orphan run {orphan_from_pop}"
+            );
+            assert_eq!(
+                list_wo_files(&tmp_pop.path).len(),
+                reopened_pop.write_once_run_count()
+            );
+            reopened_pop.pop_to(1).unwrap();
+            assert_eq!(reopened_pop.durable_frontier().height, 1);
+            reopened_pop.stop().unwrap();
+        }
+        let verified_pop = VersionedStore::open_redb(&tmp_pop.path, cfg).unwrap();
+        assert_eq!(verified_pop.durable_frontier().height, 1);
         let (wo_h1, _) = write_once_prefix_keys_for_height(1);
         let (wo_h3, _) = write_once_prefix_keys_for_height(3);
         assert_eq!(
-            reopened_pop
+            verified_pop
                 .frontier_view()
                 .get(TableId::NomState, &wo_h1[1])
                 .unwrap(),
             Some(b"v-1".to_vec())
         );
         assert_eq!(
-            reopened_pop
+            verified_pop
                 .frontier_view()
                 .get(TableId::NomState, &wo_h3[1])
                 .unwrap(),
@@ -4913,11 +4934,13 @@ mod tests {
             assert_eq!(store.durable_frontier().height, 4);
 
             // pop_to(2): RedbEngine commits rollback durably (with new wo-manifest referencing the
-            // tombstone run), THEN returns Err! Prepared run MUST stay on disk!
+            // tombstone run), THEN returns Err! Prepared run MUST stay on disk AND store MUST
+            // latch fatal immediately (N31)!
             fail_after.store(true, AtomicOrdering::Release);
             let err = store.pop_to(2).unwrap_err();
             assert!(matches!(err, StoreError::Io(_)));
-            store.stop().unwrap();
+            assert!(store.is_fatally_halted());
+            assert!(matches!(store.stop(), Err(StoreError::Corrupt(_))));
         }
 
         // Reopen MUST succeed cleanly at height 2, reconcile HeightLog back to 2, keep 1..=2
@@ -5106,6 +5129,250 @@ mod tests {
             Some(b"memA-3-0".to_vec())
         );
         assert_eq!(hv4.get(TableId::NomState, &wo_h7[0]).unwrap(), None);
+        store.stop().unwrap();
+    }
+
+    #[test]
+    fn n31_pop_to_commit_error_latches_fatal_preventing_corrupt_frontier() {
+        /// Fault backend that durably commits `WriteBatch` to `RedbEngine` and then returns `Err`.
+        struct CommitThenErrorBackend {
+            inner: RedbEngine,
+            fail_after_commit: Arc<AtomicBool>,
+        }
+
+        impl StateBackend for CommitThenErrorBackend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.inner.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                let tx_id = self.inner.commit_batch(batch)?;
+                if self.fail_after_commit.swap(false, AtomicOrdering::AcqRel) {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "injected durable-then-error pop_to fault (N31)",
+                    )));
+                }
+                Ok(tx_id)
+            }
+            fn commit_tx_id(&self) -> Result<u64, StoreError> {
+                self.inner.commit_tx_id()
+            }
+        }
+
+        let tmp = TempDir::new("n31_pop_latch");
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+
+        {
+            let fail_after = Arc::new(AtomicBool::new(false));
+            let backend: Arc<dyn StateBackend> = Arc::new(CommitThenErrorBackend {
+                inner: RedbEngine::open(&tmp.path, cfg.redb_cache_bytes).unwrap(),
+                fail_after_commit: Arc::clone(&fail_after),
+            });
+            let hlog = Arc::new(HeightLog::open_with(&tmp.path, cfg.height_log).unwrap());
+            let mut store =
+                VersionedStore::from_parts_in_dir(backend, hlog, Some(&tmp.path), cfg).unwrap();
+
+            for h in 1u64..=4 {
+                let (wo_keys, mut_keys) = write_once_prefix_keys_for_height(h);
+                let mut p = Patch::new();
+                p.put(&wo_keys[1], format!("wo-{h}").as_bytes());
+                p.put(&mut_keys[0], format!("mut-{h}").as_bytes());
+                store
+                    .stage_momentum(MomentumCommitInput::nom_only(
+                        mk_hh(h, 0x31),
+                        format!("m-{h}").into_bytes(),
+                        p,
+                    ))
+                    .unwrap();
+            }
+            store.drain().unwrap();
+            assert_eq!(store.durable_frontier().height, 4);
+
+            // Ambiguous durable-then-error `pop_to(2)` MUST latch fatal so the caller CANNOT
+            // stage height 5 on top of a stale in-memory height-4 frontier while disk is at 2!
+            fail_after.store(true, AtomicOrdering::Release);
+            let err = store.pop_to(2).unwrap_err();
+            assert!(err.is_fatal_io_or_corrupt());
+            assert!(store.is_fatally_halted());
+
+            let stage5_err = store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(5, 0x31),
+                    b"m-5".to_vec(),
+                    Patch::new(),
+                ))
+                .unwrap_err();
+            assert!(matches!(stage5_err, StoreError::Corrupt(_)));
+            assert!(matches!(store.drain(), Err(StoreError::Corrupt(_))));
+            assert!(matches!(store.pop_to(1), Err(StoreError::Corrupt(_))));
+            assert!(matches!(store.stop(), Err(StoreError::Corrupt(_))));
+        }
+
+        // Reopen recovers cleanly at the durably committed height 2 with HeightLog reconciled
+        // and all write-once + mutable keys matching height 2!
+        let mut reopened = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        assert_eq!(reopened.durable_frontier().height, 2);
+        assert_eq!(reopened.height_log().tip_height(), 2);
+        let fv = reopened.frontier_view();
+        for h in 1u64..=2 {
+            let (wo_keys, mut_keys) = write_once_prefix_keys_for_height(h);
+            assert_eq!(
+                fv.get(TableId::NomState, &wo_keys[1]).unwrap(),
+                Some(format!("wo-{h}").into_bytes())
+            );
+            assert_eq!(
+                fv.get(TableId::NomState, &mut_keys[0]).unwrap(),
+                Some(format!("mut-{h}").into_bytes())
+            );
+        }
+        for h in 3u64..=4 {
+            let (wo_keys, mut_keys) = write_once_prefix_keys_for_height(h);
+            assert_eq!(fv.get(TableId::NomState, &wo_keys[1]).unwrap(), None);
+            assert_eq!(fv.get(TableId::NomState, &mut_keys[0]).unwrap(), None);
+        }
+        reopened.stop().unwrap();
+    }
+
+    #[test]
+    fn prefixed_kv_over_flat_overlay_and_frontier_view() {
+        use zenon_common::storage::{KvRead, KvWrite, PrefixedKv};
+
+        let tmp = TempDir::new("prefixed_kv_store");
+        let mut store = VersionedStore::open_mem(&tmp.path, StoreConfig::default()).unwrap();
+
+        let mut pfx_a = vec![0x03];
+        pfx_a.extend_from_slice(&[0xAA; 20]);
+        pfx_a.push(0x04);
+        let mut pfx_b = vec![0x03];
+        pfx_b.extend_from_slice(&[0xBB; 20]);
+        pfx_b.push(0x04);
+
+        let full = |pfx: &[u8], suffix: &[u8]| {
+            let mut k = Vec::with_capacity(pfx.len() + suffix.len());
+            k.extend_from_slice(pfx);
+            k.extend_from_slice(suffix);
+            k
+        };
+
+        // Height 1 & 2 commit keys under both account prefixes.
+        let mut p1 = Patch::new();
+        p1.put(&full(&pfx_a, b"zts1"), b"100");
+        p1.put(&full(&pfx_a, b"zts2"), b"200");
+        p1.put(&full(&pfx_b, b"zts1"), b"999");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(1, 0x51),
+                b"m1".to_vec(),
+                p1,
+            ))
+            .unwrap();
+
+        let mut p2 = Patch::new();
+        p2.put(&full(&pfx_a, b"zts2"), b"250");
+        p2.put(&full(&pfx_a, b"zts3"), b"300");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(2, 0x51),
+                b"m2".to_vec(),
+                p2,
+            ))
+            .unwrap();
+        store.drain().unwrap();
+
+        // 1) Read-only PrefixedKv over FrontierView isolates strictly to `pfx_a`.
+        let fv = store.frontier_view();
+        let fv_a = PrefixedKv::new(&*fv, pfx_a.clone());
+        assert_eq!(fv_a.get(b"zts1").unwrap(), Some(b"100".to_vec()));
+        assert_eq!(fv_a.get(b"zts2").unwrap(), Some(b"250".to_vec()));
+        assert!(fv_a.has(b"zts3").unwrap());
+        assert!(!fv_a.has(b"missing").unwrap());
+        let fv_fwd: Vec<_> = fv_a
+            .iter_prefix(b"zts")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            fv_fwd,
+            vec![
+                (b"zts1".to_vec(), b"100".to_vec()),
+                (b"zts2".to_vec(), b"250".to_vec()),
+                (b"zts3".to_vec(), b"300".to_vec()),
+            ]
+        );
+        let mut fv_rev: Vec<_> = fv_a
+            .iter_prefix(b"zts")
+            .unwrap()
+            .rev()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        fv_rev.reverse();
+        assert_eq!(fv_rev, fv_fwd);
+
+        // 2) Read-write PrefixedKv over FlatOverlay merges puts/overwrites/deletes cleanly while
+        //    leaving sibling `pfx_b` completely untouched.
+        let mut overlay = FlatOverlay::for_nom(StateView::Frontier(&fv));
+        {
+            let mut sub = PrefixedKv::new(&mut overlay, pfx_a.clone());
+            sub.put(b"zts1", b"111").unwrap();
+            sub.delete(b"zts2").unwrap();
+            sub.put(b"zts4", b"400").unwrap();
+            assert_eq!(sub.get(b"zts1").unwrap(), Some(b"111".to_vec()));
+            assert_eq!(sub.get(b"zts2").unwrap(), None);
+            assert!(!sub.has(b"zts2").unwrap());
+            assert_eq!(sub.get(b"zts4").unwrap(), Some(b"400".to_vec()));
+
+            let ov_fwd: Vec<_> = sub
+                .iter_prefix(b"")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                ov_fwd,
+                vec![
+                    (b"zts1".to_vec(), b"111".to_vec()),
+                    (b"zts3".to_vec(), b"300".to_vec()),
+                    (b"zts4".to_vec(), b"400".to_vec()),
+                ]
+            );
+            let mut ov_rev: Vec<_> = sub
+                .iter_prefix(b"")
+                .unwrap()
+                .rev()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            ov_rev.reverse();
+            assert_eq!(ov_rev, ov_fwd);
+        }
+        // Verify sibling `pfx_b` remained untouched in the underlying overlay!
+        assert_eq!(
+            overlay.get(&full(&pfx_b, b"zts1")).unwrap(),
+            Some(b"999".to_vec())
+        );
+
+        // 3) Read-only PrefixedKv over HistoricalView at height 1 sees pre-h2 values only!
+        let hv1 = store.historical_view(1).unwrap();
+        let hv1_a = PrefixedKv::new(&hv1, pfx_a);
+        let hv1_entries: Vec<_> = hv1_a
+            .iter_prefix(b"")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            hv1_entries,
+            vec![
+                (b"zts1".to_vec(), b"100".to_vec()),
+                (b"zts2".to_vec(), b"200".to_vec()),
+            ]
+        );
         store.stop().unwrap();
     }
 }

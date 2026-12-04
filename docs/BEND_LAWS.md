@@ -2,7 +2,7 @@
 
 `test/bend/` contains formal Bend 2.0.40 models, machine-checked laws (`LAWS.bend`), proofs (`PROOF.bend`), mutant witnesses (`witness.bend`), trace printers (`trace.bend`), and the differential verification runner (`run.sh`) for `zenon-rs` (porting `go-zenon/dev` commit `175f30560fa7347880f0c98cabb1ad27ba849f06`).
 
-Six protocol rule suites are currently verified (expanding to 11 suites / 301 laws / 197 mutants across v2 Phases 0–8; see [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](ARCHITECTURE_UPGRADE_PLAN.md) §8.2) — the two original `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstream), two `go-zenon/dev` suites (`plasma`, `rewards`), v2 Phase-0 suite `arith_abi`, and v2 Phase-1 suite `storage_overlay`:
+Seven protocol rule suites are currently verified (expanding to 11 suites / 302 laws / 204 mutants across v2 Phases 0–8; see [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](ARCHITECTURE_UPGRADE_PLAN.md) §8.2) — the two original `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstream), two `go-zenon/dev` suites (`plasma`, `rewards`), v2 Phase-0 suite `arith_abi`, v2 Phase-1 suite `storage_overlay`, and v2 Phase-2a suite `pool_recency`:
 
 | Rule | Directory | Laws | Witnessed Mutants | Kernel (`--verdict`) | Core Protocol Invariants |
 |---|---|---|---|---|---|
@@ -12,7 +12,8 @@ Six protocol rule suites are currently verified (expanding to 11 suites / 301 la
 | 4. Rewards | `test/bend/rewards/` | 53 | 31 | `ALL PROOFS CHECK` | Dynamic delegation weight conservation (`<= total ZNN`, no ZNN lock), re-delegation replacement, per-epoch delegation snapshots (`AdvanceEpoch` -> `SettlePillar`), `<= 100` percentage validation & `EpochRewardTermsSpork` split protection, Pillar `produced/expected` delegation scaling, post-revocation/pre-revoked/ineligible zero reward & wired Sentinel strict `> 90%` uptime, exact two-pool Pillar split, multi-epoch settlement loops (no-op when `due == 0`, `DynamicPlasmaSpork`-gated `max_ep_per_call` cap), per-contract isolated `Deposits` & claim-once `Collect{role, account}` |
 | 5. Arith & ABI | `test/bend/arith_abi/` | 18 | 12 | `ALL PROOFS CHECK` | Signed Euclidean `floor_div` (`Div`) vs `trunc_div` (`Quo`) & `Dp.next_price` step-down boundary, modular wraparound (`low_u64` / `abi.U256`) & PR #346 legacy PoW signed-int64 wrap boundary, Bech32 `convert_bits(5, 8, pad=true)` bit conservation & exact 20B/10B payload lengths, Issue #269 cumulative dynamic-array aliasing DoS guard, PR #339 canonical ABI repack & trailing-bytes error precedence |
 | 6. Storage & Overlay | `test/bend/storage_overlay/` | 24 | 16 | `ALL PROOFS CHECK` | `FlatOverlay` `save`/`reset`/`done` & untouched (`None`) vs tombstone (`Some(Deleted)`) exactness, lexicographic `ChangesHash`/`Patch` order-independence, Stage-5 `BatchCommitter` (`FlatOverlay -> B_staging -> B_frozen -> base`) & `rb_patch` left-inverse across native physical deletes, C1 `HotStateCache` `committed_tx_id == T` prefetcher/reader coherence & monotonic all-shard bumps, `ChainCache` 3-state `[0x01]` empty-value shadow & baseline-preserving prune |
-| **Total** | **6 suites** | **202** | **129** | **6 / 6 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
+| 7. Pool & Recency | `test/bend/pool_recency/` | 21 | 21 | `ALL PROOFS CHECK` | `AccountPool` same-height `<` hash replacement (`Batch.head`) & spend-once balance conservation, `force_add` keep-later pending preservation (`account_pool.go:347-470`), explicit `batch_id` atomic `ContractReceive` + descendant batch insert/pop/rebase (exact equality), `AcknowledgementRequirement` canonical-hash & per-spork cache-active freshness (incl. delayed activation, `ack_h >= 2` height-1 cache rule, NO fixed age bound) + prefix-cut filter, `uncommitted_count == 0` IBD fast-path observational equivalence & zero-alloc `StableAccountView` reads |
+| **Total** | **7 suites** | **223** | **150** | **7 / 7 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
 
 Nothing in `test/bend/` or behind `--features bend-faults` is compiled into production `znnd` binaries. This is enforced, not just a convention: Cargo unifies features across a build, so a workspace-wide `cargo build --workspace --all-features` would otherwise link the hooks into `znnd` and `libznn`. An optimized (release) build with `bend-faults` therefore fails to compile, and `znnd`/`libznn` refuse to start a node whenever the hooks are linked (`zenon_node::BEND_FAULTS_COMPILED_IN`).
 
@@ -32,7 +33,7 @@ Nothing in `test/bend/` or behind `--features bend-faults` is compiled into prod
 ## Running `test/bend/run.sh`
 
 ```sh
-# Steps 1–3 only (formal proofs, Lean 4.34.0 --verdict, all 129 witnessed mutants) using native Bend when present:
+# Steps 1–3 only (formal proofs, Lean 4.34.0 --verdict, all 150 witnessed mutants) using native Bend when present:
 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
 # Force containerized Bend 2.0.40 for steps 1–3:
@@ -64,7 +65,7 @@ DEPTH=4 SHARDS=6 test/bend/run.sh
 | `BEND_IMAGE` | `go-zenon-bend:2.0.40` (if cached) or `zenon-rs-bend:2.0.40` | Docker image containing Bend 2.0.40 |
 | `BEND_VERDICT_IMAGE` | `$BEND_IMAGE-verdict` | Docker image adding pinned Lean 4.34.0 for `bend --verdict` |
 | `BEND_VERDICT_ALLOW_HOST_LEAN` | `0` | Set to `1` to permit native `lean` in Step 2 only when host `lean --version` matches `4.34.0`; otherwise Step 2 always uses `$BEND_VERDICT_IMAGE` |
-| `RULES` | `ledger escrow plasma rewards arith_abi storage_overlay` | Rule directories run in Steps 1–3 |
+| `RULES` | `ledger escrow plasma rewards arith_abi storage_overlay pool_recency` | Rule directories run in Steps 1–3 |
 | `VERDICT` | `1` | `0` skips Step 2 (Lean BendTT kernel recheck) |
 | `NODE` | `1` | `0` skips Step 4 (`zenon-node` differential comparison) |
 | `FAULTS` | `1` | `0` skips Step 5 (`node_faults.py` fault injection) |
@@ -81,7 +82,7 @@ DEPTH=4 SHARDS=6 test/bend/run.sh
 | **0. version** | `bend version` (native or Docker) | Exact match to `bend $BEND_VERSION` (`bend 2.0.40`), otherwise immediate exit 1 |
 | **1. proofs** | `bend <rule>/PROOF.bend --check-only` | Exit 0 and prints `ALL PROOFS CHECK` |
 | **2. verdict** | `bend version` check + `bend <rule>/PROOF.bend --verdict` (in pinned Lean 4.34.0 container `$VIMAGE`) | Version matches `bend $BEND_VERSION`; exit 0 and prints `ALL PROOFS CHECK` through the Lean-proven BendTT kernel (rejects `@unsafe`, `?TODO`, foreign code) |
-| **3. mutants** | `mutants.py --apply` + `--check-only` + `witness.bend` + `mutants.py --judge` | Every listed mutant across all 6 suites (129 total) is `caught`: proofs fail (`SOME PROOFS FAIL`) AND its witness evaluates to `True` on the unchanged model and `False` on the mutant |
+| **3. mutants** | `mutants.py --apply` + `--check-only` + `witness.bend` + `mutants.py --judge` | Every listed mutant across all 7 suites (150 total) is `caught`: proofs fail (`SOME PROOFS FAIL`) AND its witness evaluates to `True` on the unchanged model and `False` on the mutant |
 | **4. node** | Build `bend_laws` test binary once (`--no-run --message-format=json`), then execute `"$bin" --exact $NODE_TESTS --show-output --test-threads=1` | Every expected top-level test in `NODE_TESTS` is listed by `--list`, runs, passes (`test <name> ... ok`), and agrees trace-for-trace with the Bend models |
 | **5. node faults** | `node_faults.py --run`: first verifies default-build isolation across **every selected fault (all 21)** (no `--features bend-faults`, `ZENON_BEND_FAULT=<name>` -> test passes, zero `bend-fault-armed:`), then runs each fault against the compiled `--features bend-faults` binary with `--exact --show-output --test-threads=1` and `BEND_RANDOM=0` | Default build ignores every `ZENON_BEND_FAULT`; every fault hook runs `running 1 test`, arms (`bend-fault-armed: <name>` printed on main test thread inside `---- <test> stdout ----`), fails `test <test> ... FAILED`, and matches its exact expected `(scenario, node_line, model_line)` diff tuple plus any required exact `bend-check:` regex |
 | **6. exhaustive** | Sharded direct execution of compiled `"$bin" --exact $EXHAUSTIVE_NAMES --show-output --test-threads=1` with `BEND_DEPTH=D BEND_SHARD=i/N` | Zero Cargo lock contention across shards; every sequence of length `1..depth` in every alphabet agrees between node and model, every `exhaustive:` report appears inside its own `---- <name> stdout ----` block, and each shard's SHA-256 sequence-name digest matches `summary.py` |
@@ -254,6 +255,24 @@ Invokes `test/bend/storage_overlay/trace.bend` (`Trace.run(qs)`) directly agains
 
 ---
 
+## Rule 7: AccountPool, Batch Atomicity, Acknowledgement Recency & IBD Fast-Path (`test/bend/pool_recency/`)
+
+Models Zenon v2's `L4` account pool & acknowledgement-recency invariants (`go-zenon@175f3056` `chain/account_pool.go:347-470`, `chain/acknowledgement_recency.go`; `crates/zenon-chain/src/{account_pool.rs, acknowledgement_recency.rs}`), verified directly by Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK`) and ready for Commit P2b's layer-local differential runner (`crates/zenon-chain/tests/bend_pool_recency.rs`).
+
+### Laws (21)
+
+| Domain | Law(s) | Statement |
+|---|---|---|
+| **Same-Height `<` Hash Replacement & Spend-Once** | `priority_strict_order`, `same_price_smaller_hash_wins`, `replacement_drops_competitor_and_descendants`, `replacement_equal_or_larger_hash_rejected`, `pool_spend_never_exceeds_stable_balance`, `insert_below_stable_height_refused` | Priority order is strict (`Batch.head` highest-height block compared against competitor `Batch.first`, restated universally for any incoming multi-block batch `cand` in Law 4); at equal price, strictly smaller hash replaces pending block at `(addr, height)` and drops competitor + descendants atomically; equal/larger hash is rejected; cumulative pending spend never exceeds stable balance; insertions below stable height are refused |
+| **Atomic `ContractReceive` + Descendant Batch (`batch_id`) & `force_add` Keep-Later** | `insert_then_pop_roundtrip_atomic`, `pop_removes_entire_batch_id`, `batch_atomicity_invariant_preserved`, `force_add_identical_and_commit_keep_later_pending`, `rebase_drops_confirmed_keeps_valid_suffix`, `rebase_evicts_ack_above_frontier` | Explicit `batch_id` binds parent receive block and descendants atomically; `insert -> pop` round-trips cleanly; `pop` removes the entire `batch_id` with zero partial-batch leaks; `force_add` on an identical pooled block is a no-op retaining later pending blocks `B(h2) <- C(h3)` (and same-id replacement re-adds compatible later pending blocks bottom-up); `rebase` equals the exact suffix stack `AcctPool{new_sh, new_sb, suffix_stack}` (Law 11) and evicts blocks acknowledging heights above the new momentum frontier (Law 12) |
+| **`AcknowledgementRequirement` Canonical-Hash & Per-Spork Cache-Active Freshness** | `ack_genesis_and_prespork_accept`, `ack_embedded_exempt`, `ack_parent_fastpath_and_noncanonical_rejected`, `ack_spork_set_freshness_and_delayed_activation`, `ack_monotonic_advance_reorg_and_filter_cuts` | Genesis height-1 and pre-spork always accept; embedded accounts are exempt; `ack == parent` fast-path always accepts while `ack_h > parent_h` and non-canonical hashes are rejected (`ErrNotCanonical`); NO fixed consensus age bound (`360` is `maximumCacheHeightDifference`, not a consensus cutoff) — `evaluate` returns `ErrStale` iff any spork enforced at `parent_h` (`enforcement_h <= parent_h`) is not cache-active at `ack_h` (`ack_h >= 2` per `chain/cache/spork.go:19`, `cache_active_h <= ack_h`, `enforcement_h <= ack_h`, catching both height-1 and delayed activation when `cache_active_h > enforcement_h`); filtering cuts per-account pending suffix monotonically on first invalid block across frontier advances and bounded reorgs |
+| **`uncommitted_count == 0` IBD Fast-Path & `StableAccountView`** | `uncommitted_count_invariant_preserved`, `ibd_fast_path_commit_equiv_slow`, `ibd_fast_path_failed_commit_equiv_slow`, `read_miss_returns_stable_view_no_alloc` | `uncommitted_count` tracks exact pending block count; when `uncommitted_count == 0`, the IBD fast path produces 100% observationally identical pool state and views as the full slow path on both committed and failed momentums (**scope note N40:** Laws 19–20 prove pool-state equivalence given identical commit validity `ok`, and `commit_momentum_*` models momentum commit/restore without composing post-commit recency eviction, which is modeled and proven separately by Laws 12–17); `PoolSystem.read_account` on a read miss returns `StableAccountView` without inserting an empty manager entry |
+
+### Mutants (21 — all witnessed)
+`priority-tie-uses-le`, `priority-tie-reverses-hash`, `priority-uses-first-not-head`, `replace-keeps-old-batch`, `insert-skips-balance-check`, `insert-allows-below-stable`, `pop-drops-only-last-block`, `force-add-drops-later-pending`, `rebase-drops-valid-suffix`, `rebase-keeps-ack-above-frontier`, `ack-enforces-at-height-1`, `ack-checks-embedded`, `ack-allows-above-parent`, `ack-skips-canonical-hash-check`, `ack-uses-enforcement-height-not-cache-active`, `ack-height1-active`, `ack-filter-keeps-blocks-above-cut`, `uncommitted-count-not-updated`, `ibd-fast-path-skips-stable-update`, `slow-failed-commit-skips-restore`, `read-miss-allocates-empty-manager`.
+
+---
+
 ## Rust Verification Harness Contract (`crates/zenon-node/tests/bend_laws.rs`)
 
 Steps 4, 5, and 6 of `test/bend/run.sh` drive the integration test target `bend_laws` in crate `zenon-node`. Implementers of `zenon-node` must match this exact CLI, naming, trace, and fault-injection contract so `test/bend/run.sh` passes end-to-end.
@@ -295,6 +314,8 @@ Each rule's `trace.bend` defines `Trace.run(...) -> String`, which the Go oracle
 | `plasma` | `<A\|R marks (Tick omitted)> <qsr0> ... fused <f0> ... used <u0> ... fusions <count> pending <count> h <height> spork <0\|1> prices <fp> <wp>` |
 | `rewards` | `<A\|R marks> <znn0> ... del <total_del_weight> epochs <cur> <pillar> <sentinel> <stake> pdeps <p0> ... sdeps <s0> ... stdeps <st0> ... payouts <pay0> ...` |
 | `arith_abi` | `" \| "`-joined per-query outputs (`fdiv <sint>`, `tdiv <sint>`, `frem <nat>`, `dp <nat>`, `wmod <nat>`, `u256 <nat>`, `powl <nat>`, `b32c err\|ok <len>[ <b_i>...]`, `b32p err\|ok <len>[ <b_i>...]`, `alias err\|ok <decoded> <count>`, `repack ok\|err_trailing\|err_hash\|err_validate`) |
+| `storage_overlay` | `" \| "`-joined per-query outputs (`ov ...`, `batch ...`, `hc ...`, `cc ...`) |
+| `pool_recency` | `" \| "`-joined per-query outputs (`pool h <fh> bal <avail> spend <sp> cnt <cnt> batches <bc>`, `ack checks <ok\|noncanon\|stale>... kept <addr:h>...`, `ibd eq <True\|False> unc <n> views <s:h:hash:bal\|p:h:bal:cnt>...`) |
 
 ### 3. Structured Stdout Protocol (Steps 4, 5, 6 — `--show-output`)
 
@@ -362,7 +383,7 @@ All 21 fault hooks live in **`crates/zenon-vm`** (`zenon_vm::{verifier,vm,embedd
 
 ## What a Pass Means (and Does Not Mean)
 
-- **Steps 1–3 passing** proves mathematically (double-checked by the Lean 4.34.0-proven BendTT kernel) that all 202 laws hold universally over all natural-number inputs for all six Bend models, and that every one of the 129 deliberate protocol faults both breaks the proofs and falsifies a concrete law witness.
+- **Steps 1–3 passing** proves mathematically (double-checked by the Lean 4.34.0-proven BendTT kernel) that all 223 laws hold universally over all natural-number inputs for all seven Bend models, and that every one of the 150 deliberate protocol faults both breaks the proofs and falsifies a concrete law witness.
 - **Steps 4–6 passing** provides strong empirical evidence (written scenarios, seeded random scenarios, 21 injected node faults with verified default-build isolation across all 21 faults, and exhaustive bounded sequences) that `zenon-rs` conforms to the proven Bend models, but does not constitute a direct formal proof over the Rust compiler or network layer.
 - Bend executable traces (`trace.bend` / `witness.bend`) operate on numbers below `2^48`; the universal proofs in `PROOF.bend` hold over unbounded Peano `Nat`.
 

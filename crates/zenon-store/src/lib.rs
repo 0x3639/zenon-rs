@@ -2,7 +2,7 @@
 //! - [`HeightLog`] (`heights.idx` + rolling CRC-32C `seg_NNNNNN.dat` segments, lock-free `pread`)
 //! - [`AtomicSnapFile`] (`ZSNP` SHA3-256 atomic snapshot envelope)
 //! - [`RedbEngine`] (`redb` 5.0 CoW B+Tree, 5 tables, `Durability::Immediate`, monotonic `commit_tx_id`) and [`MemEngine`]
-//! - [`WriteOnceStore`] (crash-safe immutable sorted runs + 10-bit/key Bloom filters for the 8 write-once `NomState` prefixes)
+//! - [`WriteOnceStore`] (crash-safe immutable sorted runs + 14-bit/key Bloom filters for the 8 write-once `NomState` prefixes)
 //! - [`HotStateCache`] (256-shard C1 `committed_tx_id`-coherent RAM cache)
 //! - [`FlatOverlay`] + [`AccountKeyBuf`] + [`StateView`] (single-owner arena overlay & 1-byte `ChainCache` tag)
 //! - [`HistoricalView`] + [`RollbackCache`] (lock-free ancestor reconstruction)

@@ -194,7 +194,7 @@ pub fn get_pillar_info_key(name: impl AsRef<[u8]>) -> Vec<u8> {
     )
 }
 
-fn parse_pillar_info(data: &[u8]) -> Result<PillarInfo, DefinitionError> {
+pub fn parse_pillar_info(data: &[u8]) -> Result<PillarInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_PILLARS, PILLAR_INFO_VARIABLE_NAME, data)?;
     Ok(PillarInfo {
         name: abi_next!(vals),
@@ -303,7 +303,7 @@ pub fn get_delegation_info_key(addr: Address) -> Vec<u8> {
     key_with_prefix(DELEGATION_INFO_KEY_PREFIX[0], &[addr.bytes()])
 }
 
-fn parse_delegation_info(key: &[u8], data: &[u8]) -> Result<DelegationInfo, DefinitionError> {
+pub fn parse_delegation_info(key: &[u8], data: &[u8]) -> Result<DelegationInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_PILLARS, DELEGATION_INFO_VARIABLE_NAME, data)?;
     let name = abi_next!(vals);
     let backer = unmarshal_prefixed_addr(

@@ -1,5 +1,6 @@
-//! Backend-agnostic KV traits (`KvRead`, `KvWrite`), [`KvError`], [`prefix_end`], and in-memory
-//! [`MemKv`] shared by `L1` siblings (`zenon-abi`, `zenon-store`) without an `L1 -> L1` DAG edge.
+//! Backend-agnostic KV traits (`KvRead`, `KvWrite`), [`KvError`], [`prefix_end`], [`PrefixedKv`],
+//! and in-memory [`MemKv`] shared by `L1` siblings (`zenon-abi`, `zenon-store`) without an
+//! `L1 -> L1` DAG edge.
 
 #![forbid(unsafe_code)]
 
@@ -215,6 +216,104 @@ impl KvWrite for MemKv {
     }
 }
 
+/// Scoped key-prefix view over any [`KvRead`] (or [`KvWrite`]) store, replacing Go's `SubKv`.
+///
+/// Works uniformly with owned stores (`PrefixedKv::new(mem_kv, p)`), borrowed read views
+/// (`PrefixedKv::new(&frontier_view, p)`), and mutable overlays
+/// (`PrefixedKv::new(&mut overlay, p)`). Prepends `prefix` on every `get`/`has`/`put`/`delete`/
+/// `iter_prefix` call and strips `prefix` from every yielded key while preserving
+/// [`DoubleEndedIterator`].
+#[derive(Debug, Clone)]
+pub struct PrefixedKv<K> {
+    inner: K,
+    prefix: Vec<u8>,
+}
+
+impl<K> PrefixedKv<K> {
+    /// Wraps `inner` so all KV operations are scoped under `prefix`.
+    #[inline]
+    pub fn new(inner: K, prefix: impl Into<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            prefix: prefix.into(),
+        }
+    }
+
+    /// Returns the configured key prefix.
+    #[inline]
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    /// Borrows the underlying store.
+    #[inline]
+    pub fn inner(&self) -> &K {
+        &self.inner
+    }
+
+    /// Mutably borrows the underlying store.
+    #[inline]
+    pub fn inner_mut(&mut self) -> &mut K {
+        &mut self.inner
+    }
+
+    /// Unwraps and returns the underlying store.
+    #[inline]
+    pub fn into_inner(self) -> K {
+        self.inner
+    }
+
+    #[inline]
+    fn full_key(&self, key: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.prefix.len() + key.len());
+        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(key);
+        out
+    }
+}
+
+impl<K: KvRead> KvRead for PrefixedKv<K> {
+    #[inline]
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        self.inner.get(&self.full_key(key))
+    }
+
+    #[inline]
+    fn has(&self, key: &[u8]) -> Result<bool, KvError> {
+        self.inner.has(&self.full_key(key))
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        let full = self.full_key(prefix);
+        let pfx = self.prefix.as_slice();
+        let inner_iter = self.inner.iter_prefix(&full)?;
+        Ok(Box::new(inner_iter.map(move |item| {
+            let (k, v) = item?;
+            let stripped = k
+                .strip_prefix(pfx)
+                .ok_or_else(|| {
+                    KvError::Corrupt("prefixed iterator yielded key outside prefix scope".into())
+                })?
+                .to_vec();
+            Ok((stripped, v))
+        })))
+    }
+}
+
+impl<K: KvWrite> KvWrite for PrefixedKv<K> {
+    #[inline]
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+        let fk = self.full_key(key);
+        self.inner.put(&fk, value)
+    }
+
+    #[inline]
+    fn delete(&mut self, key: &[u8]) -> Result<(), KvError> {
+        let fk = self.full_key(key);
+        self.inner.delete(&fk)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use zenon_testkit::{check_prop, prop_assert_eq};
@@ -364,5 +463,136 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn prefixed_kv_isolation_and_bidirectional_iter() {
+        let mut base = MemKv::new();
+        base.put(b"a", b"outside-short").unwrap();
+        base.put(b"acc/other/k1", b"sibling").unwrap();
+        base.put(b"acc/target/", b"exact-empty-suffix").unwrap();
+        base.put(b"acc/target/k1", b"v1").unwrap();
+        base.put(b"acc/target/sub/x", b"vx").unwrap();
+        base.put(b"acc/target/sub/y", b"vy").unwrap();
+        base.put(b"acc/z", b"outside-after").unwrap();
+        base.put(&[0xFF, 0x01], b"ff-1").unwrap();
+        base.put(&[0xFF, 0xFF, 0x02], b"ff-2").unwrap();
+
+        // Read-only borrowed view (`&MemKv`) isolates strictly to `acc/target/`.
+        {
+            let ro = PrefixedKv::new(&base, b"acc/target/".to_vec());
+            assert_eq!(ro.prefix(), b"acc/target/");
+            assert_eq!(ro.get(b"").unwrap(), Some(b"exact-empty-suffix".to_vec()));
+            assert_eq!(ro.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+            assert!(ro.has(b"sub/x").unwrap());
+            assert!(!ro.has(b"other/k1").unwrap());
+            assert_eq!(ro.get(b"missing").unwrap(), None);
+
+            let fwd: Vec<_> = ro
+                .iter_prefix(b"")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                fwd,
+                vec![
+                    (b"".to_vec(), b"exact-empty-suffix".to_vec()),
+                    (b"k1".to_vec(), b"v1".to_vec()),
+                    (b"sub/x".to_vec(), b"vx".to_vec()),
+                    (b"sub/y".to_vec(), b"vy".to_vec()),
+                ]
+            );
+            let mut rev: Vec<_> = ro
+                .iter_prefix(b"")
+                .unwrap()
+                .rev()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rev.reverse();
+            assert_eq!(rev, fwd);
+
+            // Sub-prefix scan strips ONLY the outer `PrefixedKv` prefix (`acc/target/`).
+            let sub_fwd: Vec<_> = ro
+                .iter_prefix(b"sub/")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                sub_fwd,
+                vec![
+                    (b"sub/x".to_vec(), b"vx".to_vec()),
+                    (b"sub/y".to_vec(), b"vy".to_vec()),
+                ]
+            );
+            let sub_rev: Vec<_> = ro
+                .iter_prefix(b"sub/")
+                .unwrap()
+                .rev()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                sub_rev,
+                vec![
+                    (b"sub/y".to_vec(), b"vy".to_vec()),
+                    (b"sub/x".to_vec(), b"vx".to_vec()),
+                ]
+            );
+        }
+
+        // Mutable view (`&mut MemKv`) writes/deletes strictly under prefix without touching siblings.
+        {
+            let mut rw = PrefixedKv::new(&mut base, b"acc/target/".to_vec());
+            rw.put(b"k2", b"v2").unwrap();
+            rw.put(b"k1", b"v1-new").unwrap();
+            rw.delete(b"sub/x").unwrap();
+            assert_eq!(rw.get(b"k1").unwrap(), Some(b"v1-new".to_vec()));
+            assert_eq!(rw.get(b"k2").unwrap(), Some(b"v2".to_vec()));
+            assert!(!rw.has(b"sub/x").unwrap());
+        }
+        assert_eq!(
+            base.get(b"acc/target/k1").unwrap(),
+            Some(b"v1-new".to_vec())
+        );
+        assert_eq!(base.get(b"acc/target/k2").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(base.get(b"acc/target/sub/x").unwrap(), None);
+        assert_eq!(
+            base.get(b"acc/other/k1").unwrap(),
+            Some(b"sibling".to_vec())
+        );
+        assert_eq!(base.get(b"a").unwrap(), Some(b"outside-short".to_vec()));
+
+        // Nested PrefixedKv & 0xFF boundary prefix.
+        {
+            let outer = PrefixedKv::new(&mut base, b"acc/".to_vec());
+            let mut inner = PrefixedKv::new(outer, b"target/sub/".to_vec());
+            inner.put(b"z", b"vz").unwrap();
+            let got: Vec<_> = inner
+                .iter_prefix(b"")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    (b"y".to_vec(), b"vy".to_vec()),
+                    (b"z".to_vec(), b"vz".to_vec()),
+                ]
+            );
+            let outer_back = inner.into_inner();
+            assert!(outer_back.inner().has(b"acc/target/sub/z").unwrap());
+        }
+        let ff_view = PrefixedKv::new(&base, vec![0xFF]);
+        let ff_keys: Vec<_> = ff_view
+            .iter_prefix(b"")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            ff_keys,
+            vec![
+                (vec![0x01], b"ff-1".to_vec()),
+                (vec![0xFF, 0x02], b"ff-2".to_vec()),
+            ]
+        );
     }
 }
