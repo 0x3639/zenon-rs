@@ -7,6 +7,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zenon_common::sync::{lock_rank, RwLock};
+use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::Momentum;
 use zenon_store::FrontierView;
 
@@ -41,6 +42,8 @@ struct TimePages {
     pages: Vec<Box<[u64; TIMESTAMP_PAGE_SIZE]>>,
     /// Number of indexed momentums (`1..=len`; height `h` is at 0-based index `h - 1`).
     len: u64,
+    /// Exact canonical `(hash, height)` of the indexed frontier (`HashHeight::ZERO` when empty).
+    frontier_id: HashHeight,
 }
 
 impl TimePages {
@@ -48,6 +51,7 @@ impl TimePages {
         Self {
             pages: Vec::new(),
             len: 0,
+            frontier_id: HashHeight::ZERO,
         }
     }
 
@@ -57,29 +61,36 @@ impl TimePages {
         self.pages[i / TIMESTAMP_PAGE_SIZE][i % TIMESTAMP_PAGE_SIZE]
     }
 
-    fn push_next(&mut self, height: u64, timestamp_unix: u64) -> Result<(), ChainError> {
+    fn push_next(&mut self, id: HashHeight, timestamp_unix: u64) -> Result<(), ChainError> {
         let expected = self.len.saturating_add(1);
-        if height != expected {
+        if id.height != expected {
             return Err(ChainError::Other(format!(
-                "TimestampIndex: expected contiguous height {expected}, got {height}"
+                "TimestampIndex: expected contiguous height {expected}, got {}",
+                id.height
             )));
         }
-        let idx = (height - 1) as usize;
+        let idx = (id.height - 1) as usize;
         let page_idx = idx / TIMESTAMP_PAGE_SIZE;
         if page_idx == self.pages.len() {
             self.pages.push(alloc_zero_page());
         }
         self.pages[page_idx][idx % TIMESTAMP_PAGE_SIZE] = timestamp_unix;
-        self.len = height;
+        self.len = id.height;
+        self.frontier_id = id;
         Ok(())
     }
 
-    fn truncate(&mut self, target_height: u64) {
-        if target_height >= self.len {
+    fn truncate_to_id(&mut self, target_id: HashHeight) {
+        if target_id.height > self.len {
             return;
         }
-        self.len = target_height;
-        let keep_pages = (target_height as usize).div_ceil(TIMESTAMP_PAGE_SIZE);
+        self.len = target_id.height;
+        self.frontier_id = if target_id.height == 0 {
+            HashHeight::ZERO
+        } else {
+            target_id
+        };
+        let keep_pages = (target_id.height as usize).div_ceil(TIMESTAMP_PAGE_SIZE);
         self.pages.truncate(keep_pages);
     }
 
@@ -141,6 +152,13 @@ impl TimestampIndex {
         self.inner.read().len == 0
     }
 
+    /// Returns the exact canonical `(hash, height)` currently reflected by this index.
+    #[inline]
+    #[must_use]
+    pub fn frontier_id(&self) -> HashHeight {
+        self.inner.read().frontier_id
+    }
+
     /// Returns the current indexed frontier height (`0` when empty).
     #[inline]
     #[must_use]
@@ -151,7 +169,8 @@ impl TimestampIndex {
     /// Appends momentum `height`'s Unix-second timestamp (`height` must equal `len() + 1`).
     ///
     /// # Panics
-    /// Panics if `height != self.len() + 1` (use [`Self::try_push`] for fallible append).
+    /// Panics if `height != self.len() + 1` (use [`Self::try_push`] or [`Self::push_with_hash`]
+    /// for fallible append).
     pub fn push(&self, height: u64, timestamp_unix: u64) {
         self.try_push(height, timestamp_unix)
             .expect("TimestampIndex::push called out of order");
@@ -159,13 +178,29 @@ impl TimestampIndex {
 
     /// Fallible counterpart of [`Self::push`] returning [`ChainError`] if `height != len() + 1`.
     pub fn try_push(&self, height: u64, timestamp_unix: u64) -> Result<(), ChainError> {
-        self.inner.write().push_next(height, timestamp_unix)
+        self.push_with_hash(HashHeight::new(Hash::ZERO, height), timestamp_unix)
+    }
+
+    /// Appends momentum `id`'s Unix-second timestamp (`id.height` must equal `len() + 1`),
+    /// atomically recording exact canonical `frontier_id = id` under the same `L6` write lock.
+    pub fn push_with_hash(&self, id: HashHeight, timestamp_unix: u64) -> Result<(), ChainError> {
+        self.inner.write().push_next(id, timestamp_unix)
     }
 
     /// Truncates the index down to `target_height` (no-op if `target_height >= len()`),
     /// releasing any fully unused trailing pages.
     pub fn truncate(&self, target_height: u64) {
-        self.inner.write().truncate(target_height);
+        let mut guard = self.inner.write();
+        if target_height >= guard.len {
+            return;
+        }
+        guard.truncate_to_id(HashHeight::new(Hash::ZERO, target_height));
+    }
+
+    /// Truncates the index down to exact canonical `target_id` (no-op if `target_id.height > len()`),
+    /// atomically restoring `frontier_id = target_id` and releasing any unused trailing pages.
+    pub fn truncate_to_id(&self, target_id: HashHeight) {
+        self.inner.write().truncate_to_id(target_id);
     }
 
     /// Returns the indexed Unix-second timestamp at 1-based `height`, or `None` if out of range.
@@ -187,6 +222,28 @@ impl TimestampIndex {
         self.height_before_unix_nanos(system_time_to_unix_nanos(target))
     }
 
+    /// Atomically verifies `frontier_id == expected` and computes the highest height strictly
+    /// before `target` under the **exact same `L6` read lock**, preventing ABA sibling-reorg bleed.
+    ///
+    /// Returns:
+    /// - `None` if the index's canonical `(hash, height)` does not equal `expected`.
+    /// - `Some(opt_height)` if `frontier_id == expected` (`opt_height` is `None` when no momentum
+    ///   strictly precedes `target`).
+    #[inline]
+    #[must_use]
+    pub fn height_before_time_if_frontier(
+        &self,
+        expected: HashHeight,
+        target: SystemTime,
+    ) -> Option<Option<u64>> {
+        let target_nanos = system_time_to_unix_nanos(target);
+        let guard = self.inner.read();
+        if guard.frontier_id != expected {
+            return None;
+        }
+        Some(guard.height_before_unix_nanos(target_nanos))
+    }
+
     /// Exact Unix-nanosecond counterpart of [`Self::height_before_time`].
     #[inline]
     #[must_use]
@@ -195,7 +252,8 @@ impl TimestampIndex {
     }
 
     /// Sequentially bootstraps `1..=frontier_height` from `view`'s `HeightLog` without holding
-    /// the `L6` lock during disk I/O, then atomically swaps the table in.
+    /// the `L6` lock during disk I/O, then atomically swaps the table in (recording the actual
+    /// momentum `HashHeight` read at `frontier_height`).
     pub fn bootstrap_from_view(
         &self,
         view: &FrontierView,
@@ -209,8 +267,40 @@ impl TimestampIndex {
                 ))
             })?;
             let momentum = Momentum::deserialize(&bytes)?;
-            fresh.push_next(h, momentum.timestamp_unix)?;
+            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
         }
+        *self.inner.write() = fresh;
+        Ok(())
+    }
+
+    /// Sequentially bootstraps `1..=frontier_id.height` from `view`'s `HeightLog` without holding
+    /// the `L6` lock during disk I/O, verifying the tip momentum matches exact `frontier_id`.
+    pub fn bootstrap_from_view_id(
+        &self,
+        view: &FrontierView,
+        frontier_id: HashHeight,
+    ) -> Result<(), ChainError> {
+        let mut fresh = TimePages::new();
+        for h in 1..=frontier_id.height {
+            let bytes = view.read_momentum(h)?.ok_or_else(|| {
+                ChainError::Other(format!(
+                    "TimestampIndex bootstrap: missing momentum at height {h}"
+                ))
+            })?;
+            let momentum = Momentum::deserialize(&bytes)?;
+            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
+        }
+        if frontier_id.height > 0 && fresh.frontier_id != frontier_id {
+            return Err(ChainError::Other(format!(
+                "TimestampIndex bootstrap: tip momentum {:?} does not match expected {frontier_id:?}",
+                fresh.frontier_id
+            )));
+        }
+        fresh.frontier_id = if frontier_id.height == 0 {
+            HashHeight::ZERO
+        } else {
+            frontier_id
+        };
         *self.inner.write() = fresh;
         Ok(())
     }
@@ -372,5 +462,60 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn height_before_time_if_frontier_rejects_sibling_hash_and_tracks_truncate_id() {
+        let idx = TimestampIndex::new();
+        assert_eq!(idx.frontier_id(), HashHeight::ZERO);
+
+        let hh1 = HashHeight::new(Hash::new(b"ts-h1"), 1);
+        let hh2_a = HashHeight::new(Hash::new(b"ts-h2-branch-a"), 2);
+        let hh2_b = HashHeight::new(Hash::new(b"ts-h2-branch-b"), 2);
+
+        idx.push_with_hash(hh1, 100).unwrap();
+        idx.push_with_hash(hh2_a, 110).unwrap();
+
+        assert_eq!(idx.frontier_id(), hh2_a);
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_a, unix_time(115, 0)),
+            Some(Some(2))
+        );
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_a, unix_time(100, 0)),
+            Some(None)
+        );
+        // Same height with different hash MUST return None (no ABA bleed).
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_b, unix_time(115, 0)),
+            None
+        );
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh1, unix_time(115, 0)),
+            None
+        );
+
+        // Truncate to hh1 restores exact hh1; re-push sibling hh2_b with different timestamp.
+        idx.truncate_to_id(hh1);
+        assert_eq!(idx.frontier_id(), hh1);
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh1, unix_time(105, 0)),
+            Some(Some(1))
+        );
+
+        idx.push_with_hash(hh2_b, 120).unwrap();
+        assert_eq!(idx.frontier_id(), hh2_b);
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_a, unix_time(115, 0)),
+            None
+        );
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_b, unix_time(115, 0)),
+            Some(Some(1))
+        );
+        assert_eq!(
+            idx.height_before_time_if_frontier(hh2_b, unix_time(125, 0)),
+            Some(Some(2))
+        );
     }
 }

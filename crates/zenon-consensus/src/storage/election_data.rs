@@ -1,11 +1,10 @@
 //! Cached election outcome (`consensus/storage/election_data.go`).
 
-use prost::Message;
 use zenon_common::types::{Address, PillarDelegation};
 
 use crate::error::ConsensusError;
 
-use super::point::{bigint_to_minimal_be_bytes, minimal_be_bytes_to_bigint};
+use super::point::{i512_to_minimal_be_bytes, minimal_be_bytes_to_i512};
 use super::proto::{ElectionDataProto, PillarDelegationProto};
 
 /// Outcome of one election, cached in the consensus database under the hash of the proof
@@ -18,6 +17,7 @@ pub struct ElectionData {
 
 impl ElectionData {
     /// Creates a new `ElectionData` (`storage.GenElectionData`).
+    #[must_use]
     pub fn new(producers: Vec<Address>, delegations: Vec<PillarDelegation>) -> Self {
         Self {
             producers,
@@ -27,6 +27,7 @@ impl ElectionData {
 
     /// Encodes the election data as an `ElectionDataProto` protobuf message
     /// (`ElectionData.Marshal`).
+    #[must_use]
     pub fn marshal(&self) -> Vec<u8> {
         let delegations = self
             .delegations
@@ -34,7 +35,7 @@ impl ElectionData {
             .map(|el| PillarDelegationProto {
                 producing_address: el.producing.bytes().to_vec(),
                 name: el.name.clone(),
-                weight: bigint_to_minimal_be_bytes(&el.weight),
+                weight: i512_to_minimal_be_bytes(el.weight),
             })
             .collect();
 
@@ -58,10 +59,11 @@ impl ElectionData {
         let mut delegations = Vec::with_capacity(pb.delegations.len());
         for p in pb.delegations {
             let producing = Address::from_bytes(&p.producing_address)?;
+            let weight = minimal_be_bytes_to_i512(&p.weight)?;
             delegations.push(PillarDelegation {
                 name: p.name,
                 producing,
-                weight: minimal_be_bytes_to_bigint(&p.weight),
+                weight,
             });
         }
 
@@ -85,6 +87,7 @@ impl ElectionData {
 }
 
 /// Convenience constructor mirroring Go `storage.GenElectionData`.
+#[must_use]
 pub fn gen_election_data(
     producers: Vec<Address>,
     delegations: Vec<PillarDelegation>,
@@ -94,19 +97,20 @@ pub fn gen_election_data(
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
+    use zenon_common::encoding::hex::decode_hex;
+    use zenon_common::math::I512;
 
     use super::*;
 
     #[test]
     fn election_data_unmarshal_skips_mismatched_wire_types_like_go() {
         // 0800: tag 1 (producers, expected LengthDelimited) encoded as Varint 0 -> skipped.
-        let ed1 = ElectionData::unmarshal(&hex::decode("0800").unwrap()).expect("0800 must decode");
+        let ed1 = ElectionData::unmarshal(&decode_hex("0800").unwrap()).expect("0800 must decode");
         assert!(ed1.producers.is_empty());
         assert!(ed1.delegations.is_empty());
 
         // Top-level tag 2 (delegations, expected LengthDelimited) encoded as Varint 0 -> skipped.
-        let ed2 = ElectionData::unmarshal(&hex::decode("1000").unwrap()).expect("1000 must decode");
+        let ed2 = ElectionData::unmarshal(&decode_hex("1000").unwrap()).expect("1000 must decode");
         assert!(ed2.producers.is_empty());
         assert!(ed2.delegations.is_empty());
 
@@ -128,6 +132,32 @@ mod tests {
         assert_eq!(ed3.delegations.len(), 1);
         assert_eq!(ed3.delegations[0].name, "p1");
         assert_eq!(ed3.delegations[0].producing, addr);
-        assert_eq!(ed3.delegations[0].weight, BigInt::ZERO);
+        assert_eq!(ed3.delegations[0].weight, I512::ZERO);
+    }
+
+    #[test]
+    fn election_data_rejects_oversized_weight_and_roundtrips_large_weight() {
+        let addr = Address([0x42; 20]);
+        let large = I512::from_dec_str("100000000000000000000").unwrap();
+        let ed = gen_election_data(
+            vec![addr],
+            vec![PillarDelegation::new("p-big", addr, large)],
+        );
+        let bytes = ed.marshal();
+        let decoded = ElectionData::unmarshal(&bytes).unwrap();
+        assert_eq!(decoded, ed);
+
+        let bad = ElectionDataProto {
+            producers: Vec::new(),
+            delegations: vec![PillarDelegationProto {
+                producing_address: addr.bytes().to_vec(),
+                name: "bad".into(),
+                weight: vec![0xff; 65],
+            }],
+        };
+        assert!(matches!(
+            ElectionData::unmarshal(&bad.encode_to_vec()),
+            Err(ConsensusError::WeightOverflow)
+        ));
     }
 }

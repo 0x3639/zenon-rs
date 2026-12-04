@@ -1641,6 +1641,60 @@ impl VersionedStore {
         Ok(())
     }
 
+    /// Reads a consensus entry from `TableId::Consensus` (observing staged writes too).
+    pub fn get_consensus(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.stopped {
+            return Err(StoreError::Closed);
+        }
+        self.staged_view().get(TableId::Consensus, key)
+    }
+
+    /// Atomically applies `ops` (`Put` / `Delete`) into `TableId::Consensus` while maintaining
+    /// strict C1 `commit_tx_id` lockstep across all 256 `HotStateCache` shards and `FrontierView`.
+    pub fn put_consensus_batch(&mut self, ops: &[TableWrite]) -> Result<(), StoreError> {
+        self.check_healthy()?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.drain()?;
+        let mut wb = WriteBatch::new();
+        for op in ops {
+            match op {
+                TableWrite::Put(k, v) => wb.put(TableId::Consensus, k.clone(), v.clone()),
+                TableWrite::Delete(k) => wb.delete(TableId::Consensus, k.clone()),
+            }
+        }
+        let new_tx_id = self.backend.commit_batch(wb)?;
+        self.hot_cache.apply_commit(new_tx_id, std::iter::empty());
+        let snap = self
+            .backend
+            .snapshot()
+            .map_err(|e| self.latch_fatal("post-commit put_consensus_batch snapshot failed", e))?;
+        let next_view = Arc::new(FrontierView::with_closed(
+            self.base_view.frontier(),
+            snap,
+            Arc::clone(&self.height_log),
+            Arc::clone(&self.hot_cache),
+            self.write_once.snapshot(),
+            Arc::clone(&self.closed),
+        ));
+        self.frontier_view.store(Arc::clone(&next_view));
+        self.base_view = next_view;
+        Ok(())
+    }
+
+    /// Durably writes `(key, value)` into `TableId::Consensus` with strict C1 `commit_tx_id`
+    /// lockstep across `HotStateCache` and `FrontierView`.
+    pub fn put_consensus(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.put_consensus_batch(&[TableWrite::Put(key.to_vec(), value.to_vec())])
+    }
+
+    /// Durably deletes `key` from `TableId::Consensus` with strict C1 `commit_tx_id` lockstep
+    /// across `HotStateCache` and `FrontierView`.
+    pub fn delete_consensus(&mut self, key: &[u8]) -> Result<(), StoreError> {
+        self.put_consensus_batch(&[TableWrite::Delete(key.to_vec())])
+    }
+
     /// Non-blocking poll for Stage-5 `B_frozen` completion (C1 Rule 5 atomic swap at momentum boundary).
     fn poll_completed_frozen(&mut self) -> Result<bool, StoreError> {
         if !self.in_flight {
@@ -5374,5 +5428,71 @@ mod tests {
             ]
         );
         store.stop().unwrap();
+    }
+
+    #[test]
+    fn consensus_table_put_delete_and_batch_maintain_c1_lockstep() {
+        let dir = zenon_common::fs_lock::ScratchDir::new("zenon_store_consensus_table").unwrap();
+        let mut store = VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
+
+        let tx0 = store.frontier_view().commit_tx_id();
+        assert_eq!(store.get_consensus(b"\x00key1").unwrap(), None);
+
+        store.put_consensus(b"\x00key1", b"val1").unwrap();
+        let fv1 = store.frontier_view();
+        assert_eq!(fv1.commit_tx_id(), tx0 + 1);
+        assert_eq!(
+            fv1.get(TableId::Consensus, b"\x00key1").unwrap(),
+            Some(b"val1".to_vec())
+        );
+        assert_eq!(
+            store.get_consensus(b"\x00key1").unwrap(),
+            Some(b"val1".to_vec())
+        );
+
+        // Empty batch is a clean no-op (does not bump commit_tx_id).
+        store.put_consensus_batch(&[]).unwrap();
+        assert_eq!(store.frontier_view().commit_tx_id(), tx0 + 1);
+
+        // Atomic batch put + delete maintains C1 lockstep across HotStateCache and FrontierView.
+        store
+            .put_consensus_batch(&[
+                TableWrite::Put(b"\x01key2".to_vec(), b"val2".to_vec()),
+                TableWrite::Delete(b"\x00key1".to_vec()),
+            ])
+            .unwrap();
+        let fv2 = store.frontier_view();
+        assert_eq!(fv2.commit_tx_id(), tx0 + 2);
+        assert_eq!(fv2.get(TableId::Consensus, b"\x00key1").unwrap(), None);
+        assert_eq!(
+            fv2.get(TableId::Consensus, b"\x01key2").unwrap(),
+            Some(b"val2".to_vec())
+        );
+
+        // delete_consensus removes key durably and persists across reopen.
+        store.delete_consensus(b"\x01key2").unwrap();
+        assert_eq!(store.get_consensus(b"\x01key2").unwrap(), None);
+        store.put_consensus(b"\x0akeep", b"persisted").unwrap();
+        store.stop().unwrap();
+
+        assert!(matches!(
+            store.get_consensus(b"\x0akeep"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            store.put_consensus(b"\x0akeep", b"x"),
+            Err(StoreError::Closed)
+        ));
+        drop(fv1);
+        drop(fv2);
+        drop(store);
+
+        let mut reopened = VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
+        assert_eq!(reopened.get_consensus(b"\x01key2").unwrap(), None);
+        assert_eq!(
+            reopened.get_consensus(b"\x0akeep").unwrap(),
+            Some(b"persisted".to_vec())
+        );
+        reopened.stop().unwrap();
     }
 }

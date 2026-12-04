@@ -21,8 +21,8 @@ use zenon_common::lru::LruMap;
 use zenon_common::math::{I512, U256};
 use zenon_common::sync::{lock_rank, RwLock};
 use zenon_common::types::{
-    sort_pdd_by_weight, Address, Hash, PillarDelegation, PillarDelegationDetail, ADDRESS_SIZE,
-    HASH_SIZE, PILLAR_CONTRACT,
+    sort_pdd_by_weight, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
+    ADDRESS_SIZE, HASH_SIZE, PILLAR_CONTRACT,
 };
 use zenon_store::{FrontierView, Patch, StateView, TableId};
 
@@ -83,12 +83,12 @@ enum UndoOp {
 
 struct DelegationUndo {
     height: u64,
-    prev_frontier_height: u64,
+    prev_frontier_id: HashHeight,
     ops: Vec<UndoOp>,
 }
 
 struct DelegationState {
-    frontier_height: u64,
+    frontier_id: HashHeight,
     reorg_generation: u64,
     active_pillars: HashMap<GoString, PillarEntry>,
     pillar_key_to_name: HashMap<Hash, GoString>,
@@ -103,7 +103,7 @@ struct DelegationState {
 impl DelegationState {
     fn new() -> Self {
         Self {
-            frontier_height: 0,
+            frontier_id: HashHeight::ZERO,
             reorg_generation: 0,
             active_pillars: HashMap::new(),
             pillar_key_to_name: HashMap::new(),
@@ -231,10 +231,17 @@ impl DelegationIndex {
         }
     }
 
+    /// Returns the exact canonical `(hash, height)` currently reflected by this index.
+    #[inline]
+    #[must_use]
+    pub fn frontier_id(&self) -> HashHeight {
+        self.state.read().frontier_id
+    }
+
     #[inline]
     #[must_use]
     pub fn frontier_height(&self) -> u64 {
-        self.state.read().frontier_height
+        self.state.read().frontier_id.height
     }
 
     #[inline]
@@ -263,6 +270,22 @@ impl DelegationIndex {
     #[must_use]
     pub fn compute_pillar_delegations(&self) -> Vec<PillarDelegationDetail> {
         self.state.read().compute_pillar_delegations()
+    }
+
+    /// Atomically verifies `frontier_id == expected` and computes sorted [`PillarDelegationDetail`]
+    /// weights under the **exact same `L6` read lock**, preventing ABA sibling-reorg bleed.
+    ///
+    /// Returns `None` if the index's canonical `(hash, height)` does not equal `expected`.
+    #[must_use]
+    pub fn compute_pillar_delegations_if_frontier(
+        &self,
+        expected: HashHeight,
+    ) -> Option<Vec<PillarDelegationDetail>> {
+        let guard = self.state.read();
+        if guard.frontier_id != expected {
+            return None;
+        }
+        Some(guard.compute_pillar_delegations())
     }
 
     #[must_use]
@@ -313,13 +336,28 @@ impl DelegationIndex {
         Ok(computed)
     }
 
-    /// Rebuilds the entire index from `view` at `frontier_height`.
+    /// Rebuilds the entire index from `view` at exact canonical `frontier_id`.
+    pub fn bootstrap_from_view_id(
+        &self,
+        view: &FrontierView,
+        frontier_id: HashHeight,
+    ) -> Result<(), ChainError> {
+        self.bootstrap_from_state_view_id(StateView::Frontier(view), frontier_id)
+    }
+
+    /// Rebuilds the entire index from `view` at `frontier_height` (capturing `view.frontier()`
+    /// when its height matches `frontier_height`).
     pub fn bootstrap_from_view(
         &self,
         view: &FrontierView,
         frontier_height: u64,
     ) -> Result<(), ChainError> {
-        self.bootstrap_from_state_view(StateView::Frontier(view), frontier_height)
+        let frontier_id = if view.frontier().height == frontier_height {
+            view.frontier()
+        } else {
+            HashHeight::new(Hash::ZERO, frontier_height)
+        };
+        self.bootstrap_from_view_id(view, frontier_id)
     }
 
     /// Rebuilds the entire index from any [`StateView`] at `frontier_height` (I/O outside `L6`).
@@ -328,8 +366,23 @@ impl DelegationIndex {
         view: StateView<'_>,
         frontier_height: u64,
     ) -> Result<(), ChainError> {
+        let frontier_id = match view {
+            StateView::Frontier(fv) if fv.frontier().height == frontier_height => fv.frontier(),
+            StateView::Staged(sv) if sv.frontier().height == frontier_height => sv.frontier(),
+            _ => HashHeight::new(Hash::ZERO, frontier_height),
+        };
+        self.bootstrap_from_state_view_id(view, frontier_id)
+    }
+
+    /// Rebuilds the entire index from any [`StateView`] at exact canonical `frontier_id`
+    /// (I/O outside `L6`).
+    pub fn bootstrap_from_state_view_id(
+        &self,
+        view: StateView<'_>,
+        frontier_id: HashHeight,
+    ) -> Result<(), ChainError> {
         let mut fresh = DelegationState::new();
-        fresh.frontier_height = frontier_height;
+        fresh.frontier_id = frontier_id;
 
         for item in view.prefix_iter(TableId::NomState, &PILLAR_INFO_NOM_PREFIX)? {
             let (key, val) = item?;
@@ -364,6 +417,16 @@ impl DelegationIndex {
         Ok(())
     }
 
+    /// Convenience wrapper over [`Self::apply_patch_id`] accepting `&FrontierView` and exact `id`.
+    pub fn apply_patch_from_frontier_id(
+        &self,
+        id: HashHeight,
+        patch: &Patch,
+        base_view: &FrontierView,
+    ) -> Result<(), ChainError> {
+        self.apply_patch_id(id, patch, StateView::Frontier(base_view))
+    }
+
     /// Convenience wrapper over [`Self::apply_patch`] accepting `&FrontierView`.
     pub fn apply_patch_from_frontier(
         &self,
@@ -374,11 +437,23 @@ impl DelegationIndex {
         self.apply_patch(height, patch, StateView::Frontier(base_view))
     }
 
-    /// Incrementally applies momentum `height`'s `NomState` [`Patch`] atomically (all parsing and
-    /// `base_view` ZNN reads occur outside the `L6` write lock).
+    /// Incrementally applies momentum `height`'s `NomState` [`Patch`] atomically (compatibility
+    /// wrapper passing `HashHeight::new(Hash::ZERO, height)`).
     pub fn apply_patch(
         &self,
         height: u64,
+        patch: &Patch,
+        base_view: StateView<'_>,
+    ) -> Result<(), ChainError> {
+        self.apply_patch_id(HashHeight::new(Hash::ZERO, height), patch, base_view)
+    }
+
+    /// Incrementally applies momentum `id`'s `NomState` [`Patch`] atomically (all parsing and
+    /// `base_view` ZNN reads occur outside the `L6` write lock), recording exact canonical `id`
+    /// and `prev_frontier_id` for ABA-safe lookups and reorg unwinds.
+    pub fn apply_patch_id(
+        &self,
+        id: HashHeight,
         patch: &Patch,
         base_view: StateView<'_>,
     ) -> Result<(), ChainError> {
@@ -448,7 +523,7 @@ impl DelegationIndex {
         }
 
         let mut guard = self.state.write();
-        let prev_frontier_height = guard.frontier_height;
+        let prev_frontier_id = guard.frontier_id;
         let mut ops = Vec::with_capacity(deltas.len());
         let mut patch_znn = HashMap::new();
 
@@ -517,16 +592,27 @@ impl DelegationIndex {
             }
         }
 
-        guard.frontier_height = height;
+        guard.frontier_id = id;
         guard.undo.push_back(DelegationUndo {
-            height,
-            prev_frontier_height,
+            height: id.height,
+            prev_frontier_id,
             ops,
         });
         while guard.undo.len() > DELEGATION_UNDO_DEPTH {
             guard.undo.pop_front();
         }
         Ok(())
+    }
+
+    /// Rewinds to exact canonical `target_id` via the 512-height undo ring, invalidating cached
+    /// epoch snapshots and falling back to `bootstrap_from_view_id` on deeper reorgs or hash
+    /// divergence.
+    pub fn unwind_to_id(
+        &self,
+        target_id: HashHeight,
+        base_view: &FrontierView,
+    ) -> Result<(), ChainError> {
+        self.unwind_to_state_view_id(target_id, StateView::Frontier(base_view))
     }
 
     /// Rewinds to `target_height` via the 512-height undo ring, invalidating cached epoch snapshots
@@ -536,7 +622,12 @@ impl DelegationIndex {
         target_height: u64,
         base_view: &FrontierView,
     ) -> Result<(), ChainError> {
-        self.unwind_to_state_view(target_height, StateView::Frontier(base_view))
+        let target_id = if base_view.frontier().height == target_height {
+            base_view.frontier()
+        } else {
+            HashHeight::new(Hash::ZERO, target_height)
+        };
+        self.unwind_to_id(target_id, base_view)
     }
 
     /// Rewinds to `target_height` via the 512-height undo ring, falling back to `base_view`.
@@ -545,19 +636,51 @@ impl DelegationIndex {
         target_height: u64,
         base_view: StateView<'_>,
     ) -> Result<(), ChainError> {
+        let target_id = match base_view {
+            StateView::Frontier(fv) if fv.frontier().height == target_height => fv.frontier(),
+            StateView::Staged(sv) if sv.frontier().height == target_height => sv.frontier(),
+            _ => HashHeight::new(Hash::ZERO, target_height),
+        };
+        self.unwind_to_state_view_id(target_id, base_view)
+    }
+
+    /// Rewinds to exact canonical `target_id` via the 512-height undo ring, falling back to
+    /// [`Self::bootstrap_from_state_view_id`] if the ring cannot reach `target_id` with an exact
+    /// hash match.
+    pub fn unwind_to_state_view_id(
+        &self,
+        target_id: HashHeight,
+        base_view: StateView<'_>,
+    ) -> Result<(), ChainError> {
         let unwound = {
             let mut guard = self.state.write();
-            if target_height >= guard.frontier_height {
+            if target_id == guard.frontier_id {
                 return Ok(());
             }
-            if can_unwind_ring(&guard.undo, guard.frontier_height, target_height, |u| {
-                (u.height, u.prev_frontier_height)
-            }) {
-                while guard.undo.back().is_some_and(|b| b.height > target_height) {
+            let ring_reaches_target_id = target_id.height < guard.frontier_id.height
+                && can_unwind_ring(
+                    &guard.undo,
+                    guard.frontier_id.height,
+                    target_id.height,
+                    |u| (u.height, u.prev_frontier_id.height),
+                )
+                && guard
+                    .undo
+                    .iter()
+                    .rev()
+                    .find(|u| u.prev_frontier_id.height == target_id.height)
+                    .is_some_and(|u| u.prev_frontier_id == target_id);
+            if ring_reaches_target_id {
+                while guard
+                    .undo
+                    .back()
+                    .is_some_and(|b| b.height > target_id.height)
+                {
                     let undo = guard.undo.pop_back().expect("checked back");
                     guard.apply_undo_ops(undo.ops);
-                    guard.frontier_height = undo.prev_frontier_height;
+                    guard.frontier_id = undo.prev_frontier_id;
                 }
+                debug_assert_eq!(guard.frontier_id, target_id);
                 guard.reorg_generation = guard.reorg_generation.wrapping_add(1);
                 guard.epoch_delegations.clear();
                 true
@@ -568,7 +691,7 @@ impl DelegationIndex {
         if unwound {
             Ok(())
         } else {
-            self.bootstrap_from_state_view(base_view, target_height)
+            self.bootstrap_from_state_view_id(base_view, target_id)
         }
     }
 }
@@ -1038,5 +1161,75 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn compute_pillar_delegations_if_frontier_rejects_sibling_hash_and_restores_id_on_unwind() {
+        let mut ts = TestStore::open();
+        let store = &mut ts.store;
+        let idx = DelegationIndex::new();
+        assert_eq!(idx.frontier_id(), HashHeight::ZERO);
+
+        let p_a = test_addr(1);
+        let b1 = test_addr(11);
+        let hh1 = HashHeight::new(Hash::new(b"branch-common-1"), 1);
+        let hh2_a = HashHeight::new(Hash::new(b"branch-a-2"), 2);
+        let hh2_b = HashHeight::new(Hash::new(b"branch-b-2"), 2);
+
+        let mut p1 = Patch::new();
+        let alpha = make_pillar("Alpha", p_a, 0);
+        p1.put(&nom_pillar_key(&alpha.name), &encode_pillar_info(&alpha));
+        p1.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(500)));
+        p1.put(&nom_delegation_key(b1), &encode_delegation(&alpha.name));
+
+        let base0 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh1, &p1, &base0).unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh1, vec![], p1))
+            .unwrap();
+        store.drain().unwrap();
+        assert_eq!(idx.frontier_id(), hh1);
+
+        let mut p2_a = Patch::new();
+        p2_a.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(900)));
+        let base1 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh2_a, &p2_a, &base1)
+            .unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh2_a, vec![], p2_a))
+            .unwrap();
+        store.drain().unwrap();
+
+        // Exact (height, hash) matches; same-height sibling hash and stale height return None.
+        assert_eq!(idx.frontier_id(), hh2_a);
+        let got_a = idx
+            .compute_pillar_delegations_if_frontier(hh2_a)
+            .expect("exact frontier_id must hit");
+        assert_eq!(got_a[0].delegation.weight, I512::from_u64(900));
+        assert!(idx.compute_pillar_delegations_if_frontier(hh2_b).is_none());
+        assert!(idx.compute_pillar_delegations_if_frontier(hh1).is_none());
+
+        // Unwind via undo ring restores exact hh1 (hash + height) atomically!
+        store.pop_to(1).unwrap();
+        let restored1 = store.frontier_view();
+        idx.unwind_to_id(hh1, &restored1).unwrap();
+        assert_eq!(idx.frontier_id(), hh1);
+        let got1 = idx
+            .compute_pillar_delegations_if_frontier(hh1)
+            .expect("unwound hh1 must hit");
+        assert_eq!(got1[0].delegation.weight, I512::from_u64(500));
+        assert!(idx.compute_pillar_delegations_if_frontier(hh2_a).is_none());
+
+        // Apply sibling branch B at same height 2: hh2_a MUST return None, hh2_b hits.
+        let mut p2_b = Patch::new();
+        p2_b.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(1200)));
+        idx.apply_patch_from_frontier_id(hh2_b, &p2_b, &restored1)
+            .unwrap();
+        assert_eq!(idx.frontier_id(), hh2_b);
+        assert!(idx.compute_pillar_delegations_if_frontier(hh2_a).is_none());
+        let got_b = idx
+            .compute_pillar_delegations_if_frontier(hh2_b)
+            .expect("sibling branch B must hit");
+        assert_eq!(got_b[0].delegation.weight, I512::from_u64(1200));
     }
 }

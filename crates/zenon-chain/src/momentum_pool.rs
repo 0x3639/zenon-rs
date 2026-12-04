@@ -27,7 +27,7 @@ use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
     entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView, HistoricalView,
-    MomentumCommitInput, Patch, RollbackCache, StateView, TableId, VersionedStore,
+    MomentumCommitInput, Patch, RollbackCache, StateView, TableId, TableWrite, VersionedStore,
     FRONTIER_IDENTIFIER_KEY,
 };
 
@@ -307,12 +307,15 @@ impl MomentumPool {
         if view.is_closed() {
             return Err(ChainError::Store(zenon_store::StoreError::Closed));
         }
-        let frontier_h = view.frontier().height;
-        if frontier_h == 0 {
+        let frontier = view.frontier();
+        if frontier.height == 0 {
             return Ok(None);
         }
-        if self.timestamps.len() == frontier_h {
-            let Some(h) = self.timestamps.height_before_time(timestamp) else {
+        if let Some(opt_h) = self
+            .timestamps
+            .height_before_time_if_frontier(frontier, timestamp)
+        {
+            let Some(h) = opt_h else {
                 return Ok(None);
             };
             let bytes = view.read_momentum(h)?.ok_or_else(|| {
@@ -322,7 +325,7 @@ impl MomentumPool {
             })?;
             return Ok(Some(Momentum::deserialize(&bytes)?));
         }
-        // Fallback when `TimestampIndex` has not been bootstrapped yet.
+        // Fallback when `TimestampIndex` has not been bootstrapped yet or frontier moved/reorged.
         let store =
             MomentumStore::with_params(self.genesis.clone(), view, Arc::clone(&self.params));
         store.get_momentum_before_time(timestamp)
@@ -356,10 +359,10 @@ impl MomentumPool {
     }
 
     fn bootstrap_indexes_from_view(&self, view: &FrontierView) -> Result<(), ChainError> {
-        let h = view.frontier().height;
-        self.sporks.bootstrap_from_view(view, h)?;
-        self.timestamps.bootstrap_from_view(view, h)?;
-        self.delegations.bootstrap_from_view(view, h)?;
+        let frontier = view.frontier();
+        self.sporks.bootstrap_from_view(view, frontier.height)?;
+        self.timestamps.bootstrap_from_view_id(view, frontier)?;
+        self.delegations.bootstrap_from_view_id(view, frontier)?;
         Ok(())
     }
 
@@ -371,6 +374,27 @@ impl MomentumPool {
     /// Durably writes a node-local metadata entry into `TableId::NomMeta` (`L5`).
     pub fn put_metadata(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
         Ok(self.store.lock().put_metadata(key, value)?)
+    }
+
+    /// Reads an entry from `TableId::Consensus` lock-free through the durable [`FrontierView`].
+    pub fn get_consensus(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+        let view = self.frontier_view.load();
+        Ok(FrontierView::get(&view, TableId::Consensus, key)?)
+    }
+
+    /// Durably writes `(key, value)` into `TableId::Consensus` (`L5`).
+    pub fn put_consensus(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
+        Ok(self.store.lock().put_consensus(key, value)?)
+    }
+
+    /// Durably deletes `key` from `TableId::Consensus` (`L5`).
+    pub fn delete_consensus(&self, key: &[u8]) -> Result<(), ChainError> {
+        Ok(self.store.lock().delete_consensus(key)?)
+    }
+
+    /// Atomically applies `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`).
+    pub fn put_consensus_batch(&self, ops: &[TableWrite]) -> Result<(), ChainError> {
+        Ok(self.store.lock().put_consensus_batch(ops)?)
     }
 
     /// Stops `ChainCache` and cleanly drains/closes the underlying [`VersionedStore`] (`L5`).
@@ -425,7 +449,10 @@ impl MomentumPool {
             let base_view = store.frontier_view();
             // Ensure indexes are synced if this pool was opened over a pre-populated store
             // without a prior `Chain::init()` call.
-            if prev_frontier.height > 0 && self.timestamps.len() != prev_frontier.height {
+            if prev_frontier.height > 0
+                && (self.timestamps.frontier_id() != prev_frontier
+                    || self.delegations.frontier_id() != prev_frontier)
+            {
                 self.bootstrap_indexes_from_view(&base_view)?;
             }
 
@@ -477,12 +504,9 @@ impl MomentumPool {
             let post_stage_res: Result<Option<Spork>, ChainError> = (|| {
                 self.sporks.apply_patch(momentum.height, &nom_patch)?;
                 self.timestamps
-                    .try_push(momentum.height, momentum.timestamp_unix)?;
-                self.delegations.apply_patch_from_frontier(
-                    momentum.height,
-                    &nom_patch,
-                    &base_view,
-                )?;
+                    .push_with_hash(id, momentum.timestamp_unix)?;
+                self.delegations
+                    .apply_patch_from_frontier_id(id, &nom_patch, &base_view)?;
 
                 let (just_now, unimplemented) = self
                     .sporks
@@ -566,12 +590,13 @@ impl MomentumPool {
             };
         }
         let restored = store.frontier_view();
+        let restored_id = restored.frontier();
         self.chain_cache.on_rollback(prev_height);
-        self.timestamps.truncate(prev_height);
+        self.timestamps.truncate_to_id(restored_id);
         if let Err(idx_err) = self
             .sporks
             .unwind_to(prev_height, &restored)
-            .and_then(|()| self.delegations.unwind_to(prev_height, &restored))
+            .and_then(|()| self.delegations.unwind_to_id(restored_id, &restored))
         {
             return ChainError::CanonicalStateUncertain {
                 cause: Box::new(cause),
@@ -727,12 +752,13 @@ impl MomentumPool {
                 popped += 1;
 
                 let restored = store.frontier_view();
+                let restored_id = restored.frontier();
                 self.chain_cache.on_rollback(next_height);
-                self.timestamps.truncate(next_height);
+                self.timestamps.truncate_to_id(restored_id);
                 if let Err(err) = self
                     .sporks
                     .unwind_to(next_height, &restored)
-                    .and_then(|()| self.delegations.unwind_to(next_height, &restored))
+                    .and_then(|()| self.delegations.unwind_to_id(restored_id, &restored))
                 {
                     return Err(wrap_rollback_err(popped, err));
                 }
@@ -1403,5 +1429,75 @@ mod tests {
         assert!(err.is_canonical_state_uncertain(), "got {err}");
         assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
         assert_eq!(pool.timestamp_index().len(), 2);
+    }
+
+    #[test]
+    fn indexes_track_exact_hash_height_across_sibling_reorg_and_reject_aba() {
+        let (_dir, pool) = open_pool("aba_sibling_reorg");
+        let guard = InsertGuard::standalone("test");
+
+        let tx1 = make_tx(1, MomentumContent::default(), Patch::new());
+        let id1 = tx1.momentum.identifier();
+        pool.add_momentum_transaction(&guard, tx1).unwrap();
+
+        let tx2_a = make_tx(2, MomentumContent::default(), Patch::new());
+        let id2_a = tx2_a.momentum.identifier();
+        pool.add_momentum_transaction(&guard, tx2_a).unwrap();
+
+        let query_t = UNIX_EPOCH + Duration::from_secs(1_700_000_025);
+        assert_eq!(pool.timestamp_index().frontier_id(), id2_a);
+        assert_eq!(pool.delegation_index().frontier_id(), id2_a);
+        assert_eq!(
+            pool.timestamp_index()
+                .height_before_time_if_frontier(id2_a, query_t),
+            Some(Some(2))
+        );
+        assert!(pool
+            .delegation_index()
+            .compute_pillar_delegations_if_frontier(id2_a)
+            .is_some());
+
+        // Roll back to height 1 and commit sibling momentum at height 2 with distinct hash & timestamp.
+        pool.rollback_to(&guard, id1).unwrap();
+        assert_eq!(pool.timestamp_index().frontier_id(), id1);
+        assert_eq!(pool.delegation_index().frontier_id(), id1);
+
+        let id2_b = HashHeight::new(Hash::new(b"sibling-branch-b-h2"), 2);
+        let tx2_b = MomentumTransaction::new(
+            Momentum {
+                version: 1,
+                chain_identifier: 1,
+                hash: id2_b.hash,
+                previous_hash: id1.hash,
+                height: 2,
+                timestamp_unix: 1_700_000_030,
+                content: MomentumContent::default(),
+                ..Default::default()
+            },
+            Patch::new(),
+        );
+        pool.add_momentum_transaction(&guard, tx2_b).unwrap();
+
+        // Sibling hash id2_a MUST be rejected by BOTH indexes; exact id2_b hits both.
+        assert_eq!(pool.timestamp_index().frontier_id(), id2_b);
+        assert_eq!(pool.delegation_index().frontier_id(), id2_b);
+        assert_eq!(
+            pool.timestamp_index()
+                .height_before_time_if_frontier(id2_a, query_t),
+            None
+        );
+        assert!(pool
+            .delegation_index()
+            .compute_pillar_delegations_if_frontier(id2_a)
+            .is_none());
+        assert_eq!(
+            pool.timestamp_index()
+                .height_before_time_if_frontier(id2_b, query_t),
+            Some(Some(1))
+        );
+        assert!(pool
+            .delegation_index()
+            .compute_pillar_delegations_if_frontier(id2_b)
+            .is_some());
     }
 }

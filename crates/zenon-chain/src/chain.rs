@@ -20,7 +20,7 @@ use zenon_common::{zerror, zinfo};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
-use zenon_store::{FrontierView, Patch, StoreConfig, VersionedStore};
+use zenon_store::{FrontierView, Patch, StoreConfig, TableWrite, VersionedStore};
 
 use crate::account_pool::{
     new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
@@ -227,6 +227,26 @@ impl Chain {
     #[must_use]
     pub fn compute_pillar_delegations(&self) -> Vec<PillarDelegationDetail> {
         self.momentum_pool.compute_pillar_delegations()
+    }
+
+    /// Reads an entry from `TableId::Consensus` lock-free through the durable [`FrontierView`].
+    pub fn get_consensus(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+        self.momentum_pool.get_consensus(key)
+    }
+
+    /// Durably writes `(key, value)` into `TableId::Consensus` (`L5`).
+    pub fn put_consensus(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
+        self.momentum_pool.put_consensus(key, value)
+    }
+
+    /// Durably deletes `key` from `TableId::Consensus` (`L5`).
+    pub fn delete_consensus(&self, key: &[u8]) -> Result<(), ChainError> {
+        self.momentum_pool.delete_consensus(key)
+    }
+
+    /// Atomically applies `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`).
+    pub fn put_consensus_batch(&self, ops: &[TableWrite]) -> Result<(), ChainError> {
+        self.momentum_pool.put_consensus_batch(ops)
     }
 
     pub fn add_momentum_transaction(

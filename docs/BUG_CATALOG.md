@@ -11,10 +11,10 @@
 | **Pass 1 — Subject-Anchored (`^fix(`, `^fix:`, `^Fix`)** | **247** (`^fix(`: 189, `^fix:`: 45, `^Fix`: 13) | **232** | **15** | 100% of literal `^fix(`/`:`/`^Fix` commits triaged |
 | **Pass 2 — Complete Remaining Non-Merge Commits** | **526** | **135** | **391** | Catches `#66` (`32b96d92`), `c258097c`, `protocol:`, `rpc/server:`, `vm:`, `consensus:`, `chain:`, `p2p:`, `ptlc:`, etc. |
 | **Upstream `go-zenon` Subtotal** | **`773`** | **`367`** | **`406`** | **Exact match with `git rev-list --no-merges --count 175f3056` = `773`** |
-| **`zenon-rs` Fixes, Review Regressions & Traps T1–T9** | **25** | **25** | **0** | PRs `#3,#4,#9,#10`, `64eb6a7`, `ConsensusCache`, T1–T9, C6, P2b `RS-25` |
-| **GRAND TOTAL CATALOGED** | **`798`** | **`392`** | **`406`** | Zero uncategorized commits |
+| **`zenon-rs` Fixes, Review Regressions & Traps T1–T9** | **26** | **26** | **0** | PRs `#3,#4,#9,#10`, `64eb6a7`, `ConsensusCache`, T1–T9, C6, P2b `RS-25`, P3 `RS-26` |
+| **GRAND TOTAL CATALOGED** | **`799`** | **`393`** | **`406`** | Zero uncategorized commits |
 
-## 2. `zenon-rs` Fixes, Review Regressions & Consensus Traps T1–T9 (25 Entries — All `INCLUDE`)
+## 2. `zenon-rs` Fixes, Review Regressions & Consensus Traps T1–T9 (26 Entries — All `INCLUDE`)
 
 | ID | Source / PR / Trap | Verdict | Target Crate(s) | Phase | Property Test Name | Oracle Source | Design Input for v2 Rewrite |
 |---|---|---|---|---|---|---|---|
@@ -43,6 +43,7 @@
 | RS-23 | Trap T9: `GoRandV1::perm(n)` consumes `int31n(1)` tap at `i = 0` | `INCLUDE` | `zenon-consensus` | P3 | `prop_go_rand_v1_perm_consumes_i0_tap` | `consensus.json` | Retain exact 607-tap Mitchell-Reeds `GoRandV1` with `i in 0..n` loop |
 | RS-24 | C6 Hash-Flooding Defense: WyHash `secret[1]` zero-multiply attack | `INCLUDE` | `zenon-common, zenon-p2p, zenon-protocol` | P0, P6 | `prop_wyhash_random_secret_and_randomstate_on_peer_maps` | `zenon-common unit/prop tests` | `RandomState` on ALL peer-keyed / network-reachable maps; randomize all 4 WyHash secret words from `getrandom` on internal maps |
 | RS-25 | Phase 2b `AccountPool` duplicate pending-descendant parity + intentional non-consensus atomic-batch boundary hardening | `INCLUDE` | `zenon-chain` | P2 | `duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add` + `refuses_insert_forking_inside_atomic_batch_without_mutating_pool` | `account_pool_tests + pool_recency Bend Law 10 & trace.bend` | Duplicate pending descendant (`add` & `force_add`) matches Go `frontier.ByHeight(identifier.Height)` 100% (clean no-op leaving all pending blocks intact, guarded by Bend mutant `insert-ignores-pending-descendant-dup` & live trace Scenario #8). **Intentional non-consensus safety hardening:** mid-batch fork (`previous` strictly inside an atomic pending `[descendants..., head]` batch -> refuse before mutating) and mid-batch `rebase` (stable frontier advancing onto a descendant inside an atomic batch -> whole-batch preservation / drop partial batch) enforce strict atomic-batch boundaries rather than Go's non-atomic pool wipe or slicing an atomic batch — unreachable in consensus because a `ContractSend` descendant cannot be confirmed standalone without its parent `ContractReceive` |
+| RS-26 | Phase 3 `PointsImpl::delete_momentum` intentional non-consensus reorg cache/cursor invalidation over Go no-op | `INCLUDE` | `zenon-consensus` | P3 | `delete_momentum_rewinds_watermarks_invalidates_db_and_keeps_end_hash_strict` + `delete_momentum_skips_absent_db_keys_without_spurious_writes` | `points::tests + elections_index Bend Law 17 & trace.bend` | Go's `consensus/points.go` `DeleteMomentum` is a no-op that relies solely on read-time `EndHash` mismatch invalidation. **Intentional non-consensus v2 improvement:** `PointsImpl::delete_momentum` rewinds `last_completed_period`/`last_completed_epoch` strictly below the deleted tick and invalidates affected stored keys while skipping `Ok(None)` absent keys (zero wasted durable writes under the insert lock), while unconditionally keeping strict B11 `#6` read-time `EndHash` validation on both period and compound/epoch reads |
 
 ## 3. Key Squash-Commit Expansion: `32b96d92` (`Numerous Bug Fixes (#66)`)
 

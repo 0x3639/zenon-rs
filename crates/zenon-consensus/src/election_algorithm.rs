@@ -170,7 +170,7 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use num_bigint::BigInt;
+    use zenon_common::math::I512;
     use zenon_common::params::ConsensusConfig;
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{Address, Hash, ZNN_TOKEN_STANDARD};
@@ -184,7 +184,11 @@ mod tests {
     fn generate_delegation_info(num_pillars: usize) -> Vec<PillarDelegation> {
         (0..num_pillars)
             .map(|i| {
-                PillarDelegation::new(pillar_name(i), Address::ZERO, BigInt::from(1000 - i as i64))
+                PillarDelegation::new(
+                    pillar_name(i),
+                    Address::ZERO,
+                    I512::from_i64(1000 - i as i64),
+                )
             })
             .collect()
     }
@@ -362,5 +366,41 @@ mod tests {
             ))
             .unwrap_err();
         assert!(matches!(err, ConsensusError::NoActivePillars));
+    }
+
+    #[test]
+    fn test_algo_equal_weight_tie_break_is_input_order_independent() {
+        let cg = Context::with_config(
+            unix_secs_to_system_time(2_000_000_000),
+            ConsensusConfig {
+                block_time: 10,
+                node_count: 5,
+                rand_count: 2,
+                counting_zts: ZNN_TOKEN_STANDARD,
+            },
+        );
+        let ag = new_election_algorithm(cg);
+        let addr = |b: u8| Address([b; 20]);
+        let asc = vec![
+            PillarDelegation::new("alpha", addr(1), I512::from_u64(500)),
+            PillarDelegation::new("beta", addr(2), I512::from_u64(500)),
+            PillarDelegation::new("delta", addr(3), I512::from_u64(500)),
+            PillarDelegation::new("epsilon", addr(4), I512::from_u64(500)),
+            PillarDelegation::new("gamma", addr(5), I512::from_u64(500)),
+            PillarDelegation::new("omega", addr(6), I512::from_u64(500)),
+            PillarDelegation::new("zeta", addr(7), I512::from_u64(500)),
+        ];
+        let mut rev = asc.clone();
+        rev.reverse();
+
+        let hh = HashHeight::new(Hash::ZERO, 42);
+        let out_asc = ag
+            .select_producers(&new_algorithm_context(asc, hh))
+            .unwrap();
+        let out_rev = ag
+            .select_producers(&new_algorithm_context(rev, hh))
+            .unwrap();
+        assert_eq!(out_asc.len(), 5);
+        assert_eq!(out_asc, out_rev);
     }
 }

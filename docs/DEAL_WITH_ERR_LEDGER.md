@@ -12,7 +12,7 @@
 |---|---:|---:|---|
 | `vm/` (`zenon-vm` + `zenon-abi`) | **221** | **255** (`197` `zenon-vm` + `58` `zenon-abi`) | Includes `34` ABI field-unpack expansion sites in `zenon-abi/src/definition/*` + `1` module-split duplicate (`plasma.rs:29`); `bridge.go:2357/2382` & `liquidity.go:1476/1505` deduplicated in Rust; `liquidity.go:835` split into `:1008,:1014` |
 | `chain/` (`zenon-chain` + `zenon-genesis`) | **29** | **26** (`14` `zenon-chain` **[0 remaining as of Phase 2b]** + `12` `zenon-genesis`) | `mailbox.rs` serialize is infallible (`-2`); `account_pool.rs` const LRU (`-1`); `embedded_genesis.rs` uses `.expect()` (`-1`); `genesis/account_block.rs:47` adds `1` expansion site; all `14` `zenon-chain` sites eliminated in Phase 2b (see §5.2) |
-| `consensus/` (`zenon-consensus`) | **2** | **0** | `chain_ticker.rs:125-127,139-141` uses `.expect()` |
+| `consensus/` (`zenon-consensus`) | **2** **[0 remaining as of Phase 3]** | **0** | v1 `chain_ticker.rs:125-127,139-141` `.expect()` panics replaced by typed `Result<bool, ConsensusError>` in Phase 3 (see §5.3) |
 | `verifier/` (`zenon-vm::verifier`) | **0** | **0** | Clean `Result` propagation already |
 | **Core Tracked Subtotal (`vm` + `chain` + `consensus` + `verifier`)** | **`252`** | **`281`** | **100% enumerated in Sections 3 & 5** |
 | Outer Go packages (`common`: 19, `zenon/mock`: 13, `protocol`: 6, `rpc`: 2, `app`: 1) | **41** | **0** | Rust v1 already uses `Result` / `panic!` / infallible consts; **100% enumerated in Section 4** |
@@ -433,3 +433,7 @@ In Phase 1b, `zenon-abi/src/definition/*` migrated from v1 `Db::new_iterator` (i
 ### 5.2 Phase 2b Eliminated `zenon-chain` Sites (`14 -> 0` remaining in `crates/zenon-chain/`)
 
 In Phase 2b, all **`14`** Rust v1 `deal_with_err` sites in `crates/zenon-chain/` (Section 3 rows `#2`, `#3`, `#5`, `#6`, `#7`, `#8`, `#9`, `#11`, `#12`, `#13`, `#14`, `#15`, `#28`, `#29`; alongside the `3` already-infallible `zenon-chain` rows `#1`, `#4`, `#10` = all `17` `zenon-chain` Section 3 rows) were eliminated and migrated to typed `Result<_, ChainError>` propagation (and deleted `cache/storage/db.rs` `#14` was replaced by typed `cache::store::read_cache_frontier_identifier`). Verified `grep -rn "deal_with_err" crates/zenon-chain/` returns **0 matches**.
+
+### 5.3 Phase 3 Eliminated `zenon-consensus` Sites (`2 Go -> 0` remaining in `crates/zenon-consensus/`)
+
+In Phase 3, both Go `consensus/` `DealWithErr` sites (Section 3 rows `#30` `chainTicker.isFinishedAt` and `#31` `chainTicker.hasStartedAt`, previously `.expect()` panics in `crates/zenon-consensus/src/chain_ticker.rs:125-127,139-141`) were converted to typed `Result<bool, ConsensusError>` propagation (`is_finished`, `has_started`, `is_finished_at`, `has_started_at`, mapping `tick > MAX_TICK -> ConsensusError::ElectionTickOverflow(tick)` and storage faults cleanly without panicking; verified by `chain_ticker::tests::chain_ticker_overflow_and_closed_store_return_err_without_panicking`). Verified `grep -rn "deal_with_err" crates/zenon-consensus/` returns **0 matches**.
