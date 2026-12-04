@@ -31,8 +31,9 @@ use crate::error::ConsensusError;
 use crate::events::ProducerEvent;
 use crate::storage::{gen_election_data, ConsensusDb, ElectionData};
 
-/// Capacity of the in-memory per-proof-hash delegation detail LRU (`> 1.7` full 288-tick epochs).
-const DELEGATION_DETAIL_CACHE_CAP: usize = 512;
+/// Capacity of the in-memory per-proof-hash delegation detail LRU (`7` full 288-tick epochs,
+/// matching the `3 x 2,016` L5 LRU budget in `ARCHITECTURE_UPGRADE_PLAN.md`).
+const DELEGATION_DETAIL_CACHE_CAP: usize = 2016;
 
 type CachedDelegations = Arc<[PillarDelegationDetail]>;
 type EpochProofCacheEntry = (Hash, CachedDelegations);
@@ -254,11 +255,12 @@ impl ElectionManager {
             return Ok(cached);
         }
 
-        // Single-lock canonical `HashHeight` check inside `DelegationIndex` prevents ABA
-        // same-height sibling-reorg bleed with zero double-read window.
+        // Single-lock canonical `HashHeight` check inside `DelegationIndex` (frontier OR bounded
+        // recent undo-ring ancestor such as `H - 1` tick boundaries) prevents ABA same-height
+        // sibling-reorg bleed with zero double-read window.
         if proof_id.height > 0 {
             if let Some(di) = self.chain.delegation_index() {
-                if let Some(details) = di.compute_pillar_delegations_if_frontier(proof_id) {
+                if let Some(details) = di.compute_pillar_delegations_at_id(&proof_id) {
                     let arc: CachedDelegations = details.into();
                     self.delegation_details_cache
                         .lock()
@@ -566,11 +568,21 @@ impl ElectionReader for ElectionManager {
 
         if is_finalized_proof {
             // Only cache finalized canonical epochs so an orphaned/forked pinned store can
-            // never pollute `epoch_proof_cache`.
-            let is_canonical = self
-                .chain
-                .get_momentum_store(last_proof_block.identifier())
-                .is_some();
+            // never pollute `epoch_proof_cache`. On real `zenon_chain::Chain` (which exposes
+            // `timestamp_index()`), use an O(1) height-hash check on the live frontier store
+            // (ZERO HistoricalView reconstruction!); on mock `ConsensusChain` doubles, fall back
+            // to `get_momentum_store`.
+            let last_id = last_proof_block.identifier();
+            let is_canonical = if self.chain.timestamp_index().is_some() {
+                last_id.height > 0
+                    && self
+                        .chain
+                        .get_frontier_momentum_store()
+                        .and_then(|fs| fs.get_momentums_by_height(last_id.height, true, 1).ok())
+                        .is_some_and(|ms| ms.first().is_some_and(|m| m.identifier() == last_id))
+            } else {
+                self.chain.get_momentum_store(last_id).is_some()
+            };
             if is_canonical {
                 let mut sorted_vec: Vec<PillarDelegationDetail> =
                     result.values().cloned().collect();

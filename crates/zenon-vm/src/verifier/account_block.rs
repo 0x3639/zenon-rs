@@ -33,7 +33,7 @@ use zenon_nom::{
     BLOCK_TYPE_GENESIS_RECEIVE, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pow::{dp, pow};
-use zenon_store::FrontierView;
+use zenon_store::PinnedStagedView;
 
 use crate::bend_faults;
 
@@ -156,7 +156,7 @@ pub fn new_account_block_verifier_with_params(
     }
 }
 
-type AccountContextStores = (PoolAccountStore, MomentumStore<Arc<FrontierView>>);
+type AccountContextStores = (PoolAccountStore, MomentumStore<Arc<PinnedStagedView>>);
 
 impl AccountBlockVerifierImpl {
     fn cache_lookup(&self) -> CacheStoreAt {
@@ -1493,7 +1493,7 @@ mod tests {
             gm.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
+        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<PinnedStagedView>> {
             block: &over,
             account_store: None,
             momentum_store: None,
@@ -1508,7 +1508,7 @@ mod tests {
 
         let at_cap =
             new_pow_test_block(addr, gm.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
-        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
+        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<PinnedStagedView>> {
             block: &at_cap,
             account_store: None,
             momentum_store: None,
@@ -1550,7 +1550,7 @@ mod tests {
             gm.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_between = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
+        let abv_between = AccountBlockCheck::<Arc<MemKv>, Arc<PinnedStagedView>> {
             block: &between,
             account_store: None,
             momentum_store: None,
@@ -1598,7 +1598,7 @@ mod tests {
             m2.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
+        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<PinnedStagedView>> {
             block: &over,
             account_store: None,
             momentum_store: None,
@@ -1613,7 +1613,7 @@ mod tests {
 
         let at_cap =
             new_pow_test_block(addr, m2.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
-        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
+        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<PinnedStagedView>> {
             block: &at_cap,
             account_store: None,
             momentum_store: None,

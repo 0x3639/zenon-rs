@@ -20,7 +20,7 @@ use zenon_common::{zerror, zinfo};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
-use zenon_store::{FrontierView, Patch, StoreConfig, TableWrite, VersionedStore};
+use zenon_store::{Patch, PinnedStagedView, StoreConfig, TableWrite, VersionedStore};
 
 use crate::account_pool::{
     new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
@@ -186,10 +186,17 @@ impl Chain {
 
     // === MomentumPool delegation ===
 
-    /// Returns a lock-free [`MomentumStore`] over the current durable frontier.
+    /// Returns a lock-free [`MomentumStore`] over the current staged frontier (`B_staging ->
+    /// B_frozen -> FrontierView`, strictly snapshot-pinned).
     #[must_use]
-    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<FrontierView>>> {
+    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<PinnedStagedView>>> {
         self.momentum_pool.get_frontier_momentum_store()
+    }
+
+    /// B3 drain barrier: flushes all staged momentums and consensus writes to Stage 5 durably
+    /// before returning (for block production, snapshots, and explicit durability boundaries).
+    pub fn drain_storage(&self) -> Result<(), ChainError> {
+        self.momentum_pool.drain()
     }
 
     /// Returns a lock-free [`MomentumStore`] anchored at `identifier`.
@@ -548,6 +555,7 @@ impl Chain {
             );
             self.momentum_pool
                 .add_momentum_transaction(&insert, genesis.get_genesis_transaction())?;
+            self.momentum_pool.drain()?;
             insert.unlock();
         } else {
             let genesis_momentum = frontier_store.get_momentum_by_height(1)?;

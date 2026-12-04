@@ -821,7 +821,7 @@ pub fn get_change_pub_key_message(
         Argument::new("", UINT256_TY.clone()),
     ]);
     let pub_key_bytes =
-        decode_base64_go_std(pub_key).map_err(|e| ExecError::vm_panic(e.to_string()))?;
+        decode_base64_go_std(pub_key).map_err(|e| ExecError::revert_msg(e.to_string()))?;
 
     let mut values = vec![
         AbiValue::String(method_name.to_owned()),
@@ -3334,6 +3334,24 @@ mod tests {
         let block = change_tss_pub_key_block(&off_curve);
         let err = method.receive_block(&mut ctx, &block).unwrap_err();
         assert!(err.is_vm_error(VmError::InvalidCompressedEcdsaPubKey));
+    }
+
+    #[test]
+    fn get_change_pub_key_message_invalid_base64_returns_revert_msg() {
+        let err = get_change_pub_key_message(
+            CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
+            NOM_CLASS,
+            100,
+            0,
+            "!!!not-base64!!!",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecError::RevertMsg(_)),
+            "expected RevertMsg, got {err:?}"
+        );
+        assert!(err.is_revert());
+        assert!(!err.is_vm_run_panic());
     }
 
     fn sign_ecdsa_b64(prv: &[u8; 32], msg: &[u8; 32]) -> String {

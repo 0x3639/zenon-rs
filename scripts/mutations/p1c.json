@@ -11,8 +11,8 @@
   {
     "name": "batch_committer_stage5_writes_wo_keys_to_redb",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "    for (k, opt_v) in &batch.nom_state {\n        if is_write_once_key(k) {\n            wo_entries.push((k.clone(), opt_v.clone()));",
-    "replace": "    for (k, opt_v) in &batch.nom_state {\n        if false {\n            wo_entries.push((k.clone(), opt_v.clone()));",
+    "find": "    for (k, versions) in &batch.nom_state {\n        let Some(opt_v) = versions.latest() else {\n            continue;\n        };\n        if is_write_once_key(k) {\n            wo_entries.push((k.clone(), opt_v.clone()));",
+    "replace": "    for (k, versions) in &batch.nom_state {\n        let Some(opt_v) = versions.latest() else {\n            continue;\n        };\n        if false {\n            wo_entries.push((k.clone(), opt_v.clone()));",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"

@@ -23,8 +23,8 @@ use zenon_common::types::{Address, HashHeight};
 use zenon_common::{zerror, zinfo};
 use zenon_nom::DetailedMomentum;
 use zenon_store::{
-    FlatOverlay, FrontierView, MomentumCommitInput, Patch, StagedBatchView, StateView, TableId,
-    VersionedStore,
+    FlatOverlay, FrontierView, MomentumCommitInput, Patch, PinnedStagedView, StagedBatchView,
+    StateView, TableId, VersionedStore,
 };
 
 use crate::cache::account::{
@@ -209,30 +209,56 @@ impl LastPlasmaState {
     }
 }
 
+enum ChainCacheViewSource {
+    Frontier(Arc<AtomicView<FrontierView>>),
+    Staged(Arc<AtomicView<PinnedStagedView>>),
+}
+
 /// Concrete coalesced chain-cache coordinator over [`VersionedStore`] (`TableId::ChainCache` +
 /// `TableId::ChainCacheRb`), paired with a bounded `16,384`-entry `last_plasma` [`LruMap`].
 pub struct ChainCache {
-    frontier_view: Arc<AtomicView<FrontierView>>,
+    view_source: ChainCacheViewSource,
     stopped: AtomicBool,
     /// Strict `L6` leaf lock guarding `last_plasma` LRU + rollback undo ring.
     last_plasma: Mutex<LastPlasmaState>,
 }
 
 impl ChainCache {
-    /// Creates a new [`ChainCache`] with default `16,384`-entry `last_plasma` capacity.
+    /// Creates a new [`ChainCache`] reading committed [`FrontierView`] with default `16,384`-entry
+    /// `last_plasma` capacity.
     #[must_use]
     pub fn new(frontier_view: Arc<AtomicView<FrontierView>>) -> Arc<Self> {
         Self::with_capacity(frontier_view, LAST_PLASMA_CACHE_CAPACITY)
     }
 
-    /// Creates a new [`ChainCache`] with an explicit `last_plasma` LRU entry capacity.
+    /// Creates a new [`ChainCache`] over `frontier_view` with an explicit `last_plasma` LRU capacity.
     #[must_use]
     pub fn with_capacity(
         frontier_view: Arc<AtomicView<FrontierView>>,
         last_plasma_cap: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
-            frontier_view,
+            view_source: ChainCacheViewSource::Frontier(frontier_view),
+            stopped: AtomicBool::new(false),
+            last_plasma: Mutex::with_rank(LastPlasmaState::new(last_plasma_cap), lock_rank::L6),
+        })
+    }
+
+    /// Creates a new [`ChainCache`] reading lock-free [`PinnedStagedView`] snapshots (observing
+    /// Stage-4 staged-but-unflushed momentums immediately without per-momentum `drain()`).
+    #[must_use]
+    pub fn from_staged(staged_view: Arc<AtomicView<PinnedStagedView>>) -> Arc<Self> {
+        Self::from_staged_with_capacity(staged_view, LAST_PLASMA_CACHE_CAPACITY)
+    }
+
+    /// Creates a new [`ChainCache`] over `staged_view` with an explicit `last_plasma` LRU capacity.
+    #[must_use]
+    pub fn from_staged_with_capacity(
+        staged_view: Arc<AtomicView<PinnedStagedView>>,
+        last_plasma_cap: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            view_source: ChainCacheViewSource::Staged(staged_view),
             stopped: AtomicBool::new(false),
             last_plasma: Mutex::with_rank(LastPlasmaState::new(last_plasma_cap), lock_rank::L6),
         })
@@ -242,7 +268,11 @@ impl ChainCache {
     #[inline]
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire) || self.frontier_view.load().is_closed()
+        self.stopped.load(Ordering::Acquire)
+            || match &self.view_source {
+                ChainCacheViewSource::Frontier(fv) => fv.load().is_closed(),
+                ChainCacheViewSource::Staged(sv) => sv.load().is_closed(),
+            }
     }
 
     /// Marks this coordinator stopped idempotently and drops cached `last_plasma` entries.
@@ -270,19 +300,32 @@ impl ChainCache {
         (guard.lru.len(), guard.hits, guard.misses)
     }
 
-    /// Returns a lock-free read view anchored at the committed cache frontier, propagating
+    /// Returns a lock-free read view anchored at the current cache frontier, propagating
     /// non-stopped storage/decode errors cleanly.
     pub fn try_get_frontier_cache_store(&self) -> Result<Option<CacheStore>, ChainError> {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let view = self.frontier_view.load();
-        let frontier = match read_cache_frontier_identifier(StateView::Frontier(&view)) {
-            Ok(f) => f,
-            Err(e) if e.is_cache_stopped() => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        Ok(Some(CacheStore::from_frontier_unchecked(frontier, view)))
+        match &self.view_source {
+            ChainCacheViewSource::Frontier(fv) => {
+                let view = fv.load();
+                let frontier = match read_cache_frontier_identifier(StateView::Frontier(&view)) {
+                    Ok(f) => f,
+                    Err(e) if e.is_cache_stopped() => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                Ok(Some(CacheStore::from_frontier_unchecked(frontier, view)))
+            }
+            ChainCacheViewSource::Staged(sv) => {
+                let view = sv.load();
+                let frontier = match read_cache_frontier_identifier(StateView::Pinned(&view)) {
+                    Ok(f) => f,
+                    Err(e) if e.is_cache_stopped() => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                Ok(Some(CacheStore::from_pinned_unchecked(frontier, view)))
+            }
+        }
     }
 
     /// Returns a lock-free read view anchored at `identifier` (or `Ok(None)` if above cache
@@ -294,8 +337,12 @@ impl ChainCache {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let view = self.frontier_view.load();
-        CacheStore::try_open_frontier(identifier, view)
+        match &self.view_source {
+            ChainCacheViewSource::Frontier(fv) => {
+                CacheStore::try_open_frontier(identifier, fv.load())
+            }
+            ChainCacheViewSource::Staged(sv) => CacheStore::try_open_pinned(identifier, sv.load()),
+        }
     }
 
     /// Returns a lock-free [`CacheReader`] anchored at the committed cache frontier, or `None`
@@ -364,9 +411,22 @@ impl ChainCache {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ChainError::cache_stopped());
         }
-        let view = self.frontier_view.load();
-        let nom_frontier = view.frontier();
-        let cache_frontier = read_cache_frontier_identifier(StateView::Frontier(&view))?;
+        let (nom_frontier, cache_frontier) = match &self.view_source {
+            ChainCacheViewSource::Frontier(fv) => {
+                let view = fv.load();
+                (
+                    view.frontier(),
+                    read_cache_frontier_identifier(StateView::Frontier(&view))?,
+                )
+            }
+            ChainCacheViewSource::Staged(sv) => {
+                let view = sv.load();
+                (
+                    view.frontier(),
+                    read_cache_frontier_identifier(StateView::Pinned(&view))?,
+                )
+            }
+        };
 
         if cache_frontier.height == nom_frontier.height {
             if cache_frontier.hash != nom_frontier.hash {

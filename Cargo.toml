@@ -48,7 +48,6 @@ zenon-node = { path = "crates/zenon-node" }
 sha3 = { version = "0.10", features = ["asm"] }
 sha2 = "0.10"
 hmac = "0.12"
-ripemd = "0.1"
 ed25519-dalek = "2"
 curve25519-dalek = "4"
 k256 = { version = "0.13", features = ["ecdsa", "schnorr", "ecdh", "arithmetic"] }
@@ -61,7 +60,6 @@ rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 hex = "0.4"
 base64 = "0.22"
-regex = "1"
 alloy-rlp = { version = "0.3", features = ["derive"] }
 
 # Numerics, serialization & pure-Rust Send+Sync LSM storage

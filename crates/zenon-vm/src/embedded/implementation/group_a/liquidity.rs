@@ -1878,6 +1878,47 @@ mod tests {
             .is_vm_error(VmError::InvalidPercentages));
     }
 
+    #[test]
+    fn test_set_token_tuple_rejects_invalid_zts_as_revert_msg() {
+        let mut ctx = new_test_liquidity_context();
+        let admin = Address::parse_panic("z1qqaswvt0e3cc5sm7lygkyza9ra63cr8e6zre09");
+        let send_block = AccountBlock {
+            address: admin,
+            to_address: LIQUIDITY_CONTRACT,
+            data: TokenTuplesParam {
+                token_standards: vec![GoString::from("not-a-valid-zts")],
+                znn_percentages: vec![10_000],
+                qsr_percentages: vec![10_000],
+                min_amounts: vec![I512::from_u64(1)],
+            }
+            .pack()
+            .unwrap(),
+            amount: WireInt::ZERO,
+            ..Default::default()
+        };
+
+        let method = SetTokenTupleMethod {
+            method_name: SET_TOKEN_TUPLE_METHOD_NAME,
+        };
+        let send_err = method
+            .validate_send_block(&send_block, ctx.params())
+            .unwrap_err();
+        assert!(
+            matches!(send_err, ExecError::RevertMsg(_)),
+            "expected RevertMsg, got {send_err:?}"
+        );
+        assert!(send_err.is_revert());
+        assert!(!send_err.is_vm_run_panic());
+
+        let recv_err = method.receive_block(&mut ctx, &send_block).unwrap_err();
+        assert!(
+            matches!(recv_err, ExecError::RevertMsg(_)),
+            "expected RevertMsg, got {recv_err:?}"
+        );
+        assert!(recv_err.is_revert());
+        assert!(!recv_err.is_vm_run_panic());
+    }
+
     fn seed_liquidity_reward_run(
         ctx: &mut EmbeddedVmCtx<'_>,
         znn: [u32; 2],

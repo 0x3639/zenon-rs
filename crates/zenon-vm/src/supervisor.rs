@@ -38,7 +38,7 @@ use crate::error::{ExecError, VmExecError, VmResult};
 use crate::plasma::{canonical_base_plasma_with_params, get_base_plasma_for_account_block};
 use crate::verifier::{
     self, canonical_cache_stores, embedded_refund_recovery_height_with_spork,
-    CanonicalBasePlasmaFunc, Verifier, VerifierError,
+    CanonicalBasePlasmaFunc, PreverifiedFlags, PreverifiedMomentum, Verifier, VerifierError,
 };
 use crate::vm::{MomentumVm, Vm};
 use crate::vm_context::{
@@ -313,7 +313,56 @@ impl Supervisor {
             block,
             None,
             move |b| v.account_block_in_momentum(b),
-            move |tx| v_tx.account_block_transaction_in_momentum(tx, momentum_height),
+            move |tx, _| v_tx.account_block_transaction_in_momentum(tx, momentum_height),
+        )
+    }
+
+    /// Applies an account block in momentum context while consulting optional Stage-2
+    /// [`PreverifiedFlags`] at the exact Go sentinel check sites.
+    pub fn apply_block_in_momentum_with_preverified(
+        &self,
+        block: &mut AccountBlock,
+        momentum_height: u64,
+        preverified: Option<PreverifiedFlags>,
+    ) -> VmResult<AccountBlockTransaction> {
+        let (tx, _) = self.apply_block_in_momentum_status_with_preverified(
+            block,
+            momentum_height,
+            preverified,
+        )?;
+        Ok(tx)
+    }
+
+    /// Variant of [`Self::apply_block_in_momentum_status`] consulting optional Stage-2
+    /// [`PreverifiedFlags`] (automatically discarded if pre-DP calldata normalization rewrites
+    /// `block.data`).
+    pub fn apply_block_in_momentum_status_with_preverified(
+        &self,
+        block: &mut AccountBlock,
+        momentum_height: u64,
+        preverified: Option<PreverifiedFlags>,
+    ) -> VmResult<(AccountBlockTransaction, bool)> {
+        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+            return Err(VmExecError::Other(
+                "can't apply BlockTypeContractSend".into(),
+            ));
+        }
+        let contract_receive_rules =
+            momentum_height >= self.params.community_spork_address_renewal_start_height;
+        let v = Arc::clone(self.verifier_ref());
+        let v_tx = Arc::clone(&v);
+        self.apply_block_with_status(
+            block,
+            None,
+            move |b| v.account_block_with_preverified(b, false, preverified),
+            move |tx, allow_preverified| {
+                v_tx.account_block_transaction_with_preverified(
+                    tx,
+                    contract_receive_rules,
+                    false,
+                    if allow_preverified { preverified } else { None },
+                )
+            },
         )
     }
 
@@ -364,9 +413,25 @@ impl Supervisor {
     }
 
     /// Verifies and executes a momentum received from the network (`Supervisor.ApplyMomentum`).
-    ///
-    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn apply_momentum(&self, detailed: &DetailedMomentum) -> VmResult<MomentumTransaction> {
+        self.apply_momentum_inner(detailed, None)
+    }
+
+    /// Variant of [`Self::apply_momentum`] consulting Stage-2 [`PreverifiedMomentum`] static
+    /// hash/signature bits at the exact Go sentinel check sites.
+    pub fn apply_momentum_with_preverified(
+        &self,
+        preverified: &PreverifiedMomentum,
+    ) -> VmResult<MomentumTransaction> {
+        self.apply_momentum_inner(&preverified.detailed, Some(preverified))
+    }
+
+    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
+    fn apply_momentum_inner(
+        &self,
+        detailed: &DetailedMomentum,
+        preverified: Option<&PreverifiedMomentum>,
+    ) -> VmResult<MomentumTransaction> {
         let id = detailed.momentum.identifier();
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.verifier_ref().momentum(detailed)?;
@@ -374,7 +439,7 @@ impl Supervisor {
                 let mut vm = MomentumVm::new(context);
                 vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
                 let mut m_copy = detailed.momentum.clone();
-                self.pack_momentum(context, &mut m_copy, None, false)
+                self.pack_momentum(context, &mut m_copy, None, false, preverified)
             })
         }));
         match result {
@@ -477,7 +542,7 @@ impl Supervisor {
             self.with_momentum_context_for(prev, |context| {
                 let mut vm = MomentumVm::new(context);
                 vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
-                self.pack_momentum(context, &mut detailed.momentum, sign_func, false)
+                self.pack_momentum(context, &mut detailed.momentum, sign_func, false, None)
             })
         }));
         match result {
@@ -519,7 +584,7 @@ impl Supervisor {
                 vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));
             let mut vm = MomentumVm::new(&mut context);
             vm.apply_momentum_with_patches(patch_lookup, template)?;
-            self.pack_momentum(&mut context, template, None, true)
+            self.pack_momentum(&mut context, template, None, true, None)
         }));
         match result {
             Ok(res) => res,
@@ -543,7 +608,7 @@ impl Supervisor {
             block,
             sign_func,
             move |b| v.account_block(b),
-            move |tx| v_tx.account_block_transaction(tx),
+            move |tx, _| v_tx.account_block_transaction(tx),
         )?;
         Ok(tx)
     }
@@ -560,7 +625,7 @@ impl Supervisor {
     ) -> VmResult<(AccountBlockTransaction, bool)>
     where
         FB: Fn(&AccountBlock) -> Result<(), VerifierError>,
-        FT: Fn(&AccountBlockTransaction) -> Result<(), VerifierError>,
+        FT: Fn(&AccountBlockTransaction, bool) -> Result<(), VerifierError>,
     {
         let result = catch_unwind(AssertUnwindSafe(|| {
             verify_block(block)?;
@@ -569,15 +634,16 @@ impl Supervisor {
             // verification upfront before VM execution. If `validate_send_block` returns
             // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
             // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
-            // which rejects with `VerifierError::AbHashInvalid` (with zero extra `compute_hash`
-            // on the canonical hot path!).
+            // (with `allow_preverified = false` so stale pre-verified bits cannot mask the
+            // hash change) which rejects with `VerifierError::AbHashInvalid` (with zero extra
+            // `compute_hash` on the canonical hot path!).
             let mut run_pack_verify = true;
             if sign_func.is_none() {
                 let probe = AccountBlockTransaction {
                     block: block.clone(),
                     changes: None,
                 };
-                verify_tx(&probe)?;
+                verify_tx(&probe, true)?;
                 run_pack_verify = false;
             }
 
@@ -593,12 +659,13 @@ impl Supervisor {
                     run_pack_verify = true;
                 }
 
+                let pack_verify = |tx: &AccountBlockTransaction| verify_tx(tx, false);
                 let tx = self.pack_block_with(
                     context,
                     block,
                     sign_func,
                     if run_pack_verify {
-                        Some(&verify_tx)
+                        Some(&pack_verify)
                     } else {
                         None
                     },
@@ -667,6 +734,7 @@ impl Supervisor {
         momentum: &mut NomMomentum,
         sign_func: Option<&SignFunc>,
         is_genesis: bool,
+        preverified: Option<&PreverifiedMomentum>,
     ) -> VmResult<MomentumTransaction> {
         if sign_func.is_some() || is_genesis {
             momentum.changes_hash = context.changes_hash();
@@ -681,7 +749,12 @@ impl Supervisor {
 
         let transaction = MomentumTransaction::new(momentum.clone(), changes);
         if !is_genesis {
-            self.verifier_ref().momentum_transaction(&transaction)?;
+            if let Some(pv) = preverified {
+                self.verifier_ref()
+                    .momentum_transaction_with_preverified(&transaction, Some(pv))?;
+            } else {
+                self.verifier_ref().momentum_transaction(&transaction)?;
+            }
         }
         Ok(transaction)
     }
@@ -1765,5 +1838,238 @@ mod tests {
             rng.fill_bytes(&mut payload);
             check_one(ci, mi, sf, tc, amt, &payload);
         }
+    }
+
+    #[test]
+    fn preverified_normalized_calldata_discards_stale_flags_and_rejects_hash_invalid() {
+        use zenon_abi::abi::AbiValue;
+        use zenon_abi::constants::{
+            DECIMALS, FUSE_MIN_AMOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_PLASMA_FOR_ACCOUNT_BLOCK,
+        };
+        use zenon_abi::definition::{ABI_PLASMA, FUSE_METHOD_NAME};
+
+        let seed = [0x41u8; 32];
+        let pub_key = ed25519_public_key(&seed);
+        let user_addr = ed25519_pubkey_to_address(&pub_key);
+        let params = Arc::new(ProtocolParams::default());
+        let generous = U256::from_u128(1_000_000u128 * (DECIMALS as u128));
+        let fused_qsr =
+            I512::from_uint(U256::from_u128(5_000u128 * (DECIMALS as u128)).widen::<8>());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            generous,
+            generous,
+            fused_qsr,
+            &[],
+            Arc::clone(&params),
+        );
+        let prev = chain
+            .get_frontier_account_store(user_addr)
+            .frontier()
+            .unwrap()
+            .unwrap();
+        let s = new_supervisor_with_params(Some(chain), None, params);
+
+        let mut fuse_trail =
+            ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[AbiValue::Address(user_addr)]);
+        fuse_trail.push(0x00);
+
+        let mut block = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user_addr,
+            to_address: PLASMA_CONTRACT,
+            amount: WireInt::from_u256(FUSE_MIN_AMOUNT),
+            token_standard: QSR_TOKEN_STANDARD,
+            momentum_acknowledged: frontier.identifier(),
+            previous_hash: prev.hash,
+            height: 2,
+            data: fuse_trail,
+            fused_plasma: MAX_PLASMA_FOR_ACCOUNT_BLOCK.min(MAX_FUSION_PLASMA_FOR_ACCOUNT),
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+        block.public_key = pub_key.to_vec();
+        block.signature = ed25519_sign(&seed, block.hash.bytes()).to_vec();
+
+        // Pre-verify BEFORE pre-DP calldata normalization strips the trailing byte: flags record
+        // `HASH_OK | ED25519_SIG_OK`, which become stale once `Vm::apply_send` normalizes `data`.
+        let flags = crate::verifier::preverify_account_block(&block);
+        let err = s
+            .apply_block_in_momentum_with_preverified(&mut block, 10, Some(flags))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmExecError::Verifier(crate::verifier::VerifierError::AbHashInvalid)
+            ),
+            "expected AbHashInvalid after stale preverified flags discarded, got: {err}"
+        );
+    }
+
+    #[test]
+    fn preverified_contract_receive_rules_enforced_at_renewal_height_boundary() {
+        use zenon_abi::abi::AbiValue;
+        use zenon_abi::constants::{
+            DECIMALS, FUSE_MIN_AMOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_PLASMA_FOR_ACCOUNT_BLOCK,
+        };
+        use zenon_abi::definition::{ABI_PLASMA, FUSE_METHOD_NAME};
+
+        let seed = [0x42u8; 32];
+        let pub_key = ed25519_public_key(&seed);
+        let user_addr = ed25519_pubkey_to_address(&pub_key);
+        let params = Arc::new(ProtocolParams {
+            community_spork_address_renewal_start_height: 100,
+            ..Default::default()
+        });
+
+        let generous = U256::from_u128(1_000_000u128 * (DECIMALS as u128));
+        let fused_qsr =
+            I512::from_uint(U256::from_u128(5_000u128 * (DECIMALS as u128)).widen::<8>());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            generous,
+            generous,
+            fused_qsr,
+            &[],
+            Arc::clone(&params),
+        );
+        let prev = chain
+            .get_frontier_account_store(user_addr)
+            .frontier()
+            .unwrap()
+            .unwrap();
+        let cs: Arc<dyn Consensus> =
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+        let s = new_supervisor_with_params(Some(Arc::clone(&chain)), Some(cs), Arc::clone(&params));
+
+        // 1. Execute and confirm a valid user send to PLASMA_CONTRACT in momentum 2.
+        let mut send = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user_addr,
+            to_address: PLASMA_CONTRACT,
+            amount: WireInt::from_u256(FUSE_MIN_AMOUNT),
+            token_standard: QSR_TOKEN_STANDARD,
+            momentum_acknowledged: frontier.identifier(),
+            previous_hash: prev.hash,
+            height: 2,
+            data: ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[AbiValue::Address(user_addr)]),
+            fused_plasma: MAX_PLASMA_FOR_ACCOUNT_BLOCK.min(MAX_FUSION_PLASMA_FOR_ACCOUNT),
+            ..Default::default()
+        };
+        send.hash = send.compute_hash();
+        send.public_key = pub_key.to_vec();
+        send.signature = ed25519_sign(&seed, send.hash.bytes()).to_vec();
+        let send_tx = s.apply_block(&mut send).expect("valid Fuse send");
+        {
+            let guard = chain.acquire_insert("stage-fuse-send");
+            chain
+                .add_account_block_transaction(&guard, send_tx.clone())
+                .unwrap();
+        }
+
+        let ts2 = frontier.timestamp_unix + 10;
+        let m2 = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 2,
+            previous_hash: frontier.hash,
+            timestamp_unix: ts2,
+            timestamp: Some(unix_secs_to_system_time(ts2 as i64)),
+            content: MomentumContent(vec![send.header()]),
+            ..Default::default()
+        };
+        let m2_tx = s
+            .with_momentum_context(&m2, |ctx| {
+                let mut mvm = MomentumVm::new(ctx);
+                mvm.apply_momentum(&chain, &m2)?;
+                let mut m2_out = m2.clone();
+                m2_out.changes_hash = ctx.changes_hash();
+                m2_out.hash = m2_out.compute_hash();
+                Ok(MomentumTransaction::new(m2_out, ctx.changes()))
+            })
+            .expect("apply momentum 2 confirming Fuse send");
+        {
+            let guard = chain.acquire_insert("confirm-fuse-send");
+            chain.add_momentum_transaction(&guard, m2_tx).unwrap();
+        }
+
+        // 2. Generate canonical auto-receive, then set non-zero `base_plasma` (forbidden iff
+        //    `contract_receive_rules` is active at `momentum_height >= 100`).
+        let auto_tx = s
+            .generate_auto_receive(&send)
+            .expect("auto receive for confirmed Fuse send");
+        let mut recv = auto_tx.transaction.block;
+        recv.base_plasma = 1;
+        recv.hash = recv.compute_hash();
+        let flags = crate::verifier::preverify_account_block(&recv);
+
+        // At renewal height boundary (100): MUST reject with `AbPlasmaMustBeZero`.
+        let err_at_100 = s
+            .apply_block_in_momentum_with_preverified(&mut recv.clone(), 100, Some(flags))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_at_100,
+                VmExecError::Verifier(crate::verifier::VerifierError::AbPlasmaMustBeZero)
+            ),
+            "expected AbPlasmaMustBeZero at renewal start height 100, got: {err_at_100}"
+        );
+
+        // Below renewal height boundary (99): `contract_receive_rules` is false -> accepted.
+        let ok_at_99 = s
+            .apply_block_in_momentum_with_preverified(&mut recv, 99, Some(flags))
+            .expect("non-zero base_plasma on contract receive allowed before renewal height");
+        assert_eq!(ok_at_99.block.base_plasma, 1);
+    }
+
+    #[test]
+    fn preverified_apply_momentum_rejects_invalid_momentum_transaction() {
+        let seed = [0x43u8; 32];
+        let pub_key = ed25519_public_key(&seed);
+        let user_addr = ed25519_pubkey_to_address(&pub_key);
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let cs: Arc<dyn Consensus> =
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+        let s = new_supervisor_with_params(Some(chain), Some(cs), params);
+
+        let ts2 = frontier.timestamp_unix + 10;
+        let mut bad_mom = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 2,
+            previous_hash: frontier.hash,
+            timestamp_unix: ts2,
+            timestamp: Some(unix_secs_to_system_time(ts2 as i64)),
+            changes_hash: Hash::new(b"tampered-changes-hash"),
+            ..Default::default()
+        };
+        bad_mom.hash = bad_mom.compute_hash();
+        bad_mom.public_key = pub_key.to_vec();
+        bad_mom.signature = ed25519_sign(&seed, bad_mom.hash.bytes()).to_vec();
+
+        let pv = crate::verifier::PreverifiedMomentum::preverify(DetailedMomentum::new(
+            bad_mom,
+            Vec::new(),
+        ));
+        let err = s.apply_momentum_with_preverified(&pv).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmExecError::Verifier(crate::verifier::VerifierError::MChangesHashInvalid)
+            ),
+            "expected MChangesHashInvalid from momentum_transaction_with_preverified, got: {err}"
+        );
     }
 }

@@ -11,7 +11,8 @@ use zenon_common::types::{deserialize_hash_height, Address, HashHeight, Implemen
 use zenon_common::zerror;
 use zenon_nom::DetailedMomentum;
 use zenon_store::{
-    decode_cache_value, FlatOverlay, FrontierView, Patch, StateView, StoreError, TableId,
+    decode_cache_value, FlatOverlay, FrontierView, Patch, PinnedStagedView, StateView, StoreError,
+    TableId,
 };
 
 use crate::error::ChainError;
@@ -257,6 +258,7 @@ impl<'a> CacheView<'a> {
 #[derive(Clone)]
 enum CacheSource {
     Frontier(Arc<FrontierView>),
+    Pinned(Arc<PinnedStagedView>),
     Custom(Arc<dyn KvRead + Send + Sync>),
 }
 
@@ -291,6 +293,28 @@ impl CacheStore {
         }))
     }
 
+    /// Opens a [`CacheStore`] anchored at `identifier` over an immutable [`PinnedStagedView`].
+    ///
+    /// Returns `Ok(None)` when `view` is closed/stopped or `identifier.height > frontier.height`.
+    /// Propagates all other storage/deserialization errors cleanly as `Err`.
+    pub fn try_open_pinned(
+        identifier: HashHeight,
+        view: Arc<PinnedStagedView>,
+    ) -> Result<Option<Self>, ChainError> {
+        let frontier = match read_cache_frontier_identifier(StateView::Pinned(&view)) {
+            Ok(f) => f,
+            Err(e) if e.is_cache_stopped() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if identifier.height > frontier.height {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            identifier,
+            source: CacheSource::Pinned(view),
+        }))
+    }
+
     /// Opens a [`CacheStore`] anchored at `identifier` over a logical [`KvRead`] store (primarily
     /// for unit/fault-injection tests).
     pub fn try_open_kv(
@@ -318,6 +342,16 @@ impl CacheStore {
         Self {
             identifier,
             source: CacheSource::Frontier(view),
+        }
+    }
+
+    /// Constructs a [`CacheStore`] over a [`PinnedStagedView`] without re-reading `[0x00]`.
+    #[inline]
+    #[must_use]
+    pub fn from_pinned_unchecked(identifier: HashHeight, view: Arc<PinnedStagedView>) -> Self {
+        Self {
+            identifier,
+            source: CacheSource::Pinned(view),
         }
     }
 
@@ -358,6 +392,9 @@ impl CacheStore {
             CacheSource::Frontier(view) => {
                 find_value_in_state_view(StateView::Frontier(view), prefix, self.identifier.height)
             }
+            CacheSource::Pinned(view) => {
+                find_value_in_state_view(StateView::Pinned(view), prefix, self.identifier.height)
+            }
             CacheSource::Custom(kv) => {
                 let mut iter = kv.iter_prefix(prefix)?;
                 while let Some(item) = iter.next_back() {
@@ -380,6 +417,9 @@ impl CacheStore {
         match &self.source {
             CacheSource::Frontier(view) => {
                 find_expired_keys_in_state_view(StateView::Frontier(view), prefix, valid_height)
+            }
+            CacheSource::Pinned(view) => {
+                find_expired_keys_in_state_view(StateView::Pinned(view), prefix, valid_height)
             }
             CacheSource::Custom(kv) => {
                 let mut iter = kv.iter_prefix(prefix)?;

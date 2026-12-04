@@ -624,15 +624,15 @@ mod tests {
         cdb.store_point_by_height(PREFIX_EPOCH_POINT, 3, &pt)
             .unwrap();
 
-        // Visible immediately via Chain's durable FrontierView TableId::Consensus!
-        let fv = chain.momentum_pool().frontier_view();
-        let raw = fv
+        // Visible immediately via Chain's staged PinnedStagedView TableId::Consensus!
+        let sv = chain.momentum_pool().staged_view();
+        let raw = sv
             .get(TableId::Consensus, &create_point_key(PREFIX_EPOCH_POINT, 3))
             .unwrap()
-            .expect("consensus point persisted in Chain's TableId::Consensus");
+            .expect("consensus point visible in Chain's TableId::Consensus");
         assert_eq!(Point::unmarshal(&raw).unwrap(), pt);
 
-        // Clear cache and verify cold reload through Chain's FrontierView.
+        // Clear cache and verify cold reload through Chain's PinnedStagedView.
         cdb.clear_caches();
         assert_eq!(
             *cdb.get_point_by_height(PREFIX_EPOCH_POINT, 3)

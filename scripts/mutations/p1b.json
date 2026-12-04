@@ -57,7 +57,7 @@
     "name": "historical_view_kv_read_reads_frontier_instead_of_target",
     "file": "crates/zenon-store/src/historical.rs",
     "find": "impl zenon_common::storage::KvRead for HistoricalView {\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        HistoricalView::get(self, TableId::NomState, key).map_err(KvError::from)\n    }",
-    "replace": "impl zenon_common::storage::KvRead for HistoricalView {\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        FrontierView::get(&self.base_frontier, TableId::NomState, key).map_err(KvError::from)\n    }",
+    "replace": "impl zenon_common::storage::KvRead for HistoricalView {\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        FrontierView::get(self.base_frontier(), TableId::NomState, key).map_err(KvError::from)\n    }",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::kv_read_trait_on_frontier_and_historical_views"

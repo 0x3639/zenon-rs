@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zenon_common::sync::{lock_rank, RwLock};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::Momentum;
-use zenon_store::FrontierView;
+use zenon_store::{FrontierView, PinnedStagedView};
 
 use crate::error::ChainError;
 
@@ -278,6 +278,38 @@ impl TimestampIndex {
     pub fn bootstrap_from_view_id(
         &self,
         view: &FrontierView,
+        frontier_id: HashHeight,
+    ) -> Result<(), ChainError> {
+        let mut fresh = TimePages::new();
+        for h in 1..=frontier_id.height {
+            let bytes = view.read_momentum(h)?.ok_or_else(|| {
+                ChainError::Other(format!(
+                    "TimestampIndex bootstrap: missing momentum at height {h}"
+                ))
+            })?;
+            let momentum = Momentum::deserialize(&bytes)?;
+            fresh.push_next(momentum.identifier(), momentum.timestamp_unix)?;
+        }
+        if frontier_id.height > 0 && fresh.frontier_id != frontier_id {
+            return Err(ChainError::Other(format!(
+                "TimestampIndex bootstrap: tip momentum {:?} does not match expected {frontier_id:?}",
+                fresh.frontier_id
+            )));
+        }
+        fresh.frontier_id = if frontier_id.height == 0 {
+            HashHeight::ZERO
+        } else {
+            frontier_id
+        };
+        *self.inner.write() = fresh;
+        Ok(())
+    }
+
+    /// Sequentially bootstraps `1..=frontier_id.height` from a pinned staged view (reading
+    /// `B_staging -> B_frozen -> FrontierView` without requiring a synchronous `drain()`).
+    pub fn bootstrap_from_pinned_id(
+        &self,
+        view: &PinnedStagedView,
         frontier_id: HashHeight,
     ) -> Result<(), ChainError> {
         let mut fresh = TimePages::new();

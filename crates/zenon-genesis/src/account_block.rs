@@ -1,61 +1,72 @@
 //! Genesis height-1 account block synthesis for embedded contracts and funded addresses.
 //!
-//! 1:1 port of Go `chain/genesis/account_block.go`.
+//! 1:1 port of Go `chain/genesis/account_block.go` onto `GenesisVmCtx` / `FlatOverlay` /
+//! `stream_patch_hash` (zero `BigInt`, zero `deal_with_err`, zero `MemDbManager`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use zenon_abi::definition::{FusedAmount, ProducingPillar};
-use zenon_chain::store::Account as _;
-use zenon_common::db::{new_mem_db, patch_hash, Db, Manager, MemDbManager, Patch};
-use zenon_common::errors::deal_with_err;
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     Address, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT, SWAP_CONTRACT,
     TOKEN_CONTRACT,
 };
 use zenon_nom::{AccountBlock, AccountBlockTransaction, BLOCK_TYPE_GENESIS_RECEIVE};
-use zenon_vm::vm_context::{new_genesis_account_context_with_params, AccountVmContextImpl};
+use zenon_store::{stream_patch_hash, Patch};
+use zenon_vm::vm_context::{new_genesis_account_context_with_params, GenesisVmCtx};
 
 use crate::config::GenesisConfig;
 
 /// In-memory pool of synthesized height-1 genesis account-block transactions and their
-/// [`MemDbManager`]-finalized patches (with `set_frontier` bookkeeping appended).
+/// frontier-finalized patches (with `[0x00..0x02]` `set_frontier` bookkeeping appended).
 ///
 /// Mirrors Go's `newGenesisAccountBlocks` `chain.AccountPool` result.
 pub(crate) struct GenesisAccountPool {
-    managers: HashMap<Address, (Arc<MemDbManager>, AccountBlock)>,
+    entries: HashMap<Address, (AccountBlockTransaction, Patch)>,
+    ordered: Vec<AccountBlockTransaction>,
 }
 
 impl GenesisAccountPool {
     fn new() -> Self {
         Self {
-            managers: HashMap::new(),
+            entries: HashMap::new(),
+            ordered: Vec::new(),
         }
     }
 
-    fn add_transaction(&mut self, mut tx: AccountBlockTransaction) {
+    fn add_entry(&mut self, tx: AccountBlockTransaction, full_patch: Patch) {
         let address = tx.block.address;
         let identifier = tx.block.identifier();
-        if let Some((_, existing)) = self.managers.get(&address) {
-            if existing.identifier() == identifier {
+        if let Some((existing, _)) = self.entries.get(&address) {
+            if existing.block.identifier() == identifier {
                 return;
             }
         }
-        let mgr = MemDbManager::new(new_mem_db());
-        deal_with_err(mgr.add(&mut tx));
-        self.managers.insert(address, (mgr, tx.block));
+        self.ordered.push(tx.clone());
+        self.entries.insert(address, (tx, full_patch));
     }
 
     pub(crate) fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        self.managers.values().map(|(_, b)| b.copy()).collect()
+        self.entries
+            .values()
+            .map(|(tx, _)| tx.block.copy())
+            .collect()
     }
 
     pub(crate) fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
-        self.managers
-            .get(&address)
-            .and_then(|(mgr, _)| mgr.get_patch(identifier))
+        self.entries.get(&address).and_then(|(tx, patch)| {
+            if tx.block.identifier() == identifier {
+                Some(patch.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn into_transactions(self) -> Vec<AccountBlockTransaction> {
+        self.ordered
     }
 }
 
@@ -84,10 +95,14 @@ pub(crate) fn new_genesis_account_blocks(
     let block_index = index_genesis_blocks(cfg);
     let mut pool = GenesisAccountPool::new();
 
-    pool.add_transaction(genesis_pillar_contract_config(cfg, &block_index, params));
-    pool.add_transaction(genesis_token_contract_config(cfg, &block_index, params));
-    pool.add_transaction(genesis_plasma_contract_config(cfg, &block_index, params));
-    pool.add_transaction(genesis_swap_contract_config(cfg, &block_index, params));
+    let (tx, patch) = genesis_pillar_contract_config(cfg, &block_index, params);
+    pool.add_entry(tx, patch);
+    let (tx, patch) = genesis_token_contract_config(cfg, &block_index, params);
+    pool.add_entry(tx, patch);
+    let (tx, patch) = genesis_plasma_contract_config(cfg, &block_index, params);
+    pool.add_entry(tx, patch);
+    let (tx, patch) = genesis_swap_contract_config(cfg, &block_index, params);
+    pool.add_entry(tx, patch);
 
     let mut already_set: HashSet<Address> = HashSet::from([
         PILLAR_CONTRACT,
@@ -97,32 +112,34 @@ pub(crate) fn new_genesis_account_blocks(
     ]);
 
     if cfg.spork_config.is_some() {
-        pool.add_transaction(genesis_spork_contract_config(cfg, &block_index, params));
+        let (tx, patch) = genesis_spork_contract_config(cfg, &block_index, params);
+        pool.add_entry(tx, patch);
         already_set.insert(SPORK_CONTRACT);
     }
 
     let list = genesis_balance_blocks_config(cfg, &block_index, &mut already_set, params);
-    for tx in list {
-        pool.add_transaction(tx);
+    for (tx, patch) in list {
+        pool.add_entry(tx, patch);
     }
 
     pool
 }
 
-fn new_context(
-    address: Address,
-    params: &Arc<ProtocolParams>,
-) -> (AccountVmContextImpl, Arc<dyn Db>) {
-    let context = new_genesis_account_context_with_params(address, Arc::clone(params));
-    let context_storage = context.storage();
-    (context, context_storage)
+fn wire_balance_to_u256(balance: &WireInt) -> U256 {
+    assert!(
+        !balance.is_negative(),
+        "genesis balance must not be negative: {balance}"
+    );
+    balance
+        .as_u256()
+        .unwrap_or_else(|| panic!("genesis balance does not fit in uint256: {balance}"))
 }
 
 fn wrap(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
-    context: &AccountVmContextImpl,
-) -> AccountBlockTransaction {
+    context: &mut GenesisVmCtx<'static>,
+) -> (AccountBlockTransaction, Patch) {
     let address = context.address();
     let mut block = AccountBlock {
         version: 1,
@@ -147,147 +164,193 @@ fn wrap(
                 let balance = balance_opt
                     .as_ref()
                     .expect("GenesisBlocks balance must not be nil");
-                deal_with_err(context.set_balance(zts, balance));
+                context
+                    .account_store_mut()
+                    .set_balance(zts, wire_balance_to_u256(balance))
+                    .expect("in-memory genesis set_balance must succeed");
             }
         }
     }
 
-    let changes = deal_with_err(context.changes());
-    block.changes_hash = patch_hash(&changes);
+    // AccountBlock.ChangesHash covers ONLY pre-frontier mutations (`[0x03..]`).
+    let changes = context.overlay_mut().into_sorted_patch();
+    block.changes_hash = stream_patch_hash(&changes);
     block.hash = block.compute_hash();
 
-    AccountBlockTransaction::new(block, changes)
+    // Momentum.ChangesHash folds the full per-account patch INCLUDING `[0x00..0x02]` frontier
+    // bookkeeping keys (`AccountStore::set_frontier`).
+    let block_bytes = block
+        .serialize()
+        .expect("genesis account block serialization must succeed");
+    context
+        .account_store_mut()
+        .set_frontier(block.identifier(), &block_bytes)
+        .expect("in-memory genesis set_frontier must succeed");
+    let full_patch = context.overlay_mut().into_sorted_patch();
+
+    (AccountBlockTransaction::new(block, changes), full_patch)
 }
 
 fn genesis_pillar_contract_config(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
     params: &Arc<ProtocolParams>,
-) -> AccountBlockTransaction {
+) -> (AccountBlockTransaction, Patch) {
     let config = cfg
         .pillar_config
         .as_ref()
         .expect("PillarConfig must not be nil");
-    let (context, storage) = new_context(PILLAR_CONTRACT, params);
+    let mut context = new_genesis_account_context_with_params(PILLAR_CONTRACT, Arc::clone(params));
 
-    for pillar_opt in &config.pillars {
-        let pillar = pillar_opt.as_ref().expect("Pillar entry must not be nil");
-        let def = pillar.to_definition();
-        deal_with_err(def.save(&*storage));
-        deal_with_err(
+    {
+        let mut storage = context.storage_mut();
+        for pillar_opt in &config.pillars {
+            let pillar = pillar_opt.as_ref().expect("Pillar entry must not be nil");
+            let def = pillar.to_definition();
+            def.save(&mut storage)
+                .expect("in-memory genesis pillar save must succeed");
             ProducingPillar {
                 name: def.name,
                 producing: def.block_producing_address,
             }
-            .save(&*storage),
-        );
-    }
-    for delegation_opt in &config.delegations {
-        let delegation = delegation_opt
-            .as_ref()
-            .expect("Delegation entry must not be nil");
-        deal_with_err(delegation.save(&*storage));
-    }
-    for legacy_opt in &config.legacy_entries {
-        let legacy = legacy_opt
-            .as_ref()
-            .expect("LegacyPillarEntry must not be nil");
-        deal_with_err(legacy.save(&*storage));
+            .save(&mut storage)
+            .expect("in-memory genesis producing pillar save must succeed");
+        }
+        for delegation_opt in &config.delegations {
+            let delegation = delegation_opt
+                .as_ref()
+                .expect("Delegation entry must not be nil");
+            delegation
+                .save(&mut storage)
+                .expect("in-memory genesis delegation save must succeed");
+        }
+        for legacy_opt in &config.legacy_entries {
+            let legacy = legacy_opt
+                .as_ref()
+                .expect("LegacyPillarEntry must not be nil");
+            legacy
+                .save(&mut storage)
+                .expect("in-memory genesis legacy pillar save must succeed");
+        }
     }
 
-    wrap(cfg, block_index, &context)
+    wrap(cfg, block_index, &mut context)
 }
 
 fn genesis_token_contract_config(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
     params: &Arc<ProtocolParams>,
-) -> AccountBlockTransaction {
+) -> (AccountBlockTransaction, Patch) {
     let config = cfg
         .token_config
         .as_ref()
         .expect("TokenConfig must not be nil");
-    let (context, storage) = new_context(TOKEN_CONTRACT, params);
+    let mut context = new_genesis_account_context_with_params(TOKEN_CONTRACT, Arc::clone(params));
 
-    for token_opt in &config.tokens {
-        let token = token_opt.as_ref().expect("Token entry must not be nil");
-        deal_with_err(token.to_definition().save(&*storage));
+    {
+        let mut storage = context.storage_mut();
+        for token_opt in &config.tokens {
+            let token = token_opt.as_ref().expect("Token entry must not be nil");
+            token
+                .to_definition()
+                .save(&mut storage)
+                .expect("in-memory genesis token save must succeed");
+        }
     }
 
-    wrap(cfg, block_index, &context)
+    wrap(cfg, block_index, &mut context)
 }
 
 fn genesis_plasma_contract_config(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
     params: &Arc<ProtocolParams>,
-) -> AccountBlockTransaction {
+) -> (AccountBlockTransaction, Patch) {
     let config = cfg
         .plasma_config
         .as_ref()
         .expect("PlasmaConfig must not be nil");
-    let (context, storage) = new_context(PLASMA_CONTRACT, params);
+    let mut context = new_genesis_account_context_with_params(PLASMA_CONTRACT, Arc::clone(params));
 
-    let mut fused_amount: BTreeMap<Address, BigInt> = BTreeMap::new();
-    for entry_opt in &config.fusions {
-        let entry = entry_opt.as_ref().expect("Fusion entry must not be nil");
-        let def = entry.to_definition();
-        deal_with_err(def.save(&*storage));
+    {
+        let mut storage = context.storage_mut();
+        let mut fused_amount: BTreeMap<Address, I512> = BTreeMap::new();
+        for entry_opt in &config.fusions {
+            let entry = entry_opt.as_ref().expect("Fusion entry must not be nil");
+            let def = entry.to_definition();
+            def.save(&mut storage)
+                .expect("in-memory genesis fusion save must succeed");
 
-        fused_amount
-            .entry(def.beneficiary)
-            .and_modify(|amt| *amt += &def.amount)
-            .or_insert(def.amount);
-    }
-    for (beneficiary, amount) in fused_amount {
-        deal_with_err(
+            fused_amount
+                .entry(def.beneficiary)
+                .and_modify(|amt| {
+                    *amt = amt
+                        .checked_add(def.amount)
+                        .expect("genesis fused amount sum overflow");
+                })
+                .or_insert(def.amount);
+        }
+        for (beneficiary, amount) in fused_amount {
             FusedAmount {
                 beneficiary,
                 amount,
             }
-            .save(&*storage),
-        );
+            .save(&mut storage)
+            .expect("in-memory genesis fused amount save must succeed");
+        }
     }
 
-    wrap(cfg, block_index, &context)
+    wrap(cfg, block_index, &mut context)
 }
 
 fn genesis_swap_contract_config(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
     params: &Arc<ProtocolParams>,
-) -> AccountBlockTransaction {
+) -> (AccountBlockTransaction, Patch) {
     let config = cfg
         .swap_config
         .as_ref()
         .expect("SwapConfig must not be nil");
-    let (context, storage) = new_context(SWAP_CONTRACT, params);
+    let mut context = new_genesis_account_context_with_params(SWAP_CONTRACT, Arc::clone(params));
 
-    for entry_opt in &config.entries {
-        let entry = entry_opt.as_ref().expect("Swap entry must not be nil");
-        deal_with_err(entry.to_definition().save(&*storage));
+    {
+        let mut storage = context.storage_mut();
+        for entry_opt in &config.entries {
+            let entry = entry_opt.as_ref().expect("Swap entry must not be nil");
+            entry
+                .to_definition()
+                .save(&mut storage)
+                .expect("in-memory genesis swap save must succeed");
+        }
     }
 
-    wrap(cfg, block_index, &context)
+    wrap(cfg, block_index, &mut context)
 }
 
 fn genesis_spork_contract_config(
     cfg: &GenesisConfig,
     block_index: &HashMap<Address, Vec<usize>>,
     params: &Arc<ProtocolParams>,
-) -> AccountBlockTransaction {
+) -> (AccountBlockTransaction, Patch) {
     let config = cfg
         .spork_config
         .as_ref()
         .expect("SporkConfig must not be nil");
-    let (context, storage) = new_context(SPORK_CONTRACT, params);
+    let mut context = new_genesis_account_context_with_params(SPORK_CONTRACT, Arc::clone(params));
 
-    for entry_opt in &config.sporks {
-        let entry = entry_opt.as_ref().expect("Spork entry must not be nil");
-        entry.save(&*storage);
+    {
+        let mut storage = context.storage_mut();
+        for entry_opt in &config.sporks {
+            let entry = entry_opt.as_ref().expect("Spork entry must not be nil");
+            entry
+                .save(&mut storage)
+                .expect("in-memory genesis spork save must succeed");
+        }
     }
 
-    wrap(cfg, block_index, &context)
+    wrap(cfg, block_index, &mut context)
 }
 
 fn genesis_balance_blocks_config(
@@ -295,7 +358,7 @@ fn genesis_balance_blocks_config(
     block_index: &HashMap<Address, Vec<usize>>,
     already_set: &mut HashSet<Address>,
     params: &Arc<ProtocolParams>,
-) -> Vec<AccountBlockTransaction> {
+) -> Vec<(AccountBlockTransaction, Patch)> {
     let blocks = &cfg
         .genesis_blocks
         .as_ref()
@@ -309,8 +372,9 @@ fn genesis_balance_blocks_config(
         if !already_set.insert(genesis_block.address) {
             continue;
         }
-        let (context, _) = new_context(genesis_block.address, params);
-        list.push(wrap(cfg, block_index, &context));
+        let mut context =
+            new_genesis_account_context_with_params(genesis_block.address, Arc::clone(params));
+        list.push(wrap(cfg, block_index, &mut context));
     }
     list
 }

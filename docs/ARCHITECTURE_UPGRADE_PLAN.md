@@ -715,6 +715,13 @@ Simply collapsing all errors into a 2-way `(Revert | FatalStore)` split would si
        ///    Rolls back `FlatOverlay` to `saved_cp` and emits a status-2 failed ContractReceive / refund!
        Revert(VmError),
 
+       /// 1b. Deterministic non-sentinel contract rejection preserving raw Go error text
+       ///     (e.g., Bridge `"network type not supported"` / `"data len is not 32"` / base64 decode,
+       ///     Liquidity `SetTokenTuple` ZTS parse, Pillar reward distribution checks). Treated
+       ///     identically to `Revert(_)` by `is_revert()` and `Vm::generate_embedded_receive`
+       ///     (rolls back `FlatOverlay` to `saved_cp` and emits status-2 `ContractReceive` / refund).
+       RevertMsg(String),
+
        /// 2. VM invariant violation / recovered panic (e.g., `SubBalance` underflow, unexpected
        ///    numeric-bound overflow, or caught defense-in-depth panic inside `Supervisor`).
        ///    WHOLE momentum/block overlay is discarded (NEVER checkpoint reset!), NO block is produced,

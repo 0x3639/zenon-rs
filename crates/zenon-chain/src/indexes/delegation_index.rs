@@ -288,6 +288,168 @@ impl DelegationIndex {
         Some(guard.compute_pillar_delegations())
     }
 
+    /// Computes sorted [`PillarDelegationDetail`] weights at exact canonical `id` under a **single
+    /// `L6` read lock** without mutating the index (100% ABA-safe):
+    ///
+    /// - When `frontier_id == *id`: returns `compute_pillar_delegations()` in O(1).
+    /// - When `id` matches a recent ancestor `prev_frontier_id` in the bounded `512`-height
+    ///   `undo` ring (e.g. `H - 1` tick boundaries): walks back the exact `1..=K` reverse deltas
+    ///   onto a lightweight temporary delta overlay (zero overlay allocations when all `K`
+    ///   momentums had empty delegation deltas!) while verifying exact `(hash, height)` match.
+    /// - Returns `None` if `id` is not at frontier or in the canonical undo ring (including any
+    ///   sibling-fork hash at the same height).
+    #[must_use]
+    pub fn compute_pillar_delegations_at_id(
+        &self,
+        id: &HashHeight,
+    ) -> Option<Vec<PillarDelegationDetail>> {
+        let guard = self.state.read();
+        if guard.frontier_id == *id {
+            return Some(guard.compute_pillar_delegations());
+        }
+        if id.height == 0 || id.height >= guard.frontier_id.height {
+            return None;
+        }
+        if !can_unwind_ring(&guard.undo, guard.frontier_id.height, id.height, |u| {
+            (u.height, u.prev_frontier_id.height)
+        }) {
+            return None;
+        }
+
+        let mut steps = 0usize;
+        let mut any_ops = false;
+        let mut matched = false;
+        for u in guard.undo.iter().rev() {
+            steps += 1;
+            if !u.ops.is_empty() {
+                any_ops = true;
+            }
+            if u.prev_frontier_id.height == id.height {
+                matched = u.prev_frontier_id == *id;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+        if !any_ops {
+            return Some(guard.compute_pillar_delegations());
+        }
+
+        // Reconstruct exact state at `id` by overlaying the reverse `UndoOp`s onto `guard`
+        // without mutating or cloning full maps.
+        let mut active_pillars_ov: HashMap<&GoString, Option<&PillarEntry>> = HashMap::new();
+        let mut backers_ov: HashMap<Address, Option<(&GoString, U256)>> = HashMap::new();
+        for u in guard.undo.iter().rev().take(steps) {
+            for op in u.ops.iter().rev() {
+                match op {
+                    UndoOp::ActivePillar { name, prev } => {
+                        active_pillars_ov.insert(name, prev.as_ref());
+                    }
+                    UndoOp::PillarKey { .. } => {}
+                    UndoOp::Backer {
+                        backer,
+                        prev_pillar,
+                        prev_balance,
+                    } => {
+                        backers_ov.insert(
+                            *backer,
+                            prev_pillar
+                                .as_ref()
+                                .map(|p| (p, prev_balance.unwrap_or(U256::ZERO))),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut weight_deltas: HashMap<&GoString, I512> = HashMap::new();
+        let mut removed_backers: HashMap<&GoString, HashSet<Address>> = HashMap::new();
+        let mut added_backers: HashMap<&GoString, Vec<(Address, U256)>> = HashMap::new();
+        for (&backer, &target_state) in &backers_ov {
+            if let Some(cur_pillar) = guard.backer_to_pillar.get(&backer) {
+                let cur_bal = guard
+                    .znn_balances
+                    .get(&backer)
+                    .copied()
+                    .unwrap_or(U256::ZERO);
+                let delta = I512::from_uint(cur_bal.widen::<8>());
+                let entry = weight_deltas.entry(cur_pillar).or_insert(I512::ZERO);
+                *entry = entry
+                    .checked_sub(delta)
+                    .expect("delegation undo weight delta sub fits in I512");
+                removed_backers
+                    .entry(cur_pillar)
+                    .or_default()
+                    .insert(backer);
+            }
+            if let Some((tgt_pillar, tgt_bal)) = target_state {
+                let delta = I512::from_uint(tgt_bal.widen::<8>());
+                let entry = weight_deltas.entry(tgt_pillar).or_insert(I512::ZERO);
+                *entry = entry
+                    .checked_add(delta)
+                    .expect("delegation undo weight delta add fits in I512");
+                added_backers
+                    .entry(tgt_pillar)
+                    .or_default()
+                    .push((backer, tgt_bal));
+            }
+        }
+
+        let mut details = Vec::with_capacity(guard.active_pillars.len() + active_pillars_ov.len());
+        let build_detail = |raw_name: &GoString, entry: &PillarEntry| -> PillarDelegationDetail {
+            let base_w = guard
+                .pillar_weights
+                .get(raw_name)
+                .copied()
+                .unwrap_or(I512::ZERO);
+            let delta_w = weight_deltas.get(raw_name).copied().unwrap_or(I512::ZERO);
+            let weight = base_w
+                .checked_add(delta_w)
+                .expect("delegation weight fits in I512");
+            let removed = removed_backers.get(raw_name);
+            let added = added_backers.get(raw_name);
+            let mut backers = HashMap::new();
+            if let Some(addrs) = guard.pillar_backers.get(raw_name) {
+                backers.reserve(addrs.len() + added.map_or(0, Vec::len));
+                for &addr in addrs {
+                    if removed.is_some_and(|r| r.contains(&addr)) {
+                        continue;
+                    }
+                    let bal = guard.znn_balances.get(&addr).copied().unwrap_or(U256::ZERO);
+                    backers.insert(addr, I512::from_uint(bal.widen::<8>()));
+                }
+            }
+            if let Some(adds) = added {
+                for &(addr, bal) in adds {
+                    backers.insert(addr, I512::from_uint(bal.widen::<8>()));
+                }
+            }
+            PillarDelegationDetail {
+                delegation: PillarDelegation {
+                    name: entry.name.to_string(),
+                    producing: entry.producer_address,
+                    weight,
+                },
+                backers,
+            }
+        };
+
+        for (raw_name, entry) in &guard.active_pillars {
+            if !active_pillars_ov.contains_key(raw_name) {
+                details.push(build_detail(raw_name, entry));
+            }
+        }
+        for (&raw_name, &ov_entry) in &active_pillars_ov {
+            if let Some(entry) = ov_entry {
+                details.push(build_detail(raw_name, entry));
+            }
+        }
+
+        sort_pdd_by_weight(&mut details);
+        Some(details)
+    }
+
     #[must_use]
     pub fn get_cached_epoch_delegations(
         &self,
@@ -354,6 +516,7 @@ impl DelegationIndex {
         let frontier_id = match view {
             StateView::Frontier(fv) if fv.frontier().height == frontier_height => fv.frontier(),
             StateView::Staged(sv) if sv.frontier().height == frontier_height => sv.frontier(),
+            StateView::Pinned(pv) if pv.frontier().height == frontier_height => pv.frontier(),
             _ => HashHeight::new(Hash::ZERO, frontier_height),
         };
         self.bootstrap_from_state_view_id(view, frontier_id)
@@ -1216,5 +1379,121 @@ mod tests {
             .compute_pillar_delegations_if_frontier(hh2_b)
             .expect("sibling branch B must hit");
         assert_eq!(got_b[0].delegation.weight, I512::from_u64(1200));
+    }
+
+    #[test]
+    fn compute_pillar_delegations_at_id_matches_store_and_rejects_sibling_aba() {
+        let mut ts = TestStore::open();
+        let store = &mut ts.store;
+        let idx = DelegationIndex::new();
+
+        let p_a = test_addr(1);
+        let p_b = test_addr(2);
+        let p_c = test_addr(3);
+        let b1 = test_addr(11);
+        let b2 = test_addr(12);
+        let b3 = test_addr(13);
+
+        let hh1 = HashHeight::new(Hash::new(b"at-id-h1"), 1);
+        let hh2 = HashHeight::new(Hash::new(b"at-id-h2"), 2);
+        let hh3 = HashHeight::new(Hash::new(b"at-id-h3"), 3);
+        let hh4 = HashHeight::new(Hash::new(b"at-id-h4"), 4);
+
+        // h1: Alpha(b1=500, b2=300), Beta(0)
+        let mut p1 = Patch::new();
+        let alpha = make_pillar("Alpha", p_a, 0);
+        let beta = make_pillar("Beta", p_b, 0);
+        p1.put(&nom_pillar_key(&alpha.name), &encode_pillar_info(&alpha));
+        p1.put(&nom_pillar_key(&beta.name), &encode_pillar_info(&beta));
+        p1.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(500)));
+        p1.put(&nom_delegation_key(b1), &encode_delegation(&alpha.name));
+        p1.put(&znn_balance_key(b2), &u256_to_bytes(U256::from_u64(300)));
+        p1.put(&nom_delegation_key(b2), &encode_delegation(&alpha.name));
+        let base0 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh1, &p1, &base0).unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh1, vec![], p1))
+            .unwrap();
+        store.drain().unwrap();
+        let expected_h1 = brute_force_compute(&store.frontier_view());
+
+        // h2: b1 switches to Beta with 900, b2 undelegates, b3 delegates to Alpha with 200, Gamma registered.
+        let mut p2 = Patch::new();
+        let gamma = make_pillar("Gamma", p_c, 0);
+        p2.put(&nom_pillar_key(&gamma.name), &encode_pillar_info(&gamma));
+        p2.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(900)));
+        p2.put(&nom_delegation_key(b1), &encode_delegation(&beta.name));
+        p2.delete(&nom_delegation_key(b2));
+        p2.put(&znn_balance_key(b3), &u256_to_bytes(U256::from_u64(200)));
+        p2.put(&nom_delegation_key(b3), &encode_delegation(&alpha.name));
+        let base1 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh2, &p2, &base1).unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh2, vec![], p2))
+            .unwrap();
+        store.drain().unwrap();
+        let expected_h2 = brute_force_compute(&store.frontier_view());
+
+        // h3: Alpha revoked, b1 balance updated to 1100.
+        let mut p3 = Patch::new();
+        let alpha_rev = make_pillar("Alpha", p_a, 1_700_000_000);
+        p3.put(
+            &nom_pillar_key(&alpha_rev.name),
+            &encode_pillar_info(&alpha_rev),
+        );
+        p3.put(&znn_balance_key(b1), &u256_to_bytes(U256::from_u64(1100)));
+        let base2 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh3, &p3, &base2).unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh3, vec![], p3))
+            .unwrap();
+        store.drain().unwrap();
+        let expected_h3 = brute_force_compute(&store.frontier_view());
+
+        // h4: empty delegation delta (tests zero-alloc empty-ops fast path for H - 1!).
+        let base3 = store.frontier_view();
+        idx.apply_patch_from_frontier_id(hh4, &Patch::new(), &base3)
+            .unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(hh4, vec![], Patch::new()))
+            .unwrap();
+        store.drain().unwrap();
+        let expected_h4 = brute_force_compute(&store.frontier_view());
+
+        // All 4 heights (H, H-1 empty-ops, H-2 pillar revoke + bal delta, H-3 multi-backer switch)
+        // must match brute_force_compute identically WITHOUT mutating live frontier!
+        assert_eq!(
+            idx.compute_pillar_delegations_at_id(&hh4),
+            Some(expected_h4.clone())
+        );
+        assert_eq!(
+            idx.compute_pillar_delegations_at_id(&hh3),
+            Some(expected_h3)
+        );
+        assert_eq!(
+            idx.compute_pillar_delegations_at_id(&hh2),
+            Some(expected_h2)
+        );
+        assert_eq!(
+            idx.compute_pillar_delegations_at_id(&hh1),
+            Some(expected_h1)
+        );
+        assert_eq!(idx.frontier_id(), hh4);
+        assert_eq!(idx.compute_pillar_delegations(), expected_h4);
+
+        // ABA safety: sibling hashes at H, H-1, H-2, H-3, plus height 0 and H+1 MUST return None.
+        for bad in [
+            HashHeight::ZERO,
+            HashHeight::new(Hash::new(b"wrong-h1"), 1),
+            HashHeight::new(Hash::new(b"wrong-h2"), 2),
+            HashHeight::new(Hash::new(b"wrong-h3"), 3),
+            HashHeight::new(Hash::new(b"wrong-h4"), 4),
+            HashHeight::new(Hash::new(b"future-h5"), 5),
+        ] {
+            assert!(
+                idx.compute_pillar_delegations_at_id(&bad).is_none(),
+                "expected None for non-canonical {bad:?}"
+            );
+        }
     }
 }

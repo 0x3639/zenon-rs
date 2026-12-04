@@ -26,8 +26,8 @@ use zenon_common::{zerror, zinfo};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
-    entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView, HistoricalView,
-    MomentumCommitInput, Patch, RollbackCache, StateView, TableId, TableWrite, VersionedStore,
+    entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView, MomentumCommitInput, Patch,
+    PinnedStagedView, RollbackCache, StateView, TableId, TableWrite, VersionedStore,
     FRONTIER_IDENTIFIER_KEY,
 };
 
@@ -86,6 +86,7 @@ pub fn got_all_active_sporks_implemented<S: KvRead>(
 pub struct MomentumPool {
     store: Mutex<VersionedStore>,
     frontier_view: Arc<AtomicView<FrontierView>>,
+    staged_view: Arc<AtomicView<PinnedStagedView>>,
     rollback_cache: Arc<RollbackCache>,
     location: String,
     genesis: Option<Arc<dyn Genesis>>,
@@ -120,7 +121,7 @@ impl MomentumPool {
         genesis: Option<Arc<dyn Genesis>>,
         params: Arc<ProtocolParams>,
     ) -> Arc<Self> {
-        let chain_cache = ChainCache::new(store.shared_frontier_view());
+        let chain_cache = ChainCache::from_staged(store.shared_staged_view());
         Self::with_parts(store, location, genesis, params, chain_cache)
     }
 
@@ -133,11 +134,13 @@ impl MomentumPool {
         chain_cache: Arc<ChainCache>,
     ) -> Arc<Self> {
         let frontier_view = store.shared_frontier_view();
+        let staged_view = store.shared_staged_view();
         let rollback_cache = store.rollback_cache();
         let sporks = Arc::new(SporkIndex::new(Arc::clone(&params)));
         Arc::new(Self {
             store: Mutex::with_rank(store, lock_rank::L5),
             frontier_view,
+            staged_view,
             rollback_cache,
             location: location.into(),
             genesis,
@@ -206,7 +209,7 @@ impl MomentumPool {
         &self.delegations
     }
 
-    /// Returns the lock-free shared [`AtomicView<FrontierView>`].
+    /// Returns the lock-free shared [`AtomicView<FrontierView>`] (durably flushed state).
     #[inline]
     #[must_use]
     pub fn shared_frontier_view(&self) -> Arc<AtomicView<FrontierView>> {
@@ -220,6 +223,26 @@ impl MomentumPool {
         self.frontier_view.load()
     }
 
+    /// Returns the lock-free shared [`AtomicView<PinnedStagedView>`] (linearizable over staged +
+    /// frozen + committed momentums, immutably pinned at capture).
+    #[inline]
+    #[must_use]
+    pub fn shared_staged_view(&self) -> Arc<AtomicView<PinnedStagedView>> {
+        Arc::clone(&self.staged_view)
+    }
+
+    /// Clones the latest immutable [`PinnedStagedView`] lock-free (`0` mutexes).
+    #[inline]
+    #[must_use]
+    pub fn staged_view(&self) -> Arc<PinnedStagedView> {
+        self.staged_view.load()
+    }
+
+    /// Drains all staged and frozen momentums/consensus writes durably to disk (`L5`, B3 barrier).
+    pub fn drain(&self) -> Result<(), ChainError> {
+        Ok(self.store.lock().drain()?)
+    }
+
     /// Registers a [`MomentumEventListener`].
     pub fn register(&self, listener: Arc<dyn MomentumEventListener>) {
         self.events.register(listener);
@@ -230,10 +253,10 @@ impl MomentumPool {
         self.events.unregister(listener);
     }
 
-    /// Returns a lock-free [`MomentumStore`] over the current durable frontier (`None` if closed).
+    /// Returns a lock-free immutable [`MomentumStore`] over the current staged frontier (`None` if closed).
     #[must_use]
-    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<FrontierView>>> {
-        let view = self.frontier_view.load();
+    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<PinnedStagedView>>> {
+        let view = self.staged_view.load();
         if view.is_closed() {
             return None;
         }
@@ -251,7 +274,7 @@ impl MomentumPool {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
-        let view = self.frontier_view.load();
+        let view = self.staged_view.load();
         if view.is_closed() {
             return None;
         }
@@ -267,7 +290,9 @@ impl MomentumPool {
         if identifier.height == 0 || identifier.height > frontier.height {
             return None;
         }
-        let hv = HistoricalView::reconstruct(view, identifier.height, &self.rollback_cache).ok()?;
+        let hv = view
+            .historical_view(identifier.height, &self.rollback_cache)
+            .ok()?;
         let got_id = read_frontier_identifier(&hv).ok()?;
         if got_id != identifier {
             return None;
@@ -281,10 +306,10 @@ impl MomentumPool {
     }
 
     /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping
-    /// keys) for committed momentum `identifier`, or `None` if absent (`momentumPool.GetMomentumPatch`).
+    /// keys) for staged or committed momentum `identifier`, or `None` if absent (`momentumPool.GetMomentumPatch`).
     #[must_use]
     pub fn get_momentum_patch(&self, identifier: HashHeight) -> Option<Patch> {
-        let view = self.frontier_view.load();
+        let view = self.staged_view.load();
         if view.is_closed() || identifier.height == 0 || identifier.height > view.frontier().height
         {
             return None;
@@ -298,12 +323,12 @@ impl MomentumPool {
     }
 
     /// Returns the latest canonical momentum strictly before `timestamp` using the O(log N)
-    /// in-RAM [`TimestampIndex`] (1 `HeightLog` `pread` instead of 15–24 DB seeks).
+    /// in-RAM [`TimestampIndex`] (O(1) staged/hot-cache hit or 1 `HeightLog` `pread`).
     pub fn get_momentum_before_time(
         &self,
         timestamp: SystemTime,
     ) -> Result<Option<Momentum>, ChainError> {
-        let view = self.frontier_view.load();
+        let view = self.staged_view.load();
         if view.is_closed() {
             return Err(ChainError::Store(zenon_store::StoreError::Closed));
         }
@@ -352,17 +377,19 @@ impl MomentumPool {
     }
 
     /// Bootstraps all three O(1) materialized indexes (`SporkIndex`, `TimestampIndex`,
-    /// `DelegationIndex`) from the current durable [`FrontierView`].
+    /// `DelegationIndex`) from the current pinned staged view.
     pub fn bootstrap_indexes(&self) -> Result<(), ChainError> {
-        let view = self.frontier_view.load();
-        self.bootstrap_indexes_from_view(&view)
+        let view = self.staged_view.load();
+        self.bootstrap_indexes_from_pinned(&view)
     }
 
-    fn bootstrap_indexes_from_view(&self, view: &FrontierView) -> Result<(), ChainError> {
+    fn bootstrap_indexes_from_pinned(&self, view: &PinnedStagedView) -> Result<(), ChainError> {
         let frontier = view.frontier();
-        self.sporks.bootstrap_from_view(view, frontier.height)?;
-        self.timestamps.bootstrap_from_view_id(view, frontier)?;
-        self.delegations.bootstrap_from_view_id(view, frontier)?;
+        self.sporks
+            .bootstrap_from_state_view(StateView::Pinned(view), frontier.height)?;
+        self.timestamps.bootstrap_from_pinned_id(view, frontier)?;
+        self.delegations
+            .bootstrap_from_state_view_id(StateView::Pinned(view), frontier)?;
         Ok(())
     }
 
@@ -376,23 +403,27 @@ impl MomentumPool {
         Ok(self.store.lock().put_metadata(key, value)?)
     }
 
-    /// Reads an entry from `TableId::Consensus` lock-free through the durable [`FrontierView`].
+    /// Reads an entry from `TableId::Consensus` lock-free through the pinned staged view
+    /// (`B_staging -> B_frozen -> FrontierView`).
     pub fn get_consensus(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
-        let view = self.frontier_view.load();
-        Ok(FrontierView::get(&view, TableId::Consensus, key)?)
+        let view = self.staged_view.load();
+        Ok(PinnedStagedView::get(&view, TableId::Consensus, key)?)
     }
 
-    /// Durably writes `(key, value)` into `TableId::Consensus` (`L5`).
+    /// Stages `(key, value)` into `TableId::Consensus` (`L5`); immediately readable via
+    /// `PinnedStagedView` and flushed atomically with the next Stage-5 batch commit or `drain()`.
     pub fn put_consensus(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
         Ok(self.store.lock().put_consensus(key, value)?)
     }
 
-    /// Durably deletes `key` from `TableId::Consensus` (`L5`).
+    /// Stages a deletion of `key` from `TableId::Consensus` (`L5`); immediately reflected via
+    /// `PinnedStagedView` and flushed atomically with the next Stage-5 batch commit or `drain()`.
     pub fn delete_consensus(&self, key: &[u8]) -> Result<(), ChainError> {
         Ok(self.store.lock().delete_consensus(key)?)
     }
 
-    /// Atomically applies `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`).
+    /// Atomically stages `ops` (`Put`/`Delete`) into `TableId::Consensus` (`L5`); flushed with
+    /// the next Stage-5 batch commit or `drain()`.
     pub fn put_consensus_batch(&self, ops: &[TableWrite]) -> Result<(), ChainError> {
         Ok(self.store.lock().put_consensus_batch(ops)?)
     }
@@ -446,14 +477,14 @@ impl MomentumPool {
                 )));
             }
 
-            let base_view = store.frontier_view();
+            let base_view = store.pinned_staged_view();
             // Ensure indexes are synced if this pool was opened over a pre-populated store
             // without a prior `Chain::init()` call.
             if prev_frontier.height > 0
                 && (self.timestamps.frontier_id() != prev_frontier
                     || self.delegations.frontier_id() != prev_frontier)
             {
-                self.bootstrap_indexes_from_view(&base_view)?;
+                self.bootstrap_indexes_from_pinned(&base_view)?;
             }
 
             // Prefetch `DetailedMomentum` over a temporary `FlatOverlay` so `ChainCache`
@@ -491,10 +522,12 @@ impl MomentumPool {
                 meta_ops: Vec::new(),
             };
 
-            if let Err(err) = store
-                .stage_momentum_checked(input, expected_prev)
-                .and_then(|()| store.drain())
-            {
+            // Stage into `B_staging` without per-momentum synchronous `drain()`, allowing the
+            // double-buffered Stage-5 flusher to coalesce writes up to `flush_max_count`,
+            // `flush_max_bytes` (`64 MiB`), or `flush_max_age` (when checked via `flush_if_idle`
+            // or a subsequent write) per `fdatasync`. Readers observe staged state immediately via
+            // `AtomicView<PinnedStagedView>`.
+            if let Err(err) = store.stage_momentum_checked(input, expected_prev) {
                 self.chain_cache.on_rollback(prev_frontier.height);
                 return Err(ChainError::Store(err));
             }
@@ -506,7 +539,7 @@ impl MomentumPool {
                 self.timestamps
                     .push_with_hash(id, momentum.timestamp_unix)?;
                 self.delegations
-                    .apply_patch_from_frontier_id(id, &nom_patch, &base_view)?;
+                    .apply_patch_id(id, &nom_patch, StateView::Pinned(&base_view))?;
 
                 let (just_now, unimplemented) = self
                     .sporks
@@ -615,7 +648,7 @@ impl MomentumPool {
     ) -> Result<Vec<RemovedMomentum>, ChainError> {
         let view = {
             let store = self.store.lock();
-            store.frontier_view()
+            store.pinned_staged_view()
         };
         if view.is_closed() {
             return Err(ChainError::Store(zenon_store::StoreError::Closed));
@@ -654,7 +687,7 @@ impl MomentumPool {
                 identifier = ?identifier,
                 "preparing to rollback momentums"
             );
-            let view = store.frontier_view();
+            let view = store.pinned_staged_view();
             if view.is_closed() {
                 return Err(ChainError::Store(zenon_store::StoreError::Closed));
             }
@@ -698,7 +731,7 @@ impl MomentumPool {
         loop {
             let detailed = {
                 let mut store = self.store.lock();
-                let view = store.frontier_view();
+                let view = store.pinned_staged_view();
                 if view.is_closed() {
                     return Err(wrap_rollback_err(
                         popped,
@@ -780,13 +813,13 @@ pub type MomentumPoolImpl = MomentumPool;
 impl Stable for MomentumPool {
     fn get_stable_account_kv(&self, address: Address) -> Arc<dyn KvRead + Send + Sync> {
         Arc::new(PrefixedKv::new(
-            self.frontier_view.load(),
+            self.staged_view.load(),
             get_account_store_prefix(address),
         ))
     }
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
-        let view = self.frontier_view.load();
+        let view = self.staged_view.load();
         if view.is_closed() {
             return None;
         }
@@ -1084,17 +1117,35 @@ mod tests {
     #[test]
     fn add_momentum_transaction_add_fails() {
         let (_dir, backend, pool) = open_pool_with_fault("add_fails");
-        backend.arm_fail_after(0, "add failed");
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
+        // Pre-stage rejection (non-contiguous height) fails cleanly without mutating or broadcasting.
         let guard = InsertGuard::standalone("test");
-        let err = pool
-            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), Patch::new()))
+        let bad_err = pool
+            .add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), Patch::new()))
             .unwrap_err();
-        assert!(err.to_string().contains("add failed"), "got {err}");
-        assert!(!err.is_canonical_state_uncertain());
+        assert!(!bad_err.is_canonical_state_uncertain(), "got {bad_err}");
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
+
+        // Armed Stage-5 backend failure surfaces on drain() and latches the store cleanly so
+        // subsequent inserts fail without CanonicalStateUncertain.
+        backend.arm_fail_after(0, "add failed");
+        pool.add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), Patch::new()))
+            .unwrap();
+        let drain_err = pool.drain().unwrap_err();
+        assert!(
+            drain_err.to_string().contains("add failed"),
+            "got {drain_err}"
+        );
+        let latched_err = pool
+            .add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), Patch::new()))
+            .unwrap_err();
+        assert!(
+            !latched_err.is_canonical_state_uncertain(),
+            "got {latched_err}"
+        );
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
     }
 
@@ -1243,6 +1294,7 @@ mod tests {
     fn rollback_to_failure_after_pop_is_unrecoverable() {
         let (_dir, backend, pool) = open_pool_with_fault("rb_fail_after_pop");
         commit_chain(&pool, 3);
+        pool.drain().unwrap();
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
@@ -1270,6 +1322,7 @@ mod tests {
     fn rollback_to_first_pop_failure_leaves_canonical_state_certain() {
         let (_dir, backend, pool) = open_pool_with_fault("rb_first_pop_fails");
         commit_chain(&pool, 2);
+        pool.drain().unwrap();
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
@@ -1314,7 +1367,7 @@ mod tests {
             .rollback_to(&guard, HashHeight::new(Hash::new(b"wrong-hash"), 1))
             .is_err());
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
-        assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(2));
     }
 
     #[test]
@@ -1332,6 +1385,7 @@ mod tests {
         // Case 2: unimplemented spork fails post-stage AND rollback pop fails -> CanonicalStateUncertain!
         let (_dir2, backend2, pool2) = open_pool_with_fault("unimpl_pop_fail");
         commit_chain(&pool2, 1);
+        pool2.drain().unwrap();
         backend2.arm_fail_after(1, "closed during rollback");
         let unknown_id = Hash::new(b"unimpl-rollback-fail");
         let spork = Spork {
@@ -1532,6 +1586,7 @@ mod tests {
             let store = VersionedStore::open_redb(&dir.0, test_store_cfg()).unwrap();
             let pool = new_momentum_pool(store, "redb", Some(Arc::clone(&genesis)));
             commit_chain(&pool, 3);
+            pool.stop().unwrap();
             assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
         }
 
@@ -1589,5 +1644,90 @@ mod tests {
                 .identifier(),
             test_hash_height(3)
         );
+    }
+
+    #[test]
+    fn staged_view_observes_unflushed_batches_and_pins_immutably() {
+        let dir = TempDir::new("staged_batch_pin");
+        let cfg = StoreConfig {
+            hot_cache_bytes: 64 * 1024,
+            flush_policy: FlushPolicy {
+                max_count: 64,
+                max_staged_bytes: 64 * 1024 * 1024,
+                max_age: Duration::from_secs(60),
+            },
+            ..StoreConfig::default()
+        };
+        let store = VersionedStore::open_mem(&dir.0, cfg).unwrap();
+        let pool = new_momentum_pool(store, "mem", None);
+        let guard = InsertGuard::standalone("staged");
+
+        // Stage momentums 1..=3 without triggering Stage-5 flush.
+        for h in 1..=3u64 {
+            let mut patch = Patch::new();
+            patch.put(format!("k{h}").as_bytes(), format!("v{h}").as_bytes());
+            pool.add_momentum_transaction(&guard, make_tx(h, MomentumContent::default(), patch))
+                .unwrap();
+        }
+        pool.put_consensus(b"ckey", b"cval").unwrap();
+
+        // Durable FrontierView is still at height 0, while PinnedStagedView sees height 3 & consensus!
+        assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(3));
+        assert_eq!(pool.get_consensus(b"ckey").unwrap(), Some(b"cval".to_vec()));
+        assert_eq!(
+            pool.chain_cache()
+                .get_frontier_cache_store()
+                .unwrap()
+                .identifier(),
+            test_hash_height(3)
+        );
+
+        // Pin frontier store & view at height 3 before mutating k1 and advancing to height 5.
+        let pinned_view_3 = pool.staged_view();
+        let pinned_at_3 = pool.get_frontier_momentum_store().unwrap();
+        assert_eq!(pinned_at_3.identifier().unwrap(), test_hash_height(3));
+
+        let mut p4 = Patch::new();
+        p4.put(b"k1", b"v1_updated");
+        p4.put(b"k4", b"v4");
+        pool.add_momentum_transaction(&guard, make_tx(4, MomentumContent::default(), p4))
+            .unwrap();
+        pool.add_momentum_transaction(&guard, make_tx(5, MomentumContent::default(), Patch::new()))
+            .unwrap();
+
+        // Pinned snapshot at height 3 MUST remain strictly immutable!
+        assert_eq!(pinned_at_3.identifier().unwrap(), test_hash_height(3));
+        assert_eq!(
+            PinnedStagedView::get(&pinned_view_3, TableId::NomState, b"k1").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            PinnedStagedView::get(&pinned_view_3, TableId::NomState, b"k4").unwrap(),
+            None
+        );
+
+        // Fresh frontier store & view see height 5 + updated k1 + k4.
+        let live_view_5 = pool.staged_view();
+        let live_at_5 = pool.get_frontier_momentum_store().unwrap();
+        assert_eq!(live_at_5.identifier().unwrap(), test_hash_height(5));
+        assert_eq!(
+            PinnedStagedView::get(&live_view_5, TableId::NomState, b"k1").unwrap(),
+            Some(b"v1_updated".to_vec())
+        );
+        assert_eq!(
+            PinnedStagedView::get(&live_view_5, TableId::NomState, b"k4").unwrap(),
+            Some(b"v4".to_vec())
+        );
+
+        // Drain barrier flushes all 5 momentums + consensus entry durably into FrontierView.
+        pool.drain().unwrap();
+        let fv = pool.frontier_view();
+        assert_eq!(fv.frontier(), test_hash_height(5));
+        assert_eq!(
+            FrontierView::get(&fv, TableId::Consensus, b"ckey").unwrap(),
+            Some(b"cval".to_vec())
+        );
+        pool.stop().unwrap();
     }
 }

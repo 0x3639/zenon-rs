@@ -4593,21 +4593,16 @@ dependencies = [
 name = "zenon-genesis"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "hex",
- "num-bigint",
- "num-traits",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
+ "zenon-consensus",
  "zenon-nom",
+ "zenon-store",
+ "zenon-testkit",
  "zenon-vm",
- "zenon-wallet",
 ]
 
 [[package]]

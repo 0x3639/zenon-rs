@@ -11,7 +11,7 @@ use zenon_common::hash::{process_wyhash_secret, WyHash64};
 use zenon_common::storage::{KvError, KvIter as StorageKvIter};
 use zenon_common::types::{Address, Hash};
 
-use crate::batch_committer::{FrontierView, StagedBatchView};
+use crate::batch_committer::{FrontierView, PinnedStagedView, StagedBatchView};
 use crate::engine::{prefix_upper_bound, KvIter, StateSnapshot, TableId};
 use crate::error::StoreError;
 use crate::historical::HistoricalView;
@@ -372,10 +372,12 @@ pub enum StateView<'base> {
     Frontier(&'base FrontierView),
     /// Stage-4 view (`B_staging -> B_frozen -> HotStateCache[T] -> StateSnapshot[T] + HeightLog`).
     Staged(&'base StagedBatchView<'base>),
+    /// Immutable owned-snapshot Stage-4 view (`PinnedStagedView`).
+    Pinned(&'base PinnedStagedView),
     /// Lock-free reconstructed ancestor view (`h_target <= frontier_height`).
     Historical(&'base HistoricalView),
     /// Direct raw [`StateSnapshot`] (note: `ChainCache` entries are decoded via `decode_cache_value`
-    /// only when reading through `Frontier`/`Staged`; direct `Snapshot` returns raw table bytes).
+    /// only when reading through `Frontier`/`Staged`/`Pinned`; direct `Snapshot` returns raw table bytes).
     Snapshot(&'base dyn StateSnapshot),
 }
 
@@ -386,6 +388,7 @@ impl StateView<'_> {
             Self::Empty => Ok(None),
             Self::Frontier(v) => v.get(table, key),
             Self::Staged(v) => v.get(table, key),
+            Self::Pinned(v) => v.get(table, key),
             Self::Historical(v) => v.get(table, key),
             Self::Snapshot(s) => s.get(table, key),
         }
@@ -397,6 +400,7 @@ impl StateView<'_> {
             Self::Empty => Ok(Box::new(std::iter::empty())),
             Self::Frontier(v) => v.range(table, start, end),
             Self::Staged(v) => v.range(table, start, end),
+            Self::Pinned(v) => v.range(table, start, end),
             Self::Historical(v) => v.range(table, start, end),
             Self::Snapshot(s) => s.range(table, start, end),
         }

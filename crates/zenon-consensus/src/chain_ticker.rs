@@ -21,7 +21,7 @@ use zenon_common::ticker::{Ticker, TickerError};
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_common::types::{HashHeight, PillarDelegationDetail};
 use zenon_nom::Momentum;
-use zenon_store::FrontierView;
+use zenon_store::{FrontierView, PinnedStagedView};
 
 use crate::error::ConsensusError;
 
@@ -83,11 +83,11 @@ impl<S: KvRead + Send + Sync> ConsensusMomentumStore for MomentumStore<S> {
 
 /// Snapshot-pinned frontier view accelerated by [`TimestampIndex`] (O(log N) + 1 `HeightLog`
 /// `pread`) and [`DelegationIndex`] (O(1) RAM) via single-lock canonical [`HashHeight`] guards,
-/// automatically falling back to the pinned [`MomentumStore<Arc<FrontierView>>`] on any concurrent
-/// advance or same-height sibling reorg (zero ABA window).
+/// automatically falling back to the pinned [`MomentumStore<Arc<PinnedStagedView>>`] on any
+/// concurrent advance or same-height sibling reorg (zero ABA window).
 pub struct IndexedFrontierMomentumStore {
-    pinned_store: MomentumStore<Arc<FrontierView>>,
-    pinned_view: Arc<FrontierView>,
+    pinned_store: MomentumStore<Arc<PinnedStagedView>>,
+    pinned_view: Arc<PinnedStagedView>,
     timestamps: Arc<TimestampIndex>,
     delegations: Arc<DelegationIndex>,
 }
@@ -161,7 +161,7 @@ pub trait ConsensusChain: Send + Sync {
     /// Returns the chain's genesis momentum.
     fn get_genesis_momentum(&self) -> Momentum;
 
-    /// Returns a lock-free momentum store anchored at the current durable frontier (`None` if closed).
+    /// Returns a lock-free momentum store anchored at the current staged frontier (`None` if closed).
     fn get_frontier_momentum_store(&self) -> Option<Arc<dyn ConsensusMomentumStore>>;
 
     /// Returns a lock-free momentum store anchored at `identifier`, or `None` if absent/closed.
@@ -199,7 +199,7 @@ impl ConsensusChain for Chain {
 
     fn get_frontier_momentum_store(&self) -> Option<Arc<dyn ConsensusMomentumStore>> {
         let pool = self.momentum_pool();
-        let view = pool.frontier_view();
+        let view = pool.staged_view();
         if view.is_closed() {
             return None;
         }
@@ -221,7 +221,7 @@ impl ConsensusChain for Chain {
         identifier: HashHeight,
     ) -> Option<Arc<dyn ConsensusMomentumStore>> {
         let pool = self.momentum_pool();
-        let view = pool.frontier_view();
+        let view = pool.staged_view();
         if view.is_closed() {
             return None;
         }
@@ -259,7 +259,7 @@ impl ConsensusChain for Chain {
     }
 
     fn frontier_identifier(&self) -> Option<HashHeight> {
-        let view = self.momentum_pool().frontier_view();
+        let view = self.momentum_pool().staged_view();
         (!view.is_closed()).then(|| view.frontier())
     }
 }

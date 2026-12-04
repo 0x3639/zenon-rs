@@ -249,8 +249,8 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
     /// (`vm.generateEmbeddedReceive`).
     ///
     /// **C2 3-way dispatch invariant:**
-    /// - `ExecError::Revert(_)` -> rolls back `FlatOverlay` to `saved_cp` and emits status-2
-    ///   `ContractReceive` + refund.
+    /// - `ExecError::Revert(_) | ExecError::RevertMsg(_)` -> rolls back `FlatOverlay` to
+    ///   `saved_cp` and emits status-2 `ContractReceive` + refund.
     /// - `ExecError::VmRunPanic(_)` and `ExecError::FatalStore(_)` -> abort immediately without
     ///   checkpoint reset or status-2 fabrication (caller discards the whole `FlatOverlay`).
     pub fn generate_embedded_receive(

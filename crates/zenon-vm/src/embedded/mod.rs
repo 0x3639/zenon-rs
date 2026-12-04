@@ -100,9 +100,9 @@ pub trait EmbeddedMethod: Send + Sync {
     /// `ContractReceive` block (`Method.ReceiveBlock`).
     ///
     /// Returns descendant `BlockTypeContractSend` blocks to emit; returning
-    /// `Err(ExecError::Revert(_))` rolls back `ctx` to `saved_cp` and refunds any sent tokens,
-    /// whereas `Err(ExecError::VmRunPanic(_))` / `Err(ExecError::FatalStore(_))` aborts without
-    /// producing a status-2 block.
+    /// `Err(ExecError::Revert(_) | ExecError::RevertMsg(_))` rolls back `ctx` to `saved_cp` and
+    /// refunds any sent tokens, whereas `Err(ExecError::VmRunPanic(_))` /
+    /// `Err(ExecError::FatalStore(_))` aborts without producing a status-2 block.
     fn receive_block(
         &self,
         ctx: &mut EmbeddedVmCtx<'_>,

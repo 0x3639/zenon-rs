@@ -24,7 +24,7 @@ pub mod write_once;
 pub use batch_committer::{
     chain_cache_rb_key, entry_by_height_key, height_by_hash_key, parse_entry_by_height_key,
     read_frontier_from_snapshot, FinalityWatermark, FlushPolicy, FrontierView, MomentumCommitInput,
-    StagedBatchView, StoreConfig, VersionedStore, CHAIN_CACHE_ROLLBACK_WINDOW,
+    PinnedStagedView, StagedBatchView, StoreConfig, VersionedStore, CHAIN_CACHE_ROLLBACK_WINDOW,
     DEFAULT_FLUSH_MAX_AGE, DEFAULT_FLUSH_MAX_COUNT, DEFAULT_FLUSH_MAX_STAGED_BYTES,
     DEFAULT_REDB_CACHE_BYTES, ENTRY_BY_HEIGHT_PREFIX, FRONTIER_IDENTIFIER_KEY,
     HEIGHT_BY_HASH_PREFIX,

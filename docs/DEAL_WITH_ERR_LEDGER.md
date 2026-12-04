@@ -11,7 +11,7 @@
 | Domain / Tracked Tree | Go `DealWithErr` Sites | Rust v1 `deal_with_err` Sites | Notes |
 |---|---:|---:|---|
 | `vm/` (`zenon-vm` + `zenon-abi`) | **221** **[0 remaining as of Phase 4]** | **255** (`197` `zenon-vm` + `58` `zenon-abi`) **[0 remaining as of Phase 4]** | Includes `34` ABI field-unpack expansion sites in `zenon-abi/src/definition/*` + `1` module-split duplicate (`plasma.rs:29`); `bridge.go:2357/2382` & `liquidity.go:1476/1505` deduplicated in Rust; `liquidity.go:835` split into `:1008,:1014`; all `255` sites (+ `2` Phase 1b interim `iter_prefix` sites) eliminated and `zenon-common::errors::deal_with_err` deleted in Phase 4 (see §5.4) |
-| `chain/` (`zenon-chain` + `zenon-genesis`) | **29** | **26** (`14` `zenon-chain` **[0 remaining as of Phase 2b]** + `12` `zenon-genesis` **[14 remaining for Phase 5]**) | `mailbox.rs` serialize is infallible (`-2`); `account_pool.rs` const LRU (`-1`); `embedded_genesis.rs` uses `.expect()` (`-1`); `genesis/account_block.rs:47` adds `1` expansion site; all `14` `zenon-chain` sites eliminated in Phase 2b (see §5.2); only `crates/zenon-genesis/src/{account_block.rs:12, momentum.rs:2}` remain for Phase 5 |
+| `chain/` (`zenon-chain` + `zenon-genesis`) | **29** **[0 remaining as of Phase 5]** | **26** (`14` `zenon-chain` **[0 remaining as of Phase 2b]** + `12` `zenon-genesis` **[0 remaining as of Phase 5]**) | `mailbox.rs` serialize is infallible (`-2`); `account_pool.rs` const LRU (`-1`); `embedded_genesis.rs` uses `.expect()` (`-1`); `genesis/account_block.rs:47` adds `1` expansion site; all `14` `zenon-chain` sites eliminated in Phase 2b (see §5.2) and all `14` `zenon-genesis` sites eliminated in Phase 5 (see §5.5) — **`0` `deal_with_err` sites remaining workspace-wide (100% COMPLETE!)** |
 | `consensus/` (`zenon-consensus`) | **2** **[0 remaining as of Phase 3]** | **0** | v1 `chain_ticker.rs:125-127,139-141` `.expect()` panics replaced by typed `Result<bool, ConsensusError>` in Phase 3 (see §5.3) |
 | `verifier/` (`zenon-vm::verifier`) | **0** | **0** | Clean `Result` propagation already |
 | **Core Tracked Subtotal (`vm` + `chain` + `consensus` + `verifier`)** | **`252`** | **`281`** | **100% enumerated in Sections 3 & 5** |
@@ -29,6 +29,14 @@ pub enum ExecError {
     /// Expected deterministic contract/validation rejection (status = 2, refund/revert per Go).
     /// May populate `rejected_candidates` / peer quarantine when appropriate.
     Revert(VmError),
+
+    /// Expected deterministic non-sentinel contract/validation rejection preserving exact Go
+    /// `errors.New(...)` / raw parse error identity (e.g., Bridge `"network type not supported"`,
+    /// `"data len is not 32"`, base64 decode failure; Liquidity `SetTokenTuple` bad ZTS parse;
+    /// Pillar reward distribution sentinel strings). Treated identically to `Revert(_)` by
+    /// `is_revert()` and `Vm::generate_embedded_receive` (rolls back `FlatOverlay` to `saved_cp`
+    /// and emits status-2 `ContractReceive` / refund; added in Phase 4 Iter 2).
+    RevertMsg(String),
 
     /// Deterministic VM execution abort (Go `common.DealWithErr` caught by `Supervisor` on
     /// non-I/O errors: ABI/proto/RLP decode failure, `StoreError::NotFound` on mandatory state,
@@ -447,4 +455,8 @@ In Phase 4, `zenon-common::errors::deal_with_err` was deleted completely and eve
   - `StoreError::Io | Corrupt` / `KvError::Io | Corrupt` ONLY -> `ExecError::FatalStore` (never status-2 `Revert`, never peer-triggerable).
   - Pure ABI/proto/RLP/key decode errors, `NotFound`/`Closed` on mandatory state, `SubBalance` underflow (`vm_context/balance.rs`), unexpected numeric overflow, and `ChainTicker` overflow -> `ExecError::VmRunPanic` (whole `FlatOverlay` discarded; never status-2 `Revert`, never `FatalStore`).
   - All `7` retained `Supervisor` `catch_unwind(AssertUnwindSafe(...))` defense-in-depth boundaries (§2.2: `verify_block_in_momentum`, `apply_momentum`, `generate_from_template`, `generate_auto_receive`, `generate_momentum`, `generate_genesis_momentum_with_patches`, `apply_block_with_status`) are verified in `supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` and mutation-tested individually in `scripts/mutations/p4.json`.
-- **Workspace audit:** `0` code occurrences of `deal_with_err` across all 10 migrated crates (`L0..L6`). Only `14` legacy sites remain in unmigrated `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2), scheduled for elimination in **Phase 5**.
+- **Workspace audit:** `0` code occurrences of `deal_with_err` across all 10 migrated crates (`L0..L6`). Only `14` legacy sites remained in unmigrated `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2), eliminated in **Phase 5** (§5.5).
+
+### 5.5 Phase 5 Eliminated `zenon-genesis` Sites (`14 -> 0` — **100% COMPLETE WORKSPACE-WIDE!**)
+
+In Phase 5, all remaining **`14`** legacy `deal_with_err` sites in `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2; Section 3 rows `#16`–`#27` + Section 5 row `#2`) were eliminated when `zenon-genesis` migrated onto `GenesisVmCtx`, `FlatOverlay`, `stream_patch_hash`, and fallible `Supervisor::generate_genesis_momentum_with_patches`. Verified `grep -rn "deal_with_err" crates/` returns **`0` code occurrences across all 16 workspace crates** — **`docs/DEAL_WITH_ERR_LEDGER.md` elimination is 100% COMPLETE!**

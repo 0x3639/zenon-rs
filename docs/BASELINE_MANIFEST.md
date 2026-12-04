@@ -454,3 +454,26 @@ Executed over **`31.43M–31.60M` live write-once keys** sampling uniformly at r
 | **P1c Final `WriteOnceStore` (`14`-bit, `MAX_RUNS=12`, `tiered12`, 60k incl. 6 compacts)** | **Implemented (FINAL)** | **`35,107.6`** (`34.9k..35.4k`) | **`22.5k / 79.4k`** | **`2.34x`** | **`6.53x / 7.20x`** | **`92.02 MiB`** | **`228.1 MiB`** | **PASS (`10.31x` vs `full_redb`)** |
 
 *(\*P1b `CurRSS` was measured in a multi-scale process containing preloader arena carryover; P1c `177.6–228.1 MiB` values are clean N25 fresh-process isolated measurements. Even while starting at the hard `MAX_RUNS = 12` ceiling AND paying `2.50M` compacted entries across 6 live universal compactions inside the `60,000`-momentum window, P1c Final beats Iter-1 [`35,107.6` vs `34,212.5 mom/s`], exceeds the `15,000 mom/s` floor by **`2.34x`**, and hits **`79.4k mom/s`** on tip-era blocks — **`1.59x` above the `50,000 mom/s` stretch target**!)*
+
+---
+
+## 7. Phase 5 B8 Headless Replay Checkpoint Results (`L0–L6.5`)
+
+Executed on the reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM**) via [`crates/zenon-genesis/examples/headless_replay.rs`](../crates/zenon-genesis/examples/headless_replay.rs) (`--release`, `RedbEngine`, locked `StoreConfig::default()`, 3-run median wall-clock **strictly including `consensus.stop()` + `chain.stop()` `fdatasync`**) over both frozen `ZNNA0001` archives in `test/.scratch/v1-baseline/`.
+
+> [!IMPORTANT]
+> **Phase 5 Consensus Parity Gate: 100.000% PASS (`0 / 0` `Momentum.Hash` / `Momentum.ChangesHash` diffs across ALL `30,999` post-genesis momentums and `26,297` account blocks!)**
+> - **`alphanet_archive.bin` (`2..=30,000`):** `0` hash diffs, `0` `ChangesHash` diffs, exact tip hash `c38cb76d72335bfeb88efc838fb753bb0b4a1327b3a7aefca4654e52361317e5`.
+> - **`dense_stress_archive.bin` (`2..=1,001`):** `0` hash diffs, `0` `ChangesHash` diffs, exact tip hash `aed06d33ecda1589dfb8c411e0fdcb9c24a70fa2a72381a179a27fad33c46e31`.
+> - **Profiling Win:** B8 caught and eliminated 4 real integration bottlenecks before Phase 6 (`MomentumPool` per-momentum `store.drain()`, `put_consensus_batch` per-call `fdatasync`, `HeightLog` repeated CRC-32C `pread`s on frontier heights via `HotStateCache`, and `DelegationIndex` `H - 1` tick-boundary `HistoricalView` fallback + `DELEGATION_DETAIL_CACHE_CAP = 2016` + O(frontier - target) backward unwind), lifting Tier 2a from `327.7` -> **`12,313.8 mom/s`** (**30.8x Go / 16.9x v1**) and Tier 2b from `39.0` -> **`2,194.1 mom/s`** (**8.7x Go / 3.1x v1**).
+
+| Benchmark (`--release`, 3-run median incl. `stop_flush`) | Parity (`Hash` / `ChangesHash` diffs) | Go `175f3056` | Rust v1 `b2ffbd0` | **v2 `--threads 1`** | **v2 `--threads 18` (Median)** | Speedup vs Go / v1 | Phase 8 Floor |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Tier 2a Alphanet (`2..=30,000`, 29,999m / 16,278b)** | **0 / 0** | `400.4 mom/s` (`74.93s`) | `728.7 mom/s` (`41.17s`) | `8,421.2 mom/s` (`3.562s`) | **`12,313.8 mom/s`** (`2.436s`, `81.2 µs/m`, `stop_flush` `64.5 ms`) | **`30.8x` / `16.9x`** | `>= 15,000` |
+| — Seg 1 (`2..=10,001`, 10,000m / 28b) | **0 / 0** | `1,702.4 mom/s` | `3,105.9 mom/s` | `14,101.4 mom/s` | **`26,535.7 mom/s`** (`37.7 µs/m`, `0.377s`) | **`15.6x` / `8.5x`** | `>= 30,000` |
+| — Seg 2 (`10,002..=30,000`, 19,999m / 16,250b) | **0 / 0** | `289.6 mom/s` | `527.0 mom/s` | `7,009.4 mom/s` | **`9,721.2 mom/s`** (`102.9 µs/m`, `2.057s`) | **`33.6x` / `18.4x`** | `>= 10,000` |
+| **Tier 2b Dense (`2..=1,001`, 1,000m / 10,019b)** | **0 / 0** | `250.9 mom/s` (`3.99s`) | `712.6 mom/s` (`1.40s`) | `1,651.3 mom/s` (`0.606s`) | **`2,194.1 mom/s`** (`0.456s`, `455.8 µs/m`, **`21,982 blk/s`**, `stop_flush` `47.4 ms`) | **`8.7x` / `3.1x`** | `>= 8,000` |
+
+- **Raw 3-run timings (`--threads 18`):** `tier2a_alpha`: `2.432s / 2.436s / 2.438s` (`<0.25%` spread); `tier2b_dense`: `0.488s / 0.453s / 0.456s`.
+- **Stage-2 pipelining gain:** `+46.2%` overall on Tier 2a (`+88.2%` on Seg 1), `+32.9%` on Tier 2b.
+- **Phase 6/8 Performance Path:** Tier 2a is already within `18%` of the Phase 8 `15,000 mom/s` floor (Seg 2 within `2.8%` of `10,000 mom/s`); Phase 6 (`zenon-protocol` IBD fast-path bypassing `AccountPool` + Stage-4 allocation/verify trimming) targets closing the remaining gap to the Phase 8 Tier 2a (`>= 15,000 mom/s`) and Tier 2b (`>= 8,000 mom/s`) release gates.

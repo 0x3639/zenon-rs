@@ -13,7 +13,7 @@ use zenon_common::lru::LruMap;
 use zenon_common::storage::{KvError, KvIter as StorageKvIter};
 use zenon_common::sync::Mutex;
 
-use crate::batch_committer::{parse_entry_by_height_key, FrontierView};
+use crate::batch_committer::{parse_entry_by_height_key, FrontierView, PinnedStagedView};
 use crate::engine::{prefix_upper_bound, KvIter, TableId};
 use crate::error::StoreError;
 use crate::overlay::MergedKvIter;
@@ -292,11 +292,61 @@ impl RollbackCache {
     }
 }
 
+#[derive(Clone)]
+enum HistoricalBase {
+    Durable(Arc<FrontierView>),
+    Staged(Arc<PinnedStagedView>),
+}
+
+impl HistoricalBase {
+    #[inline]
+    fn durable_view(&self) -> &Arc<FrontierView> {
+        match self {
+            Self::Durable(fv) => fv,
+            Self::Staged(pv) => pv.base_view(),
+        }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.durable_view().is_closed()
+    }
+
+    #[inline]
+    fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            Self::Durable(fv) => fv.read_momentum(height),
+            Self::Staged(pv) => pv.read_momentum(height),
+        }
+    }
+
+    #[inline]
+    fn get_nom(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            Self::Durable(fv) => fv.get(TableId::NomState, key),
+            Self::Staged(pv) => pv.get(TableId::NomState, key),
+        }
+    }
+
+    #[inline]
+    fn range_nom_up_to(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max_height: u64,
+    ) -> Result<KvIter, StoreError> {
+        match self {
+            Self::Durable(fv) => fv.range_nom_up_to(start, end, max_height),
+            Self::Staged(pv) => pv.range_nom_up_to(start, end, max_height),
+        }
+    }
+}
+
 /// Lock-free reconstructed read view of `NomState` at an ancestor height `target_height`.
 #[derive(Clone)]
 pub struct HistoricalView {
     target_height: u64,
-    base_frontier: Arc<FrontierView>,
+    base: HistoricalBase,
     folded_delta: Arc<DeltaMap>,
 }
 
@@ -306,13 +356,14 @@ impl HistoricalView {
     pub fn empty(base_frontier: Arc<FrontierView>) -> Self {
         Self {
             target_height: 0,
-            base_frontier,
+            base: HistoricalBase::Durable(base_frontier),
             folded_delta: Arc::new(DeltaMap::new()),
         }
     }
 
     /// Constructs a [`HistoricalView`] directly from an already-folded delta map (used by
-    /// `StagedBatchView` when reconstructing an ancestor height from in-RAM staged batches).
+    /// `StagedBatchView` / `PinnedStagedView` when reconstructing an ancestor height forward from
+    /// `base_frontier`).
     #[must_use]
     pub fn from_folded(
         base_frontier: Arc<FrontierView>,
@@ -321,7 +372,23 @@ impl HistoricalView {
     ) -> Self {
         Self {
             target_height,
-            base_frontier,
+            base: HistoricalBase::Durable(base_frontier),
+            folded_delta,
+        }
+    }
+
+    /// Constructs a [`HistoricalView`] by unwinding inverse rollback deltas backwards from an
+    /// immutable [`PinnedStagedView`] (`O(frontier - target)` when `target` is close to the staged
+    /// tip, e.g. `H - 1` tick boundaries).
+    #[must_use]
+    pub(crate) fn from_staged_unwound(
+        base_staged: Arc<PinnedStagedView>,
+        target_height: u64,
+        folded_delta: Arc<DeltaMap>,
+    ) -> Self {
+        Self {
+            target_height,
+            base: HistoricalBase::Staged(base_staged),
             folded_delta,
         }
     }
@@ -357,7 +424,7 @@ impl HistoricalView {
         if target_height == frontier_height {
             return Ok(Self {
                 target_height,
-                base_frontier,
+                base: HistoricalBase::Durable(base_frontier),
                 folded_delta: Arc::new(DeltaMap::new()),
             });
         }
@@ -377,7 +444,7 @@ impl HistoricalView {
             if cached_frontier == frontier_height {
                 return Ok(Self {
                     target_height,
-                    base_frontier,
+                    base: HistoricalBase::Durable(base_frontier),
                     folded_delta: cached_delta,
                 });
             }
@@ -407,7 +474,7 @@ impl HistoricalView {
 
         Ok(Self {
             target_height,
-            base_frontier,
+            base: HistoricalBase::Durable(base_frontier),
             folded_delta: folded_arc,
         })
     }
@@ -423,16 +490,16 @@ impl HistoricalView {
     #[inline]
     #[must_use]
     pub fn base_frontier(&self) -> &Arc<FrontierView> {
-        &self.base_frontier
+        self.base.durable_view()
     }
 
     /// Looks up `key` in `table` at `self.target_height`.
     pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        if self.base_frontier.is_closed() {
+        if self.base.is_closed() {
             return Err(StoreError::Closed);
         }
         if table != TableId::NomState {
-            return self.base_frontier.get(table, key);
+            return self.base.durable_view().get(table, key);
         }
         if self.target_height == 0 {
             return Ok(None);
@@ -444,25 +511,25 @@ impl HistoricalView {
             if let Some(opt_v) = self.folded_delta.get(key) {
                 return Ok(opt_v.clone());
             }
-            return self.base_frontier.read_momentum(h);
+            return self.base.read_momentum(h);
         }
         if let Some(opt_v) = self.folded_delta.get(key) {
             return Ok(opt_v.clone());
         }
-        self.base_frontier.get(TableId::NomState, key)
+        self.base.get_nom(key)
     }
 
     /// Returns a bidirectional iterator over `[start, end)` at `self.target_height`
     /// (`end.is_empty()` = unbounded).
     pub fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
-        if self.base_frontier.is_closed() {
+        if self.base.is_closed() {
             return Err(StoreError::Closed);
         }
         if !end.is_empty() && start >= end {
             return Ok(Box::new(std::iter::empty()));
         }
         if table != TableId::NomState {
-            return self.base_frontier.range(table, start, end);
+            return self.base.durable_view().range(table, start, end);
         }
         if self.target_height == 0 {
             return Ok(Box::new(std::iter::empty()));
@@ -480,9 +547,7 @@ impl HistoricalView {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let base_iter = self
-            .base_frontier
-            .range_nom_up_to(start, end, self.target_height)?;
+        let base_iter = self.base.range_nom_up_to(start, end, self.target_height)?;
         Ok(Box::new(MergedKvIter::new(local, base_iter)))
     }
 

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use zenon_common::atomic_view::AtomicView;
 use zenon_common::storage::{KvError, KvIter as StorageKvIter};
+use zenon_common::sync::RwLock;
 use zenon_common::types::{deserialize_hash_height, Hash, HashHeight};
 
 use crate::engine::{
@@ -28,7 +29,7 @@ use crate::engine::{
 };
 use crate::error::StoreError;
 use crate::height_log::{HeightLog, HeightLogConfig, HeightRecordRef};
-use crate::historical::{DeltaMap, HistoricalView, RollbackCache};
+use crate::historical::{apply_patch_without_override, DeltaMap, HistoricalView, RollbackCache};
 use crate::hot_cache::{CacheLookup, HotStateCache, DEFAULT_HOT_CACHE_BYTES};
 use crate::overlay::{decode_cache_value, encode_cache_value, MergedKvIter, PeekBothEnds};
 use crate::patch::Patch;
@@ -567,19 +568,35 @@ impl FrontierView {
         &self.hot_cache
     }
 
-    /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier.height`) directly
-    /// via epoch-checked lock-free `HeightLog` `pread` (returns `Err(StoreError::Closed)` if
-    /// closed or `Err(StoreError::StaleSnapshot)` if a reorg occurred after this view was pinned).
+    /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier.height`), checking
+    /// `reorg_epoch` + C1-coherent [`HotStateCache`] BEFORE falling through to lock-free
+    /// `HeightLog` `pread` (returns `Err(StoreError::Closed)` if closed or
+    /// `Err(StoreError::StaleSnapshot)` if a reorg occurred after this view was pinned).
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_open()?;
         if height == 0 || height > self.frontier.height {
             return Ok(None);
         }
+        // B3: Reject stale pre-reorg views BEFORE probing HotStateCache so a concurrent
+        // `HeightLog::pop_above` is observed immediately even before `apply_rollback` finishes.
+        if self.height_log.reorg_epoch() != self.reorg_epoch {
+            return Err(StoreError::StaleSnapshot);
+        }
+        let key = entry_by_height_key(height);
+        if let CacheLookup::Hit(Some(arc)) = self.hot_cache.get_for_tx(self.commit_tx_id, &key) {
+            return Ok(Some(arc.to_vec()));
+        }
         match self
             .height_log
             .read_momentum_at_epoch(height, Some(self.reorg_epoch))
         {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) => {
+                // C1 Rule 4: populate HotStateCache on cold miss ONLY if shard.committed_tx_id == self.commit_tx_id.
+                let _ = self
+                    .hot_cache
+                    .try_prefetch_fill(self.commit_tx_id, &key, Some(&bytes));
+                Ok(Some(bytes))
+            }
             Err(StoreError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
@@ -856,30 +873,76 @@ impl MomentumCommitInput {
     }
 }
 
+/// Per-key versioned mutation log inside [`StagedBatch`] so any [`PinnedStagedView`] captured at
+/// `staging_seq = S` observes ONLY mutations with `seq <= S` (strictly immutable snapshot pinning).
+#[derive(Default)]
+struct VersionedEntries {
+    versions: Vec<(u64, Option<Vec<u8>>)>,
+}
+
+impl VersionedEntries {
+    #[inline]
+    fn push(&mut self, seq: u64, val: Option<Vec<u8>>) {
+        if let Some(last) = self.versions.last_mut() {
+            if last.0 == seq {
+                last.1 = val;
+                return;
+            }
+            debug_assert!(last.0 < seq);
+        }
+        self.versions.push((seq, val));
+    }
+
+    #[inline]
+    fn latest(&self) -> Option<&Option<Vec<u8>>> {
+        self.versions.last().map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn at_seq(&self, seq: u64) -> Option<&Option<Vec<u8>>> {
+        // Fast path (tip view): check latest entry first in O(1).
+        let last = self.versions.last()?;
+        if last.0 <= seq {
+            return Some(&last.1);
+        }
+        // Historical pinned view from earlier in the same batch: find largest index with `s <= seq`.
+        let pos = self.versions.partition_point(|(s, _)| *s <= seq);
+        pos.checked_sub(1).map(|idx| &self.versions[idx].1)
+    }
+}
+
 struct StagedHeightRecord {
     height: u64,
-    momentum_proto: Vec<u8>,
+    momentum_proto: Arc<[u8]>,
     nom_patch_dump: Vec<u8>,
     nom_rb_dump: Vec<u8>,
 }
 
 #[derive(Default)]
 struct StagedBatch {
+    seq: u64,
     records: Vec<StagedHeightRecord>,
-    nom_state: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    momentums: BTreeMap<u64, Vec<u8>>,
-    chain_cache: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    chain_cache_rb: BTreeMap<u64, Option<Vec<u8>>>,
-    consensus: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    meta: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    nom_state: BTreeMap<Vec<u8>, VersionedEntries>,
+    momentums: BTreeMap<u64, Arc<[u8]>>,
+    chain_cache: BTreeMap<Vec<u8>, VersionedEntries>,
+    chain_cache_rb: BTreeMap<u64, VersionedEntries>,
+    consensus: BTreeMap<Vec<u8>, VersionedEntries>,
+    meta: BTreeMap<Vec<u8>, VersionedEntries>,
     staged_bytes: usize,
     first_staged_at: Option<Instant>,
 }
 
 impl StagedBatch {
+    /// Returns `true` if ANY table or height record has pending uncommitted writes in this batch
+    /// (including `TableId::Consensus`-only batches with `records.is_empty()`).
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.records.is_empty()
+    fn has_pending_writes(&self) -> bool {
+        !self.records.is_empty()
+            || !self.nom_state.is_empty()
+            || !self.chain_cache.is_empty()
+            || !self.chain_cache_rb.is_empty()
+            || !self.consensus.is_empty()
+            || !self.meta.is_empty()
     }
 
     #[inline]
@@ -891,7 +954,28 @@ impl StagedBatch {
         self.first_staged_at.map_or(Duration::ZERO, |t| t.elapsed())
     }
 
-    fn table_map(&self, table: TableId) -> Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    #[inline]
+    fn record_at(&self, height: u64, max_records: usize) -> Option<&StagedHeightRecord> {
+        let recs = &self.records[..max_records.min(self.records.len())];
+        let first = recs.first()?;
+        let idx = usize::try_from(height.checked_sub(first.height)?).ok()?;
+        let rec = recs.get(idx)?;
+        debug_assert_eq!(rec.height, height);
+        Some(rec)
+    }
+
+    #[inline]
+    fn momentum_at(&self, height: u64, max_records: usize, max_height: u64) -> Option<Vec<u8>> {
+        if height == 0 || height > max_height {
+            return None;
+        }
+        if let Some(rec) = self.record_at(height, max_records) {
+            return Some(rec.momentum_proto.to_vec());
+        }
+        self.momentums.get(&height).map(|b| b.to_vec())
+    }
+
+    fn table_map(&self, table: TableId) -> Option<&BTreeMap<Vec<u8>, VersionedEntries>> {
         match table {
             TableId::NomState => Some(&self.nom_state),
             TableId::NomMeta => Some(&self.meta),
@@ -901,13 +985,15 @@ impl StagedBatch {
         }
     }
 
-    fn collect_range(
+    fn collect_range_at(
         &self,
         table: TableId,
         start: &[u8],
         end: &[u8],
+        max_seq: u64,
+        max_height: u64,
     ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        if !end.is_empty() && start >= end {
+        if max_seq == 0 || (!end.is_empty() && start >= end) {
             return Vec::new();
         }
         let start_b = Bound::Included(start);
@@ -919,7 +1005,10 @@ impl StagedBatch {
         match table {
             TableId::ChainCacheRb => {
                 let mut out = Vec::new();
-                for (&h, opt_v) in &self.chain_cache_rb {
+                for (&h, versions) in &self.chain_cache_rb {
+                    let Some(opt_v) = versions.at_seq(max_seq) else {
+                        continue;
+                    };
                     let k = chain_cache_rb_key(h);
                     if k.as_slice() >= start && (end.is_empty() || k.as_slice() < end) {
                         out.push((k.to_vec(), opt_v.clone()));
@@ -928,16 +1017,19 @@ impl StagedBatch {
                 out
             }
             TableId::NomState => {
-                // Merge staged non-[0x02] NomState keys + any staged [0x02]||h momentums in range.
+                // Merge staged non-[0x02] NomState keys (<= max_seq) + staged [0x02]||h (<= max_height).
                 let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
                     .nom_state
                     .range::<[u8], _>((start_b, end_b))
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
                     .collect();
                 for (&h, mom) in &self.momentums {
+                    if h > max_height {
+                        break;
+                    }
                     let k = entry_by_height_key(h);
                     if k.as_slice() >= start && (end.is_empty() || k.as_slice() < end) {
-                        merged.insert(k.to_vec(), Some(mom.clone()));
+                        merged.insert(k.to_vec(), Some(mom.to_vec()));
                     }
                 }
                 merged.into_iter().collect()
@@ -946,7 +1038,7 @@ impl StagedBatch {
                 .table_map(table)
                 .map(|m| {
                     m.range::<[u8], _>((start_b, end_b))
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .filter_map(|(k, v)| v.at_seq(max_seq).map(|opt| (k.clone(), opt.clone())))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -955,61 +1047,166 @@ impl StagedBatch {
 }
 
 // ---------------------------------------------------------------------------
-// StagedBatchView<'a>: Complete Stage-4 read view across B_staging -> B_frozen -> FrontierView
+// PinnedStagedView & StagedBatchView<'a>: Immutable Stage-4/Lock-Free Views
 // ---------------------------------------------------------------------------
 
-/// Stage-4 read view observing **`B_staging -> B_frozen -> HotStateCache[base_tx_id] -> base StateSnapshot + HeightLog`**
-/// across ALL tables (`NomState`, `NomMeta`, `ChainCache`, `ChainCacheRb`, `Consensus`).
-pub struct StagedBatchView<'a> {
+/// Owned, `'static + Send + Sync`, strictly immutable point-in-time read view across
+/// **`B_staging(<= staging_seq) -> B_frozen -> HotStateCache[base_tx_id] -> base StateSnapshot + HeightLog`**
+/// for ALL five tables (`NomState`, `NomMeta`, `ChainCache`, `ChainCacheRb`, `Consensus`).
+///
+/// Capturing a [`PinnedStagedView`] via [`VersionedStore::pinned_staged_view`] or lock-free
+/// [`AtomicView<PinnedStagedView>`] takes O(1) time (zero staging-map clones). Subsequent
+/// `stage_momentum` / `put_consensus_batch` writes increment `staging.seq` and are strictly
+/// invisible to any earlier [`PinnedStagedView`], preserving Go's immutable `MomentumStore`
+/// snapshot contract (`store_pin_test`) while eliminating per-momentum Stage-5 drains.
+pub struct PinnedStagedView {
     staged_frontier: HashHeight,
-    staging: &'a StagedBatch,
-    frozen: Option<&'a StagedBatch>,
-    base_view: &'a Arc<FrontierView>,
+    staging_seq: u64,
+    staging_records: usize,
+    staging: Option<Arc<RwLock<StagedBatch>>>,
+    frozen: Option<Arc<RwLock<StagedBatch>>>,
+    base_view: Arc<FrontierView>,
 }
 
-impl<'a> StagedBatchView<'a> {
-    /// Returns the latest staged frontier [`HashHeight`] (including uncommitted `B_staging`).
+impl PinnedStagedView {
+    fn from_durable(base_view: Arc<FrontierView>) -> Self {
+        let staged_frontier = base_view.frontier();
+        Self {
+            staged_frontier,
+            staging_seq: 0,
+            staging_records: 0,
+            staging: None,
+            frozen: None,
+            base_view,
+        }
+    }
+
+    /// Returns the exact staged frontier [`HashHeight`] pinned by this view.
     #[inline]
     #[must_use]
     pub const fn frontier(&self) -> HashHeight {
         self.staged_frontier
     }
 
-    /// Returns the durable base [`FrontierView`].
+    /// Returns `true` if the backing [`VersionedStore`] or [`HeightLog`] has been closed (B2).
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.base_view.is_closed()
+    }
+
+    #[inline]
+    fn check_open(&self) -> Result<(), StoreError> {
+        self.base_view.check_open()
+    }
+
+    /// Returns the durable base [`FrontierView`] pinned beneath any staged/frozen batches.
     #[inline]
     #[must_use]
     pub fn base_view(&self) -> &Arc<FrontierView> {
-        self.base_view
+        &self.base_view
     }
 
-    /// Reads the serialized `MomentumProto` at `height` (`B_staging -> B_frozen -> HeightLog`).
+    /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier().height`) in O(1)
+    /// across `B_staging -> B_frozen -> HotStateCache -> HeightLog`.
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check_open()?;
         if height == 0 || height > self.staged_frontier.height {
             return Ok(None);
         }
-        if let Some(m) = self.staging.momentums.get(&height) {
-            return Ok(Some(m.clone()));
+        if self.staging_seq > 0 {
+            if let Some(ref s) = self.staging {
+                let guard = s.read();
+                if let Some(m) =
+                    guard.momentum_at(height, self.staging_records, self.staged_frontier.height)
+                {
+                    return Ok(Some(m));
+                }
+            }
         }
-        if let Some(f) = self.frozen {
-            if let Some(m) = f.momentums.get(&height) {
-                return Ok(Some(m.clone()));
+        if let Some(ref f) = self.frozen {
+            let guard = f.read();
+            if let Some(m) =
+                guard.momentum_at(height, guard.records.len(), self.staged_frontier.height)
+            {
+                return Ok(Some(m));
             }
         }
         self.base_view.read_momentum(height)
     }
 
-    /// Looks up `key` in `table` following the exact Stage-4 precedence order.
+    /// Reads the forward `Patch` dump at `height` (`1..=self.frontier().height`) across
+    /// `B_staging -> B_frozen -> HeightLog`.
+    pub fn read_patch(&self, height: u64) -> Result<Option<Patch>, StoreError> {
+        self.check_open()?;
+        if height == 0 || height > self.staged_frontier.height {
+            return Ok(None);
+        }
+        if self.staging_records > 0 {
+            if let Some(ref s) = self.staging {
+                let guard = s.read();
+                if let Some(rec) = guard.record_at(height, self.staging_records) {
+                    return Ok(Some(Patch::from_dump(&rec.nom_patch_dump)?));
+                }
+            }
+        }
+        if let Some(ref f) = self.frozen {
+            let guard = f.read();
+            if let Some(rec) = guard.record_at(height, guard.records.len()) {
+                return Ok(Some(Patch::from_dump(&rec.nom_patch_dump)?));
+            }
+        }
+        self.base_view.read_patch(height)
+    }
+
+    /// Reads the inverse rollback `Patch` dump at `height` (`1..=self.frontier().height`) across
+    /// `B_staging -> B_frozen -> HeightLog`.
+    pub fn read_rollback(&self, height: u64) -> Result<Option<Patch>, StoreError> {
+        self.check_open()?;
+        if height == 0 || height > self.staged_frontier.height {
+            return Ok(None);
+        }
+        if self.staging_records > 0 {
+            if let Some(ref s) = self.staging {
+                let guard = s.read();
+                if let Some(rec) = guard.record_at(height, self.staging_records) {
+                    return Ok(Some(Patch::from_dump(&rec.nom_rb_dump)?));
+                }
+            }
+        }
+        if let Some(ref f) = self.frozen {
+            let guard = f.read();
+            if let Some(rec) = guard.record_at(height, guard.records.len()) {
+                return Ok(Some(Patch::from_dump(&rec.nom_rb_dump)?));
+            }
+        }
+        self.base_view.read_rollback(height)
+    }
+
+    /// Looks up `key` in `table` following the exact Stage-4 precedence order while strictly
+    /// ignoring any mutations with `seq > self.staging_seq`.
     pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check_open()?;
         match table {
             TableId::NomState => {
                 if let Some(h) = parse_entry_by_height_key(key) {
                     return self.read_momentum(h);
                 }
-                if let Some(opt) = self.staging.nom_state.get(key) {
-                    return Ok(opt.clone());
+                if self.staging_seq > 0 {
+                    if let Some(ref s) = self.staging {
+                        let guard = s.read();
+                        if let Some(opt) = guard
+                            .nom_state
+                            .get(key)
+                            .and_then(|v| v.at_seq(self.staging_seq))
+                        {
+                            return Ok(opt.clone());
+                        }
+                    }
                 }
-                if let Some(f) = self.frozen {
-                    if let Some(opt) = f.nom_state.get(key) {
+                if let Some(ref f) = self.frozen {
+                    let guard = f.read();
+                    if let Some(opt) = guard.nom_state.get(key).and_then(VersionedEntries::latest) {
                         return Ok(opt.clone());
                     }
                 }
@@ -1020,11 +1217,25 @@ impl<'a> StagedBatchView<'a> {
                     let mut arr = [0u8; 8];
                     arr.copy_from_slice(key);
                     let h = u64::from_be_bytes(arr);
-                    if let Some(opt) = self.staging.chain_cache_rb.get(&h) {
-                        return Ok(opt.clone());
+                    if self.staging_seq > 0 {
+                        if let Some(ref s) = self.staging {
+                            let guard = s.read();
+                            if let Some(opt) = guard
+                                .chain_cache_rb
+                                .get(&h)
+                                .and_then(|v| v.at_seq(self.staging_seq))
+                            {
+                                return Ok(opt.clone());
+                            }
+                        }
                     }
-                    if let Some(f) = self.frozen {
-                        if let Some(opt) = f.chain_cache_rb.get(&h) {
+                    if let Some(ref f) = self.frozen {
+                        let guard = f.read();
+                        if let Some(opt) = guard
+                            .chain_cache_rb
+                            .get(&h)
+                            .and_then(VersionedEntries::latest)
+                        {
                             return Ok(opt.clone());
                         }
                     }
@@ -1032,16 +1243,26 @@ impl<'a> StagedBatchView<'a> {
                 self.base_view.get(TableId::ChainCacheRb, key)
             }
             TableId::ChainCache | TableId::Consensus | TableId::NomMeta => {
-                if let Some(m) = self.staging.table_map(table) {
-                    if let Some(opt) = m.get(key) {
-                        return Ok(opt.clone());
-                    }
-                }
-                if let Some(f) = self.frozen {
-                    if let Some(m) = f.table_map(table) {
-                        if let Some(opt) = m.get(key) {
+                if self.staging_seq > 0 {
+                    if let Some(ref s) = self.staging {
+                        let guard = s.read();
+                        if let Some(opt) = guard
+                            .table_map(table)
+                            .and_then(|m| m.get(key))
+                            .and_then(|v| v.at_seq(self.staging_seq))
+                        {
                             return Ok(opt.clone());
                         }
+                    }
+                }
+                if let Some(ref f) = self.frozen {
+                    let guard = f.read();
+                    if let Some(opt) = guard
+                        .table_map(table)
+                        .and_then(|m| m.get(key))
+                        .and_then(VersionedEntries::latest)
+                    {
+                        return Ok(opt.clone());
                     }
                 }
                 self.base_view.get(table, key)
@@ -1050,25 +1271,59 @@ impl<'a> StagedBatchView<'a> {
     }
 
     /// Returns a bidirectional iterator over `[start, end)` in `table` across
-    /// `B_staging -> B_frozen -> base_view`.
+    /// `B_staging(<= staging_seq) -> B_frozen -> base_view`.
     pub fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+        self.check_open()?;
         let base_iter = self.base_view.range(table, start, end)?;
-        let after_frozen: KvIter = match self.frozen {
+        let mut has_overlay = false;
+        let after_frozen: KvIter = match &self.frozen {
             Some(f) => {
-                let entries = f.collect_range(table, start, end);
+                let entries = f.read().collect_range_at(
+                    table,
+                    start,
+                    end,
+                    u64::MAX,
+                    self.staged_frontier.height,
+                );
                 if entries.is_empty() {
                     base_iter
                 } else {
+                    has_overlay = true;
                     Box::new(MergedKvIter::new(entries, base_iter))
                 }
             }
             None => base_iter,
         };
-        let staging_entries = self.staging.collect_range(table, start, end);
-        if staging_entries.is_empty() {
-            Ok(after_frozen)
+        let merged: KvIter = if self.staging_seq > 0 {
+            match &self.staging {
+                Some(s) => {
+                    let staging_entries = s.read().collect_range_at(
+                        table,
+                        start,
+                        end,
+                        self.staging_seq,
+                        self.staged_frontier.height,
+                    );
+                    if staging_entries.is_empty() {
+                        after_frozen
+                    } else {
+                        has_overlay = true;
+                        Box::new(MergedKvIter::new(staging_entries, after_frozen))
+                    }
+                }
+                None => after_frozen,
+            }
         } else {
-            Ok(Box::new(MergedKvIter::new(staging_entries, after_frozen)))
+            after_frozen
+        };
+        if has_overlay {
+            Ok(Box::new(RevocableKvIter::new(
+                merged,
+                Arc::clone(&self.base_view.closed),
+                Arc::clone(&self.base_view.height_log),
+            )))
+        } else {
+            Ok(merged)
         }
     }
 
@@ -1083,41 +1338,158 @@ impl<'a> StagedBatchView<'a> {
         Ok(Box::new(self.prefix_iter(table, prefix)?.rev()))
     }
 
-    /// Reconstructs `NomState` at any height `target_height <= self.staged_frontier.height`.
+    /// Clones a lightweight `Arc<Self>` pinning the exact same `(staged_frontier, staging_seq,
+    /// staging_records, staging, frozen, base_view)` snapshot (`O(1)`, zero data copies).
+    #[inline]
+    fn snapshot_arc(&self) -> Arc<Self> {
+        Arc::new(Self {
+            staged_frontier: self.staged_frontier,
+            staging_seq: self.staging_seq,
+            staging_records: self.staging_records,
+            staging: self.staging.as_ref().map(Arc::clone),
+            frozen: self.frozen.as_ref().map(Arc::clone),
+            base_view: Arc::clone(&self.base_view),
+        })
+    }
+
+    /// Internal helper returning a bidirectional `NomState` iterator merging `B_staging`,
+    /// `B_frozen`, and `base_view` with `[0x02]||h` momentums capped at `max_height`
+    /// (used by backward-unwound [`HistoricalView::range`]).
+    pub(crate) fn range_nom_up_to(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max_height: u64,
+    ) -> Result<KvIter, StoreError> {
+        self.check_open()?;
+        let capped = max_height.min(self.staged_frontier.height);
+        let base_iter = self.base_view.range_nom_up_to(start, end, capped)?;
+        let mut has_overlay = false;
+        let after_frozen: KvIter = match &self.frozen {
+            Some(f) => {
+                let entries =
+                    f.read()
+                        .collect_range_at(TableId::NomState, start, end, u64::MAX, capped);
+                if entries.is_empty() {
+                    base_iter
+                } else {
+                    has_overlay = true;
+                    Box::new(MergedKvIter::new(entries, base_iter))
+                }
+            }
+            None => base_iter,
+        };
+        let merged: KvIter = if self.staging_seq > 0 {
+            match &self.staging {
+                Some(s) => {
+                    let staging_entries = s.read().collect_range_at(
+                        TableId::NomState,
+                        start,
+                        end,
+                        self.staging_seq,
+                        capped,
+                    );
+                    if staging_entries.is_empty() {
+                        after_frozen
+                    } else {
+                        has_overlay = true;
+                        Box::new(MergedKvIter::new(staging_entries, after_frozen))
+                    }
+                }
+                None => after_frozen,
+            }
+        } else {
+            after_frozen
+        };
+        if has_overlay {
+            Ok(Box::new(RevocableKvIter::new(
+                merged,
+                Arc::clone(&self.base_view.closed),
+                Arc::clone(&self.base_view.height_log),
+            )))
+        } else {
+            Ok(merged)
+        }
+    }
+
+    /// Reconstructs `NomState` at any height `target_height <= self.frontier().height`.
     ///
-    /// Heights inside `B_frozen` or `B_staging` are folded purely in RAM with zero disk I/O;
-    /// heights `<= base_view.frontier().height` use lock-free [`HistoricalView::reconstruct`].
+    /// - Heights `<= base_view.frontier().height` use lock-free [`HistoricalView::reconstruct`].
+    /// - Heights inside `B_frozen`/`B_staging` choose the cheaper direction automatically in RAM:
+    ///   - When `frontier - target <= target - base_height` (e.g. `H - 1` tick boundaries), unwinds
+    ///     inverse `nom_rb_dump` patches backwards over `self` in **`O(frontier - target)`**!
+    ///   - Otherwise folds forward `nom_patch_dump` patches over `base_view` in **`O(target - base)`**.
     pub fn historical_view(
         &self,
         target_height: u64,
         rollback_cache: &RollbackCache,
     ) -> Result<HistoricalView, StoreError> {
-        if target_height > self.staged_frontier.height {
+        self.check_open()?;
+        let frontier_height = self.staged_frontier.height;
+        if target_height > frontier_height {
             return Err(StoreError::InvalidArgument(format!(
-                "requested staged historical height {target_height} exceeds staged frontier {}",
-                self.staged_frontier.height
+                "requested staged historical height {target_height} exceeds staged frontier {frontier_height}"
             )));
         }
         if target_height == 0 {
-            return Ok(HistoricalView::empty(Arc::clone(self.base_view)));
+            return Ok(HistoricalView::empty(Arc::clone(&self.base_view)));
         }
-        if target_height <= self.base_view.frontier().height {
+        let base_height = self.base_view.frontier().height;
+        if target_height <= base_height {
             return HistoricalView::reconstruct(
-                Arc::clone(self.base_view),
+                Arc::clone(&self.base_view),
                 target_height,
                 rollback_cache,
             );
         }
 
-        // Target height lies above base_view inside B_frozen and/or B_staging: fold forward patches
-        // `(base_height + 1)..=target_height` over `base_view` cleanly in RAM!
-        if self.base_view.is_closed() {
-            return Err(StoreError::Closed);
+        let backward_steps = frontier_height - target_height;
+        let forward_steps = target_height - base_height;
+
+        if backward_steps <= forward_steps {
+            // O(frontier - target) backward unwind using staged inverse rollback patches!
+            let mut delta = DeltaMap::new();
+            if backward_steps > 0 {
+                // First-write-wins in ascending height order `(target_height + 1)..=frontier_height`:
+                // the earliest height `h > target_height` touching key `k` holds `k`'s exact value
+                // immediately prior to `h` (i.e. at `target_height`).
+                let frozen_guard = self.frozen.as_ref().map(|f| f.read());
+                let staging_guard = if self.staging_records > 0 {
+                    self.staging.as_ref().map(|s| s.read())
+                } else {
+                    None
+                };
+                for h in (target_height + 1)..=frontier_height {
+                    let rb_dump = staging_guard
+                        .as_deref()
+                        .and_then(|g| g.record_at(h, self.staging_records))
+                        .or_else(|| {
+                            frozen_guard
+                                .as_deref()
+                                .and_then(|g| g.record_at(h, g.records.len()))
+                        })
+                        .map(|rec| rec.nom_rb_dump.as_slice())
+                        .ok_or_else(|| {
+                            StoreError::Corrupt(format!(
+                                "missing staged rollback record for height {h} (base={base_height}, frontier={frontier_height})"
+                            ))
+                        })?;
+                    let rb_patch = Patch::from_dump(rb_dump)?;
+                    apply_patch_without_override(&mut delta, &rb_patch);
+                }
+            }
+            return Ok(HistoricalView::from_staged_unwound(
+                self.snapshot_arc(),
+                target_height,
+                Arc::new(delta),
+            ));
         }
+
+        // O(target - base) forward fold of `(base_height + 1)..=target_height` over `base_view`.
         let mut delta = DeltaMap::new();
-        let batches = self.frozen.into_iter().chain(std::iter::once(self.staging));
-        for batch in batches {
-            for rec in &batch.records {
+        if let Some(ref f) = self.frozen {
+            let guard = f.read();
+            for rec in &guard.records {
                 if rec.height > target_height {
                     break;
                 }
@@ -1127,11 +1499,94 @@ impl<'a> StagedBatchView<'a> {
                 }
             }
         }
+        if self.staging_records > 0 {
+            if let Some(ref s) = self.staging {
+                let guard = s.read();
+                let limit = self.staging_records.min(guard.records.len());
+                for rec in &guard.records[..limit] {
+                    if rec.height > target_height {
+                        break;
+                    }
+                    let patch = Patch::from_dump(&rec.nom_patch_dump)?;
+                    for (k, opt_v) in patch.iter() {
+                        delta.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
+                    }
+                }
+            }
+        }
         Ok(HistoricalView::from_folded(
-            Arc::clone(self.base_view),
+            Arc::clone(&self.base_view),
             target_height,
             Arc::new(delta),
         ))
+    }
+}
+
+impl zenon_common::storage::KvRead for PinnedStagedView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        PinnedStagedView::get(self, TableId::NomState, key).map_err(KvError::from)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
+        let iter = PinnedStagedView::prefix_iter(self, TableId::NomState, prefix)?;
+        Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
+    }
+}
+
+/// Borrowed Stage-4 read view observing **`B_staging -> B_frozen -> HotStateCache[base_tx_id] -> base StateSnapshot + HeightLog`**
+/// across ALL tables (`NomState`, `NomMeta`, `ChainCache`, `ChainCacheRb`, `Consensus`).
+pub struct StagedBatchView<'a> {
+    pinned: &'a PinnedStagedView,
+}
+
+impl<'a> StagedBatchView<'a> {
+    /// Returns the latest staged frontier [`HashHeight`] (including uncommitted `B_staging`).
+    #[inline]
+    #[must_use]
+    pub const fn frontier(&self) -> HashHeight {
+        self.pinned.frontier()
+    }
+
+    /// Returns the durable base [`FrontierView`].
+    #[inline]
+    #[must_use]
+    pub fn base_view(&self) -> &Arc<FrontierView> {
+        self.pinned.base_view()
+    }
+
+    /// Reads the serialized `MomentumProto` at `height` (`B_staging -> B_frozen -> HotStateCache -> HeightLog`).
+    pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.pinned.read_momentum(height)
+    }
+
+    /// Looks up `key` in `table` following the exact Stage-4 precedence order.
+    pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.pinned.get(table, key)
+    }
+
+    /// Returns a bidirectional iterator over `[start, end)` in `table` across
+    /// `B_staging -> B_frozen -> base_view`.
+    pub fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+        self.pinned.range(table, start, end)
+    }
+
+    /// Returns a bidirectional iterator over all keys in `table` starting with `prefix`.
+    pub fn prefix_iter(&self, table: TableId, prefix: &[u8]) -> Result<KvIter, StoreError> {
+        self.pinned.prefix_iter(table, prefix)
+    }
+
+    /// Returns a descending-order iterator over all keys in `table` starting with `prefix`.
+    pub fn reverse_prefix_iter(&self, table: TableId, prefix: &[u8]) -> Result<KvIter, StoreError> {
+        self.pinned.reverse_prefix_iter(table, prefix)
+    }
+
+    /// Reconstructs `NomState` at any height `target_height <= self.staged_frontier.height`.
+    pub fn historical_view(
+        &self,
+        target_height: u64,
+        rollback_cache: &RollbackCache,
+    ) -> Result<HistoricalView, StoreError> {
+        self.pinned.historical_view(target_height, rollback_cache)
     }
 }
 
@@ -1140,7 +1595,7 @@ impl<'a> StagedBatchView<'a> {
 // ---------------------------------------------------------------------------
 
 struct FlushJob {
-    batch: Arc<StagedBatch>,
+    batch: Arc<RwLock<StagedBatch>>,
     new_frontier: HashHeight,
 }
 
@@ -1158,14 +1613,14 @@ fn run_stage5_flush_job(
     frontier_view: &Arc<AtomicView<FrontierView>>,
     closed: &Arc<AtomicBool>,
 ) -> Result<Arc<FrontierView>, StoreError> {
-    let batch = &job.batch;
+    let batch = job.batch.read();
 
     let refs: Vec<HeightRecordRef<'_>> = batch
         .records
         .iter()
         .map(|r| HeightRecordRef {
             height: r.height,
-            momentum: &r.momentum_proto,
+            momentum: r.momentum_proto.as_ref(),
             patch: &r.nom_patch_dump,
             rollback: &r.nom_rb_dump,
         })
@@ -1173,7 +1628,10 @@ fn run_stage5_flush_job(
 
     let mut wb = WriteBatch::new();
     let mut wo_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-    for (k, opt_v) in &batch.nom_state {
+    for (k, versions) in &batch.nom_state {
+        let Some(opt_v) = versions.latest() else {
+            continue;
+        };
         if is_write_once_key(k) {
             wo_entries.push((k.clone(), opt_v.clone()));
         } else {
@@ -1183,26 +1641,38 @@ fn run_stage5_flush_job(
             }
         }
     }
-    for (k, opt_v) in &batch.chain_cache {
+    for (k, versions) in &batch.chain_cache {
+        let Some(opt_v) = versions.latest() else {
+            continue;
+        };
         match opt_v {
             Some(v) => wb.put(TableId::ChainCache, k.clone(), encode_cache_value(v)),
             None => wb.delete(TableId::ChainCache, k.clone()),
         }
     }
-    for (&h, opt_dump) in &batch.chain_cache_rb {
+    for (&h, versions) in &batch.chain_cache_rb {
+        let Some(opt_dump) = versions.latest() else {
+            continue;
+        };
         let k = chain_cache_rb_key(h).to_vec();
         match opt_dump {
             Some(d) => wb.put(TableId::ChainCacheRb, k, d.clone()),
             None => wb.delete(TableId::ChainCacheRb, k),
         }
     }
-    for (k, opt_v) in &batch.consensus {
+    for (k, versions) in &batch.consensus {
+        let Some(opt_v) = versions.latest() else {
+            continue;
+        };
         match opt_v {
             Some(v) => wb.put(TableId::Consensus, k.clone(), v.clone()),
             None => wb.delete(TableId::Consensus, k.clone()),
         }
     }
-    for (k, opt_v) in &batch.meta {
+    for (k, versions) in &batch.meta {
+        let Some(opt_v) = versions.latest() else {
+            continue;
+        };
         match opt_v {
             Some(v) => wb.put(TableId::NomMeta, k.clone(), v.clone()),
             None => wb.delete(TableId::NomMeta, k.clone()),
@@ -1224,14 +1694,17 @@ fn run_stage5_flush_job(
         None
     };
 
-    // Step A2: Append all height records to HeightLog and fdatasync segments + heights.idx.
-    if let Err(e) = height_log.append_batch(&refs) {
-        if let Some(p) = prepared_wo {
-            // B2: NEVER unlink prepared `.dat` runs on error; open-time orphan cleanup handles
-            // uncommitted runs while monotonic `next_run_id` prevents any later clobber.
-            write_once.discard_uncommitted_after_commit_error(p);
+    // Step A2: Append all height records to HeightLog and fdatasync segments + heights.idx
+    // (skipped cleanly for consensus-only batches with `refs.is_empty()`).
+    if !refs.is_empty() {
+        if let Err(e) = height_log.append_batch(&refs) {
+            if let Some(p) = prepared_wo {
+                // B2: NEVER unlink prepared `.dat` runs on error; open-time orphan cleanup handles
+                // uncommitted runs while monotonic `next_run_id` prevents any later clobber.
+                write_once.discard_uncommitted_after_commit_error(p);
+            }
+            return Err(e);
         }
-        return Err(e);
     }
 
     // Step B: Single atomic WriteBatch across all 5 tables (Durability::Immediate fdatasync),
@@ -1252,18 +1725,25 @@ fn run_stage5_flush_job(
 
     // Step C: Activate committed WriteOnceStore snapshot immediately (infallible!) so
     // PreparedWriteOnceCommit::Drop can never unlink a committed run, then update HotStateCache
-    // (mutable keys only) and bump committed_tx_id = new_tx_id across ALL 256 shards!
+    // (mutable keys + `[0x02]||be_u64(h)` momentum protos) and bump committed_tx_id = new_tx_id
+    // across ALL 256 shards!
     let wo_snap = match prepared_wo {
         Some(p) => write_once.activate_committed(p),
         None => write_once.snapshot(),
     };
+    let mom_cache_keys: Vec<([u8; 9], &[u8])> = batch
+        .momentums
+        .iter()
+        .map(|(&h, bytes)| (entry_by_height_key(h), bytes.as_ref()))
+        .collect();
     hot_cache.apply_commit(
         new_tx_id,
         batch
             .nom_state
             .iter()
             .filter(|(k, _)| !is_write_once_key(k))
-            .map(|(k, v)| (k.as_slice(), v.as_deref())),
+            .filter_map(|(k, v)| v.latest().map(|opt| (k.as_slice(), opt.as_deref())))
+            .chain(mom_cache_keys.iter().map(|(k, v)| (k.as_slice(), Some(*v)))),
     );
 
     // Step D: Open FrontierView(new_tx_id) and publish via AtomicView::store BEFORE signalling Stage 4!
@@ -1296,14 +1776,16 @@ pub struct VersionedStore {
     rollback_cache: Arc<RollbackCache>,
     finality: Arc<FinalityWatermark>,
     frontier_view: Arc<AtomicView<FrontierView>>,
+    staged_frontier_view: Arc<AtomicView<PinnedStagedView>>,
     closed: Arc<AtomicBool>,
     policy: FlushPolicy,
 
     // Stage-4 single-writer state:
     base_view: Arc<FrontierView>,
     staged_frontier: HashHeight,
-    staging: StagedBatch,
-    frozen: Option<Arc<StagedBatch>>,
+    staging: Arc<RwLock<StagedBatch>>,
+    frozen: Option<Arc<RwLock<StagedBatch>>>,
+    current_pinned: Arc<PinnedStagedView>,
     in_flight: bool,
 
     // Stage-5 flusher thread handles:
@@ -1389,6 +1871,8 @@ impl VersionedStore {
             Arc::clone(&closed),
         ));
         let frontier_view = Arc::new(AtomicView::new(Arc::clone(&base_view)));
+        let current_pinned = Arc::new(PinnedStagedView::from_durable(Arc::clone(&base_view)));
+        let staged_frontier_view = Arc::new(AtomicView::new(Arc::clone(&current_pinned)));
 
         let (job_tx, job_rx) = mpsc::channel::<FlusherCmd>();
         let (done_tx, done_rx) = mpsc::channel::<Result<Arc<FrontierView>, StoreError>>();
@@ -1431,12 +1915,14 @@ impl VersionedStore {
             rollback_cache,
             finality,
             frontier_view,
+            staged_frontier_view,
             closed,
             policy: cfg.flush_policy,
             base_view,
             staged_frontier: frontier,
-            staging: StagedBatch::default(),
+            staging: Arc::new(RwLock::new(StagedBatch::default())),
             frozen: None,
+            current_pinned,
             in_flight: false,
             job_tx: Some(job_tx),
             done_rx,
@@ -1562,11 +2048,51 @@ impl VersionedStore {
         self.frontier_view.load().frontier()
     }
 
+    /// Publishes an immutable [`PinnedStagedView`] reflecting the exact current Stage-4 state
+    /// (`B_staging(<= seq) -> B_frozen -> base_view`) into `self.current_pinned` and the lock-free
+    /// `AtomicView<PinnedStagedView>`.
+    fn publish_pinned_view(&mut self) {
+        let (staging_seq, staging_records, has_staging) = {
+            let guard = self.staging.read();
+            (guard.seq, guard.records.len(), guard.has_pending_writes())
+        };
+        let pinned = Arc::new(PinnedStagedView {
+            staged_frontier: self.staged_frontier,
+            staging_seq,
+            staging_records,
+            staging: if has_staging {
+                Some(Arc::clone(&self.staging))
+            } else {
+                None
+            },
+            frozen: self.frozen.as_ref().map(Arc::clone),
+            base_view: Arc::clone(&self.base_view),
+        });
+        self.staged_frontier_view.store(Arc::clone(&pinned));
+        self.current_pinned = pinned;
+    }
+
+    /// Returns a lock-free handle to the latest immutable [`PinnedStagedView`] (observing
+    /// `B_staging -> B_frozen -> FrontierView`, strictly isolated from subsequent writes).
+    #[inline]
+    #[must_use]
+    pub fn pinned_staged_view(&self) -> Arc<PinnedStagedView> {
+        Arc::clone(&self.current_pinned)
+    }
+
+    /// Returns a shared handle to the lock-free [`AtomicView<PinnedStagedView>`] for concurrent
+    /// readers (`MomentumPool`, `AccountPool`, `ChainCache`, `Consensus`).
+    #[inline]
+    #[must_use]
+    pub fn shared_staged_view(&self) -> Arc<AtomicView<PinnedStagedView>> {
+        Arc::clone(&self.staged_frontier_view)
+    }
+
     /// Returns the number of momentums currently buffered in `B_staging`.
     #[inline]
     #[must_use]
     pub fn staging_len(&self) -> usize {
-        self.staging.len()
+        self.staging.read().len()
     }
 
     /// Returns `true` if a `B_frozen` batch is currently flushing in Stage 5.
@@ -1580,10 +2106,7 @@ impl VersionedStore {
     #[must_use]
     pub fn staged_view(&self) -> StagedBatchView<'_> {
         StagedBatchView {
-            staged_frontier: self.staged_frontier,
-            staging: &self.staging,
-            frozen: self.frozen.as_deref(),
-            base_view: &self.base_view,
+            pinned: &self.current_pinned,
         }
     }
 
@@ -1638,6 +2161,7 @@ impl VersionedStore {
         ));
         self.frontier_view.store(Arc::clone(&next_view));
         self.base_view = next_view;
+        self.publish_pinned_view();
         Ok(())
     }
 
@@ -1649,48 +2173,86 @@ impl VersionedStore {
         self.staged_view().get(TableId::Consensus, key)
     }
 
-    /// Atomically applies `ops` (`Put` / `Delete`) into `TableId::Consensus` while maintaining
-    /// strict C1 `commit_tx_id` lockstep across all 256 `HotStateCache` shards and `FrontierView`.
+    /// Returns a bidirectional iterator over all keys in `TableId::Consensus` starting with
+    /// `prefix` (linearizable across `B_staging -> B_frozen -> FrontierView`).
+    pub fn iter_consensus_prefix(&self, prefix: &[u8]) -> Result<KvIter, StoreError> {
+        if self.stopped {
+            return Err(StoreError::Closed);
+        }
+        self.staged_view().prefix_iter(TableId::Consensus, prefix)
+    }
+
+    /// Stages `ops` (`Put` / `Delete`) into `B_staging`'s `TableId::Consensus` map without
+    /// forcing a per-call Stage-5 `drain()` or `fdatasync`.
+    ///
+    /// Staged consensus entries are immediately visible through [`Self::get_consensus`],
+    /// [`Self::iter_consensus_prefix`], [`Self::staged_view`], and [`Self::pinned_staged_view`],
+    /// and are flushed atomically with the next Stage-5 batch commit (or on [`Self::drain`],
+    /// [`Self::pop_to`], [`Self::put_metadata`], or [`Self::stop`]) while maintaining strict C1
+    /// `commit_tx_id` lockstep.
     pub fn put_consensus_batch(&mut self, ops: &[TableWrite]) -> Result<(), StoreError> {
         self.check_healthy()?;
+        let _ = self.poll_completed_frozen()?;
         if ops.is_empty() {
             return Ok(());
         }
-        self.drain()?;
-        let mut wb = WriteBatch::new();
+
+        let mut delta_bytes = 0usize;
         for op in ops {
             match op {
-                TableWrite::Put(k, v) => wb.put(TableId::Consensus, k.clone(), v.clone()),
-                TableWrite::Delete(k) => wb.delete(TableId::Consensus, k.clone()),
+                TableWrite::Put(k, v) => delta_bytes += k.len() + v.len(),
+                TableWrite::Delete(k) => delta_bytes += k.len(),
             }
         }
-        let new_tx_id = self.backend.commit_batch(wb)?;
-        self.hot_cache.apply_commit(new_tx_id, std::iter::empty());
-        let snap = self
-            .backend
-            .snapshot()
-            .map_err(|e| self.latch_fatal("post-commit put_consensus_batch snapshot failed", e))?;
-        let next_view = Arc::new(FrontierView::with_closed(
-            self.base_view.frontier(),
-            snap,
-            Arc::clone(&self.height_log),
-            Arc::clone(&self.hot_cache),
-            self.write_once.snapshot(),
-            Arc::clone(&self.closed),
-        ));
-        self.frontier_view.store(Arc::clone(&next_view));
-        self.base_view = next_view;
+        let projected_bytes = self.staging.read().staged_bytes.saturating_add(delta_bytes);
+        let will_flush = projected_bytes >= self.policy.max_staged_bytes.max(1);
+        if will_flush && self.in_flight {
+            self.wait_for_frozen()?;
+        }
+
+        {
+            let mut staging = self.staging.write();
+            if staging.first_staged_at.is_none() {
+                staging.first_staged_at = Some(Instant::now());
+            }
+            staging.seq += 1;
+            let seq = staging.seq;
+            for op in ops {
+                match op {
+                    TableWrite::Put(k, v) => {
+                        staging
+                            .consensus
+                            .entry(k.clone())
+                            .or_default()
+                            .push(seq, Some(v.clone()));
+                    }
+                    TableWrite::Delete(k) => {
+                        staging
+                            .consensus
+                            .entry(k.clone())
+                            .or_default()
+                            .push(seq, None);
+                    }
+                }
+            }
+            staging.staged_bytes = projected_bytes;
+        }
+        self.publish_pinned_view();
+
+        if will_flush {
+            self.handoff_staging_to_stage5()?;
+        }
         Ok(())
     }
 
-    /// Durably writes `(key, value)` into `TableId::Consensus` with strict C1 `commit_tx_id`
-    /// lockstep across `HotStateCache` and `FrontierView`.
+    /// Stages `(key, value)` into `TableId::Consensus` (linearizable immediately; flushed
+    /// atomically with the next Stage-5 batch commit or drain barrier).
     pub fn put_consensus(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         self.put_consensus_batch(&[TableWrite::Put(key.to_vec(), value.to_vec())])
     }
 
-    /// Durably deletes `key` from `TableId::Consensus` with strict C1 `commit_tx_id` lockstep
-    /// across `HotStateCache` and `FrontierView`.
+    /// Stages deletion of `key` in `TableId::Consensus` (linearizable immediately; flushed
+    /// atomically with the next Stage-5 batch commit or drain barrier).
     pub fn delete_consensus(&mut self, key: &[u8]) -> Result<(), StoreError> {
         self.put_consensus_batch(&[TableWrite::Delete(key.to_vec())])
     }
@@ -1705,6 +2267,7 @@ impl VersionedStore {
                 self.frozen = None;
                 self.in_flight = false;
                 self.base_view = next_view;
+                self.publish_pinned_view();
                 Ok(true)
             }
             Ok(Err(e)) => {
@@ -1732,6 +2295,7 @@ impl VersionedStore {
                 self.frozen = None;
                 self.in_flight = false;
                 self.base_view = next_view;
+                self.publish_pinned_view();
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -1751,30 +2315,34 @@ impl VersionedStore {
     /// prior `B_frozen` first so at most 1 frozen batch is ever in flight).
     fn handoff_staging_to_stage5(&mut self) -> Result<(), StoreError> {
         self.check_healthy()?;
-        if self.staging.is_empty() {
+        if !self.staging.read().has_pending_writes() {
             return Ok(());
         }
         self.wait_for_frozen()?;
-        let batch = Arc::new(std::mem::take(&mut self.staging));
-        let tx = match self.job_tx.as_ref() {
-            Some(tx) => tx,
-            None => {
-                return Err(self.latch_fatal("stage-5 flusher unavailable", StoreError::Closed));
-            }
-        };
+        if self.job_tx.is_none() {
+            return Err(self.latch_fatal("stage-5 flusher unavailable", StoreError::Closed));
+        }
+        let batch = std::mem::replace(
+            &mut self.staging,
+            Arc::new(RwLock::new(StagedBatch::default())),
+        );
         self.frozen = Some(Arc::clone(&batch));
         self.in_flight = true;
-        if tx
+        let send_err = self
+            .job_tx
+            .as_ref()
+            .expect("checked job_tx is Some")
             .send(FlusherCmd::Flush(FlushJob {
                 batch,
                 new_frontier: self.staged_frontier,
             }))
-            .is_err()
-        {
+            .is_err();
+        if send_err {
             self.frozen = None;
             self.in_flight = false;
             return Err(self.latch_fatal("stage-5 flusher send failed", StoreError::Closed));
         }
+        self.publish_pinned_view();
         Ok(())
     }
 
@@ -1891,9 +2459,14 @@ impl VersionedStore {
             }
         }
 
-        let projected_count = self.staging.len() + 1;
-        let projected_bytes = self.staging.staged_bytes.saturating_add(delta_bytes);
-        let projected_age = self.staging.age();
+        let (projected_count, projected_bytes, projected_age) = {
+            let s = self.staging.read();
+            (
+                s.len() + 1,
+                s.staged_bytes.saturating_add(delta_bytes),
+                s.age(),
+            )
+        };
         let will_flush =
             self.policy
                 .should_flush(projected_count, projected_bytes, projected_age, false);
@@ -1904,62 +2477,84 @@ impl VersionedStore {
         }
 
         // 4. Update B_staging across all three domains (routing [0x02]||h strictly to momentums/HeightLog!).
-        if self.staging.first_staged_at.is_none() {
-            self.staging.first_staged_at = Some(Instant::now());
-        }
-        for (k, opt_v) in full_nom_patch.iter() {
-            if let Some(mh) = parse_entry_by_height_key(k) {
-                if let Some(v) = opt_v {
-                    self.staging.momentums.insert(mh, v.to_vec());
+        let mom_arc: Arc<[u8]> = Arc::from(input.momentum_proto);
+        {
+            let mut staging = self.staging.write();
+            if staging.first_staged_at.is_none() {
+                staging.first_staged_at = Some(Instant::now());
+            }
+            staging.seq += 1;
+            let seq = staging.seq;
+            for (k, opt_v) in full_nom_patch.iter() {
+                if let Some(mh) = parse_entry_by_height_key(k) {
+                    if let Some(v) = opt_v {
+                        let bytes = if mh == h && v == mom_arc.as_ref() {
+                            Arc::clone(&mom_arc)
+                        } else {
+                            Arc::from(v)
+                        };
+                        staging.momentums.insert(mh, bytes);
+                    } else {
+                        staging.momentums.remove(&mh);
+                    }
                 } else {
-                    self.staging.momentums.remove(&mh);
+                    staging
+                        .nom_state
+                        .entry(k.to_vec())
+                        .or_default()
+                        .push(seq, opt_v.map(|v| v.to_vec()));
                 }
-            } else {
-                self.staging
-                    .nom_state
-                    .insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
             }
-        }
-        for (k, opt_v) in full_cache_patch.iter() {
-            self.staging
-                .chain_cache
-                .insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
-        }
-        self.staging.chain_cache_rb.insert(h, Some(cache_rb_dump));
-        if h > CHAIN_CACHE_ROLLBACK_WINDOW {
-            self.staging
+            for (k, opt_v) in full_cache_patch.iter() {
+                staging
+                    .chain_cache
+                    .entry(k.to_vec())
+                    .or_default()
+                    .push(seq, opt_v.map(|v| v.to_vec()));
+            }
+            staging
                 .chain_cache_rb
-                .insert(h - CHAIN_CACHE_ROLLBACK_WINDOW, None);
-        }
-        for op in input.consensus_ops {
-            match op {
-                TableWrite::Put(k, v) => {
-                    self.staging.consensus.insert(k, Some(v));
-                }
-                TableWrite::Delete(k) => {
-                    self.staging.consensus.insert(k, None);
+                .entry(h)
+                .or_default()
+                .push(seq, Some(cache_rb_dump));
+            if h > CHAIN_CACHE_ROLLBACK_WINDOW {
+                staging
+                    .chain_cache_rb
+                    .entry(h - CHAIN_CACHE_ROLLBACK_WINDOW)
+                    .or_default()
+                    .push(seq, None);
+            }
+            for op in input.consensus_ops {
+                match op {
+                    TableWrite::Put(k, v) => {
+                        staging.consensus.entry(k).or_default().push(seq, Some(v));
+                    }
+                    TableWrite::Delete(k) => {
+                        staging.consensus.entry(k).or_default().push(seq, None);
+                    }
                 }
             }
-        }
-        for op in input.meta_ops {
-            match op {
-                TableWrite::Put(k, v) => {
-                    self.staging.meta.insert(k, Some(v));
-                }
-                TableWrite::Delete(k) => {
-                    self.staging.meta.insert(k, None);
+            for op in input.meta_ops {
+                match op {
+                    TableWrite::Put(k, v) => {
+                        staging.meta.entry(k).or_default().push(seq, Some(v));
+                    }
+                    TableWrite::Delete(k) => {
+                        staging.meta.entry(k).or_default().push(seq, None);
+                    }
                 }
             }
-        }
 
-        self.staging.records.push(StagedHeightRecord {
-            height: h,
-            momentum_proto: input.momentum_proto,
-            nom_patch_dump,
-            nom_rb_dump,
-        });
-        self.staging.staged_bytes = projected_bytes;
+            staging.records.push(StagedHeightRecord {
+                height: h,
+                momentum_proto: mom_arc,
+                nom_patch_dump,
+                nom_rb_dump,
+            });
+            staging.staged_bytes = projected_bytes;
+        }
         self.staged_frontier = input.identifier;
+        self.publish_pinned_view();
 
         // 5. Hand off to Stage 5 if FlushPolicy fired (in_flight is already false if it was set).
         if will_flush {
@@ -1973,7 +2568,7 @@ impl VersionedStore {
     pub fn flush_if_idle(&mut self) -> Result<(), StoreError> {
         self.check_healthy()?;
         let _ = self.poll_completed_frozen()?;
-        if !self.staging.is_empty() {
+        if self.staging.read().has_pending_writes() {
             self.handoff_staging_to_stage5()?;
         }
         Ok(())
@@ -1985,7 +2580,7 @@ impl VersionedStore {
         self.check_healthy()?;
         self.handoff_staging_to_stage5()?;
         self.wait_for_frozen()?;
-        debug_assert!(self.staging.is_empty());
+        debug_assert!(!self.staging.read().has_pending_writes());
         debug_assert!(self.frozen.is_none());
         debug_assert!(!self.in_flight);
         Ok(())
@@ -2116,14 +2711,18 @@ impl VersionedStore {
             .pop_above(target_height)
             .map_err(|e| self.latch_fatal("post-commit pop_to HeightLog::pop_above failed", e))?;
 
-        // Step 5: Bump ALL 256 HotStateCache shards (mutable keys only), purge RollbackCache,
-        // and publish rewound FrontierView!
+        // Step 5: Bump ALL 256 HotStateCache shards (mutable keys + popped `[0x02]||be_u64(h)`),
+        // purge RollbackCache, and publish rewound FrontierView + PinnedStagedView!
+        let popped_mom_keys: Vec<[u8; 9]> = ((target_height + 1)..=frontier_height)
+            .map(entry_by_height_key)
+            .collect();
         self.hot_cache.apply_rollback(
             new_tx_id,
             nom_rb_merged
                 .iter()
                 .filter(|(k, _)| !is_write_once_key(k))
-                .map(|(k, v)| (k.as_slice(), v.as_deref())),
+                .map(|(k, v)| (k.as_slice(), v.as_deref()))
+                .chain(popped_mom_keys.iter().map(|k| (k.as_slice(), None))),
         );
         self.rollback_cache.purge();
 
@@ -2147,6 +2746,7 @@ impl VersionedStore {
         self.frontier_view.store(Arc::clone(&next_view));
         self.base_view = next_view;
         self.staged_frontier = rewound_frontier;
+        self.publish_pinned_view();
         Ok(())
     }
 
@@ -2178,7 +2778,7 @@ impl VersionedStore {
             self.drain()
         };
         self.stopped = true;
-        self.staging = StagedBatch::default();
+        self.staging = Arc::new(RwLock::new(StagedBatch::default()));
         self.frozen = None;
         self.in_flight = false;
         if let Some(tx) = self.job_tx.take() {
@@ -5436,40 +6036,73 @@ mod tests {
         let mut store = VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
 
         let tx0 = store.frontier_view().commit_tx_id();
+        let pv0 = store.pinned_staged_view();
         assert_eq!(store.get_consensus(b"\x00key1").unwrap(), None);
 
+        // Staged consensus writes MUST NOT force a per-call drain or commit_tx_id bump!
         store.put_consensus(b"\x00key1", b"val1").unwrap();
-        let fv1 = store.frontier_view();
-        assert_eq!(fv1.commit_tx_id(), tx0 + 1);
-        assert_eq!(
-            fv1.get(TableId::Consensus, b"\x00key1").unwrap(),
-            Some(b"val1".to_vec())
-        );
+        assert_eq!(store.frontier_view().commit_tx_id(), tx0);
         assert_eq!(
             store.get_consensus(b"\x00key1").unwrap(),
             Some(b"val1".to_vec())
         );
+        // Earlier PinnedStagedView MUST stay immutable and NOT see the later write!
+        assert_eq!(pv0.get(TableId::Consensus, b"\x00key1").unwrap(), None);
+        let pv1 = store.pinned_staged_view();
+        assert_eq!(
+            pv1.get(TableId::Consensus, b"\x00key1").unwrap(),
+            Some(b"val1".to_vec())
+        );
 
-        // Empty batch is a clean no-op (does not bump commit_tx_id).
+        // Empty batch is a clean no-op.
         store.put_consensus_batch(&[]).unwrap();
-        assert_eq!(store.frontier_view().commit_tx_id(), tx0 + 1);
+        assert_eq!(store.frontier_view().commit_tx_id(), tx0);
 
-        // Atomic batch put + delete maintains C1 lockstep across HotStateCache and FrontierView.
+        // Atomic staged batch put + delete is immediately linearizable across get & prefix_iter.
         store
             .put_consensus_batch(&[
                 TableWrite::Put(b"\x01key2".to_vec(), b"val2".to_vec()),
+                TableWrite::Put(b"\x01key3".to_vec(), b"val3".to_vec()),
                 TableWrite::Delete(b"\x00key1".to_vec()),
             ])
             .unwrap();
-        let fv2 = store.frontier_view();
-        assert_eq!(fv2.commit_tx_id(), tx0 + 2);
-        assert_eq!(fv2.get(TableId::Consensus, b"\x00key1").unwrap(), None);
+        assert_eq!(store.frontier_view().commit_tx_id(), tx0);
+        assert_eq!(store.get_consensus(b"\x00key1").unwrap(), None);
         assert_eq!(
-            fv2.get(TableId::Consensus, b"\x01key2").unwrap(),
+            store.get_consensus(b"\x01key2").unwrap(),
+            Some(b"val2".to_vec())
+        );
+        // pv1 STILL sees key1 and NOT key2!
+        assert_eq!(
+            pv1.get(TableId::Consensus, b"\x00key1").unwrap(),
+            Some(b"val1".to_vec())
+        );
+        assert_eq!(pv1.get(TableId::Consensus, b"\x01key2").unwrap(), None);
+        let pfx: Vec<_> = store
+            .iter_consensus_prefix(b"\x01")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            pfx,
+            vec![
+                (b"\x01key2".to_vec(), b"val2".to_vec()),
+                (b"\x01key3".to_vec(), b"val3".to_vec()),
+            ]
+        );
+
+        // Single drain commits ALL staged consensus ops atomically with strict C1 lockstep!
+        store.drain().unwrap();
+        let fv1 = store.frontier_view();
+        assert_eq!(fv1.commit_tx_id(), tx0 + 1);
+        assert!(store.hot_cache().all_shards_at_tx(fv1.commit_tx_id()));
+        assert_eq!(fv1.get(TableId::Consensus, b"\x00key1").unwrap(), None);
+        assert_eq!(
+            fv1.get(TableId::Consensus, b"\x01key2").unwrap(),
             Some(b"val2".to_vec())
         );
 
-        // delete_consensus removes key durably and persists across reopen.
+        // delete_consensus + put_consensus staged before stop() flush cleanly and persist on reopen.
         store.delete_consensus(b"\x01key2").unwrap();
         assert_eq!(store.get_consensus(b"\x01key2").unwrap(), None);
         store.put_consensus(b"\x0akeep", b"persisted").unwrap();
@@ -5483,16 +6116,395 @@ mod tests {
             store.put_consensus(b"\x0akeep", b"x"),
             Err(StoreError::Closed)
         ));
+        drop(pv0);
+        drop(pv1);
         drop(fv1);
-        drop(fv2);
         drop(store);
 
         let mut reopened = VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
         assert_eq!(reopened.get_consensus(b"\x01key2").unwrap(), None);
         assert_eq!(
+            reopened.get_consensus(b"\x01key3").unwrap(),
+            Some(b"val3".to_vec())
+        );
+        assert_eq!(
             reopened.get_consensus(b"\x0akeep").unwrap(),
             Some(b"persisted".to_vec())
         );
         reopened.stop().unwrap();
+    }
+
+    #[test]
+    fn pinned_staged_view_immutable_across_staging_freeze_commit_and_reopen() {
+        let tmp = TempDir::new("pinned_immut");
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 4096,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 3,
+                max_staged_bytes: 1024 * 1024,
+                max_age: Duration::from_secs(60),
+            },
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+        let shared = store.shared_staged_view();
+
+        let mut pinned = Vec::new();
+        for h in 1u64..=5 {
+            let mut p = Patch::new();
+            p.put(b"k", format!("v{h}").as_bytes());
+            p.put(&[0x03, h as u8], format!("only-{h}").as_bytes());
+            if h == 4 {
+                p.delete(&[0x03, 2]);
+            }
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(h, 0x55),
+                    format!("mom-{h}").into_bytes(),
+                    p,
+                ))
+                .unwrap();
+            store
+                .put_consensus(&[0x00, h as u8], format!("c-{h}").as_bytes())
+                .unwrap();
+            pinned.push(shared.load());
+        }
+
+        // Verify ALL 5 pinned views BEFORE drain (spanning B_staging + B_frozen + base_view)!
+        let verify_all = |views: &[Arc<PinnedStagedView>], rb: &RollbackCache| {
+            for (idx, v) in views.iter().enumerate() {
+                let h = (idx as u64) + 1;
+                assert_eq!(v.frontier().height, h);
+                assert_eq!(
+                    v.get(TableId::NomState, b"k").unwrap(),
+                    Some(format!("v{h}").into_bytes())
+                );
+                assert_eq!(
+                    v.read_momentum(h).unwrap(),
+                    Some(format!("mom-{h}").into_bytes())
+                );
+                assert_eq!(v.read_momentum(h + 1).unwrap(), None);
+                assert!(v.read_patch(h).unwrap().is_some());
+                assert!(v.read_patch(h + 1).unwrap().is_none());
+                let expect_k2 = if (2..=3).contains(&h) {
+                    Some(b"only-2".to_vec())
+                } else {
+                    None
+                };
+                assert_eq!(v.get(TableId::NomState, &[0x03, 2]).unwrap(), expect_k2);
+                assert_eq!(
+                    v.get(TableId::NomState, &[0x03, (h + 1) as u8]).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    v.get(TableId::Consensus, &[0x00, h as u8]).unwrap(),
+                    Some(format!("c-{h}").into_bytes())
+                );
+                assert_eq!(
+                    v.get(TableId::Consensus, &[0x00, (h + 1) as u8]).unwrap(),
+                    None
+                );
+                // Range scan over [0x02] MUST stop at `h`!
+                let moms: Vec<_> = v
+                    .prefix_iter(TableId::NomState, ENTRY_BY_HEIGHT_PREFIX)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(moms.len(), h as usize);
+                // Historical view at height 1 from every pinned view sees v1!
+                let hv1 = v.historical_view(1, rb).unwrap();
+                assert_eq!(
+                    hv1.get(TableId::NomState, b"k").unwrap(),
+                    Some(b"v1".to_vec())
+                );
+            }
+        };
+
+        verify_all(&pinned, &store.rollback_cache());
+
+        // Drain to disk and stage height 6 — ALL 5 earlier pinned views MUST remain 100% unchanged!
+        store.drain().unwrap();
+        let mut p6 = Patch::new();
+        p6.put(b"k", b"v6");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(6, 0x55),
+                b"mom-6".to_vec(),
+                p6,
+            ))
+            .unwrap();
+        verify_all(&pinned, &store.rollback_cache());
+
+        // Current tip view sees height 6 immediately!
+        let tip = shared.load();
+        assert_eq!(tip.frontier().height, 6);
+        assert_eq!(
+            tip.get(TableId::NomState, b"k").unwrap(),
+            Some(b"v6".to_vec())
+        );
+
+        store.stop().unwrap();
+        assert!(tip.is_closed());
+        assert!(matches!(
+            tip.get(TableId::NomState, b"k"),
+            Err(StoreError::Closed)
+        ));
+    }
+
+    #[test]
+    fn hot_cache_serves_committed_momentums_and_invalidates_on_pop_to() {
+        let tmp = TempDir::new("hot_cache_moms");
+        let mut store = VersionedStore::open_redb(&tmp.path, StoreConfig::default()).unwrap();
+
+        for h in 1u64..=5 {
+            let mut p = Patch::new();
+            p.put(b"x", &h.to_be_bytes());
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(h, 0x77),
+                    format!("forkA-mom-{h}").into_bytes(),
+                    p,
+                ))
+                .unwrap();
+        }
+        store.drain().unwrap();
+
+        let fv = store.frontier_view();
+        let before = store.hot_cache().stats();
+        for h in 1u64..=5 {
+            assert_eq!(
+                fv.read_momentum(h).unwrap(),
+                Some(format!("forkA-mom-{h}").into_bytes())
+            );
+            assert_eq!(
+                fv.get(TableId::NomState, &entry_by_height_key(h)).unwrap(),
+                Some(format!("forkA-mom-{h}").into_bytes())
+            );
+        }
+        let after = store.hot_cache().stats();
+        assert_eq!(
+            after.hits_present - before.hits_present,
+            10,
+            "all 10 committed momentum reads must hit HotStateCache directly"
+        );
+        assert_eq!(after.misses, before.misses);
+
+        // pop_to(2) MUST invalidate popped [0x02]||3..=5 in HotStateCache and return StaleSnapshot
+        // on the old pre-reorg FrontierView!
+        store.pop_to(2).unwrap();
+        assert!(matches!(
+            fv.read_momentum(3),
+            Err(StoreError::StaleSnapshot)
+        ));
+        let fv_pop = store.frontier_view();
+        assert!(store.hot_cache().all_shards_at_tx(fv_pop.commit_tx_id()));
+        assert_eq!(fv_pop.read_momentum(3).unwrap(), None);
+        assert_eq!(
+            store
+                .hot_cache()
+                .get_for_tx(fv_pop.commit_tx_id(), &entry_by_height_key(3)),
+            CacheLookup::Hit(None)
+        );
+        assert_eq!(
+            fv_pop.read_momentum(2).unwrap(),
+            Some(b"forkA-mom-2".to_vec())
+        );
+
+        // Commit alternate forkB at height 3 -> HotStateCache MUST immediately serve forkB-mom-3!
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(3, 0x88),
+                b"forkB-mom-3".to_vec(),
+                Patch::new(),
+            ))
+            .unwrap();
+        store.drain().unwrap();
+        let fv_b = store.frontier_view();
+        let before_b = store.hot_cache().stats();
+        assert_eq!(
+            fv_b.read_momentum(3).unwrap(),
+            Some(b"forkB-mom-3".to_vec())
+        );
+        let after_b = store.hot_cache().stats();
+        assert_eq!(after_b.hits_present - before_b.hits_present, 1);
+        store.stop().unwrap();
+    }
+
+    #[test]
+    fn pinned_staged_historical_backward_unwind_matches_forward_fold() {
+        let tmp = TempDir::new("hist_backward_unwind");
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 4096,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 20,
+                max_staged_bytes: 4 * 1024 * 1024,
+                max_age: Duration::from_secs(60),
+            },
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+
+        // Build ground-truth NomState map at every height 0..=12 with creates, overwrites,
+        // deletes, and re-creates after deletes across durable (1..=3) + staged (4..=12).
+        let mut snapshots: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = vec![BTreeMap::new()];
+        let mut cur: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        for h in 1u64..=12 {
+            let hh = mk_hh(h, 0x66);
+            let mom = format!("mom-{h}").into_bytes();
+            let mut p = Patch::new();
+            // Overwrite hot key on every height.
+            p.put(b"\x03hot", format!("v{h}").as_bytes());
+            // Create a per-height key.
+            p.put(&[0x03, b'k', h as u8], format!("born-{h}").as_bytes());
+            // Delete key from h-2 when h >= 4, and re-create key 2 at h = 10!
+            if h >= 4 && h % 2 == 0 {
+                let del_k = [0x03, b'k', (h - 2) as u8];
+                p.delete(&del_k);
+                cur.remove(&del_k[..]);
+            }
+            if h == 10 {
+                p.put(&[0x03, b'k', 2], b"reborn-10");
+                cur.insert(vec![0x03, b'k', 2], b"reborn-10".to_vec());
+            }
+            if h == 12 {
+                // Delete a key that originated in durable base_view (h=1)!
+                p.delete(&[0x03, b'k', 1]);
+                cur.remove(&[0x03, b'k', 1][..]);
+            }
+
+            cur.insert(b"\x03hot".to_vec(), format!("v{h}").into_bytes());
+            cur.insert(vec![0x03, b'k', h as u8], format!("born-{h}").into_bytes());
+            cur.insert(FRONTIER_IDENTIFIER_KEY.to_vec(), hh.serialize());
+            cur.insert(
+                height_by_hash_key(hh.hash).to_vec(),
+                h.to_be_bytes().to_vec(),
+            );
+            cur.insert(entry_by_height_key(h).to_vec(), mom.clone());
+
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(hh, mom, p))
+                .unwrap();
+            if h == 3 {
+                // Make 1..=3 durable in base_view, while 4..=12 remain in B_staging!
+                store.drain().unwrap();
+            }
+            snapshots.push(cur.clone());
+        }
+
+        // Verify heights 4..=12 are still staged above durable base_height=3.
+        assert_eq!(store.durable_frontier().height, 3);
+        assert_eq!(store.staged_frontier().height, 12);
+
+        let pinned_12 = store.pinned_staged_view();
+        let rb = store.rollback_cache();
+
+        // Check EVERY height 0..=12 (durable 0..=3, forward-fold 4..=7, backward-unwind 8..=12)!
+        let mut hvs = Vec::new();
+        for h in 0u64..=12 {
+            let hv = pinned_12.historical_view(h, &rb).unwrap();
+            let expected = &snapshots[h as usize];
+
+            // 1. Point gets on hot key, all per-height keys, frontier, and [0x02]||1..=13.
+            assert_eq!(
+                hv.get(TableId::NomState, b"\x03hot").unwrap(),
+                expected.get(b"\x03hot".as_slice()).cloned(),
+                "hot key mismatch at height {h}"
+            );
+            for k_idx in 1u8..=13 {
+                let k = [0x03, b'k', k_idx];
+                assert_eq!(
+                    hv.get(TableId::NomState, &k).unwrap(),
+                    expected.get(k.as_slice()).cloned(),
+                    "key {k_idx} mismatch at height {h}"
+                );
+            }
+            for mh in 1u64..=13 {
+                let mk = entry_by_height_key(mh);
+                assert_eq!(
+                    hv.get(TableId::NomState, &mk).unwrap(),
+                    expected.get(mk.as_slice()).cloned(),
+                    "momentum key {mh} mismatch at height {h}"
+                );
+            }
+
+            // 2. Full forward & reverse range scan MUST match ground-truth BTreeMap identically!
+            let expected_vec: Vec<(Vec<u8>, Vec<u8>)> = expected
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let got_fwd: Vec<_> = hv
+                .range(TableId::NomState, b"", b"")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                got_fwd, expected_vec,
+                "forward range mismatch at height {h}"
+            );
+
+            let mut expected_rev = expected_vec;
+            expected_rev.reverse();
+            let got_rev: Vec<_> = hv
+                .range(TableId::NomState, b"", b"")
+                .unwrap()
+                .rev()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                got_rev, expected_rev,
+                "reverse range mismatch at height {h}"
+            );
+            hvs.push(hv);
+        }
+
+        // Stage height 13 mutating hot key & deleting k=2, then drain -> previously captured
+        // backward-unwound HistoricalView at H-1 (11) & H (12) MUST stay 100% immutable!
+        let mut p13 = Patch::new();
+        p13.put(b"\x03hot", b"v13-later");
+        p13.delete(&[0x03, b'k', 2]);
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(13, 0x66),
+                b"mom-13".to_vec(),
+                p13,
+            ))
+            .unwrap();
+        store.drain().unwrap();
+
+        assert_eq!(
+            hvs[11].get(TableId::NomState, b"\x03hot").unwrap(),
+            Some(b"v11".to_vec())
+        );
+        assert_eq!(
+            hvs[11].get(TableId::NomState, &[0x03, b'k', 2]).unwrap(),
+            Some(b"reborn-10".to_vec())
+        );
+        assert_eq!(
+            hvs[11].get(TableId::NomState, &[0x03, b'k', 1]).unwrap(),
+            Some(b"born-1".to_vec())
+        );
+        assert_eq!(
+            hvs[12].get(TableId::NomState, b"\x03hot").unwrap(),
+            Some(b"v12".to_vec())
+        );
+        assert_eq!(
+            hvs[12].get(TableId::NomState, &[0x03, b'k', 1]).unwrap(),
+            None
+        );
+        assert_eq!(
+            hvs[12]
+                .get(TableId::NomState, &entry_by_height_key(13))
+                .unwrap(),
+            None
+        );
+
+        store.stop().unwrap();
     }
 }
