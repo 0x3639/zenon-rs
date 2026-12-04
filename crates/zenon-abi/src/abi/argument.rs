@@ -2,8 +2,8 @@
 //!
 //! 1:1 port of Go `vm/abi/argument.go`.
 
-use num_bigint::BigInt;
 use serde::Deserialize;
+use zenon_common::math::I512;
 
 use super::error::AbiError;
 use super::numbers::{u256, WORD_SIZE};
@@ -61,22 +61,18 @@ impl Arguments {
     pub fn new(args: Vec<Argument>) -> Self {
         Self(args)
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
     #[inline]
     pub fn is_tuple(&self) -> bool {
         self.0.len() > 1
     }
-
     #[inline]
     pub fn as_slice(&self) -> &[Argument] {
         &self.0
@@ -91,9 +87,6 @@ impl Arguments {
             });
         }
 
-        // Validate every argument before computing static head offsets or allocating, so huge
-        // fixed-array types (e.g. `uint64[1152921504606846975]`) fail cleanly without overflow
-        // or OOM.
         for (input, value) in self.0.iter().zip(args.iter()) {
             type_check(&input.ty, value)?;
         }
@@ -114,7 +107,7 @@ impl Arguments {
             let packed = pack_value(&input.ty, value)?;
             if input.ty.requires_length_prefix() {
                 let offset = input_offset.saturating_add(variable_input.len());
-                ret.extend_from_slice(&u256(&BigInt::from(offset)));
+                ret.extend_from_slice(&u256(I512::from_u64(offset as u64)));
                 variable_input.extend_from_slice(&packed);
             } else {
                 ret.extend_from_slice(&packed);
@@ -124,8 +117,7 @@ impl Arguments {
         Ok(ret)
     }
 
-    /// Decodes ABI-encoded `data` into typed [`AbiValue`]s matching each argument in order
-    /// (`vm/abi/argument.go:Arguments.UnpackValues`).
+    /// Decodes ABI-encoded `data` into typed [`AbiValue`]s matching each argument in order.
     pub fn unpack_values(&self, data: &[u8]) -> Result<Vec<AbiValue>, AbiError> {
         let mut retval = Vec::with_capacity(self.0.len());
         let mut virtual_args = 0usize;
@@ -142,8 +134,7 @@ impl Arguments {
     }
 }
 
-/// Strips leading `'_'` characters and uppercases the first remaining ASCII byte
-/// (`vm/abi/argument.go:capitalise`).
+/// Strips leading `'_'` characters and uppercases the first remaining Unicode scalar.
 pub fn capitalise(mut input: &str) -> String {
     while let Some(rest) = input.strip_prefix('_') {
         input = rest;

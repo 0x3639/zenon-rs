@@ -1,22 +1,26 @@
 //! In-memory decrypted BIP-39 [`KeyStore`] and BIP-39 entropy/mnemonic/seed helpers.
 //!
-//! 1:1 port of Go `wallet/keystore.go` with `Zeroize` + `ZeroizeOnDrop` secret scrubbing.
+//! 1:1 port of Go `wallet/keystore.go` backed by hand-rolled `crate::bip39` and `Zeroize` +
+//! `ZeroizeOnDrop` secret scrubbing.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bip39::{Language, Mnemonic};
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::crypto::{aes_gcm_encrypt, aes_gcm_encrypt_with_nonce, get_entropy_csprng};
+use crate::bip39::{
+    canonical_mnemonic_to_seed, entropy_to_mnemonic, is_valid_entropy_len, is_valid_mnemonic,
+    mnemonic_to_entropy, mnemonic_to_seed,
+};
+use crate::crypto::{aes_gcm_encrypt_with_nonce, get_entropy_csprng, GCM_NONCE_SIZE};
 use crate::derivation::{derive_for_path, derive_with_index, format_account_path};
 use crate::errors::WalletError;
 use crate::keyfile::{
     Argon2Params, CryptoParams, KeyFile, AES_MODE, ARGON_NAME, CRYPTO_STORE_VERSION,
 };
 use crate::keypair::KeyPair;
-use crate::password::{derive_argon2id_key, PasswordHash};
+use crate::password::{PasswordHash, ARGON2_SALT_LEN};
 
 /// Fixed upper bound for [`KeyStore::find_address`], matching Go `maxSearchIndex = 128`.
 pub const MAX_SEARCH_INDEX: u32 = 128;
@@ -35,31 +39,23 @@ pub fn new_entropy(bit_size: usize) -> Result<Vec<u8>, WalletError> {
 
 /// Encodes raw BIP-39 entropy bytes (16, 20, 24, 28, or 32 bytes) into an English mnemonic phrase.
 pub fn new_mnemonic(entropy: &[u8]) -> Result<String, WalletError> {
-    let m = Mnemonic::from_entropy_in(Language::English, entropy)
-        .map_err(|e| WalletError::Bip39(e.to_string()))?;
-    Ok(m.to_string())
+    Ok(entropy_to_mnemonic(entropy)?.into_string())
 }
 
 /// Decodes and validates an English BIP-39 mnemonic phrase back into its raw entropy bytes.
 pub fn entropy_from_mnemonic(mnemonic: &str) -> Result<Vec<u8>, WalletError> {
-    let m = Mnemonic::parse_in(Language::English, mnemonic)
-        .map_err(|e| WalletError::Bip39(e.to_string()))?;
-    Ok(m.to_entropy())
+    Ok(mnemonic_to_entropy(mnemonic)?.into_vec())
 }
 
 /// Derives the 64-byte BIP-39 seed from an English mnemonic phrase and passphrase.
 pub fn seed_from_mnemonic(mnemonic: &str, passphrase: &str) -> Result<Vec<u8>, WalletError> {
-    let m = Mnemonic::parse_in(Language::English, mnemonic)
-        .map_err(|e| WalletError::Bip39(e.to_string()))?;
-    let mut seed = m.to_seed(passphrase);
-    let out = seed.to_vec();
-    seed.zeroize();
-    Ok(out)
+    Ok(mnemonic_to_seed(mnemonic, passphrase)?.to_vec())
 }
 
 /// Reports whether `mnemonic` is a valid English BIP-39 mnemonic (word list + checksum).
+#[must_use]
 pub fn is_mnemonic_valid(mnemonic: &str) -> bool {
-    Mnemonic::parse_in(Language::English, mnemonic).is_ok()
+    is_valid_mnemonic(mnemonic)
 }
 
 /// Decrypted, in-memory form of a Zenon HD wallet: BIP-39 entropy, mnemonic, derived seed,
@@ -83,18 +79,17 @@ impl KeyStore {
     /// Constructs a [`KeyStore`] from raw BIP-39 entropy bytes and sets `base_address` from
     /// account index 0, matching Go `keyStoreFromEntropy`.
     pub fn from_entropy(mut entropy: Vec<u8>) -> Result<Self, WalletError> {
-        let mnemonic_obj = match Mnemonic::from_entropy_in(Language::English, &entropy) {
+        let mnemonic_obj = match entropy_to_mnemonic(&entropy) {
             Ok(m) => m,
             Err(err) => {
                 entropy.zeroize();
-                return Err(WalletError::Bip39(err.to_string()));
+                return Err(err);
             }
         };
 
-        let mut seed_arr = mnemonic_obj.to_seed("");
-        let seed = seed_arr.to_vec();
-        seed_arr.zeroize();
-        let mnemonic = mnemonic_obj.to_string();
+        let seed_obj = canonical_mnemonic_to_seed(&mnemonic_obj, "");
+        let seed = seed_obj.to_vec();
+        let mnemonic = mnemonic_obj.into_string();
 
         let mut ks = Self {
             entropy,
@@ -172,33 +167,16 @@ impl KeyStore {
     /// Returns [`WalletError::KeyStoreNoEntropy`] if the store holds no valid BIP-39 entropy.
     /// The returned [`KeyFile`] has an empty `path`; the caller sets it before calling `write()`.
     pub fn encrypt(&self, password: &str) -> Result<KeyFile, WalletError> {
-        if Mnemonic::from_entropy_in(Language::English, &self.entropy).is_err() {
+        if !is_valid_entropy_len(self.entropy.len()) {
             return Err(WalletError::KeyStoreNoEntropy);
         }
-
-        let derived_key = PasswordHash::from_password(password)?;
-        let (cipher_data, nonce) = aes_gcm_encrypt(&derived_key.password, &self.entropy)?;
-
+        let salt = get_entropy_csprng(ARGON2_SALT_LEN);
+        let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-
-        Ok(KeyFile {
-            path: String::new(),
-            base_address: self.base_address,
-            crypto: CryptoParams {
-                cipher_name: AES_MODE.to_string(),
-                kdf: ARGON_NAME.to_string(),
-                cipher_data,
-                aes_nonce: nonce,
-                argon2_params: Argon2Params {
-                    salt: derived_key.salt.clone(),
-                },
-            },
-            version: CRYPTO_STORE_VERSION,
-            timestamp,
-        })
+        self.encrypt_with_params(password, &salt, &nonce, timestamp)
     }
 
     /// Deterministic encryption variant accepting explicit `salt`, `nonce`, and `timestamp`
@@ -210,14 +188,11 @@ impl KeyStore {
         nonce: &[u8],
         timestamp: i64,
     ) -> Result<KeyFile, WalletError> {
-        if Mnemonic::from_entropy_in(Language::English, &self.entropy).is_err() {
+        if !is_valid_entropy_len(self.entropy.len()) {
             return Err(WalletError::KeyStoreNoEntropy);
         }
-
-        let mut derived_key = derive_argon2id_key(password.as_bytes(), salt)?;
-        let cipher_res = aes_gcm_encrypt_with_nonce(&derived_key, &self.entropy, nonce);
-        derived_key.zeroize();
-        let cipher_data = cipher_res?;
+        let derived_key = PasswordHash::derive(password, salt)?;
+        let cipher_data = aes_gcm_encrypt_with_nonce(&derived_key.password, &self.entropy, nonce)?;
 
         Ok(KeyFile {
             path: String::new(),
@@ -228,7 +203,7 @@ impl KeyStore {
                 cipher_data,
                 aes_nonce: nonce.to_vec(),
                 argon2_params: Argon2Params {
-                    salt: salt.to_vec(),
+                    salt: derived_key.salt.clone(),
                 },
             },
             version: CRYPTO_STORE_VERSION,

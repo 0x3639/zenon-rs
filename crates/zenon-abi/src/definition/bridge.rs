@@ -4,213 +4,55 @@
 
 use std::sync::LazyLock;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use zenon_common::bytes::{big_int_to_bytes, join_bytes, uint32_to_bytes};
+use zenon_common::bytes::uint32_to_bytes;
 use zenon_common::crypto;
 use zenon_common::db::{Db, DbError};
-use zenon_common::errors::deal_with_err;
+use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, HASH_SIZE};
 
-use crate::abi::{go_strings_to_lower, AbiContract, AbiType, AbiValue, GoString};
+use crate::abi::{go_strings_to_lower, AbiContract, AbiType, GoString};
 use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATION_IN_MOMENTUMS};
 
 use super::error::DefinitionError;
+use super::macros::{
+    collect_strict, decode_var_values, i512_to_wire_bytes, key_with_prefix,
+    or_default_if_nonexistent, scan_prefix, scan_prefix_panic,
+};
 use super::serde_helpers::bigint_string;
 
-pub const JSON_BRIDGE: &str = r#"
-	[
-		{"type":"function","name":"WrapToken", "inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"toAddress","type":"string"}
-		]},
-
-		{"type":"function","name":"UpdateWrapRequest", "inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"signature","type":"string"}
-		]},
-
-		{"type":"function","name":"SetNetwork", "inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"name","type":"string"},
-			{"name":"contractAddress","type":"string"},
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"function","name":"RemoveNetwork", "inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"}
-		]},
-
-		{"type":"function","name":"SetTokenPair","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"tokenAddress","type":"string"},
-			{"name":"bridgeable","type":"bool"},
-			{"name":"redeemable","type":"bool"},
-			{"name":"owned","type":"bool"},
-			{"name":"minAmount","type":"uint256"},
-			{"name":"feePercentage","type":"uint32"},
-			{"name":"redeemDelay","type":"uint32"},
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"function","name":"SetNetworkMetadata","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"function","name":"RemoveTokenPair","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"tokenAddress","type":"string"}
-		]},
-
-		{"type":"function","name":"Halt","inputs":[
-			{"name":"signature","type":"string"}
-		]},
-
-		{"type":"function","name":"Unhalt","inputs":[]},
-		{"type":"function","name":"Emergency","inputs":[]},
-		
-		{"type":"function","name":"ChangeTssECDSAPubKey","inputs":[
-			{"name":"pubKey","type":"string"},
-			{"name":"oldPubKeySignature","type":"string"},
-			{"name":"newPubKeySignature","type":"string"}
-		]},
-
-		{"type":"function","name":"ChangeAdministrator","inputs":[
-			{"name":"administrator","type":"address"}
-		]},
-		
-		{"type":"function","name":"ProposeAdministrator","inputs":[
-			{"name":"address","type":"address"}
-		]},
-
-		{"type":"function","name":"SetAllowKeyGen","inputs":[
-			{"name":"allowKeyGen","type":"bool"}
-		]},
-
-		{"type":"function","name":"SetRedeemDelay","inputs":[
-			{"name":"redeemDelay","type":"uint64"}
-		]},
-
-		{"type":"function","name":"SetBridgeMetadata","inputs":[
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"function","name":"UnwrapToken","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId","type":"uint32"},
-			{"name":"transactionHash","type":"hash"},
-			{"name":"logIndex","type":"uint32"},
-			{"name":"toAddress","type":"address"},
-			{"name":"tokenAddress","type":"string"},
-			{"name":"amount","type":"uint256"},
-			{"name":"signature","type":"string"}
-		]},
-
-		{"type":"function","name":"RevokeUnwrapRequest","inputs":[
-			{"name":"transactionHash","type":"hash"},
-			{"name":"logIndex","type":"uint32"}
-		]},
-
-		{"type":"function","name":"Redeem","inputs":[
-			{"name":"transactionHash","type":"hash"},
-			{"name":"logIndex","type":"uint32"}
-		]},
-
-		{"type":"function","name":"NominateGuardians","inputs":[
-			{"name":"guardians","type":"address[]"}
-		]},
-
-		{"type":"function","name":"SetOrchestratorInfo","inputs":[
-			{"name":"windowSize","type":"uint64"},
-			{"name":"keyGenThreshold","type":"uint32"},
-			{"name":"confirmationsToFinality","type":"uint32"},
-			{"name":"estimatedMomentumTime","type":"uint32"}
-		]},
-
-		{"type":"variable","name":"wrapRequest","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId", "type":"uint32"},
-			{"name":"toAddress","type":"string"},
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"tokenAddress","type":"string"},
-			{"name":"amount","type":"uint256"},
-			{"name":"fee","type":"uint256"},
-			{"name":"signature","type":"string"},
-			{"name":"creationMomentumHeight","type":"uint64"}
-		]},
-
-		{"type":"variable","name":"requestPair","inputs":[
-			{"name":"creationMomentumHeight","type":"uint64"}
-		]},
-
-		{"type":"variable","name":"unwrapRequest","inputs":[
-			{"name":"registrationMomentumHeight","type":"uint64"},
-			{"name":"networkClass","type":"uint32"},
-			{"name":"chainId", "type":"uint32"},
-			{"name":"toAddress","type":"address"},
-			{"name":"tokenAddress","type":"string"},
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"amount","type":"uint256"},
-			{"name":"signature","type":"string"},
-			{"name":"redeemed","type":"uint8"},
-			{"name":"revoked","type":"uint8"}
-		]},
-
-		{"type":"variable","name":"bridgeInfo","inputs":[
-			{"name":"administrator","type":"address"},
-			{"name":"compressedTssECDSAPubKey","type":"string"},
-			{"name":"decompressedTssECDSAPubKey","type":"string"},
-			{"name":"allowKeyGen","type":"bool"},
-			{"name":"halted","type":"bool"},
-			{"name":"unhaltedAt","type":"uint64"},
-			{"name":"unhaltDurationInMomentums","type":"uint64"},
-			{"name":"tssNonce","type":"uint64"},
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"variable","name":"orchestratorInfo","inputs":[
-			{"name":"windowSize","type":"uint64"},
-			{"name":"keyGenThreshold","type":"uint32"},
-			{"name":"confirmationsToFinality","type":"uint32"},
-			{"name":"estimatedMomentumTime","type":"uint32"},
-			{"name":"allowKeyGenHeight","type":"uint64"}
-		]},
-
-		{"type":"variable","name":"networkInfo","inputs":[
-			{"name":"networkClass","type":"uint32"},
-			{"name":"id","type":"uint32"},
-			{"name":"name","type":"string"},
-			{"name":"contractAddress","type":"string"},
-			{"name":"metadata","type":"string"},
-			{"name":"tokenPairs","type":"bytes[]"}
-		]},
-
-		{"type":"variable","name":"tokenPair","inputs":[
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"tokenAddress","type":"string"},
-			{"name":"bridgeable","type":"bool"},
-			{"name":"redeemable","type":"bool"},
-			{"name":"owned","type":"bool"},
-			{"name":"minAmount","type":"uint256"},
-			{"name":"feePercentage","type":"uint32"},
-			{"name":"redeemDelay","type":"uint32"},
-			{"name":"metadata","type":"string"}
-		]},
-
-		{"type":"variable","name":"feeTokenPair","inputs":[
-			{"name":"accumulatedFee","type":"uint256"}
-		]}
-	]"#;
+pub const JSON_BRIDGE: &str = r#"[
+	{"type":"function","name":"WrapToken","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"toAddress","type":"string"}]},
+	{"type":"function","name":"UpdateWrapRequest","inputs":[{"name":"id","type":"hash"},{"name":"signature","type":"string"}]},
+	{"type":"function","name":"SetNetwork","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"name","type":"string"},{"name":"contractAddress","type":"string"},{"name":"metadata","type":"string"}]},
+	{"type":"function","name":"RemoveNetwork","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"}]},
+	{"type":"function","name":"SetTokenPair","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"},{"name":"bridgeable","type":"bool"},{"name":"redeemable","type":"bool"},{"name":"owned","type":"bool"},{"name":"minAmount","type":"uint256"},{"name":"feePercentage","type":"uint32"},{"name":"redeemDelay","type":"uint32"},{"name":"metadata","type":"string"}]},
+	{"type":"function","name":"SetNetworkMetadata","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"metadata","type":"string"}]},
+	{"type":"function","name":"RemoveTokenPair","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"}]},
+	{"type":"function","name":"Halt","inputs":[{"name":"signature","type":"string"}]},
+	{"type":"function","name":"Unhalt","inputs":[]},
+	{"type":"function","name":"Emergency","inputs":[]},
+	{"type":"function","name":"ChangeTssECDSAPubKey","inputs":[{"name":"pubKey","type":"string"},{"name":"oldPubKeySignature","type":"string"},{"name":"newPubKeySignature","type":"string"}]},
+	{"type":"function","name":"ChangeAdministrator","inputs":[{"name":"administrator","type":"address"}]},
+	{"type":"function","name":"ProposeAdministrator","inputs":[{"name":"address","type":"address"}]},
+	{"type":"function","name":"SetAllowKeyGen","inputs":[{"name":"allowKeyGen","type":"bool"}]},
+	{"type":"function","name":"SetRedeemDelay","inputs":[{"name":"redeemDelay","type":"uint64"}]},
+	{"type":"function","name":"SetBridgeMetadata","inputs":[{"name":"metadata","type":"string"}]},
+	{"type":"function","name":"UnwrapToken","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"},{"name":"toAddress","type":"address"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"signature","type":"string"}]},
+	{"type":"function","name":"RevokeUnwrapRequest","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
+	{"type":"function","name":"Redeem","inputs":[{"name":"transactionHash","type":"hash"},{"name":"logIndex","type":"uint32"}]},
+	{"type":"function","name":"NominateGuardians","inputs":[{"name":"guardians","type":"address[]"}]},
+	{"type":"function","name":"SetOrchestratorInfo","inputs":[{"name":"windowSize","type":"uint64"},{"name":"keyGenThreshold","type":"uint32"},{"name":"confirmationsToFinality","type":"uint32"},{"name":"estimatedMomentumTime","type":"uint32"}]},
+	{"type":"variable","name":"wrapRequest","inputs":[{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"toAddress","type":"string"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"},{"name":"amount","type":"uint256"},{"name":"fee","type":"uint256"},{"name":"signature","type":"string"},{"name":"creationMomentumHeight","type":"uint64"}]},
+	{"type":"variable","name":"requestPair","inputs":[{"name":"creationMomentumHeight","type":"uint64"}]},
+	{"type":"variable","name":"unwrapRequest","inputs":[{"name":"registrationMomentumHeight","type":"uint64"},{"name":"networkClass","type":"uint32"},{"name":"chainId","type":"uint32"},{"name":"toAddress","type":"address"},{"name":"tokenAddress","type":"string"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"amount","type":"uint256"},{"name":"signature","type":"string"},{"name":"redeemed","type":"uint8"},{"name":"revoked","type":"uint8"}]},
+	{"type":"variable","name":"bridgeInfo","inputs":[{"name":"administrator","type":"address"},{"name":"compressedTssECDSAPubKey","type":"string"},{"name":"decompressedTssECDSAPubKey","type":"string"},{"name":"allowKeyGen","type":"bool"},{"name":"halted","type":"bool"},{"name":"unhaltedAt","type":"uint64"},{"name":"unhaltDurationInMomentums","type":"uint64"},{"name":"tssNonce","type":"uint64"},{"name":"metadata","type":"string"}]},
+	{"type":"variable","name":"orchestratorInfo","inputs":[{"name":"windowSize","type":"uint64"},{"name":"keyGenThreshold","type":"uint32"},{"name":"confirmationsToFinality","type":"uint32"},{"name":"estimatedMomentumTime","type":"uint32"},{"name":"allowKeyGenHeight","type":"uint64"}]},
+	{"type":"variable","name":"networkInfo","inputs":[{"name":"networkClass","type":"uint32"},{"name":"id","type":"uint32"},{"name":"name","type":"string"},{"name":"contractAddress","type":"string"},{"name":"metadata","type":"string"},{"name":"tokenPairs","type":"bytes[]"}]},
+	{"type":"variable","name":"tokenPair","inputs":[{"name":"tokenStandard","type":"tokenStandard"},{"name":"tokenAddress","type":"string"},{"name":"bridgeable","type":"bool"},{"name":"redeemable","type":"bool"},{"name":"owned","type":"bool"},{"name":"minAmount","type":"uint256"},{"name":"feePercentage","type":"uint32"},{"name":"redeemDelay","type":"uint32"},{"name":"metadata","type":"string"}]},
+	{"type":"variable","name":"feeTokenPair","inputs":[{"name":"accumulatedFee","type":"uint256"}]}
+]"#;
 
 pub const WRAP_TOKEN_METHOD_NAME: &str = "WrapToken";
 pub const UPDATE_WRAP_REQUEST_METHOD_NAME: &str = "UpdateWrapRequest";
@@ -239,7 +81,6 @@ pub const NETWORK_INFO_VARIABLE_NAME: &str = "networkInfo";
 pub const FEE_TOKEN_PAIR_VARIABLE_NAME: &str = "feeTokenPair";
 pub const TOKEN_PAIR_VARIABLE_NAME: &str = "tokenPair";
 
-/// Parsed ABI of the bridge embedded contract (`definition.ABIBridge`).
 pub static ABI_BRIDGE: LazyLock<AbiContract> =
     LazyLock::new(|| AbiContract::from_json_panic(JSON_BRIDGE));
 
@@ -254,7 +95,6 @@ pub const FEE_TOKEN_PAIR_KEY_PREFIX: [u8; 1] = [7];
 pub const NOM_CLASS: u32 = 1;
 pub const EVM_CLASS: u32 = 2;
 
-/// EVM-compatible ABI elementary types used when constructing TSS-signed bridge/liquidity messages.
 pub static UINT256_TY: LazyLock<AbiType> =
     LazyLock::new(|| AbiType::new("uint256").expect("valid uint256"));
 pub static ADDRESS_TY: LazyLock<AbiType> =
@@ -290,47 +130,47 @@ pub struct BridgeInfoVariable {
 }
 
 impl BridgeInfoVariable {
-    pub fn defaults() -> Self {
+    fn default_with(administrator: Address, unhalt_duration_in_momentums: u64) -> Self {
         Self {
-            administrator: INITIAL_BRIDGE_ADMINISTRATOR,
+            administrator,
             compressed_tss_ecdsa_pub_key: GoString::new(),
             decompressed_tss_ecdsa_pub_key: GoString::new(),
             allow_key_gen: false,
             halted: false,
             unhalted_at: 0,
-            unhalt_duration_in_momentums: MIN_UNHALT_DURATION_IN_MOMENTUMS,
+            unhalt_duration_in_momentums,
             tss_nonce: 0,
             metadata: GoString::from("{}"),
         }
     }
 
+    pub fn defaults() -> Self {
+        Self::default_with(
+            INITIAL_BRIDGE_ADMINISTRATOR,
+            MIN_UNHALT_DURATION_IN_MOMENTUMS,
+        )
+    }
+
     pub fn defaults_from_params(params: &ProtocolParams) -> Self {
-        Self {
-            administrator: params.initial_bridge_administrator,
-            compressed_tss_ecdsa_pub_key: GoString::new(),
-            decompressed_tss_ecdsa_pub_key: GoString::new(),
-            allow_key_gen: false,
-            halted: false,
-            unhalted_at: 0,
-            unhalt_duration_in_momentums: params.min_unhalt_duration_in_momentums,
-            tss_nonce: 0,
-            metadata: GoString::from("{}"),
-        }
+        Self::default_with(
+            params.initial_bridge_administrator,
+            params.min_unhalt_duration_in_momentums,
+        )
     }
 
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             BRIDGE_INFO_VARIABLE_NAME,
-            &[
-                self.administrator.into(),
-                AbiValue::from(&self.compressed_tss_ecdsa_pub_key),
-                AbiValue::from(&self.decompressed_tss_ecdsa_pub_key),
-                self.allow_key_gen.into(),
-                self.halted.into(),
-                self.unhalted_at.into(),
-                self.unhalt_duration_in_momentums.into(),
-                self.tss_nonce.into(),
-                AbiValue::from(&self.metadata),
+            abi_vals![
+                self.administrator,
+                self.compressed_tss_ecdsa_pub_key,
+                self.decompressed_tss_ecdsa_pub_key,
+                self.allow_key_gen,
+                self.halted,
+                self.unhalted_at,
+                self.unhalt_duration_in_momentums,
+                self.tss_nonce,
+                self.metadata
             ],
         )?;
         db.put(&BRIDGE_INFO_KEY_PREFIX, &data)?;
@@ -345,33 +185,35 @@ fn parse_bridge_info_variable(
     if data.is_empty() {
         return Ok(defaults);
     }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(BRIDGE_INFO_VARIABLE_NAME, data)?
-        .into_iter();
+    let mut vals = decode_var_values(&ABI_BRIDGE, BRIDGE_INFO_VARIABLE_NAME, data)?;
     Ok(BridgeInfoVariable {
-        administrator: vals.next().unwrap().into_address()?,
-        compressed_tss_ecdsa_pub_key: vals.next().unwrap().into_go_string()?,
-        decompressed_tss_ecdsa_pub_key: vals.next().unwrap().into_go_string()?,
-        allow_key_gen: vals.next().unwrap().into_bool()?,
-        halted: vals.next().unwrap().into_bool()?,
-        unhalted_at: vals.next().unwrap().into_u64()?,
-        unhalt_duration_in_momentums: vals.next().unwrap().into_u64()?,
-        tss_nonce: vals.next().unwrap().into_u64()?,
-        metadata: vals.next().unwrap().into_go_string()?,
+        administrator: abi_next!(vals),
+        compressed_tss_ecdsa_pub_key: abi_next!(vals),
+        decompressed_tss_ecdsa_pub_key: abi_next!(vals),
+        allow_key_gen: abi_next!(vals),
+        halted: abi_next!(vals),
+        unhalted_at: abi_next!(vals),
+        unhalt_duration_in_momentums: abi_next!(vals),
+        tss_nonce: abi_next!(vals),
+        metadata: abi_next!(vals),
     })
 }
 
 pub fn get_bridge_info_variable(db: &dyn Db) -> Result<BridgeInfoVariable, DefinitionError> {
-    let data = db.get(&BRIDGE_INFO_KEY_PREFIX)?;
-    parse_bridge_info_variable(&data, BridgeInfoVariable::defaults())
+    parse_bridge_info_variable(
+        &db.get(&BRIDGE_INFO_KEY_PREFIX)?,
+        BridgeInfoVariable::defaults(),
+    )
 }
 
 pub fn get_bridge_info_variable_with_params(
     db: &dyn Db,
     params: &ProtocolParams,
 ) -> Result<BridgeInfoVariable, DefinitionError> {
-    let data = db.get(&BRIDGE_INFO_KEY_PREFIX)?;
-    parse_bridge_info_variable(&data, BridgeInfoVariable::defaults_from_params(params))
+    parse_bridge_info_variable(
+        &db.get(&BRIDGE_INFO_KEY_PREFIX)?,
+        BridgeInfoVariable::defaults_from_params(params),
+    )
 }
 
 // === NetworkInfo & TokenPair ===
@@ -394,13 +236,13 @@ impl NetworkInfoVariable {
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             NETWORK_INFO_VARIABLE_NAME,
-            &[
-                self.network_class.into(),
-                self.id.into(),
-                AbiValue::from(&self.name),
-                AbiValue::from(&self.contract_address),
-                AbiValue::from(&self.metadata),
-                self.token_pairs.as_slice().into(),
+            abi_vals![
+                self.network_class,
+                self.id,
+                self.name,
+                self.contract_address,
+                self.metadata,
+                self.token_pairs
             ],
         )?;
         db.put(&self.key(), &data)?;
@@ -414,24 +256,17 @@ impl NetworkInfoVariable {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenPair {
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
-    #[serde(rename = "tokenAddress")]
     pub token_address: GoString,
-    #[serde(rename = "bridgeable")]
     pub bridgeable: bool,
-    #[serde(rename = "redeemable")]
     pub redeemable: bool,
-    #[serde(rename = "owned")]
     pub owned: bool,
-    #[serde(rename = "minAmount", with = "bigint_string")]
-    pub min_amount: BigInt,
-    #[serde(rename = "feePercentage")]
+    #[serde(with = "bigint_string")]
+    pub min_amount: I512,
     pub fee_percentage: u32,
-    #[serde(rename = "redeemDelay")]
     pub redeem_delay: u32,
-    #[serde(rename = "metadata")]
     pub metadata: GoString,
 }
 
@@ -447,15 +282,11 @@ pub struct NetworkInfo {
     pub contract_address: GoString,
     #[serde(rename = "metadata")]
     pub metadata: GoString,
-    /// `None` represents Go's `nil` slice (serializes as `"tokenPairs":null` for an absent
-    /// network returned by [`get_network_info_variable`]), while `Some(vec)` serializes as a JSON
-    /// array (`[]` / `[...]`).
     #[serde(rename = "tokenPairs")]
     pub token_pairs: Option<Vec<TokenPair>>,
 }
 
 impl NetworkInfo {
-    /// Returns the token pairs as a slice (empty slice when `token_pairs` is `None`).
     #[inline]
     pub fn token_pairs_slice(&self) -> &[TokenPair] {
         self.token_pairs.as_deref().unwrap_or(&[])
@@ -464,67 +295,41 @@ impl NetworkInfo {
 
 /// Key: `[5] || be_u32(network_class) || be_u32(chain_id)`.
 pub fn get_network_info_key(network_class: u32, chain_id: u32) -> Vec<u8> {
-    join_bytes(&[
-        &NETWORK_INFO_KEY_PREFIX,
-        &network_class.to_be_bytes(),
-        &chain_id.to_be_bytes(),
-    ])
+    key_with_prefix(
+        NETWORK_INFO_KEY_PREFIX[0],
+        &[&network_class.to_be_bytes(), &chain_id.to_be_bytes()],
+    )
+}
+
+fn parse_token_pair(raw: &[u8]) -> Result<TokenPair, DefinitionError> {
+    let mut it = ABI_BRIDGE
+        .unpack_variable(TOKEN_PAIR_VARIABLE_NAME, raw)?
+        .into_iter();
+    Ok(TokenPair {
+        token_standard: abi_next!(it),
+        token_address: abi_next!(it),
+        bridgeable: abi_next!(it),
+        redeemable: abi_next!(it),
+        owned: abi_next!(it),
+        min_amount: abi_next!(it),
+        fee_percentage: abi_next!(it),
+        redeem_delay: abi_next!(it),
+        metadata: abi_next!(it),
+    })
 }
 
 fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(NETWORK_INFO_VARIABLE_NAME, data)?
-        .into_iter();
-    let network_class = vals.next().unwrap().into_u32()?;
-    let id = vals.next().unwrap().into_u32()?;
-    let name = vals.next().unwrap().into_go_string()?;
-    let contract_address = vals.next().unwrap().into_go_string()?;
-    let metadata = vals.next().unwrap().into_go_string()?;
-    let raw_pairs = vals.next().unwrap().into_vec_bytes()?;
-
-    let mut token_pairs = Vec::new();
-    for raw in raw_pairs {
-        if let Ok(pvals) = ABI_BRIDGE.unpack_variable(TOKEN_PAIR_VARIABLE_NAME, &raw) {
-            let mut it = pvals.into_iter();
-            if let (
-                Ok(token_standard),
-                Ok(token_address),
-                Ok(bridgeable),
-                Ok(redeemable),
-                Ok(owned),
-                Ok(min_amount),
-                Ok(fee_percentage),
-                Ok(redeem_delay),
-                Ok(pair_metadata),
-            ) = (
-                it.next().unwrap().into_token_standard(),
-                it.next().unwrap().into_go_string(),
-                it.next().unwrap().into_bool(),
-                it.next().unwrap().into_bool(),
-                it.next().unwrap().into_bool(),
-                it.next().unwrap().into_big_int(),
-                it.next().unwrap().into_u32(),
-                it.next().unwrap().into_u32(),
-                it.next().unwrap().into_go_string(),
-            ) {
-                token_pairs.push(TokenPair {
-                    token_standard,
-                    token_address,
-                    bridgeable,
-                    redeemable,
-                    owned,
-                    min_amount,
-                    fee_percentage,
-                    redeem_delay,
-                    metadata: pair_metadata,
-                });
-            }
-        }
-    }
-
+    let mut vals = decode_var_values(&ABI_BRIDGE, NETWORK_INFO_VARIABLE_NAME, data)?;
+    let network_class = abi_next!(vals);
+    let id = abi_next!(vals);
+    let name = abi_next!(vals);
+    let contract_address = abi_next!(vals);
+    let metadata = abi_next!(vals);
+    let raw_pairs: Vec<Vec<u8>> = abi_next!(vals);
+    let token_pairs = raw_pairs
+        .iter()
+        .filter_map(|raw| parse_token_pair(raw).ok())
+        .collect();
     Ok(NetworkInfo {
         network_class,
         id,
@@ -539,21 +344,20 @@ pub fn encode_network_info(info: &NetworkInfo) -> Result<NetworkInfoVariable, De
     let pairs = info.token_pairs_slice();
     let mut token_pairs = Vec::with_capacity(pairs.len());
     for pair in pairs {
-        let encoded = ABI_BRIDGE.pack_variable(
+        token_pairs.push(ABI_BRIDGE.pack_variable(
             TOKEN_PAIR_VARIABLE_NAME,
-            &[
-                pair.token_standard.into(),
-                AbiValue::from(&pair.token_address),
-                pair.bridgeable.into(),
-                pair.redeemable.into(),
-                pair.owned.into(),
-                AbiValue::from(&pair.min_amount),
-                pair.fee_percentage.into(),
-                pair.redeem_delay.into(),
-                AbiValue::from(&pair.metadata),
+            abi_vals![
+                pair.token_standard,
+                pair.token_address,
+                pair.bridgeable,
+                pair.redeemable,
+                pair.owned,
+                pair.min_amount,
+                pair.fee_percentage,
+                pair.redeem_delay,
+                pair.metadata
             ],
-        )?;
-        token_pairs.push(encoded);
+        )?);
     }
     Ok(NetworkInfoVariable {
         network_class: info.network_class,
@@ -571,40 +375,27 @@ pub fn get_network_info_variable(
     chain_id: u32,
 ) -> Result<NetworkInfo, DefinitionError> {
     let data = db.get(&get_network_info_key(network_class, chain_id))?;
-    match parse_network_info_variable(&data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(NetworkInfo {
-            network_class: 0,
-            id: 0,
-            name: GoString::new(),
-            contract_address: GoString::new(),
-            metadata: GoString::from("{}"),
-            token_pairs: None,
-        }),
-        other => other,
-    }
+    or_default_if_nonexistent(parse_network_info_variable(&data), || NetworkInfo {
+        network_class: 0,
+        id: 0,
+        name: GoString::new(),
+        contract_address: GoString::new(),
+        metadata: GoString::from("{}"),
+        token_pairs: None,
+    })
 }
 
 pub fn get_network_list(db: &dyn Db) -> Result<Vec<NetworkInfo>, DefinitionError> {
-    let mut iterator = db.new_iterator(&NETWORK_INFO_KEY_PREFIX);
     let mut list = Vec::new();
-    loop {
-        if !iterator.next() {
-            if let Some(err) = iterator.error() {
-                deal_with_err(Err::<(), _>(err));
-            }
-            break;
-        }
-        let val = iterator.value().unwrap_or(&[]);
+    scan_prefix_panic(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
         if let Ok(info) = parse_network_info_variable(val) {
             list.push(info);
         }
-    }
-    iterator.release();
+    });
     Ok(list)
 }
 
-/// Returns the token pair of `zts` on `(network_class, chain_id)`, or `DbError::NotFound`
-/// (matching Go `leveldb.ErrNotFound`, NOT `ErrDataNonExistent`).
+/// Returns the token pair of `zts` on `(network_class, chain_id)`, or `DbError::NotFound`.
 pub fn get_token_pair_variable(
     db: &dyn Db,
     network_class: u32,
@@ -612,33 +403,33 @@ pub fn get_token_pair_variable(
     zts: ZenonTokenStandard,
 ) -> Result<TokenPair, DefinitionError> {
     let network_info = get_network_info_variable(db, network_class, chain_id)?;
-    for pair in network_info.token_pairs.into_iter().flatten() {
-        if pair.token_standard == zts {
-            return Ok(pair);
-        }
-    }
-    Err(DefinitionError::Db(DbError::NotFound))
+    network_info
+        .token_pairs
+        .into_iter()
+        .flatten()
+        .find(|p| p.token_standard == zts)
+        .ok_or(DefinitionError::Db(DbError::NotFound))
 }
 
 // === ZtsFeesInfo ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ZtsFeesInfo {
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
-    #[serde(rename = "accumulatedFee", with = "bigint_string")]
-    pub accumulated_fee: BigInt,
+    #[serde(with = "bigint_string")]
+    pub accumulated_fee: I512,
 }
 
 impl ZtsFeesInfo {
     pub fn key(&self) -> Vec<u8> {
-        join_bytes(&[&FEE_TOKEN_PAIR_KEY_PREFIX, self.token_standard.bytes()])
+        key_with_prefix(FEE_TOKEN_PAIR_KEY_PREFIX[0], &[self.token_standard.bytes()])
     }
 
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             FEE_TOKEN_PAIR_VARIABLE_NAME,
-            &[AbiValue::from(&self.accumulated_fee)],
+            abi_vals![self.accumulated_fee],
         )?;
         db.put(&self.key(), &data)?;
         Ok(())
@@ -651,13 +442,8 @@ impl ZtsFeesInfo {
 }
 
 fn parse_zts_fees_info_variable(key: &[u8], data: &[u8]) -> Result<ZtsFeesInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(FEE_TOKEN_PAIR_VARIABLE_NAME, data)?
-        .into_iter();
-    let accumulated_fee = vals.next().unwrap().into_big_int()?;
+    let mut vals = decode_var_values(&ABI_BRIDGE, FEE_TOKEN_PAIR_VARIABLE_NAME, data)?;
+    let accumulated_fee = abi_next!(vals);
     let token_standard = key
         .get(1..)
         .and_then(|s| ZenonTokenStandard::from_bytes(s).ok())
@@ -672,24 +458,20 @@ pub fn get_zts_fees_info_variable(
     db: &dyn Db,
     token_standard: ZenonTokenStandard,
 ) -> Result<ZtsFeesInfo, DefinitionError> {
-    let key = join_bytes(&[&FEE_TOKEN_PAIR_KEY_PREFIX, token_standard.bytes()]);
+    let key = key_with_prefix(FEE_TOKEN_PAIR_KEY_PREFIX[0], &[token_standard.bytes()]);
     let data = db.get(&key)?;
-    match parse_zts_fees_info_variable(&key, &data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(ZtsFeesInfo {
-            token_standard,
-            accumulated_fee: BigInt::ZERO,
-        }),
-        other => other,
-    }
+    or_default_if_nonexistent(parse_zts_fees_info_variable(&key, &data), || ZtsFeesInfo {
+        token_standard,
+        accumulated_fee: I512::ZERO,
+    })
 }
 
 // === RequestPair ===
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestPair {
-    #[serde(rename = "id")]
     pub id: Hash,
-    #[serde(rename = "creationMomentumHeight")]
     pub creation_momentum_height: u64,
 }
 
@@ -701,7 +483,7 @@ impl RequestPair {
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             REQUEST_PAIR_VARIABLE_NAME,
-            &[self.creation_momentum_height.into()],
+            abi_vals![self.creation_momentum_height],
         )?;
         db.put(&self.key(), &data)?;
         Ok(())
@@ -709,17 +491,14 @@ impl RequestPair {
 }
 
 pub fn get_request_pair_key(id: Hash) -> Vec<u8> {
-    join_bytes(&[&REQUEST_PAIR_KEY_PREFIX, id.bytes()])
+    key_with_prefix(REQUEST_PAIR_KEY_PREFIX[0], &[id.bytes()])
 }
 
-fn parse_request_pair(data: &[u8], key: &[u8]) -> Result<RequestPair, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(REQUEST_PAIR_VARIABLE_NAME, data)?
-        .into_iter();
-    let creation_momentum_height = vals.next().unwrap().into_u64()?;
+pub fn get_request_pair_by_id(db: &dyn Db, id: Hash) -> Result<RequestPair, DefinitionError> {
+    let key = get_request_pair_key(id);
+    let data = db.get(&key)?;
+    let mut vals = decode_var_values(&ABI_BRIDGE, REQUEST_PAIR_VARIABLE_NAME, &data)?;
+    let creation_momentum_height = abi_next!(vals);
     let id = Hash::from_bytes(key.get(1..).unwrap_or(&[]))?;
     Ok(RequestPair {
         id,
@@ -727,35 +506,22 @@ fn parse_request_pair(data: &[u8], key: &[u8]) -> Result<RequestPair, Definition
     })
 }
 
-pub fn get_request_pair_by_id(db: &dyn Db, id: Hash) -> Result<RequestPair, DefinitionError> {
-    let key = get_request_pair_key(id);
-    let data = db.get(&key)?;
-    parse_request_pair(&data, &key)
-}
-
 // === WrapTokenRequest ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WrapTokenRequest {
-    #[serde(rename = "networkClass")]
     pub network_class: u32,
-    #[serde(rename = "chainId")]
     pub chain_id: u32,
-    #[serde(rename = "id")]
     pub id: Hash,
-    #[serde(rename = "toAddress")]
     pub to_address: GoString,
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
-    #[serde(rename = "tokenAddress")]
     pub token_address: GoString,
-    #[serde(rename = "amount", with = "bigint_string")]
-    pub amount: BigInt,
-    #[serde(rename = "fee", with = "bigint_string")]
-    pub fee: BigInt,
-    #[serde(rename = "signature")]
+    #[serde(with = "bigint_string")]
+    pub amount: I512,
+    #[serde(with = "bigint_string")]
+    pub fee: I512,
     pub signature: GoString,
-    #[serde(rename = "creationMomentumHeight")]
     pub creation_momentum_height: u64,
 }
 
@@ -767,21 +533,21 @@ impl WrapTokenRequest {
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             WRAP_REQUEST_VARIABLE_NAME,
-            &[
-                self.network_class.into(),
-                self.chain_id.into(),
-                AbiValue::from(&self.to_address),
-                self.token_standard.into(),
-                AbiValue::from(&self.token_address),
-                AbiValue::from(&self.amount),
-                AbiValue::from(&self.fee),
-                AbiValue::from(&self.signature),
-                self.creation_momentum_height.into(),
+            abi_vals![
+                self.network_class,
+                self.chain_id,
+                self.to_address,
+                self.token_standard,
+                self.token_address,
+                self.amount,
+                self.fee,
+                self.signature,
+                self.creation_momentum_height
             ],
         )?;
         let pair = ABI_BRIDGE.pack_variable(
             REQUEST_PAIR_VARIABLE_NAME,
-            &[self.creation_momentum_height.into()],
+            abi_vals![self.creation_momentum_height],
         )?;
         db.put(&get_request_pair_key(self.id), &pair)?;
         db.put(&self.key(), &data)?;
@@ -793,11 +559,10 @@ impl WrapTokenRequest {
 pub fn get_wrap_token_request_key(creation_momentum_height: u64, id: Hash) -> Vec<u8> {
     let complement = (i64::MAX as u64).wrapping_sub(creation_momentum_height) as i64;
     let height_str = complement.to_string();
-    join_bytes(&[
-        &WRAP_TOKEN_REQUEST_KEY_PREFIX,
-        height_str.as_bytes(),
-        id.bytes(),
-    ])
+    key_with_prefix(
+        WRAP_TOKEN_REQUEST_KEY_PREFIX[0],
+        &[height_str.as_bytes(), id.bytes()],
+    )
 }
 
 fn check_wrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
@@ -818,30 +583,18 @@ pub fn parse_wrap_token_request(
     if key.len() < WRAP_TOKEN_REQUEST_ID_OFFSET {
         return Err(DefinitionError::MalformedRequestKey);
     }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(WRAP_REQUEST_VARIABLE_NAME, value)?
-        .into_iter();
-    let network_class = vals.next().unwrap().into_u32()?;
-    let chain_id = vals.next().unwrap().into_u32()?;
-    let to_address = vals.next().unwrap().into_go_string()?;
-    let token_standard = vals.next().unwrap().into_token_standard()?;
-    let token_address = vals.next().unwrap().into_go_string()?;
-    let amount = vals.next().unwrap().into_big_int()?;
-    let fee = vals.next().unwrap().into_big_int()?;
-    let signature = vals.next().unwrap().into_go_string()?;
-    let creation_momentum_height = vals.next().unwrap().into_u64()?;
-    let id = Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?;
+    let mut vals = decode_var_values(&ABI_BRIDGE, WRAP_REQUEST_VARIABLE_NAME, value)?;
     Ok(WrapTokenRequest {
-        network_class,
-        chain_id,
-        id,
-        to_address,
-        token_standard,
-        token_address,
-        amount,
-        fee,
-        signature,
-        creation_momentum_height,
+        network_class: abi_next!(vals),
+        chain_id: abi_next!(vals),
+        to_address: abi_next!(vals),
+        token_standard: abi_next!(vals),
+        token_address: abi_next!(vals),
+        amount: abi_next!(vals),
+        fee: abi_next!(vals),
+        signature: abi_next!(vals),
+        creation_momentum_height: abi_next!(vals),
+        id: Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?,
     })
 }
 
@@ -851,34 +604,11 @@ pub fn get_wrap_token_request_by_id(
 ) -> Result<WrapTokenRequest, DefinitionError> {
     let pair = get_request_pair_by_id(db, id)?;
     let key = get_wrap_token_request_key(pair.creation_momentum_height, pair.id);
-    let data = db.get(&key)?;
-    parse_wrap_token_request(&key, &data)
+    parse_wrap_token_request(&key, &db.get(&key)?)
 }
 
 pub fn get_wrap_token_requests(db: &dyn Db) -> Result<Vec<WrapTokenRequest>, DefinitionError> {
-    let mut iterator = db.new_iterator(&WRAP_TOKEN_REQUEST_KEY_PREFIX);
-    let mut list = Vec::new();
-    loop {
-        if !iterator.next() {
-            if let Some(err) = iterator.error() {
-                let msg = err.to_string();
-                iterator.release();
-                return Err(DefinitionError::Db(DbError::Other(msg)));
-            }
-            break;
-        }
-        let key = iterator.key().unwrap_or(&[]);
-        let val = iterator.value().unwrap_or(&[]);
-        match parse_wrap_token_request(key, val) {
-            Ok(info) => list.push(info),
-            Err(e) => {
-                iterator.release();
-                return Err(e);
-            }
-        }
-    }
-    iterator.release();
-    Ok(list)
+    collect_strict(db, &WRAP_TOKEN_REQUEST_KEY_PREFIX, parse_wrap_token_request)
 }
 
 pub fn scan_wrap_token_requests<F>(db: &dyn Db, visit: F) -> Result<(), DefinitionError>
@@ -903,58 +633,32 @@ where
     C: Fn(&[u8]) -> Result<(), DefinitionError>,
     F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
 {
-    let mut iterator = db.new_iterator(prefix);
-    while iterator.next() {
-        let val = iterator.value().unwrap_or(&[]);
+    scan_prefix(db, prefix, |key, val| {
         if val.is_empty() {
-            iterator.release();
             return Err(VmError::DataNonExistent.into());
         }
-        let key = iterator.key().unwrap_or(&[]);
-        if let Err(e) = check_key(key) {
-            iterator.release();
-            return Err(e);
-        }
-        if let Err(e) = visit(key, val) {
-            iterator.release();
-            return Err(e);
-        }
-    }
-    let iter_err = iterator.error().map(|e| e.to_string());
-    iterator.release();
-    if let Some(msg) = iter_err {
-        return Err(DefinitionError::Db(DbError::Other(msg)));
-    }
-    Ok(())
+        check_key(key)?;
+        visit(key, val)
+    })
 }
 
 // === UnwrapTokenRequest ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnwrapTokenRequest {
-    #[serde(rename = "registrationMomentumHeight")]
     pub registration_momentum_height: u64,
-    #[serde(rename = "networkClass")]
     pub network_class: u32,
-    #[serde(rename = "chainId")]
     pub chain_id: u32,
-    #[serde(rename = "transactionHash")]
     pub transaction_hash: Hash,
-    #[serde(rename = "logIndex")]
     pub log_index: u32,
-    #[serde(rename = "toAddress")]
     pub to_address: Address,
-    #[serde(rename = "tokenAddress")]
     pub token_address: GoString,
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
-    #[serde(rename = "amount", with = "bigint_string")]
-    pub amount: BigInt,
-    #[serde(rename = "signature")]
+    #[serde(with = "bigint_string")]
+    pub amount: I512,
     pub signature: GoString,
-    #[serde(rename = "redeemed")]
     pub redeemed: u8,
-    #[serde(rename = "revoked")]
     pub revoked: u8,
 }
 
@@ -966,17 +670,17 @@ impl UnwrapTokenRequest {
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             UNWRAP_REQUEST_VARIABLE_NAME,
-            &[
-                self.registration_momentum_height.into(),
-                self.network_class.into(),
-                self.chain_id.into(),
-                self.to_address.into(),
-                AbiValue::from(&self.token_address),
-                self.token_standard.into(),
-                AbiValue::from(&self.amount),
-                AbiValue::from(&self.signature),
-                self.redeemed.into(),
-                self.revoked.into(),
+            abi_vals![
+                self.registration_momentum_height,
+                self.network_class,
+                self.chain_id,
+                self.to_address,
+                self.token_address,
+                self.token_standard,
+                self.amount,
+                self.signature,
+                self.redeemed,
+                self.revoked
             ],
         )?;
         db.put(&self.key(), &data)?;
@@ -991,11 +695,10 @@ impl UnwrapTokenRequest {
 
 /// Key: `[2] || transaction_hash[32] || be_u32(log_index)`.
 pub fn get_unwrap_token_request_key(transaction_hash: Hash, log_index: u32) -> Vec<u8> {
-    join_bytes(&[
-        &UNWRAP_TOKEN_REQUEST_KEY_PREFIX,
-        transaction_hash.bytes(),
-        &log_index.to_be_bytes(),
-    ])
+    key_with_prefix(
+        UNWRAP_TOKEN_REQUEST_KEY_PREFIX[0],
+        &[transaction_hash.bytes(), &log_index.to_be_bytes()],
+    )
 }
 
 fn check_unwrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
@@ -1013,23 +716,19 @@ pub fn parse_unwrap_token_request(
         return Err(VmError::DataNonExistent.into());
     }
     check_unwrap_token_request_key(key)?;
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(UNWRAP_REQUEST_VARIABLE_NAME, value)?
-        .into_iter();
-    let registration_momentum_height = vals.next().unwrap().into_u64()?;
-    let network_class = vals.next().unwrap().into_u32()?;
-    let chain_id = vals.next().unwrap().into_u32()?;
-    let to_address = vals.next().unwrap().into_address()?;
-    let token_address = vals.next().unwrap().into_go_string()?;
-    let token_standard = vals.next().unwrap().into_token_standard()?;
-    let amount = vals.next().unwrap().into_big_int()?;
-    let signature = vals.next().unwrap().into_go_string()?;
-    let redeemed = vals.next().unwrap().into_u8()?;
-    let revoked = vals.next().unwrap().into_u8()?;
+    let mut vals = decode_var_values(&ABI_BRIDGE, UNWRAP_REQUEST_VARIABLE_NAME, value)?;
+    let registration_momentum_height = abi_next!(vals);
+    let network_class = abi_next!(vals);
+    let chain_id = abi_next!(vals);
+    let to_address = abi_next!(vals);
+    let token_address = abi_next!(vals);
+    let token_standard = abi_next!(vals);
+    let amount = abi_next!(vals);
+    let signature = abi_next!(vals);
+    let redeemed = abi_next!(vals);
+    let revoked = abi_next!(vals);
     let transaction_hash = Hash::from_bytes(&key[1..1 + HASH_SIZE])?;
-    let mut idx_arr = [0u8; 4];
-    idx_arr.copy_from_slice(&key[1 + HASH_SIZE..1 + HASH_SIZE + 4]);
-    let log_index = u32::from_be_bytes(idx_arr);
+    let log_index = u32::from_be_bytes(key[1 + HASH_SIZE..1 + HASH_SIZE + 4].try_into().unwrap());
     Ok(UnwrapTokenRequest {
         registration_momentum_height,
         network_class,
@@ -1052,34 +751,15 @@ pub fn get_unwrap_token_request_by_tx_hash_and_log(
     log_index: u32,
 ) -> Result<UnwrapTokenRequest, DefinitionError> {
     let key = get_unwrap_token_request_key(tx_hash, log_index);
-    let data = db.get(&key)?;
-    parse_unwrap_token_request(&key, &data)
+    parse_unwrap_token_request(&key, &db.get(&key)?)
 }
 
 pub fn get_unwrap_token_requests(db: &dyn Db) -> Result<Vec<UnwrapTokenRequest>, DefinitionError> {
-    let mut iterator = db.new_iterator(&UNWRAP_TOKEN_REQUEST_KEY_PREFIX);
-    let mut list = Vec::new();
-    loop {
-        if !iterator.next() {
-            if let Some(err) = iterator.error() {
-                let msg = err.to_string();
-                iterator.release();
-                return Err(DefinitionError::Db(DbError::Other(msg)));
-            }
-            break;
-        }
-        let key = iterator.key().unwrap_or(&[]);
-        let val = iterator.value().unwrap_or(&[]);
-        match parse_unwrap_token_request(key, val) {
-            Ok(info) => list.push(info),
-            Err(e) => {
-                iterator.release();
-                return Err(e);
-            }
-        }
-    }
-    iterator.release();
-    Ok(list)
+    collect_strict(
+        db,
+        &UNWRAP_TOKEN_REQUEST_KEY_PREFIX,
+        parse_unwrap_token_request,
+    )
 }
 
 pub fn scan_unwrap_token_requests<F>(db: &dyn Db, visit: F) -> Result<(), DefinitionError>
@@ -1096,39 +776,24 @@ where
 
 // === OrchestratorInfo ===
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OrchestratorInfoParam {
-    pub window_size: u64,
-    pub key_gen_threshold: u32,
-    pub confirmations_to_finality: u32,
-    pub estimated_momentum_time: u32,
-}
-
-impl OrchestratorInfoParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(SET_ORCHESTRATOR_INFO_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            window_size: vals.next().unwrap().into_u64()?,
-            key_gen_threshold: vals.next().unwrap().into_u32()?,
-            confirmations_to_finality: vals.next().unwrap().into_u32()?,
-            estimated_momentum_time: vals.next().unwrap().into_u32()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, SET_ORCHESTRATOR_INFO_METHOD_NAME,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct OrchestratorInfoParam {
+        pub window_size: u64,
+        pub key_gen_threshold: u32,
+        pub confirmations_to_finality: u32,
+        pub estimated_momentum_time: u32,
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestratorInfo {
-    #[serde(rename = "windowSize")]
     pub window_size: u64,
-    #[serde(rename = "keyGenThreshold")]
     pub key_gen_threshold: u32,
-    #[serde(rename = "confirmationsToFinality")]
     pub confirmations_to_finality: u32,
-    #[serde(rename = "estimatedMomentumTime")]
     pub estimated_momentum_time: u32,
-    #[serde(rename = "allowKeyGenHeight")]
     pub allow_key_gen_height: u64,
 }
 
@@ -1140,12 +805,12 @@ impl OrchestratorInfo {
     pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             ORCHESTRATOR_INFO_VARIABLE_NAME,
-            &[
-                self.window_size.into(),
-                self.key_gen_threshold.into(),
-                self.confirmations_to_finality.into(),
-                self.estimated_momentum_time.into(),
-                self.allow_key_gen_height.into(),
+            abi_vals![
+                self.window_size,
+                self.key_gen_threshold,
+                self.confirmations_to_finality,
+                self.estimated_momentum_time,
+                self.allow_key_gen_height
             ],
         )?;
         db.put(&self.key(), &data)?;
@@ -1158,133 +823,75 @@ impl OrchestratorInfo {
     }
 }
 
-fn parse_orchestrator_info_variable(data: &[u8]) -> Result<OrchestratorInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_BRIDGE
-        .unpack_variable(ORCHESTRATOR_INFO_VARIABLE_NAME, data)?
-        .into_iter();
-    Ok(OrchestratorInfo {
-        window_size: vals.next().unwrap().into_u64()?,
-        key_gen_threshold: vals.next().unwrap().into_u32()?,
-        confirmations_to_finality: vals.next().unwrap().into_u32()?,
-        estimated_momentum_time: vals.next().unwrap().into_u32()?,
-        allow_key_gen_height: vals.next().unwrap().into_u64()?,
-    })
-}
-
 pub fn get_orchestrator_info_variable(db: &dyn Db) -> Result<OrchestratorInfo, DefinitionError> {
     let data = db.get(&ORCHESTRATOR_INFO_KEY_PREFIX)?;
-    match parse_orchestrator_info_variable(&data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(OrchestratorInfo::default()),
-        other => other,
-    }
+    or_default_if_nonexistent(
+        decode_var_values(&ABI_BRIDGE, ORCHESTRATOR_INFO_VARIABLE_NAME, &data).and_then(
+            |mut vals| {
+                Ok(OrchestratorInfo {
+                    window_size: abi_next!(vals),
+                    key_gen_threshold: abi_next!(vals),
+                    confirmations_to_finality: abi_next!(vals),
+                    estimated_momentum_time: abi_next!(vals),
+                    allow_key_gen_height: abi_next!(vals),
+                })
+            },
+        ),
+        OrchestratorInfo::default,
+    )
 }
 
 // === Bridge method parameter structs ===
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WrapTokenParam {
-    pub network_class: u32,
-    pub chain_id: u32,
-    pub to_address: GoString,
-}
-
-impl WrapTokenParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(WRAP_TOKEN_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            to_address: vals.next().unwrap().into_go_string()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, WRAP_TOKEN_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WrapTokenParam {
+        pub network_class: u32,
+        pub chain_id: u32,
+        pub to_address: GoString,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateWrapRequestParam {
-    pub id: Hash,
-    pub signature: GoString,
-}
-
-impl UpdateWrapRequestParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(UPDATE_WRAP_REQUEST_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            id: vals.next().unwrap().into_hash()?,
-            signature: vals.next().unwrap().into_go_string()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, UPDATE_WRAP_REQUEST_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UpdateWrapRequestParam {
+        pub id: Hash,
+        pub signature: GoString,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnwrapTokenParam {
-    pub network_class: u32,
-    pub chain_id: u32,
-    pub transaction_hash: Hash,
-    pub log_index: u32,
-    pub to_address: Address,
-    pub token_address: GoString,
-    pub amount: BigInt,
-    pub signature: GoString,
-}
-
-impl UnwrapTokenParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(UNWRAP_TOKEN_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            transaction_hash: vals.next().unwrap().into_hash()?,
-            log_index: vals.next().unwrap().into_u32()?,
-            to_address: vals.next().unwrap().into_address()?,
-            token_address: vals.next().unwrap().into_go_string()?,
-            amount: vals.next().unwrap().into_big_int()?,
-            signature: vals.next().unwrap().into_go_string()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, UNWRAP_TOKEN_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UnwrapTokenParam {
+        pub network_class: u32,
+        pub chain_id: u32,
+        pub transaction_hash: Hash,
+        pub log_index: u32,
+        pub to_address: Address,
+        pub token_address: GoString,
+        pub amount: I512,
+        pub signature: GoString,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevokeUnwrapParam {
-    pub transaction_hash: Hash,
-    pub log_index: u32,
-}
-
-impl RevokeUnwrapParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(REVOKE_UNWRAP_REQUEST_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            transaction_hash: vals.next().unwrap().into_hash()?,
-            log_index: vals.next().unwrap().into_u32()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, REVOKE_UNWRAP_REQUEST_METHOD_NAME,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RevokeUnwrapParam {
+        pub transaction_hash: Hash,
+        pub log_index: u32,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RedeemParam {
-    pub transaction_hash: Hash,
-    pub log_index: u32,
-}
-
-impl RedeemParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(REDEEM_UNWRAP_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            transaction_hash: vals.next().unwrap().into_hash()?,
-            log_index: vals.next().unwrap().into_u32()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, REDEEM_UNWRAP_METHOD_NAME,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RedeemParam {
+        pub transaction_hash: Hash,
+        pub log_index: u32,
     }
 }
 
@@ -1297,7 +904,7 @@ pub struct TokenPairParam {
     pub bridgeable: bool,
     pub redeemable: bool,
     pub owned: bool,
-    pub min_amount: BigInt,
+    pub min_amount: I512,
     pub fee_percentage: u32,
     pub redeem_delay: u32,
     pub metadata: GoString,
@@ -1309,17 +916,17 @@ impl TokenPairParam {
             .unpack_method(SET_TOKEN_PAIR_METHOD, input)?
             .into_iter();
         Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            token_standard: vals.next().unwrap().into_token_standard()?,
-            token_address: vals.next().unwrap().into_go_string()?,
-            bridgeable: vals.next().unwrap().into_bool()?,
-            redeemable: vals.next().unwrap().into_bool()?,
-            owned: vals.next().unwrap().into_bool()?,
-            min_amount: vals.next().unwrap().into_big_int()?,
-            fee_percentage: vals.next().unwrap().into_u32()?,
-            redeem_delay: vals.next().unwrap().into_u32()?,
-            metadata: vals.next().unwrap().into_go_string()?,
+            network_class: abi_next!(vals),
+            chain_id: abi_next!(vals),
+            token_standard: abi_next!(vals),
+            token_address: abi_next!(vals),
+            bridgeable: abi_next!(vals),
+            redeemable: abi_next!(vals),
+            owned: abi_next!(vals),
+            min_amount: abi_next!(vals),
+            fee_percentage: abi_next!(vals),
+            redeem_delay: abi_next!(vals),
+            metadata: abi_next!(vals),
         })
     }
 
@@ -1328,14 +935,14 @@ impl TokenPairParam {
             .unpack_method(REMOVE_TOKEN_PAIR_METHOD_NAME, input)?
             .into_iter();
         Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            token_standard: vals.next().unwrap().into_token_standard()?,
-            token_address: vals.next().unwrap().into_go_string()?,
+            network_class: abi_next!(vals),
+            chain_id: abi_next!(vals),
+            token_standard: abi_next!(vals),
+            token_address: abi_next!(vals),
             bridgeable: false,
             redeemable: false,
             owned: false,
-            min_amount: BigInt::ZERO,
+            min_amount: I512::ZERO,
             fee_percentage: 0,
             redeem_delay: 0,
             metadata: GoString::new(),
@@ -1352,7 +959,7 @@ impl TokenPairParam {
             u8::from(self.redeemable),
             u8::from(self.owned),
         ];
-        let min_amount = big_int_to_bytes(&self.min_amount);
+        let min_amount = i512_to_wire_bytes(self.min_amount);
         let fee = uint32_to_bytes(self.fee_percentage);
         let delay = uint32_to_bytes(self.redeem_delay);
         let meta_hash = crypto::hash_bytes(self.metadata.as_bytes());
@@ -1385,11 +992,11 @@ impl NetworkInfoParam {
             .unpack_method(SET_NETWORK_METHOD_NAME, input)?
             .into_iter();
         Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            name: vals.next().unwrap().into_go_string()?,
-            contract_address: vals.next().unwrap().into_go_string()?,
-            metadata: vals.next().unwrap().into_go_string()?,
+            network_class: abi_next!(vals),
+            chain_id: abi_next!(vals),
+            name: abi_next!(vals),
+            contract_address: abi_next!(vals),
+            metadata: abi_next!(vals),
         })
     }
 
@@ -1398,8 +1005,8 @@ impl NetworkInfoParam {
             .unpack_method(REMOVE_NETWORK_METHOD_NAME, input)?
             .into_iter();
         Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
+            network_class: abi_next!(vals),
+            chain_id: abi_next!(vals),
             name: GoString::new(),
             contract_address: GoString::new(),
             metadata: GoString::new(),
@@ -1407,42 +1014,22 @@ impl NetworkInfoParam {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetNetworkMetadataParam {
-    pub network_class: u32,
-    pub chain_id: u32,
-    pub metadata: GoString,
-}
-
-impl SetNetworkMetadataParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(SET_NETWORK_METADATA_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            network_class: vals.next().unwrap().into_u32()?,
-            chain_id: vals.next().unwrap().into_u32()?,
-            metadata: vals.next().unwrap().into_go_string()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, SET_NETWORK_METADATA_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SetNetworkMetadataParam {
+        pub network_class: u32,
+        pub chain_id: u32,
+        pub metadata: GoString,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeEcdsaPubKeyParam {
-    pub pub_key: GoString,
-    pub old_pub_key_signature: GoString,
-    pub new_pub_key_signature: GoString,
-}
-
-impl ChangeEcdsaPubKeyParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_BRIDGE
-            .unpack_method(CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            pub_key: vals.next().unwrap().into_go_string()?,
-            old_pub_key_signature: vals.next().unwrap().into_go_string()?,
-            new_pub_key_signature: vals.next().unwrap().into_go_string()?,
-        })
+abi_unpack_params! {
+    ABI_BRIDGE, CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ChangeEcdsaPubKeyParam {
+        pub pub_key: GoString,
+        pub old_pub_key_signature: GoString,
+        pub new_pub_key_signature: GoString,
     }
 }

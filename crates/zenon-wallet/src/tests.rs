@@ -7,7 +7,7 @@
 //!
 //! Includes additional edge-case tests for BIP-39, SLIP-0010, and zeroization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -15,11 +15,27 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use serde_json::Value;
+use zenon_common::crypto::hash_sha256_bytes;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
 use zenon_common::types::ZERO_ADDRESS;
+use zenon_testkit::{check_prop_with, prop_assert, prop_assert_eq, prop_assert_ne, PropConfig};
 
-use crate::crypto::{aes_gcm_decrypt, aes_gcm_encrypt};
-use crate::derivation::{derive_for_path, derive_with_index, is_valid_path};
+use crate::bip39::{
+    canonical_mnemonic_to_seed, entropy_to_mnemonic, is_valid_mnemonic, mnemonic_to_entropy,
+    mnemonic_to_seed, parse_mnemonic, wordlist, Entropy, Mnemonic, Seed,
+};
+use crate::crypto::{
+    aes_gcm_decrypt, aes_gcm_encrypt_with_nonce, get_entropy_csprng, verify_signature,
+    GCM_ADDITION_DATA, GCM_NONCE_SIZE,
+};
+use crate::derivation::{
+    derive_for_path, derive_with_index, format_account_path, is_valid_path, parse_account_path,
+    FIRST_HARDENED_INDEX,
+};
 use crate::errors::WalletError;
 use crate::keyfile::{dir_sync_unsupported, key_file_dir, parse_key_file, read_key_file, KeyFile};
 use crate::keypair::KeyPair;
@@ -28,11 +44,17 @@ use crate::keystore::{
     KeyStore,
 };
 use crate::manager::{Config, Manager};
-use crate::password::{derive_argon2id_key, derive_argon2id_rfc9106};
+use crate::password::{derive_argon2id_key, PasswordHash};
 
 const TEST_MNEMONIC: &str = "route become dream access impulse price inform obtain engage ski believe awful absent pig thing vibrant possible exotic flee pepper marble rural fire fancy";
 const TEST_PASSWORD: &str = "secret";
 const MALFORMED_NONCE_LENGTHS: [usize; 4] = [0, 11, 13, 64];
+
+/// Go `aesGCMEncrypt`: seals under a fresh 12-byte CSPRNG nonce, returning `(ciphertext, nonce)`.
+fn aes_gcm_encrypt(key: &[u8], in_text: &[u8]) -> Result<(Vec<u8>, Vec<u8>), WalletError> {
+    let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
+    Ok((aes_gcm_encrypt_with_nonce(key, in_text, &nonce)?, nonce))
+}
 
 fn test_key_store() -> KeyStore {
     let entropy = entropy_from_mnemonic(TEST_MNEMONIC).expect("valid test mnemonic");
@@ -49,8 +71,12 @@ fn encrypted_key_file(ks: &KeyStore, path: &str) -> KeyFile {
     kf
 }
 
-fn test_manager_with_stores(names: &[&str]) -> (tempfile::TempDir, Manager) {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn scratch_dir() -> ScratchDir {
+    ScratchDir::new("zenon_wallet_test").expect("scratch dir")
+}
+
+fn test_manager_with_stores(names: &[&str]) -> (ScratchDir, Manager) {
+    let dir = scratch_dir();
     let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
     m.start().expect("initial start");
     let ks = test_key_store();
@@ -108,10 +134,14 @@ fn require_only_entry(dir: &Path, name: &str) {
 fn is_root_user() -> bool {
     // Probe whether mode 0o500 actually prevents writing in a fresh temp dir (matches Go tests
     // without requiring libc/unsafe).
-    let probe_dir = tempfile::tempdir().expect("probe dir");
+    let probe_dir = scratch_dir();
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o500));
-    let can_write = tempfile::NamedTempFile::new_in(probe_dir.path()).is_ok();
+    let can_write = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(probe_dir.path().join("probe"))
+        .is_ok();
     let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o700));
     can_write
 }
@@ -262,7 +292,7 @@ fn test_key_file_decrypt_malformed_nonce_is_an_error() {
 fn test_read_key_file_malformed_nonce_is_an_error() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
 
     let mut good = kf.clone();
     good.path = dir.path().join("good").to_string_lossy().into_owned();
@@ -333,7 +363,7 @@ fn test_encrypt_refuses_a_key_store_without_entropy() {
 
 #[test]
 fn test_key_file_write_creates_a_private_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let path = dir.path().join("wallet");
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
         .write()
@@ -347,7 +377,7 @@ fn test_key_file_write_creates_a_private_file() {
 fn test_key_file_write_tightens_an_existing_file() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let path = dir.path().join("wallet");
     fs::write(&path, b"old").expect("write old");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
@@ -364,8 +394,8 @@ fn test_key_file_write_tightens_an_existing_file() {
 fn test_key_file_write_replaces_a_symlink() {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let target_dir = tempfile::tempdir().expect("target dir");
+    let dir = scratch_dir();
+    let target_dir = scratch_dir();
     let target = target_dir.path().join("elsewhere");
     fs::write(&target, b"not a key file").expect("write target");
 
@@ -384,7 +414,7 @@ fn test_key_file_write_replaces_a_symlink() {
 
 #[test]
 fn test_key_file_write_long_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let name = "w".repeat(250);
     let path = dir.path().join(&name);
 
@@ -404,8 +434,8 @@ fn test_key_file_write_resolves_the_directory_like_the_rename() {
         return;
     }
 
-    let a = tempfile::tempdir().expect("dir a");
-    let b = tempfile::tempdir().expect("dir b");
+    let a = scratch_dir();
+    let b = scratch_dir();
     fs::create_dir(b.path().join("child")).expect("mkdir child");
     symlink(b.path().join("child"), a.path().join("link")).expect("symlink");
     fs::set_permissions(a.path(), fs::Permissions::from_mode(0o500)).expect("chmod a 0500");
@@ -443,7 +473,7 @@ fn test_key_file_write_reports_an_unsynced_directory() {
         return;
     }
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let path = dir.path().join("wallet");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).expect("chmod 0300");
 
@@ -554,7 +584,7 @@ fn test_key_file_decrypt_rejects_another_base_address() {
 
 #[test]
 fn test_unlock_rejects_another_base_address() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let mut m = Manager::new(Config::new(dir.path().to_string_lossy()));
     m.start().expect("start");
 
@@ -758,7 +788,7 @@ fn write_key_file_omitting_path(ks: &KeyStore, password: &str, real_path: &Path)
 
 #[test]
 fn test_serialized_path_ignored() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks = test_key_store();
 
     let real_path = dir.path().join("real");
@@ -797,7 +827,7 @@ fn test_serialized_path_ignored() {
 
 #[test]
 fn test_serialized_path_variants() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks = test_key_store();
 
     let variants = [
@@ -843,7 +873,7 @@ fn test_serialized_path_variants() {
 
 #[test]
 fn test_serialized_path_colliding() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks1 = test_key_store();
     let entropy2: Vec<u8> = (1u8..=32u8).collect();
     let ks2 = KeyStore::from_entropy(entropy2).expect("ks2");
@@ -881,7 +911,7 @@ fn test_serialized_path_colliding() {
 fn test_relative_wallet_dir_consistency() {
     // Resolve symlinks on both temp base and cwd so relative resolution matches without
     // calling process-global `set_current_dir` (safe under parallel `cargo test`).
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = scratch_dir();
     let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
     let abs_dir = base.join("wallet");
     fs::create_dir_all(&abs_dir).expect("create wallet dir");
@@ -939,7 +969,7 @@ fn test_relative_wallet_dir_consistency() {
 
 #[test]
 fn test_renamed_key_file_loads() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks = test_key_store();
 
     let original = dir.path().join("original");
@@ -1043,7 +1073,7 @@ fn test_bip39_helpers_and_secret_redaction() {
     let kp = ks256.derive_for_index(0).expect("index 0");
     assert_eq!(kp.address, ks256.base_address);
     let kp_dbg = format!("{kp:?}");
-    assert!(!kp_dbg.contains(&hex::encode(kp.seed())));
+    assert!(!kp_dbg.contains(&encode_hex(kp.seed())));
     assert!(kp_dbg.contains("[REDACTED]"));
 
     // KeyPair::from_private_bytes and Signer parity.
@@ -1069,7 +1099,7 @@ fn test_bip39_helpers_and_secret_redaction() {
 
 #[test]
 fn test_manager_scan_filters_dotfiles_backups_dirs_symlinks_and_corrupt_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks = test_key_store();
 
     // Valid keyfile.
@@ -1135,20 +1165,21 @@ fn test_manager_scan_filters_dotfiles_backups_dirs_symlinks_and_corrupt_files() 
 
 #[test]
 fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
-    // Cross-check RFC 9106 fallback directly against `argon2` crate fast path on a 16-byte salt
-    // (short-salt Go oracle vectors are asserted directly from `testdata/vectors/wallet.json`
-    // in `tests/oracle_parity.rs::oracle_short_salt_argon2_parity`).
+    // Pin the sole pure-Rust RFC 9106 Argon2id implementation on a 16-byte salt against the
+    // Go-oracle KAT (`testdata/vectors/wallet.json`: `keyfile_128bit_standard_password`;
+    // short-salt Go oracle vectors are asserted in `tests/oracle_parity.rs::oracle_short_salt_argon2_parity`).
     let salt16 = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
         0xff,
     ];
-    let fast = derive_argon2id_key(b"zenon-test-passphrase-123!", &salt16).expect("fast path");
-    let fallback =
-        derive_argon2id_rfc9106(b"zenon-test-passphrase-123!", &salt16).expect("rfc9106 fallback");
-    assert_eq!(fast, fallback);
+    let derived = derive_argon2id_key(b"zenon-test-passphrase-123!", &salt16).expect("argon2id");
+    assert_eq!(
+        encode_hex(&derived),
+        "be8c30bb54c54b0e4114a696e88247a99a0791bacfae7707b89a660560752f77"
+    );
 
     // Short-salt KeyFile encrypt -> write -> read -> decrypt roundtrip (0-byte and 4-byte salts).
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let ks = test_key_store();
     let nonce = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
@@ -1312,7 +1343,7 @@ fn test_keyfile_version_i64_and_top_level_null_json() {
         "expected KeyFileInvalidVersion for top-level null, got {err:?}"
     );
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = scratch_dir();
     let null_path = dir.path().join("null.json");
     fs::write(&null_path, b"null").expect("write null");
     assert!(matches!(
@@ -1329,12 +1360,12 @@ fn test_keyfile_json_case_fold_duplicate_keys_and_html_escaping() {
     let det = ks
         .encrypt_with_params(
             TEST_PASSWORD,
-            &hex::decode(&salt_hex[2..]).expect("salt"),
-            &hex::decode(&nonce_hex[2..]).expect("nonce"),
+            &decode_hex(&salt_hex[2..]).expect("salt"),
+            &decode_hex(&nonce_hex[2..]).expect("nonce"),
             1_700_000_000,
         )
         .expect("encrypt_with_params");
-    let cipher_hex = format!("0x{}", hex::encode(&det.crypto.cipher_data));
+    let cipher_hex = format!("0x{}", encode_hex(&det.crypto.cipher_data));
     let base_addr = ks.base_address.to_string();
 
     // Case-variant keys (including Go Unicode SimpleFold U+212A Kelvin 'K' -> 'k' and U+017F 'ſ' -> 's'),
@@ -1400,4 +1431,454 @@ fn test_keyfile_json_case_fold_duplicate_keys_and_html_escaping() {
     // Round-trip via serde_json recovers the exact Path string.
     let raw_roundtrip: KeyFile = serde_json::from_str(&pretty).expect("deserialize pretty");
     assert_eq!(raw_roundtrip.path, html_kf.path);
+}
+
+// ============================================================================
+// Phase 0b: Hand-Rolled BIP-39 Wordlist Integrity & Shrinking Property Tests
+// ============================================================================
+
+#[test]
+fn test_bip39_wordlist_canonical_sha256_and_zeroize_types() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<Entropy>();
+    assert_zeroize_on_drop::<Mnemonic>();
+    assert_zeroize_on_drop::<Seed>();
+    assert_zeroize_on_drop::<KeyPair>();
+    assert_zeroize_on_drop::<KeyStore>();
+    assert_zeroize_on_drop::<PasswordHash>();
+
+    let list = wordlist();
+    assert_eq!(list.len(), 2048);
+    assert_eq!(list[0], "abandon");
+    assert_eq!(list[2047], "zoo");
+    assert!(
+        list.windows(2).all(|w| w[0] < w[1]),
+        "BIP-39 English wordlist must be strictly sorted"
+    );
+    assert!(
+        list.iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase())),
+        "BIP-39 English words must be non-empty lowercase ASCII"
+    );
+
+    let sha = encode_hex(&hash_sha256_bytes(include_bytes!("bip39_english.txt")));
+    assert_eq!(
+        sha,
+        "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+    );
+
+    let ent_bytes = [0x42u8; 16];
+    let mnem = entropy_to_mnemonic(&ent_bytes).expect("mnemonic");
+    let (_, ent) = parse_mnemonic(mnem.as_str()).expect("parse");
+    let seed = canonical_mnemonic_to_seed(&mnem, "");
+
+    let mnem_dbg = format!("{mnem:?}");
+    assert!(mnem_dbg.contains("[REDACTED]"));
+    assert!(!mnem_dbg.contains(mnem.as_str()));
+
+    let ent_dbg = format!("{ent:?}");
+    assert!(ent_dbg.contains("[REDACTED]"));
+    assert!(!ent_dbg.contains("42"));
+
+    let seed_dbg = format!("{seed:?}");
+    assert!(seed_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection() {
+    let cfg = PropConfig::from_env().cases(256);
+    let list = wordlist();
+
+    check_prop_with(
+        "bip39_entropy_mnemonic_roundtrip_and_checksum_rejection",
+        cfg,
+        |g| {
+            let ent_len = *g.one_of(&[16usize, 20, 24, 28, 32]);
+            let entropy = g.bytes(ent_len..=ent_len);
+            let mnemonic = entropy_to_mnemonic(&entropy)
+                .map_err(|e| format!("entropy_to_mnemonic({ent_len}B) failed: {e}"))?;
+
+            let words: Vec<&str> = mnemonic.as_str().split(' ').collect();
+            let expected_words = (ent_len / 4) * 3;
+            prop_assert_eq!(words.len(), expected_words);
+            prop_assert!(is_valid_mnemonic(mnemonic.as_str()));
+
+            let decoded = mnemonic_to_entropy(mnemonic.as_str())
+                .map_err(|e| format!("mnemonic_to_entropy failed: {e}"))?;
+            prop_assert_eq!(decoded.as_bytes(), entropy.as_slice());
+
+            // Whitespace normalization (leading/trailing/tabs/newlines) recovers canonical phrase.
+            let messy = format!("  \t{}\n  ", words.join("  \t "));
+            let (canon, messy_ent) = parse_mnemonic(&messy)
+                .map_err(|e| format!("messy whitespace parse failed: {e}"))?;
+            prop_assert_eq!(canon.as_str(), mnemonic.as_str());
+            prop_assert_eq!(messy_ent.as_bytes(), entropy.as_slice());
+
+            // Flipping bit 0 of the last word ALWAYS flips a checksum bit (cs_bits in 4..=8),
+            // so the mutated mnemonic MUST be rejected.
+            let last_idx = list
+                .binary_search(&words[expected_words - 1])
+                .expect("last word is in wordlist");
+            let mut bad_cs_words = words.clone();
+            bad_cs_words[expected_words - 1] = list[last_idx ^ 1];
+            let bad_cs = bad_cs_words.join(" ");
+            prop_assert!(!is_valid_mnemonic(&bad_cs));
+            prop_assert!(matches!(
+                mnemonic_to_entropy(&bad_cs),
+                Err(WalletError::Bip39(_))
+            ));
+
+            // Unknown or uppercase word MUST be rejected.
+            let mut bad_word_words = words.clone();
+            let pos = g.choose_index(expected_words);
+            let upper = bad_word_words[pos].to_ascii_uppercase();
+            bad_word_words[pos] = &upper;
+            let bad_upper = bad_word_words.join(" ");
+            prop_assert!(!is_valid_mnemonic(&bad_upper));
+            prop_assert!(matches!(
+                mnemonic_to_entropy(&bad_upper),
+                Err(WalletError::Bip39(_))
+            ));
+
+            // Invalid entropy byte lengths MUST be rejected.
+            let mut too_long = entropy.clone();
+            too_long.push(0);
+            prop_assert!(matches!(
+                entropy_to_mnemonic(&too_long),
+                Err(WalletError::Bip39(_))
+            ));
+            let too_short = &entropy[..ent_len - 1];
+            prop_assert!(matches!(
+                entropy_to_mnemonic(too_short),
+                Err(WalletError::Bip39(_))
+            ));
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_bip39_pbkdf2_seed_determinism_and_passphrase_sensitivity() {
+    let cfg = PropConfig::from_env().cases(32);
+
+    check_prop_with("bip39_pbkdf2_seed_determinism", cfg, |g| {
+        let ent_len = *g.one_of(&[16usize, 20, 24, 28, 32]);
+        let entropy = g.bytes(ent_len..=ent_len);
+        let mnemonic = entropy_to_mnemonic(&entropy)
+            .map_err(|e| format!("entropy_to_mnemonic failed: {e}"))?;
+        let pass_a = g.ascii_string(0..=16);
+        let mut pass_b = g.ascii_string(0..=16);
+        if pass_b == pass_a {
+            pass_b.push('!');
+        }
+
+        let seed_a1 = canonical_mnemonic_to_seed(&mnemonic, &pass_a);
+        let seed_a2 = mnemonic_to_seed(mnemonic.as_str(), &pass_a)
+            .map_err(|e| format!("mnemonic_to_seed failed: {e}"))?;
+        prop_assert_eq!(seed_a1.as_bytes(), seed_a2.as_bytes());
+
+        // Extra whitespace normalizes to identical canonical seed.
+        let spaced = format!("  {}  ", mnemonic.as_str().replace(' ', "   "));
+        let seed_spaced = mnemonic_to_seed(&spaced, &pass_a)
+            .map_err(|e| format!("mnemonic_to_seed(spaced) failed: {e}"))?;
+        prop_assert_eq!(seed_spaced.as_bytes(), seed_a1.as_bytes());
+
+        // Distinct passphrase produces a distinct 64-byte seed.
+        let seed_b = canonical_mnemonic_to_seed(&mnemonic, &pass_b);
+        prop_assert_ne!(seed_a1.as_bytes(), seed_b.as_bytes());
+        Ok(())
+    });
+}
+
+#[test]
+fn prop_aes256_gcm_roundtrip_wrong_key_tampered_aad_and_ciphertext() {
+    let cfg = PropConfig::from_env().cases(256);
+
+    check_prop_with("aes256_gcm_roundtrip_and_tamper_rejection", cfg, |g| {
+        let key = g.fixed_bytes::<32>();
+        let mut wrong_key = g.fixed_bytes::<32>();
+        if wrong_key == key {
+            wrong_key[0] ^= 0x01;
+        }
+        let nonce = g.fixed_bytes::<GCM_NONCE_SIZE>();
+        let plaintext = g.bytes(0..=128);
+
+        let ct = aes_gcm_encrypt_with_nonce(&key, &plaintext, &nonce)
+            .map_err(|e| format!("encrypt failed: {e}"))?;
+        prop_assert_eq!(ct.len(), plaintext.len() + 16);
+
+        // Round-trip under exact key, nonce, and AAD "zenon".
+        let pt = aes_gcm_decrypt(&key, &ct, &nonce).map_err(|e| format!("decrypt failed: {e}"))?;
+        prop_assert_eq!(pt, plaintext);
+
+        // Wrong key MUST fail authentication.
+        prop_assert!(aes_gcm_decrypt(&wrong_key, &ct, &nonce).is_err());
+
+        // Single-bit flip in ciphertext/tag MUST fail authentication.
+        let mut bad_ct = ct.clone();
+        let flip_idx = g.choose_index(bad_ct.len());
+        let flip_bit = 1u8 << g.range_usize(0..=7);
+        bad_ct[flip_idx] ^= flip_bit;
+        prop_assert!(aes_gcm_decrypt(&key, &bad_ct, &nonce).is_err());
+
+        // Single-bit flip in nonce MUST fail authentication.
+        let mut bad_nonce = nonce;
+        let nonce_idx = g.choose_index(GCM_NONCE_SIZE);
+        bad_nonce[nonce_idx] ^= 1u8 << g.range_usize(0..=7);
+        prop_assert!(aes_gcm_decrypt(&key, &ct, &bad_nonce).is_err());
+
+        // Tampered AAD (!= b"zenon") MUST fail authentication in both directions.
+        let mut bad_aad = g.bytes(0..=16);
+        if bad_aad.as_slice() == GCM_ADDITION_DATA {
+            bad_aad.push(b'!');
+        }
+        let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte key");
+        prop_assert!(cipher
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &ct,
+                    aad: &bad_aad,
+                },
+            )
+            .is_err());
+        let ct_wrong_aad = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: &bad_aad,
+                },
+            )
+            .expect("encrypt with wrong aad");
+        prop_assert!(aes_gcm_decrypt(&key, &ct_wrong_aad, &nonce).is_err());
+
+        // Non-12-byte nonces MUST return KeyFileInvalidNonce cleanly.
+        let mut bad_len = g.range_usize(0..=32);
+        if bad_len == GCM_NONCE_SIZE {
+            bad_len = GCM_NONCE_SIZE + 1;
+        }
+        let malformed_nonce = vec![0u8; bad_len];
+        prop_assert!(matches!(
+            aes_gcm_encrypt_with_nonce(&key, &plaintext, &malformed_nonce),
+            Err(WalletError::KeyFileInvalidNonce)
+        ));
+        prop_assert!(matches!(
+            aes_gcm_decrypt(&key, &ct, &malformed_nonce),
+            Err(WalletError::KeyFileInvalidNonce)
+        ));
+        Ok(())
+    });
+}
+
+#[test]
+fn prop_slip0010_derivation_determinism_and_path_parser() {
+    let cfg = PropConfig::from_env().cases(256);
+
+    check_prop_with("slip0010_derivation_and_path_parser", cfg, |g| {
+        let seed = g.fixed_bytes::<64>();
+        let index = g.boundary_u32();
+        let message = g.bytes(0..=64);
+
+        let path = format_account_path(index);
+        prop_assert_eq!(parse_account_path(&path), Some(index));
+        prop_assert!(is_valid_path(&path));
+
+        // Canonical BIP-44 parser rejects leading zeros, non-hardened segments, and suffixes.
+        let leading_zero = format!("m/44'/73404'/0{index}'");
+        prop_assert_eq!(parse_account_path(&leading_zero), None);
+        let unhardened = format!("m/44'/73404'/{index}");
+        prop_assert_eq!(parse_account_path(&unhardened), None);
+        prop_assert!(!is_valid_path(&unhardened));
+        let trailing_nl = format!("{path}\n");
+        prop_assert_eq!(parse_account_path(&trailing_nl), None);
+        prop_assert!(!is_valid_path(&trailing_nl));
+
+        if index < FIRST_HARDENED_INDEX {
+            let kp1 = derive_with_index(index, &seed)
+                .map_err(|e| format!("derive_with_index({index}) failed: {e}"))?;
+            let kp2 = derive_for_path(&path, &seed)
+                .map_err(|e| format!("derive_for_path({path}) failed: {e}"))?;
+            prop_assert_eq!(kp1, kp2);
+
+            let sig = kp1.sign(&message);
+            prop_assert!(kp1.verify(&message, &sig));
+            prop_assert_eq!(
+                verify_signature(&kp1.public, &message, &sig)
+                    .map_err(|e| format!("verify_signature failed: {e}"))?,
+                true
+            );
+            let mut bad_sig = sig;
+            bad_sig[g.choose_index(bad_sig.len())] ^= 1u8 << g.range_usize(0..=7);
+            prop_assert!(!kp1.verify(&message, &bad_sig));
+        } else {
+            prop_assert!(matches!(
+                derive_with_index(index, &seed),
+                Err(WalletError::NoPublicDerivation)
+            ));
+        }
+
+        // Arbitrary multi-segment hardened path derivation determinism.
+        let segs = g.vec_of(1..=4, |g| g.u32() & (FIRST_HARDENED_INDEX - 1));
+        let mut custom_path = String::from("m");
+        for seg in &segs {
+            custom_path.push_str(&format!("/{seg}'"));
+        }
+        prop_assert!(is_valid_path(&custom_path));
+        let kp_a = derive_for_path(&custom_path, &seed)
+            .map_err(|e| format!("derive custom {custom_path} failed: {e}"))?;
+        let kp_b = derive_for_path(&custom_path, &seed)
+            .map_err(|e| format!("repeat derive custom {custom_path} failed: {e}"))?;
+        prop_assert_eq!(kp_a, kp_b);
+        Ok(())
+    });
+}
+
+#[test]
+fn prop_argon2id_short_and_standard_salts_t6_rs09() {
+    // 1. Pairwise distinctness across every short salt length 0..=7 plus standard 16-byte salt.
+    let salt_lens = [0usize, 1, 2, 3, 4, 5, 6, 7, 16];
+    let mut seen_keys = HashSet::with_capacity(salt_lens.len());
+    for &len in &salt_lens {
+        let salt: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(1)).collect();
+        let key = derive_argon2id_key(b"zenon-salt-len-domain", &salt)
+            .unwrap_or_else(|e| panic!("argon2id(salt_len={len}) failed: {e}"));
+        assert_ne!(key, [0u8; 32], "derived key must be non-zero for len={len}");
+        assert!(
+            seen_keys.insert(key),
+            "salt_len={len} collided with another salt length"
+        );
+    }
+
+    // 2. Determinism, password sensitivity, and salt sensitivity across random short & 16B salts.
+    let cfg = PropConfig::from_env().cases(4);
+
+    check_prop_with("argon2id_short_and_standard_salts", cfg, |g| {
+        let salt_len = *g.one_of(&salt_lens);
+        let salt = g.bytes(salt_len..=salt_len);
+        let mut other_salt = salt.clone();
+        if let Some(first) = other_salt.first_mut() {
+            *first ^= 0x01;
+        } else {
+            other_salt.push(0x01);
+        }
+        let password = g.ascii_string(0..=24);
+        let mut wrong_password = g.ascii_string(0..=24);
+        if wrong_password == password {
+            wrong_password.push('x');
+        }
+
+        let k1 = derive_argon2id_key(password.as_bytes(), &salt)
+            .map_err(|e| format!("argon2id(salt_len={salt_len}) failed: {e}"))?;
+        let k_repeat = derive_argon2id_key(password.as_bytes(), &salt)
+            .map_err(|e| format!("argon2id repeat failed: {e}"))?;
+        prop_assert_eq!(k1, k_repeat);
+        prop_assert_ne!(k1, [0u8; 32]);
+
+        let k_wrong_pw = derive_argon2id_key(wrong_password.as_bytes(), &salt)
+            .map_err(|e| format!("argon2id wrong password failed: {e}"))?;
+        prop_assert_ne!(k1, k_wrong_pw);
+
+        let k_other_salt = derive_argon2id_key(password.as_bytes(), &other_salt)
+            .map_err(|e| format!("argon2id other salt failed: {e}"))?;
+        prop_assert_ne!(k1, k_other_salt);
+        Ok(())
+    });
+}
+
+#[test]
+fn prop_keyfile_atomic_write_and_defensive_copy_pr258() {
+    let cfg = PropConfig::from_env().cases(4);
+
+    check_prop_with("keyfile_atomic_write_and_defensive_copy", cfg, |g| {
+        let dir = scratch_dir();
+        let ent_len = *g.one_of(&[16usize, 32]);
+        let entropy = g.bytes(ent_len..=ent_len);
+        let password = g.ascii_string(1..=16);
+        let mut wrong_password = g.ascii_string(1..=16);
+        if wrong_password == password {
+            wrong_password.push('?');
+        }
+        let suffix = encode_hex(&g.fixed_bytes::<6>());
+        let file_name = format!("wallet_{suffix}");
+        let real_path = dir.path().join(&file_name);
+        let real_str = real_path.to_string_lossy().into_owned();
+
+        let ks = KeyStore::from_entropy(entropy.clone())
+            .map_err(|e| format!("KeyStore::from_entropy failed: {e}"))?;
+        let mut kf = ks
+            .encrypt(&password)
+            .map_err(|e| format!("KeyStore::encrypt failed: {e}"))?;
+        kf.path = real_str.clone();
+        kf.write()
+            .map_err(|e| format!("KeyFile::write failed: {e}"))?;
+
+        // Atomic 0600 regular file with zero leftover temp files.
+        require_private_key_file(&real_path);
+        require_only_entry(dir.path(), &file_name);
+
+        // Overwrite embedded "Path" with a decoy string on disk -> Manager scan MUST ignore it.
+        let mut raw_val: Value =
+            serde_json::to_value(&kf).map_err(|e| format!("to_value failed: {e}"))?;
+        raw_val["Path"] = Value::String("/decoy/serialized/path".to_string());
+        fs::write(
+            &real_path,
+            serde_json::to_vec(&raw_val).map_err(|e| format!("to_vec failed: {e}"))?,
+        )
+        .map_err(|e| format!("write decoy failed: {e}"))?;
+
+        let mut mgr = Manager::new(Config::new(dir.path().to_string_lossy()));
+        mgr.start()
+            .map_err(|e| format!("Manager::start failed: {e}"))?;
+
+        // PR #258 defensive copy: mutating returned KeyFile must NOT affect Manager's cached copy.
+        let mut copy = mgr
+            .get_key_file(&file_name)
+            .map_err(|e| format!("get_key_file failed: {e}"))?;
+        prop_assert_eq!(copy.path.as_str(), real_str.as_str());
+        let orig_cipher = copy.crypto.cipher_data.clone();
+        let orig_nonce = copy.crypto.aes_nonce.clone();
+        let orig_salt = copy.crypto.argon2_params.salt.clone();
+        let orig_addr = copy.base_address;
+
+        copy.path = "/mutated/path".to_string();
+        copy.base_address = ZERO_ADDRESS;
+        copy.crypto.cipher_data[0] ^= 0xff;
+        copy.crypto.aes_nonce[0] ^= 0xff;
+        copy.crypto.argon2_params.salt[0] ^= 0xff;
+
+        let fresh = mgr
+            .get_key_file(&file_name)
+            .map_err(|e| format!("second get_key_file failed: {e}"))?;
+        prop_assert_eq!(fresh.path, real_str);
+        prop_assert_eq!(fresh.base_address, orig_addr);
+        prop_assert_eq!(fresh.crypto.cipher_data, orig_cipher);
+        prop_assert_eq!(fresh.crypto.aes_nonce, orig_nonce);
+        prop_assert_eq!(fresh.crypto.argon2_params.salt, orig_salt);
+
+        // Wrong password fails; right password unlocks and recovers exact entropy.
+        prop_assert!(matches!(
+            mgr.get_key_file_and_decrypt(&file_name, &wrong_password),
+            Err(WalletError::WrongPassword)
+        ));
+        mgr.unlock(&file_name, &password)
+            .map_err(|e| format!("unlock failed: {e}"))?;
+        prop_assert!(mgr
+            .is_unlocked(&file_name)
+            .map_err(|e| format!("is_unlocked failed: {e}"))?);
+        let unlocked = mgr
+            .get_key_store(&file_name)
+            .map_err(|e| format!("get_key_store failed: {e}"))?;
+        prop_assert_eq!(unlocked.entropy.as_slice(), entropy.as_slice());
+
+        mgr.lock(&file_name);
+        prop_assert!(!mgr
+            .is_unlocked(&file_name)
+            .map_err(|e| format!("is_unlocked after lock failed: {e}"))?);
+        prop_assert!(matches!(
+            mgr.get_key_store(&file_name),
+            Err(WalletError::KeyStoreLocked)
+        ));
+        Ok(())
+    });
 }

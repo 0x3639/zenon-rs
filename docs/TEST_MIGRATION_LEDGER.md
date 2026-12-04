@@ -37,11 +37,11 @@
 
 | # | Crate | File / Module | Kind | Test Count | Test LOC | Status | v2 Migration Disposition |
 |---:|---|---|---|---:|---:|---|---|
-| 1 | `zenon-abi` | `crates/zenon-abi/src/constants/embedded.rs` | `inline_cfg_test` | 2 | 105 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 2 | `zenon-abi` | `crates/zenon-abi/src/abi/mod.rs` | `inline_cfg_test` | 15 | 740 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 3 | `zenon-abi` | `crates/zenon-abi/src/definition/mod.rs` | `inline_cfg_test` | 0 | 2 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 4 | `zenon-abi` | `crates/zenon-abi/src/definition/tests.rs` | `src_test_mod` | 15 | 1918 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 5 | `zenon-abi` | `crates/zenon-abi/tests/oracle_parity.rs` | `integration_test` | 6 | 829 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
+| 1 | `zenon-abi` | `crates/zenon-abi/src/constants/embedded.rs` | `inline_cfg_test` | 2 | 102 | `PORTED_V2` | Phase 0b: ported 2/2 onto `const U256` (zero `LazyLock<BigInt>`; zero weakened assertions) |
+| 2 | `zenon-abi` | `crates/zenon-abi/src/abi/mod.rs` | `inline_cfg_test` | 22 | 1061 | `PORTED_V2` | Phase 0b: ported 15/15 + added 7 `zenon-testkit` shrinking props (`u256` wrap, `bool` strict padding, inline `string[2]` `virtualArgs` quirk, Issue #269 alias budget, PR #339 repack/trailing bytes, fixed-bytes/array bounds, malformed fuzz) |
+| 3 | `zenon-abi` | `crates/zenon-abi/src/definition/mod.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 0b: kept `#[cfg(test)] mod tests;` unchanged |
+| 4 | `zenon-abi` | `crates/zenon-abi/src/definition/tests.rs` | `src_test_mod` | 18 | 2229 | `PORTED_V2` | Phase 0b: ported 15/15 onto stack `I512`/`U256` (+ `bigint_string` `>= 2^512` overflow rejection) + added 3 `zenon-testkit` shrinking props (`le_u64` vs `be_u64` keys, PR #236 sub-range isolation, tombstone/bridge fail-closed) |
+| 5 | `zenon-abi` | `crates/zenon-abi/tests/oracle_parity.rs` | `integration_test` | 6 | 830 | `PORTED_V2` | Phase 0b: ported 6/6 golden-vector suites onto `I512` & `zenon-common` hex (0 assertions weakened) |
 | 6 | `zenon-app` | `crates/zenon-app/src/action_license.rs` | `inline_cfg_test` | 1 | 14 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 7 | `zenon-app` | `crates/zenon-app/src/action_version.rs` | `inline_cfg_test` | 1 | 14 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 8 | `zenon-app` | `crates/zenon-app/src/cli.rs` | `inline_cfg_test` | 12 | 262 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
@@ -144,8 +144,8 @@
 | 105 | `zenon-node` | `crates/zenon-node/tests/chain_tests.rs` | `integration_test` | 22 | 1390 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 106 | `zenon-node` | `crates/zenon-node/tests/protocol_mock_tests.rs` | `integration_test` | 69 | 5039 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 107 | `zenon-node` | `crates/zenon-node/tests/verifier_context_test.rs` | `integration_test` | 7 | 728 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 108 | `zenon-nom` | `crates/zenon-nom/tests/nom_unit_tests.rs` | `integration_test` | 47 | 2085 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 109 | `zenon-nom` | `crates/zenon-nom/tests/oracle_parity.rs` | `integration_test` | 2 | 897 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
+| 108 | `zenon-nom` | `crates/zenon-nom/tests/nom_unit_tests.rs` | `integration_test` | 48 | 2101 | `PORTED_V2` | Phase 0b: ported 47/47 onto `WireInt` & native iterative `protowire`/`rlp`/`go_json` (0 assertions weakened) + added `test_de_proto_momentum_error_precedence` (`hash -> previous_hash -> changes_hash -> content`) |
+| 109 | `zenon-nom` | `crates/zenon-nom/tests/oracle_parity.rs` | `integration_test` | 2 | 923 | `PORTED_V2` | Phase 0b: ported 2/2 golden-vector suites + strengthened with `proto_encoded_len()` & `rlp_encoded_len()` checks on every vector |
 | 110 | `zenon-p2p` | `crates/zenon-p2p/src/config.rs` | `inline_cfg_test` | 3 | 222 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 111 | `zenon-p2p` | `crates/zenon-p2p/src/message.rs` | `inline_cfg_test` | 2 | 43 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 112 | `zenon-p2p` | `crates/zenon-p2p/src/peer_error.rs` | `inline_cfg_test` | 3 | 96 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
@@ -249,9 +249,9 @@
 | 210 | `zenon-vm` | `crates/zenon-vm/src/embedded/implementation/group_a/test_support.rs` | `src_test_mod` | 0 | 342 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 211 | `zenon-vm` | `crates/zenon-vm/src/embedded/implementation/group_a/token.rs` | `inline_cfg_test` | 3 | 214 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
 | 212 | `zenon-vm` | `crates/zenon-vm/tests/oracle_parity.rs` | `integration_test` | 17 | 3854 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
-| 213 | `zenon-wallet` | `crates/zenon-wallet/src/lib.rs` | `inline_cfg_test` | 0 | 2 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 214 | `zenon-wallet` | `crates/zenon-wallet/src/tests.rs` | `src_test_mod` | 37 | 1403 | `ACTIVE_V1` | KEEP (port cleanly onto v2 types/APIs in crate's target phase; zero weakened assertions) |
-| 215 | `zenon-wallet` | `crates/zenon-wallet/tests/oracle_parity.rs` | `integration_test` | 6 | 594 | `ACTIVE_V1` | KEEP (Golden-vector differential conformance gate; zero assertions may weaken) |
+| 213 | `zenon-wallet` | `crates/zenon-wallet/src/lib.rs` | `inline_cfg_test` | 0 | 2 | `PORTED_V2` | Phase 0b: kept `#[cfg(test)] mod tests;` unchanged |
+| 214 | `zenon-wallet` | `crates/zenon-wallet/src/tests.rs` | `src_test_mod` | 44 | 1884 | `PORTED_V2` | Phase 0b: ported 37/37 (`ScratchDir`/`zenon-common` hex; zero `argon2`/`bip39`/`ed25519-dalek`/`rand`/`regex`; replaced `argon2`-crate cross-check in `test_short_salt_argon2id_fallback_and_missing_salt_keyfile` with Go-oracle KAT from `testdata/vectors/wallet.json` after removing `argon2`) + added 7 tests (BIP-39 SHA-256 & zeroize + 6 `zenon-testkit` shrinking props for BIP-39, PBKDF2, AES-GCM, SLIP-0010, Argon2id determinism/password-sensitivity/salt-sensitivity/pairwise-distinctness across `0..=7B` & `16B` salts, PR #258 atomic KeyFile) |
+| 215 | `zenon-wallet` | `crates/zenon-wallet/tests/oracle_parity.rs` | `integration_test` | 6 | 596 | `PORTED_V2` | Phase 0b: ported 6/6 golden-vector suites onto sole RFC 9106 Argon2id & hand-rolled BIP-39 (0 assertions weakened) |
 
 ## 4. New v2 Test Modules Added (Phases 0–8)
 
@@ -279,3 +279,5 @@
 | N20 | Phase 0a | `zenon-common` | `crates/zenon-common/src/sync.rs` | `inline_cfg_test` | 7 | 121 | Poison-proof `Mutex`/`RwLock`/`Condvar` + sound non-LIFO `lock_rank` order checks + rank-free `Debug` |
 | N21 | Phase 0a | `zenon-common` | `crates/zenon-common/src/types/bech32.rs` | `inline_cfg_test` | 4 | 106 | Pure-Rust BIP-173/350 Bech32 (`pad=true` T6, len 90/91 boundary) + `zenon-testkit` roundtrip |
 | N22 | Phase 0a | `zenon-common` | `crates/zenon-common/tests/bend_arith_abi.rs` | `integration_test` | 3 | 348 | Layer-local Bend 2.0.40 `arith_abi/trace.bend` differential parity (`floor_div`/`trunc_div`, `bech32`, `wrap`/`u256`) |
+| N23 | Phase 0b | `zenon-abi` | `crates/zenon-abi/tests/bend_arith_abi.rs` | `integration_test` | 3 | 675 | Layer-local Bend 2.0.40 `arith_abi/trace.bend` differential parity (`QAbiAlias` Issue #269, `QAbiRepack` PR #339, `QAbiU256`) |
+| N24 | Phase 0b | `zenon-nom` | `crates/zenon-nom/tests/prop_tests.rs` | `integration_test` | 9 | 962 | `zenon-testkit` shrinking props covering all 8 `zenon-nom` `BUG_CATALOG.md` `INCLUDE` rows (10k iterative depth, tag 16, RLP/Proto len parity, v1/v2 momentum hash, negative/oversized `WireInt`, 77-char amount, pubkey/sig guards) |

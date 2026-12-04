@@ -4,15 +4,14 @@
 
 use std::time::Instant;
 
-use alloy_rlp::{Decodable, Encodable};
-use num_bigint::BigInt;
-use prost::encoding::{encode_varint, encoded_len_varint};
-use prost::Message;
 use zenon_common::db::{Commit, Patch, Transaction};
-use zenon_common::math::BIG_P255_M1;
+use zenon_common::encoding::hex::decode_hex;
+use zenon_common::math::{WireInt, I512, U256_P255_M1, U512_P256};
+use zenon_common::protowire::{encode_varint, varint_len};
+use zenon_common::rlp;
 use zenon_common::types::{
-    AccountHeader, Address, AddressProto, Hash, HashHeight, HashHeightProto, HashProto,
-    ZenonTokenStandard, ADDRESS_SIZE, ZENON_TOKEN_STANDARD_SIZE,
+    AccountHeader, AccountHeaderProto, Address, AddressProto, Hash, HashHeight, HashHeightProto,
+    HashProto, ZenonTokenStandard, ADDRESS_SIZE, ZENON_TOKEN_STANDARD_SIZE,
 };
 use zenon_nom::{
     de_proto_account_block, de_proto_momentum, de_serialize_nonce, decode_account_block,
@@ -80,7 +79,7 @@ fn account_block_chain(depth: usize) -> AccountBlock {
         chain_identifier: 1,
         block_type: BLOCK_TYPE_CONTRACT_SEND,
         height: 1,
-        amount: BigInt::from(depth as u64 + 1),
+        amount: WireInt::from_u64(depth as u64 + 1),
         ..Default::default()
     };
     for level in (0..depth).rev() {
@@ -176,7 +175,7 @@ fn nest_descendant_proto(wrapper: &[u8], payload: &[u8], depth: usize) -> Vec<u8
     let mut sizes = vec![0usize; depth + 1];
     sizes[0] = payload.len();
     for k in 1..=depth {
-        sizes[k] = wrapper.len() + 1 + encoded_len_varint(sizes[k - 1] as u64) + sizes[k - 1];
+        sizes[k] = wrapper.len() + 1 + varint_len(sizes[k - 1] as u64) + sizes[k - 1];
     }
     let mut out = Vec::with_capacity(sizes[depth]);
     for k in (1..=depth).rev() {
@@ -262,7 +261,7 @@ fn test_account_block_unmarshal_json_descendants_round_trip() {
 
 #[test]
 fn test_account_block_unmarshal_json_amount_length_is_bounded() {
-    let largest_amount_digits = BIG_P255_M1.to_string().len();
+    let largest_amount_digits = U256_P255_M1.to_dec_string().len();
     assert_eq!(largest_amount_digits, MAX_AMOUNT_DIGITS);
     assert_eq!(MAX_AMOUNT_DIGITS, 77);
 
@@ -465,7 +464,7 @@ fn test_account_block_marshal_json_nested_descendants_round_trip() {
 #[test]
 fn test_account_block_marshal_check_descendant_depth_is_bounded() {
     assert_eq!(MAX_DESCENDANT_DEPTH, 10_000);
-    assert_eq!(MAX_AMOUNT_DIGITS, BIG_P255_M1.to_string().len());
+    assert_eq!(MAX_AMOUNT_DIGITS, U256_P255_M1.to_dec_string().len());
     assert_eq!(MAX_AMOUNT_DIGITS, 77);
 
     // Exactly MAX_DESCENDANT_DEPTH (10_000) passes without stack overflow!
@@ -916,63 +915,34 @@ fn test_rlp_deep_nesting_max_descendant_depth_and_rejection() {
 /// `AccountBlock`'s `DescendantBlocks` list (increasing nesting depth by 1).
 fn wrap_rlp_account_block_as_single_descendant(inner_block_rlp: &[u8]) -> Vec<u8> {
     let empty = AccountBlock::default();
-    let desc_header = alloy_rlp::Header {
-        list: true,
-        payload_length: inner_block_rlp.len(),
-    };
-    let desc_total = desc_header.length() + inner_block_rlp.len();
-    let scalar_len = empty.version.length()
-        + empty.chain_identifier.length()
-        + empty.block_type.length()
-        + empty.hash.length()
-        + empty.previous_hash.length()
-        + empty.height.length()
-        + empty.momentum_acknowledged.length()
-        + empty.address.length()
-        + empty.to_address.length()
-        + 1 // amount = 0 -> 0x80
-        + empty.token_standard.length()
-        + empty.from_block_hash.length()
-        + empty.data.as_slice().length()
-        + empty.fused_plasma.length()
-        + empty.difficulty.length()
-        + empty.nonce.length()
-        + empty.base_plasma.length()
-        + empty.total_plasma.length()
-        + empty.changes_hash.length()
-        + empty.public_key.as_slice().length()
-        + empty.signature.as_slice().length();
-    let outer_payload = scalar_len + desc_total;
-    let outer_header = alloy_rlp::Header {
-        list: true,
-        payload_length: outer_payload,
-    };
+    let mut inner = Vec::with_capacity(256 + inner_block_rlp.len());
+    rlp::encode_u64(empty.version, &mut inner);
+    rlp::encode_u64(empty.chain_identifier, &mut inner);
+    rlp::encode_u64(empty.block_type, &mut inner);
+    empty.hash.rlp_encode(&mut inner);
+    empty.previous_hash.rlp_encode(&mut inner);
+    rlp::encode_u64(empty.height, &mut inner);
+    empty.momentum_acknowledged.rlp_encode(&mut inner);
+    empty.address.rlp_encode(&mut inner);
+    empty.to_address.rlp_encode(&mut inner);
+    rlp::encode_bytes(&[], &mut inner); // amount = 0 (0x80)
+    empty.token_standard.rlp_encode(&mut inner);
+    empty.from_block_hash.rlp_encode(&mut inner);
+    rlp::encode_list_header(inner_block_rlp.len(), &mut inner);
+    inner.extend_from_slice(inner_block_rlp);
+    rlp::encode_bytes(&empty.data, &mut inner);
+    rlp::encode_u64(empty.fused_plasma, &mut inner);
+    rlp::encode_u64(empty.difficulty, &mut inner);
+    empty.nonce.rlp_encode(&mut inner);
+    rlp::encode_u64(empty.base_plasma, &mut inner);
+    rlp::encode_u64(empty.total_plasma, &mut inner);
+    empty.changes_hash.rlp_encode(&mut inner);
+    rlp::encode_bytes(&empty.public_key, &mut inner);
+    rlp::encode_bytes(&empty.signature, &mut inner);
 
-    let mut out = Vec::with_capacity(outer_header.length() + outer_payload);
-    outer_header.encode(&mut out);
-    Encodable::encode(&empty.version, &mut out);
-    Encodable::encode(&empty.chain_identifier, &mut out);
-    Encodable::encode(&empty.block_type, &mut out);
-    Encodable::encode(&empty.hash, &mut out);
-    Encodable::encode(&empty.previous_hash, &mut out);
-    Encodable::encode(&empty.height, &mut out);
-    Encodable::encode(&empty.momentum_acknowledged, &mut out);
-    Encodable::encode(&empty.address, &mut out);
-    Encodable::encode(&empty.to_address, &mut out);
-    Encodable::encode(&[0u8; 0].as_slice(), &mut out); // amount = 0 (0x80)
-    Encodable::encode(&empty.token_standard, &mut out);
-    Encodable::encode(&empty.from_block_hash, &mut out);
-    desc_header.encode(&mut out);
-    out.extend_from_slice(inner_block_rlp);
-    Encodable::encode(&empty.data.as_slice(), &mut out);
-    Encodable::encode(&empty.fused_plasma, &mut out);
-    Encodable::encode(&empty.difficulty, &mut out);
-    Encodable::encode(&empty.nonce, &mut out);
-    Encodable::encode(&empty.base_plasma, &mut out);
-    Encodable::encode(&empty.total_plasma, &mut out);
-    Encodable::encode(&empty.changes_hash, &mut out);
-    Encodable::encode(&empty.public_key.as_slice(), &mut out);
-    Encodable::encode(&empty.signature.as_slice(), &mut out);
+    let mut out = Vec::with_capacity(rlp::list_header_len(inner.len()) + inner.len());
+    rlp::encode_list_header(inner.len(), &mut out);
+    out.extend_from_slice(&inner);
     out
 }
 
@@ -1012,15 +982,15 @@ fn test_block_type_predicates_and_nonce_codecs() {
     assert_eq!(de_serialize_nonce(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap(), n);
 
     // Nonce RLP rejects non-list and trailing elements.
-    assert!(Nonce::decode(&mut [0x88, 0, 0, 0, 0, 0, 0, 0, 0].as_slice()).is_err());
-    assert!(Nonce::decode(&mut [0xca, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0x01].as_slice()).is_err());
+    assert!(Nonce::rlp_decode(&mut [0x88, 0, 0, 0, 0, 0, 0, 0, 0].as_slice()).is_err());
+    assert!(Nonce::rlp_decode(&mut [0xca, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0x01].as_slice()).is_err());
 }
 
 #[test]
 fn test_rlp_negative_amount_and_non_canonical_integer_rejection() {
     let neg_root = AccountBlock {
         version: 1,
-        amount: BigInt::from(-1),
+        amount: WireInt::from_i64(-1),
         ..Default::default()
     };
     let err = encode_account_block(&neg_root).unwrap_err();
@@ -1291,34 +1261,26 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
         let _ = decode_detailed_momentum(raw);
         let _ = decode_detailed_momentums(raw);
         let mut s = *raw;
-        let _ = Nonce::decode(&mut s);
+        let _ = Nonce::rlp_decode(&mut s);
     }
 
     // DetailedMomentum missing second element [Momentum] must fail.
     let m_rlp = encode_momentum(&Momentum::default());
     let mut one_elem = Vec::new();
-    alloy_rlp::Header {
-        list: true,
-        payload_length: m_rlp.len(),
-    }
-    .encode(&mut one_elem);
+    rlp::encode_list_header(m_rlp.len(), &mut one_elem);
     one_elem.extend_from_slice(&m_rlp);
     assert!(decode_detailed_momentum(&one_elem).is_err());
 
     // DetailedMomentum with extra 3rd element [Momentum, [], 0x01] must fail.
     let mut three_elem = Vec::new();
-    alloy_rlp::Header {
-        list: true,
-        payload_length: m_rlp.len() + 2,
-    }
-    .encode(&mut three_elem);
+    rlp::encode_list_header(m_rlp.len() + 2, &mut three_elem);
     three_elem.extend_from_slice(&m_rlp);
     three_elem.push(0xc0); // empty AccountBlocks list
     three_elem.push(0x01); // extra 3rd element
     assert!(decode_detailed_momentum(&three_elem).is_err());
 
     // AccountBlock with amount = 2^256 (33 bytes) preserves full width in Protobuf AND RLP.
-    let two_pow_256 = BigInt::from(1u8) << 256usize;
+    let two_pow_256 = WireInt::from_i512(I512::from_uint(U512_P256));
     let wide_amt = AccountBlock {
         version: 1,
         amount: two_pow_256.clone(),
@@ -2044,13 +2006,13 @@ fn test_protobuf_unknown_group_wide_field_numbers_vs_top_level() {
     let valid_mom = valid_momentum_proto_with_content(1).encode_to_vec();
 
     // 1. Field 2^29 inside skipped unknown group -> ACCEPTED.
-    let group_2_29 = hex::decode("0b8080808010010c").unwrap();
+    let group_2_29 = decode_hex("0b8080808010010c").unwrap();
     // 2. Field 2^31 - 1 (i32::MAX) inside skipped unknown group -> ACCEPTED.
-    let group_i32_max = hex::decode("0bf8ffffff3f010c").unwrap();
+    let group_i32_max = decode_hex("0bf8ffffff3f010c").unwrap();
     // 3. Field 2^31 inside skipped unknown group -> REJECTED.
-    let group_2_31 = hex::decode("0b8080808040010c").unwrap();
+    let group_2_31 = decode_hex("0b8080808040010c").unwrap();
     // 4. Field 2^29 at top level -> REJECTED.
-    let top_2_29 = hex::decode("808080801001").unwrap();
+    let top_2_29 = decode_hex("808080801001").unwrap();
 
     for (name, suffix) in [
         ("group_2_29", &group_2_29),
@@ -2082,4 +2044,58 @@ fn test_protobuf_unknown_group_wide_field_numbers_vs_top_level() {
             deserialize_momentum(&mom_wire).expect_err(&format!("Momentum {name} must reject"));
         assert!(matches!(mom_err, NomError::ProtobufDecode(_)));
     }
+}
+
+#[test]
+fn test_de_proto_momentum_error_precedence() {
+    // Go `chain/nom/momentum.go:197-212` decodes fields strictly in order:
+    // `hash -> previous_hash -> changes_hash -> content`.
+    let valid = valid_momentum_proto_with_content(1);
+    let bad_hash = Some(HashProto {
+        hash: vec![1, 2, 3],
+    });
+    let bad_content = vec![AccountHeaderProto::default()];
+
+    // 1. All four invalid -> "invalid hash".
+    let mut pb = MomentumProto {
+        hash: bad_hash.clone(),
+        previous_hash: bad_hash.clone(),
+        changes_hash: bad_hash.clone(),
+        content: bad_content.clone(),
+        ..valid.clone()
+    };
+    let err = de_proto_momentum(Some(&pb)).unwrap_err().to_string();
+    assert!(
+        err.starts_with("invalid hash:"),
+        "expected hash error first, got: {err}"
+    );
+
+    // 2. Valid hash, invalid previous_hash + changes_hash + content -> "invalid previous hash".
+    pb.hash = valid.hash.clone();
+    let err = de_proto_momentum(Some(&pb)).unwrap_err().to_string();
+    assert!(
+        err.starts_with("invalid previous hash:"),
+        "expected previous hash error second, got: {err}"
+    );
+
+    // 3. Valid hash + previous_hash, BOTH invalid changes_hash [1,2,3] AND invalid content ->
+    // MUST report "invalid changes hash" BEFORE inspecting content.
+    pb.previous_hash = valid.previous_hash.clone();
+    let err = de_proto_momentum(Some(&pb)).unwrap_err().to_string();
+    assert!(
+        err.starts_with("invalid changes hash:"),
+        "expected changes hash error before content, got: {err}"
+    );
+
+    // 4. Valid hash + previous_hash + changes_hash, invalid content -> "invalid content".
+    pb.changes_hash = valid.changes_hash.clone();
+    let err = de_proto_momentum(Some(&pb)).unwrap_err().to_string();
+    assert!(
+        err.starts_with("invalid content:"),
+        "expected content error fourth, got: {err}"
+    );
+
+    // 5. All valid -> Ok.
+    pb.content = valid.content.clone();
+    assert!(de_proto_momentum(Some(&pb)).is_ok());
 }

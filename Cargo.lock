@@ -96,18 +96,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "argon2"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
-dependencies = [
- "base64ct",
- "blake2",
- "cpufeatures 0.2.17",
- "password-hash",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2536,17 +2524,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "password-hash"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
-dependencies = [
- "base64ct",
- "rand_core 0.6.4",
- "subtle",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4568,16 +4545,10 @@ dependencies = [
 name = "zenon-abi"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "hex",
- "num-bigint",
- "num-integer",
- "num-traits",
- "regex",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "zenon-common",
+ "zenon-testkit",
 ]
 
 [[package]]
@@ -4749,17 +4720,10 @@ dependencies = [
 name = "zenon-nom"
 version = "0.1.0"
 dependencies = [
- "alloy-rlp",
- "bytes",
- "ed25519-dalek",
- "hex",
- "num-bigint",
- "num-traits",
- "prost 0.13.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "zenon-common",
+ "zenon-testkit",
 ]
 
 [[package]]
@@ -4905,20 +4869,12 @@ name = "zenon-wallet"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "argon2",
- "bip39",
- "ed25519-dalek",
- "hex",
  "hmac",
- "rand 0.8.8",
- "regex",
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
  "zenon-common",
+ "zenon-testkit",
  "zeroize",
 ]
 

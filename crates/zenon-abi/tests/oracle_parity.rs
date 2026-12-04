@@ -11,7 +11,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-use num_bigint::BigInt;
 use serde::Deserialize;
 use zenon_abi::abi::{go_utf8_lossy, AbiContract, AbiType, AbiTypeKind, AbiValue, GoString};
 use zenon_abi::definition::{
@@ -20,6 +19,8 @@ use zenon_abi::definition::{
     VOTE_BY_NAME_METHOD_NAME,
 };
 use zenon_common::db::{disable_not_found, new_mem_db};
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::math::I512;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 #[derive(Deserialize)]
@@ -189,7 +190,7 @@ fn json_to_abi_value(ty: &AbiType, val: &serde_json::Value) -> AbiValue {
                 16 => AbiValue::Uint16(s.parse().unwrap()),
                 32 => AbiValue::Uint32(s.parse().unwrap()),
                 64 => AbiValue::Uint64(s.parse().unwrap()),
-                _ => AbiValue::BigInt(BigInt::parse_bytes(s.as_bytes(), 10).unwrap()),
+                _ => AbiValue::BigInt(I512::from_dec_str(s).ok().unwrap()),
             }
         }
         AbiTypeKind::Int => {
@@ -199,16 +200,16 @@ fn json_to_abi_value(ty: &AbiType, val: &serde_json::Value) -> AbiValue {
                 16 => AbiValue::Int16(s.parse().unwrap()),
                 32 => AbiValue::Int32(s.parse().unwrap()),
                 64 => AbiValue::Int64(s.parse().unwrap()),
-                _ => AbiValue::BigInt(BigInt::parse_bytes(s.as_bytes(), 10).unwrap()),
+                _ => AbiValue::BigInt(I512::from_dec_str(s).ok().unwrap()),
             }
         }
         AbiTypeKind::Bool => AbiValue::Bool(val.as_bool().expect("bool")),
         AbiTypeKind::String => AbiValue::String(val.as_str().expect("string").to_owned()),
         AbiTypeKind::Bytes => {
-            AbiValue::Bytes(hex::decode(val.as_str().expect("bytes hex")).unwrap())
+            AbiValue::Bytes(decode_hex(val.as_str().expect("bytes hex")).unwrap())
         }
         AbiTypeKind::FixedBytes => {
-            AbiValue::FixedBytes(hex::decode(val.as_str().expect("fixed bytes hex")).unwrap())
+            AbiValue::FixedBytes(decode_hex(val.as_str().expect("fixed bytes hex")).unwrap())
         }
         AbiTypeKind::Address => {
             AbiValue::Address(Address::parse(val.as_str().expect("address")).unwrap())
@@ -254,7 +255,7 @@ fn abi_value_to_json(val: &AbiValue) -> serde_json::Value {
         AbiValue::Bool(v) => serde_json::Value::Bool(*v),
         AbiValue::String(s) => serde_json::Value::String(s.clone()),
         AbiValue::RawString(b) => serde_json::Value::String(go_utf8_lossy(b).into_owned()),
-        AbiValue::Bytes(b) | AbiValue::FixedBytes(b) => serde_json::Value::String(hex::encode(b)),
+        AbiValue::Bytes(b) | AbiValue::FixedBytes(b) => serde_json::Value::String(encode_hex(b)),
         AbiValue::Address(a) => serde_json::Value::String(a.to_string()),
         AbiValue::TokenStandard(z) => serde_json::Value::String(z.to_string()),
         AbiValue::Hash(h) => serde_json::Value::String(h.to_string()),
@@ -305,7 +306,7 @@ fn oracle_parity_all_12_contracts_84_methods_32_variables() {
                 mv.name
             );
             assert_eq!(
-                hex::encode(method.id()),
+                encode_hex(method.id()),
                 mv.selector_hex,
                 "selector mismatch for {}.{}",
                 cv.name,
@@ -330,7 +331,7 @@ fn oracle_parity_all_12_contracts_84_methods_32_variables() {
                 .pack_method(&mv.name, &args)
                 .unwrap_or_else(|e| panic!("pack_method {}.{} failed: {e}", cv.name, mv.name));
             assert_eq!(
-                hex::encode(&packed_full),
+                encode_hex(&packed_full),
                 mv.encoded_hex,
                 "encoded_hex mismatch for {}.{}",
                 cv.name,
@@ -339,7 +340,7 @@ fn oracle_parity_all_12_contracts_84_methods_32_variables() {
 
             let packed_args = method.inputs.pack(&args).unwrap();
             assert_eq!(
-                hex::encode(&packed_args),
+                encode_hex(&packed_args),
                 mv.args_only_hex,
                 "args_only_hex mismatch for {}.{}",
                 cv.name,
@@ -395,7 +396,7 @@ fn oracle_parity_all_12_contracts_84_methods_32_variables() {
                 .pack_variable(&vv.name, &args)
                 .unwrap_or_else(|e| panic!("pack_variable {}.{} failed: {e}", cv.name, vv.name));
             assert_eq!(
-                hex::encode(&packed),
+                encode_hex(&packed),
                 vv.encoded_hex,
                 "variable encoded_hex mismatch for {}.{}",
                 cv.name,
@@ -428,7 +429,7 @@ fn oracle_parity_type_edge_cases() {
         let method = contract.method(&case.method_name).unwrap();
         assert_eq!(method.sig(), case.signature, "sig for {}", case.name);
         assert_eq!(
-            hex::encode(method.id()),
+            encode_hex(method.id()),
             case.selector_hex,
             "selector for {}",
             case.name
@@ -445,7 +446,7 @@ fn oracle_parity_type_edge_cases() {
 
         let encoded = contract.pack_method(&case.method_name, &args).unwrap();
         assert_eq!(
-            hex::encode(&encoded),
+            encode_hex(&encoded),
             case.encoded_hex,
             "encoded_hex for {}",
             case.name
@@ -462,7 +463,7 @@ fn oracle_parity_type_edge_cases() {
 
         let repacked = contract.pack_method(&case.method_name, &unpacked).unwrap();
         assert_eq!(
-            hex::encode(&repacked),
+            encode_hex(&repacked),
             case.repacked_hex,
             "repacked_hex for {}",
             case.name
@@ -480,7 +481,7 @@ fn oracle_parity_padding_and_canonical_edge_cases() {
         let addr = Address::parse(&case.contract_address).unwrap();
         let contract = abi_for_address(&addr).unwrap();
         assert_eq!(contract, abi_for_name(&case.contract_name).unwrap());
-        let input = hex::decode(&case.input_hex).unwrap();
+        let input = decode_hex(&case.input_hex).unwrap();
         let method = contract.method(&case.method_name).unwrap();
 
         let trail_res = contract.check_no_trailing_bytes(&input);
@@ -512,13 +513,13 @@ fn oracle_parity_padding_and_canonical_edge_cases() {
                 .repack_method(&case.method_name, &input)
                 .unwrap_or_else(|e| panic!("repack failed for {}: {e}", case.name));
             assert_eq!(
-                hex::encode(&repacked),
+                encode_hex(&repacked),
                 case.repacked_hex.as_deref().expect("repacked_hex present"),
                 "repacked_hex for {}",
                 case.name
             );
             assert_eq!(
-                hex::encode(&repacked),
+                encode_hex(&repacked),
                 case.canonical_hex,
                 "canonical_hex for {}",
                 case.name
@@ -560,7 +561,7 @@ fn oracle_parity_aliased_dynamic_array_cases() {
     assert_eq!(vectors.aliased_dynamic_array_cases.len(), 5);
 
     for case in &vectors.aliased_dynamic_array_cases {
-        let input = hex::decode(&case.input_hex).unwrap();
+        let input = decode_hex(&case.input_hex).unwrap();
         let res = contract.unpack_method(&case.method_name, &input);
         if case.valid {
             let vals = res.unwrap_or_else(|e| panic!("case {} failed: {e}", case.name));
@@ -593,7 +594,7 @@ fn oracle_parity_invalid_decode_cases() {
     for case in &vectors.invalid_decode_cases {
         let contract = abi_for_name(&case.contract_name)
             .unwrap_or_else(|| panic!("unknown contract {}", case.contract_name));
-        let input = hex::decode(&case.input_hex).unwrap();
+        let input = decode_hex(&case.input_hex).unwrap();
         let err = if case.is_empty_method {
             contract
                 .unpack_empty_method(&case.method_name, &input)
@@ -627,8 +628,8 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
         );
         let contract = abi_for_name(&case.contract_name)
             .unwrap_or_else(|| panic!("unknown contract {}", case.contract_name));
-        let raw_name = hex::decode(&case.raw_name_hex).unwrap();
-        let want_encoded = hex::decode(&case.encoded_hex).unwrap();
+        let raw_name = decode_hex(&case.raw_name_hex).unwrap();
+        let want_encoded = decode_hex(&case.encoded_hex).unwrap();
 
         assert!(
             contract.check_no_trailing_bytes(&want_encoded).is_ok(),
@@ -639,7 +640,7 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
             .repack_method(&case.method_name, &want_encoded)
             .unwrap_or_else(|e| panic!("repack_method failed for {}: {e}", case.name));
         assert_eq!(
-            hex::encode(&generic_repacked),
+            encode_hex(&generic_repacked),
             case.repacked_hex,
             "generic repacked_hex mismatch for {}",
             case.name
@@ -647,76 +648,76 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
 
         match (case.contract_name.as_str(), case.method_name.as_str()) {
             ("Accelerator", CREATE_PROJECT_METHOD_NAME) => {
-                let raw_desc = hex::decode(case.raw_description_hex.as_deref().unwrap()).unwrap();
+                let raw_desc = decode_hex(case.raw_description_hex.as_deref().unwrap()).unwrap();
                 let param = AcceleratorParam {
                     id: Hash::ZERO,
                     name: GoString(raw_name.clone()),
                     description: GoString(raw_desc.clone()),
                     url: GoString::from(case.url.as_deref().unwrap()),
-                    znn_funds_needed: BigInt::parse_bytes(
-                        case.znn_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    znn_funds_needed: I512::from_dec_str(
+                        case.znn_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
-                    qsr_funds_needed: BigInt::parse_bytes(
-                        case.qsr_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    qsr_funds_needed: I512::from_dec_str(
+                        case.qsr_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
                 };
                 let packed = param.pack_create_project().unwrap();
-                assert_eq!(hex::encode(&packed), case.encoded_hex, "case {}", case.name);
+                assert_eq!(encode_hex(&packed), case.encoded_hex, "case {}", case.name);
 
                 let unpacked = AcceleratorParam::unpack_create_project(&want_encoded).unwrap();
                 assert_eq!(unpacked, param, "case {}", case.name);
                 assert_eq!(
-                    hex::encode(unpacked.name.as_bytes()),
+                    encode_hex(unpacked.name.as_bytes()),
                     case.unpacked_raw_name_hex
                 );
                 assert_eq!(
-                    hex::encode(unpacked.description.as_bytes()),
+                    encode_hex(unpacked.description.as_bytes()),
                     case.unpacked_raw_description_hex.as_deref().unwrap()
                 );
                 assert_eq!(
-                    hex::encode(unpacked.pack_create_project().unwrap()),
+                    encode_hex(&unpacked.pack_create_project().unwrap()),
                     case.repacked_hex
                 );
             }
             ("Accelerator", ADD_PHASE_METHOD_NAME) => {
-                let raw_desc = hex::decode(case.raw_description_hex.as_deref().unwrap()).unwrap();
+                let raw_desc = decode_hex(case.raw_description_hex.as_deref().unwrap()).unwrap();
                 let param = AcceleratorParam {
                     id: Hash::from_hex(case.id_hex.as_deref().unwrap()).unwrap(),
                     name: GoString(raw_name.clone()),
                     description: GoString(raw_desc.clone()),
                     url: GoString::from(case.url.as_deref().unwrap()),
-                    znn_funds_needed: BigInt::parse_bytes(
-                        case.znn_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    znn_funds_needed: I512::from_dec_str(
+                        case.znn_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
-                    qsr_funds_needed: BigInt::parse_bytes(
-                        case.qsr_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    qsr_funds_needed: I512::from_dec_str(
+                        case.qsr_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
                 };
                 let packed = param.pack_phase_method(ADD_PHASE_METHOD_NAME).unwrap();
-                assert_eq!(hex::encode(&packed), case.encoded_hex, "case {}", case.name);
+                assert_eq!(encode_hex(&packed), case.encoded_hex, "case {}", case.name);
 
                 let unpacked =
                     AcceleratorParam::unpack_phase_method(ADD_PHASE_METHOD_NAME, &want_encoded)
                         .unwrap();
                 assert_eq!(unpacked, param, "case {}", case.name);
                 assert_eq!(
-                    hex::encode(unpacked.name.as_bytes()),
+                    encode_hex(unpacked.name.as_bytes()),
                     case.unpacked_raw_name_hex
                 );
                 assert_eq!(
-                    hex::encode(unpacked.description.as_bytes()),
+                    encode_hex(unpacked.description.as_bytes()),
                     case.unpacked_raw_description_hex.as_deref().unwrap()
                 );
                 assert_eq!(
-                    hex::encode(unpacked.pack_phase_method(ADD_PHASE_METHOD_NAME).unwrap()),
+                    encode_hex(&unpacked.pack_phase_method(ADD_PHASE_METHOD_NAME).unwrap()),
                     case.repacked_hex
                 );
             }
@@ -727,16 +728,16 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                     vote: case.vote.unwrap(),
                 };
                 let packed = vote.pack_vote_by_name().unwrap();
-                assert_eq!(hex::encode(&packed), case.encoded_hex, "case {}", case.name);
+                assert_eq!(encode_hex(&packed), case.encoded_hex, "case {}", case.name);
 
                 let unpacked = PillarVote::unpack_vote_by_name(&want_encoded).unwrap();
                 assert_eq!(unpacked, vote, "case {}", case.name);
                 assert_eq!(
-                    hex::encode(unpacked.name.as_bytes()),
+                    encode_hex(unpacked.name.as_bytes()),
                     case.unpacked_raw_name_hex
                 );
                 assert_eq!(
-                    hex::encode(unpacked.pack_vote_by_name().unwrap()),
+                    encode_hex(&unpacked.pack_vote_by_name().unwrap()),
                     case.repacked_hex
                 );
             }
@@ -747,11 +748,11 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
     for case in &vectors.non_utf8_storage_cases {
         let store = disable_not_found(new_mem_db());
         let id = Hash::from_hex(&case.id_hex).unwrap();
-        let raw_name = hex::decode(&case.raw_name_hex).unwrap();
+        let raw_name = decode_hex(&case.raw_name_hex).unwrap();
 
         match case.kind.as_str() {
             "project" => {
-                let raw_desc = hex::decode(case.raw_description_hex.as_deref().unwrap()).unwrap();
+                let raw_desc = decode_hex(case.raw_description_hex.as_deref().unwrap()).unwrap();
                 let phase_ids: Vec<Hash> = case
                     .phase_ids_hex
                     .iter()
@@ -763,33 +764,33 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                     name: GoString(raw_name),
                     description: GoString(raw_desc),
                     url: GoString::from(case.url.as_deref().unwrap()),
-                    znn_funds_needed: BigInt::parse_bytes(
-                        case.znn_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    znn_funds_needed: I512::from_dec_str(
+                        case.znn_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
-                    qsr_funds_needed: BigInt::parse_bytes(
-                        case.qsr_funds_needed_dec.as_deref().unwrap().as_bytes(),
-                        10,
+                    qsr_funds_needed: I512::from_dec_str(
+                        case.qsr_funds_needed_dec.as_deref().unwrap(),
                     )
+                    .ok()
                     .unwrap(),
                     creation_timestamp: case.creation_timestamp.unwrap(),
                     last_update_timestamp: case.last_update_timestamp.unwrap(),
                     status: case.status.unwrap(),
                     phase_ids,
                 };
-                assert_eq!(hex::encode(proj.key()), case.storage_key_hex);
-                assert_eq!(hex::encode(proj.data()), case.storage_value_hex);
+                assert_eq!(encode_hex(&proj.key()), case.storage_key_hex);
+                assert_eq!(encode_hex(&proj.data()), case.storage_value_hex);
 
                 proj.save(store.as_ref());
                 let loaded = get_project_entry(store.as_ref(), id).unwrap();
                 assert_eq!(loaded, proj);
                 assert_eq!(
-                    hex::encode(loaded.name.as_bytes()),
+                    encode_hex(loaded.name.as_bytes()),
                     case.roundtrip_raw_name_hex
                 );
                 assert_eq!(
-                    hex::encode(loaded.description.as_bytes()),
+                    encode_hex(loaded.description.as_bytes()),
                     case.roundtrip_raw_description_hex.as_deref().unwrap()
                 );
                 assert_eq!(get_project_list(store.as_ref()).unwrap(), vec![proj]);
@@ -806,14 +807,14 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                     name: GoString(raw_name.clone()),
                     vote: case.vote.unwrap(),
                 };
-                assert_eq!(hex::encode(pv.key()), case.storage_key_hex);
-                assert_eq!(hex::encode(pv.data()), case.storage_value_hex);
+                assert_eq!(encode_hex(&pv.key()), case.storage_key_hex);
+                assert_eq!(encode_hex(&pv.data()), case.storage_value_hex);
 
                 pv.save(store.as_ref());
                 let loaded = get_pillar_vote(store.as_ref(), id, &raw_name).unwrap();
                 assert_eq!(loaded, pv);
                 assert_eq!(
-                    hex::encode(loaded.name.as_bytes()),
+                    encode_hex(loaded.name.as_bytes()),
                     case.roundtrip_raw_name_hex
                 );
                 assert_eq!(

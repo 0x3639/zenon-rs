@@ -1,6 +1,6 @@
-//! Typed ABI value representation and conversion helpers.
+//! Typed ABI value representation and stack-backed conversion traits/helpers.
 
-use num_bigint::BigInt;
+use zenon_common::math::{I512, U256, U512};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 use super::error::AbiError;
@@ -8,6 +8,11 @@ use super::go_string::GoString;
 
 /// A dynamically typed value accepted by [`super::AbiContract::pack_method`] / `pack_variable`
 /// and returned by `unpack_method` / `unpack_variable` / `unpack_values`.
+///
+/// Big integers (`int256`/`uint256` and `> 64`-bit widths) are stored inline as stack [`I512`]
+/// so negative `int256` values and `> 2^256` intermediates (e.g. `12 * amount` in
+/// `LiquidityStakeMethod`) pack cleanly via `I512::to_u256_twos_complement()` with zero heap
+/// allocations (`docs/NUMERIC_BOUNDS.md` B5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbiValue {
     Int8(i8),
@@ -18,11 +23,10 @@ pub enum AbiValue {
     Uint16(u16),
     Uint32(u32),
     Uint64(u64),
-    BigInt(BigInt),
+    BigInt(I512),
     Bool(bool),
     String(String),
-    /// Non-UTF-8 byte sequence decoded from an ABI `string` slot (matching Go `string([]byte)`
-    /// which accepts arbitrary bytes without rejecting invalid UTF-8).
+    /// Non-UTF-8 byte sequence decoded from an ABI `string` slot (matching Go `string([]byte)`).
     RawString(Vec<u8>),
     Bytes(Vec<u8>),
     FixedBytes(Vec<u8>),
@@ -31,6 +35,70 @@ pub enum AbiValue {
     Hash(Hash),
     Slice(Vec<AbiValue>),
     Array(Vec<AbiValue>),
+}
+
+/// Converts a decoded [`AbiValue`] into a strongly typed Rust value.
+pub trait FromAbiValue: Sized {
+    fn from_abi(val: AbiValue) -> Result<Self, AbiError>;
+}
+
+/// Encodes a strongly typed Rust value into an [`AbiValue`] for ABI packing.
+pub trait ToAbiValue {
+    fn to_abi(&self) -> AbiValue;
+}
+
+macro_rules! abi_scalar_into {
+    ($(($method:ident, $variant:ident, $ty:ty, $label:literal)),+ $(,)?) => {
+        impl AbiValue {
+            $(
+                pub fn $method(self) -> Result<$ty, AbiError> {
+                    match self {
+                        Self::$variant(v) => Ok(v),
+                        other => Err(AbiError::TypeMismatch {
+                            expected: $label.to_owned(),
+                            got: other.type_name(),
+                        }),
+                    }
+                }
+            )+
+        }
+        $(
+            impl FromAbiValue for $ty {
+                #[inline]
+                fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+                    val.$method()
+                }
+            }
+            impl ToAbiValue for $ty {
+                #[inline]
+                fn to_abi(&self) -> AbiValue {
+                    AbiValue::$variant(*self)
+                }
+            }
+            impl From<$ty> for AbiValue {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+
+abi_scalar_into! {
+    (into_u8, Uint8, u8, "uint8"),
+    (into_u16, Uint16, u16, "uint16"),
+    (into_u32, Uint32, u32, "uint32"),
+    (into_u64, Uint64, u64, "uint64"),
+    (into_i8, Int8, i8, "int8"),
+    (into_i16, Int16, i16, "int16"),
+    (into_i32, Int32, i32, "int32"),
+    (into_i64, Int64, i64, "int64"),
+    (into_big_int, BigInt, I512, "*big.Int"),
+    (into_bool, Bool, bool, "bool"),
+    (into_address, Address, Address, "address"),
+    (into_token_standard, TokenStandard, ZenonTokenStandard, "tokenStandard"),
+    (into_hash, Hash, Hash, "hash"),
 }
 
 impl AbiValue {
@@ -58,104 +126,27 @@ impl AbiValue {
         }
     }
 
-    pub fn into_u8(self) -> Result<u8, AbiError> {
-        match self {
-            Self::Uint8(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "uint8".to_owned(),
-                got: other.type_name(),
-            }),
-        }
+    /// Alias for [`Self::into_big_int`].
+    #[inline]
+    pub fn into_i512(self) -> Result<I512, AbiError> {
+        self.into_big_int()
     }
 
-    pub fn into_u16(self) -> Result<u16, AbiError> {
-        match self {
-            Self::Uint16(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "uint16".to_owned(),
-                got: other.type_name(),
-            }),
+    /// Extracts a non-negative `<= U256::MAX` integer value.
+    pub fn into_u256(self) -> Result<U256, AbiError> {
+        let v = self.into_big_int()?;
+        if v.is_negative() {
+            return Err(AbiError::TypeMismatch {
+                expected: "uint256".to_owned(),
+                got: "*big.Int".to_owned(),
+            });
         }
-    }
-
-    pub fn into_u32(self) -> Result<u32, AbiError> {
-        match self {
-            Self::Uint32(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "uint32".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_u64(self) -> Result<u64, AbiError> {
-        match self {
-            Self::Uint64(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "uint64".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_i8(self) -> Result<i8, AbiError> {
-        match self {
-            Self::Int8(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "int8".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_i16(self) -> Result<i16, AbiError> {
-        match self {
-            Self::Int16(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "int16".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_i32(self) -> Result<i32, AbiError> {
-        match self {
-            Self::Int32(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "int32".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_i64(self) -> Result<i64, AbiError> {
-        match self {
-            Self::Int64(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "int64".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_big_int(self) -> Result<BigInt, AbiError> {
-        match self {
-            Self::BigInt(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "*big.Int".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_bool(self) -> Result<bool, AbiError> {
-        match self {
-            Self::Bool(v) => Ok(v),
-            other => Err(AbiError::TypeMismatch {
-                expected: "bool".to_owned(),
-                got: other.type_name(),
-            }),
-        }
+        v.mag
+            .try_narrow::<4>()
+            .ok_or_else(|| AbiError::TypeMismatch {
+                expected: "uint256".to_owned(),
+                got: "*big.Int".to_owned(),
+            })
     }
 
     pub fn into_string(self) -> Result<String, AbiError> {
@@ -170,9 +161,6 @@ impl AbiValue {
     }
 
     /// Extracts an ABI `string` value preserving arbitrary raw bytes (NEVER returns `InvalidUtf8`).
-    ///
-    /// Matches Go `vm/abi/unpack.go` (`string(bytes)`), which accepts non-UTF-8 byte sequences on
-    /// consensus paths without error.
     pub fn into_go_string(self) -> Result<GoString, AbiError> {
         match self {
             Self::String(s) => Ok(GoString(s.into_bytes())),
@@ -194,36 +182,6 @@ impl AbiValue {
         }
     }
 
-    pub fn into_address(self) -> Result<Address, AbiError> {
-        match self {
-            Self::Address(a) => Ok(a),
-            other => Err(AbiError::TypeMismatch {
-                expected: "address".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_token_standard(self) -> Result<ZenonTokenStandard, AbiError> {
-        match self {
-            Self::TokenStandard(z) => Ok(z),
-            other => Err(AbiError::TypeMismatch {
-                expected: "tokenStandard".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
-    pub fn into_hash(self) -> Result<Hash, AbiError> {
-        match self {
-            Self::Hash(h) => Ok(h),
-            other => Err(AbiError::TypeMismatch {
-                expected: "hash".to_owned(),
-                got: other.type_name(),
-            }),
-        }
-    }
-
     pub fn into_vec(self) -> Result<Vec<AbiValue>, AbiError> {
         match self {
             Self::Slice(v) | Self::Array(v) => Ok(v),
@@ -235,114 +193,157 @@ impl AbiValue {
     }
 
     pub fn into_vec_address(self) -> Result<Vec<Address>, AbiError> {
-        self.into_vec()?
-            .into_iter()
-            .map(Self::into_address)
-            .collect()
+        Vec::<Address>::from_abi(self)
     }
-
     pub fn into_vec_hash(self) -> Result<Vec<Hash>, AbiError> {
-        self.into_vec()?.into_iter().map(Self::into_hash).collect()
+        Vec::<Hash>::from_abi(self)
     }
-
     pub fn into_vec_string(self) -> Result<Vec<String>, AbiError> {
-        self.into_vec()?
-            .into_iter()
-            .map(Self::into_string)
-            .collect()
+        Vec::<String>::from_abi(self)
     }
-
-    /// Extracts a `string[]` / `string[N]` preserving arbitrary raw bytes in every element
-    /// (NEVER returns `InvalidUtf8`).
     pub fn into_vec_go_string(self) -> Result<Vec<GoString>, AbiError> {
-        self.into_vec()?
-            .into_iter()
-            .map(Self::into_go_string)
-            .collect()
+        Vec::<GoString>::from_abi(self)
     }
-
     pub fn into_vec_u32(self) -> Result<Vec<u32>, AbiError> {
-        self.into_vec()?.into_iter().map(Self::into_u32).collect()
+        Vec::<u32>::from_abi(self)
     }
-
-    pub fn into_vec_big_int(self) -> Result<Vec<BigInt>, AbiError> {
-        self.into_vec()?
-            .into_iter()
-            .map(Self::into_big_int)
-            .collect()
+    pub fn into_vec_big_int(self) -> Result<Vec<I512>, AbiError> {
+        Vec::<I512>::from_abi(self)
     }
-
     pub fn into_vec_bytes(self) -> Result<Vec<Vec<u8>>, AbiError> {
-        self.into_vec()?.into_iter().map(Self::into_bytes).collect()
+        Vec::<Vec<u8>>::from_abi(self)
     }
 }
 
-impl From<i8> for AbiValue {
-    fn from(v: i8) -> Self {
-        Self::Int8(v)
+impl FromAbiValue for U256 {
+    #[inline]
+    fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+        val.into_u256()
     }
 }
-impl From<i16> for AbiValue {
-    fn from(v: i16) -> Self {
-        Self::Int16(v)
+impl FromAbiValue for String {
+    #[inline]
+    fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+        val.into_string()
     }
 }
-impl From<i32> for AbiValue {
-    fn from(v: i32) -> Self {
-        Self::Int32(v)
+impl FromAbiValue for GoString {
+    #[inline]
+    fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+        val.into_go_string()
     }
 }
-impl From<i64> for AbiValue {
-    fn from(v: i64) -> Self {
-        Self::Int64(v)
+impl FromAbiValue for Vec<u8> {
+    #[inline]
+    fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+        val.into_bytes()
     }
 }
-impl From<u8> for AbiValue {
-    fn from(v: u8) -> Self {
-        Self::Uint8(v)
+
+impl ToAbiValue for U256 {
+    #[inline]
+    fn to_abi(&self) -> AbiValue {
+        AbiValue::BigInt(I512::from_uint(self.widen::<8>()))
     }
 }
-impl From<u16> for AbiValue {
-    fn from(v: u16) -> Self {
-        Self::Uint16(v)
+impl ToAbiValue for U512 {
+    #[inline]
+    fn to_abi(&self) -> AbiValue {
+        AbiValue::BigInt(I512::from_uint(*self))
     }
 }
-impl From<u32> for AbiValue {
-    fn from(v: u32) -> Self {
-        Self::Uint32(v)
+impl ToAbiValue for String {
+    #[inline]
+    fn to_abi(&self) -> AbiValue {
+        AbiValue::String(self.clone())
     }
 }
-impl From<u64> for AbiValue {
-    fn from(v: u64) -> Self {
-        Self::Uint64(v)
+impl ToAbiValue for GoString {
+    #[inline]
+    fn to_abi(&self) -> AbiValue {
+        AbiValue::from(self)
     }
 }
-impl From<BigInt> for AbiValue {
-    fn from(v: BigInt) -> Self {
-        Self::BigInt(v)
+impl ToAbiValue for Vec<u8> {
+    #[inline]
+    fn to_abi(&self) -> AbiValue {
+        AbiValue::Bytes(self.clone())
     }
 }
-impl From<&BigInt> for AbiValue {
-    fn from(v: &BigInt) -> Self {
-        Self::BigInt(v.clone())
+
+macro_rules! impl_abi_vec {
+    ($($elem:ty),+ $(,)?) => {
+        $(
+            impl FromAbiValue for Vec<$elem> {
+                fn from_abi(val: AbiValue) -> Result<Self, AbiError> {
+                    val.into_vec()?.into_iter().map(<$elem as FromAbiValue>::from_abi).collect()
+                }
+            }
+            impl ToAbiValue for Vec<$elem> {
+                fn to_abi(&self) -> AbiValue {
+                    AbiValue::Slice(self.iter().map(ToAbiValue::to_abi).collect())
+                }
+            }
+            impl From<Vec<$elem>> for AbiValue {
+                fn from(v: Vec<$elem>) -> Self {
+                    Self::Slice(v.iter().map(ToAbiValue::to_abi).collect())
+                }
+            }
+            impl From<&[$elem]> for AbiValue {
+                fn from(v: &[$elem]) -> Self {
+                    Self::Slice(v.iter().map(ToAbiValue::to_abi).collect())
+                }
+            }
+        )+
+    };
+}
+
+impl_abi_vec!(Address, Hash, String, GoString, u32, I512, U256, Vec<u8>);
+
+impl From<&I512> for AbiValue {
+    #[inline]
+    fn from(v: &I512) -> Self {
+        Self::BigInt(*v)
     }
 }
-impl From<bool> for AbiValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
+impl From<U256> for AbiValue {
+    #[inline]
+    fn from(v: U256) -> Self {
+        v.to_abi()
+    }
+}
+impl From<&U256> for AbiValue {
+    #[inline]
+    fn from(v: &U256) -> Self {
+        v.to_abi()
+    }
+}
+impl From<U512> for AbiValue {
+    #[inline]
+    fn from(v: U512) -> Self {
+        v.to_abi()
+    }
+}
+impl From<&U512> for AbiValue {
+    #[inline]
+    fn from(v: &U512) -> Self {
+        v.to_abi()
     }
 }
 impl From<String> for AbiValue {
+    #[inline]
     fn from(v: String) -> Self {
         Self::String(v)
     }
 }
 impl From<&str> for AbiValue {
+    #[inline]
     fn from(v: &str) -> Self {
         Self::String(v.to_owned())
     }
 }
 impl From<GoString> for AbiValue {
+    #[inline]
     fn from(v: GoString) -> Self {
         match String::from_utf8(v.0) {
             Ok(s) => Self::String(s),
@@ -351,6 +352,7 @@ impl From<GoString> for AbiValue {
     }
 }
 impl From<&GoString> for AbiValue {
+    #[inline]
     fn from(v: &GoString) -> Self {
         match std::str::from_utf8(&v.0) {
             Ok(s) => Self::String(s.to_owned()),
@@ -359,97 +361,14 @@ impl From<&GoString> for AbiValue {
     }
 }
 impl From<Vec<u8>> for AbiValue {
+    #[inline]
     fn from(v: Vec<u8>) -> Self {
         Self::Bytes(v)
     }
 }
 impl From<&[u8]> for AbiValue {
+    #[inline]
     fn from(v: &[u8]) -> Self {
         Self::Bytes(v.to_vec())
-    }
-}
-impl From<Address> for AbiValue {
-    fn from(v: Address) -> Self {
-        Self::Address(v)
-    }
-}
-impl From<ZenonTokenStandard> for AbiValue {
-    fn from(v: ZenonTokenStandard) -> Self {
-        Self::TokenStandard(v)
-    }
-}
-impl From<Hash> for AbiValue {
-    fn from(v: Hash) -> Self {
-        Self::Hash(v)
-    }
-}
-impl From<Vec<Address>> for AbiValue {
-    fn from(v: Vec<Address>) -> Self {
-        Self::Slice(v.into_iter().map(Self::Address).collect())
-    }
-}
-impl From<&[Address]> for AbiValue {
-    fn from(v: &[Address]) -> Self {
-        Self::Slice(v.iter().copied().map(Self::Address).collect())
-    }
-}
-impl From<Vec<Hash>> for AbiValue {
-    fn from(v: Vec<Hash>) -> Self {
-        Self::Slice(v.into_iter().map(Self::Hash).collect())
-    }
-}
-impl From<&[Hash]> for AbiValue {
-    fn from(v: &[Hash]) -> Self {
-        Self::Slice(v.iter().copied().map(Self::Hash).collect())
-    }
-}
-impl From<Vec<String>> for AbiValue {
-    fn from(v: Vec<String>) -> Self {
-        Self::Slice(v.into_iter().map(Self::String).collect())
-    }
-}
-impl From<&[String]> for AbiValue {
-    fn from(v: &[String]) -> Self {
-        Self::Slice(v.iter().cloned().map(Self::String).collect())
-    }
-}
-impl From<Vec<GoString>> for AbiValue {
-    fn from(v: Vec<GoString>) -> Self {
-        Self::Slice(v.into_iter().map(Self::from).collect())
-    }
-}
-impl From<&[GoString]> for AbiValue {
-    fn from(v: &[GoString]) -> Self {
-        Self::Slice(v.iter().map(Self::from).collect())
-    }
-}
-impl From<Vec<u32>> for AbiValue {
-    fn from(v: Vec<u32>) -> Self {
-        Self::Slice(v.into_iter().map(Self::Uint32).collect())
-    }
-}
-impl From<&[u32]> for AbiValue {
-    fn from(v: &[u32]) -> Self {
-        Self::Slice(v.iter().copied().map(Self::Uint32).collect())
-    }
-}
-impl From<Vec<BigInt>> for AbiValue {
-    fn from(v: Vec<BigInt>) -> Self {
-        Self::Slice(v.into_iter().map(Self::BigInt).collect())
-    }
-}
-impl From<&[BigInt]> for AbiValue {
-    fn from(v: &[BigInt]) -> Self {
-        Self::Slice(v.iter().cloned().map(Self::BigInt).collect())
-    }
-}
-impl From<Vec<Vec<u8>>> for AbiValue {
-    fn from(v: Vec<Vec<u8>>) -> Self {
-        Self::Slice(v.into_iter().map(Self::Bytes).collect())
-    }
-}
-impl From<&[Vec<u8>]> for AbiValue {
-    fn from(v: &[Vec<u8>]) -> Self {
-        Self::Slice(v.iter().cloned().map(Self::Bytes).collect())
     }
 }
