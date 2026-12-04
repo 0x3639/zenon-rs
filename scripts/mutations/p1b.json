@@ -74,8 +74,8 @@
   {
     "name": "height_log_close_skips_closed_flag",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "    pub fn close(&self) {\n        let _w = self.writer.lock().expect(\"writer lock\");\n        self.closed.store(true, Ordering::Release);\n        self.reorg_epoch.fetch_add(2, Ordering::AcqRel);\n    }",
-    "replace": "    pub fn close(&self) {\n        let _w = self.writer.lock().expect(\"writer lock\");\n        let _ = &self.closed;\n    }",
+    "find": "    pub(crate) fn close(&self) {\n        let _w = self.writer.lock().unwrap_or_else(|e| e.into_inner());\n        self.closed.store(true, Ordering::Release);\n        self.reorg_epoch.fetch_add(2, Ordering::AcqRel);\n    }",
+    "replace": "    pub(crate) fn close(&self) {\n        let _w = self.writer.lock().unwrap_or_else(|e| e.into_inner());\n        let _ = &self.closed;\n    }",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::b2_stale_view_revoked_on_stop_and_drop_across_reopen_reorg"

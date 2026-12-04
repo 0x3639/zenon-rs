@@ -65,8 +65,8 @@
   {
     "name": "pop_to_truncates_height_log_before_redb_commit",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "        // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!\n        let new_tx_id = self.backend.commit_batch(wb)?;\n\n        // Step 4: Truncate HeightLog ONLY AFTER `redb` rollback is durable.\n        // Any error AFTER `backend.commit_batch(wb)` latches fatal_error immediately (B1)!\n        self.height_log\n            .pop_above(target_height)\n            .map_err(|e| self.latch_fatal(\"post-commit pop_to HeightLog::pop_above failed\", e))?;",
-    "replace": "        self.height_log.pop_above(target_height)?;\n        let new_tx_id = self.backend.commit_batch(wb)?;",
+    "find": "        // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    // B2: NEVER unlink prepared `.dat` runs on `commit_batch` error! If the\n                    // commit actually succeeded before returning `Err`, reopen MUST find the run\n                    // intact; if it failed pre-commit, open-time orphan cleanup removes it safely.\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(e);\n            }\n        };\n\n        // Activate committed WriteOnceStore snapshot immediately after redb commit succeeds so\n        // PreparedWriteOnceCommit::Drop can never unlink a committed run!\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };\n\n        // Step 4: Truncate HeightLog ONLY AFTER `redb` rollback is durable.\n        // Any error AFTER `backend.commit_batch(wb)` latches fatal_error immediately (B1)!\n        self.height_log\n            .pop_above(target_height)\n            .map_err(|e| self.latch_fatal(\"post-commit pop_to HeightLog::pop_above failed\", e))?;",
+    "replace": "        self.height_log.pop_above(target_height)?;\n        let new_tx_id = match self.backend.commit_batch(wb) {\n            Ok(tx_id) => tx_id,\n            Err(e) => {\n                if let Some(p) = prepared_wo {\n                    self.write_once.discard_uncommitted_after_commit_error(p);\n                }\n                return Err(e);\n            }\n        };\n        let wo_snap = match prepared_wo {\n            Some(p) => self.write_once.activate_committed(p),\n            None => self.write_once.snapshot(),\n        };",
     "package": "zenon-store",
     "lib": true,
     "test": "batch_committer::tests::pop_to_backend_commit_failure_leaves_height_log_intact"
@@ -101,7 +101,7 @@
   {
     "name": "engine_commit_tx_id_not_bumped",
     "file": "crates/zenon-store/src/engine/redb_engine.rs",
-    "find": "            meta.insert(COMMIT_TX_ID_KEY, next.to_be_bytes().as_slice())?;",
+    "find": "            meta.insert(COMMIT_TX_ID_KEY, next.to_be_bytes().as_slice())\n                .map_err(map_storage_err)?;",
     "replace": "",
     "package": "zenon-store",
     "lib": true,
@@ -200,7 +200,7 @@
   {
     "name": "stage5_commits_backend_before_height_log",
     "file": "crates/zenon-store/src/batch_committer.rs",
-    "find": "    // Step A: Append all height records to HeightLog and fdatasync segments + heights.idx.\n    height_log.append_batch(&refs)?;\n\n    // Step B: Single atomic WriteBatch across all 5 tables (Durability::Immediate fdatasync),\n    // bumping `NomMeta[b\"commit-tx-id\"] = prev + 1` inside the same transaction!\n    let new_tx_id = backend.commit_batch(wb)?;",
+    "find": "    // Step A2: Append all height records to HeightLog and fdatasync segments + heights.idx.\n    if let Err(e) = height_log.append_batch(&refs) {\n        if let Some(p) = prepared_wo {\n            // B2: NEVER unlink prepared `.dat` runs on error; open-time orphan cleanup handles\n            // uncommitted runs while monotonic `next_run_id` prevents any later clobber.\n            write_once.discard_uncommitted_after_commit_error(p);\n        }\n        return Err(e);\n    }\n\n    // Step B: Single atomic WriteBatch across all 5 tables (Durability::Immediate fdatasync),\n    // bumping `NomMeta[b\"commit-tx-id\"] = prev + 1` and persisting `NomMeta[b\"wo-manifest\"]`\n    // inside the same transaction!\n    let new_tx_id = match backend.commit_batch(wb) {\n        Ok(id) => id,\n        Err(e) => {\n            if let Some(p) = prepared_wo {\n                // B2: NEVER unlink prepared `.dat` runs on `commit_batch` error! If `commit_batch`\n                // committed durably before returning `Err`, reopen MUST find every manifest run\n                // intact; if it failed pre-commit, open-time orphan cleanup removes it safely.\n                write_once.discard_uncommitted_after_commit_error(p);\n            }\n            return Err(e);\n        }\n    };",
     "replace": "    let new_tx_id = backend.commit_batch(wb)?;\n    height_log.append_batch(&refs)?;",
     "package": "zenon-store",
     "lib": true,

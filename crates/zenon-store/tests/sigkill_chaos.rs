@@ -26,7 +26,7 @@ use zenon_common::types::{Hash, HashHeight};
 use zenon_store::{
     entry_by_height_key, height_by_hash_key, FlushPolicy, HeightLog, HeightLogConfig,
     HeightRecordRef, MomentumCommitInput, Patch, StoreConfig, StoreError, TableId, TableWrite,
-    VersionedStore, FRONTIER_IDENTIFIER_KEY,
+    VersionedStore, FRONTIER_IDENTIFIER_KEY, WRITE_ONCE_DIR_NAME,
 };
 
 const ENV_STORE_DIR: &str = "ZENON_SIGKILL_CHAOS_DIR";
@@ -81,9 +81,72 @@ fn deterministic_momentum_proto(height: u64) -> Vec<u8> {
 }
 
 fn account_bal_key(slot: u8) -> Vec<u8> {
-    let mut k = vec![0x03, slot];
-    k.extend_from_slice(b"balance");
+    let mut k = vec![0x03];
+    k.extend_from_slice(&[slot; 20]);
+    k.push(0x04); // mutable sibling under 0x03 (stays in redb)
+    k.extend_from_slice(b"bal");
     k
+}
+
+fn contract_mut_key(slot: u8) -> Vec<u8> {
+    let mut k = vec![0x04];
+    k.extend_from_slice(&[slot; 20]);
+    k.push(0x05); // mutable sibling under 0x04 (stays in redb)
+    k.extend_from_slice(b"st");
+    k
+}
+
+fn wo_prefix_key(kind: u8, slot: u8, height: u64) -> Vec<u8> {
+    let hb = height.to_be_bytes();
+    match kind {
+        0 => {
+            let mut k = vec![0x05];
+            k.extend_from_slice(&[slot; 24]);
+            k.extend_from_slice(&hb);
+            k
+        }
+        1 => {
+            let mut k = vec![0x09];
+            k.extend_from_slice(&[slot; 24]);
+            k.extend_from_slice(&hb);
+            k
+        }
+        2 => {
+            let mut k = vec![0x03];
+            k.extend_from_slice(&[slot; 20]);
+            k.push(0x01);
+            k.extend_from_slice(&hb);
+            k
+        }
+        3 => {
+            let mut k = vec![0x03];
+            k.extend_from_slice(&[slot; 20]);
+            k.push(0x02);
+            k.extend_from_slice(&hb);
+            k
+        }
+        4 => {
+            let mut k = vec![0x03];
+            k.extend_from_slice(&[slot; 20]);
+            k.push(0x06);
+            k.extend_from_slice(&hb);
+            k
+        }
+        5 => {
+            let mut k = vec![0x04];
+            k.extend_from_slice(&[slot; 20]);
+            k.push(0x04);
+            k.extend_from_slice(&hb);
+            k
+        }
+        _ => {
+            let mut k = vec![0x04];
+            k.extend_from_slice(&[slot; 20]);
+            k.push(0x06);
+            k.extend_from_slice(&hb);
+            k
+        }
+    }
 }
 
 fn height_item_key(height: u64) -> Vec<u8> {
@@ -112,10 +175,18 @@ fn deterministic_input(height: u64) -> MomentumCommitInput {
     let slot = (height % 16) as u8;
     let bal_val = height.wrapping_mul(1000).wrapping_add(u64::from(slot));
     nom_patch.put(&account_bal_key(slot), &bal_val.to_be_bytes());
+    nom_patch.put(&contract_mut_key(slot), &height.to_be_bytes());
     nom_patch.put(
         &height_item_key(height),
         &format!("item-at-{height}").into_bytes(),
     );
+    // Exercise all 7 remaining write-once prefixes (0x01 is written automatically by height_by_hash_key).
+    for kind in 0u8..7 {
+        nom_patch.put(
+            &wo_prefix_key(kind, slot, height),
+            format!("wo-{kind}-h-{height}").as_bytes(),
+        );
+    }
     if height.is_multiple_of(3) {
         let del_slot = ((height + 7) % 16) as u8;
         nom_patch.delete(&account_bal_key(del_slot));
@@ -243,13 +314,27 @@ fn verify_recovered_store(
     };
     let aux = expected_aux.as_ref().unwrap_or(&expected);
 
-    // 1. Verify every NomState key (excluding [0x02]||h which is checked individually below).
-    let actual_nom: BTreeMap<Vec<u8>, Vec<u8>> = fv
+    // 1. Verify every NomState key (excluding [0x02]||h which is checked individually below)
+    //    across BOTH forward and reverse scans (merging redb + WriteOnceStore + HeightLog).
+    let actual_nom_fwd: Vec<(Vec<u8>, Vec<u8>)> = fv
         .range(TableId::NomState, &[], &[])
         .expect("range NomState")
         .map(|r| r.expect("iter NomState"))
         .filter(|(k, _)| !(k.len() == 9 && k[0] == 0x02))
         .collect();
+    let mut actual_nom_rev: Vec<(Vec<u8>, Vec<u8>)> = fv
+        .range(TableId::NomState, &[], &[])
+        .expect("range NomState rev")
+        .rev()
+        .map(|r| r.expect("iter NomState rev"))
+        .filter(|(k, _)| !(k.len() == 9 && k[0] == 0x02))
+        .collect();
+    actual_nom_rev.reverse();
+    assert_eq!(
+        actual_nom_fwd, actual_nom_rev,
+        "{context}: NomState forward vs reverse range mismatch"
+    );
+    let actual_nom: BTreeMap<Vec<u8>, Vec<u8>> = actual_nom_fwd.into_iter().collect();
     assert_eq!(actual_nom, expected.nom, "{context}: NomState mismatch");
 
     // 2. Verify every HeightLog record (MomentumProto via [0x02]||h + forward Patch + RollbackPatch).
@@ -342,6 +427,25 @@ fn verify_recovered_store(
             None,
             "{context}: HistoricalView({mid}) leaked future momentum {expected_h}"
         );
+        // Also verify WriteOnceStore keys at `mid` vs future `expected_h`.
+        let mid_slot = (mid % 16) as u8;
+        let tip_slot = (expected_h % 16) as u8;
+        for kind in 0u8..7 {
+            let k_mid = wo_prefix_key(kind, mid_slot, mid);
+            assert_eq!(
+                hist.get(TableId::NomState, &k_mid)
+                    .expect("hist get wo mid"),
+                expected_mid.nom.get(&k_mid).cloned(),
+                "{context}: HistoricalView({mid}) write-once kind={kind} mismatch"
+            );
+            let k_future = wo_prefix_key(kind, tip_slot, expected_h);
+            assert_eq!(
+                hist.get(TableId::NomState, &k_future)
+                    .expect("hist get wo future"),
+                None,
+                "{context}: HistoricalView({mid}) leaked future write-once kind={kind}"
+            );
+        }
     }
 }
 
@@ -540,4 +644,60 @@ fn sigkill_chaos_reconciles_uncommitted_height_log_tail_across_segments() {
     store.drain().expect("drain 7..=12");
     verify_recovered_store(&store, 12, 12, "after post-reconcile commits 7..=12");
     store.stop().expect("stop post-reconcile");
+}
+
+#[test]
+fn sigkill_chaos_cleans_orphan_write_once_runs_on_reopen() {
+    // Deterministically exercises a hard SIGKILL between Step A1 (`WriteOnceStore::prepare_commit`
+    // fsyncing a new run file / temp file) and Step B (`redb` committing `NomMeta[wo-manifest]`):
+    // orphan `run_*.dat` and `run_*.tmp` files MUST be removed on reopen while committed runs and
+    // full state remain 100% intact.
+    let scratch =
+        ScratchDir::new("zenon_store_sigkill_wo_orphans").expect("create wo orphan scratch dir");
+    let store_dir = scratch.path().join("store");
+    let cfg = chaos_store_config();
+
+    {
+        let mut store = VersionedStore::open_redb(&store_dir, cfg).expect("open store");
+        for h in 1..=6u64 {
+            store
+                .stage_momentum(deterministic_input(h))
+                .expect("stage h");
+        }
+        store.drain().expect("drain 1..=6");
+        assert!(store.write_once_run_count() > 0);
+        store.stop().expect("stop at h=6");
+    }
+
+    let wo_dir = store_dir.join(WRITE_ONCE_DIR_NAME);
+    assert!(wo_dir.is_dir(), "expected <store>/write_once/ directory");
+
+    let orphan_dat = wo_dir.join("run_000099.dat");
+    let orphan_tmp = wo_dir.join("run_000100.tmp");
+    fs::write(&orphan_dat, b"uncommitted-orphan-run-bytes").expect("write orphan .dat");
+    fs::write(&orphan_tmp, b"partial-tmp-run-bytes").expect("write orphan .tmp");
+    assert!(orphan_dat.is_file());
+    assert!(orphan_tmp.is_file());
+
+    // Reopen MUST validate committed manifest runs first and then unlink BOTH orphan files!
+    let mut store = VersionedStore::open_redb(&store_dir, cfg).expect("reopen cleans orphans");
+    assert!(
+        !orphan_dat.exists(),
+        "reopen must unlink uncommitted orphan run_*.dat"
+    );
+    assert!(
+        !orphan_tmp.exists(),
+        "reopen must unlink uncommitted orphan run_*.tmp"
+    );
+    verify_recovered_store(&store, 6, 6, "after orphan write_once cleanup");
+
+    // Subsequent commits after orphan cleanup succeed cleanly.
+    for h in 7..=12u64 {
+        store
+            .stage_momentum(deterministic_input(h))
+            .expect("stage post-orphan h");
+    }
+    store.drain().expect("drain 7..=12");
+    verify_recovered_store(&store, 12, 12, "after post-orphan commits 7..=12");
+    store.stop().expect("stop post-orphan");
 }

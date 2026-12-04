@@ -234,11 +234,13 @@ Before advancing from Phase 1 (`crates/zenon-store`) to Phase 2, `zenon-store` M
 ## 6. Phase 1 Tip-Scale Exit Gate Empirical Results (`B4 + C5`)
 
 > [!IMPORTANT]
-> **Gate Verdict (Commit P1b -> Mandatory Commit P1c):** **`full_redb` (the ONLY implemented `VersionedStore` layout in Commit P1a/P1b) FAILS the `>= 15,000 mom/s` Tier 2a floor at mainnet tip scale (`3,376–3,425 mom/s` under the locked `250 ms` config; `5,155 mom/s` with `3600 s` `max_age`).** Therefore, **NO implemented layout has passed the Phase 1 Tip-Scale Exit Gate yet.** The `split_hash` and `split_hash+blks` rows below are **mock upper bounds** (diverted keys write to an unindexed `fdatasync`'d append log with zero-cost `None` reads, excluding index maintenance and point lookups for `28.14M` hash keys). **Commit P1c's mandatory exit criterion before Phase 2** is implementing the real crash-safe `WriteOnceStore` and re-running `tip_scale_gate.rs` against it — including a real point-lookup workload over the `28.14M` write-once hash keys!
+> **Gate Verdict (Commit P1b -> Commit P1c Bounded `MAX_RUNS = 12` + `14`-Bit Bloom — PASS):**
+> - **Commit P1b (`full_redb` historical baseline, §§6.2–6.5):** `full_redb` **FAILED** the `>= 15,000 mom/s` Tier 2a floor at mainnet tip scale (`3,403.6 mom/s` median `[3.38k..3.42k]` under locked `4096 / 250 ms`; `5,155 mom/s` at `3600 s`), while mock upper bounds (`split_hash+blks`: `72,182.6 mom/s`) motivated implementing a real crash-safe `WriteOnceStore`.
+> - **Commit P1c (REAL integrated `VersionedStore` + bounded `MAX_RUNS = 12` on-disk `WriteOnceStore` with `14`-bit `k = 10` Bloom & single-pass merge, §6.6 below): PASS!** At full mainnet tip scale (**`40,423,460` live `NomState` keys** = `8,994,704` mutable/contract keys in `1,094.5 MiB` `redb` + `31,428,756` write-once keys in `3,294.6 MiB` `WriteOnceStore`) starting from a **worst-case quiescent `MAX_RUNS = 12` tiered layout (`Layout A: tiered12` = `T3x1,T4x2,T5x3,T6x3,T7x2,T8x1`)** and replaying **`60,000` momentums (`3` salted passes)** at locked defaults (`batch = 4096`, `max_age = 250 ms`, `Hot = 512 MiB`, `Redb = 256 MiB`, `64 MiB` cap), strict per-column 3-repeat medians achieve **`35,107.6 mom/s`** (`[34.9k..35.4k]`, **`2.34x` above the `15,000 mom/s` floor**, **`10.31x` faster than `full_redb`**, **`79.4k mom/s`** on tip-era blocks) **WHILE EXECUTING 6 LIVE UNIVERSAL COMPACTIONS (`2.50M` entries merged, incl. `MAX_RUNS = 12` cap merge + 3-level `T4->T7` cascade)**, holding `run_count <= 12` at every commit, `WA_log = 6.53x` / `WA_dsk = 7.20x` (including all compaction writes), **`92.02 MiB`** `WriteOnceStore` RAM (`52.73 MiB` Bloom + `39.29 MiB` sparse index), and **`228.1 MiB`** N25 fresh-process isolated `CurRSS` (`275.6 MiB` `ProcPeakRSS`). On pessimistic **`Layout B: equal12` (`12 × 2.62M` equal cold `T7` runs)**, `200,000` pre-replay cold-NVMe `FrontierView::get` lookups (`1,300.09 MiB` `DiskR`) verified `100%` accurate at **`14,935 pos/s` (`83.8 µs` p50)** and **`640,101 neg/s` (`583 ns` p50)** with exact empirical **`0.120%`/run (`1.434%` 12-run)** 14-bit Bloom FP rate (matching theory `0.119%`/`1.419%`), while Commit #1's one-time full-DB `31.43M`-key 12-way `T7 -> T8` collapse completes in `~18.5 s` (`406.9 MiB` isolated peak RSS, `~1.3 µs/mom` amortized over `14.5M` momentums) followed by **`69,478.5 mom/s`** tip replay! **Phase 1 Tip-Scale Exit Gate is CLEARED for Phase 2.**
 
-Executed on the reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM, macOS 26.5.1, `rustc 1.100.1`**) against real `VersionedStore` (`RedbEngine` + `HeightLog` + 256-shard `HotStateCache` + Stage-5 double-buffered flusher) using standalone zero-extra-dep benchmark harness [`crates/zenon-store/examples/tip_scale_gate.rs`](../crates/zenon-store/examples/tip_scale_gate.rs).
+Executed on the reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM, macOS 26.5.1, `rustc 1.100.1`**) against real `VersionedStore` (`RedbEngine` + `HeightLog` + `WriteOnceStore` [P1c] + 256-shard `HotStateCache` + Stage-5 double-buffered flusher) using standalone zero-extra-dep benchmark harness [`crates/zenon-store/examples/tip_scale_gate.rs`](../crates/zenon-store/examples/tip_scale_gate.rs).
 
-**Exact Regeneration Commands:**
+**Historical P1b Regeneration Commands (preserved for auditability of §§6.1–6.5; P1c commands are in §6.6):**
 ```sh
 # 1. Full scaling ladder + isolated HeightLog + 128M/512M cache matrix + 50ms age probe (`max_age = 3600s` baseline):
 CARGO_TARGET_DIR=test/.scratch/p1b-tip-scale/target \
@@ -356,4 +358,98 @@ All rows below used `max_age = 3,600,000 ms` (`3600 s`) to isolate batch-size ef
    - **`DEFAULT_FLUSH_MAX_AGE = 250 ms`** (`50 ms` prematurely chopped `4096`-mom IBD batches; `250 ms` produces zero premature flushes on `0_clean`, `1M`, and fast tip-scale `split_hash+blks`, while live tip commits remain `< 1 ms` via `flush_if_idle()`).
    - **`DEFAULT_FLUSH_MAX_STAGED_BYTES = 64 MiB`** (unchanged hard cap bounding `B_staging + B_frozen <= 128 MiB`).
    - **`HotStateCache`:** `StoreConfig::default()` uses flat `DEFAULT_HOT_CACHE_BYTES = 512 MiB`, while `StoreConfig::for_system_ram(total_ram_bytes)` computes `min(512 MiB, RAM / 16)` via `zenon_store::default_budget_for_ram` for RAM-constrained hosts (`HotHit = 100.0%` at `74–93 ns/get` on the `5.04 MiB` hot mutable account set).
-   - **`DEFAULT_REDB_CACHE_BYTES = 256 MiB`** (pins interior + hot leaves of the `1.09 GiB` mutable/contract `state.db` cleanly; measured `CurRSS ~ 556–586 MiB` at tip scale).
+   - **`DEFAULT_REDB_CACHE_BYTES = 256 MiB`** (pins interior + hot leaves of the `1.09 GiB` mutable/contract `state.db` cleanly; measured `CurRSS ~ 556–586 MiB` in P1b multi-scale run, refined to **`198.1–263.9 MiB`** in P1c fresh-process isolated tip-scale measurements below).
+
+---
+
+### 6.6 Commit P1c Bounded Real `WriteOnceStore` Tip-Scale Exit Gate Results (IMPLEMENTED — PASS)
+
+With real crash-safe, reorg-safe **`WriteOnceStore`** (`crates/zenon-store/src/write_once.rs`: bounded universal size-tiered compaction with hard cap **`WRITE_ONCE_MAX_RUNS = 12`**, `14`-bit/key `k = 10` Bloom filters [`~0.119%` theoretical FP/run], single-pass zero-rescan merge Bloom construction, and non-unlink B2 commit-then-error durability) wired directly into `VersionedStore` and `FrontierView` (opened via `VersionedStore::from_parts_in_dir`), `crates/zenon-store/examples/tip_scale_gate.rs` removes all P1b mocks and benchmarks the **unmodified production `VersionedStore` (`RedbEngine` + `HeightLog` + on-disk `WriteOnceStore` + `HotStateCache` + Stage-5 flusher)**.
+
+Preloaded mainnet fixtures partition all `40,423,460` live `NomState` keys strictly by `zenon_store::is_write_once_key`: `8,994,704` mutable/contract/sequencer keys (`1,094.5 MiB` `state.db`) in `redb`, and `31,428,756` write-once keys (`28,136,765` random-hash keys + `3,291,991` `0x03||addr||0x02` account block bodies = `3,294.6–3,295.0 MiB`) in `WriteOnceStore` via streaming `bulk_preload_sorted_run` (persisted in `NomMeta[WO_MANIFEST_META_KEY]`). To verify **worst-case `MAX_RUNS = 12` steady-state + multi-level cascading compaction at locked `batch = 4096`** (B3), the harness replays **`60,000` momentums** (`--passes 3`: pass 0 exact mainnet trace + passes 1–2 with uniquely salted write-once keys and shifted heights, `46.41 MiB` total patch payload, `18` Stage-5 commits) and **`20,000` momentums** (`batch = 1024`, `20` commits) across TWO worst-case 12-run tip layouts plus `0_clean` and `equal4`:
+- **Layout A (`tiered12` — Realistic Quiescent `MAX_RUNS = 12` Tip Layout):** `12` quiescent runs spanning `T3..T8` (`1×17.60M [T8]`, `2×5.20M [T7]`, `3×1.01M [T6]`, `3×121.6K [T5]`, `2×19.2K [T4]`, `1×1.6K [T3]` = `31,428,756` keys). Commit #1 directly fires the **`MAX_RUNS = 12` hard-cap min-sum merge**, Commit #2 fires a **3-level `T4 -> T5 -> T6 -> T7` cascade** (`~2.4M` keys), and subsequent commits trigger repeated `T4 -> T5` compactions while holding `run_count <= 12` at every commit!
+- **Layout B (`equal12` — Pessimistic `12 × 2.62M` Equal Cold `T7` Runs):** `12` equal `2.62M`-key `T7` runs (`31,428,756` keys). Pre-replay lookups measure exact 12-equal-run cold NVMe latency & 14-bit Bloom FP; because `12 >= WRITE_ONCE_FANOUT (4)` is non-quiescent, Commit #1 triggers a one-time full-DB `31.43M`-key (`3.29 GiB`) 12-way `T7 -> T8` collapse followed by steady-state `T4 -> T5` compactions.
+- **Strict Per-Column Medians (`N29`):** Every numeric cell in §§6.6.2 and 6.6.5 is the **exact per-column median** across 3 independent trials, computed directly by `tip_scale_gate.rs::print_per_column_medians`. Raw log saved to `test/.scratch/p1c-tip-scale/results_p1c_iter2_bounded.txt`.
+
+**Exact P1c Iter-2 Regeneration Commands:**
+```sh
+BIN=test/.scratch/p1c-tip-scale/target/release/examples/tip_scale_gate
+CARGO_TARGET_DIR=test/.scratch/p1c-tip-scale/target cargo build --locked --release -p zenon-store --example tip_scale_gate
+
+# 1. 0_clean baseline + isolated WriteOnceStore 60k/20k universal compaction micro-probe:
+"$BIN" --scales 0 --wo-layout tiered12 --passes 3 --batches 4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --lookup-count 0
+"$BIN" --scales 0 --wo-layout tiered12 --passes 1 --batches 1024 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --lookup-count 0
+
+# 2. Layout A (tiered12 quiescent MAX_RUNS=12) — 60k @ b4096 + 20k @ b1024 + N25 isolated RSS:
+"$BIN" --scales tip --wo-layout tiered12 --passes 3 --batches 4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --pre-lookup --lookup-count 100000 --no-iso-wo --keep-fixtures
+"$BIN" --scales tip --wo-layout tiered12 --passes 1 --batches 1024 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --lookup-count 100000 --no-iso-wo --keep-fixtures
+"$BIN" --scales tip --wo-layout tiered12 --passes 3 --batches 4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 1 --lookup-count 0 --no-iso-wo --keep-fixtures
+"$BIN" --scales tip --wo-layout tiered12 --passes 1 --batches 1024 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 1 --lookup-count 0 --no-iso-wo
+
+# 3. Layout B (equal12 pessimistic 12x2.62M) — 60k @ b4096 + 20k @ b1024 + N25 isolated RSS:
+"$BIN" --scales tip --wo-layout equal12 --passes 3 --batches 4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --pre-lookup --lookup-count 100000 --no-iso-wo --keep-fixtures
+"$BIN" --scales tip --wo-layout equal12 --passes 1 --batches 1024 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 3 --lookup-count 100000 --no-iso-wo --keep-fixtures
+"$BIN" --scales tip --wo-layout equal12 --passes 3 --batches 4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 --repeats 1 --lookup-count 0 --no-iso-wo
+```
+
+#### 6.6.1 Isolated `WriteOnceStore::prepare_commit` & Universal Compaction Latency (`14`-Bit `k = 10` Bloom, `MAX_RUNS = 12`)
+
+| Workload | Batch | Commits | Plain Flushes (`p50 / p99` ms) | Compactions | Per-Compaction Events (`commit:in->out:lat`) | Final Runs (Tiers) | On-Disk (`write_once/`) | Bloom / Idx RAM |
+|---|---:|---:|---|---:|---|---|---:|---:|
+| `60,000` moms (`3` passes) | `4096` | `18` | `15` (`9.84 / 17.50`) | **`3`** | `c4:4->T5(47718):36.68ms`; `c10:4->T5(47718):37.78ms`; `c16:4->T5(47718):36.90ms` | `9` (`T3x3,T4x3,T5x3`) | `19.30 MiB` | `284.4 / 237.3 KiB` |
+| `20,000` moms (`1` pass) | `1024` | `20` | `10` (`8.86 / 10.89`) | **`10`** | `T3` merges `9.04–9.92ms`; `T4` merges `9.90–25.69ms`; `c15:5->T5(41996):37.00ms` | `5` (`T3x2,T4x2,T5x1`) | `6.43 MiB` | `94.8 / 78.8 KiB` |
+
+#### 6.6.2 REAL Integrated `VersionedStore` + Bounded `WriteOnceStore` Results (`max_age = 250 ms`, `Hot = 512 MiB`, `Redb = 256 MiB`, `64 MiB` Cap — 3 Independent Repeats, Strict Per-Column Medians)
+
+Every numeric column is the **strict per-column median** across 3 independent trials (`N29`). `WA_log` and `WA_dsk` include **100% of compaction bytes written** (`DiskW_MiB / (passes * 15.47 MiB)`).
+
+| Scale & Preload Layout | Moms | Batch | Med `mom/s` (`[min..max]`) | Med Early / Tip `mom/s` | Med `kv_ops/s` | Commits (`Compacts`, merged entries) | Med `c_p50 / p99` ms | Med `WA_log / WA_dsk` | Med `DiskR` MiB | Med `RepHit` | Med `HotHit` (`ns`) | `WO` Runs (`i->max->f`, final tiers) | `WO` RAM (`Bloom + Idx`) |
+|---|---:|---:|---|---|---:|---|---:|---:|---:|---:|---:|---|---:|
+| `0_clean` (`0` keys) | `60,000` | `4096` | **`68,134.4`** (`67.2k..69.1k`) | `63.7k / 73.3k` | `480,886` | `18` (`3`, `143K`) | `8.99 / 22.05` | `3.23x / 3.46x` | `5.16` | `67.9%` | `100.0%` (`80 ns`) | `0->9->9` (`T3x3,T4x3,T5x3`) | `0.51 MiB` (`0.28 + 0.23`) |
+| `0_clean` (`0` keys) | `20,000` | `1024` | `31,879.8` (`31.6k..33.9k`) | `31.1k / 32.7k` | `225,005` | `20` (`10`, `103K`) | `5.26 / 22.94` | `3.80x / 4.08x` | `1.18` | `7.7%` | `100.0%` (`90 ns`) | `0->6->5` (`T3x2,T4x2,T5x1`) | `0.17 MiB` (`0.09 + 0.08`) |
+| **`tip_40.4M` Layout A (`tiered12` — PASS)** | **`60,000`** | **`4096`** | **`35,107.6`** (`34.9k..35.4k`) | **`22.5k / 79.4k`** | **`247,786`** | **`18` (`6`, `2.50M`)** | **`11.04 / 25.08`** | **`6.53x / 7.20x`** | **`154.88`** | **`68.0%`** | **`100.0%` (`74 ns`)** | **`12->12->12`** (`T3x1,T4x5,T5x2,T7x3,T8x1`) | **`92.02 MiB`** (`52.73 + 39.29`) |
+| `tip_40.4M` Layout A (`tiered12`)* | `20,000` | `1024` | `14,869.1` (`14.9k..15.0k`) | `9.6k / 33.8k` | `104,944` | `20` (`12`, `2.42M`) | `7.87 / 20.98` | `13.08x / 14.34x` | `148.42` | `7.9%` | `100.0%` (`83 ns`) | `12->12->6` (`T3x1,T5x1,T7x3,T8x1`) | `91.68 MiB` (`52.54 + 39.13`) |
+| `tip_40.4M` Layout B (`equal12` — full-DB collapse)† | `60,000` | `4096` | `3,087.0` (`3.08k..3.10k`) | `1.58k / 69.5k` | `21,788` | `18` (`4`, `31.59M`) | `13.11 / 24.77` | `74.83x / 75.38x` | `3,248.96` | `67.9%` | `100.0%` (`73 ns`) | `12->12->10` (`T3x3,T4x3,T5x3,T8x1`) | `92.02 MiB` (`52.73 + 39.29`) |
+| `tip_40.4M` Layout B (`equal12` — full-DB collapse)† | `20,000` | `1024` | `1,052.7` (`1.05k..1.06k`) | `0.53k / 33.1k` | `7,430` | `20` (`11`, `31.53M`) | `8.06 / 19.87` | `217.77x / 218.70x` | `3,233.47` | `7.8%` | `100.0%` (`78 ns`) | `12->12->6` (`T3x2,T4x2,T5x1,T8x1`) | `91.68 MiB` (`52.54 + 39.13`) |
+| `tip_40.4M` Layout C (`equal4` — full-DB collapse)† | `60,000` | `4096` | `3,235.1` (`3.23k..3.24k`) | `1.66k / 70.3k` | `22,833` | `18` (`4`, `31.59M`) | `13.00 / 25.70` | `74.83x / 75.35x` | `3,238.73` | `67.9%` | `100.0%` (`76 ns`) | `4->10->10` (`T3x3,T4x3,T5x3,T8x1`) | `92.02 MiB` (`52.73 + 39.29`) |
+
+*(\*On `tiered12` `batch = 1024` over only `20,000` momentums, the exact same `2.42M`-entry `T4->T5->T6->T7` cascade [a once-per-~1.1M-momentum event] is amortized over `20k` instead of `60k` momentums, dragging the 20k average to `14,869 mom/s` while post-cascade tip speed immediately returns to **`33,773.3 mom/s`**.)*
+*(\†On non-quiescent `equal12` [`T7x12 >= fanout 4`] and `equal4` [`T7x4 >= fanout 4`], Commit #1 immediately heals the artificially non-quiescent state via a **one-time full-DB `31,428,756`-key [`3.29 GiB`] single-pass `T7 -> T8` merge taking `~18.5 s`** [`~1.70M keys/s`, `~180 MiB/s` end-to-end merge + 14-bit Bloom + CRC-32C + `fdatasync`, `~1.3 µs/mom` amortized over the `14.5M` momentums that produce `31.4M` keys]. Immediately after Commit #1 finishes collapsing `T7 -> T8`, steady-state tip replay hits **`69,478.5 mom/s` (`equal12`)** and **`70,281.5 mom/s` (`equal4`)**!)*
+
+#### 6.6.3 N25 Fresh-Process Isolated Tip-Scale Memory Footprint (Zero Preloader, Zero Cross-Scale Carryover)
+
+Measured by launching fresh `tip_scale_gate` processes directly against the prebuilt `40.42M`-key fixtures (`state.db = 1,094.5 MiB` + `write_once/ = 3,294.6–3,295.0 MiB`) with `Hot = 512 MiB`, `Redb = 256 MiB`, `max_age = 250 ms`:
+
+| Isolated Process Run (`tip_40.4M`) | Moms | Replay `mom/s` | `WO` Bloom RAM | `WO` Sparse Index RAM | `OpenRSS` (Store Open) | `CurRSS` (Post-Replay) | `ProcPeakRSS` (Process Max) | Telemetry Source |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Layout A `tiered12`, `batch = 4096` (locked default) | `60,000` | `34,357.7` | `52.73 MiB` | `39.29 MiB` | **`198.7 MiB`** | **`228.1 MiB`** | **`275.6 MiB`** | `proc_pid_rusage(V4)` |
+| Layout A `tiered12`, `batch = 1024` (12 compacts) | `20,000` | `14,692.4` | `52.54 MiB` | `39.13 MiB` | **`198.7 MiB`** | **`263.9 MiB`** | **`263.9 MiB`** | `proc_pid_rusage(V4)` |
+| Layout B `equal12`, `batch = 4096` (31.4M full-DB merge) | `60,000` | `3,087.1` | `52.73 MiB` | `39.29 MiB` | **`141.7 MiB`** | **`198.1 MiB`** | **`406.9 MiB`** | `proc_pid_rusage(V4)` |
+
+*(Even during a worst-case full-DB `31.43M`-key 12-way single-pass compaction, fresh-process peak RSS stays bounded at **`406.9 MiB`** and settles back to **`198.1 MiB`**; during normal quiescent `MAX_RUNS = 12` 60k-momentum replay with 6 compactions, isolated RSS opens at **`198.7 MiB`**, settles at **`228.1 MiB`**, and peaks at **`275.6 MiB`**!)*
+
+#### 6.6.4 Mandatory Real `WriteOnceStore` Point-Lookup Workload (`200,000` Lookups via `FrontierView::get`, `14`-Bit `k = 10` Bloom at `tip_40.4M`)
+
+Executed over **`31.43M–31.60M` live write-once keys** sampling uniformly at random across ALL 8 write-once prefixes (`89,560` random-hash keys + `10,440` 441 B `0x03||addr||0x02` account block bodies) without sorting. **`100,000 / 100,000` positive lookups returned `Ok(Some(_))`, `100,000 / 100,000` negative lookups returned `Ok(None)`, and `2,000 / 2,000` recent committed trace keys verified `Ok(Some(_))` on every post-replay probe.**
+
+| Layout & Phase (`tip_40.4M`) | Active Runs (Tiers) | Pos `N` (`0x03\|\|0x02`) | Pos Throughput | Pos `p50 / p95 / p99` | Pos `DiskR` *(Cold vs Warm)* | Neg `N` | Neg Throughput | Neg `p50 / p95 / p99` | Neg `DiskR` | Empirical Bloom FP / Run | Empirical Bloom FP Any-Run |
+|---|---|---|---:|---|---:|---:|---:|---|---:|---:|---:|
+| **`tiered12` pre-replay (cold NVMe, 12 runs)** | **`12`** (`T3x1,T4x2,T5x3,T6x3,T7x2,T8x1`) | `100,000` (`10,440`) | **`14,845 /s`** | `84.58 / 111.71 / 126.79 µs` | **`1,277.22 MiB`** *(cold)* | `100,000` | **`1,227,924 /s`** | **`416 ns`** / `667 ns` / `8.38 µs` | `3.67 MiB` | **`0.121%`** *(theory `0.119%`)* | **`1.448%`** *(theory `1.419%`)* |
+| `tiered12` post-replay (`b4096`, warm UBC)* | `12` (`T3x1,T4x5,T5x2,T7x3,T8x1`) | `100,000` (`10,440`) | `107,235 /s` | `9.08 / 10.17 / 17.42 µs` | `0.00 MiB` *(warm)* | `100,000` | `1,888,244 /s` | `375 ns` / `625 ns` / `8.29 µs` | `0.00 MiB` | **`0.119%`** | **`1.423%`** |
+| **`tiered12` post-replay (`b1024`, cold NVMe)** | **`6`** (`T3x1,T5x1,T7x3,T8x1`) | `100,000` (`10,440`) | **`15,863 /s`** | `82.83 / 110.38 / 123.62 µs` | **`1,187.59 MiB`** *(cold)* | `100,000` | **`2,055,888 /s`** | **`250 ns`** / `459 ns` / **`708 ns`** | `1.91 MiB` | **`0.120%`** | **`0.720%`** *(theory `0.712%`)* |
+| **`equal12` pre-replay (cold NVMe, 12×2.62M)** | **`12`** (`T7x12`) | `100,000` (`10,440`) | **`14,935 /s`** | `83.79 / 109.00 / 122.21 µs` | **`1,300.09 MiB`** *(cold)* | `100,000` | **`640,101 /s`** | **`583 ns`** / `875 ns` / `11.92 µs` | `15.34 MiB` | **`0.120%`** *(theory `0.119%`)* | **`1.434%`** *(theory `1.419%`)* |
+| `equal12` post-replay (`b4096`, cold NVMe) | `10` (`T3x3,T4x3,T5x3,T8x1`) | `100,000` (`10,440`) | `22,131 /s` | `10.71 / 107.46 / 120.42 µs` | `786.06 MiB` *(partial cold)* | `100,000` | `2,138,104 /s` | `292 ns` / `542 ns` / `7.92 µs` | `0.34 MiB` | **`0.119%`** | **`1.178%`** |
+| `equal12` post-replay (`b1024`, cold NVMe) | `6` (`T3x2,T4x2,T5x1,T8x1`) | `100,000` (`10,440`) | `26,361 /s` | `10.25 / 105.00 / 117.83 µs` | `622.00 MiB` *(partial cold)* | `100,000` | `3,070,746 /s` | `209 ns` / `458 ns` / `667 ns` | `0.17 MiB` | **`0.120%`** | **`0.719%`** |
+
+*(\*On `tiered12` `b4096`, `pre-replay` read the same 100,000 deterministic keys immediately before replay, warming macOS UBC for `post-replay` [`0.00 MiB` `DiskR`]; the cold-NVMe rows [`tiered12` pre-replay `1,277.22 MiB`, `equal12` pre-replay `1,300.09 MiB`, and `tiered12` `b1024` post-replay `1,187.59 MiB`] are the true uncached NVMe baselines! Upgrading from 10-bit `k = 7` to 14-bit `k = 10` Bloom cut combined FP rate **`5.5x`** [`7.83%` across 10 runs -> **`1.43%` across 12 runs**] and sped up cold negative lookups **`1.7x–5.5x`** [`374k/s` -> **`640k–2.06M/s`**]!)*
+
+#### 6.6.5 End-to-End Phase 1 Tip-Scale Comparison (`tip_40.4M`, Locked `4096 / 250 ms / 512M / 256M`, Strict Per-Column 3-Run Medians)
+
+| Store Architecture | Status | Tip `mom/s` (`[min..max]`) | Early / Tip `mom/s` | vs `15k` Floor | `WA_log` / `WA_dsk` | `WO` RAM (`Bloom+Idx`) | Isolated `CurRSS` | Verdict |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| P1b `full_redb` (`40.42M` in `redb`) | Implemented (superseded) | `3,403.6` (`3.38k..3.42k`) | `2.4k / 5.9k` | `0.23x` | `44.85x / 71.98x` | `0 MiB` | `570 MiB`* | **FAIL** |
+| P1b `split_hash+blks` (unindexed log) | Mock upper bound | `72,182.6` (`72.1k..73.6k`) | `55.8k / 107.0k` | `4.81x` | `3.38x / 3.78x` | mock (`0`) | `556 MiB`* | *Upper bound only* |
+| P1c Iter-1 `WriteOnceStore` (`10`-bit, `L0..L3`, 4 runs, 20k) | Implemented (superseded) | `34,212.5` (`33.9k..34.4k`) | `22.4k / 72.1k` | `2.28x` | `3.49x / 3.85x` | `76.76 MiB` | `177.6 MiB` | *Unbounded `L3` -> fixed* |
+| **P1c Final `WriteOnceStore` (`14`-bit, `MAX_RUNS=12`, `tiered12`, 60k incl. 6 compacts)** | **Implemented (FINAL)** | **`35,107.6`** (`34.9k..35.4k`) | **`22.5k / 79.4k`** | **`2.34x`** | **`6.53x / 7.20x`** | **`92.02 MiB`** | **`228.1 MiB`** | **PASS (`10.31x` vs `full_redb`)** |
+
+*(\*P1b `CurRSS` was measured in a multi-scale process containing preloader arena carryover; P1c `177.6–228.1 MiB` values are clean N25 fresh-process isolated measurements. Even while starting at the hard `MAX_RUNS = 12` ceiling AND paying `2.50M` compacted entries across 6 live universal compactions inside the `60,000`-momentum window, P1c Final beats Iter-1 [`35,107.6` vs `34,212.5 mom/s`], exceeds the `15,000 mom/s` floor by **`2.34x`**, and hits **`79.4k mom/s`** on tip-era blocks — **`1.59x` above the `50,000 mom/s` stretch target**!)*

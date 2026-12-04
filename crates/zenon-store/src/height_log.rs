@@ -330,8 +330,10 @@ impl HeightLog {
     /// Marks this [`HeightLog`] handle closed and advances `reorg_epoch` by `+2` under the writer
     /// lock so any concurrent reader racing `close()` observes `e2 != e1` and returns
     /// [`StoreError::Closed`] (B2: prevents stale or cross-fork reads after in-process reopen).
-    pub fn close(&self) {
-        let _w = self.writer.lock().expect("writer lock");
+    ///
+    /// Recovers gracefully from a poisoned writer mutex so `Drop` paths can never panic (N23).
+    pub(crate) fn close(&self) {
+        let _w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Release);
         self.reorg_epoch.fetch_add(2, Ordering::AcqRel);
     }
@@ -1358,6 +1360,49 @@ mod tests {
             before,
             "reconcile_to(12) must leave all 12 committed segments byte-identical"
         );
+    }
+
+    #[test]
+    fn close_revokes_reads_and_all_write_paths() {
+        let dir = ScratchDir::new("zenon_store_hlog_close").unwrap();
+        let log = Arc::new(HeightLog::open(dir.path()).unwrap());
+        let recs: Vec<_> = (1..=3).map(|h| rec(h, 2)).collect();
+        append(&log, &recs).unwrap();
+        assert_eq!(log.read_record(2).unwrap(), recs[1]);
+        let epoch_before = log.reorg_epoch();
+
+        // N22: close() revokes reads AND every write path (append_batch, pop_above, reconcile_to).
+        log.close();
+        assert!(log.is_closed());
+        assert!(log.reorg_epoch() >= epoch_before + 2);
+        assert!(matches!(log.read_record(1), Err(StoreError::Closed)));
+        assert!(matches!(
+            log.read_record_at_epoch(1, Some(epoch_before)),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(log.read_momentum(1), Err(StoreError::Closed)));
+        assert!(matches!(log.read_patch(1), Err(StoreError::Closed)));
+        assert!(matches!(log.read_rollback(1), Err(StoreError::Closed)));
+        assert!(matches!(
+            append(&log, &[rec(4, 9)]),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(log.pop_above(1), Err(StoreError::Closed)));
+        assert!(matches!(log.reconcile_to(2), Err(StoreError::Closed)));
+
+        // N23: close() never panics even if the writer mutex was poisoned.
+        let dir2 = ScratchDir::new("zenon_store_hlog_poison").unwrap();
+        let log2 = Arc::new(HeightLog::open(dir2.path()).unwrap());
+        let log2_bg = Arc::clone(&log2);
+        let joined = std::thread::spawn(move || {
+            let _guard = log2_bg.writer.lock().unwrap();
+            panic!("intentional writer lock poison for N23 test");
+        })
+        .join();
+        assert!(joined.is_err());
+        log2.close();
+        assert!(log2.is_closed());
+        assert!(matches!(log2.read_record(1), Err(StoreError::Closed)));
     }
 
     #[test]
