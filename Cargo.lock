@@ -4615,7 +4615,6 @@ version = "0.1.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
- "fjall",
  "getrandom 0.3.4",
  "hmac",
  "k256",
@@ -4732,6 +4731,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-common",
+ "zenon-store",
  "zenon-testkit",
 ]
 

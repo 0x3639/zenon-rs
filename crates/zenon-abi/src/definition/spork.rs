@@ -5,7 +5,6 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::errors::deal_with_err;
 use zenon_common::params::{
     ProtocolParams, DEFAULT_COMMUNITY_SPORK_ADDRESS_END_HEIGHT,
@@ -13,6 +12,7 @@ use zenon_common::params::{
     DEFAULT_COMMUNITY_SPORK_ADDRESS_RENEWAL_START_HEIGHT,
     DEFAULT_COMMUNITY_SPORK_ADDRESS_START_HEIGHT,
 };
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::Hash;
 
 use crate::abi::{AbiContract, GoString};
@@ -78,7 +78,7 @@ impl Spork {
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 }
@@ -96,16 +96,17 @@ pub fn parse_spork_info(data: &[u8]) -> Spork {
     }
 }
 
-pub fn get_spork_info_by_id(db: &dyn Db, id: Hash) -> Option<Spork> {
-    let data = deal_with_err(db.get(&key_with_prefix(SPORK_INFO_PREFIX, &[id.bytes()])));
+pub fn get_spork_info_by_id(db: &dyn KvRead, id: Hash) -> Option<Spork> {
+    let data = deal_with_err(db.get(&key_with_prefix(SPORK_INFO_PREFIX, &[id.bytes()])))
+        .unwrap_or_default();
     (!data.is_empty()).then(|| parse_spork_info(&data))
 }
 
-pub fn get_all_sporks(db: &dyn Db) -> Vec<Spork> {
+pub fn get_all_sporks(db: &dyn KvRead) -> Vec<Spork> {
     deal_with_err(read_all_sporks(db))
 }
 
-pub fn read_all_sporks(db: &dyn Db) -> Result<Vec<Spork>, DefinitionError> {
+pub fn read_all_sporks(db: &dyn KvRead) -> Result<Vec<Spork>, DefinitionError> {
     let mut sporks = Vec::new();
     scan_prefix(db, &[SPORK_INFO_PREFIX], |_, data| {
         if !data.is_empty() {

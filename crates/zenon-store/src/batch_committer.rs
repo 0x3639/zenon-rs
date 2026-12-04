@@ -12,13 +12,14 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zenon_common::atomic_view::AtomicView;
+use zenon_common::storage::{KvError, KvIter as StorageKvIter};
 use zenon_common::types::{deserialize_hash_height, Hash, HashHeight};
 
 use crate::engine::{
@@ -44,17 +45,19 @@ pub const ENTRY_BY_HEIGHT_PREFIX: &[u8] = &[0x02];
 /// Rolling retention window of per-height `ChainCacheRb` rollback patches (`100` heights).
 pub const CHAIN_CACHE_ROLLBACK_WINDOW: u64 = 100;
 
-/// Default Stage-5 batch flush count trigger (calibrated further by Phase 1b tip-scale exit gate).
-pub const DEFAULT_FLUSH_MAX_COUNT: usize = 256;
+/// Default Stage-5 batch flush count target (`4096`, calibrated from the Phase 1b tip-scale
+/// benchmark suite and bounded by [`DEFAULT_FLUSH_MAX_STAGED_BYTES`]).
+pub const DEFAULT_FLUSH_MAX_COUNT: usize = 4096;
 
 /// Default hard staging byte cap (`64 MiB`), bounding `B_staging + B_frozen <= 128 MiB`.
 pub const DEFAULT_FLUSH_MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default maximum wall-clock age of the oldest staged momentum before flushing (`50 ms`).
-pub const DEFAULT_FLUSH_MAX_AGE: Duration = Duration::from_millis(50);
+/// Default maximum wall-clock age target of the oldest staged momentum before flushing (`250 ms`).
+pub const DEFAULT_FLUSH_MAX_AGE: Duration = Duration::from_millis(250);
 
-/// Default `redb` page cache size (`128 MiB`).
-pub const DEFAULT_REDB_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Default `redb` page cache size target (`256 MiB`, calibrated from the Phase 1b tip-scale
+/// benchmark suite).
+pub const DEFAULT_REDB_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Builds `[0x01] || hash[32]` (`height_by_hash` bookkeeping key).
 #[inline]
@@ -371,6 +374,70 @@ impl DoubleEndedIterator for DecodedCacheIter {
     }
 }
 
+/// Wraps any [`KvIter`] so every step checks whether the backing [`VersionedStore`] or
+/// [`HeightLog`] was closed via `stop()` / `Drop`, yielding `Err(StoreError::Closed)` immediately
+/// once revoked (B2).
+struct RevocableKvIter {
+    inner: KvIter,
+    closed: Arc<AtomicBool>,
+    height_log: Arc<HeightLog>,
+    revoked_emitted: bool,
+}
+
+impl RevocableKvIter {
+    fn new(inner: KvIter, closed: Arc<AtomicBool>, height_log: Arc<HeightLog>) -> Self {
+        Self {
+            inner,
+            closed,
+            height_log,
+            revoked_emitted: false,
+        }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed.load(AtomicOrdering::Acquire) || self.height_log.is_closed()
+    }
+}
+
+impl Iterator for RevocableKvIter {
+    type Item = Result<(Vec<u8>, Vec<u8>), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.revoked_emitted {
+            return None;
+        }
+        if self.is_closed() {
+            self.revoked_emitted = true;
+            return Some(Err(StoreError::Closed));
+        }
+        let item = self.inner.next()?;
+        if self.is_closed() {
+            self.revoked_emitted = true;
+            return Some(Err(StoreError::Closed));
+        }
+        Some(item)
+    }
+}
+
+impl DoubleEndedIterator for RevocableKvIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.revoked_emitted {
+            return None;
+        }
+        if self.is_closed() {
+            self.revoked_emitted = true;
+            return Some(Err(StoreError::Closed));
+        }
+        let item = self.inner.next_back()?;
+        if self.is_closed() {
+            self.revoked_emitted = true;
+            return Some(Err(StoreError::Closed));
+        }
+        Some(item)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FrontierView: Immutable committed point-in-time view published via AtomicView
 // ---------------------------------------------------------------------------
@@ -385,6 +452,7 @@ pub struct FrontierView {
     frontier: HashHeight,
     commit_tx_id: u64,
     reorg_epoch: u64,
+    closed: Arc<AtomicBool>,
     snapshot: Arc<dyn StateSnapshot>,
     height_log: Arc<HeightLog>,
     hot_cache: Arc<HotStateCache>,
@@ -400,16 +468,48 @@ impl FrontierView {
         height_log: Arc<HeightLog>,
         hot_cache: Arc<HotStateCache>,
     ) -> Self {
+        Self::with_closed(
+            frontier,
+            snapshot,
+            height_log,
+            hot_cache,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn with_closed(
+        frontier: HashHeight,
+        snapshot: Arc<dyn StateSnapshot>,
+        height_log: Arc<HeightLog>,
+        hot_cache: Arc<HotStateCache>,
+        closed: Arc<AtomicBool>,
+    ) -> Self {
         let commit_tx_id = snapshot.tx_id();
         let reorg_epoch = height_log.reorg_epoch();
         Self {
             frontier,
             commit_tx_id,
             reorg_epoch,
+            closed,
             snapshot,
             height_log,
             hot_cache,
         }
+    }
+
+    /// Returns `true` if the backing [`VersionedStore`] or [`HeightLog`] has been closed (B2).
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(AtomicOrdering::Acquire) || self.height_log.is_closed()
+    }
+
+    #[inline]
+    fn check_open(&self) -> Result<(), StoreError> {
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
+        Ok(())
     }
 
     /// Returns the durable frontier [`HashHeight`].
@@ -455,9 +555,10 @@ impl FrontierView {
     }
 
     /// Reads the serialized `MomentumProto` at `height` (`1..=self.frontier.height`) directly
-    /// via epoch-checked lock-free `HeightLog` `pread` (returns `Err(StoreError::StaleSnapshot)`
-    /// if a reorg occurred after this `FrontierView` was pinned).
+    /// via epoch-checked lock-free `HeightLog` `pread` (returns `Err(StoreError::Closed)` if
+    /// closed or `Err(StoreError::StaleSnapshot)` if a reorg occurred after this view was pinned).
     pub fn read_momentum(&self, height: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check_open()?;
         if height == 0 || height > self.frontier.height {
             return Ok(None);
         }
@@ -474,6 +575,7 @@ impl FrontierView {
     /// Reads the forward `Patch` dump at `height` (`1..=self.frontier.height`) pinned to
     /// `self.reorg_epoch`.
     pub fn read_patch(&self, height: u64) -> Result<Option<Patch>, StoreError> {
+        self.check_open()?;
         if height == 0 || height > self.frontier.height {
             return Ok(None);
         }
@@ -490,6 +592,7 @@ impl FrontierView {
     /// Reads the inverse rollback `Patch` dump at `height` (`1..=self.frontier.height`) pinned to
     /// `self.reorg_epoch`.
     pub fn read_rollback(&self, height: u64) -> Result<Option<Patch>, StoreError> {
+        self.check_open()?;
         if height == 0 || height > self.frontier.height {
             return Ok(None);
         }
@@ -511,6 +614,7 @@ impl FrontierView {
     ///   live zero-shadow and `None` represents a physically absent/pruned key.
     /// - Other tables: read directly from `snapshot`.
     pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check_open()?;
         match table {
             TableId::NomState => {
                 if let Some(h) = parse_entry_by_height_key(key) {
@@ -541,31 +645,47 @@ impl FrontierView {
         end: &[u8],
         max_height: u64,
     ) -> Result<KvIter, StoreError> {
+        self.check_open()?;
         let btree_iter = self.snapshot.range(TableId::NomState, start, end)?;
         let capped = max_height.min(self.frontier.height);
-        if let Some((lo, hi)) = compute_height_range(start, end, capped) {
+        let merged: KvIter = if let Some((lo, hi)) = compute_height_range(start, end, capped) {
             let hlog_iter: KvIter = Box::new(HeightLogRangeIter::new(
                 Arc::clone(&self.height_log),
                 self.reorg_epoch,
                 lo,
                 hi,
             ));
-            Ok(Box::new(TwoWayKvIter::new(hlog_iter, btree_iter)))
+            Box::new(TwoWayKvIter::new(hlog_iter, btree_iter))
         } else {
-            Ok(btree_iter)
-        }
+            btree_iter
+        };
+        Ok(Box::new(RevocableKvIter::new(
+            merged,
+            Arc::clone(&self.closed),
+            Arc::clone(&self.height_log),
+        )))
     }
 
     /// Returns a bidirectional iterator over `[start, end)` in `table` (`end.is_empty()` = unbounded).
     pub fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+        self.check_open()?;
         match table {
             TableId::NomState => self.range_nom_up_to(start, end, self.frontier.height),
             TableId::ChainCache => {
                 let raw = self.snapshot.range(TableId::ChainCache, start, end)?;
-                Ok(Box::new(DecodedCacheIter { inner: raw }))
+                Ok(Box::new(RevocableKvIter::new(
+                    Box::new(DecodedCacheIter { inner: raw }),
+                    Arc::clone(&self.closed),
+                    Arc::clone(&self.height_log),
+                )))
             }
             TableId::NomMeta | TableId::ChainCacheRb | TableId::Consensus => {
-                self.snapshot.range(table, start, end)
+                let raw = self.snapshot.range(table, start, end)?;
+                Ok(Box::new(RevocableKvIter::new(
+                    raw,
+                    Arc::clone(&self.closed),
+                    Arc::clone(&self.height_log),
+                )))
             }
         }
     }
@@ -582,6 +702,17 @@ impl FrontierView {
     }
 }
 
+impl zenon_common::storage::KvRead for FrontierView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        FrontierView::get(self, TableId::NomState, key).map_err(KvError::from)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
+        let iter = FrontierView::prefix_iter(self, TableId::NomState, prefix)?;
+        Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified Batch-Close Policy (`FlushPolicy`) & Staged Batch Representation
 // ---------------------------------------------------------------------------
@@ -589,11 +720,11 @@ impl FrontierView {
 /// Unified batch-close policy for Stage 4 -> Stage 5 handoffs (zero IBD-vs-tip mode switch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlushPolicy {
-    /// Close `B_staging` when momentum count reaches `max_count` (default `256`).
+    /// Close `B_staging` when momentum count reaches `max_count` (default `4096`).
     pub max_count: usize,
     /// Hard staging byte cap (default `64 MiB`), bounding `B_staging + B_frozen <= 128 MiB`.
     pub max_staged_bytes: usize,
-    /// Maximum age of the oldest staged momentum before closing (default `50 ms`).
+    /// Maximum age of the oldest staged momentum before closing (default `250 ms`).
     pub max_age: Duration,
 }
 
@@ -631,7 +762,7 @@ impl FlushPolicy {
 pub struct StoreConfig {
     /// Total byte budget for the 256-shard [`HotStateCache`] (default `512 MiB`).
     pub hot_cache_bytes: usize,
-    /// `redb` page cache size in bytes (default `128 MiB`).
+    /// `redb` page cache size in bytes (default `256 MiB`).
     pub redb_cache_bytes: usize,
     /// `HeightLog` segment rolling configuration (default `256 MiB` segments).
     pub height_log: HeightLogConfig,
@@ -646,6 +777,20 @@ impl Default for StoreConfig {
             redb_cache_bytes: DEFAULT_REDB_CACHE_BYTES,
             height_log: HeightLogConfig::default(),
             flush_policy: FlushPolicy::default(),
+        }
+    }
+}
+
+impl StoreConfig {
+    /// Returns the production configuration scaled to `total_ram_bytes`, sizing `HotStateCache`
+    /// via `min(512 MiB, total_ram_bytes / 16)` ([`crate::hot_cache::default_budget_for_ram`]).
+    #[inline]
+    #[must_use]
+    pub fn for_system_ram(total_ram_bytes: u64) -> Self {
+        let ram = usize::try_from(total_ram_bytes).unwrap_or(usize::MAX);
+        Self {
+            hot_cache_bytes: crate::hot_cache::default_budget_for_ram(ram),
+            ..Self::default()
         }
     }
 }
@@ -937,6 +1082,9 @@ impl<'a> StagedBatchView<'a> {
 
         // Target height lies above base_view inside B_frozen and/or B_staging: fold forward patches
         // `(base_height + 1)..=target_height` over `base_view` cleanly in RAM!
+        if self.base_view.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let mut delta = DeltaMap::new();
         let batches = self.frozen.into_iter().chain(std::iter::once(self.staging));
         for batch in batches {
@@ -978,6 +1126,7 @@ fn run_stage5_flush_job(
     height_log: &Arc<HeightLog>,
     hot_cache: &Arc<HotStateCache>,
     frontier_view: &Arc<AtomicView<FrontierView>>,
+    closed: &Arc<AtomicBool>,
 ) -> Result<Arc<FrontierView>, StoreError> {
     let batch = &job.batch;
 
@@ -1044,11 +1193,12 @@ fn run_stage5_flush_job(
     // Step D: Open FrontierView(new_tx_id) and publish via AtomicView::store BEFORE signalling Stage 4!
     let snap = backend.snapshot()?;
     debug_assert_eq!(snap.tx_id(), new_tx_id);
-    let next_view = Arc::new(FrontierView::new(
+    let next_view = Arc::new(FrontierView::with_closed(
         job.new_frontier,
         snap,
         Arc::clone(height_log),
         Arc::clone(hot_cache),
+        Arc::clone(closed),
     ));
     frontier_view.store(Arc::clone(&next_view));
     Ok(next_view)
@@ -1068,6 +1218,7 @@ pub struct VersionedStore {
     rollback_cache: Arc<RollbackCache>,
     finality: Arc<FinalityWatermark>,
     frontier_view: Arc<AtomicView<FrontierView>>,
+    closed: Arc<AtomicBool>,
     policy: FlushPolicy,
 
     // Stage-4 single-writer state:
@@ -1124,11 +1275,13 @@ impl VersionedStore {
         ));
         let rollback_cache = Arc::new(RollbackCache::new());
         let finality = Arc::new(FinalityWatermark::new());
-        let base_view = Arc::new(FrontierView::new(
+        let closed = Arc::new(AtomicBool::new(false));
+        let base_view = Arc::new(FrontierView::with_closed(
             frontier,
             snap,
             Arc::clone(&height_log),
             Arc::clone(&hot_cache),
+            Arc::clone(&closed),
         ));
         let frontier_view = Arc::new(AtomicView::new(Arc::clone(&base_view)));
 
@@ -1139,6 +1292,7 @@ impl VersionedStore {
         let bg_hlog = Arc::clone(&height_log);
         let bg_cache = Arc::clone(&hot_cache);
         let bg_view = Arc::clone(&frontier_view);
+        let bg_closed = Arc::clone(&closed);
         let flusher_handle = thread::Builder::new()
             .name("zenon-store-flusher".into())
             .spawn(move || {
@@ -1152,6 +1306,7 @@ impl VersionedStore {
                                 &bg_hlog,
                                 &bg_cache,
                                 &bg_view,
+                                &bg_closed,
                             );
                             if done_tx.send(res).is_err() {
                                 break;
@@ -1168,6 +1323,7 @@ impl VersionedStore {
             rollback_cache,
             finality,
             frontier_view,
+            closed,
             policy: cfg.flush_policy,
             base_view,
             staged_frontier: frontier,
@@ -1336,11 +1492,12 @@ impl VersionedStore {
             .backend
             .snapshot()
             .map_err(|e| self.latch_fatal("post-commit put_metadata snapshot failed", e))?;
-        let next_view = Arc::new(FrontierView::new(
+        let next_view = Arc::new(FrontierView::with_closed(
             self.base_view.frontier(),
             snap,
             Arc::clone(&self.height_log),
             Arc::clone(&self.hot_cache),
+            Arc::clone(&self.closed),
         ));
         self.frontier_view.store(Arc::clone(&next_view));
         self.base_view = next_view;
@@ -1746,11 +1903,12 @@ impl VersionedStore {
             .map_err(|e| self.latch_fatal("post-commit pop_to frontier read failed", e))?;
         debug_assert_eq!(rewound_frontier.height, target_height);
 
-        let next_view = Arc::new(FrontierView::new(
+        let next_view = Arc::new(FrontierView::with_closed(
             rewound_frontier,
             new_snap,
             Arc::clone(&self.height_log),
             Arc::clone(&self.hot_cache),
+            Arc::clone(&self.closed),
         ));
         self.frontier_view.store(Arc::clone(&next_view));
         self.base_view = next_view;
@@ -1767,10 +1925,13 @@ impl VersionedStore {
         self.pop_to(self.staged_frontier.height - 1)
     }
 
-    /// Drains all staged/in-flight batches (unless a fatal error is latched!) and cleanly shuts
-    /// down the Stage-5 flusher thread.
+    /// Drains all staged/in-flight batches (unless a fatal error is latched!), cleanly shuts
+    /// down the Stage-5 flusher thread, and revokes every live [`FrontierView`]/[`HistoricalView`]
+    /// and [`HeightLog`] handle so subsequent reads return [`StoreError::Closed`] (B2).
     pub fn stop(&mut self) -> Result<(), StoreError> {
         if self.stopped {
+            self.closed.store(true, AtomicOrdering::Release);
+            self.height_log.close();
             return match &self.fatal_error {
                 Some(msg) => Err(StoreError::Corrupt(format!("store fatally halted: {msg}"))),
                 None => Ok(()),
@@ -1792,6 +1953,10 @@ impl VersionedStore {
         if let Some(handle) = self.flusher_handle.take() {
             let _ = handle.join();
         }
+        // B2: Revoke all live views AFTER joining Stage 5 so no stale handle can observe
+        // cross-fork data if the same directory is reopened in-process!
+        self.closed.store(true, AtomicOrdering::Release);
+        self.height_log.close();
         drain_res
     }
 }
@@ -1799,6 +1964,8 @@ impl VersionedStore {
 impl Drop for VersionedStore {
     fn drop(&mut self) {
         let _ = self.stop();
+        self.closed.store(true, AtomicOrdering::Release);
+        self.height_log.close();
     }
 }
 
@@ -3020,5 +3187,750 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn frontier_identifier_absent_and_corrupted_rejected() {
+        // Ported from v1 `db/tests.rs::test_get_frontier_identifier_{not_found,corrupted}`.
+        let mem = MemEngine::new();
+        let snap0 = mem.snapshot().unwrap();
+        assert_eq!(
+            read_frontier_from_snapshot(&*snap0).unwrap(),
+            HashHeight::ZERO
+        );
+
+        let mut wb = WriteBatch::new();
+        wb.put(
+            TableId::NomState,
+            FRONTIER_IDENTIFIER_KEY.to_vec(),
+            vec![0xff, 0xfe, 0xfd],
+        );
+        mem.commit_batch(wb).unwrap();
+        let snap_bad = mem.snapshot().unwrap();
+        assert!(matches!(
+            read_frontier_from_snapshot(&*snap_bad),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn metadata_persists_across_reopen_stays_outside_nom_state_and_survives_pop_to_zero() {
+        // Ported from v1 `db/tests.rs::test_leveldb_manager_metadata{_outside_versions}`.
+        let dir = zenon_common::fs_lock::ScratchDir::new("zenon_store_metadata_lifecycle").unwrap();
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+
+        {
+            let mut store = VersionedStore::open_redb(dir.path(), cfg).unwrap();
+            assert_eq!(store.get_metadata(b"chain-id").unwrap(), None);
+            store.put_metadata(b"chain-id", b"alphanet").unwrap();
+            assert_eq!(
+                store.get_metadata(b"chain-id").unwrap().as_deref(),
+                Some(b"alphanet".as_slice())
+            );
+
+            // Stage height 1 with a normal NomState key and verify metadata stays strictly outside NomState.
+            let mut p1 = Patch::new();
+            p1.put(b"k1", b"v1");
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    HashHeight::new(Hash([0x11; 32]), 1),
+                    b"m1".to_vec(),
+                    p1,
+                ))
+                .unwrap();
+            store.drain().unwrap();
+
+            let fv = store.frontier_view();
+            assert_eq!(fv.get(TableId::NomState, b"chain-id").unwrap(), None);
+            let fwd = fv.read_patch(1).unwrap().unwrap();
+            assert!(fwd.iter().all(|(k, _)| k != b"chain-id"));
+
+            // Pop all the way to height 0: metadata MUST survive untouched!
+            store.pop_to(0).unwrap();
+            assert_eq!(store.durable_frontier(), HashHeight::ZERO);
+            assert_eq!(
+                store.get_metadata(b"chain-id").unwrap().as_deref(),
+                Some(b"alphanet".as_slice())
+            );
+            store.stop().unwrap();
+        }
+
+        // Reopen from disk: metadata persists cleanly.
+        let mut reopened = VersionedStore::open_redb(dir.path(), cfg).unwrap();
+        assert_eq!(
+            reopened.get_metadata(b"chain-id").unwrap().as_deref(),
+            Some(b"alphanet".as_slice())
+        );
+        reopened.stop().unwrap();
+    }
+
+    #[test]
+    fn stop_is_idempotent_rejects_post_stop_ops_and_releases_dir_lock_on_drop() {
+        // Ported from v1 `db/tests.rs::test_manager_stop_is_idempotent`.
+        let dir = zenon_common::fs_lock::ScratchDir::new("zenon_store_stop_idempotent").unwrap();
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+
+        {
+            let mut store = VersionedStore::open_redb(dir.path(), cfg).unwrap();
+            store.put_metadata(b"k", b"v").unwrap();
+            store.stop().unwrap();
+            store.stop().unwrap(); // Second stop is idempotent.
+
+            assert!(matches!(store.get_metadata(b"k"), Err(StoreError::Closed)));
+            assert!(matches!(
+                store.put_metadata(b"k", b"v2"),
+                Err(StoreError::Closed)
+            ));
+            assert!(matches!(store.drain(), Err(StoreError::Closed)));
+            assert!(matches!(store.pop_to(0), Err(StoreError::Closed)));
+            assert!(matches!(
+                store.stage_momentum(MomentumCommitInput::nom_only(
+                    HashHeight::new(Hash([0x01; 32]), 1),
+                    b"m1".to_vec(),
+                    Patch::new(),
+                )),
+                Err(StoreError::Closed)
+            ));
+        }
+
+        // Dropping releases DirLock cleanly for immediate reopen.
+        let mut reopened = VersionedStore::open_redb(dir.path(), cfg).unwrap();
+        assert_eq!(
+            reopened.get_metadata(b"k").unwrap().as_deref(),
+            Some(b"v".as_slice())
+        );
+        reopened.stop().unwrap();
+    }
+
+    #[test]
+    fn kv_read_trait_on_frontier_and_historical_views() {
+        use zenon_common::storage::KvRead;
+
+        let dir = zenon_common::fs_lock::ScratchDir::new("zenon_store_kv_read_views").unwrap();
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+        let mut store = VersionedStore::open_mem(dir.path(), cfg).unwrap();
+
+        let mut p1 = Patch::new();
+        p1.put(b"a:1", b"v1");
+        p1.put(b"a:2", b"v2");
+        p1.put(b"b:1", b"other");
+        p1.put(&[0xFF, 0x01], b"ff1");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                HashHeight::new(Hash([0x11; 32]), 1),
+                b"m1".to_vec(),
+                p1,
+            ))
+            .unwrap();
+
+        let mut p2 = Patch::new();
+        p2.put(b"a:1", b"v1-h2");
+        p2.delete(b"a:2");
+        p2.put(b"a:3", b"v3-h2");
+        p2.put(&[0xFF, 0x02], b"ff2");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                HashHeight::new(Hash([0x22; 32]), 2),
+                b"m2".to_vec(),
+                p2,
+            ))
+            .unwrap();
+        store.drain().unwrap();
+
+        // Polymorphic KvRead checks on FrontierView (height 2).
+        let fv = store.frontier_view();
+        let fr: &dyn KvRead = &*fv;
+        assert_eq!(
+            fr.get(b"a:1").unwrap().as_deref(),
+            Some(b"v1-h2".as_slice())
+        );
+        assert_eq!(fr.get(b"a:2").unwrap(), None);
+        assert!(!fr.has(b"a:2").unwrap());
+        assert!(fr.has(b"a:3").unwrap());
+        let f_fwd: Vec<_> = fr
+            .iter_prefix(b"a:")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            f_fwd,
+            vec![
+                (b"a:1".to_vec(), b"v1-h2".to_vec()),
+                (b"a:3".to_vec(), b"v3-h2".to_vec()),
+            ]
+        );
+        let f_rev: Vec<_> = fr
+            .iter_prefix(b"a:")
+            .unwrap()
+            .rev()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            f_rev,
+            vec![
+                (b"a:3".to_vec(), b"v3-h2".to_vec()),
+                (b"a:1".to_vec(), b"v1-h2".to_vec()),
+            ]
+        );
+        let f_ff: Vec<_> = fr
+            .iter_prefix(&[0xFF])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            f_ff,
+            vec![
+                (vec![0xFF, 0x01], b"ff1".to_vec()),
+                (vec![0xFF, 0x02], b"ff2".to_vec()),
+            ]
+        );
+
+        // Polymorphic KvRead checks on HistoricalView (height 1).
+        let hv = store.historical_view(1).unwrap();
+        let hr: &dyn KvRead = &hv;
+        assert_eq!(hr.get(b"a:1").unwrap().as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(hr.get(b"a:2").unwrap().as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(hr.get(b"a:3").unwrap(), None);
+        assert!(hr.has(b"a:2").unwrap());
+        assert!(!hr.has(b"a:3").unwrap());
+        let h_fwd: Vec<_> = hr
+            .iter_prefix(b"a:")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            h_fwd,
+            vec![
+                (b"a:1".to_vec(), b"v1".to_vec()),
+                (b"a:2".to_vec(), b"v2".to_vec()),
+            ]
+        );
+        let h_rev: Vec<_> = hr
+            .iter_prefix(b"a:")
+            .unwrap()
+            .rev()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            h_rev,
+            vec![
+                (b"a:2".to_vec(), b"v2".to_vec()),
+                (b"a:1".to_vec(), b"v1".to_vec()),
+            ]
+        );
+        let h_ff: Vec<_> = hr
+            .iter_prefix(&[0xFF])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(h_ff, vec![(vec![0xFF, 0x01], b"ff1".to_vec())]);
+
+        store.stop().unwrap();
+    }
+
+    #[test]
+    fn locked_tip_scale_default_store_and_flush_config() {
+        let cfg = StoreConfig::default();
+        assert_eq!(cfg.hot_cache_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.redb_cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg.flush_policy.max_count, 4096);
+        assert_eq!(cfg.flush_policy.max_staged_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.flush_policy.max_age, Duration::from_millis(250));
+
+        // Verify trigger boundaries under locked defaults.
+        assert!(!cfg
+            .flush_policy
+            .should_flush(0, 64 * 1024 * 1024, Duration::from_secs(1), true));
+        assert!(!cfg.flush_policy.should_flush(
+            4095,
+            64 * 1024 * 1024 - 1,
+            Duration::from_millis(249),
+            false
+        ));
+        assert!(cfg
+            .flush_policy
+            .should_flush(4096, 1, Duration::ZERO, false));
+        assert!(cfg
+            .flush_policy
+            .should_flush(1, 64 * 1024 * 1024, Duration::ZERO, false));
+        assert!(cfg
+            .flush_policy
+            .should_flush(1, 1, Duration::from_millis(250), false));
+        assert!(cfg.flush_policy.should_flush(1, 1, Duration::ZERO, true));
+
+        // StoreConfig::for_system_ram scales HotStateCache via min(512 MiB, RAM / 16).
+        let cfg_4g = StoreConfig::for_system_ram(4 * 1024 * 1024 * 1024);
+        assert_eq!(cfg_4g.hot_cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(cfg_4g.redb_cache_bytes, DEFAULT_REDB_CACHE_BYTES);
+        let cfg_32g = StoreConfig::for_system_ram(32 * 1024 * 1024 * 1024);
+        assert_eq!(cfg_32g.hot_cache_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn b2_stale_view_revoked_on_stop_and_drop_across_reopen_reorg() {
+        let small_cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+
+        // Part 1: Explicit stop() immediately revokes held FrontierView, HistoricalView, and open
+        // range iterators — every operation returns Err(StoreError::Closed).
+        let tmp1 = TempDir::new("b2_revoke_stop");
+        let mut store1 = VersionedStore::open_redb(&tmp1.path, small_cfg).unwrap();
+        for h in 1u64..=3 {
+            let mut nom = Patch::new();
+            nom.put(b"k", format!("forkA-{h}").as_bytes());
+            let mut cc = Patch::new();
+            cc.put(b"c", format!("ccA-{h}").as_bytes());
+            store1
+                .stage_momentum(MomentumCommitInput {
+                    identifier: mk_hh(h, 0x0A),
+                    momentum_proto: format!("momA-{h}").into_bytes(),
+                    nom_patch: nom,
+                    chain_cache_patch: cc,
+                    consensus_ops: Vec::new(),
+                    meta_ops: Vec::new(),
+                })
+                .unwrap();
+        }
+        store1.drain().unwrap();
+
+        let fv = store1.frontier_view();
+        let hv = store1.historical_view(2).unwrap();
+        let hlog = store1.height_log();
+        let rb_cache = store1.rollback_cache();
+        let mut open_iter = fv.range(TableId::NomState, &[], &[]).unwrap();
+        assert_eq!(
+            fv.get(TableId::NomState, b"k").unwrap().as_deref(),
+            Some(b"forkA-3".as_slice())
+        );
+        assert_eq!(
+            hv.get(TableId::NomState, b"k").unwrap().as_deref(),
+            Some(b"forkA-2".as_slice())
+        );
+
+        store1.stop().unwrap();
+
+        assert!(fv.is_closed());
+        assert!(hlog.is_closed());
+        assert!(matches!(hlog.read_momentum(3), Err(StoreError::Closed)));
+        assert!(matches!(
+            fv.get(TableId::NomState, b"k"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fv.get(TableId::NomState, &entry_by_height_key(3)),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fv.get(TableId::ChainCache, b"c"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fv.range(TableId::NomState, &[], &[]),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(fv.read_momentum(3), Err(StoreError::Closed)));
+        assert!(matches!(fv.read_patch(3), Err(StoreError::Closed)));
+        assert!(matches!(fv.read_rollback(3), Err(StoreError::Closed)));
+        assert!(matches!(
+            HistoricalView::reconstruct(Arc::clone(&fv), 2, &rb_cache),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            hv.get(TableId::NomState, b"k"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            hv.get(TableId::NomState, &entry_by_height_key(2)),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            hv.range(TableId::NomState, &[], &[]),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(open_iter.next(), Some(Err(StoreError::Closed))));
+
+        // Part 2: Dropping store A (without explicit stop()) while holding Fork-A views, then
+        // reopening the SAME directory as store B, calling pop_to(1), and committing Fork B
+        // heights 2..=3 MUST NEVER leak Fork-B data into the stale Fork-A views!
+        let tmp2 = TempDir::new("b2_revoke_drop_reopen");
+        let (fork_a_fv, fork_a_hv, fork_a_rb) = {
+            let mut store_a = VersionedStore::open_redb(&tmp2.path, small_cfg).unwrap();
+            for h in 1u64..=3 {
+                let mut nom = Patch::new();
+                nom.put(b"k", format!("forkA-{h}").as_bytes());
+                store_a
+                    .stage_momentum(MomentumCommitInput::nom_only(
+                        mk_hh(h, 0x0A),
+                        format!("momA-{h}").into_bytes(),
+                        nom,
+                    ))
+                    .unwrap();
+            }
+            store_a.drain().unwrap();
+            (
+                store_a.frontier_view(),
+                store_a.historical_view(2).unwrap(),
+                store_a.rollback_cache(),
+            )
+            // store_a dropped here!
+        };
+
+        let mut store_b = VersionedStore::open_redb(&tmp2.path, small_cfg).unwrap();
+        store_b.pop_to(1).unwrap();
+        for h in 2u64..=3 {
+            let mut nom = Patch::new();
+            nom.put(b"k", format!("forkB-{h}").as_bytes());
+            store_b
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(h, 0x0B),
+                    format!("momB-{h}").into_bytes(),
+                    nom,
+                ))
+                .unwrap();
+        }
+        store_b.drain().unwrap();
+
+        // Stale Fork-A views MUST return Err(StoreError::Closed) across ALL read paths (ZERO Fork-B bleed!).
+        assert!(matches!(
+            fork_a_fv.get(TableId::NomState, b"k"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fork_a_fv.get(TableId::NomState, &entry_by_height_key(3)),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fork_a_fv.range(TableId::NomState, &[], &[]),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fork_a_fv.read_momentum(3),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(fork_a_fv.read_patch(3), Err(StoreError::Closed)));
+        assert!(matches!(
+            fork_a_fv.read_rollback(3),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            HistoricalView::reconstruct(Arc::clone(&fork_a_fv), 2, &fork_a_rb),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fork_a_hv.get(TableId::NomState, b"k"),
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            fork_a_hv.range(TableId::NomState, &[], &[]),
+            Err(StoreError::Closed)
+        ));
+
+        // Meanwhile live Fork B reads cleanly.
+        let fork_b_fv = store_b.frontier_view();
+        assert_eq!(
+            fork_b_fv.get(TableId::NomState, b"k").unwrap().as_deref(),
+            Some(b"forkB-3".as_slice())
+        );
+        assert_eq!(
+            fork_b_fv.read_momentum(3).unwrap().as_deref(),
+            Some(b"momB-3".as_slice())
+        );
+        store_b.stop().unwrap();
+    }
+
+    #[test]
+    fn stage_momentum_read_failure_writes_nothing_and_retry_succeeds() {
+        struct FaultyGetSnap {
+            inner: Arc<dyn StateSnapshot>,
+            fail_get: Arc<AtomicBool>,
+        }
+
+        impl StateSnapshot for FaultyGetSnap {
+            fn tx_id(&self) -> u64 {
+                self.inner.tx_id()
+            }
+            fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                if table == TableId::NomState
+                    && key == b"k2"
+                    && self.fail_get.load(AtomicOrdering::Acquire)
+                {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "injected inverse rollback read failure",
+                    )));
+                }
+                self.inner.get(table, key)
+            }
+            fn range(
+                &self,
+                table: TableId,
+                start: &[u8],
+                end: &[u8],
+            ) -> Result<KvIter, StoreError> {
+                self.inner.range(table, start, end)
+            }
+        }
+
+        struct FaultyGetBackend {
+            inner: MemEngine,
+            fail_get: Arc<AtomicBool>,
+        }
+
+        impl StateBackend for FaultyGetBackend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                Ok(Arc::new(FaultyGetSnap {
+                    inner: self.inner.snapshot()?,
+                    fail_get: Arc::clone(&self.fail_get),
+                }))
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                self.inner.commit_batch(batch)
+            }
+            fn commit_tx_id(&self) -> Result<u64, StoreError> {
+                self.inner.commit_tx_id()
+            }
+        }
+
+        let tmp = TempDir::new("stage_read_fail");
+        let fail_get = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn StateBackend> = Arc::new(FaultyGetBackend {
+            inner: MemEngine::new(),
+            fail_get: Arc::clone(&fail_get),
+        });
+        let hlog = Arc::new(HeightLog::open(&tmp.path).unwrap());
+        let cfg = StoreConfig {
+            hot_cache_bytes: 0, // force snapshot fallback during inverse rollback synthesis
+            ..StoreConfig::default()
+        };
+        let mut store = VersionedStore::from_parts(backend, hlog, cfg).unwrap();
+
+        let mut p1 = Patch::new();
+        p1.put(b"k1", b"v1");
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(1, 0x31),
+                b"m1".to_vec(),
+                p1,
+            ))
+            .unwrap();
+        store.drain().unwrap();
+        assert_eq!(store.staged_frontier().height, 1);
+
+        // Inject StateSnapshot::get error during height-2 rollback synthesis -> MUST fail cleanly,
+        // write nothing into staging, leave staged_frontier at 1, and NOT latch fatal!
+        fail_get.store(true, AtomicOrdering::Release);
+        let mut p2 = Patch::new();
+        p2.put(b"k2", b"v2");
+        let err = store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(2, 0x31),
+                b"m2".to_vec(),
+                p2.clone(),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)));
+        assert!(!store.is_fatally_halted());
+        assert_eq!(store.staging_len(), 0);
+        assert_eq!(store.staged_frontier().height, 1);
+        assert_eq!(store.durable_frontier().height, 1);
+
+        // Clear read fault and retry: staging, draining, and rollback MUST all succeed cleanly.
+        fail_get.store(false, AtomicOrdering::Release);
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(2, 0x31),
+                b"m2".to_vec(),
+                p2,
+            ))
+            .unwrap();
+        store.drain().unwrap();
+        assert_eq!(store.durable_frontier().height, 2);
+        assert_eq!(
+            store.frontier_view().get(TableId::NomState, b"k2").unwrap(),
+            Some(b"v2".to_vec())
+        );
+        store.pop_to(1).unwrap();
+        assert_eq!(
+            store.frontier_view().get(TableId::NomState, b"k2").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn put_metadata_pre_commit_failure_preserves_state_and_does_not_latch() {
+        struct FailOnceCommitBackend {
+            inner: MemEngine,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        impl StateBackend for FailOnceCommitBackend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.inner.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                if self.fail_next.swap(false, AtomicOrdering::AcqRel) {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "injected pre-commit metadata write failure",
+                    )));
+                }
+                self.inner.commit_batch(batch)
+            }
+            fn commit_tx_id(&self) -> Result<u64, StoreError> {
+                self.inner.commit_tx_id()
+            }
+        }
+
+        let tmp = TempDir::new("meta_write_fail");
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn StateBackend> = Arc::new(FailOnceCommitBackend {
+            inner: MemEngine::new(),
+            fail_next: Arc::clone(&fail_next),
+        });
+        let hlog = Arc::new(HeightLog::open(&tmp.path).unwrap());
+        let mut store = VersionedStore::from_parts(backend, hlog, StoreConfig::default()).unwrap();
+
+        store.put_metadata(b"meta-k", b"v1").unwrap();
+        assert_eq!(store.get_metadata(b"meta-k").unwrap(), Some(b"v1".to_vec()));
+
+        // Inject pre-commit commit_batch failure: MUST return Io error, preserve existing value,
+        // and NOT latch fatal!
+        fail_next.store(true, AtomicOrdering::Release);
+        let err = store.put_metadata(b"meta-k", b"v2").unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)));
+        assert!(!store.is_fatally_halted());
+        assert_eq!(store.get_metadata(b"meta-k").unwrap(), Some(b"v1".to_vec()));
+
+        // Subsequent metadata & momentum writes succeed cleanly.
+        store.put_metadata(b"meta-k", b"v2").unwrap();
+        assert_eq!(store.get_metadata(b"meta-k").unwrap(), Some(b"v2".to_vec()));
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                mk_hh(1, 0x44),
+                b"m1".to_vec(),
+                Patch::new(),
+            ))
+            .unwrap();
+        store.drain().unwrap();
+        assert_eq!(store.durable_frontier().height, 1);
+    }
+
+    #[test]
+    fn historical_corrupt_rollback_preserves_l2_cache_accounting() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let tmp = TempDir::new("hist_corrupt_l2");
+        let cfg = StoreConfig {
+            hot_cache_bytes: 256 * 1024,
+            redb_cache_bytes: 4 * 1024 * 1024,
+            height_log: HeightLogConfig {
+                segment_max_bytes: 64 * 1024,
+            },
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+        };
+        let mut store = VersionedStore::open_redb(&tmp.path, cfg).unwrap();
+
+        for h in 1u64..=6 {
+            let mut p = Patch::new();
+            p.put(format!("k{h}").as_bytes(), format!("val-{h}").as_bytes());
+            p.put(b"shared", format!("shared-{h}").as_bytes());
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    mk_hh(h, 0x66),
+                    format!("mom-{h}").into_bytes(),
+                    p,
+                ))
+                .unwrap();
+        }
+        store.drain().unwrap();
+
+        // Warm L2 with valid height-5 reconstruction first.
+        let hv5 = store.historical_view(5).unwrap();
+        assert_eq!(
+            hv5.get(TableId::NomState, b"shared").unwrap().as_deref(),
+            Some(b"shared-5".as_slice())
+        );
+        let cache = store.rollback_cache();
+        assert_eq!(cache.l2_len(), 1);
+        let bytes_before = cache.l2_used_bytes();
+        assert!(bytes_before > 0);
+        assert_eq!(bytes_before, cache.l2_actual_bytes_sum());
+
+        // Corrupt height 3's record payload inside seg_000000.dat (reading its exact offset from heights.idx).
+        let hist_dir = tmp.path.join("history");
+        let idx_bytes = std::fs::read(hist_dir.join("heights.idx")).unwrap();
+        let h3_entry = &idx_bytes[(2 * 16)..(3 * 16)];
+        let h3_offset = u32::from_le_bytes(h3_entry[4..8].try_into().unwrap()) as u64;
+        let mut seg = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(hist_dir.join("seg_000000.dat"))
+            .unwrap();
+        let mut raw_seg = std::fs::read(hist_dir.join("seg_000000.dat")).unwrap();
+        let corrupt_pos = h3_offset as usize + crate::height_log::RECORD_HEADER_LEN;
+        raw_seg[corrupt_pos] ^= 0xFF;
+        seg.seek(SeekFrom::Start(0)).unwrap();
+        seg.write_all(&raw_seg).unwrap();
+        seg.sync_data().unwrap();
+
+        // Reconstructing height 2 replays 3..=6 and MUST fail with Corrupt at height 3 without
+        // leaking or desynchronizing RollbackCache L2 byte accounting!
+        assert!(matches!(
+            store.historical_view(2),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(cache.l2_len(), 1);
+        assert_eq!(cache.l2_used_bytes(), bytes_before);
+        assert_eq!(cache.l2_used_bytes(), cache.l2_actual_bytes_sum());
+
+        // Valid heights above the corruption (4 and 5) still reconstruct cleanly with exact accounting!
+        let hv4 = store.historical_view(4).unwrap();
+        assert_eq!(
+            hv4.get(TableId::NomState, b"shared").unwrap().as_deref(),
+            Some(b"shared-4".as_slice())
+        );
+        assert_eq!(hv4.get(TableId::NomState, b"k5").unwrap(), None);
+        assert_eq!(cache.l2_len(), 2);
+        assert_eq!(cache.l2_used_bytes(), cache.l2_actual_bytes_sum());
     }
 }

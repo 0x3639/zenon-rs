@@ -6,14 +6,12 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
-use std::sync::Arc;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::bytes::{bytes_to_wire_int, string_to_wire_int, wire_int_to_bytes};
 use zenon_common::crypto::{ed25519_pubkey_to_address, verify_ed25519};
-use zenon_common::db::{Commit, DbError, Patch, Transaction};
 use zenon_common::encoding::hex::{decode_hex, encode_hex_stack};
 use zenon_common::go_json::{go_json_key_eq, match_go_field};
 use zenon_common::math::WireInt;
@@ -21,6 +19,7 @@ use zenon_common::types::{
     de_proto_address, de_proto_hash, de_proto_hash_height, AccountHeader, Address, Hash,
     HashHeight, ZenonTokenStandard,
 };
+use zenon_store::Patch;
 
 use crate::content::EMPTY_SHA3;
 use crate::error::{DescendantError, NomError};
@@ -879,18 +878,6 @@ pub fn deserialize_account_block(data: &[u8]) -> Result<AccountBlock, NomError> 
     de_proto_account_block(Some(&pb))
 }
 
-impl Commit for AccountBlock {
-    fn identifier(&self) -> HashHeight {
-        AccountBlock::identifier(self)
-    }
-    fn previous(&self) -> HashHeight {
-        AccountBlock::previous(self)
-    }
-    fn serialize(&self) -> Result<Vec<u8>, DbError> {
-        AccountBlock::serialize(self).map_err(|e| DbError::Other(e.to_string()))
-    }
-}
-
 /// Pairs an [`AccountBlock`] with the [`Patch`] of account-store changes its insertion produces.
 #[derive(Clone, Debug)]
 pub struct AccountBlockTransaction {
@@ -906,27 +893,19 @@ impl AccountBlockTransaction {
         }
     }
 
-    pub fn get_commits(&self) -> Vec<Arc<dyn Commit>> {
-        let mut list: Vec<Arc<dyn Commit>> =
-            Vec::with_capacity(self.block.descendant_blocks.len() + 1);
+    /// Returns the account blocks in commit order: direct `descendant_blocks` first, followed by
+    /// the parent `block` (matching Go `AccountBlockTransaction.GetCommits()`).
+    pub fn blocks(&self) -> Vec<&AccountBlock> {
+        let mut list = Vec::with_capacity(self.block.descendant_blocks.len() + 1);
         for d in &self.block.descendant_blocks {
-            list.push(Arc::new(d.clone()));
+            list.push(d);
         }
-        list.push(Arc::new(self.block.clone()));
+        list.push(&self.block);
         list
     }
 
     pub fn steal_changes(&mut self) -> Patch {
         self.changes.take().unwrap_or_default()
-    }
-}
-
-impl Transaction for AccountBlockTransaction {
-    fn get_commits(&self) -> Vec<Arc<dyn Commit>> {
-        AccountBlockTransaction::get_commits(self)
-    }
-    fn steal_changes(&mut self) -> Patch {
-        AccountBlockTransaction::steal_changes(self)
     }
 }
 

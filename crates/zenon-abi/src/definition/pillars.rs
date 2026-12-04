@@ -9,16 +9,16 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, HASH_SIZE};
 
 use crate::abi::{AbiContract, GoString};
 
 use super::error::DefinitionError;
 use super::macros::{
-    collect_skip_nonexistent, collect_strict, decode_var_values, iterate_skip_nonexistent,
-    key_with_prefix, unmarshal_prefixed_addr, unmarshal_prefixed_hash,
+    collect_skip_nonexistent, collect_strict, decode_var_values, get_or_empty,
+    iterate_skip_nonexistent, key_with_prefix, unmarshal_prefixed_addr, unmarshal_prefixed_hash,
 };
 use super::serde_helpers::{bigint_number, bigint_string};
 
@@ -166,7 +166,7 @@ impl PillarInfo {
         self.revoke_time == 0
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PILLARS.pack_variable(
             PILLAR_INFO_VARIABLE_NAME,
             abi_vals![
@@ -210,12 +210,15 @@ fn parse_pillar_info(data: &[u8]) -> Result<PillarInfo, DefinitionError> {
     })
 }
 
-pub fn get_pillar_info(db: &dyn Db, name: impl AsRef<[u8]>) -> Result<PillarInfo, DefinitionError> {
-    parse_pillar_info(&db.get(&get_pillar_info_key(name))?)
+pub fn get_pillar_info(
+    db: &dyn KvRead,
+    name: impl AsRef<[u8]>,
+) -> Result<PillarInfo, DefinitionError> {
+    parse_pillar_info(&get_or_empty(db, &get_pillar_info_key(name))?)
 }
 
 pub fn get_pillars_list(
-    db: &dyn Db,
+    db: &dyn KvRead,
     only_active: bool,
     pillar_type: u8,
 ) -> Result<Vec<PillarInfo>, DefinitionError> {
@@ -245,7 +248,7 @@ pub struct ProducingPillar {
 }
 
 impl ProducingPillar {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data =
             ABI_PILLARS.pack_variable(PRODUCING_PILLAR_NAME_VARIABLE_NAME, abi_vals![self.name])?;
         db.put(&get_producing_pillar_key(self.producing), &data)?;
@@ -258,11 +261,11 @@ pub fn get_producing_pillar_key(producing: Address) -> Vec<u8> {
 }
 
 pub fn get_producing_pillar_name(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<ProducingPillar, DefinitionError> {
     let key = get_producing_pillar_key(address);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     let mut vals = decode_var_values(&ABI_PILLARS, PRODUCING_PILLAR_NAME_VARIABLE_NAME, &data)?;
     let name = abi_next!(vals);
     let producing = unmarshal_prefixed_addr(
@@ -283,14 +286,14 @@ pub struct DelegationInfo {
 }
 
 impl DelegationInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data =
             ABI_PILLARS.pack_variable(DELEGATION_INFO_VARIABLE_NAME, abi_vals![self.name])?;
         db.put(&get_delegation_info_key(self.backer), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_delegation_info_key(self.backer))?;
         Ok(())
     }
@@ -312,14 +315,14 @@ fn parse_delegation_info(key: &[u8], data: &[u8]) -> Result<DelegationInfo, Defi
 }
 
 pub fn get_delegation_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<DelegationInfo, DefinitionError> {
     let key = get_delegation_info_key(address);
-    parse_delegation_info(&key, &db.get(&key)?)
+    parse_delegation_info(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn get_delegations_list(db: &dyn Db) -> Result<Vec<DelegationInfo>, DefinitionError> {
+pub fn get_delegations_list(db: &dyn KvRead) -> Result<Vec<DelegationInfo>, DefinitionError> {
     collect_skip_nonexistent(db, &DELEGATION_INFO_KEY_PREFIX, parse_delegation_info)
 }
 
@@ -333,7 +336,7 @@ pub struct LegacyPillarEntry {
 }
 
 impl LegacyPillarEntry {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PILLARS.pack_variable(
             LEGACY_PILLAR_ENTRY_VARIABLE_NAME,
             abi_vals![self.pillar_count],
@@ -342,7 +345,7 @@ impl LegacyPillarEntry {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_legacy_pillar_entry_key(self.key_id_hash))?;
         Ok(())
     }
@@ -370,14 +373,14 @@ fn parse_legacy_pillar_entry(
 }
 
 pub fn get_legacy_pillar_entry(
-    db: &dyn Db,
+    db: &dyn KvRead,
     key_id_hash: Hash,
 ) -> Result<LegacyPillarEntry, DefinitionError> {
     let key = get_legacy_pillar_entry_key(key_id_hash);
-    parse_legacy_pillar_entry(&key, &db.get(&key)?)
+    parse_legacy_pillar_entry(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn get_legacy_pillar_list(db: &dyn Db) -> Result<Vec<LegacyPillarEntry>, DefinitionError> {
+pub fn get_legacy_pillar_list(db: &dyn KvRead) -> Result<Vec<LegacyPillarEntry>, DefinitionError> {
     collect_skip_nonexistent(
         db,
         &LEGACY_PILLAR_ENTRY_KEY_PREFIX,
@@ -401,7 +404,7 @@ pub struct PillarEpochHistory {
 }
 
 impl PillarEpochHistory {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PILLARS.pack_variable(
             PILLAR_EPOCH_HISTORY_VARIABLE_NAME,
             abi_vals![
@@ -461,7 +464,7 @@ fn parse_pillar_epoch_history_entry(
 }
 
 pub fn get_pillar_epoch_history_list(
-    db: &dyn Db,
+    db: &dyn KvRead,
     epoch: u64,
 ) -> Result<Vec<PillarEpochHistory>, DefinitionError> {
     collect_strict(
@@ -483,7 +486,7 @@ pub struct PillarEpochTerms {
 }
 
 impl PillarEpochTerms {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PILLARS.pack_variable(
             PILLAR_EPOCH_TERMS_VARIABLE_NAME,
             abi_vals![
@@ -498,7 +501,7 @@ impl PillarEpochTerms {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_pillar_epoch_terms_key(
             &self.name,
             self.effective_epoch,
@@ -548,7 +551,7 @@ fn parse_pillar_epoch_terms_entry(
 }
 
 pub fn get_pillar_epoch_terms_list(
-    db: &dyn Db,
+    db: &dyn KvRead,
     name: impl AsRef<[u8]>,
 ) -> Result<Vec<PillarEpochTerms>, DefinitionError> {
     let name_bytes = name.as_ref();

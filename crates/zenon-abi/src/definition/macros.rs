@@ -1,9 +1,9 @@
 //! Shared declarative macros and storage/key helpers eliminating CRUD boilerplate across
 //! all 13 embedded contract definition modules while preserving 100% key/error/ABI parity.
 
-use zenon_common::db::{Db, DbError};
 use zenon_common::errors::deal_with_err;
 use zenon_common::math::{WireInt, I512};
+use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE};
 
 use crate::abi::{AbiContract, AbiValue};
@@ -92,49 +92,44 @@ pub(super) fn i512_to_wire_bytes(v: I512) -> Vec<u8> {
     WireInt::from_i512(v).to_bytes32_or_full()
 }
 
-/// Fallible prefix scan releasing the iterator on both early return and iterator error.
-pub(super) fn scan_prefix<F>(db: &dyn Db, prefix: &[u8], mut f: F) -> Result<(), DefinitionError>
+/// Reads `key` from `db`, mapping `Ok(None)` (absent key) to an empty `Vec<u8>` (matching
+/// `DisableNotFoundDb`'s `Ok(vec![])` -> `VmError::DataNonExistent` convention) while still
+/// propagating every real [`zenon_common::storage::KvError`].
+#[inline]
+pub(super) fn get_or_empty(db: &dyn KvRead, key: &[u8]) -> Result<Vec<u8>, DefinitionError> {
+    Ok(db.get(key)?.unwrap_or_default())
+}
+
+/// Fallible prefix scan propagating both iterator errors and callback errors.
+pub(super) fn scan_prefix<F>(
+    db: &dyn KvRead,
+    prefix: &[u8],
+    mut f: F,
+) -> Result<(), DefinitionError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
 {
-    let mut iterator = db.new_iterator(prefix);
-    while iterator.next() {
-        let key = iterator.key().unwrap_or(&[]);
-        let val = iterator.value().unwrap_or(&[]);
-        if let Err(e) = f(key, val) {
-            iterator.release();
-            return Err(e);
-        }
-    }
-    let iter_err = iterator.error().map(|e| e.to_string());
-    iterator.release();
-    if let Some(msg) = iter_err {
-        return Err(DefinitionError::Db(DbError::Other(msg)));
+    for item in db.iter_prefix(prefix)? {
+        let (key, val) = item?;
+        f(&key, &val)?;
     }
     Ok(())
 }
 
 /// Panicking prefix scan matching Go collection readers that call `common.DealWithErr(iterator.Error())`.
-pub(super) fn scan_prefix_panic<F>(db: &dyn Db, prefix: &[u8], mut f: F)
+pub(super) fn scan_prefix_panic<F>(db: &dyn KvRead, prefix: &[u8], mut f: F)
 where
     F: FnMut(&[u8], &[u8]),
 {
-    let mut iterator = db.new_iterator(prefix);
-    while iterator.next() {
-        f(
-            iterator.key().unwrap_or(&[]),
-            iterator.value().unwrap_or(&[]),
-        );
+    for item in deal_with_err(db.iter_prefix(prefix)) {
+        let (key, val) = deal_with_err(item);
+        f(&key, &val);
     }
-    if let Some(err) = iterator.error() {
-        deal_with_err(Err::<(), _>(err));
-    }
-    iterator.release();
 }
 
 /// Collects all entries under `prefix`, propagating `DataNonExistent` and parse errors.
 pub(super) fn collect_strict<T, F>(
-    db: &dyn Db,
+    db: &dyn KvRead,
     prefix: &[u8],
     mut parse: F,
 ) -> Result<Vec<T>, DefinitionError>
@@ -163,7 +158,7 @@ pub(super) fn or_default_if_nonexistent<T>(
 
 /// Collects all entries under `prefix`, skipping `DataNonExistent` tombstones/empty values.
 pub(super) fn collect_skip_nonexistent<T, F>(
-    db: &dyn Db,
+    db: &dyn KvRead,
     prefix: &[u8],
     mut parse: F,
 ) -> Result<Vec<T>, DefinitionError>
@@ -184,7 +179,7 @@ where
 
 /// Iterates all entries under `prefix`, skipping `DataNonExistent` tombstones/empty values.
 pub(super) fn iterate_skip_nonexistent<T, P, F>(
-    db: &dyn Db,
+    db: &dyn KvRead,
     prefix: &[u8],
     mut parse: P,
     mut visit: F,

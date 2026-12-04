@@ -8,15 +8,15 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::crypto;
-use zenon_common::db::Db;
 use zenon_common::encoding::base64::encode_base64_std;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, HASH_SIZE, PTLC_CONTRACT};
 
 use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
-use super::macros::{decode_var_values, i512_to_wire_bytes, key_with_prefix};
+use super::macros::{decode_var_values, get_or_empty, i512_to_wire_bytes, key_with_prefix};
 use super::serde_helpers::{bigint_string_strict, bytes_base64};
 
 pub const JSON_PTLC: &str = r#"[
@@ -162,7 +162,7 @@ impl fmt::Display for PtlcInfo {
 }
 
 impl PtlcInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PTLC.pack_variable(
             VARIABLE_NAME_PTLC_INFO,
             abi_vals![
@@ -179,7 +179,7 @@ impl PtlcInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_ptlc_info_key(self.id))?;
         Ok(())
     }
@@ -207,7 +207,7 @@ impl fmt::Display for PtlcReclaimLock {
 }
 
 impl PtlcReclaimLock {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PTLC.pack_variable(
             VARIABLE_NAME_PTLC_RECLAIM_LOCK,
             abi_vals![self.point_type, self.point_lock],
@@ -216,7 +216,7 @@ impl PtlcReclaimLock {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_ptlc_reclaim_lock_key(self.id))?;
         Ok(())
     }
@@ -226,8 +226,11 @@ pub fn get_ptlc_reclaim_lock_key(hash: Hash) -> Vec<u8> {
     key_with_prefix(PTLC_RECLAIM_LOCK_KEY_PREFIX[0], &[hash.bytes()])
 }
 
-pub fn get_ptlc_reclaim_lock(db: &dyn Db, id: Hash) -> Result<PtlcReclaimLock, DefinitionError> {
-    let data = db.get(&get_ptlc_reclaim_lock_key(id))?;
+pub fn get_ptlc_reclaim_lock(
+    db: &dyn KvRead,
+    id: Hash,
+) -> Result<PtlcReclaimLock, DefinitionError> {
+    let data = get_or_empty(db, &get_ptlc_reclaim_lock_key(id))?;
     let mut vals = decode_var_values(&ABI_PTLC, VARIABLE_NAME_PTLC_RECLAIM_LOCK, &data)?;
     Ok(PtlcReclaimLock {
         id,
@@ -317,7 +320,7 @@ fn parse_ptlc_info(key: &[u8], data: &[u8]) -> Result<PtlcInfo, DefinitionError>
     })
 }
 
-pub fn get_ptlc_info(db: &dyn Db, id: Hash) -> Result<PtlcInfo, DefinitionError> {
+pub fn get_ptlc_info(db: &dyn KvRead, id: Hash) -> Result<PtlcInfo, DefinitionError> {
     let key = get_ptlc_info_key(id);
-    parse_ptlc_info(&key, &db.get(&key)?)
+    parse_ptlc_info(&key, &get_or_empty(db, &key)?)
 }

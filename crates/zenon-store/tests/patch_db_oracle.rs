@@ -15,6 +15,7 @@ use serde::Deserialize;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::types::{Hash, HashHeight};
+use zenon_store::patch::{prefix_patch_values, remove_keys};
 use zenon_store::{
     stream_patch_hash, FlatOverlay, FlushPolicy, HeightLogConfig, MemEngine, MomentumCommitInput,
     Patch, RedbEngine, StateBackend, StateSnapshot, StateView, StoreConfig, TableId,
@@ -130,37 +131,6 @@ fn debug_patch(p: &Patch) -> String {
             None => {
                 out.push_str(&format!("{} - DELETE\n", encode_hex(k)));
             }
-        }
-    }
-    out
-}
-
-fn prefix_patch_values(input: &Patch, prefix: &[u8]) -> Patch {
-    let mut out = Patch::new();
-    let mut buf = Vec::new();
-    for (k, opt_v) in input.iter() {
-        match opt_v {
-            Some(v) => {
-                buf.clear();
-                buf.extend_from_slice(prefix);
-                buf.extend_from_slice(v);
-                out.put(k, &buf);
-            }
-            None => out.delete(k),
-        }
-    }
-    out
-}
-
-fn remove_keys(input: &Patch, removed: &[Vec<u8>]) -> Patch {
-    let mut out = Patch::new();
-    for (k, opt_v) in input.iter() {
-        if removed.iter().any(|r| r.as_slice() == k) {
-            continue;
-        }
-        match opt_v {
-            Some(v) => out.put(k, v),
-            None => out.delete(k),
         }
     }
     out
@@ -495,7 +465,8 @@ fn oracle_patch_db_codecs_and_malformed_dumps() {
             .iter()
             .map(|h| decode_hex(h).expect("valid removed key hex"))
             .collect();
-        let out = remove_keys(&input, &removed);
+        let removed_refs: Vec<&[u8]> = removed.iter().map(Vec::as_slice).collect();
+        let out = remove_keys(&input, &removed_refs);
         assert_eq!(
             encode_hex(&out.dump()),
             tc.output_dump_hex,
@@ -568,5 +539,71 @@ fn oracle_patch_db_rollback_mem_and_redb_and_versioned_store() {
         let redb_vs =
             VersionedStore::open_redb(redb_vs_dir.path(), small_cfg).expect("open redb vs");
         verify_rollback_on_versioned_store(redb_vs, tc, "VersionedStore(Redb)");
+    }
+}
+
+#[test]
+fn oracle_patch_hash_matches_go_versioned_db_golden_hashes() {
+    // Ported from v1 `db/tests.rs::test_patch_hash_matches_go_versioned_db_golden_hashes`
+    // (Go `common/db/versioned_db_test.go:182-232`).
+    let cases = [
+        (
+            "t1",
+            [
+                ("0c697f48392907a0", "a68447a4189deb99"),
+                ("365a858149c6e2d1", "57e9d1860d1d68d8"),
+                ("4d65822107fcfd52", "78629a0f5f3f164f"),
+                ("8866cb397916001e", "9408d2ac22c4d294"),
+                ("d5104dc76695721d", "b80704bb7b4d7c03"),
+            ],
+            "3fc795fb4006a3d73dd511f493010f6d85c7448155ec6c444acaa9238f30c19e",
+            "5c93068287abae27e59aa5507bab95c2779e6e65c6d6210153e9614ae44f1d88",
+        ),
+        (
+            "t2",
+            [
+                ("069728dc67d9db56", "8f3aa6d8bef36a80"),
+                ("1b213e776add09fe", "903e28f8376a23b8"),
+                ("9569f9e2cb82822f", "21ed4caac044316f"),
+                ("b6666b02a03da270", "1a634384d0ba8f10"),
+                ("cea06b688be116ca", "f6bd65cefe8c20dc"),
+            ],
+            "9cb71dd39b3e4f3991f66538480b1209e2df16863c33729be03430e1b1500b05",
+            "e5a89ef7fcf0f3c3fe81a782ac68e497bdb0155b3c41eff02113ab67fe739249",
+        ),
+        (
+            "t3",
+            [
+                ("299c7bb8757d0bdc", "3bf5be2bb76058f7"),
+                ("36bcb1ac1b221c52", "c0fbdb5d49c1a3a8"),
+                ("789229e09e31f58d", "625250fa2140d8fd"),
+                ("dc2864602be7fb85", "d38967f931a50490"),
+                ("f25f4b21eef64b43", "9c0a8a2bfc0914df"),
+            ],
+            "d3fed0cc8f431f60ecd3b4617b2ad8991299350cb8361f2ccf02fd50de4c2362",
+            "d8ba48392cd7843812028c9fc3d7c92e232b8a725db741d69c930772e8551a85",
+        ),
+    ];
+
+    for (name, entries, expected_ch, expected_rehash) in cases {
+        let mut p = Patch::new();
+        for (k, v) in entries {
+            p.put(&decode_hex(k).unwrap(), &decode_hex(v).unwrap());
+        }
+        let ch = p.hash();
+        assert_eq!(ch.to_string(), expected_ch, "{name} patch hash mismatch");
+        assert_eq!(
+            stream_patch_hash(p.iter()),
+            ch,
+            "{name} stream_patch_hash mismatch"
+        );
+        assert_eq!(
+            Hash::new(ch.as_bytes()).to_string(),
+            expected_rehash,
+            "{name} rehash mismatch"
+        );
+        let decoded = Patch::from_dump(&p.dump()).unwrap();
+        assert_eq!(decoded.dump(), p.dump(), "{name} dump roundtrip");
+        assert_eq!(decoded.hash(), ch, "{name} decoded hash");
     }
 }

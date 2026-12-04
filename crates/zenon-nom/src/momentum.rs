@@ -2,17 +2,16 @@
 //!
 //! 1:1 port of Go `chain/nom/momentum.go`.
 
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::crypto::{ed25519_pubkey_to_address, verify_ed25519};
-use zenon_common::db::{Commit, DbError, Patch, Transaction};
 use zenon_common::go_json::{go_json_key_eq, match_go_field};
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{de_proto_hash, Address, Hash, HashHeight};
+use zenon_store::Patch;
 
 use crate::account_block::{AccountBlock, ED25519_PUBLIC_KEY_LENGTH, MAX_DESCENDANT_DEPTH};
 use crate::content::{de_proto_momentum_content, MomentumContent, EMPTY_SHA3};
@@ -228,18 +227,6 @@ pub fn deserialize_momentum(data: &[u8]) -> Result<Momentum, NomError> {
     de_proto_momentum(Some(&pb))
 }
 
-impl Commit for Momentum {
-    fn identifier(&self) -> HashHeight {
-        Momentum::identifier(self)
-    }
-    fn previous(&self) -> HashHeight {
-        Momentum::previous(self)
-    }
-    fn serialize(&self) -> Result<Vec<u8>, DbError> {
-        Momentum::serialize(self).map_err(|e| DbError::Other(e.to_string()))
-    }
-}
-
 impl Serialize for Momentum {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("Momentum", 13)?;
@@ -313,20 +300,14 @@ impl MomentumTransaction {
             changes: Some(changes),
         }
     }
-    pub fn get_commits(&self) -> Vec<Arc<dyn Commit>> {
-        vec![Arc::new(self.momentum.clone())]
+
+    #[inline]
+    pub const fn momentum(&self) -> &Momentum {
+        &self.momentum
     }
+
     pub fn steal_changes(&mut self) -> Patch {
         self.changes.take().unwrap_or_default()
-    }
-}
-
-impl Transaction for MomentumTransaction {
-    fn get_commits(&self) -> Vec<Arc<dyn Commit>> {
-        MomentumTransaction::get_commits(self)
-    }
-    fn steal_changes(&mut self) -> Patch {
-        MomentumTransaction::steal_changes(self)
     }
 }
 

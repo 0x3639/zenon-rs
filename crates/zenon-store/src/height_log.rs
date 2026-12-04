@@ -14,7 +14,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::StoreError;
@@ -222,6 +222,9 @@ pub struct HeightLog {
     tip: AtomicU64,
     /// SeqLock counter: even = quiescent, odd = `pop_above` in progress.
     reorg_epoch: AtomicU64,
+    /// B2: Set to `true` on [`Self::close`] (called by `VersionedStore::stop`/`Drop`) to revoke
+    /// all live views and prevent stale reads across in-process reopens.
+    closed: AtomicBool,
     writer: Mutex<Writer>,
 }
 
@@ -240,9 +243,9 @@ impl HeightLog {
 
     /// Opens (creating if needed) `<dir>/history/`.
     ///
-    /// Trims only a torn partial (`< 16B`) index tail and unindexed trailing segment bytes;
-    /// complete index entries (including committed bit rot or uncommitted `> btree_frontier`
-    /// tails) are preserved intact until [`Self::reconcile_to`] inspects or truncates them.
+    /// Trims ONLY a torn partial (`< 16B`) index tail; all complete index entries and all segment
+    /// files are preserved intact until [`Self::reconcile_to`] inspects or truncates them against
+    /// the CoW B+Tree's authoritative frontier height.
     pub fn open_with(dir: &Path, cfg: HeightLogConfig) -> Result<Self, StoreError> {
         if cfg.segment_max_bytes == 0 || cfg.segment_max_bytes > u64::from(u32::MAX) {
             return Err(StoreError::InvalidArgument(
@@ -276,6 +279,7 @@ impl HeightLog {
             segments: RwLock::new(segments),
             tip: AtomicU64::new(0),
             reorg_epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             writer: Mutex::new(Writer {
                 active_seg: 0,
                 active_len: 0,
@@ -296,21 +300,10 @@ impl HeightLog {
 
         {
             let mut w = log.writer.lock().expect("writer lock");
-            if complete == 0 {
-                // Leave any existing segment files untouched until `reconcile_to` decides.
-                log.set_writer_to_last_segment(&mut w)?;
-            } else {
-                match log.read_entry(complete) {
-                    Ok(e) => match log.read_record_unchecked(complete) {
-                        // Only trim unindexed segment tail AFTER tip passes full CRC-32C check.
-                        Ok(_) => log.trim_segment_tail(&mut w, e.seg_id, e.end())?,
-                        Err(StoreError::Io(io)) => return Err(StoreError::Io(io)),
-                        Err(_) => log.set_writer_to_last_segment(&mut w)?,
-                    },
-                    Err(StoreError::Io(io)) => return Err(StoreError::Io(io)),
-                    Err(_) => log.set_writer_to_last_segment(&mut w)?,
-                }
-            }
+            // N11: Never trim or delete segment files on `open_with`; leave ALL segment
+            // truncation strictly to `reconcile_to(btree_frontier)` once the CoW B+Tree's
+            // authoritative frontier height is known.
+            log.set_writer_to_last_segment(&mut w)?;
         }
         Ok(log)
     }
@@ -332,6 +325,21 @@ impl HeightLog {
     #[inline]
     pub fn reorg_epoch(&self) -> u64 {
         self.reorg_epoch.load(Ordering::Acquire)
+    }
+
+    /// Marks this [`HeightLog`] handle closed and advances `reorg_epoch` by `+2` under the writer
+    /// lock so any concurrent reader racing `close()` observes `e2 != e1` and returns
+    /// [`StoreError::Closed`] (B2: prevents stale or cross-fork reads after in-process reopen).
+    pub fn close(&self) {
+        let _w = self.writer.lock().expect("writer lock");
+        self.closed.store(true, Ordering::Release);
+        self.reorg_epoch.fetch_add(2, Ordering::AcqRel);
+    }
+
+    /// Returns `true` once [`Self::close`] has been called on this handle.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn read_entry(&self, height: u64) -> Result<IdxEntry, StoreError> {
@@ -394,13 +402,17 @@ impl HeightLog {
 
     /// Reads and CRC-verifies `height` via lock-free SeqLock positional reads.
     ///
-    /// Returns [`StoreError::StaleSnapshot`] if a reorg (`pop_above`) is in progress, raced with
+    /// Returns [`StoreError::Closed`] if [`Self::close`] has been called, or
+    /// [`StoreError::StaleSnapshot`] if a reorg (`pop_above`) is in progress, raced with
     /// the read, or moved `reorg_epoch` away from `expected_epoch`.
     pub fn read_record_at_epoch(
         &self,
         height: u64,
         expected_epoch: Option<u64>,
     ) -> Result<HeightRecord, StoreError> {
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let e1 = self.reorg_epoch.load(Ordering::Acquire);
         if (e1 & 1) == 1 || expected_epoch.is_some_and(|exp| exp != e1) {
             return Err(StoreError::StaleSnapshot);
@@ -411,9 +423,16 @@ impl HeightLog {
             self.read_record_unchecked(height)
         };
         std::sync::atomic::fence(Ordering::Acquire);
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let e2 = self.reorg_epoch.load(Ordering::Acquire);
         if e2 != e1 {
-            return Err(StoreError::StaleSnapshot);
+            return Err(if self.is_closed() {
+                StoreError::Closed
+            } else {
+                StoreError::StaleSnapshot
+            });
         }
         res
     }
@@ -461,10 +480,16 @@ impl HeightLog {
 
     /// Appends a contiguous batch starting at `tip + 1`, then `fdatasync`s data before index.
     pub fn append_batch(&self, records: &[HeightRecordRef<'_>]) -> Result<(), StoreError> {
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         if records.is_empty() {
             return Ok(());
         }
         let mut w = self.writer.lock().expect("writer lock");
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let tip = self.tip_height();
         for (i, r) in records.iter().enumerate() {
             if r.height != tip + 1 + i as u64 {
@@ -580,6 +605,9 @@ impl HeightLog {
     /// rather than spurious corruption or cross-fork data.
     pub fn pop_above(&self, target_height: u64) -> Result<(), StoreError> {
         let mut w = self.writer.lock().expect("writer lock");
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         if target_height >= self.tip_height() {
             return Ok(());
         }
@@ -594,6 +622,9 @@ impl HeightLog {
     ///   any uncommitted tail `> btree_frontier_height` (or unindexed segment bytes past tip).
     /// - For `btree_frontier_height == 0`: drops any uncommitted tail and stale segments.
     pub fn reconcile_to(&self, btree_frontier_height: u64) -> Result<(), StoreError> {
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let tip = self.tip_height();
         if tip < btree_frontier_height {
             return Err(StoreError::corrupt(format!(
@@ -798,7 +829,8 @@ mod tests {
         let h4_end = log.read_entry(4).unwrap().end();
         drop(log);
 
-        // 1) Partial (< 16B) torn index tail + unindexed segment garbage: trimmed on open_with.
+        // 1) Partial (< 16B) torn index tail trimmed on open_with; unindexed segment garbage
+        //    left untouched on open_with (N11) and trimmed strictly by reconcile_to(4).
         let mut idx = fs::OpenOptions::new()
             .append(true)
             .open(hist.join(IDX_FILE))
@@ -817,6 +849,12 @@ mod tests {
             fs::metadata(hist.join(IDX_FILE)).unwrap().len(),
             4 * IDX_ENTRY_LEN
         );
+        assert_eq!(
+            fs::metadata(seg_path(&hist, 0)).unwrap().len(),
+            h4_end + 7,
+            "open_with must leave segments untouched until reconcile_to"
+        );
+        log.reconcile_to(4).unwrap();
         assert_eq!(fs::metadata(seg_path(&hist, 0)).unwrap().len(), h4_end);
         drop(log);
 
@@ -943,9 +981,18 @@ mod tests {
         let base: Vec<_> = (1..=6).map(|h| rec(h, 1)).collect();
         append(&log, &base).unwrap();
 
+        struct ExitMark(Arc<AtomicUsize>);
+        impl Drop for ExitMark {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
         const READERS: usize = 4;
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
         let pinned_epoch = log.reorg_epoch();
         let ready_readers = Arc::new(AtomicUsize::new(0));
+        let exited_readers = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let stale_hits = Arc::new(AtomicU64::new(0));
         let ok_reads = Arc::new(AtomicU64::new(0));
@@ -954,10 +1001,12 @@ mod tests {
         for tid in 0..READERS as u64 {
             let log = Arc::clone(&log);
             let ready_readers = Arc::clone(&ready_readers);
+            let exited_readers = Arc::clone(&exited_readers);
             let stop = Arc::clone(&stop);
             let stale_hits = Arc::clone(&stale_hits);
             let ok_reads = Arc::clone(&ok_reads);
             handles.push(std::thread::spawn(move || {
+                let _exit_mark = ExitMark(exited_readers);
                 let mut h = 3u64 + (tid % 4);
                 // B5: complete at least one initial Ok read before signaling readiness so heavy
                 // parallel CPU load cannot starve readers before the writer loop finishes.
@@ -1003,8 +1052,25 @@ mod tests {
             }));
         }
 
-        // Wait until all 4 readers have observed an initial committed Ok read.
+        // Wait until all 4 readers have observed an initial committed Ok read (N12 bounded wait).
+        let ready_deadline = Instant::now() + WAIT_TIMEOUT;
         while ready_readers.load(Ordering::Acquire) < READERS {
+            if exited_readers.load(Ordering::Acquire) > 0 {
+                stop.store(true, Ordering::Release);
+                for h in handles {
+                    h.join().expect("reader thread panicked before ready");
+                }
+                panic!("reader thread exited unexpectedly before signaling ready");
+            }
+            if Instant::now() >= ready_deadline {
+                stop.store(true, Ordering::Release);
+                for h in handles {
+                    h.join().expect("reader thread clean");
+                }
+                panic!(
+                    "timed out waiting for all {READERS} reader threads to complete initial Ok read"
+                );
+            }
             std::thread::yield_now();
         }
 
@@ -1012,15 +1078,31 @@ mod tests {
         let mut salt = 2u8;
         let mut reorgs = 0u64;
         while reorgs < 60 && (reorgs < 10 || Instant::now() < deadline) {
+            if exited_readers.load(Ordering::Acquire) > 0 {
+                break;
+            }
             log.pop_above(2).unwrap();
             let fork: Vec<_> = (3..=6).map(|h| rec(h, salt)).collect();
             append(&log, &fork).unwrap();
             salt = salt.wrapping_add(1).max(2);
             reorgs += 1;
         }
-        // Now `reorg_epoch > pinned_epoch`; wait for at least one reader pass to observe
-        // `StaleSnapshot` before stopping so heavy scheduler preemption cannot flake.
+        // Now `reorg_epoch > pinned_epoch`; wait (bounded, N12) for at least one reader pass to
+        // observe `StaleSnapshot` (or fail fast if a reader thread exited/panicked).
+        let stale_deadline = Instant::now() + WAIT_TIMEOUT;
         while stale_hits.load(Ordering::Relaxed) == 0 {
+            if exited_readers.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            if Instant::now() >= stale_deadline {
+                stop.store(true, Ordering::Release);
+                for h in handles {
+                    h.join().expect("reader thread clean");
+                }
+                panic!(
+                    "timed out waiting for SeqLock StaleSnapshot observation after {reorgs} reorgs"
+                );
+            }
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Release);
@@ -1233,6 +1315,48 @@ mod tests {
             fs::metadata(&seg0).unwrap().len(),
             short_len,
             "trim_segment_tail must never zero-extend a truncated segment"
+        );
+    }
+
+    #[test]
+    fn n11_truncated_idx_preserves_all_committed_segments() {
+        // N11: 12 committed heights across 12 segments; truncate heights.idx to 8 entries
+        // (height 8 itself passes CRC-32C!). `open_with` MUST NOT trim segments 8..=11, and
+        // `reconcile_to(12)` MUST return Corrupt while leaving all 12 segments byte-identical.
+        let dir = ScratchDir::new("zenon_store_hlog_n11_trunc_idx").unwrap();
+        let cfg = HeightLogConfig {
+            segment_max_bytes: 48,
+        };
+        let log = HeightLog::open_with(dir.path(), cfg).unwrap();
+        let recs: Vec<_> = (1..=12).map(|h| fixed_rec(h, 5)).collect();
+        append(&log, &recs).unwrap();
+        assert_eq!(log.segment_count(), 12);
+        let hist = log.dir.clone();
+        drop(log);
+
+        let before = snapshot_segments(&hist);
+        assert_eq!(before.len(), 12);
+
+        // Truncate heights.idx to 8 complete entries (height 8 is valid and passes CRC).
+        OpenOptions::new()
+            .write(true)
+            .open(hist.join(IDX_FILE))
+            .unwrap()
+            .set_len(8 * IDX_ENTRY_LEN)
+            .unwrap();
+
+        let log = HeightLog::open_with(dir.path(), cfg).unwrap();
+        assert_eq!(log.tip_height(), 8);
+        assert_eq!(
+            snapshot_segments(&hist),
+            before,
+            "open_with must leave all 12 committed segments untouched when heights.idx is truncated"
+        );
+        assert!(matches!(log.reconcile_to(12), Err(StoreError::Corrupt(_))));
+        assert_eq!(
+            snapshot_segments(&hist),
+            before,
+            "reconcile_to(12) must leave all 12 committed segments byte-identical"
         );
     }
 

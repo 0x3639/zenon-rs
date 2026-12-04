@@ -3,6 +3,7 @@
 use std::io;
 
 use zenon_common::define_error;
+use zenon_common::storage::KvError;
 use zenon_common::types::Hash;
 
 define_error! {
@@ -31,6 +32,18 @@ impl StoreError {
 
     pub(crate) fn corrupt(msg: impl Into<String>) -> Self {
         StoreError::Corrupt(msg.into())
+    }
+}
+
+impl From<StoreError> for KvError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::NotFound => Self::NotFound,
+            StoreError::Closed => Self::Closed,
+            StoreError::Corrupt(msg) => Self::Corrupt(msg),
+            StoreError::Io(io) => Self::Io(io.to_string()),
+            other => Self::Other(other.to_string()),
+        }
     }
 }
 
@@ -90,5 +103,13 @@ mod tests {
         );
         let from_redb: StoreError = redb::StorageError::Io(io::Error::other("eio")).into();
         assert!(matches!(from_redb, StoreError::Io(_)));
+
+        // StoreError -> KvError classification parity (C2 fatal-vs-nonfatal preservation).
+        assert!(KvError::from(StoreError::NotFound).is_not_found());
+        assert_eq!(KvError::from(StoreError::Closed), KvError::Closed);
+        assert!(KvError::from(StoreError::corrupt("crc")).is_fatal_io_or_corrupt());
+        assert!(KvError::from(StoreError::Io(io::Error::other("eio"))).is_fatal_io_or_corrupt());
+        assert!(!KvError::from(StoreError::StaleSnapshot).is_fatal_io_or_corrupt());
+        assert!(!KvError::from(StoreError::InvalidArgument("x".into())).is_fatal_io_or_corrupt());
     }
 }

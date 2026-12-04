@@ -207,15 +207,6 @@
     "test": "batch_committer::tests::stage5_flushes_height_log_before_backend_commit_and_checked_prev_hash"
   },
   {
-    "name": "height_log_open_skips_crc_before_trim",
-    "file": "crates/zenon-store/src/height_log.rs",
-    "find": "                    Ok(e) => match log.read_record_unchecked(complete) {\n                        // Only trim unindexed segment tail AFTER tip passes full CRC-32C check.\n                        Ok(_) => log.trim_segment_tail(&mut w, e.seg_id, e.end())?,",
-    "replace": "                    Ok(e) => match Ok::<(), StoreError>(()) {\n                        Ok(_) => log.trim_segment_tail(&mut w, e.seg_id, e.end())?,",
-    "package": "zenon-store",
-    "lib": true,
-    "test": "height_log::tests::b4_uncommitted_garbage_index_entry_preserves_committed_segments"
-  },
-  {
     "name": "height_log_trim_segment_extends_short",
     "file": "crates/zenon-store/src/height_log.rs",
     "find": "            let current_len = active.metadata()?.len();\n            if current_len < seg_len {\n                return Err(StoreError::corrupt(format!(\n                    \"height log: segment {seg_id} truncated ({current_len} < expected {seg_len})\"\n                )));\n            }\n            if current_len > seg_len {",
@@ -227,8 +218,8 @@
   {
     "name": "height_log_open_wipes_segments_on_empty_idx",
     "file": "crates/zenon-store/src/height_log.rs",
-    "find": "            if complete == 0 {\n                // Leave any existing segment files untouched until `reconcile_to` decides.\n                log.set_writer_to_last_segment(&mut w)?;",
-    "replace": "            if complete == 0 {\n                log.trim_segment_tail(&mut w, 0, 0)?;",
+    "find": "            // N11: Never trim or delete segment files on `open_with`; leave ALL segment\n            // truncation strictly to `reconcile_to(btree_frontier)` once the CoW B+Tree's\n            // authoritative frontier height is known.\n            log.set_writer_to_last_segment(&mut w)?;",
+    "replace": "            if complete == 0 {\n                log.trim_segment_tail(&mut w, 0, 0)?;\n            } else {\n                log.set_writer_to_last_segment(&mut w)?;\n            }",
     "package": "zenon-store",
     "lib": true,
     "test": "height_log::tests::b4_empty_idx_with_segments_preserves_segments_until_reconcile"

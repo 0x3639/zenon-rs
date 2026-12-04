@@ -6,16 +6,17 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::encoding::base64::encode_base64_std;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, key_with_prefix, unmarshal_prefixed_addr, unmarshal_prefixed_hash,
+    decode_var_values, get_or_empty, key_with_prefix, unmarshal_prefixed_addr,
+    unmarshal_prefixed_hash,
 };
 use super::serde_helpers::{bigint_string, bytes_base64};
 
@@ -115,7 +116,7 @@ impl fmt::Display for HtlcInfo {
 }
 
 impl HtlcInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_HTLC.pack_variable(
             VARIABLE_NAME_HTLC_INFO,
             abi_vals![
@@ -133,7 +134,7 @@ impl HtlcInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_htlc_info_key(self.id))?;
         Ok(())
     }
@@ -143,9 +144,9 @@ pub fn get_htlc_info_key(hash: Hash) -> Vec<u8> {
     key_with_prefix(HTLC_INFO_KEY_PREFIX[0], &[hash.bytes()])
 }
 
-pub fn get_htlc_info(db: &dyn Db, id: Hash) -> Result<HtlcInfo, DefinitionError> {
+pub fn get_htlc_info(db: &dyn KvRead, id: Hash) -> Result<HtlcInfo, DefinitionError> {
     let key = get_htlc_info_key(id);
-    let mut vals = decode_var_values(&ABI_HTLC, VARIABLE_NAME_HTLC_INFO, &db.get(&key)?)?;
+    let mut vals = decode_var_values(&ABI_HTLC, VARIABLE_NAME_HTLC_INFO, &get_or_empty(db, &key)?)?;
     Ok(HtlcInfo {
         time_locked: abi_next!(vals),
         hash_locked: abi_next!(vals),
@@ -170,7 +171,7 @@ pub struct HtlcProxyUnlockInfo {
 }
 
 impl HtlcProxyUnlockInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_HTLC.pack_variable(
             VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO,
             abi_vals![self.allowed],
@@ -179,7 +180,7 @@ impl HtlcProxyUnlockInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_htlc_proxy_unlock_info_key(self.address))?;
         Ok(())
     }
@@ -190,14 +191,14 @@ pub fn get_htlc_proxy_unlock_info_key(address: Address) -> Vec<u8> {
 }
 
 pub fn get_htlc_proxy_unlock_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<HtlcProxyUnlockInfo, DefinitionError> {
     let key = get_htlc_proxy_unlock_info_key(address);
     let mut vals = decode_var_values(
         &ABI_HTLC,
         VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO,
-        &db.get(&key)?,
+        &get_or_empty(db, &key)?,
     )?;
     Ok(HtlcProxyUnlockInfo {
         allowed: abi_next!(vals),

@@ -1,0 +1,92 @@
+[
+  {
+    "name": "height_log_n11_open_trims_segments_when_complete_gt_zero",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            // N11: Never trim or delete segment files on `open_with`; leave ALL segment\n            // truncation strictly to `reconcile_to(btree_frontier)` once the CoW B+Tree's\n            // authoritative frontier height is known.\n            log.set_writer_to_last_segment(&mut w)?;",
+    "replace": "            if complete > 0 {\n                if let Ok(e) = log.read_entry(complete) {\n                    log.trim_segment_tail(&mut w, e.seg_id, e.end())?;\n                }\n            } else {\n                log.set_writer_to_last_segment(&mut w)?;\n            }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::n11_truncated_idx_preserves_all_committed_segments"
+  },
+  {
+    "name": "storage_prefix_end_ff_overflow",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "    let last = prefix.iter().rposition(|&b| b != 0xFF)?;",
+    "replace": "    let last = prefix.len().checked_sub(1)?;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prefix_end_boundaries"
+  },
+  {
+    "name": "storage_mem_kv_iter_prefix_ignores_upper_bound",
+    "file": "crates/zenon-common/src/storage.rs",
+    "find": "        let upper = match prefix_end(prefix) {\n            Some(end) => Bound::Excluded(end),\n            None => Bound::Unbounded,\n        };",
+    "replace": "        let upper: Bound<Vec<u8>> = Bound::Unbounded;",
+    "package": "zenon-common",
+    "lib": true,
+    "test": "storage::tests::prop_mem_kv_prefix_iter_forward_reverse_matches_filter"
+  },
+  {
+    "name": "store_error_to_kv_error_downgrades_corrupt",
+    "file": "crates/zenon-store/src/error.rs",
+    "find": "            StoreError::Corrupt(msg) => Self::Corrupt(msg),",
+    "replace": "            StoreError::Corrupt(msg) => Self::Other(msg),",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "error::tests::fatal_classification_and_display"
+  },
+  {
+    "name": "overlay_kv_read_iter_prefix_skips_deleted_tombstone",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "                let v = match e.val {\n                    Some(ValueSpan::Live { off, len }) => {\n                        let s = off as usize;\n                        Some(self.arena[s..s + len as usize].to_vec())\n                    }\n                    Some(ValueSpan::Deleted) => None,\n                    None => continue,\n                };\n                local.push((k.to_vec(), v));",
+    "replace": "                let v = match e.val {\n                    Some(ValueSpan::Live { off, len }) => {\n                        let s = off as usize;\n                        Some(self.arena[s..s + len as usize].to_vec())\n                    }\n                    Some(ValueSpan::Deleted) => continue,\n                    None => continue,\n                };\n                local.push((k.to_vec(), v));",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "overlay::tests::overlay_kv_read_write_trait_crud_and_bidirectional_prefix_iter"
+  },
+  {
+    "name": "frontier_view_kv_read_iter_prefix_ignores_prefix",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {\n        let iter = FrontierView::prefix_iter(self, TableId::NomState, prefix)?;",
+    "replace": "    fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {\n        let iter = FrontierView::prefix_iter(self, TableId::NomState, &[])?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::kv_read_trait_on_frontier_and_historical_views"
+  },
+  {
+    "name": "historical_view_kv_read_reads_frontier_instead_of_target",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "impl zenon_common::storage::KvRead for HistoricalView {\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        HistoricalView::get(self, TableId::NomState, key).map_err(KvError::from)\n    }",
+    "replace": "impl zenon_common::storage::KvRead for HistoricalView {\n    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {\n        FrontierView::get(&self.base_frontier, TableId::NomState, key).map_err(KvError::from)\n    }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::kv_read_trait_on_frontier_and_historical_views"
+  },
+  {
+    "name": "batch_committer_stop_skips_view_revocation",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        // B2: Revoke all live views AFTER joining Stage 5 so no stale handle can observe\n        // cross-fork data if the same directory is reopened in-process!\n        self.closed.store(true, AtomicOrdering::Release);\n        self.height_log.close();",
+    "replace": "        let _ = &self.closed;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b2_stale_view_revoked_on_stop_and_drop_across_reopen_reorg"
+  },
+  {
+    "name": "height_log_close_skips_closed_flag",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "    pub fn close(&self) {\n        let _w = self.writer.lock().expect(\"writer lock\");\n        self.closed.store(true, Ordering::Release);\n        self.reorg_epoch.fetch_add(2, Ordering::AcqRel);\n    }",
+    "replace": "    pub fn close(&self) {\n        let _w = self.writer.lock().expect(\"writer lock\");\n        let _ = &self.closed;\n    }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b2_stale_view_revoked_on_stop_and_drop_across_reopen_reorg"
+  },
+  {
+    "name": "patch_remove_keys_ignores_filter",
+    "file": "crates/zenon-store/src/patch.rs",
+    "find": "        if skip.contains(k) {\n            continue;\n        }",
+    "replace": "        let _ = &skip;",
+    "package": "zenon-store",
+    "test_target": "patch_db_oracle",
+    "test": "oracle_patch_db_codecs_and_malformed_dumps"
+  }
+]

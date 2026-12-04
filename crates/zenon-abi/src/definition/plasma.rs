@@ -5,20 +5,20 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
 use zenon_common::params::{
     ProtocolParams, DEFAULT_FUSED_PLASMA_TARGET, DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM,
     DEFAULT_MAX_PRICE_CHANGE_PERCENT, DEFAULT_POW_PLASMA_TARGET, DEFAULT_PRICE_CHANGE_DENOMINATOR,
 };
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash};
 
 use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, iterate_skip_nonexistent, key_with_prefix, or_default_if_nonexistent,
-    unmarshal_prefixed_addr, unmarshal_prefixed_addr_hash,
+    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix,
+    or_default_if_nonexistent, unmarshal_prefixed_addr, unmarshal_prefixed_addr_hash,
 };
 use super::serde_helpers::bigint_number;
 
@@ -75,7 +75,7 @@ pub struct FusionInfo {
 }
 
 impl FusionInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(
             VARIABLE_NAME_FUSION_INFO,
             abi_vals![self.amount, self.expiration_height, self.beneficiary],
@@ -84,7 +84,7 @@ impl FusionInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_fusion_info_key(self.owner, self.id))?;
         Ok(())
     }
@@ -114,16 +114,16 @@ fn parse_fusion_info(key: &[u8], data: &[u8]) -> Result<FusionInfo, DefinitionEr
 }
 
 pub fn get_fusion_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     owner: Address,
     id: Hash,
 ) -> Result<FusionInfo, DefinitionError> {
     let key = get_fusion_info_key(owner, id);
-    parse_fusion_info(&key, &db.get(&key)?)
+    parse_fusion_info(&key, &get_or_empty(db, &key)?)
 }
 
 pub fn get_fusion_info_list_by_owner(
-    db: &dyn Db,
+    db: &dyn KvRead,
     owner: Address,
 ) -> Result<(Vec<FusionInfo>, I512), DefinitionError> {
     let mut fused_amount = I512::ZERO;
@@ -148,13 +148,13 @@ pub struct FusedAmount {
 }
 
 impl FusedAmount {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(VARIABLE_NAME_FUSED_AMOUNT, abi_vals![self.amount])?;
         db.put(&get_fused_amount_key(self.beneficiary), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_fused_amount_key(self.beneficiary))?;
         Ok(())
     }
@@ -178,9 +178,12 @@ fn parse_fused_amount(key: &[u8], data: &[u8]) -> Result<FusedAmount, Definition
     })
 }
 
-pub fn get_fused_amount(db: &dyn Db, beneficiary: Address) -> Result<FusedAmount, DefinitionError> {
+pub fn get_fused_amount(
+    db: &dyn KvRead,
+    beneficiary: Address,
+) -> Result<FusedAmount, DefinitionError> {
     let key = get_fused_amount_key(beneficiary);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     or_default_if_nonexistent(parse_fused_amount(&key, &data), || FusedAmount {
         beneficiary,
         amount: I512::ZERO,
@@ -218,7 +221,7 @@ impl PlasmaVariables {
         }
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(
             VARIABLE_NAME_PLASMA_VARIABLES,
             abi_vals![
@@ -251,19 +254,19 @@ fn parse_plasma_variables(data: &[u8]) -> Result<PlasmaVariables, DefinitionErro
     })
 }
 
-pub fn get_plasma_variables(db: &dyn Db) -> Result<PlasmaVariables, DefinitionError> {
+pub fn get_plasma_variables(db: &dyn KvRead) -> Result<PlasmaVariables, DefinitionError> {
     or_default_if_nonexistent(
-        parse_plasma_variables(&db.get(&VARIABLES_KEY_PREFIX)?),
+        parse_plasma_variables(&get_or_empty(db, &VARIABLES_KEY_PREFIX)?),
         PlasmaVariables::defaults,
     )
 }
 
 pub fn get_plasma_variables_with_params(
-    db: &dyn Db,
+    db: &dyn KvRead,
     params: &ProtocolParams,
 ) -> Result<PlasmaVariables, DefinitionError> {
     or_default_if_nonexistent(
-        parse_plasma_variables(&db.get(&VARIABLES_KEY_PREFIX)?),
+        parse_plasma_variables(&get_or_empty(db, &VARIABLES_KEY_PREFIX)?),
         || PlasmaVariables::defaults_from_params(params),
     )
 }

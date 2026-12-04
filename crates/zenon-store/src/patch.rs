@@ -274,6 +274,45 @@ impl<'a> IntoIterator for &'a Patch {
     }
 }
 
+/// Returns a new [`Patch`] dropping every record whose key is present in `keys` while preserving
+/// exact insertion order for all remaining puts and deletes (1:1 port of Go `db.RemoveKeys`, used
+/// by `chain/momentum_pool.go`).
+#[must_use]
+pub fn remove_keys(patch: &Patch, keys: &[&[u8]]) -> Patch {
+    let skip: std::collections::HashSet<&[u8]> = keys.iter().copied().collect();
+    let mut out = Patch::with_capacity(patch.encoded_len());
+    for (k, opt_v) in patch.iter() {
+        if skip.contains(k) {
+            continue;
+        }
+        match opt_v {
+            Some(v) => out.put(k, v),
+            None => out.delete(k),
+        }
+    }
+    out
+}
+
+/// Returns a new [`Patch`] prepending `prefix` to every `Put` value while leaving `Delete`
+/// records unchanged in insertion order (1:1 port of Go `db.PrefixPatchValues`).
+#[must_use]
+pub fn prefix_patch_values(patch: &Patch, prefix: &[u8]) -> Patch {
+    let mut out = Patch::with_capacity(patch.encoded_len());
+    let mut buf = Vec::new();
+    for (k, opt_v) in patch.iter() {
+        match opt_v {
+            Some(v) => {
+                buf.clear();
+                buf.extend_from_slice(prefix);
+                buf.extend_from_slice(v);
+                out.put(k, &buf);
+            }
+            None => out.delete(k),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use zenon_common::crypto::sha3_256;
@@ -302,6 +341,36 @@ mod tests {
         q.put(&big, &[]);
         assert_eq!(&q.dump()[..4], &[1, 0xac, 0x02, 7]);
         assert_eq!(q.encoded_len(), entry_encoded_len(&big, Some(&[])));
+    }
+
+    #[test]
+    fn remove_keys_and_prefix_patch_values_preserve_order_and_deletes() {
+        let mut p = Patch::new();
+        p.put(b"a", b"1");
+        p.delete(b"b");
+        p.put(b"c", b"");
+        p.put(b"a", b"2");
+        p.delete(b"c");
+
+        let filtered = remove_keys(&p, &[b"b", b"c"]);
+        let ops: Vec<(&[u8], Option<&[u8]>)> = filtered.iter().collect();
+        assert_eq!(
+            ops,
+            vec![(b"a".as_slice(), Some(b"1".as_slice())), (b"a", Some(b"2"))]
+        );
+
+        let prefixed = prefix_patch_values(&p, &[0x00]);
+        let pops: Vec<(&[u8], Option<&[u8]>)> = prefixed.iter().collect();
+        assert_eq!(
+            pops,
+            vec![
+                (b"a".as_slice(), Some(&[0x00, b'1'][..])),
+                (b"b", None),
+                (b"c", Some(&[0x00][..])),
+                (b"a", Some(&[0x00, b'2'][..])),
+                (b"c", None),
+            ]
+        );
     }
 
     #[test]

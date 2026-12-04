@@ -5,14 +5,14 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::Hash;
 
 use crate::abi::{AbiContract, GoString};
 
 use super::error::DefinitionError;
-use super::macros::{decode_var_values, scan_prefix};
+use super::macros::{decode_var_values, get_or_empty, scan_prefix};
 use super::serde_helpers::bigint_number;
 
 pub const JSON_SWAP: &str = r#"[
@@ -48,7 +48,7 @@ pub struct SwapAssets {
 }
 
 impl SwapAssets {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data =
             ABI_SWAP.pack_variable(SWAP_ENTRY_VARIABLE_NAME, abi_vals![self.znn, self.qsr])?;
         db.put(&get_swap_assets_key(self.key_id_hash), &data)?;
@@ -71,15 +71,15 @@ fn parse_swap_assets(data: &[u8], key: &[u8]) -> Result<SwapAssets, DefinitionEr
 }
 
 pub fn get_swap_assets_by_key_id_hash(
-    db: &dyn Db,
+    db: &dyn KvRead,
     key_id_hash: Hash,
 ) -> Result<SwapAssets, DefinitionError> {
     let key = get_swap_assets_key(key_id_hash);
-    parse_swap_assets(&db.get(&key)?, &key)
+    parse_swap_assets(&get_or_empty(db, &key)?, &key)
 }
 
 /// Returns every stored swap balance, skipping empty-value keys.
-pub fn get_swap_assets(db: &dyn Db) -> Result<Vec<SwapAssets>, DefinitionError> {
+pub fn get_swap_assets(db: &dyn KvRead) -> Result<Vec<SwapAssets>, DefinitionError> {
     let mut list = Vec::new();
     scan_prefix(db, &[], |key, val| {
         if !val.is_empty() {

@@ -420,3 +420,12 @@ These `36` Rust v1 `deal_with_err` calls do not correspond 1:1 to a distinct Go 
 | 34 | `crates/zenon-abi/src/definition/spork.rs:114` | `parse_spork_info` | Typed ABI field unpack split from Go `UnpackVariablePanic` (`parse_spork_info`; VM embedded / RPC queries) | VM -> `VmRunPanic`; RPC -> `RpcError` (pure ABI field conversion; never `FatalStore`) |
 | 35 | `crates/zenon-abi/src/definition/spork.rs:115` | `parse_spork_info` | Typed ABI field unpack split from Go `UnpackVariablePanic` (`parse_spork_info`; VM embedded / RPC queries) | VM -> `VmRunPanic`; RPC -> `RpcError` (pure ABI field conversion; never `FatalStore`) |
 | 36 | `crates/zenon-abi/src/definition/spork.rs:116` | `parse_spork_info` | Typed ABI field unpack split from Go `UnpackVariablePanic` (`parse_spork_info`; VM embedded / RPC queries) | VM -> `VmRunPanic`; RPC -> `RpcError` (pure ABI field conversion; never `FatalStore`) |
+
+### 5.1 Phase 1b Interim `KvRead::iter_prefix` Sites (`+2` iterator-creation sites; retired in Phase 4)
+
+In Phase 1b, `zenon-abi/src/definition/*` migrated from v1 `Db::new_iterator` (infallible creation, deferred `iterator.error()`) to fallible `zenon_common::storage::KvRead::iter_prefix` (`Result<KvIter<'_>, KvError>`). Until Phase 4 converts every remaining `definition/` helper to `Result`, two interim iterator-creation `deal_with_err` sites wrap `db.iter_prefix(...)` alongside the item-level `deal_with_err(item)` sites (note: `macros.rs:125` consolidates Section 3 items `#38`/`#41`/`#44`/`#47`/`#51`, `sentinel.rs:122` maps to `#52`, and `macros.rs:208` `abi_next_panic!` consolidates Section 5 items `#3`–`#36`):
+
+| # | Rust Phase 1b File:Line | Rust Function | Origin / Calling Paths | v2 Phase 4 Disposition (Per-Context, Zero Ambiguity) |
+|---:|---|---|---|---|
+| P1b-1 | `crates/zenon-abi/src/definition/macros.rs:124` | `scan_prefix_panic` | `deal_with_err(db.iter_prefix(prefix))` — shared helper for `get_project_list` (`#38`), `get_network_list` (`#41`), `get_all_pillar_votes` (`#44`), `get_all_liquidity_stake_entries` (`#47`), `get_all_sentinel_info` (`#51`); VM embedded / RPC queries | VM -> `Split(KvError::Io \| Corrupt -> FatalStore; Closed/Other -> VmRunPanic)`; RPC -> `RpcError` |
+| P1b-2 | `crates/zenon-abi/src/definition/sentinel.rs:121` | `iterate_sentinel_entries` | `deal_with_err(db.iter_prefix(&[SENTINEL_INFO_PREFIX]))` — paired with `:122` (`#52`); VM embedded / RPC queries | VM -> `Split(KvError::Io \| Corrupt -> FatalStore; Closed/Other -> VmRunPanic)`; RPC -> `RpcError` |

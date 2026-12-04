@@ -5,9 +5,9 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash};
 
 use crate::abi::{AbiContract, GoString};
@@ -163,15 +163,15 @@ impl Project {
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 
-    pub fn delete(&self, db: &dyn Db) {
+    pub fn delete(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.delete(&self.key()));
     }
 
-    pub fn get_current_phase(&self, db: &dyn Db) -> Result<Phase, DefinitionError> {
+    pub fn get_current_phase(&self, db: &dyn KvRead) -> Result<Phase, DefinitionError> {
         self.phase_ids
             .last()
             .copied()
@@ -246,11 +246,11 @@ impl Phase {
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 
-    pub fn delete(&self, db: &dyn Db) {
+    pub fn delete(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.delete(&self.key()));
     }
 }
@@ -273,7 +273,7 @@ fn parse_phase(data: &[u8]) -> Phase {
     }
 }
 
-pub fn get_project_list(db: &dyn Db) -> Result<Vec<Project>, DefinitionError> {
+pub fn get_project_list(db: &dyn KvRead) -> Result<Vec<Project>, DefinitionError> {
     let mut list = Vec::new();
     scan_prefix_panic(db, &[PROJECT_KEY_PREFIX], |_, data| {
         if !data.is_empty() {
@@ -283,8 +283,9 @@ pub fn get_project_list(db: &dyn Db) -> Result<Vec<Project>, DefinitionError> {
     Ok(list)
 }
 
-pub fn get_project_entry(db: &dyn Db, id: Hash) -> Result<Project, DefinitionError> {
-    let data = deal_with_err(db.get(&key_with_prefix(PROJECT_KEY_PREFIX, &[id.bytes()])));
+pub fn get_project_entry(db: &dyn KvRead, id: Hash) -> Result<Project, DefinitionError> {
+    let data = deal_with_err(db.get(&key_with_prefix(PROJECT_KEY_PREFIX, &[id.bytes()])))
+        .unwrap_or_default();
     if data.is_empty() {
         Err(VmError::DataNonExistent.into())
     } else {
@@ -292,8 +293,9 @@ pub fn get_project_entry(db: &dyn Db, id: Hash) -> Result<Project, DefinitionErr
     }
 }
 
-pub fn get_phase_entry(db: &dyn Db, id: Hash) -> Result<Phase, DefinitionError> {
-    let data = deal_with_err(db.get(&key_with_prefix(PHASE_KEY_PREFIX, &[id.bytes()])));
+pub fn get_phase_entry(db: &dyn KvRead, id: Hash) -> Result<Phase, DefinitionError> {
+    let data = deal_with_err(db.get(&key_with_prefix(PHASE_KEY_PREFIX, &[id.bytes()])))
+        .unwrap_or_default();
     if data.is_empty() {
         Err(VmError::DataNonExistent.into())
     } else {

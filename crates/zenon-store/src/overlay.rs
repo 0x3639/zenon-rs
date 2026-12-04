@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 
 use zenon_common::hash::{process_wyhash_secret, WyHash64};
+use zenon_common::storage::{KvError, KvIter as StorageKvIter};
 use zenon_common::types::{Address, Hash};
 
 use crate::batch_committer::{FrontierView, StagedBatchView};
@@ -894,6 +895,78 @@ impl<'base> FlatOverlay<'base> {
     }
 }
 
+impl zenon_common::storage::KvRead for FlatOverlay<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        FlatOverlay::get(self, key).map_err(KvError::from)
+    }
+
+    fn has(&self, key: &[u8]) -> Result<bool, KvError> {
+        FlatOverlay::has(self, key).map_err(KvError::from)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
+        let end = prefix_upper_bound(prefix).unwrap_or_default();
+        let mut local = Vec::new();
+        if !self.sorted_dirty {
+            let lo = self
+                .sorted_indices
+                .partition_point(|&i| self.entries[i as usize].key_slice(&self.arena) < prefix);
+            let hi = if end.is_empty() {
+                self.sorted_indices.len()
+            } else {
+                self.sorted_indices.partition_point(|&i| {
+                    self.entries[i as usize].key_slice(&self.arena) < end.as_slice()
+                })
+            };
+            local.reserve(hi.saturating_sub(lo));
+            for &idx in &self.sorted_indices[lo..hi] {
+                let e = &self.entries[idx as usize];
+                let v = match e.val {
+                    Some(ValueSpan::Live { off, len }) => {
+                        let s = off as usize;
+                        Some(self.arena[s..s + len as usize].to_vec())
+                    }
+                    Some(ValueSpan::Deleted) => None,
+                    None => continue,
+                };
+                local.push((e.key_slice(&self.arena).to_vec(), v));
+            }
+        } else {
+            for e in &self.entries {
+                let k = e.key_slice(&self.arena);
+                if k < prefix || (!end.is_empty() && k >= end.as_slice()) {
+                    continue;
+                }
+                let v = match e.val {
+                    Some(ValueSpan::Live { off, len }) => {
+                        let s = off as usize;
+                        Some(self.arena[s..s + len as usize].to_vec())
+                    }
+                    Some(ValueSpan::Deleted) => None,
+                    None => continue,
+                };
+                local.push((k.to_vec(), v));
+            }
+            local.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        let base_iter = self.base.range(self.table, prefix, &end)?;
+        let merged = MergedKvIter::new(local, base_iter);
+        Ok(Box::new(merged.map(|item| item.map_err(KvError::from))))
+    }
+}
+
+impl zenon_common::storage::KvWrite for FlatOverlay<'_> {
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+        FlatOverlay::put(self, key, value);
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<(), KvError> {
+        FlatOverlay::delete(self, key);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,5 +1225,96 @@ mod tests {
             prop_assert!(ov.into_sorted_patch().is_empty());
             Ok(())
         });
+    }
+
+    #[test]
+    fn overlay_kv_read_write_trait_crud_and_bidirectional_prefix_iter() {
+        use zenon_common::storage::{KvRead, KvWrite};
+
+        let mem = MemEngine::new();
+        let mut wb = WriteBatch::new();
+        wb.put(TableId::NomState, b"p:1".to_vec(), b"base1".to_vec());
+        wb.put(TableId::NomState, b"p:2".to_vec(), b"base2".to_vec());
+        wb.put(TableId::NomState, b"q:1".to_vec(), b"other".to_vec());
+        wb.put(TableId::NomState, vec![0xFF, 0x01], b"ff1".to_vec());
+        mem.commit_batch(wb).unwrap();
+
+        let snap = mem.snapshot().unwrap();
+        let mut ov = FlatOverlay::for_nom(StateView::Snapshot(&*snap));
+
+        // Exercise KvWrite & KvRead polymorphically through `&mut dyn KvWrite` / `&dyn KvRead`.
+        {
+            let w: &mut dyn KvWrite = &mut ov;
+            w.put(b"p:3", b"new3").unwrap();
+            w.put(b"p:1", b"over1").unwrap();
+            w.delete(b"p:2").unwrap();
+            w.put(&[0xFF, 0x02], b"ff2").unwrap();
+        }
+        // Save + mutate + reset on an untouched key must still fall through via KvRead.
+        ov.save();
+        {
+            let w: &mut dyn KvWrite = &mut ov;
+            w.put(b"q:1", b"temp").unwrap();
+        }
+        ov.reset();
+
+        // Test both while `sorted_dirty == true` AND after `ensure_sorted()` (sorted fast path).
+        for pass in 0..2 {
+            let r: &dyn KvRead = &ov;
+            assert_eq!(r.get(b"p:1").unwrap().as_deref(), Some(b"over1".as_slice()));
+            assert_eq!(r.get(b"p:2").unwrap(), None);
+            assert!(!r.has(b"p:2").unwrap());
+            assert!(r.has(b"p:3").unwrap());
+            assert_eq!(r.get(b"q:1").unwrap().as_deref(), Some(b"other".as_slice()));
+
+            let fwd: Vec<_> = r
+                .iter_prefix(b"p:")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                fwd,
+                vec![
+                    (b"p:1".to_vec(), b"over1".to_vec()),
+                    (b"p:3".to_vec(), b"new3".to_vec()),
+                ],
+                "pass {pass} forward prefix"
+            );
+            let rev: Vec<_> = r
+                .iter_prefix(b"p:")
+                .unwrap()
+                .rev()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                rev,
+                vec![
+                    (b"p:3".to_vec(), b"new3".to_vec()),
+                    (b"p:1".to_vec(), b"over1".to_vec()),
+                ],
+                "pass {pass} reverse prefix"
+            );
+            let ff: Vec<_> = r
+                .iter_prefix(&[0xFF])
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                ff,
+                vec![
+                    (vec![0xFF, 0x01], b"ff1".to_vec()),
+                    (vec![0xFF, 0x02], b"ff2".to_vec()),
+                ]
+            );
+            let all: Vec<_> = r
+                .iter_prefix(b"")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(all.len(), 5);
+
+            // Force sorted_dirty = false for second pass.
+            let _ = ov.stream_changes_hash();
+        }
     }
 }

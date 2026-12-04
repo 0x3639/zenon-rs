@@ -228,3 +228,132 @@ Before advancing from Phase 1 (`crates/zenon-store`) to Phase 2, `zenon-store` M
 3. **Empirically Locked Decisions:**
    - **Decision 1:** Whether write-once random-hash indexes (`[0x01]`, `[0x05]`, `[0x09]`, `[0x03||0x01]`) and/or `[0x03||0x02]` account block bodies stay inside `redb` or split into dedicated append/hash storage (split if tip-scale write-amp causes Stage-5 commit throughput to drop below the `>= 15,000 mom/s` Tier 2a floor).
    - **Decision 2:** Lock production defaults for `HotStateCache` budget (candidate `min(512 MiB, RAM / 16)`) and Stage-5 `max_count` from measured data, and record the resulting numbers in Phase 1's PR summary.
+
+---
+
+## 6. Phase 1 Tip-Scale Exit Gate Empirical Results (`B4 + C5`)
+
+> [!IMPORTANT]
+> **Gate Verdict (Commit P1b -> Mandatory Commit P1c):** **`full_redb` (the ONLY implemented `VersionedStore` layout in Commit P1a/P1b) FAILS the `>= 15,000 mom/s` Tier 2a floor at mainnet tip scale (`3,376–3,425 mom/s` under the locked `250 ms` config; `5,155 mom/s` with `3600 s` `max_age`).** Therefore, **NO implemented layout has passed the Phase 1 Tip-Scale Exit Gate yet.** The `split_hash` and `split_hash+blks` rows below are **mock upper bounds** (diverted keys write to an unindexed `fdatasync`'d append log with zero-cost `None` reads, excluding index maintenance and point lookups for `28.14M` hash keys). **Commit P1c's mandatory exit criterion before Phase 2** is implementing the real crash-safe `WriteOnceStore` and re-running `tip_scale_gate.rs` against it — including a real point-lookup workload over the `28.14M` write-once hash keys!
+
+Executed on the reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM, macOS 26.5.1, `rustc 1.100.1`**) against real `VersionedStore` (`RedbEngine` + `HeightLog` + 256-shard `HotStateCache` + Stage-5 double-buffered flusher) using standalone zero-extra-dep benchmark harness [`crates/zenon-store/examples/tip_scale_gate.rs`](../crates/zenon-store/examples/tip_scale_gate.rs).
+
+**Exact Regeneration Commands:**
+```sh
+# 1. Full scaling ladder + isolated HeightLog + 128M/512M cache matrix + 50ms age probe (`max_age = 3600s` baseline):
+CARGO_TARGET_DIR=test/.scratch/p1b-tip-scale/target \
+  cargo run --locked --release -p zenon-store --example tip_scale_gate -- \
+    --scales 0,1000000,10000000,tip --batches 256,1024,4096
+
+# 2. Exact locked production configuration (`max_count = 4096`, `max_age = 250ms`, `hot = 512 MiB`, `redb = 256 MiB`, 3 repeats):
+CARGO_TARGET_DIR=test/.scratch/p1b-tip-scale/target \
+  cargo run --locked --release -p zenon-store --example tip_scale_gate -- \
+    --scales 0,1000000,10000000,tip --modes full_redb,split_hash+blks \
+    --batches 1024,4096 --max-age-ms 250 --hot-mb 512 --redb-mb 256 \
+    --repeats 3 --no-50ms-age --no-cache-sweep --no-iso-hlog
+```
+
+**Workload & Telemetry Methodology:**
+- **Trace Replayed:** All `20,000` real mainnet `0x66` `Patch.Dump()` records from `test/.scratch/v1-baseline/kv_trace_alphanet.bin` (`141,158` KV ops, `15.47 MiB` patch payload: `10,000` early populated era `100,001..=110,000` [`91,980` ops, `9.20` ops/mom, `10.25 MiB`] + `10,000` tip era `14,496,514..=14,506,513` [`49,178` ops, `4.92` ops/mom, `5.22 MiB`]; `577` unique addresses, `2,468` hot mutable keys), across sorted mainnet-census-shaped preloads up to full tip scale **`40,423,460` live `NomState` keys** (`4.52 GiB` `state.db`).
+- **OS I/O & Memory Counters:** On macOS, `tip_scale_gate.rs` reads `proc_pid_rusage(RUSAGE_INFO_V4)` (`WA_log = ri_logical_writes / 15.47 MiB` = exact `pwrite` bytes issued; `WA_dsk = ri_diskio_byteswritten / 15.47 MiB` = physical SSD writes incl. APFS `F_FULLFSYNC` metadata/CoW; `CurRSS` = post-replay `ri_phys_footprint`; `ProcPeakRSS` = process-lifetime `ri_lifetime_max_phys_footprint`, dominated by the upfront `1 GiB`-cache bulk preloader). On non-macOS hosts or without `python3`, the harness falls back explicitly to file-size delta only (`file_delta_fallback`) and prints a banner noting OS `WA_dsk`/`DiskR`/`RSS` are unavailable.
+- **Methodology Caveats (Honest Bounds):**
+  1. **Mock upper bounds (`split_hash`, `split_hash+blks`):** Diverted keys append sequentially to an unindexed `fdatasync`'d log and short-circuit `StateSnapshot::get` to `Ok(None)`, omitting real hash-index update/lookup overhead for `28.14M` keys.
+  2. **Sorted bulk preload & APFS `cp -c`:** Sorted bulk preload packs `redb` leaves to ~100% fill factor (whereas organic random-hash growth yields ~69% fill, slightly increasing real leaf-split pressure), while cloning the `4.52 GiB` fixture via APFS `cp -c` starts each run with cold page-cache reads (`546–576 MiB` `DiskR` on `full_redb` Stage-4 rollback probes). Thus `full_redb`'s pure Stage-5 commit-only bottleneck is `~1.3x–1.5x` below the `15k` floor (`c_sum = 1.61s` at `4096`/`3600s` -> `~12.4k` commit ceiling), while cold Stage-4 random-hash rollback probes compound the end-to-end gap to **`~3x–5x`** (`3.1k–5.2k mom/s`).
+  3. **`RepHit` vs `HotHit`:** `RepHit` (`1.1%–4.6%`) is the **actual `HotStateCache` hit rate observed during replay** (low because intra-batch hot reads hit `B_staging`/`B_frozen` before reaching `HotStateCache`, while probes reaching `HotStateCache` are predominantly first-touch or brand-new write-once hashes). `HotHit` (`100.0%` at `74–158 ns/get`) is a **separate post-replay read probe** over the `2,468` hot mutable keys touched during replay.
+
+### 6.1 Isolated `HeightLog` Append + `fdatasync` (`20,000` Real Mainnet Records)
+
+| Batch | Wall (s) | Throughput (`mom/s`) | p50 Batch (ms) | p99 Batch (ms) | On-Disk (`history/`) | OS Disk Written | Physical Write Amp |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `256` | `0.681` | `29,361.9` | `8.88` | `12.86` | `19.49 MiB` | `20.73 MiB` | **`1.34x`** |
+| `1024` | `0.214` | `93,427.9` | `10.00` | `14.77` | `19.49 MiB` | `19.64 MiB` | **`1.27x`** |
+| `4096` | `0.085` | **`234,617.2`** | `14.97` | `21.92` | `19.49 MiB` | `19.51 MiB` | **`1.26x`** |
+
+`HeightLog` is completely non-bottlenecking across all batch sizes (`234.6k mom/s` and `1.26x` write amplification at `batch = 4096`).
+
+### 6.2 Locked Production Configuration (`max_age = 250 ms`, `Hot = 512 MiB`, `Redb = 256 MiB`, `64 MiB` Cap — 3 Independent Repeats)
+
+Each row reports the **3-run median** (with `[min..max]` throughput range across 3 independent trials). `ProcPeakRSS` was `1,255.0 MiB` across the `10M`/`tip` runs (set during the upfront `1 GiB`-cache bulk preloader); per-run post-replay `CurRSS` is reported explicitly below.
+
+| Scale | Mode *(Impl vs Mock)* | `redb` Keys (`state.db`) | Batch | `AgeMs` | Median `mom/s` (`[min..max]`) | Early / Tip `mom/s` | Commits | `c_p50` / `c_p99` ms | `c_sum` / `rd_sum` ms | `WA_log` / `WA_dsk` | `RepHit` | `HotHit` (`ns/get`) | `CurRSS` MiB |
+|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `0_clean` | `full_redb` *(impl)* | `0` (`0.1 MiB`) | `1024` | `250` | `36,440.5` (`36.2k..36.8k`) | `32.3k / 42.2k` | `20` | `13.1 / 29.9` | `308.5 / 12.9` | `6.15x / 9.72x` | `2.3%` | `100.0%` (`83 ns`) | `63` |
+| `0_clean` | `full_redb` *(impl)* | `0` (`0.1 MiB`) | `4096` | `250` | **`67,685.8`** (`65.3k..68.1k`) | `53.8k / 91.2k` | `6` | `32.9 / 40.1` | `163.9 / 5.7` | `4.50x / 5.27x` | `1.1%` | `100.0%` (`77 ns`) | `75` |
+| `0_clean` | `split_hash+blks` *(mock)* | `0` (`0.1 MiB`) | `1024` | `250` | `43,405.5` (`42.5k..43.7k`) | `41.0k / 46.4k` | `20` | `4.9 / 23.0` | `138.7 / 2.7` | `3.10x / 3.44x` | `2.3%` | `100.0%` (`93 ns`) | `82` |
+| `0_clean` | `split_hash+blks` *(mock)* | `0` (`0.1 MiB`) | `4096` | `250` | `84,227.4` (`81.8k..85.2k`) | `72.6k / 100.4k` | `6` | `15.2 / 20.8` | `69.9 / 1.4` | `2.74x / 2.85x` | `1.1%` | `100.0%` (`87 ns`) | `119` |
+| `1M` | `full_redb` *(impl)* | `1.08M` (`136 MiB`) | `1024` | `250` | `15,432.7` (`15.3k..15.5k`) | `11.5k / 23.3k` | `20` | `40.0 / 109.2` | `919.7 / 360.7` | `18.19x / 36.47x` | `2.4%` | `100.0%` (`76 ns`) | `40` |
+| `1M` | `full_redb` *(impl)* | `1.08M` (`136 MiB`) | `4096` | `250` | `17,866.0` (`17.7k..18.3k`) | `12.2k / 34.2k` | `6` | `92.0 / 270.8` | `744.1 / 296.4` | `16.58x / 20.04x` | `1.1%` | `100.0%` (`75 ns`) | `83` |
+| `1M` | `split_hash+blks` *(mock)* | `307K` (`34.0 MiB`) | `1024` | `250` | `40,814.9` (`39.3k..42.6k`) | `36.9k / 45.7k` | `20` | `7.9 / 15.8` | `161.5 / 47.2` | `3.86x / 4.83x` | `2.3%` | `100.0%` (`90 ns`) | `98` |
+| `1M` | `split_hash+blks` *(mock)* | `307K` (`34.0 MiB`) | `4096` | `250` | `77,549.3` (`77.3k..78.2k`) | `62.8k / 103.6k` | `6` | `10.1 / 19.1` | `69.1 / 36.6` | `3.34x / 3.48x` | `1.1%` | `100.0%` (`81 ns`) | `118` |
+| `10M` | `full_redb` *(impl)* | `10.07M` (`1.12 GiB`) | `1024` | `250` | `4,843.0` (`4.81k..4.91k`) | `3.2k / 10.0k` | `21` | `98.3 / 388.4` | `3,442.5 / 1,966.4` | `35.71x / 63.37x` | `2.5%` | `100.0%` (`82 ns`) | `567` |
+| `10M` | `full_redb` *(impl)* | `10.07M` (`1.12 GiB`) | `4096` | `250` | `4,966.9` (`4.83k..5.12k`) | `3.3k / 10.1k` | `10` | `358.7 / 498.4` | `3,253.3 / 1,882.9` | `33.96x / 49.18x` | `2.1%` | `100.0%` (`77 ns`) | `497` |
+| `10M` | `split_hash+blks` *(mock)* | `2.29M` (`275 MiB`) | `1024` | `250` | `41,185.4` (`40.6k..42.9k`) | `37.2k / 45.3k` | `20` | `7.9 / 16.8` | `156.9 / 49.3` | `3.89x / 4.86x` | `2.3%` | `100.0%` (`92 ns`) | `509` |
+| `10M` | `split_hash+blks` *(mock)* | `2.29M` (`275 MiB`) | `4096` | `250` | `79,637.6` (`79.4k..79.9k`) | `65.7k / 101.4k` | `6` | `9.8 / 15.0` | `63.9 / 40.1` | `3.35x / 3.52x` | `1.1%` | `100.0%` (`83 ns`) | `529` |
+| **`tip_40.4M`** | **`full_redb` *(impl — FAIL)*** | **`40.42M` (`4.52 GiB`)** | `1024` | `250` | **`3,499.6`** (`3.42k..3.52k`) | `2.4k / 6.3k` | `22` | `168.6 / 449.3` | `4,604.5 / 3,600.5` | `46.35x / 83.75x` | `2.7%` | `100.0%` (`79 ns`) | `583` |
+| **`tip_40.4M`** | **`full_redb` *(impl — FAIL)*** | **`40.42M` (`4.52 GiB`)** | **`4096`** | **`250`** | **`3,403.6`** (`3.38k..3.42k`) | `2.4k / 5.9k` | `14` | `427.1 / 530.2` | `4,689.8 / 3,212.5` | `44.85x / 71.98x` | `2.5%` | `100.0%` (`84 ns`) | `570` |
+| **`tip_40.4M`** | `split_hash+blks` *(mock bound)* | `8.99M` (`1.09 GiB`) | `1024` | `250` | `40,406.5` (`38.3k..42.1k`) | `37.0k / 44.6k` | `20` | `7.7 / 20.0` | `166.1 / 67.0` | `3.90x / 5.18x` | `2.4%` | `100.0%` (`83 ns`) | `549` |
+| **`tip_40.4M`** | `split_hash+blks` *(mock bound)* | `8.99M` (`1.09 GiB`) | **`4096`** | **`250`** | **`72,182.6`** (`72.1k..73.6k`) | `55.8k / 107.0k` | `6` | `15.0 / 25.0` | `80.7 / 52.0` | `3.38x / 3.78x` | `1.1%` | `100.0%` (`76 ns`) | `556` |
+
+*(Notice: under `max_age = 250 ms`, `split_hash+blks` never triggers premature age flushes [`6` commits at `4096`, `20` at `1024`], whereas slow `full_redb` at `tip_40.4M` still triggers `13–15` age flushes at `4096` because staging 4,096 momentums with cold random-hash probes exceeds `250 ms`.)*
+
+### 6.3 Batch-Size (`256`/`1024`/`4096`), `split_hash`-Only, and `max_age = 50 ms` Scaling Matrix (`Hot = 512 MiB`, `Redb = 512 MiB`, Single Run)
+
+All rows below used `max_age = 3,600,000 ms` (`3600 s`) to isolate batch-size effects, except the two explicit `50 ms` sensitivity rows (`AgeMs = 50`). Process-lifetime `ProcPeakRSS` was `550.0 MiB` at `10M`/`tip` (dominated by the bulk preloader).
+
+| Scale | Mode *(Impl vs Mock)* | `redb` Keys (`state.db`) | Batch | `AgeMs` | All `mom/s` | Early / Tip `mom/s` | `kv_ops/s` | `c_p50` / `c_p99` ms | `c_sum` / `rd_sum` ms | `WA_log` / `WA_dsk` | `DiskR` MiB | `RepHit` | `HotHit` (`ns/get`) |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `0_clean` | `full_redb` *(impl)* | `0` (`0.1 MiB`) | `256` | `3600000` | `12,467.4` | `12.3k / 12.6k` | `87,994` | `10.4 / 20.0` | `872.7 / 19.2` | `10.05x / 20.68x` | `14.55` | `3.9%` | `100.0%` (`86 ns`) |
+| `0_clean` | `full_redb` *(impl)* | `0` (`0.1 MiB`) | `1024` | `3600000` | `35,918.2` | `31.2k / 42.3k` | `253,507` | `13.2 / 29.9` | `312.4 / 12.8` | `6.17x / 9.72x` | `11.96` | `2.3%` | `100.0%` (`82 ns`) |
+| `0_clean` | `full_redb` *(impl)* | `0` (`0.1 MiB`) | `4096` | `3600000` | `65,787.9` | `52.1k / 89.1k` | `464,324` | `33.8 / 39.8` | `165.6 / 5.7` | `4.50x / 5.27x` | `8.85` | `1.1%` | `100.0%` (`76 ns`) |
+| `1M` | `full_redb` *(impl)* | `1.08M` (`136 MiB`) | `256` | `3600000` | `8,834.9` | `7.6k / 10.5k` | `62,356` | `18.0 / 32.2` | `1,506.3 / 402.0` | `21.96x / 56.33x` | `53.47` | `3.9%` | `100.0%` (`83 ns`) |
+| `1M` | `full_redb` *(impl)* | `1.08M` (`136 MiB`) | `1024` | `3600000` | `15,454.7` | `11.5k / 23.6k` | `109,078` | `38.9 / 106.2` | `900.8 / 367.5` | `18.21x / 36.47x` | `63.25` | `2.4%` | `100.0%` (`76 ns`) |
+| `1M` | `full_redb` *(impl)* | `1.08M` (`136 MiB`) | `4096` | `3600000` | `18,155.8` | `12.3k / 34.4k` | `128,142` | `94.2 / 278.9` | `729.3 / 312.1` | `16.59x / 20.04x` | `69.77` | `1.1%` | `100.0%` (`75 ns`) |
+| `1M` | `split_hash` *(mock)* | `389K` (`74.5 MiB`) | `4096` | `3600000` | `58,202.6` | `43.2k / 89.2k` | `410,788` | `19.0 / 45.6` | `127.5 / 93.0` | `4.13x / 4.39x` | `14.20` | `1.2%` | `100.0%` (`79 ns`) |
+| `1M` | `split_hash+blks` *(mock)* | `307K` (`34.0 MiB`) | `4096` | `3600000` | `71,946.9` | `58.6k / 93.3k` | `507,794` | `10.2 / 21.8` | `76.1 / 39.1` | `3.31x / 3.48x` | `6.47` | `1.1%` | `100.0%` (`83 ns`) |
+| `10M` | `full_redb` *(impl)* | `10.07M` (`1.12 GiB`) | `256` | `3600000` | `3,748.0` | `2.7k / 6.1k` | `26,453` | `40.6 / 157.0` | `4,104.0 / 2,565.6` | `43.28x / 84.03x` | `294.94` | `3.9%` | `100.0%` (`79 ns`) |
+| `10M` | `full_redb` *(impl)* | `10.07M` (`1.12 GiB`) | `1024` | `3600000` | `4,520.6` | `3.0k / 9.1k` | `31,906` | `120.6 / 506.3` | `3,574.0 / 2,209.8` | `35.17x / 62.63x` | `304.04` | `2.4%` | `100.0%` (`79 ns`) |
+| `10M` | `full_redb` *(impl)* | `10.07M` (`1.12 GiB`) | `4096` | `3600000` | `5,711.8` | `4.2k / 8.9k` | `40,313` | `454.0 / 529.8` | `2,272.2 / 1,891.2` | `31.69x / 40.40x` | `316.97` | `1.2%` | `100.0%` (`91 ns`) |
+| `10M` | `split_hash` *(mock)* | `3.10M` (`1.07 GiB`) | `1024` | `3600000` | `31,968.0` | `25.8k / 41.9k` | `225,627` | `10.9 / 25.2` | `244.1 / 217.5` | `5.30x / 7.64x` | `31.22` | `2.4%` | `100.0%` (`80 ns`) |
+| `10M` | `split_hash` *(mock)* | `3.10M` (`1.07 GiB`) | `4096` | `3600000` | `42,632.9` | `30.0k / 73.9k` | `300,899` | `36.2 / 71.7` | `206.0 / 196.4` | `4.70x / 5.03x` | `31.67` | `1.1%` | `100.0%` (`78 ns`) |
+| `10M` | `split_hash+blks` *(mock)* | `2.29M` (`275 MiB`) | `4096` | `3600000` | `79,428.3` | `63.9k / 104.9k` | `560,597` | `10.2 / 15.1` | `63.5 / 39.5` | `3.37x / 3.52x` | `5.78` | `1.1%` | `100.0%` (`80 ns`) |
+| `tip_40.4M` | `full_redb` *(impl — FAIL)* | `40.42M` (`4.52 GiB`) | `256` | `3600000` | `3,123.0` | `2.3k / 4.7k` | `22,042` | `47.5 / 218.5` | `4,928.3 / 4,134.8` | `54.63x / 99.75x` | `550.49` | `4.0%` | `100.0%` (`87 ns`) |
+| `tip_40.4M` | `full_redb` *(impl — FAIL)* | `40.42M` (`4.52 GiB`) | `1024` | `3600000` | `3,600.8` | `2.5k / 6.2k` | `25,414` | `167.3 / 556.2` | `4,281.4 / 3,499.4` | `45.45x / 81.04x` | `572.35` | `2.5%` | `100.0%` (`79 ns`) |
+| `tip_40.4M` | `full_redb` *(impl — FAIL)* | `40.42M` (`4.52 GiB`) | `4096` | `3600000` | `5,155.3` | `4.0k / 7.2k` | `36,386` | `302.1 / 427.2` | `1,610.3 / 3,010.6` | `39.84x / 53.81x` | `546.41` | `1.9%` | `100.0%` (`77 ns`) |
+| `tip_40.4M` | `full_redb` *(impl — FAIL)* | `40.42M` (`4.52 GiB`) | `4096` | **`50`** | `3,169.2` | `2.2k / 5.7k` | `22,368` | `60.0 / 89.3` | `4,833.8 / 4,460.7` | `57.49x / 104.36x` | `546.41` | `4.6%` | `100.0%` (`83 ns`) |
+| `tip_40.4M` | `split_hash` *(mock)* | `12.29M` (`2.75 GiB`) | `256` | `3600000` | `10,365.2` | `8.3k / 13.9k` | `73,156` | `9.1 / 30.5` | `872.4 / 365.8` | `8.26x / 14.25x` | `46.04` | `3.9%` | `100.0%` (`79 ns`) |
+| `tip_40.4M` | `split_hash` *(mock)* | `12.29M` (`2.75 GiB`) | `1024` | `3600000` | `16,363.0` | `10.9k / 33.0k` | `115,488` | `23.4 / 64.4` | `538.0 / 607.5` | `6.20x / 8.89x` | `46.04` | `2.5%` | `100.0%` (`158 ns`) |
+| `tip_40.4M` | `split_hash` *(mock)* | `12.29M` (`2.75 GiB`) | `4096` | `3600000` | `17,875.0` | `18.5k / 17.3k` | `126,160` | `71.9 / 336.2` | `661.3 / 324.9` | `6.21x / 5.57x` | `46.03` | `1.8%` | `100.0%` (`86 ns`) |
+| `tip_40.4M` | `split_hash` *(mock)* | `12.29M` (`2.75 GiB`) | `4096` | **`50`** | `14,993.9` | `8.7k / 54.8k` | `105,825` | `37.0 / 201.1` | `889.7 / 559.4` | `6.85x / 8.72x` | `46.30` | `2.6%` | `100.0%` (`125 ns`) |
+| `tip_40.4M` | `split_hash+blks` *(mock)* | `8.99M` (`1.09 GiB`) | `256` | `3600000` | `12,586.6` | `11.6k / 13.7k` | `88,835` | `6.1 / 12.9` | `555.5 / 74.3` | `5.35x / 8.46x` | `7.67` | `3.9%` | `100.0%` (`104 ns`) |
+| `tip_40.4M` | `split_hash+blks` *(mock)* | `8.99M` (`1.09 GiB`) | `1024` | `3600000` | `21,520.2` | `19.0k / 24.9k` | `151,888` | `16.2 / 60.1` | `406.9 / 82.6` | `4.02x / 5.18x` | `10.03` | `2.4%` | `100.0%` (`99 ns`) |
+| `tip_40.4M` | `split_hash+blks` *(mock)* | `8.99M` (`1.09 GiB`) | `4096` | `3600000` | `61,811.5` | `50.6k / 79.5k` | `436,260` | `21.0 / 25.9` | `108.4 / 64.0` | `3.40x / 3.78x` | `10.75` | `1.1%` | `100.0%` (`98 ns`) |
+
+### 6.4 Cache Sensitivity Matrix (`tip_40.4M`, `batch = 1024`, `max_age = 3600s`, Single Run)
+
+| Mode *(Impl vs Mock)* | `HotStateCache` / `redb_cache` | `AgeMs` | All `mom/s` | Early / Tip `mom/s` | `c_p50` / `c_p99` ms | `WA_log` / `WA_dsk` | `RepHit` | `HotHit` (`ns/get`) |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| `full_redb` *(impl)* | `128 MiB / 128 MiB` | `3600000` | `3,549.9` | `2.5k / 6.1k` | `168.2 / 566.4` | `45.53x / 81.04x` | `2.5%` | `100.0%` (`78 ns`) |
+| `full_redb` *(impl)* | `128 MiB / 512 MiB` | `3600000` | `3,427.3` | `2.4k / 6.2k` | `168.3 / 729.5` | `45.24x / 76.14x` | `2.5%` | `100.0%` (`78 ns`) |
+| `full_redb` *(impl)* | `512 MiB / 128 MiB` | `3600000` | `3,589.9` | `2.5k / 6.1k` | `173.1 / 547.5` | `45.39x / 81.04x` | `2.5%` | `100.0%` (`81 ns`) |
+| `full_redb` *(impl)* | `512 MiB / 512 MiB` | `3600000` | `3,600.8` | `2.5k / 6.2k` | `167.3 / 556.2` | `45.45x / 81.04x` | `2.5%` | `100.0%` (`79 ns`) |
+| `split_hash` *(mock)* | `128 MiB / 128 MiB` | `3600000` | `16,516.8` | `16.0k / 17.1k` | `36.0 / 70.9` | `6.51x / 8.89x` | `2.4%` | `100.0%` (`84 ns`) |
+| `split_hash` *(mock)* | `128 MiB / 512 MiB` | `3600000` | `21,208.8` | `15.2k / 34.9k` | `17.1 / 63.1` | `6.36x / 8.89x` | `2.5%` | `100.0%` (`82 ns`) |
+| `split_hash` *(mock)* | `512 MiB / 128 MiB` | `3600000` | `21,270.3` | `15.6k / 33.4k` | `21.4 / 62.0` | `6.28x / 8.89x` | `2.4%` | `100.0%` (`83 ns`) |
+| `split_hash` *(mock)* | `512 MiB / 512 MiB` | `3600000` | `16,363.0` | `10.9k / 33.0k` | `23.4 / 64.4` | `6.20x / 8.89x` | `2.5%` | `100.0%` (`158 ns`) |
+
+*(Variance note: on single-run `split_hash` at `tip_40.4M` `batch = 1024`, throughput varied between `16.4k` and `21.3k mom/s` due to OS background SSD flush timing when writing `441 B` account block bodies into the `2.75 GiB` B+Tree, and dropped to a marginal `14,993.9 mom/s` at `max_age = 50 ms` — reinforcing why `0x03||addr||0x02` account block bodies should move alongside the 7 write-once random-hash prefixes in P1c!)*
+
+### 6.5 Root-Cause Diagnosis & Locked Phase 1 Decisions
+
+1. **Why `full_redb` fails at tip scale (`3,376–3,425 mom/s` at locked `250 ms`; `5,155 mom/s` at `3600 s`):**
+   - **Stage-5 CoW B+Tree write amplification (`c_sum = 1.61–4.93 s`, `WA_log = 40–55x`, `WA_dsk = 54–104x`):** Inserting `48,542` uniformly random 32-byte hashes into a `4.52 GiB` CoW B+Tree dirties tens of thousands of 4 KiB leaf pages and ancestor paths, expanding `state.db` by `+1.84 GiB` during just `15.47 MiB` of logical patches. Even ignoring Stage-4 lookups, Stage-5 commit time alone puts `full_redb` `~1.3x–1.5x` below the `15k` floor.
+   - **Stage-4 rollback-synthesis probe misses (`rd_sum = 3.01–4.46 s`, `546–576 MiB` cold disk reads):** `VersionedStore::stage_momentum` probes `view.get(TableId::NomState, k)` on every brand-new write-once hash (`48,542` random misses) solely to discover `None` and emit `nom_rb.delete(k)` — compounding the end-to-end deficit to `~3x–5x` below `15k mom/s`.
+2. **LOCKED DECISION 1 (Mandatory Commit P1c Before Phase 2): Implement Real Crash-Safe `WriteOnceStore` & Re-Run Tip-Scale Gate!**
+   - Divert the 7 write-once random-hash prefixes (`0x01`, `0x05`, `0x09`, `0x03||0x01`, `0x03||0x06`, `0x04||0x04`, `0x04||0x06` = `28.14M` keys) **AND** `0x03||addr||0x02` append-only account block bodies (`3.29M` keys, `1.45 GiB`) out of `redb` into a dedicated crash-safe `WriteOnceStore` (synced in Step A alongside `HeightLog` before `redb` commit), keeping only the `8.99M` mutable/contract/sequencer keys (`1.09 GiB`) in `redb`.
+   - Under the mock upper bound (`split_hash+blks`, `4096` / `250 ms` / `512M` / `256M`), median throughput reached **`72,182.6 mom/s`** (`[72.1k..73.6k]`), `WA_log = 3.38x`, `WA_dsk = 3.78x`, `c_p50/p99 = 15.0 / 25.0 ms` (`6` commits, zero premature age flushes) — leaving **`~4.8x` headroom** above the `15,000 mom/s` floor to absorb real `WriteOnceStore` hash-index maintenance & lookup costs! **Phase 1 cannot close until P1c passes `tip_scale_gate.rs` with the REAL `WriteOnceStore` (including point lookups across `28.14M` hash keys) at `>= 15,000 mom/s`!**
+3. **LOCKED DECISION 2 (Production Store Defaults in `crates/zenon-store/src/batch_committer.rs`):**
+   - **`DEFAULT_FLUSH_MAX_COUNT = 4096`** (`batch = 256` is `F_FULLFSYNC`-capped at `12.5k mom/s < 15k` even on an empty `0`-key DB; `4096` hits `67.7k` clean median while remaining strictly bounded by `64 MiB` `DEFAULT_FLUSH_MAX_STAGED_BYTES` and `flush_if_idle()` at live tip).
+   - **`DEFAULT_FLUSH_MAX_AGE = 250 ms`** (`50 ms` prematurely chopped `4096`-mom IBD batches; `250 ms` produces zero premature flushes on `0_clean`, `1M`, and fast tip-scale `split_hash+blks`, while live tip commits remain `< 1 ms` via `flush_if_idle()`).
+   - **`DEFAULT_FLUSH_MAX_STAGED_BYTES = 64 MiB`** (unchanged hard cap bounding `B_staging + B_frozen <= 128 MiB`).
+   - **`HotStateCache`:** `StoreConfig::default()` uses flat `DEFAULT_HOT_CACHE_BYTES = 512 MiB`, while `StoreConfig::for_system_ram(total_ram_bytes)` computes `min(512 MiB, RAM / 16)` via `zenon_store::default_budget_for_ram` for RAM-constrained hosts (`HotHit = 100.0%` at `74–93 ns/get` on the `5.04 MiB` hot mutable account set).
+   - **`DEFAULT_REDB_CACHE_BYTES = 256 MiB`** (pins interior + hot leaves of the `1.09 GiB` mutable/contract `state.db` cleanly; measured `CurRSS ~ 556–586 MiB` at tip scale).

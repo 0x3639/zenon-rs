@@ -5,15 +5,16 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, ZenonTokenStandard};
 
 use crate::abi::{AbiContract, GoString};
 
 use super::error::DefinitionError;
 use super::macros::{
-    collect_skip_nonexistent, decode_var_values, key_with_prefix, unmarshal_prefixed_zts,
+    collect_skip_nonexistent, decode_var_values, get_or_empty, key_with_prefix,
+    unmarshal_prefixed_zts,
 };
 use super::serde_helpers::bigint_number;
 
@@ -95,7 +96,7 @@ pub struct TokenInfo {
 }
 
 impl TokenInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_TOKEN.pack_variable(
             TOKEN_INFO_VARIABLE_NAME,
             abi_vals![
@@ -142,11 +143,14 @@ fn parse_token_info(key: &[u8], data: &[u8]) -> Result<TokenInfo, DefinitionErro
     })
 }
 
-pub fn get_token_info(db: &dyn Db, ts: ZenonTokenStandard) -> Result<TokenInfo, DefinitionError> {
+pub fn get_token_info(
+    db: &dyn KvRead,
+    ts: ZenonTokenStandard,
+) -> Result<TokenInfo, DefinitionError> {
     let key = get_token_info_key(ts);
-    parse_token_info(&key, &db.get(&key)?)
+    parse_token_info(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn get_token_info_list(db: &dyn Db) -> Result<Vec<TokenInfo>, DefinitionError> {
+pub fn get_token_info_list(db: &dyn KvRead) -> Result<Vec<TokenInfo>, DefinitionError> {
     collect_skip_nonexistent(db, &TOKEN_INFO_KEY_PREFIX, parse_token_info)
 }

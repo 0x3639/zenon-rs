@@ -6,9 +6,9 @@ use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 use crate::abi::{AbiContract, GoString};
@@ -16,7 +16,7 @@ use crate::constants::INITIAL_BRIDGE_ADMINISTRATOR;
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, iterate_skip_nonexistent, key_with_prefix, scan_prefix_panic,
+    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix, scan_prefix_panic,
     unmarshal_prefixed_addr_hash,
 };
 use super::serde_helpers::bigint_string;
@@ -72,7 +72,7 @@ pub struct LiquidityInfoVariable {
 }
 
 impl LiquidityInfoVariable {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_LIQUIDITY.pack_variable(
             LIQUIDITY_INFO_VARIABLE_NAME,
             abi_vals![
@@ -154,19 +154,19 @@ fn parse_liquidity_info(
     })
 }
 
-pub fn get_liquidity_info(db: &dyn Db) -> Result<LiquidityInfo, DefinitionError> {
+pub fn get_liquidity_info(db: &dyn KvRead) -> Result<LiquidityInfo, DefinitionError> {
     parse_liquidity_info(
-        &db.get(&LIQUIDITY_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &LIQUIDITY_INFO_KEY_PREFIX)?,
         INITIAL_BRIDGE_ADMINISTRATOR,
     )
 }
 
 pub fn get_liquidity_info_with_params(
-    db: &dyn Db,
+    db: &dyn KvRead,
     params: &ProtocolParams,
 ) -> Result<LiquidityInfo, DefinitionError> {
     parse_liquidity_info(
-        &db.get(&LIQUIDITY_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &LIQUIDITY_INFO_KEY_PREFIX)?,
         params.initial_bridge_administrator,
     )
 }
@@ -248,7 +248,7 @@ pub struct LiquidityStakeEntry {
 }
 
 impl LiquidityStakeEntry {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_LIQUIDITY.pack_variable_panic(
             LIQUIDITY_STAKE_ENTRY_VARIABLE_NAME,
             abi_vals![
@@ -267,7 +267,7 @@ impl LiquidityStakeEntry {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_liquidity_stake_entry_key(self.id, self.stake_address))?;
         Ok(())
     }
@@ -309,15 +309,15 @@ fn parse_liquidity_stake_entry(
 }
 
 pub fn get_liquidity_stake_entry(
-    db: &dyn Db,
+    db: &dyn KvRead,
     id: Hash,
     address: Address,
 ) -> Result<LiquidityStakeEntry, DefinitionError> {
     let key = get_liquidity_stake_entry_key(id, address);
-    parse_liquidity_stake_entry(&key, &db.get(&key)?)
+    parse_liquidity_stake_entry(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn iterate_liquidity_stake_entries<F>(db: &dyn Db, f: F) -> Result<(), DefinitionError>
+pub fn iterate_liquidity_stake_entries<F>(db: &dyn KvRead, f: F) -> Result<(), DefinitionError>
 where
     F: FnMut(LiquidityStakeEntry) -> Result<(), DefinitionError>,
 {
@@ -332,7 +332,7 @@ where
 /// Returns active (`revoke_time == 0`) liquidity stake entries of `address`, iterating only the
 /// per-address sub-range, together with `(total_amount, total_weighted_amount)`.
 pub fn get_liquidity_stake_list_by_address(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<(Vec<LiquidityStakeEntry>, I512, I512), DefinitionError> {
     let mut total = I512::ZERO;
@@ -354,7 +354,7 @@ pub fn get_liquidity_stake_list_by_address(
     Ok((list, total, weighted))
 }
 
-pub fn get_all_liquidity_stake_entries(db: &dyn Db) -> Vec<LiquidityStakeEntry> {
+pub fn get_all_liquidity_stake_entries(db: &dyn KvRead) -> Vec<LiquidityStakeEntry> {
     let mut list = Vec::new();
     scan_prefix_panic(db, &LIQUIDITY_STAKE_ENTRY_KEY_PREFIX, |key, val| {
         if let Ok(entry) = parse_liquidity_stake_entry(key, val) {

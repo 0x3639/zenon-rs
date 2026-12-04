@@ -1,7 +1,7 @@
 //! Error type for embedded-contract storage definitions and key/value codecs.
 
-use zenon_common::db::DbError;
 use zenon_common::define_error;
+use zenon_common::storage::KvError;
 use zenon_common::types::TypeError;
 
 use crate::abi::AbiError;
@@ -16,7 +16,7 @@ define_error! {
         #[from]
         Abi(err: AbiError) => "{err}",
         #[from]
-        Db(err: DbError) => "{err}",
+        Kv(err: KvError) => "{err}",
         #[from]
         Type(err: TypeError) => "{err}",
         InvalidKey(msg: String) => "{msg}",
@@ -32,9 +32,9 @@ impl DefinitionError {
         matches!(self, Self::Vm(VmError::DataNonExistent))
     }
 
-    /// Returns `true` if this error is [`DbError::NotFound`].
+    /// Returns `true` if this error is [`KvError::NotFound`].
     #[inline]
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Db(DbError::NotFound))
+        matches!(self, Self::Kv(KvError::NotFound))
     }
 }

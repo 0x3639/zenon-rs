@@ -9,6 +9,7 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zenon-common.workspace = true
+zenon-store.workspace = true
 
 [dev-dependencies]
 zenon-testkit.workspace = true

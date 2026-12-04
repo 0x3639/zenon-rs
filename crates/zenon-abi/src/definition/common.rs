@@ -11,10 +11,10 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use zenon_common::crypto;
-use zenon_common::db::Db;
 use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ADDRESS_SIZE, HASH_SIZE};
 
 use crate::abi::{AbiContract, GoString};
@@ -22,7 +22,7 @@ use crate::constants::{VmError, MIN_ADMINISTRATOR_DELAY, MIN_SOFT_DELAY};
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, key_with_prefix, or_default_if_nonexistent, scan_prefix_panic,
+    decode_var_values, get_or_empty, key_with_prefix, or_default_if_nonexistent, scan_prefix_panic,
     unmarshal_prefixed_addr,
 };
 use super::serde_helpers::{bigint_number, bigint_string};
@@ -108,14 +108,14 @@ impl RewardDeposit {
         }
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON
             .pack_variable_panic(REWARD_DEPOSIT_VARIABLE_NAME, abi_vals![self.znn, self.qsr]);
         db.put(&get_reward_deposit_key(&self.address), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_reward_deposit_key(&self.address))?;
         Ok(())
     }
@@ -138,11 +138,11 @@ fn parse_reward_deposit(key: &[u8], data: &[u8]) -> Result<RewardDeposit, Defini
 }
 
 pub fn get_reward_deposit(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: &Address,
 ) -> Result<RewardDeposit, DefinitionError> {
     let key = get_reward_deposit_key(address);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     or_default_if_nonexistent(parse_reward_deposit(&key, &data), || {
         RewardDeposit::new(*address)
     })
@@ -157,15 +157,15 @@ pub struct LastUpdateVariable {
 }
 
 impl LastUpdateVariable {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON.pack_variable(LAST_UPDATE_VARIABLE_NAME, abi_vals![self.height])?;
         db.put(&LAST_UPDATE_KEY, &data)?;
         Ok(())
     }
 }
 
-pub fn get_last_update(db: &dyn Db) -> Result<LastUpdateVariable, DefinitionError> {
-    let data = db.get(&LAST_UPDATE_KEY)?;
+pub fn get_last_update(db: &dyn KvRead) -> Result<LastUpdateVariable, DefinitionError> {
+    let data = get_or_empty(db, &LAST_UPDATE_KEY)?;
     or_default_if_nonexistent(
         decode_var_values(&ABI_COMMON, LAST_UPDATE_VARIABLE_NAME, &data).and_then(|mut vals| {
             Ok(LastUpdateVariable {
@@ -194,13 +194,13 @@ impl QsrDeposit {
         }
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON.pack_variable(QSR_DEPOSIT_VARIABLE_NAME, abi_vals![self.qsr])?;
         db.put(&get_qsr_deposit_key(&self.address), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_qsr_deposit_key(&self.address))?;
         Ok(())
     }
@@ -221,9 +221,9 @@ fn parse_qsr_deposit(key: &[u8], data: &[u8]) -> Result<QsrDeposit, DefinitionEr
     Ok(QsrDeposit { address, qsr })
 }
 
-pub fn get_qsr_deposit(db: &dyn Db, address: &Address) -> Result<QsrDeposit, DefinitionError> {
+pub fn get_qsr_deposit(db: &dyn KvRead, address: &Address) -> Result<QsrDeposit, DefinitionError> {
     let key = get_qsr_deposit_key(address);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     or_default_if_nonexistent(parse_qsr_deposit(&key, &data), || QsrDeposit::new(*address))
 }
 
@@ -236,7 +236,7 @@ pub struct LastEpochUpdate {
 }
 
 impl LastEpochUpdate {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON
             .pack_variable(LAST_EPOCH_UPDATE_VARIABLE_NAME, abi_vals![self.last_epoch])?;
         db.put(&LAST_EPOCH_UPDATE_KEY, &data)?;
@@ -244,8 +244,8 @@ impl LastEpochUpdate {
     }
 }
 
-pub fn get_last_epoch_update(db: &dyn Db) -> Result<LastEpochUpdate, DefinitionError> {
-    let data = db.get(&LAST_EPOCH_UPDATE_KEY)?;
+pub fn get_last_epoch_update(db: &dyn KvRead) -> Result<LastEpochUpdate, DefinitionError> {
+    let data = get_or_empty(db, &LAST_EPOCH_UPDATE_KEY)?;
     or_default_if_nonexistent(
         decode_var_values(&ABI_COMMON, LAST_EPOCH_UPDATE_VARIABLE_NAME, &data).and_then(
             |mut vals| {
@@ -273,7 +273,7 @@ pub struct RewardDepositHistory {
 }
 
 impl RewardDepositHistory {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON.pack_variable(
             REWARD_DEPOSIT_HISTORY_VARIABLE_NAME,
             abi_vals![self.znn, self.qsr],
@@ -333,12 +333,12 @@ fn parse_reward_deposit_history_entry(
 }
 
 pub fn get_reward_deposit_history(
-    db: &dyn Db,
+    db: &dyn KvRead,
     epoch: u64,
     address: &Address,
 ) -> Result<RewardDepositHistory, DefinitionError> {
     let key = get_reward_deposit_history_entry_key(epoch, address);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     or_default_if_nonexistent(parse_reward_deposit_history_entry(&key, &data), || {
         RewardDepositHistory {
             epoch,
@@ -378,11 +378,11 @@ impl PillarVote {
         )?)
     }
 
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 
-    pub fn delete(&self, db: &dyn Db) {
+    pub fn delete(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.delete(&self.key()));
     }
 
@@ -418,7 +418,7 @@ fn parse_pillar_vote(data: &[u8]) -> Result<PillarVote, DefinitionError> {
 }
 
 /// Returns every recorded vote for `id`, iterating only the per-`id` sub-range.
-pub fn get_all_pillar_votes(db: &dyn Db, id: Hash) -> Vec<PillarVote> {
+pub fn get_all_pillar_votes(db: &dyn KvRead, id: Hash) -> Vec<PillarVote> {
     let prefix = key_with_prefix(PILLAR_VOTE_KEY_PREFIX[0], &[id.bytes()]);
     let mut list = Vec::new();
     scan_prefix_panic(db, &prefix, |_, val| {
@@ -430,7 +430,7 @@ pub fn get_all_pillar_votes(db: &dyn Db, id: Hash) -> Vec<PillarVote> {
 }
 
 pub fn get_pillar_vote(
-    db: &dyn Db,
+    db: &dyn KvRead,
     id: Hash,
     name: impl AsRef<[u8]>,
 ) -> Result<PillarVote, DefinitionError> {
@@ -440,7 +440,7 @@ pub fn get_pillar_vote(
         vote: 0,
     }
     .key();
-    parse_pillar_vote(&db.get(&key)?)
+    parse_pillar_vote(&get_or_empty(db, &key)?)
 }
 
 // === VotableHash ===
@@ -453,11 +453,11 @@ pub struct VotableHash {
 }
 
 impl VotableHash {
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 
-    pub fn delete(&self, db: &dyn Db) {
+    pub fn delete(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.delete(&self.key()));
     }
 
@@ -484,9 +484,9 @@ fn parse_votable_hash(data: &[u8], key: &[u8]) -> Result<VotableHash, Definition
     Ok(VotableHash { id, exists })
 }
 
-pub fn get_votable_hash(db: &dyn Db, id: Hash) -> Result<VotableHash, DefinitionError> {
+pub fn get_votable_hash(db: &dyn KvRead, id: Hash) -> Result<VotableHash, DefinitionError> {
     let key = VotableHash { id, exists: false }.key();
-    parse_votable_hash(&db.get(&key)?, &key)
+    parse_votable_hash(&get_or_empty(db, &key)?, &key)
 }
 
 // === VoteBreakdown ===
@@ -500,12 +500,12 @@ pub struct VoteBreakdown {
     pub no: u32,
 }
 
-pub fn get_vote_breakdown(db: &dyn Db, id: Hash) -> VoteBreakdown {
+pub fn get_vote_breakdown(db: &dyn KvRead, id: Hash) -> VoteBreakdown {
     tally_votes(id, &get_all_pillar_votes(db, id), None)
 }
 
 pub fn get_vote_breakdown_for_pillars(
-    db: &dyn Db,
+    db: &dyn KvRead,
     id: Hash,
     eligible: Option<&HashSet<GoString>>,
 ) -> VoteBreakdown {
@@ -553,7 +553,7 @@ pub struct TimeChallengeInfo {
 }
 
 impl TimeChallengeInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON.pack_variable(
             TIME_CHALLENGE_INFO_VARIABLE_NAME,
             abi_vals![
@@ -570,7 +570,7 @@ impl TimeChallengeInfo {
         time_challenge_key(&self.method_name)
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&self.key())?;
         Ok(())
     }
@@ -582,10 +582,10 @@ pub fn time_challenge_key(method_name: impl AsRef<[u8]>) -> Vec<u8> {
 }
 
 pub fn get_time_challenge_info_variable(
-    db: &dyn Db,
+    db: &dyn KvRead,
     method_name: impl AsRef<[u8]>,
 ) -> Result<Option<TimeChallengeInfo>, DefinitionError> {
-    let data = db.get(&time_challenge_key(method_name))?;
+    let data = get_or_empty(db, &time_challenge_key(method_name))?;
     match decode_var_values(&ABI_COMMON, TIME_CHALLENGE_INFO_VARIABLE_NAME, &data) {
         Ok(mut vals) => Ok(Some(TimeChallengeInfo {
             method_name: abi_next!(vals),
@@ -609,7 +609,7 @@ pub struct SecurityInfoVariable {
 }
 
 impl SecurityInfoVariable {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_COMMON.pack_variable(
             SECURITY_INFO_VARIABLE_NAME,
             abi_vals![
@@ -646,20 +646,22 @@ fn parse_security_info_variable(
     })
 }
 
-pub fn get_security_info_variable(db: &dyn Db) -> Result<SecurityInfoVariable, DefinitionError> {
+pub fn get_security_info_variable(
+    db: &dyn KvRead,
+) -> Result<SecurityInfoVariable, DefinitionError> {
     parse_security_info_variable(
-        &db.get(&SECURITY_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &SECURITY_INFO_KEY_PREFIX)?,
         MIN_ADMINISTRATOR_DELAY,
         MIN_SOFT_DELAY,
     )
 }
 
 pub fn get_security_info_variable_with_params(
-    db: &dyn Db,
+    db: &dyn KvRead,
     params: &ProtocolParams,
 ) -> Result<SecurityInfoVariable, DefinitionError> {
     parse_security_info_variable(
-        &db.get(&SECURITY_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &SECURITY_INFO_KEY_PREFIX)?,
         params.min_administrator_delay,
         params.min_soft_delay,
     )

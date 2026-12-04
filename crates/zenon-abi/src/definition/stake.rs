@@ -6,15 +6,16 @@ use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash};
 
 use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, iterate_skip_nonexistent, key_with_prefix, unmarshal_prefixed_addr_hash,
+    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix,
+    unmarshal_prefixed_addr_hash,
 };
 use super::serde_helpers::bigint_number;
 
@@ -50,7 +51,7 @@ pub struct StakeInfo {
 }
 
 impl StakeInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_STAKE.pack_variable_panic(
             STAKE_INFO_VARIABLE_NAME,
             abi_vals![
@@ -65,7 +66,7 @@ impl StakeInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_stake_info_key(self.id, self.stake_address))?;
         Ok(())
     }
@@ -96,15 +97,15 @@ fn parse_stake_info(key: &[u8], data: &[u8]) -> Result<StakeInfo, DefinitionErro
 }
 
 pub fn get_stake_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     id: Hash,
     address: Address,
 ) -> Result<StakeInfo, DefinitionError> {
     let key = get_stake_info_key(id, address);
-    parse_stake_info(&key, &db.get(&key)?)
+    parse_stake_info(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn iterate_stake_entries<F>(db: &dyn Db, f: F) -> Result<(), DefinitionError>
+pub fn iterate_stake_entries<F>(db: &dyn KvRead, f: F) -> Result<(), DefinitionError>
 where
     F: FnMut(StakeInfo) -> Result<(), DefinitionError>,
 {
@@ -114,7 +115,7 @@ where
 /// Returns active (`revoke_time == 0`) stake entries for `address`, iterating only the per-address
 /// sub-range, together with `(total_amount, total_weighted_amount)`.
 pub fn get_stake_list_by_address(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<(Vec<StakeInfo>, I512, I512), DefinitionError> {
     let mut total = I512::ZERO;

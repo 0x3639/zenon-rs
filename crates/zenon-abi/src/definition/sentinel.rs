@@ -5,9 +5,9 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::db::Db;
 use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::Address;
 
 use crate::abi::AbiContract;
@@ -77,11 +77,11 @@ impl SentinelInfo {
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
+    pub fn save(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.put(&self.key(), &self.data()));
     }
 
-    pub fn delete(&self, db: &dyn Db) {
+    pub fn delete(&self, db: &mut dyn KvWrite) {
         deal_with_err(db.delete(&self.key()));
     }
 }
@@ -99,12 +99,12 @@ fn parse_sentinel_info(data: &[u8]) -> SentinelInfo {
     }
 }
 
-pub fn get_sentinel_info_by_owner(db: &dyn Db, address: Address) -> Option<SentinelInfo> {
-    let data = deal_with_err(db.get(&SentinelInfoKey { owner: address }.key()));
+pub fn get_sentinel_info_by_owner(db: &dyn KvRead, address: Address) -> Option<SentinelInfo> {
+    let data = deal_with_err(db.get(&SentinelInfoKey { owner: address }.key())).unwrap_or_default();
     (!data.is_empty()).then(|| parse_sentinel_info(&data))
 }
 
-pub fn get_all_sentinel_info(db: &dyn Db) -> Vec<SentinelInfo> {
+pub fn get_all_sentinel_info(db: &dyn KvRead) -> Vec<SentinelInfo> {
     let mut list = Vec::new();
     scan_prefix_panic(db, &[SENTINEL_INFO_PREFIX], |_, data| {
         if !data.is_empty() {
@@ -114,23 +114,15 @@ pub fn get_all_sentinel_info(db: &dyn Db) -> Vec<SentinelInfo> {
     list
 }
 
-pub fn iterate_sentinel_entries<F>(db: &dyn Db, mut f: F) -> Result<(), DefinitionError>
+pub fn iterate_sentinel_entries<F>(db: &dyn KvRead, mut f: F) -> Result<(), DefinitionError>
 where
     F: FnMut(SentinelInfo) -> Result<(), DefinitionError>,
 {
-    let mut iterator = db.new_iterator(&[SENTINEL_INFO_PREFIX]);
-    while iterator.next() {
-        let data = iterator.value().unwrap_or(&[]);
+    for item in deal_with_err(db.iter_prefix(&[SENTINEL_INFO_PREFIX])) {
+        let (_, data) = deal_with_err(item);
         if !data.is_empty() {
-            if let Err(e) = f(parse_sentinel_info(data)) {
-                iterator.release();
-                return Err(e);
-            }
+            f(parse_sentinel_info(&data))?;
         }
     }
-    if let Some(err) = iterator.error() {
-        deal_with_err(Err::<(), _>(err));
-    }
-    iterator.release();
     Ok(())
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use zenon_common::lru::LruMap;
+use zenon_common::storage::{KvError, KvIter as StorageKvIter};
 use zenon_common::sync::Mutex;
 
 use crate::batch_committer::{parse_entry_by_height_key, FrontierView};
@@ -205,6 +206,13 @@ impl RollbackCache {
         self.l2.lock().used_bytes
     }
 
+    /// Recomputes the exact sum of entry byte counts resident in L2 (for accounting invariant tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn l2_actual_bytes_sum(&self) -> usize {
+        self.l2.lock().lru.iter().map(|(_, e)| e.bytes).sum()
+    }
+
     /// Probes L1 for height `h` without doing I/O.
     fn get_l1(&self, height: u64) -> Option<Arc<DeltaMap>> {
         let idx = (height as usize) & (L1_SHARDS - 1);
@@ -221,19 +229,26 @@ impl RollbackCache {
     }
 
     /// Loads or reads via epoch-checked lock-free `HeightLog::read_rollback_at_epoch(h)` the
-    /// per-height rollback delta, returning `Err(StoreError::StaleSnapshot)` if a reorg occurred
-    /// after `base_frontier` was pinned (B3).
+    /// per-height rollback delta, returning `Err(StoreError::Closed)` if the backing store was
+    /// closed (B2) or `Err(StoreError::StaleSnapshot)` if a reorg occurred after `base_frontier`
+    /// was pinned (B3).
     fn load_height_delta(
         &self,
         expected_gen: u64,
         base_frontier: &FrontierView,
         height: u64,
     ) -> Result<Arc<DeltaMap>, StoreError> {
+        if base_frontier.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let expected_epoch = base_frontier.reorg_epoch();
         if base_frontier.height_log().reorg_epoch() != expected_epoch {
             return Err(StoreError::StaleSnapshot);
         }
         if let Some(cached) = self.get_l1(height) {
+            if base_frontier.is_closed() {
+                return Err(StoreError::Closed);
+            }
             if base_frontier.height_log().reorg_epoch() != expected_epoch {
                 return Err(StoreError::StaleSnapshot);
             }
@@ -319,6 +334,9 @@ impl HistoricalView {
         target_height: u64,
         cache: &RollbackCache,
     ) -> Result<Self, StoreError> {
+        if base_frontier.is_closed() {
+            return Err(StoreError::Closed);
+        }
         let frontier_height = base_frontier.frontier().height;
         if target_height > frontier_height {
             return Err(StoreError::InvalidArgument(format!(
@@ -350,6 +368,9 @@ impl HistoricalView {
         let (start_h, mut folded) = if let Some((cached_frontier, cached_delta)) =
             cache.get_l2(target_height, frontier_height)
         {
+            if base_frontier.is_closed() {
+                return Err(StoreError::Closed);
+            }
             if base_frontier.height_log().reorg_epoch() != expected_epoch {
                 return Err(StoreError::StaleSnapshot);
             }
@@ -371,6 +392,9 @@ impl HistoricalView {
             merge_delta_without_override(&mut folded, &step);
         }
 
+        if base_frontier.is_closed() {
+            return Err(StoreError::Closed);
+        }
         if base_frontier.height_log().reorg_epoch() != expected_epoch {
             return Err(StoreError::StaleSnapshot);
         }
@@ -404,6 +428,9 @@ impl HistoricalView {
 
     /// Looks up `key` in `table` at `self.target_height`.
     pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.base_frontier.is_closed() {
+            return Err(StoreError::Closed);
+        }
         if table != TableId::NomState {
             return self.base_frontier.get(table, key);
         }
@@ -428,6 +455,9 @@ impl HistoricalView {
     /// Returns a bidirectional iterator over `[start, end)` at `self.target_height`
     /// (`end.is_empty()` = unbounded).
     pub fn range(&self, table: TableId, start: &[u8], end: &[u8]) -> Result<KvIter, StoreError> {
+        if self.base_frontier.is_closed() {
+            return Err(StoreError::Closed);
+        }
         if !end.is_empty() && start >= end {
             return Ok(Box::new(std::iter::empty()));
         }
@@ -465,6 +495,17 @@ impl HistoricalView {
     /// Returns a descending-order iterator over all keys in `table` starting with `prefix`.
     pub fn reverse_prefix_iter(&self, table: TableId, prefix: &[u8]) -> Result<KvIter, StoreError> {
         Ok(Box::new(self.prefix_iter(table, prefix)?.rev()))
+    }
+}
+
+impl zenon_common::storage::KvRead for HistoricalView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        HistoricalView::get(self, TableId::NomState, key).map_err(KvError::from)
+    }
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<StorageKvIter<'a>, KvError> {
+        let iter = HistoricalView::prefix_iter(self, TableId::NomState, prefix)?;
+        Ok(Box::new(iter.map(|item| item.map_err(KvError::from))))
     }
 }
 

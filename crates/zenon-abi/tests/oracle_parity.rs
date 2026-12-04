@@ -18,9 +18,9 @@ use zenon_abi::definition::{
     AcceleratorParam, PillarVote, Project, ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME,
     VOTE_BY_NAME_METHOD_NAME,
 };
-use zenon_common::db::{disable_not_found, new_mem_db};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::math::I512;
+use zenon_common::storage::MemKv;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
 #[derive(Deserialize)]
@@ -746,7 +746,7 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
     }
 
     for case in &vectors.non_utf8_storage_cases {
-        let store = disable_not_found(new_mem_db());
+        let mut store = MemKv::new();
         let id = Hash::from_hex(&case.id_hex).unwrap();
         let raw_name = decode_hex(&case.raw_name_hex).unwrap();
 
@@ -782,8 +782,8 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                 assert_eq!(encode_hex(&proj.key()), case.storage_key_hex);
                 assert_eq!(encode_hex(&proj.data()), case.storage_value_hex);
 
-                proj.save(store.as_ref());
-                let loaded = get_project_entry(store.as_ref(), id).unwrap();
+                proj.save(&mut store);
+                let loaded = get_project_entry(&store, id).unwrap();
                 assert_eq!(loaded, proj);
                 assert_eq!(
                     encode_hex(loaded.name.as_bytes()),
@@ -793,7 +793,7 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                     encode_hex(loaded.description.as_bytes()),
                     case.roundtrip_raw_description_hex.as_deref().unwrap()
                 );
-                assert_eq!(get_project_list(store.as_ref()).unwrap(), vec![proj]);
+                assert_eq!(get_project_list(&store).unwrap(), vec![proj]);
                 assert_eq!(
                     serde_json::to_string(&loaded).unwrap(),
                     case.lossy_json,
@@ -810,8 +810,8 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                 assert_eq!(encode_hex(&pv.key()), case.storage_key_hex);
                 assert_eq!(encode_hex(&pv.data()), case.storage_value_hex);
 
-                pv.save(store.as_ref());
-                let loaded = get_pillar_vote(store.as_ref(), id, &raw_name).unwrap();
+                pv.save(&mut store);
+                let loaded = get_pillar_vote(&store, id, &raw_name).unwrap();
                 assert_eq!(loaded, pv);
                 assert_eq!(
                     encode_hex(loaded.name.as_bytes()),

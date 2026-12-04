@@ -1,10 +1,9 @@
 //! 1:1 port of all Go unit tests from `chain/nom/*_test.go` and `protocol/handler_decode_test.go`,
 //! plus stack-safety deep-nesting tests (`MAX_DESCENDANT_DEPTH = 10_000` and `> 10_000`),
-//! `db::Commit`/`db::Transaction` contract tests, and canonical RLP edge cases.
+//! `AccountBlockTransaction`/`MomentumTransaction` contract tests, and canonical RLP edge cases.
 
 use std::time::Instant;
 
-use zenon_common::db::{Commit, Patch, Transaction};
 use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::{WireInt, I512, U256_P255_M1, U512_P256};
 use zenon_common::protowire::{encode_varint, varint_len};
@@ -25,6 +24,7 @@ use zenon_nom::{
     DYNAMIC_PLASMA_MOMENTUM_VERSION, MAX_AMOUNT_DIGITS, MAX_DESCENDANT_DEPTH,
     MAX_SERDE_RECURSION_DEPTH,
 };
+use zenon_store::Patch;
 
 // ---------------------------------------------------------------------------
 // Helpers matching Go test fixtures
@@ -1132,18 +1132,15 @@ fn test_commit_and_transaction_traits() {
     let expected_dump = patch.dump().to_vec();
 
     let mut ab_tx = AccountBlockTransaction::new(main.clone(), patch);
-    let commits = Transaction::get_commits(&ab_tx);
-    assert_eq!(commits.len(), 2);
-    assert_eq!(commits[0].identifier(), desc.identifier());
-    assert_eq!(commits[1].identifier(), main.identifier());
-    assert_eq!(commits[0].previous(), HashHeight::new(Hash::new(b"h1"), 1));
-    assert_eq!(
-        Commit::serialize(commits[1].as_ref()).unwrap(),
-        main.serialize().unwrap()
-    );
-    let stolen = Transaction::steal_changes(&mut ab_tx);
+    let blocks = ab_tx.blocks();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].identifier(), desc.identifier());
+    assert_eq!(blocks[1].identifier(), main.identifier());
+    assert_eq!(blocks[0].previous(), HashHeight::new(Hash::new(b"h1"), 1));
+    assert_eq!(blocks[1].serialize().unwrap(), main.serialize().unwrap());
+    let stolen = ab_tx.steal_changes();
     assert_eq!(stolen.dump(), expected_dump.as_slice());
-    assert!(Transaction::steal_changes(&mut ab_tx).is_empty());
+    assert!(ab_tx.steal_changes().is_empty());
 
     let mut mom = Momentum {
         version: 1,
@@ -1154,20 +1151,14 @@ fn test_commit_and_transaction_traits() {
     mom.hash = mom.compute_hash();
     let mut m_patch = Patch::new();
     m_patch.put(b"mk", b"mv");
+    let expected_m_dump = m_patch.dump().to_vec();
     let mut m_tx = MomentumTransaction::new(mom.clone(), m_patch);
-    let m_commits = Transaction::get_commits(&m_tx);
-    assert_eq!(m_commits.len(), 1);
-    assert_eq!(m_commits[0].identifier(), mom.identifier());
-    assert_eq!(
-        m_commits[0].previous(),
-        HashHeight::new(Hash::new(b"m9"), 9)
-    );
-    assert_eq!(
-        Commit::serialize(m_commits[0].as_ref()).unwrap(),
-        mom.serialize().unwrap()
-    );
-    assert!(!Transaction::steal_changes(&mut m_tx).is_empty());
-    assert!(Transaction::steal_changes(&mut m_tx).is_empty());
+    let tx_mom = m_tx.momentum();
+    assert_eq!(tx_mom.identifier(), mom.identifier());
+    assert_eq!(tx_mom.previous(), HashHeight::new(Hash::new(b"m9"), 9));
+    assert_eq!(tx_mom.serialize().unwrap(), mom.serialize().unwrap());
+    assert_eq!(m_tx.steal_changes().dump(), expected_m_dump.as_slice());
+    assert!(m_tx.steal_changes().is_empty());
 }
 
 // ---------------------------------------------------------------------------

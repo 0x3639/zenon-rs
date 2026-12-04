@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use zenon_common::bytes::uint32_to_bytes;
 use zenon_common::crypto;
-use zenon_common::db::{Db, DbError};
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvError, KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, HASH_SIZE};
 
 use crate::abi::{go_strings_to_lower, AbiContract, AbiType, GoString};
@@ -17,7 +17,7 @@ use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATIO
 
 use super::error::DefinitionError;
 use super::macros::{
-    collect_strict, decode_var_values, i512_to_wire_bytes, key_with_prefix,
+    collect_strict, decode_var_values, get_or_empty, i512_to_wire_bytes, key_with_prefix,
     or_default_if_nonexistent, scan_prefix, scan_prefix_panic,
 };
 use super::serde_helpers::bigint_string;
@@ -158,7 +158,7 @@ impl BridgeInfoVariable {
         )
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             BRIDGE_INFO_VARIABLE_NAME,
             abi_vals![
@@ -199,19 +199,19 @@ fn parse_bridge_info_variable(
     })
 }
 
-pub fn get_bridge_info_variable(db: &dyn Db) -> Result<BridgeInfoVariable, DefinitionError> {
+pub fn get_bridge_info_variable(db: &dyn KvRead) -> Result<BridgeInfoVariable, DefinitionError> {
     parse_bridge_info_variable(
-        &db.get(&BRIDGE_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &BRIDGE_INFO_KEY_PREFIX)?,
         BridgeInfoVariable::defaults(),
     )
 }
 
 pub fn get_bridge_info_variable_with_params(
-    db: &dyn Db,
+    db: &dyn KvRead,
     params: &ProtocolParams,
 ) -> Result<BridgeInfoVariable, DefinitionError> {
     parse_bridge_info_variable(
-        &db.get(&BRIDGE_INFO_KEY_PREFIX)?,
+        &get_or_empty(db, &BRIDGE_INFO_KEY_PREFIX)?,
         BridgeInfoVariable::defaults_from_params(params),
     )
 }
@@ -233,7 +233,7 @@ impl NetworkInfoVariable {
         get_network_info_key(self.network_class, self.id)
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             NETWORK_INFO_VARIABLE_NAME,
             abi_vals![
@@ -249,7 +249,7 @@ impl NetworkInfoVariable {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&self.key())?;
         Ok(())
     }
@@ -370,11 +370,11 @@ pub fn encode_network_info(info: &NetworkInfo) -> Result<NetworkInfoVariable, De
 }
 
 pub fn get_network_info_variable(
-    db: &dyn Db,
+    db: &dyn KvRead,
     network_class: u32,
     chain_id: u32,
 ) -> Result<NetworkInfo, DefinitionError> {
-    let data = db.get(&get_network_info_key(network_class, chain_id))?;
+    let data = get_or_empty(db, &get_network_info_key(network_class, chain_id))?;
     or_default_if_nonexistent(parse_network_info_variable(&data), || NetworkInfo {
         network_class: 0,
         id: 0,
@@ -385,7 +385,7 @@ pub fn get_network_info_variable(
     })
 }
 
-pub fn get_network_list(db: &dyn Db) -> Result<Vec<NetworkInfo>, DefinitionError> {
+pub fn get_network_list(db: &dyn KvRead) -> Result<Vec<NetworkInfo>, DefinitionError> {
     let mut list = Vec::new();
     scan_prefix_panic(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
         if let Ok(info) = parse_network_info_variable(val) {
@@ -395,9 +395,9 @@ pub fn get_network_list(db: &dyn Db) -> Result<Vec<NetworkInfo>, DefinitionError
     Ok(list)
 }
 
-/// Returns the token pair of `zts` on `(network_class, chain_id)`, or `DbError::NotFound`.
+/// Returns the token pair of `zts` on `(network_class, chain_id)`, or `KvError::NotFound`.
 pub fn get_token_pair_variable(
-    db: &dyn Db,
+    db: &dyn KvRead,
     network_class: u32,
     chain_id: u32,
     zts: ZenonTokenStandard,
@@ -408,7 +408,7 @@ pub fn get_token_pair_variable(
         .into_iter()
         .flatten()
         .find(|p| p.token_standard == zts)
-        .ok_or(DefinitionError::Db(DbError::NotFound))
+        .ok_or(DefinitionError::Kv(KvError::NotFound))
 }
 
 // === ZtsFeesInfo ===
@@ -426,7 +426,7 @@ impl ZtsFeesInfo {
         key_with_prefix(FEE_TOKEN_PAIR_KEY_PREFIX[0], &[self.token_standard.bytes()])
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             FEE_TOKEN_PAIR_VARIABLE_NAME,
             abi_vals![self.accumulated_fee],
@@ -435,7 +435,7 @@ impl ZtsFeesInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&self.key())?;
         Ok(())
     }
@@ -455,11 +455,11 @@ fn parse_zts_fees_info_variable(key: &[u8], data: &[u8]) -> Result<ZtsFeesInfo, 
 }
 
 pub fn get_zts_fees_info_variable(
-    db: &dyn Db,
+    db: &dyn KvRead,
     token_standard: ZenonTokenStandard,
 ) -> Result<ZtsFeesInfo, DefinitionError> {
     let key = key_with_prefix(FEE_TOKEN_PAIR_KEY_PREFIX[0], &[token_standard.bytes()]);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     or_default_if_nonexistent(parse_zts_fees_info_variable(&key, &data), || ZtsFeesInfo {
         token_standard,
         accumulated_fee: I512::ZERO,
@@ -480,7 +480,7 @@ impl RequestPair {
         get_request_pair_key(self.id)
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             REQUEST_PAIR_VARIABLE_NAME,
             abi_vals![self.creation_momentum_height],
@@ -494,9 +494,9 @@ pub fn get_request_pair_key(id: Hash) -> Vec<u8> {
     key_with_prefix(REQUEST_PAIR_KEY_PREFIX[0], &[id.bytes()])
 }
 
-pub fn get_request_pair_by_id(db: &dyn Db, id: Hash) -> Result<RequestPair, DefinitionError> {
+pub fn get_request_pair_by_id(db: &dyn KvRead, id: Hash) -> Result<RequestPair, DefinitionError> {
     let key = get_request_pair_key(id);
-    let data = db.get(&key)?;
+    let data = get_or_empty(db, &key)?;
     let mut vals = decode_var_values(&ABI_BRIDGE, REQUEST_PAIR_VARIABLE_NAME, &data)?;
     let creation_momentum_height = abi_next!(vals);
     let id = Hash::from_bytes(key.get(1..).unwrap_or(&[]))?;
@@ -530,7 +530,7 @@ impl WrapTokenRequest {
         get_wrap_token_request_key(self.creation_momentum_height, self.id)
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             WRAP_REQUEST_VARIABLE_NAME,
             abi_vals![
@@ -599,19 +599,19 @@ pub fn parse_wrap_token_request(
 }
 
 pub fn get_wrap_token_request_by_id(
-    db: &dyn Db,
+    db: &dyn KvRead,
     id: Hash,
 ) -> Result<WrapTokenRequest, DefinitionError> {
     let pair = get_request_pair_by_id(db, id)?;
     let key = get_wrap_token_request_key(pair.creation_momentum_height, pair.id);
-    parse_wrap_token_request(&key, &db.get(&key)?)
+    parse_wrap_token_request(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn get_wrap_token_requests(db: &dyn Db) -> Result<Vec<WrapTokenRequest>, DefinitionError> {
+pub fn get_wrap_token_requests(db: &dyn KvRead) -> Result<Vec<WrapTokenRequest>, DefinitionError> {
     collect_strict(db, &WRAP_TOKEN_REQUEST_KEY_PREFIX, parse_wrap_token_request)
 }
 
-pub fn scan_wrap_token_requests<F>(db: &dyn Db, visit: F) -> Result<(), DefinitionError>
+pub fn scan_wrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
 {
@@ -624,7 +624,7 @@ where
 }
 
 fn scan_entries<C, F>(
-    db: &dyn Db,
+    db: &dyn KvRead,
     prefix: &[u8],
     check_key: C,
     mut visit: F,
@@ -667,7 +667,7 @@ impl UnwrapTokenRequest {
         get_unwrap_token_request_key(self.transaction_hash, self.log_index)
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             UNWRAP_REQUEST_VARIABLE_NAME,
             abi_vals![
@@ -687,7 +687,7 @@ impl UnwrapTokenRequest {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&self.key())?;
         Ok(())
     }
@@ -746,15 +746,17 @@ pub fn parse_unwrap_token_request(
 }
 
 pub fn get_unwrap_token_request_by_tx_hash_and_log(
-    db: &dyn Db,
+    db: &dyn KvRead,
     tx_hash: Hash,
     log_index: u32,
 ) -> Result<UnwrapTokenRequest, DefinitionError> {
     let key = get_unwrap_token_request_key(tx_hash, log_index);
-    parse_unwrap_token_request(&key, &db.get(&key)?)
+    parse_unwrap_token_request(&key, &get_or_empty(db, &key)?)
 }
 
-pub fn get_unwrap_token_requests(db: &dyn Db) -> Result<Vec<UnwrapTokenRequest>, DefinitionError> {
+pub fn get_unwrap_token_requests(
+    db: &dyn KvRead,
+) -> Result<Vec<UnwrapTokenRequest>, DefinitionError> {
     collect_strict(
         db,
         &UNWRAP_TOKEN_REQUEST_KEY_PREFIX,
@@ -762,7 +764,7 @@ pub fn get_unwrap_token_requests(db: &dyn Db) -> Result<Vec<UnwrapTokenRequest>,
     )
 }
 
-pub fn scan_unwrap_token_requests<F>(db: &dyn Db, visit: F) -> Result<(), DefinitionError>
+pub fn scan_unwrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
 {
@@ -802,7 +804,7 @@ impl OrchestratorInfo {
         ORCHESTRATOR_INFO_KEY_PREFIX.to_vec()
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_BRIDGE.pack_variable(
             ORCHESTRATOR_INFO_VARIABLE_NAME,
             abi_vals![
@@ -817,14 +819,16 @@ impl OrchestratorInfo {
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&self.key())?;
         Ok(())
     }
 }
 
-pub fn get_orchestrator_info_variable(db: &dyn Db) -> Result<OrchestratorInfo, DefinitionError> {
-    let data = db.get(&ORCHESTRATOR_INFO_KEY_PREFIX)?;
+pub fn get_orchestrator_info_variable(
+    db: &dyn KvRead,
+) -> Result<OrchestratorInfo, DefinitionError> {
+    let data = get_or_empty(db, &ORCHESTRATOR_INFO_KEY_PREFIX)?;
     or_default_if_nonexistent(
         decode_var_values(&ABI_BRIDGE, ORCHESTRATOR_INFO_VARIABLE_NAME, &data).and_then(
             |mut vals| {
