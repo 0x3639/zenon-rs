@@ -1,0 +1,200 @@
+[
+  {
+    "name": "exec_error_from_dwe_store_io_corrupt_fatal",
+    "file": "crates/zenon-vm/src/error.rs",
+    "find": "        if err.is_fatal_io_or_corrupt() {\n            Self::FatalStore(err)",
+    "replace": "        if false && err.is_fatal_io_or_corrupt() {\n            Self::FatalStore(err)",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "error::tests::exec_error_three_way_classification_contract"
+  },
+  {
+    "name": "exec_error_from_revert_def_vm_revert_not_panic",
+    "file": "crates/zenon-vm/src/error.rs",
+    "find": "            DefinitionError::Vm(vm_err) => Self::Revert(vm_err),",
+    "replace": "            DefinitionError::Vm(vm_err) => Self::VmRunPanic(vm_err.to_string()),",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "error::tests::exec_error_three_way_classification_contract"
+  },
+  {
+    "name": "vm_generate_embedded_receive_no_status2_on_fatal_or_panic",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => {\n                return Err(err.into());\n            }",
+    "replace": "            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => {\n                return self.rollback_embedded(from_block_hash, err.into());\n            }",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::generate_embedded_receive_propagates_fatal_store_and_vm_run_panic_without_status2"
+  },
+  {
+    "name": "supervisor_boundary1_verify_block_in_momentum",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when verifying block {header:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when verifying block {header:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::AutoReceiveHashMismatch))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary2_apply_momentum",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary3_generate_from_template",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating from template: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating from template: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary4_generate_auto_receive",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating autoreceive block {send_header:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating autoreceive block {send_header:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::AutoReceiveHashMismatch))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary5_generate_momentum",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary6_generate_genesis_momentum",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating genesis momentum {id:?}: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when generating genesis momentum {id:?}: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "supervisor_boundary7_apply_block_with_status",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying block: {msg}\"));\n                Err(VmExecError::vm_panic(msg))",
+    "replace": "                zerror!(target: targets::SUPERVISOR, &format!(\"vm panic when applying block: {msg}\"));\n                Err(VmExecError::from(crate::error::VmError::DataNonExistent))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert"
+  },
+  {
+    "name": "balance_sub_underflow_returns_vm_run_panic",
+    "file": "crates/zenon-vm/src/vm_context/balance.rs",
+    "find": "        return Err(ExecError::vm_panic(\"negative balance after sub\"));",
+    "replace": "        return Err(ExecError::revert(zenon_abi::constants::VmError::InsufficientBalance));",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm_context::balance::tests::sub_balance_underflow_returns_vm_run_panic"
+  },
+  {
+    "name": "calldata_check_pre_dp_normalization_repack_rejected",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                if sign_func.is_none() && outcome.calldata_normalized {\n                    run_pack_verify = true;\n                }",
+    "replace": "                if false && sign_func.is_none() && outcome.calldata_normalized {\n                    run_pack_verify = true;\n                }",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::apply_block_rejects_repacked_embedded_data"
+  },
+  {
+    "name": "verifier_pow_before_previous_error_precedence",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "        self.pow()?;\n        self.previous()?;",
+    "replace": "        self.previous()?;\n        self.pow()?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::pow_nil_chain_and_verdict_ordering_preserved"
+  },
+  {
+    "name": "verifier_preverified_flags_hash_check",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            .and_then(PreverifiedFlags::hash_result)",
+    "replace": "            .and_then(|_| Some(true))",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::preverified_flags_preserve_exact_account_block_error_precedence"
+  },
+  {
+    "name": "verifier_sequencer_confirmation_after_ma_rejected",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "            if confirmation_height == 0\n                || confirmation_height > self.block.momentum_acknowledged.height",
+    "replace": "            if confirmation_height == 0\n                && confirmation_height > self.block.momentum_acknowledged.height",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::sequencer_rejects_send_confirmed_after_ma"
+  },
+  {
+    "name": "verifier_momentum_dp_valid_price_enforced",
+    "file": "crates/zenon-vm/src/verifier/momentum.rs",
+    "find": "                    if !plasma.valid_price(&priced)\n                        && !bend_faults::is_fault_armed(bend_faults::PLASMA_DP_PRICE_SKIPPED)",
+    "replace": "                    if false && !plasma.valid_price(&priced)\n                        && !bend_faults::is_fault_armed(bend_faults::PLASMA_DP_PRICE_SKIPPED)",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::momentum::tests::dp_verdicts_classification"
+  },
+  {
+    "name": "vm_enough_funds_overspend_rejected",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "            return Err(VmError::InsufficientBalance.into());",
+    "replace": "            return Ok(());",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::overspend_and_zero_plasma_are_rejected"
+  },
+  {
+    "name": "stake_u768_reward_precision",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_b/stake.rs",
+    "find": "        let num: U768 = total_amount.widening_mul_into::<8, 12>(weighted);",
+    "replace": "        let num: U768 = total_amount.wrapping_mul(zenon_common::math::U256::from_limbs([weighted.0[0], weighted.0[1], weighted.0[2], weighted.0[3]])).widen::<12>();",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_b::stake::tests::stake_u512_weighted_amount_and_u768_reward_precision"
+  },
+  {
+    "name": "liquidity_u768_mul_div_precision",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/liquidity.rs",
+    "find": "    let (q, _) = prod.div_rem(denom.widen::<12>());",
+    "replace": "    let (q_raw, _) = prod.div_rem(denom.widen::<12>());\n    let q = q_raw.checked_sub(U768::ONE).unwrap_or(U768::ZERO);",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::liquidity::tests::test_compute_liquidity_stake_rewards_valid_tuples_pay_out"
+  },
+  {
+    "name": "abi_fallible_kv_io_corrupt_propagation",
+    "file": "crates/zenon-abi/src/definition/macros.rs",
+    "find": "    Ok(db.get(key)?.unwrap_or_default())",
+    "replace": "    Ok(db.get(key).unwrap_or(None).unwrap_or_default())",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "definition::tests::test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors"
+  },
+  {
+    "name": "bridge_unsupported_network_class_reverts_status2",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "        _ => Err(ExecError::revert_msg(\"network type not supported\")),",
+    "replace": "        _ => Err(ExecError::vm_panic(\"network type not supported\")),",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::generate_embedded_receive_bridge_unsupported_network_class_reverts_status2"
+  },
+  {
+    "name": "vm_rollback_embedded_resets_partial_storage_writes",
+    "file": "crates/zenon-vm/src/vm.rs",
+    "find": "        self.context.reset();\n        // Credit back the incoming tokens (rolled back by `reset()`) so they can be refunded.",
+    "replace": "        // Mutated: skip `self.context.reset()` to verify post-write revert test catches leaked storage writes.\n        // Credit back the incoming tokens (rolled back by `reset()`) so they can be refunded.",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "vm::tests::generate_embedded_receive_post_write_revert_resets_overlay"
+  }
+]

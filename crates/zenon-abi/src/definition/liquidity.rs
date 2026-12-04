@@ -16,7 +16,7 @@ use crate::constants::INITIAL_BRIDGE_ADMINISTRATOR;
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix, scan_prefix_panic,
+    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix, scan_prefix,
     unmarshal_prefixed_addr_hash,
 };
 use super::serde_helpers::bigint_string;
@@ -56,8 +56,9 @@ pub const LIQUIDITY_INFO_VARIABLE_NAME: &str = "liquidityInfo";
 pub const TOKEN_TUPLE_VARIABLE_NAME: &str = "tokenTuple";
 pub const LIQUIDITY_STAKE_ENTRY_VARIABLE_NAME: &str = "liquidityStakeEntry";
 
-pub static ABI_LIQUIDITY: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_LIQUIDITY));
+pub static ABI_LIQUIDITY: LazyLock<AbiContract> = LazyLock::new(|| {
+    AbiContract::from_json(JSON_LIQUIDITY).expect("valid static embedded ABI JSON")
+});
 
 pub const LIQUIDITY_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const LIQUIDITY_STAKE_ENTRY_KEY_PREFIX: [u8; 1] = [2];
@@ -354,14 +355,17 @@ pub fn get_liquidity_stake_list_by_address(
     Ok((list, total, weighted))
 }
 
-pub fn get_all_liquidity_stake_entries(db: &dyn KvRead) -> Vec<LiquidityStakeEntry> {
+pub fn get_all_liquidity_stake_entries(
+    db: &dyn KvRead,
+) -> Result<Vec<LiquidityStakeEntry>, DefinitionError> {
     let mut list = Vec::new();
-    scan_prefix_panic(db, &LIQUIDITY_STAKE_ENTRY_KEY_PREFIX, |key, val| {
+    scan_prefix(db, &LIQUIDITY_STAKE_ENTRY_KEY_PREFIX, |key, val| {
         if let Ok(entry) = parse_liquidity_stake_entry(key, val) {
             list.push(entry);
         }
-    });
-    list
+        Ok(())
+    })?;
+    Ok(list)
 }
 
 pub fn cmp_liquidity_stake_by_expiration_time(

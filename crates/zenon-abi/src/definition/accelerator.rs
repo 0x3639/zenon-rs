@@ -5,7 +5,6 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
 use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash};
@@ -14,7 +13,7 @@ use crate::abi::{AbiContract, GoString};
 use crate::constants::VmError;
 
 use super::error::DefinitionError;
-use super::macros::{key_with_prefix, scan_prefix_panic};
+use super::macros::{collect_skip_nonexistent, decode_var_values, get_or_empty, key_with_prefix};
 use super::serde_helpers::{bigint_number, bigint_string};
 
 pub const VOTING_STATUS: u8 = 0;
@@ -45,8 +44,9 @@ pub const PHASE_VARIABLE_NAME: &str = "phase";
 pub const PROJECT_KEY_PREFIX: u8 = 12;
 pub const PHASE_KEY_PREFIX: u8 = 13;
 
-pub static ABI_ACCELERATOR: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_ACCELERATOR));
+pub static ABI_ACCELERATOR: LazyLock<AbiContract> = LazyLock::new(|| {
+    AbiContract::from_json(JSON_ACCELERATOR).expect("valid static embedded ABI JSON")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceleratorParam {
@@ -163,12 +163,14 @@ impl Project {
         )
     }
 
-    pub fn save(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 
     pub fn get_current_phase(&self, db: &dyn KvRead) -> Result<Phase, DefinitionError> {
@@ -180,23 +182,21 @@ impl Project {
     }
 }
 
-fn parse_project(data: &[u8]) -> Project {
-    let mut vals = ABI_ACCELERATOR
-        .unpack_variable_panic(PROJECT_VARIABLE_NAME, data)
-        .into_iter();
-    Project {
-        id: abi_next_panic!(vals),
-        owner: abi_next_panic!(vals),
-        name: abi_next_panic!(vals),
-        description: abi_next_panic!(vals),
-        url: abi_next_panic!(vals),
-        znn_funds_needed: abi_next_panic!(vals),
-        qsr_funds_needed: abi_next_panic!(vals),
-        creation_timestamp: abi_next_panic!(vals),
-        last_update_timestamp: abi_next_panic!(vals),
-        status: abi_next_panic!(vals),
-        phase_ids: abi_next_panic!(vals),
-    }
+fn parse_project(data: &[u8]) -> Result<Project, DefinitionError> {
+    let mut vals = decode_var_values(&ABI_ACCELERATOR, PROJECT_VARIABLE_NAME, data)?;
+    Ok(Project {
+        id: abi_next!(vals),
+        owner: abi_next!(vals),
+        name: abi_next!(vals),
+        description: abi_next!(vals),
+        url: abi_next!(vals),
+        znn_funds_needed: abi_next!(vals),
+        qsr_funds_needed: abi_next!(vals),
+        creation_timestamp: abi_next!(vals),
+        last_update_timestamp: abi_next!(vals),
+        status: abi_next!(vals),
+        phase_ids: abi_next!(vals),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,59 +246,43 @@ impl Phase {
         )
     }
 
-    pub fn save(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 }
 
-fn parse_phase(data: &[u8]) -> Phase {
-    let mut vals = ABI_ACCELERATOR
-        .unpack_variable_panic(PHASE_VARIABLE_NAME, data)
-        .into_iter();
-    Phase {
-        id: abi_next_panic!(vals),
-        project_id: abi_next_panic!(vals),
-        name: abi_next_panic!(vals),
-        description: abi_next_panic!(vals),
-        url: abi_next_panic!(vals),
-        znn_funds_needed: abi_next_panic!(vals),
-        qsr_funds_needed: abi_next_panic!(vals),
-        creation_timestamp: abi_next_panic!(vals),
-        accepted_timestamp: abi_next_panic!(vals),
-        status: abi_next_panic!(vals),
-    }
+fn parse_phase(data: &[u8]) -> Result<Phase, DefinitionError> {
+    let mut vals = decode_var_values(&ABI_ACCELERATOR, PHASE_VARIABLE_NAME, data)?;
+    Ok(Phase {
+        id: abi_next!(vals),
+        project_id: abi_next!(vals),
+        name: abi_next!(vals),
+        description: abi_next!(vals),
+        url: abi_next!(vals),
+        znn_funds_needed: abi_next!(vals),
+        qsr_funds_needed: abi_next!(vals),
+        creation_timestamp: abi_next!(vals),
+        accepted_timestamp: abi_next!(vals),
+        status: abi_next!(vals),
+    })
 }
 
 pub fn get_project_list(db: &dyn KvRead) -> Result<Vec<Project>, DefinitionError> {
-    let mut list = Vec::new();
-    scan_prefix_panic(db, &[PROJECT_KEY_PREFIX], |_, data| {
-        if !data.is_empty() {
-            list.push(parse_project(data));
-        }
-    });
-    Ok(list)
+    collect_skip_nonexistent(db, &[PROJECT_KEY_PREFIX], |_, data| parse_project(data))
 }
 
 pub fn get_project_entry(db: &dyn KvRead, id: Hash) -> Result<Project, DefinitionError> {
-    let data = deal_with_err(db.get(&key_with_prefix(PROJECT_KEY_PREFIX, &[id.bytes()])))
-        .unwrap_or_default();
-    if data.is_empty() {
-        Err(VmError::DataNonExistent.into())
-    } else {
-        Ok(parse_project(&data))
-    }
+    let data = get_or_empty(db, &key_with_prefix(PROJECT_KEY_PREFIX, &[id.bytes()]))?;
+    parse_project(&data)
 }
 
 pub fn get_phase_entry(db: &dyn KvRead, id: Hash) -> Result<Phase, DefinitionError> {
-    let data = deal_with_err(db.get(&key_with_prefix(PHASE_KEY_PREFIX, &[id.bytes()])))
-        .unwrap_or_default();
-    if data.is_empty() {
-        Err(VmError::DataNonExistent.into())
-    } else {
-        Ok(parse_phase(&data))
-    }
+    let data = get_or_empty(db, &key_with_prefix(PHASE_KEY_PREFIX, &[id.bytes()]))?;
+    parse_phase(&data)
 }

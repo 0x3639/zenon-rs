@@ -751,7 +751,7 @@ mod tests {
         }
         {
             let mut spork_storage = parent.account_storage_mut(SPORK_CONTRACT);
-            enforced_spork(gate, 100).save(&mut spork_storage);
+            enforced_spork(gate, 100).save(&mut spork_storage).unwrap();
         }
 
         let mut req = AcknowledgementRequirement::new(

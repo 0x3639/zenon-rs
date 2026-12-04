@@ -349,18 +349,6 @@ where
     }
 }
 
-/// Panics if `result` is `Err` (logging the panic stack via [`recover_stack`]), mirroring
-/// Go's `common.DealWithErr`.
-///
-/// Retained strictly through Phase 3; retired in Phase 4 under `docs/DEAL_WITH_ERR_LEDGER.md`.
-#[track_caller]
-pub fn deal_with_err<T, E: fmt::Debug>(result: Result<T, E>) -> T {
-    recover_stack(|| match result {
-        Ok(v) => v,
-        Err(e) => panic!("fatal error: {e:?}"),
-    })
-}
-
 /// Strips leading and trailing `'\n'` characters, matching Go's `trimEol`.
 pub fn trim_eol(mut s: &str) -> &str {
     while let Some(rest) = s.strip_prefix('\n') {

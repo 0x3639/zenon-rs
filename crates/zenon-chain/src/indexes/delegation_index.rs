@@ -296,21 +296,6 @@ impl DelegationIndex {
         self.state.write().epoch_delegations.get(&epoch).cloned()
     }
 
-    pub fn cache_epoch_delegations(&self, epoch: u64, details: Arc<[PillarDelegationDetail]>) {
-        self.state.write().epoch_delegations.put(epoch, details);
-    }
-
-    #[must_use]
-    pub fn compute_and_cache_frontier_epoch_delegations(
-        &self,
-        epoch: u64,
-    ) -> Arc<[PillarDelegationDetail]> {
-        let mut guard = self.state.write();
-        let details: Arc<[PillarDelegationDetail]> = guard.compute_pillar_delegations().into();
-        guard.epoch_delegations.put(epoch, Arc::clone(&details));
-        details
-    }
-
     /// Returns cached epoch delegations or invokes `compute` outside the `L6` lock, caching only
     /// if no reorg intervened during `compute`.
     pub fn get_or_compute_epoch_delegations<F>(

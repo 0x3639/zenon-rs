@@ -32,7 +32,7 @@ pub const CANCEL_STAKE_METHOD_NAME: &str = "Cancel";
 pub const STAKE_INFO_VARIABLE_NAME: &str = "stakeInfo";
 
 pub static ABI_STAKE: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_STAKE));
+    LazyLock::new(|| AbiContract::from_json(JSON_STAKE).expect("valid static embedded ABI JSON"));
 
 pub const STAKE_INFO_PREFIX: [u8; 1] = [1];
 

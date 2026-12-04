@@ -223,7 +223,7 @@ impl<'a> CacheView<'a> {
         }
         let prefix = spork_info_key_prefix_arr(implemented.spork_id);
         let data = find_value_in_state_view(self.view, &prefix, height)?;
-        Ok(eval_cached_spork_active(height, implemented, &data))
+        eval_cached_spork_active(height, implemented, &data)
     }
 
     /// Extracts and prunes the sorted `TableId::ChainCache` [`Patch`] for `detailed` + `nom_patch`.

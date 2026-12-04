@@ -10,37 +10,64 @@
 
 use std::collections::{HashMap, HashSet};
 
-use num_bigint::{BigInt, Sign};
-use num_integer::Integer;
-use num_traits::Zero;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
     liquidity_reward_for_epoch, PlasmaTable, VmError, LIQUIDITY_QSR_TOTAL_PERCENTAGES,
     LIQUIDITY_STAKE_WEIGHTS, LIQUIDITY_ZNN_TOTAL_PERCENTAGES,
 };
 use zenon_abi::definition::{
-    self, BurnParam, DefinitionError, FundParam, LiquidityStakeEntry, RewardDeposit,
-    SetAdditionalRewardParam, TokenTuple, TokenTuplesParam, ABI_COMMON, ABI_LIQUIDITY, ABI_TOKEN,
-    BURN_METHOD_NAME, DONATE_METHOD_NAME, MINT_METHOD_NAME, SET_ADDITIONAL_REWARD_METHOD_NAME,
+    self, BurnParam, FundParam, LiquidityStakeEntry, RewardDeposit, SetAdditionalRewardParam,
+    TokenTuple, TokenTuplesParam, ABI_COMMON, ABI_LIQUIDITY, ABI_TOKEN, BURN_METHOD_NAME,
+    DONATE_METHOD_NAME, MINT_METHOD_NAME, SET_ADDITIONAL_REWARD_METHOD_NAME,
 };
 use zenon_common::crypto;
-use zenon_common::errors::deal_with_err;
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512, U256, U512, U768};
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_common::types::{
-    Address, ZenonTokenStandard, ACCELERATOR_CONTRACT, LIQUIDITY_CONTRACT, QSR_TOKEN_STANDARD,
-    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
+    Address, Hash, ZenonTokenStandard, ACCELERATOR_CONTRACT, LIQUIDITY_CONTRACT,
+    QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
+use zenon_common::{zdebug, zerror};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
 use crate::embedded::implementation::common::{
     add_reward, check_and_perform_update, check_and_perform_update_epoch,
     check_nominated_guardians, check_security_initialized, time_challenge,
 };
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
+
+#[inline]
+fn i512_to_u256(val: I512, label: &str) -> ExecResult<U256> {
+    if val.is_negative() {
+        return Err(ExecError::vm_panic(format!("{label}: negative value")));
+    }
+    val.abs()
+        .try_narrow::<4>()
+        .ok_or_else(|| ExecError::vm_panic(format!("{label}: exceeds U256")))
+}
+
+/// Computes `floor((reward * weight) / denom)` in full 768-bit unsigned arithmetic
+/// (`docs/NUMERIC_BOUNDS.md` rows #126–#129), avoiding overflow even for adversarial `> U512`
+/// intermediate products (`reward <= 2^289`, `weight <= 2^273` -> `<= 562` bits).
+#[inline]
+fn mul_div_u768_full(reward: U512, weight: U512, denom: U512) -> ExecResult<U512> {
+    if denom.is_zero() {
+        return Err(ExecError::vm_panic(
+            "liquidity reward division by zero total_cumulated",
+        ));
+    }
+    let prod: U768 = reward
+        .widen::<12>()
+        .checked_mul(weight.widen::<12>())
+        .ok_or_else(|| ExecError::vm_panic("liquidity reward U768 product overflow"))?;
+    let (q, _) = prod.div_rem(denom.widen::<12>());
+    q.try_narrow::<8>()
+        .ok_or_else(|| ExecError::vm_panic("liquidity reward quotient exceeds U512"))
+}
 
 /// Original `Update` embedded method for the Liquidity contract prior to
 /// `BridgeAndLiquiditySpork` (`implementation.UpdateEmbeddedLiquidityMethod`).
@@ -50,131 +77,109 @@ pub struct UpdateEmbeddedLiquidityMethod {
 }
 
 impl EmbeddedMethod for UpdateEmbeddedLiquidityMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_LIQUIDITY
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                address = %send_block.address,
-                reason = %err,
-                "invalid update - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - syntactic validation failed: contract=liquidity address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        if let Err(err) = check_and_perform_update(context) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                address = %send_block.address,
-                reason = %err,
-                "invalid update - cannot perform update"
-            );
+        if let Err(err) = check_and_perform_update(ctx) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - cannot perform update: contract=liquidity address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        update_liquidity_rewards(context)
+        update_liquidity_rewards(ctx)
     }
 }
 
-fn compute_liquidity_rewards_for_epoch(epoch: u64) -> Vec<AccountBlock> {
+fn compute_liquidity_rewards_for_epoch(epoch: u64) -> ExecResult<Vec<AccountBlock>> {
     let (total_znn_amount, total_qsr_amount) = liquidity_reward_for_epoch(epoch);
-    tracing::debug!(
-        target: targets::EMBEDDED,
-        contract = "liquidity",
-        epoch,
-        znn_amount = %total_znn_amount,
-        qsr_amount = %total_qsr_amount,
-        "updating liquidity reward"
-    );
+    zdebug!(target: targets::EMBEDDED, &format!("updating liquidity reward: contract=liquidity epoch={} znn_amount={} qsr_amount={}", epoch, total_znn_amount, total_qsr_amount));
 
     // Exact Go parity (`liquidity.go:84-105`): TokenStandard left zero, Amount = 0.
-    vec![
+    Ok(vec![
         AccountBlock {
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::ZERO,
-            data: ABI_TOKEN.pack_method_panic(
-                MINT_METHOD_NAME,
-                &[
-                    ZNN_TOKEN_STANDARD.into(),
-                    AbiValue::from(&total_znn_amount),
-                    LIQUIDITY_CONTRACT.into(),
-                ],
-            ),
+            amount: WireInt::ZERO,
+            data: ABI_TOKEN
+                .pack_method(
+                    MINT_METHOD_NAME,
+                    &[
+                        ZNN_TOKEN_STANDARD.into(),
+                        AbiValue::from(total_znn_amount),
+                        LIQUIDITY_CONTRACT.into(),
+                    ],
+                )
+                .map_err(ExecError::from_dwe_abi)?,
             ..Default::default()
         },
         AccountBlock {
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::ZERO,
-            data: ABI_TOKEN.pack_method_panic(
-                MINT_METHOD_NAME,
-                &[
-                    QSR_TOKEN_STANDARD.into(),
-                    AbiValue::from(&total_qsr_amount),
-                    LIQUIDITY_CONTRACT.into(),
-                ],
-            ),
+            amount: WireInt::ZERO,
+            data: ABI_TOKEN
+                .pack_method(
+                    MINT_METHOD_NAME,
+                    &[
+                        QSR_TOKEN_STANDARD.into(),
+                        AbiValue::from(total_qsr_amount),
+                        LIQUIDITY_CONTRACT.into(),
+                    ],
+                )
+                .map_err(ExecError::from_dwe_abi)?,
             ..Default::default()
         },
-    ]
+    ])
 }
 
-fn update_liquidity_rewards(context: &dyn AccountVmContext) -> VmResult<Vec<AccountBlock>> {
-    let mut last_epoch = definition::get_last_epoch_update(&*context.storage())?;
+fn update_liquidity_rewards(ctx: &mut EmbeddedVmCtx<'_>) -> ExecResult<Vec<AccountBlock>> {
+    let mut last_epoch =
+        definition::get_last_epoch_update(&ctx.storage()).map_err(ExecError::from_dwe_def)?;
     let mut result = Vec::new();
-    let max_epochs = context.params().max_epochs_per_update;
+    let max_epochs = ctx.params().max_epochs_per_update;
 
     loop {
         // Exact Go parity (`liquidity.go:117`): advance epoch BEFORE checking len(result) cap.
-        let epoch_res = check_and_perform_update_epoch(context, &mut last_epoch);
+        let epoch_res = check_and_perform_update_epoch(ctx, &mut last_epoch);
         let is_too_recent =
             matches!(&epoch_res, Err(e) if e.is_vm_error(VmError::EpochUpdateTooRecent));
         if is_too_recent || result.len() >= max_epochs {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                epoch = last_epoch.last_epoch.saturating_add(1),
-                "invalid update - rewards not due yet"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - rewards not due yet: contract=liquidity epoch={}", last_epoch.last_epoch.saturating_add(1)));
             return Ok(result);
         }
         if let Err(err) = epoch_res {
-            tracing::error!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                reason = %err,
-                "unknown panic"
-            );
+            zerror!(target: targets::EMBEDDED, &format!("unknown panic: contract=liquidity reason={}", err));
             return Err(err);
         }
 
-        let blocks = compute_liquidity_rewards_for_epoch(last_epoch.last_epoch as u64);
+        let blocks = compute_liquidity_rewards_for_epoch(last_epoch.last_epoch as u64)?;
         result.extend(blocks);
     }
 }
@@ -187,11 +192,11 @@ pub struct FundMethod {
 
 impl FundMethod {
     /// Returns a zero fee (kept for Go API parity).
-    pub fn fee(&self) -> VmResult<BigInt> {
-        Ok(BigInt::ZERO)
+    pub fn fee(&self) -> ExecResult<U256> {
+        Ok(U256::ZERO)
     }
 
-    fn unpack(&self, data: &[u8]) -> VmResult<FundParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<FundParam> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -200,62 +205,70 @@ impl FundMethod {
             znn_reward: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             qsr_reward: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
         })
     }
 }
 
 impl EmbeddedMethod for FundMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if params.spork_address != Some(block.address) {
             return Err(VmError::PermissionDenied.into());
         }
         let param = self.unpack(&block.data)?;
-        block.data = ABI_LIQUIDITY.pack_method(
-            self.method_name,
-            &[
-                AbiValue::from(&param.znn_reward),
-                AbiValue::from(&param.qsr_reward),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(
+                self.method_name,
+                &[
+                    AbiValue::from(param.znn_reward),
+                    AbiValue::from(param.qsr_reward),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        let param = deal_with_err(self.unpack(&send_block.data));
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
         let mut blocks = Vec::new();
-        if context.is_accelerator_spork_enforced() {
-            let znn_balance = context.get_balance(ZNN_TOKEN_STANDARD)?;
-            let qsr_balance = context.get_balance(QSR_TOKEN_STANDARD)?;
+        if ctx.is_accelerator_spork_enforced()? {
+            let znn_balance = I512::from_uint(ctx.get_balance(ZNN_TOKEN_STANDARD)?.widen::<8>());
+            let qsr_balance = I512::from_uint(ctx.get_balance(QSR_TOKEN_STANDARD)?.widen::<8>());
 
             if znn_balance >= param.znn_reward && qsr_balance >= param.qsr_reward {
-                let donate_data = ABI_COMMON.pack_method_panic(DONATE_METHOD_NAME, &[]);
+                let donate_data = ABI_COMMON
+                    .pack_method(DONATE_METHOD_NAME, &[])
+                    .map_err(ExecError::from_dwe_abi)?;
+                let znn_u256 = i512_to_u256(param.znn_reward, "liquidity fund znn_reward")?;
+                let qsr_u256 = i512_to_u256(param.qsr_reward, "liquidity fund qsr_reward")?;
                 blocks.push(AccountBlock {
                     address: LIQUIDITY_CONTRACT,
                     to_address: ACCELERATOR_CONTRACT,
                     data: donate_data.clone(),
                     token_standard: ZNN_TOKEN_STANDARD,
-                    amount: param.znn_reward.clone(),
+                    amount: WireInt::from_u256(znn_u256),
                     ..Default::default()
                 });
                 blocks.push(AccountBlock {
@@ -263,21 +276,14 @@ impl EmbeddedMethod for FundMethod {
                     to_address: ACCELERATOR_CONTRACT,
                     data: donate_data,
                     token_standard: QSR_TOKEN_STANDARD,
-                    amount: param.qsr_reward.clone(),
+                    amount: WireInt::from_u256(qsr_u256),
                     ..Default::default()
                 });
-                tracing::debug!(
-                    target: targets::EMBEDDED,
-                    contract = "liquidity",
-                    znn_amount = %param.znn_reward,
-                    qsr_amount = %param.qsr_reward,
-                    "donate reward to accelerator"
-                );
+                zdebug!(target: targets::EMBEDDED, &format!("donate reward to accelerator: contract=liquidity znn_amount={} qsr_amount={}", param.znn_reward, param.qsr_reward));
             } else {
-                tracing::debug!(
+                zdebug!(
                     target: targets::EMBEDDED,
-                    contract = "liquidity",
-                    "invalid send reward - not enough funds"
+                    "invalid send reward - not enough funds: contract=liquidity",
                 );
                 return Err(VmError::InvalidTokenOrAmount.into());
             }
@@ -294,11 +300,11 @@ pub struct BurnZnnMethod {
 
 impl BurnZnnMethod {
     /// Returns a zero fee (kept for Go API parity).
-    pub fn fee(&self) -> VmResult<BigInt> {
-        Ok(BigInt::ZERO)
+    pub fn fee(&self) -> ExecResult<U256> {
+        Ok(U256::ZERO)
     }
 
-    fn unpack(&self, data: &[u8]) -> VmResult<BurnParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<BurnParam> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -307,62 +313,62 @@ impl BurnZnnMethod {
             burn_amount: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
         })
     }
 }
 
 impl EmbeddedMethod for BurnZnnMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if params.spork_address != Some(block.address) {
             return Err(VmError::PermissionDenied.into());
         }
         let param = self.unpack(&block.data)?;
-        block.data =
-            ABI_LIQUIDITY.pack_method(self.method_name, &[AbiValue::from(&param.burn_amount)])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[AbiValue::from(param.burn_amount)])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        let param = deal_with_err(self.unpack(&send_block.data));
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
         let mut blocks = Vec::new();
-        if context.is_accelerator_spork_enforced() {
-            let znn_balance = context.get_balance(ZNN_TOKEN_STANDARD)?;
+        if ctx.is_accelerator_spork_enforced()? {
+            let znn_balance = I512::from_uint(ctx.get_balance(ZNN_TOKEN_STANDARD)?.widen::<8>());
             if znn_balance >= param.burn_amount {
+                let burn_u256 = i512_to_u256(param.burn_amount, "liquidity burn_amount")?;
                 blocks.push(AccountBlock {
                     address: LIQUIDITY_CONTRACT,
                     to_address: TOKEN_CONTRACT,
-                    data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
+                    data: ABI_TOKEN
+                        .pack_method(BURN_METHOD_NAME, &[])
+                        .map_err(ExecError::from_dwe_abi)?,
                     token_standard: ZNN_TOKEN_STANDARD,
-                    amount: param.burn_amount.clone(),
+                    amount: WireInt::from_u256(burn_u256),
                     ..Default::default()
                 });
-                tracing::debug!(
-                    target: targets::EMBEDDED,
-                    contract = "liquidity",
-                    znn_amount = %param.burn_amount,
-                    "burn ZNN"
-                );
+                zdebug!(target: targets::EMBEDDED, &format!("burn ZNN: contract=liquidity znn_amount={}", param.burn_amount));
             } else {
-                tracing::debug!(
+                zdebug!(
                     target: targets::EMBEDDED,
-                    contract = "liquidity",
-                    "invalid burn ZNN - not enough funds"
+                    "invalid burn ZNN - not enough funds: contract=liquidity",
                 );
                 return Err(VmError::InvalidTokenOrAmount.into());
             }
@@ -376,7 +382,7 @@ impl EmbeddedMethod for BurnZnnMethod {
 ///
 /// Rejects any per-token percentage above its basis-point denominator and sums in `u64` so
 /// oversized `u32` values cannot wrap to `10_000`.
-pub fn check_token_tuple_percentages(param: &TokenTuplesParam) -> VmResult<()> {
+pub fn check_token_tuple_percentages(param: &TokenTuplesParam) -> ExecResult<()> {
     if param.znn_percentages.is_empty() {
         return Ok(());
     }
@@ -409,7 +415,7 @@ pub struct SetTokenTupleMethod {
 }
 
 impl SetTokenTupleMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<TokenTuplesParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<TokenTuplesParam> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -440,17 +446,17 @@ impl SetTokenTupleMethod {
 }
 
 impl EmbeddedMethod for SetTokenTupleMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
@@ -472,8 +478,9 @@ impl EmbeddedMethod for SetTokenTupleMethod {
             for index in 0..length {
                 let zts_str = param.token_standards[index]
                     .as_str()
-                    .map_err(|_| VmExecError::Other("invalid zts utf-8".into()))?;
-                let zts = ZenonTokenStandard::parse(zts_str)?;
+                    .map_err(|_| VmError::ForbiddenParam)?;
+                let zts = ZenonTokenStandard::parse(zts_str)
+                    .map_err(|err| ExecError::revert_msg(err.to_string()))?;
                 if zts == ZenonTokenStandard::ZERO {
                     return Err(VmError::ForbiddenParam.into());
                 }
@@ -491,44 +498,46 @@ impl EmbeddedMethod for SetTokenTupleMethod {
             }
         }
 
-        block.data = ABI_LIQUIDITY.pack_method(
-            self.method_name,
-            &[
-                param.token_standards.as_slice().into(),
-                param.znn_percentages.as_slice().into(),
-                param.qsr_percentages.as_slice().into(),
-                param.min_amounts.as_slice().into(),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(
+                self.method_name,
+                &[
+                    param.token_standards.as_slice().into(),
+                    param.znn_percentages.as_slice().into(),
+                    param.qsr_percentages.as_slice().into(),
+                    param.min_amounts.as_slice().into(),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let param = self.unpack(&block.data)?;
         check_token_tuple_percentages(&param)
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        if context.is_dynamic_plasma_spork_enforced() {
+        if ctx.is_dynamic_plasma_spork_enforced()? {
             check_token_tuple_percentages(&param)?;
         }
 
-        check_security_initialized(context)?;
+        check_security_initialized(ctx)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
@@ -538,13 +547,15 @@ impl EmbeddedMethod for SetTokenTupleMethod {
                 token_standard: param.token_standards[i].clone(),
                 znn_percentage: param.znn_percentages[i],
                 qsr_percentage: param.qsr_percentages[i],
-                min_amount: param.min_amounts[i].clone(),
+                min_amount: param.min_amounts[i],
             })
             .collect();
-        let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
+        let liquidity_info_variable =
+            definition::encode_liquidity_info(&liquidity_info).map_err(ExecError::from_dwe_def)?;
 
         let security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            definition::get_security_info_variable_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
 
         let tuple_slices: Vec<&[u8]> = liquidity_info_variable
             .token_tuples
@@ -554,7 +565,7 @@ impl EmbeddedMethod for SetTokenTupleMethod {
         let params_hash = crypto::hash(&tuple_slices);
 
         let tc = time_challenge(
-            context,
+            ctx,
             self.method_name,
             &params_hash,
             security_info.soft_delay,
@@ -563,7 +574,9 @@ impl EmbeddedMethod for SetTokenTupleMethod {
             return Ok(Vec::new());
         }
 
-        deal_with_err(liquidity_info_variable.save(&*storage));
+        liquidity_info_variable
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -574,17 +587,24 @@ pub struct LiquidityStakeMethod {
     pub method_name: &'static str,
 }
 
+/// Computes `LIQUIDITY_STAKE_WEIGHTS[period] * amount` in full `U512` (up to 259 bits),
+/// preserving Go's `abi.U256(n)` mod-`2^256` masking exclusively inside `abi::pack`
+/// (`docs/NUMERIC_BOUNDS.md` §1).
 fn get_weighted_liquidity_stake_amount(
-    amount: &BigInt,
+    amount: U256,
     staking_time: i64,
     stake_time_unit_sec: i64,
-) -> BigInt {
+) -> ExecResult<I512> {
     let period = (staking_time / stake_time_unit_sec) as usize;
-    BigInt::from(LIQUIDITY_STAKE_WEIGHTS[period]) * amount
+    let factor = U512::from_u64(LIQUIDITY_STAKE_WEIGHTS[period] as u64);
+    let weighted = factor
+        .checked_mul(amount.widen::<8>())
+        .ok_or_else(|| ExecError::vm_panic("weighted liquidity stake amount overflow"))?;
+    Ok(I512::from_uint(weighted))
 }
 
 impl LiquidityStakeMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<i64> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<i64> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -599,15 +619,15 @@ impl LiquidityStakeMethod {
 }
 
 impl EmbeddedMethod for LiquidityStakeMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let stake_time = self.unpack(&block.data)?;
         if stake_time < params.stake_time_min_sec
             || stake_time > params.stake_time_max_sec
@@ -622,33 +642,42 @@ impl EmbeddedMethod for LiquidityStakeMethod {
             return Err(VmError::InvalidStakingPeriod.into());
         }
 
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[stake_time.into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[stake_time.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        let stake_time = deal_with_err(self.unpack(&send_block.data));
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        let stake_time = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let momentum_unix = system_time_to_unix_secs(momentum.timestamp_time());
 
-        let storage = context.storage();
-        let liquidity_info = deal_with_err(definition::get_liquidity_info_with_params(
-            &*storage,
-            context.params(),
-        ));
+        let liquidity_info =
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_dwe_def)?;
+
+        let sent_amount_u256 = send_block
+            .amount
+            .as_u256()
+            .ok_or_else(|| ExecError::vm_panic("liquidity stake amount exceeds U256"))?;
+        let sent_amount_i512 = I512::from_uint(sent_amount_u256.widen::<8>());
 
         let sent_zts_str = send_block.token_standard.to_string();
         let mut found = false;
         for token_tuple in &liquidity_info.token_tuples {
             if token_tuple.token_standard == sent_zts_str {
-                if send_block.amount < token_tuple.min_amount {
+                if sent_amount_i512 < token_tuple.min_amount {
                     return Err(VmError::InvalidTokenOrAmount.into());
                 }
                 found = true;
@@ -660,13 +689,13 @@ impl EmbeddedMethod for LiquidityStakeMethod {
         }
 
         let stake_entry = LiquidityStakeEntry {
-            amount: send_block.amount.clone(),
+            amount: sent_amount_i512,
             token_standard: send_block.token_standard,
             weighted_amount: get_weighted_liquidity_stake_amount(
-                &send_block.amount,
+                sent_amount_u256,
                 stake_time,
-                context.params().stake_time_unit_sec,
-            ),
+                ctx.params().stake_time_unit_sec,
+            )?,
             start_time: momentum_unix,
             revoke_time: 0,
             expiration_time: momentum_unix.saturating_add(stake_time),
@@ -674,17 +703,10 @@ impl EmbeddedMethod for LiquidityStakeMethod {
             id: send_block.hash,
         };
 
-        deal_with_err(stake_entry.save(&*storage));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "stake",
-            id = %stake_entry.id,
-            owner = %stake_entry.stake_address,
-            amount = %stake_entry.amount,
-            weighted_amount = %stake_entry.weighted_amount,
-            duration_in_days = stake_time / 24 / 60 / 60,
-            "created liquidity stake entry"
-        );
+        stake_entry
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        zdebug!(target: targets::EMBEDDED, &format!("created liquidity stake entry: contract=stake id={} owner={} amount={} weighted_amount={} duration_in_days={}", stake_entry.id, stake_entry.stake_address, stake_entry.amount, stake_entry.weighted_amount, stake_time / 24 / 60 / 60));
         Ok(Vec::new())
     }
 }
@@ -696,7 +718,7 @@ pub struct CancelLiquidityStakeMethod {
 }
 
 impl CancelLiquidityStakeMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<zenon_common::types::Hash> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Hash> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -711,73 +733,66 @@ impl CancelLiquidityStakeMethod {
 }
 
 impl EmbeddedMethod for CancelLiquidityStakeMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let id = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[id.into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[id.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        let id = deal_with_err(self.unpack(&send_block.data));
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        let id = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
 
-        let storage = context.storage();
         let mut stake_info =
-            match definition::get_liquidity_stake_entry(&*storage, id, send_block.address) {
-                Ok(entry) => entry,
-                Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                    return Err(VmError::DataNonExistent.into());
-                }
-                Err(err) => deal_with_err(Err::<LiquidityStakeEntry, _>(err)),
-            };
+            definition::get_liquidity_stake_entry(&ctx.storage(), id, send_block.address)
+                .map_err(ExecError::from_revert_def)?;
 
-        if stake_info.revoke_time != 0 && context.is_dynamic_plasma_spork_enforced() {
+        if stake_info.revoke_time != 0 && ctx.is_dynamic_plasma_spork_enforced()? {
             return Err(VmError::StakeAlreadyRevoked.into());
         }
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let momentum_unix = system_time_to_unix_secs(momentum.timestamp_time());
 
         if stake_info.expiration_time > momentum_unix {
             return Err(VmError::RevokeNotDue.into());
         }
 
-        let amount = stake_info.amount.clone();
+        let amount_u256 = i512_to_u256(stake_info.amount, "cancel liquidity stake amount")?;
         stake_info.revoke_time = momentum_unix;
-        stake_info.amount = BigInt::ZERO;
-        deal_with_err(stake_info.save(&*storage));
+        stake_info.amount = I512::ZERO;
+        stake_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "stake",
-            id = %stake_info.id,
-            owner = %stake_info.stake_address,
-            start_time = stake_info.start_time,
-            revoke_time = stake_info.revoke_time,
-            "revoked liquidity stake entry"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("revoked liquidity stake entry: contract=stake id={} owner={} start_time={} revoke_time={}", stake_info.id, stake_info.stake_address, stake_info.start_time, stake_info.revoke_time));
 
         Ok(vec![AccountBlock {
             address: LIQUIDITY_CONTRACT,
             to_address: stake_info.stake_address,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount,
+            amount: WireInt::from_u256(amount_u256),
             token_standard: stake_info.token_standard,
             data: Vec::new(),
             ..Default::default()
@@ -793,56 +808,46 @@ pub struct UpdateRewardEmbeddedLiquidityMethod {
 }
 
 impl EmbeddedMethod for UpdateRewardEmbeddedLiquidityMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_LIQUIDITY
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                address = %send_block.address,
-                reason = %err,
-                "invalid update - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - syntactic validation failed: contract=liquidity address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        if let Err(err) = check_and_perform_update(context) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                address = %send_block.address,
-                reason = %err,
-                "invalid update - cannot perform update"
-            );
+        if let Err(err) = check_and_perform_update(ctx) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - cannot perform update: contract=liquidity address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        update_liquidity_stake_rewards(context)
+        update_liquidity_stake_rewards(ctx)
     }
 }
 
@@ -850,202 +855,206 @@ fn get_weighted_liquidity_stake(
     info: &LiquidityStakeEntry,
     mut start_time: i64,
     mut end_time: i64,
-) -> BigInt {
+) -> ExecResult<U512> {
     start_time = start_time.max(info.start_time);
     if info.revoke_time != 0 {
         end_time = end_time.min(info.revoke_time);
     }
     if start_time >= end_time {
-        return BigInt::ZERO;
+        return Ok(U512::ZERO);
     }
-    BigInt::from(i128::from(end_time) - i128::from(start_time)) * &info.weighted_amount
+    let dur = (i128::from(end_time) - i128::from(start_time)) as u128;
+    if info.weighted_amount.is_negative() {
+        return Err(ExecError::vm_panic(
+            "liquidity stake weighted_amount is negative",
+        ));
+    }
+    U512::from_u128(dur)
+        .checked_mul(info.weighted_amount.abs())
+        .ok_or_else(|| ExecError::vm_panic("liquidity stake weight overflow"))
 }
 
 pub(crate) fn compute_liquidity_stake_rewards_for_epoch(
-    context: &dyn AccountVmContext,
+    ctx: &mut EmbeddedVmCtx<'_>,
     epoch: u64,
-) -> VmResult<Vec<AccountBlock>> {
-    let storage = context.storage();
-    let liquidity_info = definition::get_liquidity_info_with_params(&*storage, context.params())?;
-    let (mut total_znn_amount, mut total_qsr_amount) = liquidity_reward_for_epoch(epoch);
+) -> ExecResult<Vec<AccountBlock>> {
+    let liquidity_info = definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+        .map_err(ExecError::from_revert_def)?;
+    let (base_znn, base_qsr) = liquidity_reward_for_epoch(epoch);
+    let mut total_znn_amount: U512 = base_znn.widen::<8>();
+    let mut total_qsr_amount: U512 = base_qsr.widen::<8>();
 
     if liquidity_info.is_halted {
         return Ok(vec![
             AccountBlock {
                 to_address: TOKEN_CONTRACT,
-                amount: BigInt::ZERO,
-                data: ABI_TOKEN.pack_method_panic(
-                    MINT_METHOD_NAME,
-                    &[
-                        ZNN_TOKEN_STANDARD.into(),
-                        AbiValue::from(&total_znn_amount),
-                        LIQUIDITY_CONTRACT.into(),
-                    ],
-                ),
+                amount: WireInt::ZERO,
+                data: ABI_TOKEN
+                    .pack_method(
+                        MINT_METHOD_NAME,
+                        &[
+                            ZNN_TOKEN_STANDARD.into(),
+                            AbiValue::from(base_znn),
+                            LIQUIDITY_CONTRACT.into(),
+                        ],
+                    )
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             },
             AccountBlock {
                 to_address: TOKEN_CONTRACT,
-                amount: BigInt::ZERO,
-                data: ABI_TOKEN.pack_method_panic(
-                    MINT_METHOD_NAME,
-                    &[
-                        QSR_TOKEN_STANDARD.into(),
-                        AbiValue::from(&total_qsr_amount),
-                        LIQUIDITY_CONTRACT.into(),
-                    ],
-                ),
+                amount: WireInt::ZERO,
+                data: ABI_TOKEN
+                    .pack_method(
+                        MINT_METHOD_NAME,
+                        &[
+                            QSR_TOKEN_STANDARD.into(),
+                            AbiValue::from(base_qsr),
+                            LIQUIDITY_CONTRACT.into(),
+                        ],
+                    )
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             },
         ]);
     }
 
-    let znn_balance = context.get_balance(ZNN_TOKEN_STANDARD)?;
-    let qsr_balance = context.get_balance(QSR_TOKEN_STANDARD)?;
+    let znn_balance = I512::from_uint(ctx.get_balance(ZNN_TOKEN_STANDARD)?.widen::<8>());
+    let qsr_balance = I512::from_uint(ctx.get_balance(QSR_TOKEN_STANDARD)?.widen::<8>());
     let mut blocks = Vec::new();
 
     if znn_balance >= liquidity_info.znn_reward && qsr_balance >= liquidity_info.qsr_reward {
-        if liquidity_info.znn_reward.sign() == Sign::Plus {
-            total_znn_amount += &liquidity_info.znn_reward;
+        if liquidity_info.znn_reward.is_positive() {
+            let add_znn_u256 = i512_to_u256(liquidity_info.znn_reward, "liquidity znn_reward")?;
+            total_znn_amount = total_znn_amount
+                .checked_add(add_znn_u256.widen::<8>())
+                .ok_or_else(|| ExecError::vm_panic("liquidity total_znn_amount overflow"))?;
             blocks.push(AccountBlock {
                 address: LIQUIDITY_CONTRACT,
                 to_address: TOKEN_CONTRACT,
-                data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
+                data: ABI_TOKEN
+                    .pack_method(BURN_METHOD_NAME, &[])
+                    .map_err(ExecError::from_dwe_abi)?,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: liquidity_info.znn_reward.clone(),
+                amount: WireInt::from_u256(add_znn_u256),
                 ..Default::default()
             });
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                znn_amount = %liquidity_info.znn_reward,
-                "distribute znn rewards from the liquidity contract"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("distribute znn rewards from the liquidity contract: contract=liquidity znn_amount={}", liquidity_info.znn_reward));
         }
-        if liquidity_info.qsr_reward.sign() == Sign::Plus {
-            total_qsr_amount += &liquidity_info.qsr_reward;
+        if liquidity_info.qsr_reward.is_positive() {
+            let add_qsr_u256 = i512_to_u256(liquidity_info.qsr_reward, "liquidity qsr_reward")?;
+            total_qsr_amount = total_qsr_amount
+                .checked_add(add_qsr_u256.widen::<8>())
+                .ok_or_else(|| ExecError::vm_panic("liquidity total_qsr_amount overflow"))?;
             blocks.push(AccountBlock {
                 address: LIQUIDITY_CONTRACT,
                 to_address: TOKEN_CONTRACT,
-                data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
+                data: ABI_TOKEN
+                    .pack_method(BURN_METHOD_NAME, &[])
+                    .map_err(ExecError::from_dwe_abi)?,
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: liquidity_info.qsr_reward.clone(),
+                amount: WireInt::from_u256(add_qsr_u256),
                 ..Default::default()
             });
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                qsr_amount = %liquidity_info.qsr_reward,
-                "distribute qsr rewards from the liquidity contract"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("distribute qsr rewards from the liquidity contract: contract=liquidity qsr_amount={}", liquidity_info.qsr_reward));
         }
     }
 
-    let (start_time, end_time) = context.epoch_ticker().to_time(epoch);
+    let (start_time, end_time) = ctx.epoch_ticker().to_time(epoch);
     let start_unix = system_time_to_unix_secs(start_time);
     let end_unix = system_time_to_unix_secs(end_time);
 
-    let mut total_znn_funds = BigInt::ZERO;
-    let mut total_qsr_funds = BigInt::ZERO;
+    let mut total_znn_funds = U512::ZERO;
+    let mut total_qsr_funds = U512::ZERO;
 
-    tracing::debug!(
-        target: targets::EMBEDDED,
-        contract = "liquidity",
-        epoch,
-        znn_total_amount = %total_znn_amount,
-        qsr_total_amount = %total_qsr_amount,
-        "updating liquidity stake reward"
-    );
+    zdebug!(target: targets::EMBEDDED, &format!("updating liquidity stake reward: contract=liquidity epoch={} znn_total_amount={} qsr_total_amount={}", epoch, total_znn_amount, total_qsr_amount));
 
-    let znn_denom = BigInt::from(LIQUIDITY_ZNN_TOTAL_PERCENTAGES);
-    let qsr_denom = BigInt::from(LIQUIDITY_QSR_TOTAL_PERCENTAGES);
-    let mut znn_rewards: HashMap<String, BigInt> =
+    let mut znn_rewards: HashMap<String, U512> =
         HashMap::with_capacity(liquidity_info.token_tuples.len());
-    let mut qsr_rewards: HashMap<String, BigInt> =
+    let mut qsr_rewards: HashMap<String, U512> =
         HashMap::with_capacity(liquidity_info.token_tuples.len());
 
     for token in &liquidity_info.token_tuples {
         let key = token.token_standard.to_string_lossy().into_owned();
-        let znn_reward =
-            (&total_znn_amount * BigInt::from(token.znn_percentage)).div_floor(&znn_denom);
-        let qsr_reward =
-            (&total_qsr_amount * BigInt::from(token.qsr_percentage)).div_floor(&qsr_denom);
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "liquidity",
-            epoch,
-            token_standard = %key,
-            znn_percentage = token.znn_percentage,
-            qsr_percentage = token.qsr_percentage,
-            znn_rewards = %znn_reward,
-            qsr_rewards = %qsr_reward,
-            "calculating percentages for each token"
-        );
+        let (znn_reward, _) = total_znn_amount
+            .checked_mul(U512::from_u64(u64::from(token.znn_percentage)))
+            .ok_or_else(|| ExecError::vm_panic("liquidity znn tuple percentage product overflow"))?
+            .div_rem_u64(u64::from(LIQUIDITY_ZNN_TOTAL_PERCENTAGES));
+        let (qsr_reward, _) = total_qsr_amount
+            .checked_mul(U512::from_u64(u64::from(token.qsr_percentage)))
+            .ok_or_else(|| ExecError::vm_panic("liquidity qsr tuple percentage product overflow"))?
+            .div_rem_u64(u64::from(LIQUIDITY_QSR_TOTAL_PERCENTAGES));
+        zdebug!(target: targets::EMBEDDED, &format!("calculating percentages for each token: contract=liquidity epoch={} token_standard={} znn_percentage={} qsr_percentage={} znn_rewards={} qsr_rewards={}", epoch, key, token.znn_percentage, token.qsr_percentage, znn_reward, qsr_reward));
         znn_rewards.insert(key.clone(), znn_reward);
         qsr_rewards.insert(key, qsr_reward);
     }
 
-    let liquidity_stake_list = definition::get_all_liquidity_stake_entries(&*storage);
+    let liquidity_stake_list = definition::get_all_liquidity_stake_entries(&ctx.storage())
+        .map_err(ExecError::from_dwe_def)?;
 
-    let mut cumulated_stake: HashMap<String, BigInt> = HashMap::new();
+    let mut cumulated_stake: HashMap<String, U512> = HashMap::new();
     for stake_entry in &liquidity_stake_list {
-        let weighted = get_weighted_liquidity_stake(stake_entry, start_unix, end_unix);
+        let weighted = get_weighted_liquidity_stake(stake_entry, start_unix, end_unix)?;
         let key = stake_entry.token_standard.to_string();
-        *cumulated_stake.entry(key).or_insert_with(BigInt::zero) += weighted;
+        let acc = cumulated_stake.entry(key).or_insert(U512::ZERO);
+        *acc = acc
+            .checked_add(weighted)
+            .ok_or_else(|| ExecError::vm_panic("liquidity cumulated_stake overflow"))?;
     }
 
-    let dp_enforced = context.is_dynamic_plasma_spork_enforced();
+    let dp_enforced = ctx.is_dynamic_plasma_spork_enforced()?;
     for stake_entry in &liquidity_stake_list {
         let token_key = stake_entry.token_standard.to_string();
-        let znn_reward = znn_rewards.get(&token_key);
-        let qsr_reward = qsr_rewards.get(&token_key);
-        let total_cumulated = cumulated_stake.get(&token_key);
+        let znn_reward = znn_rewards.get(&token_key).copied();
+        let qsr_reward = qsr_rewards.get(&token_key).copied();
+        let total_cumulated = cumulated_stake.get(&token_key).copied();
 
         let (Some(znn_reward), Some(qsr_reward), Some(total_cumulated)) =
             (znn_reward, qsr_reward, total_cumulated)
         else {
             if stake_entry.revoke_time != 0 && stake_entry.revoke_time < end_unix && dp_enforced {
-                deal_with_err(stake_entry.delete(&*storage));
+                stake_entry
+                    .delete(&mut ctx.storage_mut())
+                    .map_err(ExecError::from_dwe_def)?;
             }
             continue;
         };
         if total_cumulated.is_zero() {
             if stake_entry.revoke_time != 0 && stake_entry.revoke_time < end_unix && dp_enforced {
-                deal_with_err(stake_entry.delete(&*storage));
+                stake_entry
+                    .delete(&mut ctx.storage_mut())
+                    .map_err(ExecError::from_dwe_def)?;
             }
             continue;
         }
 
-        let weight = get_weighted_liquidity_stake(stake_entry, start_unix, end_unix);
-        let znn_amount = (znn_reward * &weight) / total_cumulated;
-        let qsr_amount = (qsr_reward * &weight) / total_cumulated;
+        let weight = get_weighted_liquidity_stake(stake_entry, start_unix, end_unix)?;
+        let znn_amount = mul_div_u768_full(znn_reward, weight, total_cumulated)?;
+        let qsr_amount = mul_div_u768_full(qsr_reward, weight, total_cumulated)?;
 
         add_reward(
-            context,
+            ctx,
             epoch,
             &RewardDeposit {
                 address: stake_entry.stake_address,
-                znn: znn_amount.clone(),
-                qsr: qsr_amount.clone(),
+                znn: I512::from_uint(znn_amount),
+                qsr: I512::from_uint(qsr_amount),
             },
-        );
+        )?;
 
-        total_znn_funds += &znn_amount;
-        total_qsr_funds += &qsr_amount;
+        total_znn_funds = total_znn_funds
+            .checked_add(znn_amount)
+            .ok_or_else(|| ExecError::vm_panic("liquidity total_znn_funds overflow"))?;
+        total_qsr_funds = total_qsr_funds
+            .checked_add(qsr_amount)
+            .ok_or_else(|| ExecError::vm_panic("liquidity total_qsr_funds overflow"))?;
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "liquidity",
-            id = %stake_entry.id,
-            stake_address = %stake_entry.stake_address,
-            token_standard = %stake_entry.token_standard,
-            znn_amount = %znn_amount,
-            qsr_amount = %qsr_amount,
-            "updating liquidity stake reward"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("updating liquidity stake reward: contract=liquidity id={} stake_address={} token_standard={} znn_amount={} qsr_amount={}", stake_entry.id, stake_entry.stake_address, stake_entry.token_standard, znn_amount, qsr_amount));
 
         if stake_entry.revoke_time != 0 && stake_entry.revoke_time < end_unix {
-            deal_with_err(stake_entry.delete(&*storage));
+            stake_entry
+                .delete(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
     }
 
@@ -1054,82 +1063,69 @@ pub(crate) fn compute_liquidity_stake_rewards_for_epoch(
     }
 
     if total_znn_funds < total_znn_amount {
-        let znn_reward = &total_znn_amount - &total_znn_funds;
+        let znn_reward = total_znn_amount
+            .checked_sub(total_znn_funds)
+            .ok_or_else(|| ExecError::vm_panic("liquidity znn remainder underflow"))?;
         blocks.push(AccountBlock {
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::ZERO,
-            data: ABI_TOKEN.pack_method_panic(
-                MINT_METHOD_NAME,
-                &[
-                    ZNN_TOKEN_STANDARD.into(),
-                    AbiValue::from(&znn_reward),
-                    LIQUIDITY_CONTRACT.into(),
-                ],
-            ),
+            amount: WireInt::ZERO,
+            data: ABI_TOKEN
+                .pack_method(
+                    MINT_METHOD_NAME,
+                    &[
+                        ZNN_TOKEN_STANDARD.into(),
+                        AbiValue::from(I512::from_uint(znn_reward)),
+                        LIQUIDITY_CONTRACT.into(),
+                    ],
+                )
+                .map_err(ExecError::from_dwe_abi)?,
             ..Default::default()
         });
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "liquidity",
-            epoch,
-            znn_reward = %znn_reward,
-            "updating liquidity balance"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("updating liquidity balance: contract=liquidity epoch={} znn_reward={}", epoch, znn_reward));
     }
 
     if total_qsr_funds < total_qsr_amount {
-        let qsr_reward = &total_qsr_amount - &total_qsr_funds;
+        let qsr_reward = total_qsr_amount
+            .checked_sub(total_qsr_funds)
+            .ok_or_else(|| ExecError::vm_panic("liquidity qsr remainder underflow"))?;
         blocks.push(AccountBlock {
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::ZERO,
-            data: ABI_TOKEN.pack_method_panic(
-                MINT_METHOD_NAME,
-                &[
-                    QSR_TOKEN_STANDARD.into(),
-                    AbiValue::from(&qsr_reward),
-                    LIQUIDITY_CONTRACT.into(),
-                ],
-            ),
+            amount: WireInt::ZERO,
+            data: ABI_TOKEN
+                .pack_method(
+                    MINT_METHOD_NAME,
+                    &[
+                        QSR_TOKEN_STANDARD.into(),
+                        AbiValue::from(I512::from_uint(qsr_reward)),
+                        LIQUIDITY_CONTRACT.into(),
+                    ],
+                )
+                .map_err(ExecError::from_dwe_abi)?,
             ..Default::default()
         });
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "liquidity",
-            epoch,
-            qsr_reward = %qsr_reward,
-            "updating liquidity balance"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("updating liquidity balance: contract=liquidity epoch={} qsr_reward={}", epoch, qsr_reward));
     }
 
     Ok(blocks)
 }
 
-fn update_liquidity_stake_rewards(context: &dyn AccountVmContext) -> VmResult<Vec<AccountBlock>> {
-    let mut last_epoch = definition::get_last_epoch_update(&*context.storage())?;
+fn update_liquidity_stake_rewards(ctx: &mut EmbeddedVmCtx<'_>) -> ExecResult<Vec<AccountBlock>> {
+    let mut last_epoch =
+        definition::get_last_epoch_update(&ctx.storage()).map_err(ExecError::from_dwe_def)?;
 
-    match check_and_perform_update_epoch(context, &mut last_epoch) {
+    match check_and_perform_update_epoch(ctx, &mut last_epoch) {
         Err(e) if e.is_vm_error(VmError::EpochUpdateTooRecent) => {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                epoch = last_epoch.last_epoch.saturating_add(1),
-                "invalid update - rewards not due yet"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid update - rewards not due yet: contract=liquidity epoch={}", last_epoch.last_epoch.saturating_add(1)));
             return Ok(Vec::new());
         }
         Err(err) => {
-            tracing::error!(
-                target: targets::EMBEDDED,
-                contract = "liquidity",
-                reason = %err,
-                "unknown panic"
-            );
+            zerror!(target: targets::EMBEDDED, &format!("unknown panic: contract=liquidity reason={}", err));
             return Err(err);
         }
         Ok(()) => {}
     }
 
-    compute_liquidity_stake_rewards_for_epoch(context, last_epoch.last_epoch as u64)
+    compute_liquidity_stake_rewards_for_epoch(ctx, last_epoch.last_epoch as u64)
 }
 
 /// `SetIsHalted` embedded method (`implementation.SetIsHalted`).
@@ -1139,7 +1135,7 @@ pub struct SetIsHalted {
 }
 
 impl SetIsHalted {
-    fn unpack(&self, data: &[u8]) -> VmResult<bool> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<bool> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1154,41 +1150,46 @@ impl SetIsHalted {
 }
 
 impl EmbeddedMethod for SetIsHalted {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let halted = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[halted.into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[halted.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let halted = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         liquidity_info.is_halted = halted;
-        let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
-        deal_with_err(liquidity_info_variable.save(&*storage));
+        let liquidity_info_variable =
+            definition::encode_liquidity_info(&liquidity_info).map_err(ExecError::from_dwe_def)?;
+        liquidity_info_variable
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1200,46 +1201,49 @@ pub struct UnlockLiquidityStakeEntries {
 }
 
 impl EmbeddedMethod for UnlockLiquidityStakeEntries {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_LIQUIDITY
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let storage = context.storage();
         let liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let liquidity_stake_list = definition::get_all_liquidity_stake_entries(&*storage);
-        let momentum = context
+        let liquidity_stake_list = definition::get_all_liquidity_stake_entries(&ctx.storage())
+            .map_err(ExecError::from_dwe_def)?;
+        let momentum = ctx
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let momentum_unix = system_time_to_unix_secs(momentum.timestamp_time());
 
         for mut entry in liquidity_stake_list {
@@ -1247,7 +1251,9 @@ impl EmbeddedMethod for UnlockLiquidityStakeEntries {
                 && entry.expiration_time > momentum_unix
             {
                 entry.expiration_time = momentum_unix;
-                deal_with_err(entry.save(&*storage));
+                entry
+                    .save(&mut ctx.storage_mut())
+                    .map_err(ExecError::from_dwe_def)?;
             }
         }
         Ok(Vec::new())
@@ -1261,7 +1267,7 @@ pub struct SetAdditionalReward {
 }
 
 impl SetAdditionalReward {
-    fn unpack(&self, data: &[u8]) -> VmResult<SetAdditionalRewardParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<SetAdditionalRewardParam> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1270,70 +1276,75 @@ impl SetAdditionalReward {
             znn_reward: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             qsr_reward: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
         })
     }
 }
 
 impl EmbeddedMethod for SetAdditionalReward {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(
-            self.method_name,
-            &[
-                AbiValue::from(&param.znn_reward),
-                AbiValue::from(&param.qsr_reward),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(
+                self.method_name,
+                &[
+                    AbiValue::from(param.znn_reward),
+                    AbiValue::from(param.qsr_reward),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         // Exact Go parity (`liquidity.go:1111-1121`): ABI-pack (uint256, uint256) without selector.
-        let packed_with_selector = ABI_LIQUIDITY.pack_method(
-            SET_ADDITIONAL_REWARD_METHOD_NAME,
-            &[
-                AbiValue::from(&param.znn_reward),
-                AbiValue::from(&param.qsr_reward),
-            ],
-        )?;
+        let packed_with_selector = ABI_LIQUIDITY
+            .pack_method(
+                SET_ADDITIONAL_REWARD_METHOD_NAME,
+                &[
+                    AbiValue::from(param.znn_reward),
+                    AbiValue::from(param.qsr_reward),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
         let params_hash = crypto::hash_bytes(&packed_with_selector[4..]);
 
         let security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            definition::get_security_info_variable_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         let tc = time_challenge(
-            context,
+            ctx,
             self.method_name,
             &params_hash,
             security_info.soft_delay,
@@ -1344,8 +1355,11 @@ impl EmbeddedMethod for SetAdditionalReward {
 
         liquidity_info.znn_reward = param.znn_reward;
         liquidity_info.qsr_reward = param.qsr_reward;
-        let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
-        deal_with_err(liquidity_info_variable.save(&*storage));
+        let liquidity_info_variable =
+            definition::encode_liquidity_info(&liquidity_info).map_err(ExecError::from_dwe_def)?;
+        liquidity_info_variable
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1358,7 +1372,7 @@ pub struct ChangeAdministratorLiquidity {
 }
 
 impl ChangeAdministratorLiquidity {
-    fn unpack(&self, data: &[u8]) -> VmResult<Address> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Address> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1373,49 +1387,52 @@ impl ChangeAdministratorLiquidity {
 }
 
 impl EmbeddedMethod for ChangeAdministratorLiquidity {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let address = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        let parsed = Address::parse(&address.to_string())?;
+        let parsed = Address::parse(&address.to_string()).map_err(|_| VmError::ForbiddenParam)?;
         if parsed.is_zero() {
             return Err(VmError::ForbiddenParam.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[address.into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[address.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let address = self.unpack(&send_block.data)?;
 
-        check_security_initialized(context)?;
+        check_security_initialized(ctx)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         let security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            definition::get_security_info_variable_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         let params_hash = crypto::hash_bytes(address.bytes());
         let tc = time_challenge(
-            context,
+            ctx,
             self.method_name,
             &params_hash,
             security_info.administrator_delay,
@@ -1425,8 +1442,11 @@ impl EmbeddedMethod for ChangeAdministratorLiquidity {
         }
 
         liquidity_info.administrator = address;
-        let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
-        deal_with_err(liquidity_info_variable.save(&*storage));
+        let liquidity_info_variable =
+            definition::encode_liquidity_info(&liquidity_info).map_err(ExecError::from_dwe_def)?;
+        liquidity_info_variable
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1439,7 +1459,7 @@ pub struct NominateGuardiansLiquidity {
 }
 
 impl NominateGuardiansLiquidity {
-    fn unpack(&self, data: &[u8]) -> VmResult<Vec<Address>> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Vec<Address>> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1454,62 +1474,66 @@ impl NominateGuardiansLiquidity {
 }
 
 impl EmbeddedMethod for NominateGuardiansLiquidity {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let guardians = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if guardians.len() < params.min_guardians {
             return Err(VmError::InvalidGuardians.into());
         }
         for &address in &guardians {
-            let parsed = Address::parse(&address.to_string())?;
+            let parsed =
+                Address::parse(&address.to_string()).map_err(|_| VmError::ForbiddenParam)?;
             if parsed.is_zero() {
                 return Err(VmError::ForbiddenParam.into());
             }
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[guardians.as_slice().into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[guardians.as_slice().into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let guardians = self.unpack(&block.data)?;
         check_nominated_guardians(&guardians, params)
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let mut guardians = self.unpack(&send_block.data)?;
 
-        if context.is_dynamic_plasma_spork_enforced() {
-            check_nominated_guardians(&guardians, context.params())?;
+        if ctx.is_dynamic_plasma_spork_enforced()? {
+            check_nominated_guardians(&guardians, ctx.params())?;
         }
 
-        let storage = context.storage();
         let liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         let mut security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            definition::get_security_info_variable_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
 
         guardians.sort_by_key(ToString::to_string);
 
@@ -1519,7 +1543,7 @@ impl EmbeddedMethod for NominateGuardiansLiquidity {
         }
         let params_hash = crypto::hash_bytes(&guardians_bytes);
         let tc = time_challenge(
-            context,
+            ctx,
             self.method_name,
             &params_hash,
             security_info.administrator_delay,
@@ -1530,7 +1554,9 @@ impl EmbeddedMethod for NominateGuardiansLiquidity {
 
         security_info.guardians_votes = vec![Address::ZERO; guardians.len()];
         security_info.guardians = guardians;
-        deal_with_err(security_info.save(&*storage));
+        security_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1543,7 +1569,7 @@ pub struct ProposeAdministratorLiquidity {
 }
 
 impl ProposeAdministratorLiquidity {
-    fn unpack(&self, data: &[u8]) -> VmResult<Address> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Address> {
         let mut vals = ABI_LIQUIDITY
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1558,44 +1584,47 @@ impl ProposeAdministratorLiquidity {
 }
 
 impl EmbeddedMethod for ProposeAdministratorLiquidity {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let address = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        let parsed = Address::parse(&address.to_string())?;
+        let parsed = Address::parse(&address.to_string()).map_err(|_| VmError::ForbiddenParam)?;
         if parsed.is_zero() {
             return Err(VmError::ForbiddenParam.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[address.into()])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[address.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
         let proposed_address = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if !liquidity_info.administrator.is_zero() {
             return Err(VmError::NotEmergency.into());
         }
 
         let mut security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            definition::get_security_info_variable_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
 
         let mut found = false;
         for (idx, guardian) in security_info.guardians.iter().enumerate() {
@@ -1614,17 +1643,22 @@ impl EmbeddedMethod for ProposeAdministratorLiquidity {
         let elected = tally_guardian_majority(
             &security_info.guardians_votes,
             security_info.guardians.len(),
-            context.is_dynamic_plasma_spork_enforced(),
+            ctx.is_dynamic_plasma_spork_enforced()?,
         )?;
 
         if let Some(voted_address) = elected {
             liquidity_info.administrator = voted_address;
-            let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
-            deal_with_err(liquidity_info_variable.save(&*storage));
+            let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)
+                .map_err(ExecError::from_dwe_def)?;
+            liquidity_info_variable
+                .save(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
             security_info.guardians_votes.fill(Address::ZERO);
         }
 
-        deal_with_err(security_info.save(&*storage));
+        security_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1638,7 +1672,7 @@ pub(crate) fn tally_guardian_majority(
     guardian_votes: &[Address],
     guardians_len: usize,
     dp_enforced: bool,
-) -> VmResult<Option<Address>> {
+) -> ExecResult<Option<Address>> {
     if dp_enforced {
         let mut votes: HashMap<Address, usize> = HashMap::new();
         let threshold = guardians_len / 2;
@@ -1647,7 +1681,8 @@ pub(crate) fn tally_guardian_majority(
                 let count = votes.entry(vote).or_insert(0);
                 *count += 1;
                 if *count > threshold {
-                    let parsed = Address::parse(&vote.to_string())?;
+                    let parsed =
+                        Address::parse(&vote.to_string()).map_err(|_| VmError::ForbiddenParam)?;
                     if parsed.is_zero() {
                         return Err(VmError::ForbiddenParam.into());
                     }
@@ -1663,7 +1698,8 @@ pub(crate) fn tally_guardian_majority(
                 let count = votes.entry(vote).or_insert(0);
                 *count = count.wrapping_add(1);
                 if *count > threshold {
-                    let parsed = Address::parse(&vote.to_string())?;
+                    let parsed =
+                        Address::parse(&vote.to_string()).map_err(|_| VmError::ForbiddenParam)?;
                     if parsed.is_zero() {
                         return Err(VmError::ForbiddenParam.into());
                     }
@@ -1682,41 +1718,45 @@ pub struct EmergencyLiquidity {
 }
 
 impl EmbeddedMethod for EmergencyLiquidity {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_LIQUIDITY
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_LIQUIDITY.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_LIQUIDITY
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        ABI_LIQUIDITY.unpack_empty_method(self.method_name, &send_block.data)?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        ABI_LIQUIDITY
+            .unpack_empty_method(self.method_name, &send_block.data)
+            .map_err(|_| VmError::UnpackError)?;
 
-        check_security_initialized(context)?;
+        check_security_initialized(ctx)?;
 
-        let storage = context.storage();
         let mut liquidity_info =
-            definition::get_liquidity_info_with_params(&*storage, context.params())?;
+            definition::get_liquidity_info_with_params(&ctx.storage(), ctx.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != liquidity_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
@@ -1724,8 +1764,11 @@ impl EmbeddedMethod for EmergencyLiquidity {
         liquidity_info.administrator = Address::ZERO;
         liquidity_info.is_halted = true;
 
-        let liquidity_info_variable = definition::encode_liquidity_info(&liquidity_info)?;
-        deal_with_err(liquidity_info_variable.save(&*storage));
+        let liquidity_info_variable =
+            definition::encode_liquidity_info(&liquidity_info).map_err(ExecError::from_dwe_def)?;
+        liquidity_info_variable
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1737,14 +1780,12 @@ mod tests {
 
     use zenon_abi::definition::{LiquidityInfo, MintParam, SET_TOKEN_TUPLE_METHOD_NAME};
     use zenon_abi::GoString;
-    use zenon_chain::store::Account;
     use zenon_common::types::Hash;
 
     use super::*;
     use crate::embedded::implementation::group_a::test_support::make_test_env;
-    use crate::vm_context::AccountVmContextImpl;
 
-    fn new_test_liquidity_context() -> AccountVmContextImpl {
+    fn new_test_liquidity_context() -> EmbeddedVmCtx<'static> {
         let params =
             Arc::new(ProtocolParams::alphanet().with_epoch_duration(Duration::from_secs(1)));
         let (ctx, _, _) = make_test_env(LIQUIDITY_CONTRACT, 10, 1_000_000_000, 0, true, params);
@@ -1761,9 +1802,9 @@ mod tests {
 
         let wrap_znn: Vec<u32> = vec![4_294_957_296, 20_000];
         let valid_qsr: Vec<u32> = vec![5_000, 5_000];
-        let min_amounts = vec![BigInt::from(1000), BigInt::from(2000)];
+        let min_amounts = vec![I512::from_u64(1000), I512::from_u64(2000)];
 
-        let mut send_block = AccountBlock {
+        let send_block = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: TokenTuplesParam {
@@ -1777,7 +1818,7 @@ mod tests {
             }
             .pack()
             .unwrap(),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
 
@@ -1786,14 +1827,14 @@ mod tests {
         };
         // Legacy ValidateSendBlock passes (wrapping u32 == 10_000), while DP check & ReceiveBlock reject.
         assert!(method
-            .validate_send_block(&mut send_block, ctx.params())
+            .validate_send_block(&send_block, ctx.params())
             .is_ok());
         assert!(method
             .validate_send_block_dynamic_plasma(&send_block, ctx.params())
             .unwrap_err()
             .is_vm_error(VmError::InvalidPercentages));
         assert!(method
-            .receive_block(&mut ctx, &mut send_block)
+            .receive_block(&mut ctx, &send_block)
             .unwrap_err()
             .is_vm_error(VmError::InvalidPercentages));
     }
@@ -1808,9 +1849,9 @@ mod tests {
 
         let valid_znn: Vec<u32> = vec![5_000, 5_000];
         let wrap_qsr: Vec<u32> = vec![4_294_957_296, 20_000];
-        let min_amounts = vec![BigInt::from(1000), BigInt::from(2000)];
+        let min_amounts = vec![I512::from_u64(1000), I512::from_u64(2000)];
 
-        let mut send_block = AccountBlock {
+        let send_block = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: TokenTuplesParam {
@@ -1824,7 +1865,7 @@ mod tests {
             }
             .pack()
             .unwrap(),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
 
@@ -1832,13 +1873,13 @@ mod tests {
             method_name: SET_TOKEN_TUPLE_METHOD_NAME,
         };
         assert!(method
-            .receive_block(&mut ctx, &mut send_block)
+            .receive_block(&mut ctx, &send_block)
             .unwrap_err()
             .is_vm_error(VmError::InvalidPercentages));
     }
 
     fn seed_liquidity_reward_run(
-        ctx: &AccountVmContextImpl,
+        ctx: &mut EmbeddedVmCtx<'_>,
         znn: [u32; 2],
         qsr: [u32; 2],
     ) -> Address {
@@ -1847,31 +1888,31 @@ mod tests {
         let info = LiquidityInfo {
             administrator: Address::ZERO,
             is_halted: false,
-            znn_reward: BigInt::ZERO,
-            qsr_reward: BigInt::ZERO,
+            znn_reward: I512::ZERO,
+            qsr_reward: I512::ZERO,
             token_tuples: vec![
                 TokenTuple {
                     token_standard: GoString::from(first.to_string()),
                     znn_percentage: znn[0],
                     qsr_percentage: qsr[0],
-                    min_amount: BigInt::from(1),
+                    min_amount: I512::from_u64(1),
                 },
                 TokenTuple {
                     token_standard: GoString::from(second.to_string()),
                     znn_percentage: znn[1],
                     qsr_percentage: qsr[1],
-                    min_amount: BigInt::from(1),
+                    min_amount: I512::from_u64(1),
                 },
             ],
         };
         let variable = definition::encode_liquidity_info(&info).unwrap();
-        variable.save(&*ctx.storage()).unwrap();
+        variable.save(&mut ctx.storage_mut()).unwrap();
 
         let staker = Address::parse_panic("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz");
         LiquidityStakeEntry {
-            amount: BigInt::from(10),
+            amount: I512::from_u64(10),
             token_standard: first,
-            weighted_amount: BigInt::from(10),
+            weighted_amount: I512::from_u64(10),
             start_time: 0,
             revoke_time: 0,
             expiration_time: 100,
@@ -1879,7 +1920,7 @@ mod tests {
             id: Hash::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
                 .unwrap(),
         }
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
         staker
     }
@@ -1899,9 +1940,9 @@ mod tests {
                 [4_294_957_296u32, 20_000],
             ),
         ] {
-            let ctx = new_test_liquidity_context();
-            seed_liquidity_reward_run(&ctx, znn, qsr);
-            let err = compute_liquidity_stake_rewards_for_epoch(&ctx, 0).unwrap_err();
+            let mut ctx = new_test_liquidity_context();
+            seed_liquidity_reward_run(&mut ctx, znn, qsr);
+            let err = compute_liquidity_stake_rewards_for_epoch(&mut ctx, 0).unwrap_err();
             assert!(
                 err.is_vm_error(VmError::InvalidRewards),
                 "{name}: expected InvalidRewards, got {err}"
@@ -1912,17 +1953,17 @@ mod tests {
     /// 1:1 port of Go `liquidity_budget_guard_test.go::TestComputeLiquidityStakeRewards_ValidTuplesPayOut`.
     #[test]
     fn test_compute_liquidity_stake_rewards_valid_tuples_pay_out() {
-        let ctx = new_test_liquidity_context();
-        let staker = seed_liquidity_reward_run(&ctx, [5_000, 5_000], [5_000, 5_000]);
-        let blocks = compute_liquidity_stake_rewards_for_epoch(&ctx, 0).unwrap();
+        let mut ctx = new_test_liquidity_context();
+        let staker = seed_liquidity_reward_run(&mut ctx, [5_000, 5_000], [5_000, 5_000]);
+        let blocks = compute_liquidity_stake_rewards_for_epoch(&mut ctx, 0).unwrap();
         let (znn, qsr) = liquidity_reward_for_epoch(0);
-        let half_znn = znn / 2;
-        let half_qsr = qsr / 2;
+        let half_znn = I512::from_uint(znn.div_rem_u64(2).0.widen::<8>());
+        let half_qsr = I512::from_uint(qsr.div_rem_u64(2).0.widen::<8>());
 
         assert_eq!(blocks.len(), 2);
         for (i, (want_zts, want_amt)) in [
-            (ZNN_TOKEN_STANDARD, &half_znn),
-            (QSR_TOKEN_STANDARD, &half_qsr),
+            (ZNN_TOKEN_STANDARD, half_znn),
+            (QSR_TOKEN_STANDARD, half_qsr),
         ]
         .into_iter()
         .enumerate()
@@ -1931,11 +1972,11 @@ mod tests {
             assert!(blocks[i].amount.is_zero());
             let param = MintParam::unpack(&blocks[i].data).unwrap();
             assert_eq!(param.token_standard, want_zts);
-            assert_eq!(param.amount, *want_amt);
+            assert_eq!(param.amount, want_amt);
             assert_eq!(param.receive_address, LIQUIDITY_CONTRACT);
         }
 
-        let deposit = definition::get_reward_deposit(&*ctx.storage(), &staker).unwrap();
+        let deposit = definition::get_reward_deposit(&ctx.storage(), &staker).unwrap();
         assert_eq!(deposit.znn, half_znn);
         assert_eq!(deposit.qsr, half_qsr);
     }

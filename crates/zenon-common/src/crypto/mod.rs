@@ -13,10 +13,16 @@ pub mod ripemd160;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::traits::IsIdentity;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use k256::ecdsa::{RecoveryId, Signature as SecpSignature, VerifyingKey as SecpVerifyingKey};
+use k256::ecdsa::{
+    RecoveryId, Signature as SecpSignature, SigningKey as SecpSigningKey,
+    VerifyingKey as SecpVerifyingKey,
+};
 use k256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use k256::elliptic_curve::PrimeField;
-use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SchnorrVerifyingKey};
+use k256::schnorr::{
+    Signature as SchnorrSignature, SigningKey as SchnorrSigningKey,
+    VerifyingKey as SchnorrVerifyingKey,
+};
 use k256::{AffinePoint, EncodedPoint, ProjectivePoint, Scalar};
 use sha2::{Digest as _, Sha256};
 use sha3::{Keccak256, Sha3_256};
@@ -360,6 +366,121 @@ pub fn secp256k1_recover_pubkey(msg_hash: &[u8], sig_65: &[u8]) -> Result<[u8; 6
     Ok(out)
 }
 
+/// Derives the 65-byte uncompressed secp256k1 public key `[0x04 || X(32B BE) || Y(32B BE)]`
+/// from a 32-byte big-endian private scalar.
+pub fn secp256k1_pubkey_uncompressed(prv: &[u8]) -> Result<[u8; 65], CryptoError> {
+    if prv.len() != 32 {
+        return Err(CryptoError::InvalidScalarLength {
+            expected: 32,
+            got: prv.len(),
+        });
+    }
+    let sk = SecpSigningKey::from_slice(prv).map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let bytes = encoded.as_bytes();
+    if bytes.len() != 65 {
+        return Err(CryptoError::InvalidSecp256k1Scalar);
+    }
+    let mut out = [0u8; 65];
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// Derives the 33-byte SEC1 compressed secp256k1 public key `[0x02/0x03 || X(32B BE)]`
+/// from a 32-byte big-endian private scalar.
+pub fn secp256k1_pubkey_compressed(prv: &[u8]) -> Result<[u8; 33], CryptoError> {
+    if prv.len() != 32 {
+        return Err(CryptoError::InvalidScalarLength {
+            expected: 32,
+            got: prv.len(),
+        });
+    }
+    let sk = SecpSigningKey::from_slice(prv).map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    let encoded = sk.verifying_key().to_encoded_point(true);
+    let bytes = encoded.as_bytes();
+    if bytes.len() != 33 {
+        return Err(CryptoError::InvalidSecp256k1Scalar);
+    }
+    let mut out = [0u8; 33];
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// Signs a 32-byte prehashed digest with a 32-byte secp256k1 private scalar, returning the
+/// canonical low-S 65-byte recoverable signature `[R(32) || S(32) || V(1)]` (`V in 0..=3`),
+/// matching Go/Ethereum/`k256` format consumed by [`secp256k1_recover_pubkey`].
+pub fn secp256k1_sign_prehash_recoverable(
+    prv: &[u8],
+    msg_hash: &[u8],
+) -> Result<[u8; 65], CryptoError> {
+    if prv.len() != 32 {
+        return Err(CryptoError::InvalidScalarLength {
+            expected: 32,
+            got: prv.len(),
+        });
+    }
+    if msg_hash.len() != 32 {
+        return Err(CryptoError::InvalidMessageLength {
+            expected: 32,
+            got: msg_hash.len(),
+        });
+    }
+    let sk = SecpSigningKey::from_slice(prv).map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    let (sig, recid) = sk
+        .sign_prehash_recoverable(msg_hash)
+        .map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    let mut out = [0u8; 65];
+    out[..64].copy_from_slice(&sig.to_bytes());
+    out[64] = recid.to_byte();
+    Ok(out)
+}
+
+/// Derives the 32-byte x-only BIP-340 Schnorr public key from a 32-byte private scalar.
+pub fn bip340_pubkey(prv: &[u8]) -> Result<[u8; 32], CryptoError> {
+    if prv.len() != 32 {
+        return Err(CryptoError::InvalidScalarLength {
+            expected: 32,
+            got: prv.len(),
+        });
+    }
+    let sk = SchnorrSigningKey::from_bytes(prv).map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    Ok(sk.verifying_key().to_bytes().into())
+}
+
+/// Signs a raw 32-byte message digest with a 32-byte BIP-340 Schnorr private scalar and explicit
+/// 32-byte auxiliary randomness `aux_32`, without double-hashing (round-trips with
+/// [`bip340_verify_raw`]).
+pub fn bip340_sign_raw_with_aux(
+    prv: &[u8],
+    msg_32: &[u8],
+    aux_32: &[u8; 32],
+) -> Result<[u8; 64], CryptoError> {
+    if prv.len() != 32 {
+        return Err(CryptoError::InvalidScalarLength {
+            expected: 32,
+            got: prv.len(),
+        });
+    }
+    if msg_32.len() != 32 {
+        return Err(CryptoError::InvalidMessageLength {
+            expected: 32,
+            got: msg_32.len(),
+        });
+    }
+    let sk = SchnorrSigningKey::from_bytes(prv).map_err(|_| CryptoError::InvalidSecp256k1Scalar)?;
+    let sig = sk
+        .sign_raw(msg_32, aux_32)
+        .map_err(|_| CryptoError::InvalidBip340Signature)?;
+    Ok(sig.to_bytes())
+}
+
+/// Deterministically signs a raw 32-byte prehashed digest with a 32-byte BIP-340 Schnorr private
+/// scalar (`aux_32 = [0u8; 32]`), without double-hashing (round-trips with [`bip340_verify_raw`]).
+#[inline]
+pub fn bip340_sign_prehash(prv: &[u8], msg_hash: &[u8]) -> Result<[u8; 64], CryptoError> {
+    bip340_sign_raw_with_aux(prv, msg_hash, &[0u8; 32])
+}
+
 /// Parses a 32-byte x-only BIP-340 Schnorr public key (`btcec/v2/schnorr.ParsePubKey`).
 pub fn bip340_parse_pubkey(x_only_32: &[u8]) -> Result<SchnorrVerifyingKey, CryptoError> {
     if x_only_32.len() != 32 {
@@ -423,8 +544,6 @@ pub fn encode_base64_std(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::errors::expect_bytes;
-    use k256::ecdsa::SigningKey as SecpSigningKey;
-    use k256::schnorr::SigningKey as SchnorrSigningKey;
 
     #[test]
     fn test_empty_hash() {
@@ -633,5 +752,74 @@ mod tests {
         b.update(b"beta");
         assert_eq!(a.finalize(), sha3_256(b"zenon-alpha"));
         assert_eq!(b.finalize(), sha3_256(b"zenon-beta"));
+    }
+
+    #[test]
+    fn test_secp256k1_and_bip340_signing_wrappers_roundtrip() {
+        let mut prv = [0u8; 32];
+        prv[31] = 0x2a;
+        let msg = keccak256_bytes(b"zenon swap / bridge / ptlc digest");
+
+        // secp256k1 pubkey derivation (uncompressed + compressed) and recoverable signing.
+        let uncompressed = secp256k1_pubkey_uncompressed(&prv).unwrap();
+        let compressed = secp256k1_pubkey_compressed(&prv).unwrap();
+        assert_eq!(uncompressed[0], 0x04);
+        assert!(compressed[0] == 0x02 || compressed[0] == 0x03);
+        assert_eq!(
+            secp256k1_decompress_pubkey(&compressed).unwrap(),
+            uncompressed
+        );
+
+        let sig65 = secp256k1_sign_prehash_recoverable(&prv, &msg).unwrap();
+        assert!(sig65[64] <= 3);
+        assert_eq!(
+            secp256k1_recover_pubkey(&msg, &sig65).unwrap(),
+            uncompressed
+        );
+
+        // BIP-340 x-only pubkey derivation and prehash/aux signing round-trip with `bip340_verify_raw`.
+        let xonly = bip340_pubkey(&prv).unwrap();
+        let sig_zero_aux = bip340_sign_prehash(&prv, &msg).unwrap();
+        assert!(bip340_verify_raw(&msg, &xonly, &sig_zero_aux).is_ok());
+
+        let alt_aux = [0x55u8; 32];
+        let sig_alt_aux = bip340_sign_raw_with_aux(&prv, &msg, &alt_aux).unwrap();
+        assert!(bip340_verify_raw(&msg, &xonly, &sig_alt_aux).is_ok());
+        assert_ne!(sig_zero_aux, sig_alt_aux);
+
+        // Length & invalid-scalar validation.
+        assert_eq!(
+            secp256k1_pubkey_uncompressed(&[1u8; 31]),
+            Err(CryptoError::InvalidScalarLength {
+                expected: 32,
+                got: 31,
+            })
+        );
+        assert_eq!(
+            secp256k1_pubkey_compressed(&[0u8; 32]),
+            Err(CryptoError::InvalidSecp256k1Scalar)
+        );
+        assert_eq!(
+            secp256k1_sign_prehash_recoverable(&prv, b"short"),
+            Err(CryptoError::InvalidMessageLength {
+                expected: 32,
+                got: 5,
+            })
+        );
+        assert_eq!(
+            bip340_pubkey(&[0xffu8; 32]),
+            Err(CryptoError::InvalidSecp256k1Scalar)
+        );
+        assert_eq!(
+            bip340_sign_prehash(&prv, b"short"),
+            Err(CryptoError::InvalidMessageLength {
+                expected: 32,
+                got: 5,
+            })
+        );
+        assert_eq!(
+            bip340_sign_raw_with_aux(&[0u8; 32], &msg, &alt_aux),
+            Err(CryptoError::InvalidSecp256k1Scalar)
+        );
     }
 }

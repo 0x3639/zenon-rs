@@ -1,45 +1,200 @@
-//! Spork-enforcement queries for [`AccountVmContextImpl`] (`vm/vm_context/spork.go`).
+//! Fallible spork-enforcement queries for [`UserVmCtx`], [`EmbeddedVmCtx`], and [`PlasmaVmCtx`]
+//! (`vm/vm_context/spork.go`).
 //!
-//! Reads spork IDs exclusively from `self.params.spork_ids` (zero global statics).
+//! Reads spork IDs exclusively from `self.params.spork_ids` (zero global statics, zero
+//! `deal_with_err`).
 
-use zenon_common::errors::deal_with_err;
+use std::sync::Arc;
 
-use super::account_context::AccountVmContextImpl;
+use zenon_common::params::ProtocolParams;
 
-impl AccountVmContextImpl {
-    pub(super) fn spork_is_accelerator_enforced(&self) -> bool {
-        deal_with_err(
-            self.cache_store_ref()
-                .is_spork_active(&self.params.spork_ids.accelerator),
-        )
+use crate::error::{ExecError, ExecResult};
+
+use super::account_context::{EmbeddedVmCtx, PlasmaVmCtx, UserVmCtx};
+use super::interfaces::SporkQuery;
+
+macro_rules! impl_cache_spork_query {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl $ty<'_> {
+                #[inline]
+                pub fn is_accelerator_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.accelerator)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_htlc_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.htlc)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_bridge_and_liquidity_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.bridge_and_liquidity)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_dynamic_plasma_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.dynamic_plasma)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_ptlc_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.ptlc)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_embedded_refund_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.embedded_refund)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+
+                #[inline]
+                pub fn is_epoch_reward_terms_spork_enforced(&self) -> ExecResult<bool> {
+                    self.cache_store
+                        .is_spork_active(&self.params.spork_ids.epoch_reward_terms)
+                        .map_err(ExecError::from_dwe_chain)
+                }
+            }
+
+            impl SporkQuery for $ty<'_> {
+                #[inline]
+                fn params(&self) -> &Arc<ProtocolParams> {
+                    &self.params
+                }
+
+                #[inline]
+                fn is_accelerator_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_accelerator_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_htlc_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_htlc_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_bridge_and_liquidity_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_bridge_and_liquidity_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_dynamic_plasma_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_dynamic_plasma_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_ptlc_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_ptlc_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_embedded_refund_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_embedded_refund_spork_enforced(self)
+                }
+
+                #[inline]
+                fn is_epoch_reward_terms_spork_enforced(&self) -> ExecResult<bool> {
+                    $ty::is_epoch_reward_terms_spork_enforced(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_cache_spork_query!(UserVmCtx, EmbeddedVmCtx);
+
+impl PlasmaVmCtx<'_> {
+    #[inline]
+    pub fn is_accelerator_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks
+            .is_spork_active(&self.params.spork_ids.accelerator)
     }
 
-    pub(super) fn spork_is_htlc_enforced(&self) -> bool {
-        deal_with_err(
-            self.cache_store_ref()
-                .is_spork_active(&self.params.spork_ids.htlc),
-        )
+    #[inline]
+    pub fn is_htlc_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks.is_spork_active(&self.params.spork_ids.htlc)
     }
 
-    pub(super) fn spork_is_bridge_and_liquidity_enforced(&self) -> bool {
-        deal_with_err(
-            self.cache_store_ref()
-                .is_spork_active(&self.params.spork_ids.bridge_and_liquidity),
-        )
+    #[inline]
+    pub fn is_bridge_and_liquidity_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks
+            .is_spork_active(&self.params.spork_ids.bridge_and_liquidity)
     }
 
-    pub(super) fn spork_is_dynamic_plasma_enforced(&self) -> bool {
-        deal_with_err(
-            self.cache_store_ref()
-                .is_spork_active(&self.params.spork_ids.dynamic_plasma),
-        )
+    #[inline]
+    pub fn is_dynamic_plasma_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks
+            .is_spork_active(&self.params.spork_ids.dynamic_plasma)
     }
 
-    pub(super) fn spork_is_ptlc_enforced(&self) -> bool {
-        deal_with_err(
-            self.cache_store_ref()
-                .is_spork_active(&self.params.spork_ids.ptlc),
-        )
+    #[inline]
+    pub fn is_ptlc_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks.is_spork_active(&self.params.spork_ids.ptlc)
+    }
+
+    #[inline]
+    pub fn is_embedded_refund_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks
+            .is_spork_active(&self.params.spork_ids.embedded_refund)
+    }
+
+    #[inline]
+    pub fn is_epoch_reward_terms_spork_enforced(&self) -> ExecResult<bool> {
+        self.sporks
+            .is_spork_active(&self.params.spork_ids.epoch_reward_terms)
+    }
+}
+
+impl SporkQuery for PlasmaVmCtx<'_> {
+    #[inline]
+    fn params(&self) -> &Arc<ProtocolParams> {
+        &self.params
+    }
+
+    #[inline]
+    fn is_accelerator_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_accelerator_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_htlc_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_htlc_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_bridge_and_liquidity_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_bridge_and_liquidity_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_dynamic_plasma_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_dynamic_plasma_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_ptlc_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_ptlc_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_embedded_refund_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_embedded_refund_spork_enforced(self)
+    }
+
+    #[inline]
+    fn is_epoch_reward_terms_spork_enforced(&self) -> ExecResult<bool> {
+        PlasmaVmCtx::is_epoch_reward_terms_spork_enforced(self)
     }
 }
 
@@ -48,38 +203,54 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
-    use zenon_chain::store::Cache;
+    use zenon_chain::store::CacheReader;
     use zenon_chain::ChainError;
-    use zenon_common::db::Patch;
+    use zenon_common::math::U256;
     use zenon_common::params::{ProtocolParams, SporkKind};
+    use zenon_common::storage::KvError;
     use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork};
-    use zenon_nom::DetailedMomentum;
 
-    use crate::vm_context::{new_account_context_with_params, AccountVmContext};
+    use crate::vm_context::PlasmaVmCtx;
 
     struct SetSporkCache {
         active: HashSet<Hash>,
     }
 
-    impl Cache for SetSporkCache {
+    impl CacheReader for SetSporkCache {
         fn identifier(&self) -> HashHeight {
             HashHeight::ZERO
         }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
+
         fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
             Ok(self.active.contains(&implemented.spork_id))
         }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
+    }
+
+    struct CorruptSporkCache;
+
+    impl CacheReader for CorruptSporkCache {
+        fn identifier(&self) -> HashHeight {
+            HashHeight::ZERO
         }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
+
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
+        }
+
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
+        }
+
+        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
+            Err(ChainError::Kv(KvError::Corrupt("bad page".into())))
         }
     }
 
@@ -96,19 +267,19 @@ mod tests {
         active.insert(custom_dp);
         active.insert(custom_refund);
 
-        let ctx = new_account_context_with_params(
-            None,
-            None,
-            Some(Arc::new(SetSporkCache { active })),
-            None,
-            params,
-        );
-        assert!(ctx.is_dynamic_plasma_spork_enforced());
-        assert!(ctx.is_embedded_refund_spork_enforced());
-        assert!(!ctx.is_accelerator_spork_enforced());
-        assert!(!ctx.is_htlc_spork_enforced());
-        assert!(!ctx.is_bridge_and_liquidity_spork_enforced());
-        assert!(!ctx.is_ptlc_spork_enforced());
-        assert!(!ctx.is_epoch_reward_terms_spork_enforced());
+        let ctx = PlasmaVmCtx::new(Arc::new(SetSporkCache { active }), Arc::clone(&params));
+        assert!(ctx.is_dynamic_plasma_spork_enforced().unwrap());
+        assert!(ctx.is_embedded_refund_spork_enforced().unwrap());
+        assert!(!ctx.is_accelerator_spork_enforced().unwrap());
+        assert!(!ctx.is_htlc_spork_enforced().unwrap());
+        assert!(!ctx.is_bridge_and_liquidity_spork_enforced().unwrap());
+        assert!(!ctx.is_ptlc_spork_enforced().unwrap());
+        assert!(!ctx.is_epoch_reward_terms_spork_enforced().unwrap());
+
+        let corrupt_ctx = PlasmaVmCtx::new(Arc::new(CorruptSporkCache), params);
+        assert!(corrupt_ctx
+            .is_dynamic_plasma_spork_enforced()
+            .unwrap_err()
+            .is_fatal_store());
     }
 }

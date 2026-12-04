@@ -1500,4 +1500,94 @@ mod tests {
             .compute_pillar_delegations_if_frontier(id2_b)
             .is_some());
     }
+
+    #[test]
+    fn get_momentum_before_time_falls_back_when_timestamp_index_unbootstrapped() {
+        struct TestGenesis(Momentum);
+        impl Genesis for TestGenesis {
+            fn chain_identifier(&self) -> u64 {
+                1
+            }
+            fn is_genesis_momentum(&self, hash: Hash) -> bool {
+                self.0.hash == hash
+            }
+            fn get_genesis_momentum(&self) -> Momentum {
+                self.0.clone()
+            }
+            fn get_genesis_transaction(&self) -> MomentumTransaction {
+                MomentumTransaction::new(self.0.clone(), Patch::new())
+            }
+            fn get_spork_address(&self) -> Option<Address> {
+                None
+            }
+        }
+
+        let dir = TempDir::new("unbootstrapped_ts_fallback");
+        let genesis: Arc<dyn Genesis> = Arc::new(TestGenesis(
+            make_tx(1, MomentumContent::default(), Patch::new()).momentum,
+        ));
+
+        // Populate heights 1..=3 (timestamps 1_700_000_010, 020, 030) through a persistent store.
+        {
+            let store = VersionedStore::open_redb(&dir.0, test_store_cfg()).unwrap();
+            let pool = new_momentum_pool(store, "redb", Some(Arc::clone(&genesis)));
+            commit_chain(&pool, 3);
+            assert_eq!(pool.frontier_view().frontier(), test_hash_height(3));
+        }
+
+        // Reopen a fresh MomentumPool over the persisted store WITHOUT calling bootstrap_indexes().
+        let store2 = VersionedStore::open_redb(&dir.0, test_store_cfg()).unwrap();
+        let reopened = new_momentum_pool(store2, "redb", Some(genesis));
+        assert_eq!(reopened.frontier_view().frontier(), test_hash_height(3));
+        assert_eq!(reopened.timestamp_index().len(), 0);
+        assert_eq!(reopened.timestamp_index().frontier_id(), HashHeight::ZERO);
+
+        let before_genesis = UNIX_EPOCH + Duration::from_secs(1_700_000_005);
+        let between_2_and_3 = UNIX_EPOCH + Duration::from_secs(1_700_000_025);
+        let after_tip = UNIX_EPOCH + Duration::from_secs(1_700_000_035);
+
+        // Unbootstrapped TimestampIndex must miss the frontier guard and fall back to MomentumStore.
+        assert!(reopened
+            .get_momentum_before_time(before_genesis)
+            .unwrap()
+            .is_none());
+        let m2_fallback = reopened
+            .get_momentum_before_time(between_2_and_3)
+            .unwrap()
+            .expect("unbootstrapped fallback must find height 2");
+        assert_eq!(m2_fallback.identifier(), test_hash_height(2));
+        let m3_fallback = reopened
+            .get_momentum_before_time(after_tip)
+            .unwrap()
+            .expect("unbootstrapped fallback must find height 3");
+        assert_eq!(m3_fallback.identifier(), test_hash_height(3));
+
+        // After bootstrap_indexes(), the indexed fast path must return exact identical results.
+        reopened.bootstrap_indexes().unwrap();
+        assert_eq!(reopened.timestamp_index().len(), 3);
+        assert_eq!(
+            reopened.timestamp_index().frontier_id(),
+            test_hash_height(3)
+        );
+        assert!(reopened
+            .get_momentum_before_time(before_genesis)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            reopened
+                .get_momentum_before_time(between_2_and_3)
+                .unwrap()
+                .unwrap()
+                .identifier(),
+            test_hash_height(2)
+        );
+        assert_eq!(
+            reopened
+                .get_momentum_before_time(after_tip)
+                .unwrap()
+                .unwrap()
+                .identifier(),
+            test_hash_height(3)
+        );
+    }
 }

@@ -18,7 +18,7 @@ use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATIO
 use super::error::DefinitionError;
 use super::macros::{
     collect_strict, decode_var_values, get_or_empty, i512_to_wire_bytes, key_with_prefix,
-    or_default_if_nonexistent, scan_prefix, scan_prefix_panic,
+    or_default_if_nonexistent, scan_prefix,
 };
 use super::serde_helpers::bigint_string;
 
@@ -82,7 +82,7 @@ pub const FEE_TOKEN_PAIR_VARIABLE_NAME: &str = "feeTokenPair";
 pub const TOKEN_PAIR_VARIABLE_NAME: &str = "tokenPair";
 
 pub static ABI_BRIDGE: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_BRIDGE));
+    LazyLock::new(|| AbiContract::from_json(JSON_BRIDGE).expect("valid static embedded ABI JSON"));
 
 pub const WRAP_TOKEN_REQUEST_KEY_PREFIX: [u8; 1] = [1];
 pub const UNWRAP_TOKEN_REQUEST_KEY_PREFIX: [u8; 1] = [2];
@@ -387,11 +387,12 @@ pub fn get_network_info_variable(
 
 pub fn get_network_list(db: &dyn KvRead) -> Result<Vec<NetworkInfo>, DefinitionError> {
     let mut list = Vec::new();
-    scan_prefix_panic(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
+    scan_prefix(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
         if let Ok(info) = parse_network_info_variable(val) {
             list.push(info);
         }
-    });
+        Ok(())
+    })?;
     Ok(list)
 }
 

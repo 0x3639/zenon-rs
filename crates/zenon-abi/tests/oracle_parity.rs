@@ -556,7 +556,7 @@ fn oracle_parity_aliased_dynamic_array_cases() {
         {"type":"function","name":"strings","inputs":[{"name":"v","type":"string[]"}]},
         {"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]}
     ]"#;
-    let contract = AbiContract::from_json_panic(ALIAS_ABI);
+    let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
     let vectors = load_abi_vectors();
     assert_eq!(vectors.aliased_dynamic_array_cases.len(), 5);
 
@@ -782,7 +782,7 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                 assert_eq!(encode_hex(&proj.key()), case.storage_key_hex);
                 assert_eq!(encode_hex(&proj.data()), case.storage_value_hex);
 
-                proj.save(&mut store);
+                proj.save(&mut store).unwrap();
                 let loaded = get_project_entry(&store, id).unwrap();
                 assert_eq!(loaded, proj);
                 assert_eq!(
@@ -810,7 +810,7 @@ fn oracle_parity_non_utf8_method_and_storage_cases() {
                 assert_eq!(encode_hex(&pv.key()), case.storage_key_hex);
                 assert_eq!(encode_hex(&pv.data()), case.storage_value_hex);
 
-                pv.save(&mut store);
+                pv.save(&mut store).unwrap();
                 let loaded = get_pillar_vote(&store, id, &raw_name).unwrap();
                 assert_eq!(loaded, pv);
                 assert_eq!(

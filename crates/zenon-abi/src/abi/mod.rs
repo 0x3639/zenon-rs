@@ -99,7 +99,7 @@ mod tests {
             {"type":"function","name":"take","inputs":[{"name":"n","type":"uint256"}]},
             {"type":"variable","name":"held","inputs":[{"name":"n","type":"int256"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(PACK_BOUNDS_ABI);
+        let contract = AbiContract::from_json(PACK_BOUNDS_ABI).unwrap();
         for n in u256_cases() {
             let want = expected_u256(n);
             let before = n.to_string();
@@ -261,7 +261,7 @@ mod tests {
             {"type":"function","name":"addresses","inputs":[{"name":"v","type":"address[]"},{"name":"n","type":"uint64"}]},
             {"type":"function","name":"addressPair","inputs":[{"name":"v","type":"address[2]"},{"name":"n","type":"uint64"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(PACK_GUARDS_ABI);
+        let contract = AbiContract::from_json(PACK_GUARDS_ABI).unwrap();
         let patterned = |n: usize| -> Vec<u8> { (1..=n).map(|i| i as u8).collect() };
 
         let methods = [
@@ -408,7 +408,7 @@ mod tests {
             {"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]},
             {"type":"function","name":"stringsThenN","inputs":[{"name":"v","type":"string[]"},{"name":"n","type":"uint64"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(ALIAS_ABI);
+        let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
 
         let word = |n: usize| -> Vec<u8> {
             let mut b = vec![0u8; WORD_SIZE];
@@ -776,7 +776,7 @@ mod tests {
         const INT_ABI: &str = r#"[
             {"type":"function","name":"f","inputs":[{"name":"a","type":"int256"},{"name":"b","type":"uint256"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(INT_ABI);
+        let contract = AbiContract::from_json(INT_ABI).unwrap();
 
         check_prop("prop_u256_wrap_and_int256_unsigned_unpack", |g| {
             let neg = g.bool();
@@ -834,7 +834,7 @@ mod tests {
             ]},
             {"type":"function","name":"flag","inputs":[{"name":"b","type":"bool"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(PAD_ABI);
+        let contract = AbiContract::from_json(PAD_ABI).unwrap();
 
         check_prop("prop_abi_bool_vs_scalar_padding", |g| {
             let u = g.boundary_u64();
@@ -900,7 +900,7 @@ mod tests {
             ]},
             {"type":"function","name":"solo","inputs":[{"name":"ss","type":"string[2]"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(ARR_ABI);
+        let contract = AbiContract::from_json(ARR_ABI).unwrap();
 
         check_prop("prop_abi_inline_fixed_array", |g| {
             let s0 = g.ascii_string(0..=40);
@@ -947,7 +947,7 @@ mod tests {
     fn prop_abi_aliased_dynamic_array_budget_guard() {
         const ALIAS_ABI: &str =
             r#"[{"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]}]"#;
-        let contract = AbiContract::from_json_panic(ALIAS_ABI);
+        let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
 
         check_prop("prop_abi_aliased_dynamic_array_budget", |g| {
             let n = g.range_usize(1..=16);
@@ -992,7 +992,7 @@ mod tests {
                 {"name":"note","type":"string"}
             ]}
         ]"#;
-        let contract = AbiContract::from_json_panic(ABI);
+        let contract = AbiContract::from_json(ABI).unwrap();
 
         check_prop("prop_abi_pr339_trailing_bytes", |g| {
             let addr = Address(g.fixed_bytes::<ADDRESS_SIZE>());
@@ -1070,7 +1070,7 @@ mod tests {
                 {"name":"x","type":"uint256"}
             ]}
         ]"#;
-        let contract = AbiContract::from_json_panic(MIX_ABI);
+        let contract = AbiContract::from_json(MIX_ABI).unwrap();
         let sel = *contract.method("mix").unwrap().id();
 
         check_prop("prop_abi_malformed_unpack_no_panic", |g| {

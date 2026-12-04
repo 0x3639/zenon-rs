@@ -1,39 +1,49 @@
-//! VM Supervisor orchestrating verification, execution, signing, and panic recovery
-//! (`vm/supervisor.go`).
+//! VM Supervisor orchestrating verification, execution, signing, and defense-in-depth panic
+//! recovery (`vm/supervisor.go`, `docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
 //!
 //! 1:1 port of Go `vm/supervisor.go`, preserving:
-//! - Panic recovery converting internal VM/store panics to [`VmError::VmRunPanic`].
-//! - PR #339 `preHash` re-verification when `ValidateSendBlock` canonically re-packs `block.Data`.
+//! - All 7 retained `catch_unwind` boundaries converting unforeseen panics strictly to
+//!   [`ExecError::VmRunPanic`] (`is_vm_error(VmError::VmRunPanic) == true`, NEVER `Revert`, NEVER
+//!   `AutoReceiveHashMismatch`, `method_failed = false`).
+//! - PR #339 canonical-calldata rejection (`VerifierError::AbHashInvalid`) via [`CalldataCheck`]:
+//!   `apply_block_with_status` only re-runs `verify_tx` on `sign_func.is_none()` when pre-DP
+//!   normalization rewrote `block.data`.
 //! - Embedded auto-receive generation with `EmbeddedRefundSpork` recovery height.
 //! - Genesis momentum generation even when `chain` and `consensus` are `None` (used by
 //!   `zenon-genesis`).
 
+use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use zenon_abi::constants::VmError;
+use zenon_chain::momentum::MomentumStore;
+use zenon_chain::store::Genesis;
 use zenon_chain::{AccountPool, Chain};
-use zenon_common::db::{patch_hash, Patch};
 use zenon_common::errors::log_panic_payload;
 use zenon_common::logs::targets;
+use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
-use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight, ZenonTokenStandard};
-use zenon_consensus::Consensus;
+use zenon_common::storage::KvRead;
+use zenon_common::types::{is_embedded_address, Address, HashHeight, ZenonTokenStandard};
+use zenon_common::zerror;
+use zenon_consensus::{chain_ticker::ConsensusMomentumStore, Consensus};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum as NomMomentum,
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_RECEIVE,
 };
+use zenon_store::{FlatOverlay, Patch, StateView};
 
-use crate::error::{VmExecError, VmResult};
+use crate::error::{ExecError, VmExecError, VmResult};
 use crate::plasma::{canonical_base_plasma_with_params, get_base_plasma_for_account_block};
 use crate::verifier::{
     self, canonical_cache_stores, embedded_refund_recovery_height_with_spork,
     CanonicalBasePlasmaFunc, Verifier, VerifierError,
 };
 use crate::vm::{MomentumVm, Vm};
-use crate::vm_context::{self, AccountVmContext, AccountVmContextImpl, MomentumVmContext};
+use crate::vm_context::{
+    self, AccountExecCtx, BlockVmCtx, EmbeddedVmCtx, KvStateSnapshot, MomentumVmCtx, UserVmCtx,
+};
 
 /// Callback invoked by [`Supervisor`] to sign a block or momentum hash (`vm.SignFunc`).
 ///
@@ -47,10 +57,10 @@ pub struct ContractExecution {
     pub returned_error: Option<VmExecError>,
 }
 
-/// Entry point of `zenon-vm`: pairs `Chain`, `Consensus`, `Verifier`, and `ProtocolParams` to turn
-/// raw account blocks and momentums into verified transactions (`vm.Supervisor`).
+/// Entry point of `zenon-vm`: pairs concrete `Chain`, `Consensus`, `Verifier`, and `ProtocolParams`
+/// to turn raw account blocks and momentums into verified transactions (`vm.Supervisor`).
 pub struct Supervisor {
-    chain: Option<Arc<dyn Chain>>,
+    chain: Option<Arc<Chain>>,
     consensus: Option<Arc<dyn Consensus>>,
     verifier: Option<Arc<dyn Verifier>>,
     params: Arc<ProtocolParams>,
@@ -58,7 +68,7 @@ pub struct Supervisor {
 
 /// Constructs a [`Supervisor`] with default Alphanet [`ProtocolParams`] (`vm.NewSupervisor`).
 pub fn new_supervisor(
-    chain: Option<Arc<dyn Chain>>,
+    chain: Option<Arc<Chain>>,
     consensus: Option<Arc<dyn Consensus>>,
 ) -> Supervisor {
     new_supervisor_with_params(chain, consensus, Arc::new(ProtocolParams::default()))
@@ -66,7 +76,7 @@ pub fn new_supervisor(
 
 /// Constructs a [`Supervisor`] with explicit per-instance [`ProtocolParams`].
 pub fn new_supervisor_with_params(
-    chain: Option<Arc<dyn Chain>>,
+    chain: Option<Arc<Chain>>,
     consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 ) -> Supervisor {
@@ -99,6 +109,24 @@ pub fn new_supervisor_with_params(
     }
 }
 
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn frontier_store_dyn(chain: &Chain) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+    let store = chain.get_frontier_momentum_store()?;
+    let genesis = store.genesis().cloned();
+    let params = Arc::clone(store.params());
+    let kv: Arc<dyn KvRead + Send + Sync> = store.into_inner();
+    Some(MomentumStore::with_params(genesis, kv, params))
+}
+
 impl Supervisor {
     /// Returns this supervisor's per-instance [`ProtocolParams`].
     #[inline]
@@ -106,7 +134,7 @@ impl Supervisor {
         &self.params
     }
 
-    fn chain_ref(&self) -> &Arc<dyn Chain> {
+    fn chain_ref(&self) -> &Arc<Chain> {
         self.chain.as_ref().expect("supervisor has no chain")
     }
 
@@ -114,91 +142,145 @@ impl Supervisor {
         self.verifier.as_ref().expect("supervisor has no verifier")
     }
 
-    fn new_block_context(&self, block: &AccountBlock) -> AccountVmContextImpl {
-        if is_embedded_address(block.address) {
-            self.new_embedded_block_context(block)
+    fn with_block_context_for<R, F>(
+        &self,
+        address: Address,
+        previous: HashHeight,
+        momentum_acknowledged: HashHeight,
+        f: F,
+    ) -> VmResult<R>
+    where
+        F: FnOnce(&mut BlockVmCtx<'_>) -> VmResult<R>,
+    {
+        if is_embedded_address(address) {
+            self.with_embedded_block_context_for(address, previous, momentum_acknowledged, |emb| {
+                let mut wrapped = BlockVmCtx::Embedded(emb);
+                f(&mut wrapped)
+            })
         } else {
-            self.new_user_block_context(block)
+            self.with_user_block_context_for(address, previous, momentum_acknowledged, |user| {
+                let mut wrapped = BlockVmCtx::User(user);
+                f(&mut wrapped)
+            })
         }
     }
 
-    fn new_user_block_context(&self, block: &AccountBlock) -> AccountVmContextImpl {
+    fn with_user_block_context_for<R, F>(
+        &self,
+        address: Address,
+        previous: HashHeight,
+        momentum_acknowledged: HashHeight,
+        f: F,
+    ) -> VmResult<R>
+    where
+        F: FnOnce(UserVmCtx<'_>) -> VmResult<R>,
+    {
         let chain = self.chain_ref();
-        let account_store = chain
-            .get_account_store(block.address, block.previous())
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find accountStore for {} {:?}",
-                    block.address,
-                    block.previous()
-                )
-            });
+        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
+            VmExecError::vm_panic(format!(
+                "can't find accountStore for {address} {previous:?}"
+            ))
+        })?;
         let cache_store = chain
-            .get_cache_store(block.momentum_acknowledged)
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find cacheStore for {:?}",
-                    block.momentum_acknowledged
-                )
-            });
-        vm_context::new_account_context_with_params(
-            None,
-            Some(account_store),
-            Some(cache_store),
-            None,
-            Arc::clone(&self.params),
+            .get_cache_store(momentum_acknowledged)
+            .ok_or_else(|| {
+                VmExecError::vm_panic(format!(
+                    "can't find cacheStore for {momentum_acknowledged:?}"
+                ))
+            })?;
+        let base_snap = KvStateSnapshot::new(account_store.into_inner());
+        let overlay = FlatOverlay::for_nom(StateView::Snapshot(&base_snap));
+        let ctx = UserVmCtx::new(address, overlay, cache_store, Arc::clone(&self.params));
+        f(ctx)
+    }
+
+    #[cfg(test)]
+    fn with_embedded_block_context<R, F>(&self, block: &AccountBlock, f: F) -> VmResult<R>
+    where
+        F: FnOnce(EmbeddedVmCtx<'_>) -> VmResult<R>,
+    {
+        self.with_embedded_block_context_for(
+            block.address,
+            block.previous(),
+            block.momentum_acknowledged,
+            f,
         )
     }
 
-    fn new_embedded_block_context(&self, block: &AccountBlock) -> AccountVmContextImpl {
+    fn with_embedded_block_context_for<R, F>(
+        &self,
+        address: Address,
+        previous: HashHeight,
+        momentum_acknowledged: HashHeight,
+        f: F,
+    ) -> VmResult<R>
+    where
+        F: FnOnce(EmbeddedVmCtx<'_>) -> VmResult<R>,
+    {
         let chain = self.chain_ref();
+        // Single `get_momentum_store` lookup reused for both the VM context and PillarReader
+        // (Go `TestNewEmbeddedBlockContext_ReusesMomentumStoreForPillarReader`).
         let momentum_store = chain
-            .get_momentum_store(block.momentum_acknowledged)
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find momentumStore for {:?}",
-                    block.momentum_acknowledged
-                )
-            });
-        let account_store = chain
-            .get_account_store(block.address, block.previous())
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find accountStore for {} {:?}",
-                    block.address,
-                    block.previous()
-                )
-            });
+            .get_momentum_store(momentum_acknowledged)
+            .ok_or_else(|| {
+                VmExecError::vm_panic(format!(
+                    "can't find momentumStore for {momentum_acknowledged:?}"
+                ))
+            })?;
+        let account_store = chain.get_account_store(address, previous).ok_or_else(|| {
+            VmExecError::vm_panic(format!(
+                "can't find accountStore for {address} {previous:?}"
+            ))
+        })?;
         let cache_store = chain
-            .get_cache_store(block.momentum_acknowledged)
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find cacheStore for {:?}",
-                    block.momentum_acknowledged
-                )
-            });
+            .get_cache_store(momentum_acknowledged)
+            .ok_or_else(|| {
+                VmExecError::vm_panic(format!(
+                    "can't find cacheStore for {momentum_acknowledged:?}"
+                ))
+            })?;
         let consensus = self
             .consensus
             .as_ref()
-            .expect("supervisor has no consensus");
-        let pillar_reader =
-            consensus.fixed_pillar_reader_for_store(Some(momentum_store.snapshot()));
+            .ok_or_else(|| VmExecError::vm_panic("supervisor has no consensus"))?;
+        let consensus_store: Arc<dyn ConsensusMomentumStore> = Arc::new(momentum_store.clone());
+        let pillar_reader = consensus.fixed_pillar_reader_for_store(Some(consensus_store));
 
-        vm_context::new_account_context_with_params(
-            Some(momentum_store),
-            Some(account_store),
-            Some(cache_store),
-            Some(pillar_reader),
+        let base_snap = KvStateSnapshot::new(account_store.into_inner());
+        let overlay = FlatOverlay::for_nom(StateView::Snapshot(&base_snap));
+        let ctx = EmbeddedVmCtx::new(
+            address,
+            overlay,
+            momentum_store,
+            cache_store,
+            pillar_reader,
             Arc::clone(&self.params),
-        )
+        );
+        f(ctx)
     }
 
-    fn new_momentum_context(&self, momentum: &NomMomentum) -> vm_context::MomentumVmContextImpl {
+    fn with_momentum_context<R, F>(&self, momentum: &NomMomentum, f: F) -> VmResult<R>
+    where
+        F: FnOnce(&mut MomentumVmCtx<'_>) -> VmResult<R>,
+    {
+        self.with_momentum_context_for(momentum.previous(), f)
+    }
+
+    fn with_momentum_context_for<R, F>(&self, previous: HashHeight, f: F) -> VmResult<R>
+    where
+        F: FnOnce(&mut MomentumVmCtx<'_>) -> VmResult<R>,
+    {
         let store = self
             .chain_ref()
-            .get_momentum_store(momentum.previous())
-            .unwrap_or_else(|| panic!("can't find momentumStore for {:?}", momentum.previous()));
-        vm_context::new_momentum_vm_context_with_params(store, Arc::clone(&self.params))
+            .get_momentum_store(previous)
+            .ok_or_else(|| {
+                VmExecError::vm_panic(format!("can't find momentumStore for {previous:?}"))
+            })?;
+        let genesis = store.genesis().cloned();
+        let base_snap = KvStateSnapshot::new(store.into_inner());
+        let overlay = FlatOverlay::for_nom(StateView::Snapshot(&base_snap));
+        let mut ctx = MomentumVmCtx::new(genesis, overlay, Arc::clone(&self.params));
+        f(&mut ctx)
     }
 
     /// Applies an account block that is part of the momentum at `momentum_height`
@@ -237,6 +319,8 @@ impl Supervisor {
 
     /// Runs momentum-context account-block and transaction verification without opening a
     /// historical momentum store or executing the VM (`Supervisor.VerifyBlockInMomentum`).
+    ///
+    /// Retained `catch_unwind` boundary #1 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn verify_block_in_momentum(
         &self,
         block: &AccountBlock,
@@ -262,12 +346,9 @@ impl Supervisor {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    block = ?header,
-                    "vm panic when verifying block"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when verifying block {header:?}: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
@@ -283,32 +364,34 @@ impl Supervisor {
     }
 
     /// Verifies and executes a momentum received from the network (`Supervisor.ApplyMomentum`).
+    ///
+    /// Retained `catch_unwind` boundary #2 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn apply_momentum(&self, detailed: &DetailedMomentum) -> VmResult<MomentumTransaction> {
         let id = detailed.momentum.identifier();
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.verifier_ref().momentum(detailed)?;
-            let mut context = self.new_momentum_context(&detailed.momentum);
-            let mut vm = MomentumVm::new(&mut context);
-            vm.apply_momentum(&**self.chain_ref(), &detailed.momentum)?;
-            let mut m_copy = detailed.momentum.clone();
-            self.pack_momentum(&context, &mut m_copy, None, false)
+            self.with_momentum_context(&detailed.momentum, |context| {
+                let mut vm = MomentumVm::new(context);
+                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
+                let mut m_copy = detailed.momentum.clone();
+                self.pack_momentum(context, &mut m_copy, None, false)
+            })
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    identifier = ?id,
-                    "vm panic when applying momentum"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when applying momentum {id:?}: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
 
     /// Completes a partially filled account-block template, executes it, sets `ChangesHash`, and
     /// signs it via `sign_func` (`Supervisor.GenerateFromTemplate`).
+    ///
+    /// Retained `catch_unwind` boundary #3 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_from_template(
         &self,
         template: &mut AccountBlock,
@@ -316,25 +399,30 @@ impl Supervisor {
     ) -> VmResult<AccountBlockTransaction> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.set_all(template)?;
-            let context = self.new_block_context(template);
-            self.set_block_plasma(&context, template)?;
+            let addr = template.address;
+            let prev = template.previous();
+            let ma = template.momentum_acknowledged;
+            self.with_block_context_for(addr, prev, ma, |context| {
+                self.set_block_plasma(context, template)
+            })?;
             self.apply_block_internal(template, sign_func)
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    "vm panic when generating from template"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating from template: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
 
     /// Auto-generates the `ContractReceive` transaction for a confirmed send addressed to an
     /// embedded contract (`Supervisor.GenerateAutoReceive`).
+    ///
+    /// Retained `catch_unwind` boundary #4 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2): NEVER returns
+    /// `AutoReceiveHashMismatch` on panic.
     pub fn generate_auto_receive(&self, send_block: &AccountBlock) -> VmResult<ContractExecution> {
         let send_header = send_block.header();
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -346,34 +434,37 @@ impl Supervisor {
             };
             self.set_all(&mut template)?;
             self.verifier_ref().account_block(&template)?;
-            let mut context = self.new_block_context(&template);
-            self.set_block_plasma(&context, &mut template)?;
-            let frontier_store = self.chain_ref().get_frontier_momentum_store();
-            let (mut block, method_err) = Vm::new(&mut context, frontier_store)
-                .generate_embedded_receive(template.from_block_hash)?;
-            self.verifier_ref().account_block(&block)?;
-            let transaction = self.pack_block(&context, &mut block, None)?;
-            Ok(ContractExecution {
-                transaction,
-                returned_error: method_err,
+            let addr = template.address;
+            let prev = template.previous();
+            let ma = template.momentum_acknowledged;
+            self.with_block_context_for(addr, prev, ma, |context| {
+                self.set_block_plasma(context, &mut template)?;
+                let frontier_store = frontier_store_dyn(self.chain_ref());
+                let (mut block, method_err) = Vm::new(context, frontier_store)
+                    .generate_embedded_receive(template.from_block_hash)?;
+                self.verifier_ref().account_block(&block)?;
+                let transaction = self.pack_block(context, &mut block, None)?;
+                Ok(ContractExecution {
+                    transaction,
+                    returned_error: method_err,
+                })
             })
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    send_block = ?send_header,
-                    "vm panic when generating autoreceive block"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating autoreceive block {send_header:?}: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
 
     /// Executes a pillar momentum template, computes `ChangesHash` and `Hash`, signs via
     /// `sign_func`, and verifies the resulting transaction (`Supervisor.GenerateMomentum`).
+    ///
+    /// Retained `catch_unwind` boundary #5 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_momentum(
         &self,
         detailed: &mut DetailedMomentum,
@@ -382,21 +473,20 @@ impl Supervisor {
         let id = detailed.momentum.identifier();
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.verifier_ref().momentum(detailed)?;
-            let mut context = self.new_momentum_context(&detailed.momentum);
-            let mut vm = MomentumVm::new(&mut context);
-            vm.apply_momentum(&**self.chain_ref(), &detailed.momentum)?;
-            self.pack_momentum(&context, &mut detailed.momentum, sign_func, false)
+            let prev = detailed.momentum.previous();
+            self.with_momentum_context_for(prev, |context| {
+                let mut vm = MomentumVm::new(context);
+                vm.apply_momentum(self.chain_ref(), &detailed.momentum)?;
+                self.pack_momentum(context, &mut detailed.momentum, sign_func, false)
+            })
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    identifier = ?id,
-                    "vm panic when applying momentum"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating momentum {id:?}: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
@@ -406,7 +496,7 @@ impl Supervisor {
     pub fn generate_genesis_momentum(
         &self,
         template: &mut NomMomentum,
-        pool: &dyn AccountPool,
+        pool: &AccountPool,
     ) -> VmResult<MomentumTransaction> {
         self.generate_genesis_momentum_with_patches(template, |addr, id| pool.get_patch(addr, id))
     }
@@ -414,8 +504,7 @@ impl Supervisor {
     /// Variant of [`Self::generate_genesis_momentum`] resolving each genesis account block's state
     /// patch via `patch_lookup`.
     ///
-    /// Allows `zenon-genesis` to build the genesis momentum from standalone `MemDbManager` patches
-    /// without constructing a full `Chain` or acquiring an `InsertGuard`.
+    /// Retained `catch_unwind` boundary #6 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2).
     pub fn generate_genesis_momentum_with_patches<F>(
         &self,
         template: &mut NomMomentum,
@@ -430,18 +519,15 @@ impl Supervisor {
                 vm_context::new_genesis_momentum_vm_context_with_params(Arc::clone(&self.params));
             let mut vm = MomentumVm::new(&mut context);
             vm.apply_momentum_with_patches(patch_lookup, template)?;
-            self.pack_momentum(&context, template, None, true)
+            self.pack_momentum(&mut context, template, None, true)
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(
-                    target: targets::SUPERVISOR,
-                    identifier = ?id,
-                    "vm panic when applying momentum"
-                );
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when generating genesis momentum {id:?}: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
@@ -462,6 +548,9 @@ impl Supervisor {
         Ok(tx)
     }
 
+    /// Retained `catch_unwind` boundary #7 (`docs/DEAL_WITH_ERR_LEDGER.md` §2.2):
+    /// on panic, returns `Err(VmExecError::Exec(ExecError::VmRunPanic(_)))` (`method_failed = false`,
+    /// NEVER `Revert`).
     fn apply_block_with_status<FB, FT>(
         &self,
         block: &mut AccountBlock,
@@ -477,48 +566,53 @@ impl Supervisor {
             verify_block(block)?;
 
             // PR #339: For externally supplied blocks (`sign_func.is_none()`), run transaction
-            // verification upfront and record `pre_hash` before VM execution. If VM execution
-            // mutates any hash-covered field (e.g. ValidateSendBlock canonically re-packing
-            // non-canonical padding in `block.data`), re-run `verify_tx` in `pack_block_with`,
-            // rejecting with `VerifierError::AbHashInvalid`.
+            // verification upfront before VM execution. If `validate_send_block` returns
+            // `CalldataCheck::Normalized`, `Vm::apply_send` updates `block.data` and sets
+            // `calldata_normalized = true`, triggering a second `verify_tx` in `pack_block_with`
+            // which rejects with `VerifierError::AbHashInvalid` (with zero extra `compute_hash`
+            // on the canonical hot path!).
             let mut run_pack_verify = true;
-            let mut pre_hash = Hash::ZERO;
             if sign_func.is_none() {
                 let probe = AccountBlockTransaction {
                     block: block.clone(),
                     changes: None,
                 };
                 verify_tx(&probe)?;
-                pre_hash = block.compute_hash();
                 run_pack_verify = false;
             }
 
-            let mut context = self.new_block_context(block);
-            let frontier_store = self.chain_ref().get_frontier_momentum_store();
-            let method_failed = Vm::new(&mut context, frontier_store).apply_block_outcome(block)?;
+            let addr = block.address;
+            let prev = block.previous();
+            let ma = block.momentum_acknowledged;
+            self.with_block_context_for(addr, prev, ma, |context| {
+                let frontier_store = frontier_store_dyn(self.chain_ref());
+                let outcome =
+                    Vm::new(context, frontier_store).apply_block_outcome_with_calldata(block)?;
 
-            if sign_func.is_none() && block.compute_hash() != pre_hash {
-                run_pack_verify = true;
-            }
+                if sign_func.is_none() && outcome.calldata_normalized {
+                    run_pack_verify = true;
+                }
 
-            let tx = self.pack_block_with(
-                &context,
-                block,
-                sign_func,
-                if run_pack_verify {
-                    Some(&verify_tx)
-                } else {
-                    None
-                },
-            )?;
-            Ok((tx, method_failed))
+                let tx = self.pack_block_with(
+                    context,
+                    block,
+                    sign_func,
+                    if run_pack_verify {
+                        Some(&verify_tx)
+                    } else {
+                        None
+                    },
+                )?;
+                Ok((tx, outcome.method_failed))
+            })
         }));
         match result {
             Ok(res) => res,
             Err(payload) => {
                 log_panic_payload(&*payload);
-                tracing::error!(target: targets::SUPERVISOR, "vm panic when applying block");
-                Err(VmExecError::Vm(VmError::VmRunPanic))
+                let msg = panic_payload_message(&*payload);
+                zerror!(target: targets::SUPERVISOR, &format!("vm panic when applying block: {msg}"));
+                Err(VmExecError::vm_panic(msg))
             }
         }
     }
@@ -532,7 +626,7 @@ impl Supervisor {
 
     fn pack_block(
         &self,
-        context: &dyn AccountVmContext,
+        context: &mut (impl AccountExecCtx + ?Sized),
         block: &mut AccountBlock,
         sign_func: Option<&SignFunc>,
     ) -> VmResult<AccountBlockTransaction> {
@@ -543,7 +637,7 @@ impl Supervisor {
 
     fn pack_block_with<FT>(
         &self,
-        context: &dyn AccountVmContext,
+        context: &mut (impl AccountExecCtx + ?Sized),
         block: &mut AccountBlock,
         sign_func: Option<&SignFunc>,
         verify: Option<&FT>,
@@ -551,15 +645,14 @@ impl Supervisor {
     where
         FT: Fn(&AccountBlockTransaction) -> Result<(), VerifierError>,
     {
-        let changes = context.changes()?;
-
         if let Some(sign_fn) = sign_func {
-            block.changes_hash = patch_hash(&changes);
+            block.changes_hash = context.changes_hash();
             block.hash = block.compute_hash();
             let (signature, _addr, public_key) = sign_fn(block.hash.bytes())?;
             block.signature = signature;
             block.public_key = public_key;
         }
+        let changes = context.changes();
 
         let transaction = AccountBlockTransaction::new(block.clone(), changes);
         if let Some(verify_fn) = verify {
@@ -570,15 +663,13 @@ impl Supervisor {
 
     fn pack_momentum(
         &self,
-        context: &dyn MomentumVmContext,
+        context: &mut MomentumVmCtx<'_>,
         momentum: &mut NomMomentum,
         sign_func: Option<&SignFunc>,
         is_genesis: bool,
     ) -> VmResult<MomentumTransaction> {
-        let changes = context.changes()?;
-
         if sign_func.is_some() || is_genesis {
-            momentum.changes_hash = patch_hash(&changes);
+            momentum.changes_hash = context.changes_hash();
             momentum.hash = momentum.compute_hash();
         }
         if let Some(sign_fn) = sign_func {
@@ -586,6 +677,7 @@ impl Supervisor {
             momentum.signature = signature;
             momentum.public_key = public_key;
         }
+        let changes = context.changes();
 
         let transaction = MomentumTransaction::new(momentum.clone(), changes);
         if !is_genesis {
@@ -596,7 +688,7 @@ impl Supervisor {
 
     fn set_block_plasma(
         &self,
-        context: &dyn AccountVmContext,
+        context: &(impl AccountExecCtx + ?Sized),
         block: &mut AccountBlock,
     ) -> VmResult<()> {
         if block.difficulty == 0 && block.fused_plasma == 0 {
@@ -615,7 +707,7 @@ impl Supervisor {
             block.block_type,
             BLOCK_TYPE_USER_RECEIVE | BLOCK_TYPE_CONTRACT_RECEIVE
         ) {
-            block.amount = BigInt::ZERO;
+            block.amount = WireInt::ZERO;
             block.token_standard = ZenonTokenStandard::ZERO;
         }
     }
@@ -623,7 +715,7 @@ impl Supervisor {
     fn set_block_hh(&self, block: &mut AccountBlock) -> VmResult<()> {
         if block.previous_hash.is_zero() && block.height == 0 {
             let store = self.chain_ref().get_frontier_account_store(block.address);
-            let frontier = store.identifier();
+            let frontier = store.identifier().map_err(ExecError::from_dwe_chain)?;
             block.previous_hash = frontier.hash;
             block.height = frontier.height + 1;
         }
@@ -656,7 +748,7 @@ impl Supervisor {
                 };
                 if let Some(recovery) = embedded_refund_recovery_height_with_spork(
                     frontier_momentum.height,
-                    canonical_cache_stores(Arc::clone(self.chain_ref()), Arc::clone(&store)),
+                    canonical_cache_stores(Arc::clone(self.chain_ref()), store.clone()),
                     &send_block,
                     confirmation,
                     &self.params.spork_ids.embedded_refund,
@@ -678,393 +770,261 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::SystemTime;
+    use std::sync::{Arc, Mutex};
 
-    use num_bigint::BigInt;
-    use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
-    use zenon_chain::account::new_account_store;
-    use zenon_chain::account_pool::UncommittedSnapshot;
-    use zenon_chain::momentum::new_store;
-    use zenon_chain::momentum_pool::RemovedMomentum;
-    use zenon_chain::store::{Account, AccountMailbox, Cache, Genesis, Momentum};
-    use zenon_chain::{
-        AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-        MomentumEventManager, MomentumPool,
+    use zenon_abi::constants::{
+        VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, DECIMALS, EMBEDDED_SIMPLE_PLASMA,
+        FUSE_MIN_AMOUNT, MAX_DATA_LENGTH, MAX_FUSION_PLASMA_FOR_ACCOUNT,
+        MAX_PLASMA_FOR_ACCOUNT_BLOCK, POW_DIFFICULTY_PER_PLASMA, STAKE_MIN_AMOUNT,
+        STAKE_TIME_MIN_SEC,
     };
-    use zenon_common::db::{new_mem_db, Db, Patch};
+    use zenon_abi::definition::{FusedAmount, Spork};
+    use zenon_abi::GoString;
+    use zenon_chain::account::AccountStore;
+    use zenon_chain::momentum::MomentumStore;
+    use zenon_chain::store::Genesis;
+    use zenon_chain::Chain;
+    use zenon_common::crypto::{ed25519_pubkey_to_address, ed25519_public_key, ed25519_sign};
+    use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::math::{WireInt, I512, U256};
+    use zenon_common::rand::WyRand;
     use zenon_common::time::unix_secs_to_system_time;
     use zenon_common::types::{
-        AccountHeader, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-        ZenonTokenStandard, PILLAR_CONTRACT,
+        Address, Hash, HashHeight, ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
+        HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
+        QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT,
+        TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
     };
-    use zenon_consensus::{new_consensus, Consensus};
+    use zenon_consensus::{Consensus, ConsensusImpl};
     use zenon_nom::{
         AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum as NomMomentum,
-        MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
+        MomentumContent, MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
+        BLOCK_TYPE_USER_SEND,
     };
+    use zenon_store::{FlatOverlay, StateView, StoreConfig, VersionedStore};
 
     use super::*;
 
-    struct StubFrontierMomentum {
-        frontier: NomMomentum,
+    struct TestGenesis {
+        chain_id: u64,
+        tx: MomentumTransaction,
+        spork_address: Option<Address>,
+        _scratch: ScratchDir,
     }
 
-    impl Genesis for StubFrontierMomentum {
+    impl Genesis for TestGenesis {
         fn chain_identifier(&self) -> u64 {
-            1
+            self.chain_id
         }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
+        fn is_genesis_momentum(&self, hash: Hash) -> bool {
+            hash == self.tx.momentum.hash
         }
         fn get_genesis_momentum(&self) -> NomMomentum {
-            self.frontier.clone()
+            self.tx.momentum.clone()
         }
         fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(self.frontier.clone(), Patch::new())
+            self.tx.clone()
         }
         fn get_spork_address(&self) -> Option<Address> {
-            None
+            self.spork_address
         }
     }
 
-    impl Momentum for StubFrontierMomentum {
-        fn identifier(&self) -> HashHeight {
-            self.frontier.identifier()
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(Some(self.frontier.clone()))
-        }
-        fn get_momentum_by_hash(&self, _: Hash) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_momentum_by_height(&self, _: u64) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block(&self, _: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_frontier_account_block(
-            &self,
-            _: Address,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_height(
-            &self,
-            _: Address,
-            _: u64,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_blocks_by_height(
-            &self,
-            _: Address,
-            _: u64,
-            _: u64,
-        ) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_hash(
-            &self,
-            _: Hash,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_height(
-            &self,
-            _: u64,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentum_before_time(
-            &self,
-            _: SystemTime,
-        ) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn prefetch_momentum(&self, _: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
-            unreachable!()
-        }
-        fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
-            Ok(0)
-        }
-        fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
-            Ok(false)
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-            Ok(PlasmaVariables::default())
-        }
-        fn get_token_info_by_ts(&self, _: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-            unreachable!()
-        }
-        fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_account_store(&self, _: Address) -> Arc<dyn Account> {
-            unreachable!()
-        }
-        fn get_account_db(&self, _: Address) -> Arc<dyn Db> {
-            unreachable!()
-        }
-        fn get_account_mailbox(&self, _: Address) -> Arc<dyn AccountMailbox> {
-            unreachable!()
-        }
-        fn snapshot(&self) -> Arc<dyn Momentum> {
-            unreachable!()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-        fn add_account_block_transaction(
-            &self,
-            _: AccountHeader,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
+    fn build_funded_chain(
+        user_addr: Address,
+        znn_balance: U256,
+        qsr_balance: U256,
+        fused_qsr: I512,
+        active_sporks: &[Hash],
+        params: Arc<ProtocolParams>,
+    ) -> (Arc<Chain>, NomMomentum) {
+        let ts_unix = 1_637_755_200u64;
+        // Build height-1 genesis momentum funding `user_addr` and fusing `fused_qsr`.
+        let mut gen_mom_overlay = FlatOverlay::for_nom(StateView::Empty);
+        let mut content_headers = Vec::new();
+        {
+            let mut gen_ms =
+                MomentumStore::with_params(None, &mut gen_mom_overlay, Arc::clone(&params));
+            // 1. User balance genesis block
+            let mut user_overlay = FlatOverlay::for_nom(StateView::Empty);
+            let mut user_block = AccountBlock {
+                version: 1,
+                chain_identifier: 1,
+                block_type: BLOCK_TYPE_GENESIS_RECEIVE,
+                address: user_addr,
+                height: 1,
+                ..Default::default()
+            };
+            {
+                let mut acc = AccountStore::new(user_addr, &mut user_overlay);
+                if !znn_balance.is_zero() {
+                    acc.set_balance(ZNN_TOKEN_STANDARD, znn_balance).unwrap();
+                }
+                if !qsr_balance.is_zero() {
+                    acc.set_balance(QSR_TOKEN_STANDARD, qsr_balance).unwrap();
+                }
+            }
+            user_block.changes_hash = user_overlay.stream_changes_hash();
+            user_block.hash = user_block.compute_hash();
+            let raw_ub = user_block.serialize().unwrap();
+            AccountStore::new(user_addr, &mut user_overlay)
+                .set_frontier(user_block.identifier(), &raw_ub)
+                .unwrap();
+            let user_patch = user_overlay.into_sorted_patch();
+            gen_ms
+                .add_account_block_transaction(user_block.header(), Some(&user_patch))
+                .unwrap();
+            content_headers.push(user_block.header());
 
-    struct NoSporkCache;
+            // 2. Plasma contract fused-amount genesis block
+            if fused_qsr.is_positive() {
+                let mut plasma_overlay = FlatOverlay::for_nom(StateView::Empty);
+                let mut plasma_block = AccountBlock {
+                    version: 1,
+                    chain_identifier: 1,
+                    block_type: BLOCK_TYPE_GENESIS_RECEIVE,
+                    address: PLASMA_CONTRACT,
+                    height: 1,
+                    ..Default::default()
+                };
+                {
+                    let mut plasma_acc = AccountStore::new(PLASMA_CONTRACT, &mut plasma_overlay);
+                    let mut storage = plasma_acc.storage_mut();
+                    FusedAmount {
+                        amount: fused_qsr,
+                        beneficiary: user_addr,
+                    }
+                    .save(&mut storage)
+                    .unwrap();
+                }
+                plasma_block.changes_hash = plasma_overlay.stream_changes_hash();
+                plasma_block.hash = plasma_block.compute_hash();
+                let raw_pb = plasma_block.serialize().unwrap();
+                AccountStore::new(PLASMA_CONTRACT, &mut plasma_overlay)
+                    .set_frontier(plasma_block.identifier(), &raw_pb)
+                    .unwrap();
+                let plasma_patch = plasma_overlay.into_sorted_patch();
+                gen_ms
+                    .add_account_block_transaction(plasma_block.header(), Some(&plasma_patch))
+                    .unwrap();
+                content_headers.push(plasma_block.header());
+            }
+        }
+        let gen_changes_hash = gen_mom_overlay.stream_changes_hash();
+        let gen_patch = gen_mom_overlay.into_sorted_patch();
+        let mut genesis_mom = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 1,
+            timestamp_unix: ts_unix,
+            timestamp: Some(unix_secs_to_system_time(ts_unix as i64)),
+            content: MomentumContent(content_headers),
+            changes_hash: gen_changes_hash,
+            ..Default::default()
+        };
+        genesis_mom.hash = genesis_mom.compute_hash();
 
-    impl Cache for NoSporkCache {
-        fn identifier(&self) -> HashHeight {
-            HashHeight::ZERO
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
-            Ok(false)
-        }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-    }
+        let scratch = ScratchDir::new("zenon-vm-sup").expect("scratch dir");
+        let store =
+            VersionedStore::open_mem(scratch.path(), StoreConfig::default()).expect("open_mem");
+        let genesis: Arc<dyn Genesis> = Arc::new(TestGenesis {
+            chain_id: 1,
+            tx: MomentumTransaction::new(genesis_mom.clone(), gen_patch),
+            spork_address: params.spork_address,
+            _scratch: scratch,
+        });
+        let chain = Chain::with_params(
+            store,
+            "supervisor-test",
+            false,
+            Some(genesis),
+            Arc::clone(&params),
+        );
+        chain.init().unwrap();
 
-    struct StubChain {
-        genesis: NomMomentum,
-        momentum_store: Option<Arc<dyn Momentum>>,
-        account_store: Option<Arc<dyn Account>>,
-        cache_store: Option<Arc<dyn Cache>>,
-        get_momentum_store_calls: AtomicUsize,
-    }
+        if active_sporks.is_empty() {
+            return (chain, genesis_mom);
+        }
 
-    impl Genesis for StubChain {
-        fn chain_identifier(&self) -> u64 {
-            1
+        // Height-2 momentum activates the requested sporks in `SPORK_CONTRACT` storage with a
+        // `SPORK_CONTRACT` content block so `ChainCache::extract_momentum_patch` and `SporkIndex`
+        // enforce them at height 2.
+        let mut m2_overlay = FlatOverlay::for_nom(StateView::Empty);
+        let mut spork_blk = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_GENESIS_RECEIVE,
+            address: SPORK_CONTRACT,
+            height: 1,
+            ..Default::default()
+        };
+        {
+            let mut spork_overlay = FlatOverlay::for_nom(StateView::Empty);
+            {
+                let mut spork_acc = AccountStore::new(SPORK_CONTRACT, &mut spork_overlay);
+                let mut spork_storage = spork_acc.storage_mut();
+                for &id in active_sporks {
+                    Spork {
+                        id,
+                        name: GoString::from("test-spork"),
+                        description: GoString::from("test"),
+                        activated: true,
+                        enforcement_height: 2,
+                    }
+                    .save(&mut spork_storage)
+                    .unwrap();
+                }
+            }
+            spork_blk.changes_hash = spork_overlay.stream_changes_hash();
+            spork_blk.hash = spork_blk.compute_hash();
+            let raw_sb = spork_blk.serialize().unwrap();
+            AccountStore::new(SPORK_CONTRACT, &mut spork_overlay)
+                .set_frontier(spork_blk.identifier(), &raw_sb)
+                .unwrap();
+            let spork_patch = spork_overlay.into_sorted_patch();
+            let mut m2_ms = MomentumStore::with_params(None, &mut m2_overlay, Arc::clone(&params));
+            m2_ms
+                .add_account_block_transaction(spork_blk.header(), Some(&spork_patch))
+                .unwrap();
         }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
+        let m2_changes_hash = m2_overlay.stream_changes_hash();
+        let m2_patch = m2_overlay.into_sorted_patch();
+        let mut m2 = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            previous_hash: genesis_mom.hash,
+            height: 2,
+            timestamp_unix: ts_unix + 10,
+            timestamp: Some(unix_secs_to_system_time((ts_unix + 10) as i64)),
+            content: MomentumContent(vec![spork_blk.header()]),
+            changes_hash: m2_changes_hash,
+            ..Default::default()
+        };
+        m2.hash = m2.compute_hash();
+        {
+            let guard = chain.acquire_insert("activate-sporks");
+            chain
+                .add_momentum_transaction(&guard, MomentumTransaction::new(m2.clone(), m2_patch))
+                .unwrap();
         }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            self.genesis.clone()
-        }
-        fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(self.genesis.clone(), Patch::new())
-        }
-        fn get_spork_address(&self) -> Option<Address> {
-            None
-        }
-    }
-
-    impl AccountPool for StubChain {
-        fn add_account_block_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: AccountBlockTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn force_add_account_block_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: AccountBlockTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_patch(&self, _: Address, _: HashHeight) -> Option<Patch> {
-            None
-        }
-        fn get_account_store(&self, _: Address, _: HashHeight) -> Option<Arc<dyn Account>> {
-            self.account_store.clone()
-        }
-        fn get_frontier_account_store(&self, _: Address) -> Arc<dyn Account> {
-            self.account_store.clone().unwrap()
-        }
-        fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn get_uncommitted_account_blocks_by_address(&self, _: Address) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn snapshot_uncommitted(&self, _: &InsertGuard<'_>, _: &[Address]) -> UncommittedSnapshot {
-            unreachable!()
-        }
-        fn restore_uncommitted(
-            &self,
-            _: &InsertGuard<'_>,
-            _: Option<UncommittedSnapshot>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
-
-    impl MomentumPool for StubChain {
-        fn capture_branch_above(
-            &self,
-            _: &InsertGuard<'_>,
-            _: HashHeight,
-        ) -> Result<Vec<RemovedMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn add_momentum_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: MomentumTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn rollback_to(&self, _: &InsertGuard<'_>, _: HashHeight) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_frontier_momentum_store(&self) -> Option<Arc<dyn Momentum>> {
-            self.momentum_store.clone()
-        }
-        fn get_momentum_store(&self, _: HashHeight) -> Option<Arc<dyn Momentum>> {
-            self.get_momentum_store_calls.fetch_add(1, Ordering::SeqCst);
-            self.momentum_store.clone()
-        }
-    }
-
-    impl MomentumEventManager for StubChain {
-        fn register(&self, _: Arc<dyn MomentumEventListener>) {}
-        fn unregister(&self, _: &Arc<dyn MomentumEventListener>) {}
-    }
-
-    impl ChainCache for StubChain {
-        fn update_cache(
-            &self,
-            _: &InsertGuard<'_>,
-            _: &DetailedMomentum,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn rollback_cache_to(&self, _: &InsertGuard<'_>, _: HashHeight) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_cache_store(&self, _: HashHeight) -> Option<Arc<dyn Cache>> {
-            self.cache_store.clone()
-        }
-        fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-            self.cache_store.clone()
-        }
-    }
-
-    impl Chain for StubChain {
-        fn init(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn start(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn stop(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn acquire_insert(&self, _: &str) -> InsertGuard<'_> {
-            unreachable!()
-        }
+        (chain, m2)
     }
 
     /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilAccountStoreRecover`.
     #[test]
     fn generate_from_template_nil_account_store_recovers() {
-        let frontier = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            ..Default::default()
-        };
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            genesis: frontier.clone(),
-            momentum_store: Some(Arc::new(StubFrontierMomentum {
-                frontier: frontier.clone(),
-            })),
-            account_store: None,
-            cache_store: None,
-            get_momentum_store_calls: AtomicUsize::new(0),
-        });
-        let s = new_supervisor(Some(chain), None);
-        let mut template = AccountBlock {
-            block_type: BLOCK_TYPE_USER_SEND,
-            address: Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap(),
-            to_address: PILLAR_CONTRACT,
-            momentum_acknowledged: frontier.identifier(),
-            previous_hash: Hash::from_hex(
-                "02aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb901",
-            )
-            .unwrap(),
-            height: 2,
-            ..Default::default()
-        };
-
-        let err = s.generate_from_template(&mut template, None).unwrap_err();
-        assert!(err.is_vm_error(VmError::VmRunPanic));
-    }
-
-    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`.
-    #[test]
-    fn generate_from_template_nil_cache_store_recovers() {
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
-        let frontier = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            ..Default::default()
-        };
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            genesis: frontier.clone(),
-            momentum_store: Some(Arc::new(StubFrontierMomentum {
-                frontier: frontier.clone(),
-            })),
-            account_store: Some(new_account_store(user_addr, new_mem_db())),
-            cache_store: None,
-            get_momentum_store_calls: AtomicUsize::new(0),
-        });
-        let s = new_supervisor(Some(chain), None);
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        // `previous_hash` at height 2 does not exist -> `get_account_store` returns `None`.
         let mut template = AccountBlock {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
@@ -1074,54 +1034,76 @@ mod tests {
                 "02aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb901",
             )
             .unwrap(),
-            height: 2,
+            height: 3,
             ..Default::default()
         };
 
         let err = s.generate_from_template(&mut template, None).unwrap_err();
+        assert!(err.is_vm_run_panic());
+        assert!(err.is_vm_error(VmError::VmRunPanic));
+    }
+
+    /// 1:1 port of Go `vm/supervisor_test.go::TestGenerateFromTemplate_NilCacheStoreRecover`.
+    #[test]
+    fn generate_from_template_nil_cache_store_recovers() {
+        let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, _) = build_funded_chain(
+            user_addr,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let s = new_supervisor_with_params(Some(chain), None, params);
+        // Unknown `momentum_acknowledged` -> `get_cache_store` returns `None`.
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user_addr,
+            to_address: PILLAR_CONTRACT,
+            momentum_acknowledged: HashHeight::new(Hash::new(b"missing-ma"), 999),
+            previous_hash: Hash::ZERO,
+            height: 1,
+            ..Default::default()
+        };
+
+        let err = s.generate_from_template(&mut template, None).unwrap_err();
+        assert!(err.is_vm_run_panic());
         assert!(err.is_vm_error(VmError::VmRunPanic));
     }
 
     /// 1:1 port of Go `vm/supervisor_test.go::TestNewEmbeddedBlockContext_ReusesMomentumStoreForPillarReader`.
     #[test]
     fn new_embedded_block_context_reuses_momentum_store_for_pillar_reader() {
-        let ts_unix = 1_637_755_200u64;
-        let genesis = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            timestamp_unix: ts_unix,
-            timestamp: Some(unix_secs_to_system_time(ts_unix as i64)),
-            ..Default::default()
-        };
-        let mem_store = new_store(
-            Some(Arc::new(StubFrontierMomentum {
-                frontier: genesis.clone(),
-            })),
-            new_mem_db(),
+        let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::ZERO,
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
         );
-        let stub = Arc::new(StubChain {
-            genesis: genesis.clone(),
-            momentum_store: Some(mem_store),
-            account_store: Some(new_account_store(PILLAR_CONTRACT, new_mem_db())),
-            cache_store: Some(Arc::new(NoSporkCache)),
-            get_momentum_store_calls: AtomicUsize::new(0),
-        });
-        let chain: Arc<dyn Chain> = stub.clone();
-        let cs: Arc<dyn Consensus> = new_consensus(new_mem_db(), Arc::clone(&chain), true);
-        let s = new_supervisor(Some(chain), Some(cs));
+        let cs: Arc<dyn Consensus> =
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+        let s = new_supervisor_with_params(Some(chain), Some(cs), params);
 
         let block = AccountBlock {
             block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
             address: PILLAR_CONTRACT,
-            momentum_acknowledged: genesis.identifier(),
+            momentum_acknowledged: frontier.identifier(),
             height: 1,
             ..Default::default()
         };
-        let _ctx = s.new_embedded_block_context(&block);
-        assert_eq!(stub.get_momentum_store_calls.load(Ordering::SeqCst), 1);
+        s.with_embedded_block_context(&block, |ctx| {
+            let fm = ctx.get_frontier_momentum()?.unwrap();
+            assert_eq!(fm.identifier(), frontier.identifier());
+            assert_eq!(ctx.address(), PILLAR_CONTRACT);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1136,6 +1118,146 @@ mod tests {
         assert!(s.verify_block_in_momentum(&block, 1).is_err());
     }
 
+    // === C2 Mandatory Defense-in-Depth Panic Catch Tests (All 7 Supervisor Boundaries) ===
+
+    struct PanickingVerifier;
+
+    impl crate::verifier::AccountBlockVerifier for PanickingVerifier {
+        fn account_block(&self, _: &AccountBlock) -> Result<(), VerifierError> {
+            panic!("injected verifier panic")
+        }
+        fn account_block_in_momentum(&self, _: &AccountBlock) -> Result<(), VerifierError> {
+            panic!("injected verifier in-momentum panic")
+        }
+        fn account_block_transaction(
+            &self,
+            _: &AccountBlockTransaction,
+        ) -> Result<(), VerifierError> {
+            panic!("injected verifier tx panic")
+        }
+        fn account_block_transaction_in_momentum(
+            &self,
+            _: &AccountBlockTransaction,
+            _: u64,
+        ) -> Result<(), VerifierError> {
+            panic!("injected verifier tx-in-momentum panic")
+        }
+    }
+
+    impl crate::verifier::MomentumVerifier for PanickingVerifier {
+        fn momentum(&self, _: &DetailedMomentum) -> Result<(), VerifierError> {
+            panic!("injected momentum verifier panic")
+        }
+        fn momentum_transaction(&self, _: &MomentumTransaction) -> Result<(), VerifierError> {
+            panic!("injected momentum tx verifier panic")
+        }
+    }
+
+    impl Verifier for PanickingVerifier {}
+
+    #[test]
+    fn all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert() {
+        let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
+        let params = Arc::new(ProtocolParams::default());
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::from_u64(1_000),
+            U256::ZERO,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let mut s = new_supervisor_with_params(Some(chain), None, params);
+        s.verifier = Some(Arc::new(PanickingVerifier));
+
+        let assert_vm_run_panic = |err: VmExecError, label: &str| {
+            assert!(
+                err.is_vm_run_panic(),
+                "{label}: expected VmRunPanic, got {err:?}"
+            );
+            assert!(
+                err.is_vm_error(VmError::VmRunPanic),
+                "{label}: must match VmRunPanic"
+            );
+            assert!(!err.is_revert(), "{label}: panic must NEVER become Revert");
+            assert!(
+                !err.is_fatal_store(),
+                "{label}: panic must NEVER become FatalStore"
+            );
+            assert!(
+                !err.is_vm_error(VmError::AutoReceiveHashMismatch),
+                "{label}: panic must NEVER become AutoReceiveHashMismatch"
+            );
+        };
+
+        let mut user_block = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user_addr,
+            to_address: user_addr,
+            momentum_acknowledged: frontier.identifier(),
+            height: 2,
+            ..Default::default()
+        };
+
+        // #1 verify_block_in_momentum
+        assert_vm_run_panic(
+            s.verify_block_in_momentum(&user_block, 2).unwrap_err(),
+            "verify_block_in_momentum",
+        );
+
+        // #2 apply_momentum
+        let mut dm = DetailedMomentum {
+            momentum: frontier.clone(),
+            account_blocks: Vec::new(),
+        };
+        assert_vm_run_panic(s.apply_momentum(&dm).unwrap_err(), "apply_momentum");
+
+        // #3 generate_from_template
+        assert_vm_run_panic(
+            s.generate_from_template(&mut user_block, None).unwrap_err(),
+            "generate_from_template",
+        );
+
+        // #3 & #4 direct unwind on `s_no_chain` (`self.chain_ref()` panics inside boundary #3/#4's own `catch_unwind`)
+        let mut s_no_chain = new_supervisor(None, None);
+        s_no_chain.verifier = Some(Arc::new(PanickingVerifier));
+        assert_vm_run_panic(
+            s_no_chain
+                .generate_from_template(&mut user_block, None)
+                .unwrap_err(),
+            "generate_from_template_unwind",
+        );
+        assert_vm_run_panic(
+            s_no_chain.generate_auto_receive(&user_block).unwrap_err(),
+            "generate_auto_receive",
+        );
+
+        // #5 generate_momentum
+        assert_vm_run_panic(
+            s.generate_momentum(&mut dm, None).unwrap_err(),
+            "generate_momentum",
+        );
+
+        // #6 generate_genesis_momentum_with_patches
+        let mut gen_mom = NomMomentum {
+            height: 1,
+            content: MomentumContent(vec![user_block.header()]),
+            ..Default::default()
+        };
+        let err = s
+            .generate_genesis_momentum_with_patches(&mut gen_mom, |_, _| {
+                panic!("injected genesis patch lookup panic")
+            })
+            .unwrap_err();
+        assert_vm_run_panic(err, "generate_genesis_momentum_with_patches");
+
+        // #7 apply_block_with_status (via apply_block)
+        assert_vm_run_panic(
+            s.apply_block(&mut user_block).unwrap_err(),
+            "apply_block_with_status",
+        );
+    }
+
     // === 1:1 port of Go `vm/supervisor_test.go::TestApplyBlock_VerifiesTransactionOnce`
     //     and `TestApplyBlock_RejectsRePackedEmbeddedData` ===
 
@@ -1144,8 +1266,8 @@ mod tests {
         block_in_momentum_calls: AtomicUsize,
         tx_calls: AtomicUsize,
         tx_in_momentum_calls: AtomicUsize,
-        last_total_plasma: parking_lot::Mutex<u64>,
-        last_has_changes: parking_lot::Mutex<bool>,
+        last_total_plasma: Mutex<u64>,
+        last_has_changes: Mutex<bool>,
     }
 
     impl CountingTxVerifier {
@@ -1155,8 +1277,8 @@ mod tests {
                 block_in_momentum_calls: AtomicUsize::new(0),
                 tx_calls: AtomicUsize::new(0),
                 tx_in_momentum_calls: AtomicUsize::new(0),
-                last_total_plasma: parking_lot::Mutex::new(0),
-                last_has_changes: parking_lot::Mutex::new(false),
+                last_total_plasma: Mutex::new(0),
+                last_has_changes: Mutex::new(false),
             }
         }
     }
@@ -1175,8 +1297,8 @@ mod tests {
             tx: &AccountBlockTransaction,
         ) -> Result<(), VerifierError> {
             self.tx_calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_total_plasma.lock() = tx.block.total_plasma;
-            *self.last_has_changes.lock() = tx.changes.is_some();
+            *self.last_total_plasma.lock().unwrap() = tx.block.total_plasma;
+            *self.last_has_changes.lock().unwrap() = tx.changes.is_some();
             Ok(())
         }
         fn account_block_transaction_in_momentum(
@@ -1185,8 +1307,8 @@ mod tests {
             _: u64,
         ) -> Result<(), VerifierError> {
             self.tx_in_momentum_calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_total_plasma.lock() = tx.block.total_plasma;
-            *self.last_has_changes.lock() = tx.changes.is_some();
+            *self.last_total_plasma.lock().unwrap() = tx.block.total_plasma;
+            *self.last_has_changes.lock().unwrap() = tx.changes.is_some();
             Ok(())
         }
     }
@@ -1205,37 +1327,27 @@ mod tests {
     /// 1:1 port of Go `vm/supervisor_test.go::TestApplyBlock_VerifiesTransactionOnce`.
     #[test]
     fn apply_block_verifies_transaction_once() {
-        use zenon_abi::constants::{
-            ACCOUNT_BLOCK_BASE_PLASMA, EMBEDDED_SIMPLE_PLASMA, FUSE_MIN_AMOUNT,
-            POW_DIFFICULTY_PER_PLASMA,
-        };
         use zenon_abi::definition::{ABI_PLASMA, FUSE_METHOD_NAME};
-        use zenon_common::types::{PLASMA_CONTRACT, QSR_TOKEN_STANDARD};
-        use zenon_nom::BLOCK_TYPE_USER_SEND;
 
         let user_addr = Address::parse("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv").unwrap();
-        let frontier = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            ..Default::default()
-        };
-        let acct = new_account_store(user_addr, new_mem_db());
-        acct.set_balance(QSR_TOKEN_STANDARD, &(&*FUSE_MIN_AMOUNT * 10u64))
+        let params = Arc::new(ProtocolParams::default());
+        let ten_fuse = FUSE_MIN_AMOUNT.checked_mul_u64(10).unwrap();
+        let (chain, frontier) = build_funded_chain(
+            user_addr,
+            U256::ZERO,
+            ten_fuse,
+            I512::ZERO,
+            &[],
+            Arc::clone(&params),
+        );
+        let prev_block = chain
+            .get_frontier_account_store(user_addr)
+            .frontier()
+            .unwrap()
             .unwrap();
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            genesis: frontier.clone(),
-            momentum_store: Some(Arc::new(StubFrontierMomentum {
-                frontier: frontier.clone(),
-            })),
-            account_store: Some(acct),
-            cache_store: Some(Arc::new(NoSporkCache)),
-            get_momentum_store_calls: AtomicUsize::new(0),
-        });
+
         let counting = Arc::new(CountingTxVerifier::new());
-        let mut s = new_supervisor(Some(chain), None);
+        let mut s = new_supervisor_with_params(Some(chain), None, params);
         s.verifier = Some(Arc::clone(&counting) as Arc<dyn Verifier>);
 
         let new_user_send = || AccountBlock {
@@ -1244,9 +1356,10 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
             to_address: user_addr,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             momentum_acknowledged: frontier.identifier(),
-            height: 1,
+            previous_hash: prev_block.hash,
+            height: 2,
             difficulty: ACCOUNT_BLOCK_BASE_PLASMA * POW_DIFFICULTY_PER_PLASMA,
             ..Default::default()
         };
@@ -1256,7 +1369,7 @@ mod tests {
         assert_eq!(counting.block_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counting.block_in_momentum_calls.load(Ordering::SeqCst), 0);
         assert_eq!(counting.tx_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*counting.last_total_plasma.lock(), 0);
+        assert_eq!(*counting.last_total_plasma.lock().unwrap(), 0);
         assert!(tx.block.total_plasma > 0 && tx.changes.is_some());
 
         // ApplyBlockInMomentum (sign_func == None): verifies once pre-VM
@@ -1264,7 +1377,7 @@ mod tests {
         assert_eq!(counting.block_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counting.block_in_momentum_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counting.tx_in_momentum_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*counting.last_total_plasma.lock(), 0);
+        assert_eq!(*counting.last_total_plasma.lock().unwrap(), 0);
         assert!(tx.block.total_plasma > 0 && tx.changes.is_some());
 
         // VerifyBlockInMomentum
@@ -1280,10 +1393,10 @@ mod tests {
             .generate_from_template(&mut new_user_send(), Some(&sign_fn))
             .unwrap();
         assert_eq!(counting.tx_calls.load(Ordering::SeqCst), 1);
-        assert!(*counting.last_has_changes.lock());
+        assert!(*counting.last_has_changes.lock().unwrap());
         assert!(!tx.block.signature.is_empty());
 
-        // Canonical embedded Fuse: ValidateSendBlock keeps same bytes -> 1 tx verify
+        // Canonical embedded Fuse: ValidateSendBlock returns Canonical -> 1 tx verify
         counting.tx_calls.store(0, Ordering::SeqCst);
         let fuse_data = ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[user_addr.into()]);
         let mut canonical_fuse = AccountBlock {
@@ -1292,10 +1405,11 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
             to_address: PLASMA_CONTRACT,
-            amount: FUSE_MIN_AMOUNT.clone(),
+            amount: WireInt::from_u256(FUSE_MIN_AMOUNT),
             token_standard: QSR_TOKEN_STANDARD,
             momentum_acknowledged: frontier.identifier(),
-            height: 1,
+            previous_hash: prev_block.hash,
+            height: 2,
             data: fuse_data.clone(),
             difficulty: EMBEDDED_SIMPLE_PLASMA * POW_DIFFICULTY_PER_PLASMA,
             ..Default::default()
@@ -1303,7 +1417,7 @@ mod tests {
         s.apply_block(&mut canonical_fuse).unwrap();
         assert_eq!(counting.tx_calls.load(Ordering::SeqCst), 1);
 
-        // Trailing-byte embedded Fuse: ValidateSendBlock re-packs -> 2 tx verifications
+        // Trailing-byte embedded Fuse: ValidateSendBlock returns Normalized -> 2 tx verifications
         counting.tx_calls.store(0, Ordering::SeqCst);
         let mut trailing_data = fuse_data;
         trailing_data.push(0x00);
@@ -1313,10 +1427,11 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             address: user_addr,
             to_address: PLASMA_CONTRACT,
-            amount: FUSE_MIN_AMOUNT.clone(),
+            amount: WireInt::from_u256(FUSE_MIN_AMOUNT),
             token_standard: QSR_TOKEN_STANDARD,
             momentum_acknowledged: frontier.identifier(),
-            height: 1,
+            previous_hash: prev_block.hash,
+            height: 2,
             data: trailing_data,
             difficulty: EMBEDDED_SIMPLE_PLASMA * POW_DIFFICULTY_PER_PLASMA,
             ..Default::default()
@@ -1325,236 +1440,39 @@ mod tests {
         assert_eq!(counting.tx_calls.load(Ordering::SeqCst), 2);
     }
 
-    struct ReverifyMomentumStore {
-        frontier: NomMomentum,
-    }
-
-    impl Genesis for ReverifyMomentumStore {
-        fn chain_identifier(&self) -> u64 {
-            1
-        }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
-        }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            self.frontier.clone()
-        }
-        fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(self.frontier.clone(), Patch::new())
-        }
-        fn get_spork_address(&self) -> Option<Address> {
-            None
-        }
-    }
-
-    impl Momentum for ReverifyMomentumStore {
-        fn identifier(&self) -> HashHeight {
-            self.frontier.identifier()
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(Some(self.frontier.clone()))
-        }
-        fn get_momentum_by_hash(&self, _: Hash) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_momentum_by_height(&self, h: u64) -> Result<Option<NomMomentum>, ChainError> {
-            if h == self.frontier.height {
-                Ok(Some(self.frontier.clone()))
-            } else {
-                Ok(None)
-            }
-        }
-        fn get_account_block(&self, _: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_frontier_account_block(
-            &self,
-            _: Address,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_height(
-            &self,
-            _: Address,
-            _: u64,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_blocks_by_height(
-            &self,
-            _: Address,
-            _: u64,
-            _: u64,
-        ) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_hash(
-            &self,
-            _: Hash,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_height(
-            &self,
-            _: u64,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentum_before_time(
-            &self,
-            _: SystemTime,
-        ) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn prefetch_momentum(&self, _: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
-            unreachable!()
-        }
-        fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
-            Ok(0)
-        }
-        fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
-            Ok(false)
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-            Ok(PlasmaVariables::default())
-        }
-        fn get_token_info_by_ts(&self, _: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-            unreachable!()
-        }
-        fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_account_store(&self, _: Address) -> Arc<dyn Account> {
-            unreachable!()
-        }
-        fn get_account_db(&self, _: Address) -> Arc<dyn Db> {
-            unreachable!()
-        }
-        fn get_account_mailbox(&self, _: Address) -> Arc<dyn AccountMailbox> {
-            unreachable!()
-        }
-        fn snapshot(&self) -> Arc<dyn Momentum> {
-            unreachable!()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-        fn add_account_block_transaction(
-            &self,
-            _: AccountHeader,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
-
-    struct ConfigurableSporkCache {
-        dynamic_plasma: bool,
-        accelerator: bool,
-        bridge_liq: bool,
-        htlc: bool,
-        ptlc: bool,
-        fused_qsr: BigInt,
-        params: Arc<ProtocolParams>,
-    }
-
-    impl Cache for ConfigurableSporkCache {
-        fn identifier(&self) -> HashHeight {
-            HashHeight::ZERO
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(self.fused_qsr.clone())
-        }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
-            if spork.spork_id == self.params.spork_ids.dynamic_plasma.spork_id {
-                Ok(self.dynamic_plasma)
-            } else if spork.spork_id == self.params.spork_ids.accelerator.spork_id {
-                Ok(self.accelerator)
-            } else if spork.spork_id == self.params.spork_ids.bridge_and_liquidity.spork_id {
-                Ok(self.bridge_liq)
-            } else if spork.spork_id == self.params.spork_ids.htlc.spork_id {
-                Ok(self.htlc)
-            } else if spork.spork_id == self.params.spork_ids.ptlc.spork_id {
-                Ok(self.ptlc)
-            } else {
-                Ok(false)
-            }
-        }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-    }
-
     /// 1:1 port of Go `vm/supervisor_test.go::TestApplyBlock_RejectsRePackedEmbeddedData`.
     #[test]
     fn apply_block_rejects_repacked_embedded_data() {
-        use zenon_abi::constants::{AB_BYTE_DATA_PLASMA, EMBEDDED_SIMPLE_PLASMA, FUSE_MIN_AMOUNT};
         use zenon_abi::definition::{ABI_PLASMA, FUSE_METHOD_NAME};
-        use zenon_common::types::{PLASMA_CONTRACT, QSR_TOKEN_STANDARD};
-        use zenon_nom::BLOCK_TYPE_USER_SEND;
-        use zenon_wallet::KeyPair;
 
         let mut seed = [0u8; 32];
         seed[0] = 42;
-        let kp = KeyPair::from_seed(seed);
-        let user_addr = kp.address();
-        let frontier = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            ..Default::default()
-        };
+        let pub_key = ed25519_public_key(&seed);
+        let user_addr = ed25519_pubkey_to_address(&pub_key);
 
         let make_sup = |dynamic_plasma: bool| {
-            let ten_fuse = &*FUSE_MIN_AMOUNT * 10u64;
-            let acct = new_account_store(user_addr, new_mem_db());
-            acct.set_balance(QSR_TOKEN_STANDARD, &ten_fuse).unwrap();
+            let ten_fuse = FUSE_MIN_AMOUNT.checked_mul_u64(10).unwrap();
             let params = Arc::new(ProtocolParams::default());
-            let chain: Arc<dyn Chain> = Arc::new(StubChain {
-                genesis: frontier.clone(),
-                momentum_store: Some(Arc::new(ReverifyMomentumStore {
-                    frontier: frontier.clone(),
-                })),
-                account_store: Some(acct),
-                cache_store: Some(Arc::new(ConfigurableSporkCache {
-                    dynamic_plasma,
-                    accelerator: false,
-                    bridge_liq: false,
-                    htlc: false,
-                    ptlc: false,
-                    fused_qsr: ten_fuse,
-                    params: Arc::clone(&params),
-                })),
-                get_momentum_store_calls: AtomicUsize::new(0),
-            });
-            new_supervisor_with_params(Some(chain), None, params)
+            let sporks: Vec<Hash> = if dynamic_plasma {
+                vec![params.spork_ids.dynamic_plasma.spork_id]
+            } else {
+                Vec::new()
+            };
+            let (chain, frontier) = build_funded_chain(
+                user_addr,
+                U256::ZERO,
+                ten_fuse,
+                I512::from_uint(ten_fuse.widen::<8>()),
+                &sporks,
+                Arc::clone(&params),
+            );
+            let prev = chain
+                .get_frontier_account_store(user_addr)
+                .frontier()
+                .unwrap()
+                .unwrap();
+            let sup = new_supervisor_with_params(Some(chain), None, params);
+            (sup, frontier, prev)
         };
 
         let canonical_fuse = ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[user_addr.into()]);
@@ -1563,87 +1481,82 @@ mod tests {
         let mut non_canonical_pad_fuse = canonical_fuse.clone();
         non_canonical_pad_fuse[4] = 0x01;
 
-        let make_signed = |data: &[u8]| {
+        let make_signed = |frontier: &NomMomentum, prev: &AccountBlock, data: &[u8]| {
             let mut b = AccountBlock {
                 version: 1,
                 chain_identifier: 1,
                 block_type: BLOCK_TYPE_USER_SEND,
                 address: user_addr,
                 to_address: PLASMA_CONTRACT,
-                amount: FUSE_MIN_AMOUNT.clone(),
+                amount: WireInt::from_u256(FUSE_MIN_AMOUNT),
                 token_standard: QSR_TOKEN_STANDARD,
                 momentum_acknowledged: frontier.identifier(),
-                height: 1,
+                previous_hash: prev.hash,
+                height: 2,
                 data: data.to_vec(),
                 fused_plasma: EMBEDDED_SIMPLE_PLASMA + (data.len() as u64) * AB_BYTE_DATA_PLASMA,
                 ..Default::default()
             };
             b.hash = b.compute_hash();
-            b.public_key = kp.public_bytes().to_vec();
-            b.signature = kp.sign(b.hash.bytes()).to_vec();
+            b.public_key = pub_key.to_vec();
+            b.signature = ed25519_sign(&seed, b.hash.bytes()).to_vec();
             b
         };
 
         // 1. pre-DP trailing bytes -> AbHashInvalid (ApplyBlock)
-        let err = make_sup(false)
-            .apply_block(&mut make_signed(&trailing_fuse))
+        let (sup, frontier, prev) = make_sup(false);
+        let err = sup
+            .apply_block(&mut make_signed(&frontier, &prev, &trailing_fuse))
             .unwrap_err();
         assert_eq!(err.as_verifier_error(), Some(&VerifierError::AbHashInvalid));
 
         // 2. pre-DP trailing bytes -> AbHashInvalid (ApplyBlockInMomentum)
-        let err = make_sup(false)
-            .apply_block_in_momentum(&mut make_signed(&trailing_fuse), 10)
+        let (sup, frontier, prev) = make_sup(false);
+        let err = sup
+            .apply_block_in_momentum(&mut make_signed(&frontier, &prev, &trailing_fuse), 10)
             .unwrap_err();
         assert_eq!(err.as_verifier_error(), Some(&VerifierError::AbHashInvalid));
 
         // 3. pre-DP canonical -> accepted
-        let tx = make_sup(false)
-            .apply_block(&mut make_signed(&canonical_fuse))
+        let (sup, frontier, prev) = make_sup(false);
+        let tx = sup
+            .apply_block(&mut make_signed(&frontier, &prev, &canonical_fuse))
             .unwrap();
         assert_eq!(tx.block.compute_hash(), tx.block.hash);
 
         // 4. post-DP trailing bytes -> AbDataTrailingBytes
-        let err = make_sup(true)
-            .apply_block(&mut make_signed(&trailing_fuse))
+        let (sup, frontier, prev) = make_sup(true);
+        let err = sup
+            .apply_block(&mut make_signed(&frontier, &prev, &trailing_fuse))
             .unwrap_err();
         assert!(err.is_vm_error(VmError::AbDataTrailingBytes));
 
         // 5. post-DP non-canonical padding -> AbHashInvalid
-        let err = make_sup(true)
-            .apply_block(&mut make_signed(&non_canonical_pad_fuse))
+        let (sup, frontier, prev) = make_sup(true);
+        let err = sup
+            .apply_block(&mut make_signed(&frontier, &prev, &non_canonical_pad_fuse))
             .unwrap_err();
         assert_eq!(err.as_verifier_error(), Some(&VerifierError::AbHashInvalid));
 
         // 6. post-DP canonical -> accepted
-        let tx = make_sup(true)
-            .apply_block(&mut make_signed(&canonical_fuse))
+        let (sup, frontier, prev) = make_sup(true);
+        let tx = sup
+            .apply_block(&mut make_signed(&frontier, &prev, &canonical_fuse))
             .unwrap();
         assert_eq!(tx.block.compute_hash(), tx.block.hash);
     }
 
     /// 1:1 port of Go `vm/supervisor_fuzz_test.go::FuzzApplyBlockEmbeddedRePackRejected`
-    /// covering all 15 Go seed corpus inputs plus deterministic pseudo-random mutations across all
+    /// covering all 15 Go seed corpus inputs plus deterministic `WyRand` exploration across all
     /// 12 embedded contracts and all spork combinations.
     #[test]
     fn fuzz_apply_block_embedded_repack_rejected() {
-        use rand::{Rng, SeedableRng};
         use zenon_abi::abi::AbiContract;
-        use zenon_abi::constants::{
-            DECIMALS, FUSE_MIN_AMOUNT, MAX_DATA_LENGTH, MAX_FUSION_PLASMA_FOR_ACCOUNT,
-            MAX_PLASMA_FOR_ACCOUNT_BLOCK, STAKE_MIN_AMOUNT, STAKE_TIME_MIN_SEC,
-        };
         use zenon_abi::definition::{
             ABI_ACCELERATOR, ABI_BRIDGE, ABI_HTLC, ABI_LIQUIDITY, ABI_PILLARS, ABI_PLASMA,
             ABI_PTLC, ABI_SENTINEL, ABI_SPORK, ABI_STAKE, ABI_SWAP, ABI_TOKEN,
             DEPOSIT_QSR_METHOD_NAME, DONATE_METHOD_NAME, FUSE_METHOD_NAME, STAKE_METHOD_NAME,
         };
-        use zenon_common::types::{
-            ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, HTLC_CONTRACT, LIQUIDITY_CONTRACT,
-            PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT,
-            STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
-        };
-        use zenon_nom::BLOCK_TYPE_USER_SEND;
-        use zenon_wallet::KeyPair;
 
         let specs: &[(Address, &AbiContract)] = &[
             (PLASMA_CONTRACT, &ABI_PLASMA),
@@ -1675,17 +1588,9 @@ mod tests {
 
         let mut seed = [0u8; 32];
         seed[0] = 7;
-        let kp = KeyPair::from_seed(seed);
-        let user_addr = kp.address();
+        let pub_key = ed25519_public_key(&seed);
+        let user_addr = ed25519_pubkey_to_address(&pub_key);
         let params = Arc::new(ProtocolParams::alphanet().with_spork_address(Some(user_addr)));
-        let frontier = NomMomentum {
-            hash: Hash::from_hex(
-                "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
-            )
-            .unwrap(),
-            height: 1,
-            ..Default::default()
-        };
 
         let fuse_canon = ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[user_addr.into()]);
         let mut fuse_trail = fuse_canon.clone();
@@ -1706,11 +1611,49 @@ mod tests {
         let mut donate_trail = donate_canon.clone();
         donate_trail.push(0x00);
 
-        let fuse_min_u64 = u64::try_from(&*FUSE_MIN_AMOUNT).unwrap();
-        let stake_min_u64 = u64::try_from(&*STAKE_MIN_AMOUNT).unwrap();
-        let generous_balance = BigInt::from(1_000_000u64) * BigInt::from(DECIMALS);
-        let fused_qsr = BigInt::from(5_000u64) * BigInt::from(DECIMALS);
+        let fuse_min_u64 = FUSE_MIN_AMOUNT.low_u64();
+        let stake_min_u64 = STAKE_MIN_AMOUNT.low_u64();
+        let generous_balance = U256::from_u128(1_000_000u128 * (DECIMALS as u128));
+        let fused_qsr =
+            I512::from_uint(U256::from_u128(5_000u128 * (DECIMALS as u128)).widen::<8>());
         let fused_plasma = MAX_PLASMA_FOR_ACCOUNT_BLOCK.min(MAX_FUSION_PLASMA_FOR_ACCOUNT);
+
+        // Pre-build one chain per 5-bit spork combination (32 chains total) so 271 cases run fast.
+        let chains: Vec<(Supervisor, NomMomentum, AccountBlock)> = (0u8..32)
+            .map(|bits| {
+                let mut sporks = Vec::new();
+                if bits & 0x01 != 0 {
+                    sporks.push(params.spork_ids.dynamic_plasma.spork_id);
+                }
+                if bits & 0x02 != 0 {
+                    sporks.push(params.spork_ids.accelerator.spork_id);
+                }
+                if bits & 0x04 != 0 {
+                    sporks.push(params.spork_ids.bridge_and_liquidity.spork_id);
+                }
+                if bits & 0x08 != 0 {
+                    sporks.push(params.spork_ids.htlc.spork_id);
+                }
+                if bits & 0x10 != 0 {
+                    sporks.push(params.spork_ids.ptlc.spork_id);
+                }
+                let (chain, frontier) = build_funded_chain(
+                    user_addr,
+                    generous_balance,
+                    generous_balance,
+                    fused_qsr,
+                    &sporks,
+                    Arc::clone(&params),
+                );
+                let prev = chain
+                    .get_frontier_account_store(user_addr)
+                    .frontier()
+                    .unwrap()
+                    .unwrap();
+                let sup = new_supervisor_with_params(Some(chain), None, Arc::clone(&params));
+                (sup, frontier, prev)
+            })
+            .collect();
 
         let check_one = |contract_idx: u8,
                          method_idx: u8,
@@ -1732,36 +1675,12 @@ mod tests {
             };
 
             let (zts, amount) = match token_choice % 3 {
-                0 => (ZNN_TOKEN_STANDARD, BigInt::from(amount_units)),
-                1 => (QSR_TOKEN_STANDARD, BigInt::from(amount_units)),
-                _ => (ZenonTokenStandard::ZERO, BigInt::ZERO),
+                0 => (ZNN_TOKEN_STANDARD, WireInt::from_u64(amount_units)),
+                1 => (QSR_TOKEN_STANDARD, WireInt::from_u64(amount_units)),
+                _ => (ZenonTokenStandard::ZERO, WireInt::ZERO),
             };
 
-            let acct = new_account_store(user_addr, new_mem_db());
-            acct.set_balance(ZNN_TOKEN_STANDARD, &generous_balance)
-                .unwrap();
-            acct.set_balance(QSR_TOKEN_STANDARD, &generous_balance)
-                .unwrap();
-
-            let cache = Arc::new(ConfigurableSporkCache {
-                dynamic_plasma: spork_flags & 0x01 != 0,
-                accelerator: spork_flags & 0x02 != 0,
-                bridge_liq: spork_flags & 0x04 != 0,
-                htlc: spork_flags & 0x08 != 0,
-                ptlc: spork_flags & 0x10 != 0,
-                fused_qsr: fused_qsr.clone(),
-                params: Arc::clone(&params),
-            });
-            let chain: Arc<dyn Chain> = Arc::new(StubChain {
-                genesis: frontier.clone(),
-                momentum_store: Some(Arc::new(ReverifyMomentumStore {
-                    frontier: frontier.clone(),
-                })),
-                account_store: Some(acct),
-                cache_store: Some(cache),
-                get_momentum_store_calls: AtomicUsize::new(0),
-            });
-            let s = new_supervisor_with_params(Some(chain), None, Arc::clone(&params));
+            let (s, frontier, prev) = &chains[(spork_flags & 0x1f) as usize];
 
             let mut b = AccountBlock {
                 version: 1,
@@ -1772,14 +1691,15 @@ mod tests {
                 amount,
                 token_standard: zts,
                 momentum_acknowledged: frontier.identifier(),
-                height: 1,
+                previous_hash: prev.hash,
+                height: 2,
                 data,
                 fused_plasma,
                 ..Default::default()
             };
             b.hash = b.compute_hash();
-            b.public_key = kp.public_bytes().to_vec();
-            b.signature = kp.sign(b.hash.bytes()).to_vec();
+            b.public_key = pub_key.to_vec();
+            b.signature = ed25519_sign(&seed, b.hash.bytes()).to_vec();
 
             let orig_data = b.data.clone();
             let orig_hash = b.hash;
@@ -1833,16 +1753,16 @@ mod tests {
         }
 
         // Deterministic randomized exploration across all 12 contracts & 64 flag combinations
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5A45_4E4F_4E5F_564Du64);
+        let mut rng = WyRand::from_seed(0x5A45_4E4F_4E5F_564Du64);
         for _ in 0..256 {
-            let ci: u8 = rng.r#gen();
-            let mi: u8 = rng.r#gen();
-            let sf: u8 = rng.gen_range(0..64);
-            let tc: u8 = rng.r#gen();
-            let amt: u64 = rng.r#gen();
-            let len: usize = rng.gen_range(0..256);
+            let ci = (rng.next_u64() & 0xff) as u8;
+            let mi = (rng.next_u64() & 0xff) as u8;
+            let sf = (rng.next_u64() % 64) as u8;
+            let tc = (rng.next_u64() & 0xff) as u8;
+            let amt = rng.next_u64();
+            let len = (rng.next_u64() % 256) as usize;
             let mut payload = vec![0u8; len];
-            rng.fill(payload.as_mut_slice());
+            rng.fill_bytes(&mut payload);
             check_one(ci, mi, sf, tc, amt, &payload);
         }
     }

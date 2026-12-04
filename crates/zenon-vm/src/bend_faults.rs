@@ -95,9 +95,7 @@ mod imp {
     #[cfg(test)]
     use std::cell::Cell;
     use std::collections::BTreeSet;
-    use std::sync::OnceLock;
-
-    use parking_lot::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     use super::BEND_FAULT_ENV_VAR;
 
@@ -118,7 +116,10 @@ mod imp {
 
     /// Records that fault hook `name` was activated (without printing).
     pub fn record_armed(name: &'static str) {
-        registry().lock().insert(name);
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name);
     }
 
     /// Returns `true` iff `ZENON_BEND_FAULT` exactly matches `name`, recording activation in the
@@ -143,12 +144,17 @@ mod imp {
 
     /// Returns a sorted snapshot of all fault names armed so far.
     pub fn armed_faults() -> Vec<&'static str> {
-        registry().lock().iter().copied().collect()
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// Drains and returns a sorted list of all fault names armed so far.
     pub fn take_armed_faults() -> Vec<&'static str> {
-        let mut guard = registry().lock();
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         let out: Vec<&'static str> = guard.iter().copied().collect();
         guard.clear();
         out
@@ -156,7 +162,7 @@ mod imp {
 
     /// Clears all recorded armed fault names.
     pub fn clear_armed_faults() {
-        registry().lock().clear();
+        registry().lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Executes `f` with a scoped thread-local fault selection (`Some(name)` or `None` for
@@ -174,7 +180,10 @@ mod imp {
             }
         }
 
-        let _lock = TEST_FAULT_LOCK.get_or_init(|| Mutex::new(())).lock();
+        let _lock = TEST_FAULT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = TEST_FAULT_OVERRIDE.replace(Some(fault));
         let _reset = ResetGuard(prev);
         clear_armed_faults();

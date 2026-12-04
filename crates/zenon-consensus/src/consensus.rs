@@ -4,9 +4,10 @@
 //! [`SealVerifier`], and [`ConsensusDb`] (`TableId::Consensus`):
 //! - Registers `points` and `election_manager` as [`MomentumEventListener`]s on `chain` on
 //!   [`Consensus::start`] and unregisters them on [`Consensus::stop`].
-//! - Replaces the dedicated raw OS `Condvar` thread with a structured [`TaskGroup`] timer task
-//!   (`tokio::time::sleep` + [`CancellationToken`] when inside a Tokio runtime, with an isolated
-//!   sync fallback when called outside a runtime).
+//! - Runs the producer-slot broadcast loop on a [`TaskGroup`]-owned OS thread
+//!   (`zenon-consensus-work`) with [`SyncSleepSignal`] (`Condvar` + [`CancellationToken`]) so
+//!   blocking store reads and synchronous [`EventListener`] callbacks never stall a Tokio runtime
+//!   and [`Consensus::stop`] / [`ConsensusImpl::stop_async`] deterministically join the worker.
 //! - Enforces **B11 `#7` background crash isolation**: isolates panics inside the producer-slot
 //!   worker / listener callbacks with structured logging and clean recovery without killing the
 //!   process or altering consensus-visible state transitions.
@@ -73,9 +74,9 @@ pub trait Consensus: ConsensusVerifier + EventManager + Send + Sync {
     ) -> Arc<dyn PillarReader>;
 }
 
-/// Cooperative cancelable sleep primitive used ONLY when [`Consensus::start`] is invoked outside a
-/// Tokio runtime (e.g. synchronous tests). Inside a Tokio runtime, the structured worker runs as a
-/// pure async task over `tokio::time::sleep` + [`CancellationToken`].
+/// Cooperative cancelable sleep primitive (`Condvar` + [`CancellationToken`]) used by the
+/// [`TaskGroup`]-owned consensus worker OS thread (`run_work_loop`) to sleep between producer
+/// slots and wake immediately on [`Consensus::stop`] / [`ConsensusImpl::stop_async`].
 struct SyncSleepSignal {
     closed: Mutex<bool>,
     condvar: Condvar,

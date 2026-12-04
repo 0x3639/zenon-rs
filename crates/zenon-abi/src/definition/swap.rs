@@ -24,7 +24,7 @@ pub const RETRIEVE_ASSETS_METHOD_NAME: &str = "RetrieveAssets";
 pub const SWAP_ENTRY_VARIABLE_NAME: &str = "swapEntry";
 
 pub static ABI_SWAP: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_SWAP));
+    LazyLock::new(|| AbiContract::from_json(JSON_SWAP).expect("valid static embedded ABI JSON"));
 
 abi_params!(
     ABI_SWAP,

@@ -275,10 +275,11 @@ fn bend_arith_abi_u256_pack_parity() {
     let p255 = I512::from_uint(U256::P255_M1.widen::<8>());
     let u256_max = I512::from_uint(U256::MAX.widen::<8>());
     let p256 = I512::from_uint(U512::P256);
-    let uint_abi = AbiContract::from_json_panic(
+    let uint_abi = AbiContract::from_json(
         r#"[{"type":"function","name":"u","inputs":[{"name":"v","type":"uint256"}]},
             {"type":"function","name":"i","inputs":[{"name":"v","type":"int256"}]}]"#,
-    );
+    )
+    .unwrap();
     for (a, want) in [
         (I512::NEG_ONE, U256::MAX),
         (u256_max, U256::MAX),
@@ -484,10 +485,11 @@ fn alias_corpus() -> Vec<AliasCase> {
 
 #[test]
 fn bend_arith_abi_issue269_aliasing_guard_parity() {
-    let contract = AbiContract::from_json_panic(
+    let contract = AbiContract::from_json(
         r#"[{"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]},
             {"type":"function","name":"strs","inputs":[{"name":"v","type":"string[]"}]}]"#,
-    );
+    )
+    .unwrap();
     let selector = |name: &str| contract.methods[name].id().to_vec();
 
     let mut batch = Vec::new();
@@ -585,10 +587,11 @@ fn rust_repack_outcome(contract: &AbiContract, name: &str, dp: bool, data: &[u8]
 
 #[test]
 fn bend_arith_abi_pr339_repack_and_trailing_bytes_parity() {
-    let contract = AbiContract::from_json_panic(
+    let contract = AbiContract::from_json(
         r#"[{"type":"function","name":"f","inputs":[{"name":"n","type":"uint64"},{"name":"b","type":"bool"},{"name":"p","type":"bytes"}]},
             {"type":"function","name":"g","inputs":[]}]"#,
-    );
+    )
+    .unwrap();
     let pack_f = |n: u64, b: bool, p: &[u8]| {
         contract
             .pack_method(

@@ -8,15 +8,22 @@
 //!   via per-instance [`ProtocolParams`].
 //! - PR #346 unsigned vs legacy PoW target & cap verification.
 //! - `EmbeddedRefundSpork` recovery height check.
+//! - Optional Stage-2 [`PreverifiedFlags`] consultation preserving exact Go sentinel order.
 //! - Bend fault hooks (`no-received-check`, `no-recipient-rule`, `plasma-post-spork-no-pow-cap`)
 //!   strictly gated behind `#[cfg(feature = "bend-faults")]`.
 
 use std::sync::Arc;
 
-use num_bigint::Sign;
-use zenon_chain::store::{Account, Momentum};
-use zenon_chain::{is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain};
+use zenon_chain::account::AccountStore;
+use zenon_chain::momentum::MomentumStore;
+use zenon_chain::store::Genesis;
+use zenon_chain::{
+    is_acknowledgement_rejection, AcknowledgementRequirement, CacheStoreAt, Chain, PoolAccountStore,
+};
+use zenon_common::crypto::ed25519_verify;
+use zenon_common::math::U256;
 use zenon_common::params::{ProtocolParams, DEFAULT_RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT};
+use zenon_common::storage::KvRead;
 use zenon_common::types::{
     is_embedded_address, pub_key_to_address, Address, HashHeight, ZenonTokenStandard,
 };
@@ -26,12 +33,15 @@ use zenon_nom::{
     BLOCK_TYPE_GENESIS_RECEIVE, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pow::{dp, pow};
-use zenon_wallet::verify_signature;
+use zenon_store::FrontierView;
 
 use crate::bend_faults;
 
-use super::embedded_refund::{canonical_cache_stores, embedded_refund_recovery_height_with_spork};
+use super::embedded_refund::{
+    canonical_cache_stores_with, embedded_refund_recovery_height_with_spork,
+};
 use super::errors::{descendant_verify_error, internal_error, VerifierError};
+use super::PreverifiedFlags;
 
 /// Default mainnet height from which a receive block must name the send's recipient
 /// (`verifier.ReceiverMismatchEnforcementHeight = 10_109_240`).
@@ -70,6 +80,21 @@ pub trait AccountBlockVerifier: Send + Sync {
     /// Momentum-context verification preserving pre-spork legacy PoW replay.
     fn account_block_in_momentum(&self, block: &AccountBlock) -> Result<(), VerifierError>;
 
+    /// Account-block verification optionally consulting Stage-2 [`PreverifiedFlags`] at the
+    /// exact Go sentinel check sites.
+    fn account_block_with_preverified(
+        &self,
+        block: &AccountBlock,
+        strict_pow: bool,
+        _preverified: Option<PreverifiedFlags>,
+    ) -> Result<(), VerifierError> {
+        if strict_pow {
+            self.account_block(block)
+        } else {
+            self.account_block_in_momentum(block)
+        }
+    }
+
     /// Transaction-level verification for pool admission and local generation (all rules active).
     fn account_block_transaction(
         &self,
@@ -83,11 +108,28 @@ pub trait AccountBlockVerifier: Send + Sync {
         transaction: &AccountBlockTransaction,
         momentum_height: u64,
     ) -> Result<(), VerifierError>;
+
+    /// Transaction-level verification optionally consulting Stage-2 [`PreverifiedFlags`] at the
+    /// exact Go sentinel check sites.
+    fn account_block_transaction_with_preverified(
+        &self,
+        transaction: &AccountBlockTransaction,
+        contract_receive_rules: bool,
+        strict_pow: bool,
+        _preverified: Option<PreverifiedFlags>,
+    ) -> Result<(), VerifierError> {
+        if contract_receive_rules && strict_pow {
+            self.account_block_transaction(transaction)
+        } else {
+            let h = if contract_receive_rules { u64::MAX } else { 0 };
+            self.account_block_transaction_in_momentum(transaction, h)
+        }
+    }
 }
 
 /// Concrete [`AccountBlockVerifier`] implementation (`verifier.accountVerifier`).
 pub struct AccountBlockVerifierImpl {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     _consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 }
@@ -95,7 +137,7 @@ pub struct AccountBlockVerifierImpl {
 /// Constructs an [`AccountBlockVerifierImpl`] with default Alphanet [`ProtocolParams`]
 /// (`verifier.NewAccountBlockVerifier`).
 pub fn new_account_block_verifier(
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Option<Arc<dyn Consensus>>,
 ) -> AccountBlockVerifierImpl {
     new_account_block_verifier_with_params(chain, consensus, Arc::new(ProtocolParams::default()))
@@ -103,7 +145,7 @@ pub fn new_account_block_verifier(
 
 /// Constructs an [`AccountBlockVerifierImpl`] with explicit per-instance [`ProtocolParams`].
 pub fn new_account_block_verifier_with_params(
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Option<Arc<dyn Consensus>>,
     params: Arc<ProtocolParams>,
 ) -> AccountBlockVerifierImpl {
@@ -114,9 +156,14 @@ pub fn new_account_block_verifier_with_params(
     }
 }
 
-type AccountContextStores = (Arc<dyn Account>, Arc<dyn Momentum>);
+type AccountContextStores = (PoolAccountStore, MomentumStore<Arc<FrontierView>>);
 
 impl AccountBlockVerifierImpl {
+    fn cache_lookup(&self) -> CacheStoreAt {
+        let chain = Arc::clone(&self.chain);
+        Arc::new(move |id: HashHeight| chain.get_cache_store(id))
+    }
+
     fn get_context(&self, block: &AccountBlock) -> Result<AccountContextStores, VerifierError> {
         if block.height == 0 {
             return Err(VerifierError::AbMHeightMissing);
@@ -149,7 +196,7 @@ impl AccountBlockVerifierImpl {
             .chain
             .get_account_store(block.address, block.previous());
         let Some(account_store) = account_store else {
-            let global_store = frontier_store.get_account_store(block.address);
+            let global_store = frontier_store.account_store(block.address);
             let global_frontier = global_store.frontier().map_err(internal_error)?;
             let Some(global_frontier) = global_frontier else {
                 return Err(VerifierError::AbPreviousMissing);
@@ -170,7 +217,12 @@ impl AccountBlockVerifierImpl {
         Ok((account_store, frontier_store))
     }
 
-    fn verify_block(&self, block: &AccountBlock, strict_pow: bool) -> Result<(), VerifierError> {
+    fn verify_block(
+        &self,
+        block: &AccountBlock,
+        strict_pow: bool,
+        preverified: Option<PreverifiedFlags>,
+    ) -> Result<(), VerifierError> {
         if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
             return Err(VerifierError::AbTypeInvalidExternal);
         }
@@ -179,12 +231,14 @@ impl AccountBlockVerifierImpl {
 
         AccountBlockCheck {
             block,
-            account_store: Some(account_store),
+            account_store: Some(&account_store),
             momentum_store: None,
-            frontier_store: Some(frontier_store),
-            chain: Some(Arc::clone(&self.chain)),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&self.chain),
+            cache_at: Some(self.cache_lookup()),
             strict_pow,
-            params: Arc::clone(&self.params),
+            preverified,
+            params: &self.params,
         }
         .all()
     }
@@ -194,6 +248,7 @@ impl AccountBlockVerifierImpl {
         transaction: &AccountBlockTransaction,
         contract_receive_rules: bool,
         strict_pow: bool,
+        preverified: Option<PreverifiedFlags>,
     ) -> Result<(), VerifierError> {
         if transaction.block.block_type == BLOCK_TYPE_CONTRACT_SEND {
             return Err(VerifierError::AbTypeInvalidExternal);
@@ -203,13 +258,15 @@ impl AccountBlockVerifierImpl {
 
         AccountBlockTxCheck {
             block: &transaction.block,
-            account_store: Some(account_store),
+            account_store: Some(&account_store),
             momentum_store: None,
-            frontier_store: Some(frontier_store),
-            chain: Some(Arc::clone(&self.chain)),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&self.chain),
+            cache_at: Some(self.cache_lookup()),
             contract_receive_rules,
             strict_pow,
-            params: Arc::clone(&self.params),
+            preverified,
+            params: &self.params,
         }
         .all()
     }
@@ -217,18 +274,27 @@ impl AccountBlockVerifierImpl {
 
 impl AccountBlockVerifier for AccountBlockVerifierImpl {
     fn account_block(&self, block: &AccountBlock) -> Result<(), VerifierError> {
-        self.verify_block(block, true)
+        self.verify_block(block, true, None)
     }
 
     fn account_block_in_momentum(&self, block: &AccountBlock) -> Result<(), VerifierError> {
-        self.verify_block(block, false)
+        self.verify_block(block, false, None)
+    }
+
+    fn account_block_with_preverified(
+        &self,
+        block: &AccountBlock,
+        strict_pow: bool,
+        preverified: Option<PreverifiedFlags>,
+    ) -> Result<(), VerifierError> {
+        self.verify_block(block, strict_pow, preverified)
     }
 
     fn account_block_transaction(
         &self,
         transaction: &AccountBlockTransaction,
     ) -> Result<(), VerifierError> {
-        self.verify_transaction(transaction, true, true)
+        self.verify_transaction(transaction, true, true, None)
     }
 
     fn account_block_transaction_in_momentum(
@@ -240,21 +306,34 @@ impl AccountBlockVerifier for AccountBlockVerifierImpl {
             transaction,
             momentum_height >= self.params.community_spork_address_renewal_start_height,
             false,
+            None,
         )
+    }
+
+    fn account_block_transaction_with_preverified(
+        &self,
+        transaction: &AccountBlockTransaction,
+        contract_receive_rules: bool,
+        strict_pow: bool,
+        preverified: Option<PreverifiedFlags>,
+    ) -> Result<(), VerifierError> {
+        self.verify_transaction(transaction, contract_receive_rules, strict_pow, preverified)
     }
 }
 
-struct AccountBlockCheck<'a> {
+struct AccountBlockCheck<'a, A: KvRead, M: KvRead + Clone + Send + Sync + 'static> {
     block: &'a AccountBlock,
-    account_store: Option<Arc<dyn Account>>,
-    momentum_store: Option<Arc<dyn Momentum>>,
-    frontier_store: Option<Arc<dyn Momentum>>,
-    chain: Option<Arc<dyn Chain>>,
+    account_store: Option<&'a AccountStore<A>>,
+    momentum_store: Option<&'a MomentumStore<M>>,
+    frontier_store: Option<&'a MomentumStore<M>>,
+    chain: Option<&'a Chain>,
+    cache_at: Option<CacheStoreAt>,
     strict_pow: bool,
-    params: Arc<ProtocolParams>,
+    preverified: Option<PreverifiedFlags>,
+    params: &'a ProtocolParams,
 }
 
-impl AccountBlockCheck<'_> {
+impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_, A, M> {
     fn all(&self) -> Result<(), VerifierError> {
         self.version()?;
         self.chain_identifier()?;
@@ -288,7 +367,6 @@ impl AccountBlockCheck<'_> {
         }
         let expected = self
             .frontier_store
-            .as_ref()
             .expect("frontier store missing")
             .chain_identifier();
         if self.block.chain_identifier != expected {
@@ -327,13 +405,18 @@ impl AccountBlockCheck<'_> {
 
     fn amounts(&self) -> Result<(), VerifierError> {
         if self.block.is_send_block() {
-            if self.block.amount.sign() == Sign::Minus {
+            if self.block.amount.is_negative() {
                 return Err(VerifierError::AbAmountNegative);
             }
-            if self.block.amount.bits() > 255 {
+            if self
+                .block
+                .amount
+                .as_u256()
+                .is_none_or(|u| u > U256::P255_M1)
+            {
                 return Err(VerifierError::AbAmountTooBig);
             }
-            if self.block.amount.sign() == Sign::Plus
+            if self.block.amount.is_positive()
                 && self.block.token_standard == ZenonTokenStandard::ZERO
             {
                 return Err(VerifierError::AbZtsMissing);
@@ -342,7 +425,7 @@ impl AccountBlockCheck<'_> {
                 return Err(VerifierError::AbFromBlockHashMustBeZero);
             }
         } else {
-            if self.block.amount.sign() != Sign::NoSign {
+            if !self.block.amount.is_zero() {
                 return Err(VerifierError::AbAmountMustBeZero);
             }
             if self.block.token_standard != ZenonTokenStandard::ZERO {
@@ -369,8 +452,14 @@ impl AccountBlockCheck<'_> {
             {
                 return Err(VerifierError::AbPowInvalid);
             }
-            if self.block.difficulty < (1u64 << 63) && !pow::check_pow_nonce(self.block) {
-                return Err(VerifierError::AbPowInvalid);
+            if self.block.difficulty < (1u64 << 63) {
+                let pow_ok = self
+                    .preverified
+                    .and_then(PreverifiedFlags::pow_unsigned_result)
+                    .unwrap_or_else(|| pow::check_pow_nonce(self.block));
+                if !pow_ok {
+                    return Err(VerifierError::AbPowInvalid);
+                }
             }
         }
         Ok(())
@@ -395,7 +484,6 @@ impl AccountBlockCheck<'_> {
 
         let block = self
             .account_store
-            .as_ref()
             .expect("account store missing")
             .frontier()
             .map_err(internal_error)?;
@@ -409,12 +497,9 @@ impl AccountBlockCheck<'_> {
     }
 
     fn momentum_acknowledged(&self) -> Result<(), VerifierError> {
-        let frontier_store = self
-            .frontier_store
-            .as_ref()
-            .expect("frontier store missing");
+        let frontier_store = self.frontier_store.expect("frontier store missing");
 
-        if let Some(momentum_store) = &self.momentum_store {
+        if let Some(momentum_store) = self.momentum_store {
             let momentum = momentum_store
                 .get_frontier_momentum()
                 .map_err(internal_error)?
@@ -451,7 +536,7 @@ impl AccountBlockCheck<'_> {
                 .get_block_confirmation_height(self.block.from_block_hash)
                 .map_err(internal_error)?;
             if height != self.block.momentum_acknowledged.height {
-                let Some(chain) = &self.chain else {
+                let Some(cache_at) = self.cache_at.clone() else {
                     return Err(VerifierError::AbMaInvalidForAutoGenerated);
                 };
                 let send_block = frontier_store
@@ -460,9 +545,10 @@ impl AccountBlockCheck<'_> {
                 let Some(send_block) = send_block else {
                     return Err(VerifierError::AbMaInvalidForAutoGenerated);
                 };
+                let frontier_height = frontier_store.identifier().map_err(internal_error)?.height;
                 let recovery = embedded_refund_recovery_height_with_spork(
-                    frontier_store.identifier().height,
-                    canonical_cache_stores(Arc::clone(chain), Arc::clone(frontier_store)),
+                    frontier_height,
+                    canonical_cache_stores_with(frontier_store.clone(), cache_at),
                     &send_block,
                     height,
                     &self.params.spork_ids.embedded_refund,
@@ -480,7 +566,6 @@ impl AccountBlockCheck<'_> {
         if previous != HashHeight::ZERO {
             let previous_block = self
                 .account_store
-                .as_ref()
                 .expect("account store missing")
                 .by_height(previous.height)
                 .map_err(internal_error)?
@@ -498,13 +583,12 @@ impl AccountBlockCheck<'_> {
         if is_embedded_address(self.block.address) {
             return Ok(());
         }
-        let cache_at: Option<CacheStoreAt> = self.chain.as_ref().map(|c| {
-            let chain = Arc::clone(c);
-            Arc::new(move |id: HashHeight| chain.get_cache_store(id)) as CacheStoreAt
-        });
-        let requirement =
-            AcknowledgementRequirement::new(self.frontier_store.clone(), cache_at, &self.params)
-                .map_err(internal_error)?;
+        let requirement = AcknowledgementRequirement::new(
+            self.frontier_store.cloned(),
+            self.cache_at.clone(),
+            self.params,
+        )
+        .map_err(internal_error)?;
         if let Some(mut req) = requirement {
             if let Err(err) = req.check(self.block) {
                 if is_acknowledgement_rejection(&err) {
@@ -521,10 +605,7 @@ impl AccountBlockCheck<'_> {
             return Ok(());
         }
 
-        let frontier_store = self
-            .frontier_store
-            .as_ref()
-            .expect("frontier store missing");
+        let frontier_store = self.frontier_store.expect("frontier store missing");
 
         let send_block = frontier_store
             .get_account_block_by_hash(self.block.from_block_hash)
@@ -540,10 +621,11 @@ impl AccountBlockCheck<'_> {
             return Err(VerifierError::AbFromBlockMissing);
         }
 
+        let frontier_height = frontier_store.identifier().map_err(internal_error)?.height;
         if self.block.address != send_block.to_address
             && !receiver_mismatch_tolerated(
                 frontier_store.chain_identifier(),
-                frontier_store.identifier().height,
+                frontier_height,
                 self.params.receiver_mismatch_enforcement_height,
             )
             && !bend_faults::is_fault_armed(bend_faults::NO_RECIPIENT_RULE)
@@ -553,9 +635,9 @@ impl AccountBlockCheck<'_> {
 
         let status = self
             .account_store
-            .as_ref()
             .expect("account store missing")
-            .is_received(self.block.from_block_hash);
+            .is_received(self.block.from_block_hash)
+            .map_err(internal_error)?;
         if status && !bend_faults::is_fault_armed(bend_faults::NO_RECEIVED_CHECK) {
             return Err(VerifierError::AbFromBlockAlreadyReceived);
         }
@@ -568,19 +650,14 @@ impl AccountBlockCheck<'_> {
             return Ok(());
         }
 
-        let frontier_store = self
-            .frontier_store
-            .as_ref()
-            .expect("frontier store missing");
-        let mailbox_store: &Arc<dyn Momentum> =
-            self.momentum_store.as_ref().unwrap_or(frontier_store);
+        let frontier_store = self.frontier_store.expect("frontier store missing");
+        let mailbox_store = self.momentum_store.unwrap_or(frontier_store);
 
-        let mailbox = mailbox_store.get_account_mailbox(self.block.address);
+        let mailbox = mailbox_store.account_mailbox(self.block.address);
         let next_in_line = self
             .account_store
-            .as_ref()
             .expect("account store missing")
-            .sequencer_front(&*mailbox)
+            .sequencer_front(&mailbox)
             .map_err(internal_error)?;
         let Some(next_in_line) = next_in_line else {
             return Err(VerifierError::AbSequencerNothing);
@@ -612,15 +689,19 @@ impl AccountBlockCheck<'_> {
 
     fn is_dynamic_plasma_active_at_ma(&self) -> Result<bool, VerifierError> {
         let dp_spork = &self.params.spork_ids.dynamic_plasma;
-        if let Some(momentum_store) = &self.momentum_store {
+        if let Some(momentum_store) = self.momentum_store {
             return momentum_store
                 .is_spork_active(dp_spork)
                 .map_err(internal_error);
         }
-        let Some(chain) = &self.chain else {
+        let cache_store = if let Some(ref lookup) = self.cache_at {
+            lookup(self.block.momentum_acknowledged)
+        } else if let Some(chain) = self.chain {
+            chain.get_cache_store(self.block.momentum_acknowledged)
+        } else {
             return Err(VerifierError::AbMaMissing);
         };
-        let Some(cache_store) = chain.get_cache_store(self.block.momentum_acknowledged) else {
+        let Some(cache_store) = cache_store else {
             return Err(internal_error(format!(
                 "no cache store at momentum {}",
                 self.block.momentum_acknowledged.hash
@@ -671,18 +752,20 @@ impl AccountBlockCheck<'_> {
     }
 }
 
-struct AccountBlockTxCheck<'a> {
+struct AccountBlockTxCheck<'a, A: KvRead, M: KvRead + Clone + Send + Sync + 'static> {
     block: &'a AccountBlock,
-    account_store: Option<Arc<dyn Account>>,
-    momentum_store: Option<Arc<dyn Momentum>>,
-    frontier_store: Option<Arc<dyn Momentum>>,
-    chain: Option<Arc<dyn Chain>>,
+    account_store: Option<&'a AccountStore<A>>,
+    momentum_store: Option<&'a MomentumStore<M>>,
+    frontier_store: Option<&'a MomentumStore<M>>,
+    chain: Option<&'a Chain>,
+    cache_at: Option<CacheStoreAt>,
     contract_receive_rules: bool,
     strict_pow: bool,
-    params: Arc<ProtocolParams>,
+    preverified: Option<PreverifiedFlags>,
+    params: &'a ProtocolParams,
 }
 
-impl AccountBlockTxCheck<'_> {
+impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockTxCheck<'_, A, M> {
     fn all(&self) -> Result<(), VerifierError> {
         self.hash()?;
         self.signature()?;
@@ -726,12 +809,16 @@ impl AccountBlockTxCheck<'_> {
         if self.block.public_key.is_empty() {
             return Err(VerifierError::AbPublicKeyMissing);
         }
-        let verified = verify_signature(
-            &self.block.public_key,
-            self.block.hash.bytes(),
-            &self.block.signature,
-        )
-        .map_err(|_| VerifierError::AbSignatureInvalid)?;
+        let verified = self
+            .preverified
+            .and_then(PreverifiedFlags::ed25519_sig_result)
+            .unwrap_or_else(|| {
+                ed25519_verify(
+                    &self.block.public_key,
+                    self.block.hash.bytes(),
+                    &self.block.signature,
+                )
+            });
         if !verified {
             return Err(VerifierError::AbSignatureInvalid);
         }
@@ -739,11 +826,14 @@ impl AccountBlockTxCheck<'_> {
     }
 
     fn hash(&self) -> Result<(), VerifierError> {
-        let computed = self.block.compute_hash();
         if self.block.hash.is_zero() {
             return Err(VerifierError::AbHashMissing);
         }
-        if computed != self.block.hash {
+        let hash_ok = self
+            .preverified
+            .and_then(PreverifiedFlags::hash_result)
+            .unwrap_or_else(|| self.block.compute_hash() == self.block.hash);
+        if !hash_ok {
             return Err(VerifierError::AbHashInvalid);
         }
         Ok(())
@@ -794,12 +884,14 @@ impl AccountBlockTxCheck<'_> {
             }
             AccountBlockCheck {
                 block: d_block,
-                account_store: self.account_store.clone(),
-                momentum_store: self.momentum_store.clone(),
-                frontier_store: self.frontier_store.clone(),
-                chain: self.chain.clone(),
+                account_store: self.account_store,
+                momentum_store: self.momentum_store,
+                frontier_store: self.frontier_store,
+                chain: self.chain,
+                cache_at: self.cache_at.clone(),
                 strict_pow: self.strict_pow,
-                params: Arc::clone(&self.params),
+                preverified: None,
+                params: self.params,
             }
             .all()
             .map_err(|e| wrap_depth(e, child_depth))?;
@@ -810,13 +902,15 @@ impl AccountBlockTxCheck<'_> {
 
             let child = AccountBlockTxCheck {
                 block: d_block,
-                account_store: self.account_store.clone(),
-                momentum_store: self.momentum_store.clone(),
-                frontier_store: self.frontier_store.clone(),
-                chain: self.chain.clone(),
+                account_store: self.account_store,
+                momentum_store: self.momentum_store,
+                frontier_store: self.frontier_store,
+                chain: self.chain,
+                cache_at: self.cache_at.clone(),
                 contract_receive_rules: self.contract_receive_rules,
                 strict_pow: self.strict_pow,
-                params: Arc::clone(&self.params),
+                preverified: None,
+                params: self.params,
             };
             child.hash().map_err(|e| wrap_depth(e, child_depth))?;
             child.signature().map_err(|e| wrap_depth(e, child_depth))?;
@@ -851,148 +945,233 @@ impl AccountBlockTxCheck<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::SystemTime;
 
-    use num_bigint::BigInt;
-    use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
-    use zenon_chain::account_pool::UncommittedSnapshot;
-    use zenon_chain::momentum_pool::RemovedMomentum;
-    use zenon_chain::store::{Account, AccountMailbox, Cache, Genesis, Momentum};
-    use zenon_chain::{
-        AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-        MomentumEventManager, MomentumPool,
+    use zenon_abi::definition::{Spork, SPORK_INFO_PREFIX};
+    use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
+    #[cfg(feature = "bend-faults")]
+    use zenon_chain::account::{RECEIVED, RECEIVED_BLOCK_PREFIX};
+    use zenon_chain::momentum::{
+        MomentumStore, ACCOUNT_HEADER_BY_HASH_PREFIX, ACCOUNT_STORE_PREFIX,
+        BLOCK_CONFIRMATION_HEIGHT_PREFIX,
     };
-    use zenon_common::db::{Db, Patch};
+    use zenon_chain::store::{CacheReader, Genesis};
+    use zenon_chain::{Chain, ChainError};
+    use zenon_common::bytes::{join_bytes, uint64_to_bytes};
+    use zenon_common::crypto::{ed25519_pubkey_to_address, ed25519_public_key, ed25519_sign};
+    use zenon_common::math::{WireInt, U256};
+    use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
     use zenon_common::types::{
-        AccountHeader, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-        ZenonTokenStandard, DYNAMIC_PLASMA_SPORK, PLASMA_CONTRACT, STAKE_CONTRACT,
+        Address, Hash, HashHeight, ImplementedSpork, DYNAMIC_PLASMA_SPORK, PLASMA_CONTRACT,
+        SPORK_CONTRACT, STAKE_CONTRACT,
     };
     use zenon_nom::{
-        AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum as NomMomentum,
-        MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_RECEIVE,
-        BLOCK_TYPE_USER_SEND,
+        AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction,
+        BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
     };
+    use zenon_store::{FlushPolicy, Patch, StoreConfig, VersionedStore};
+
+    use crate::verifier::preverify_account_block;
 
     use super::*;
 
-    struct StubMailbox {
-        addr: Address,
-    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    impl AccountMailbox for StubMailbox {
-        fn address(&self) -> Address {
-            self.addr
-        }
-        fn snapshot(&self) -> Arc<dyn AccountMailbox> {
-            Arc::new(StubMailbox { addr: self.addr })
-        }
-        fn mark_as_unreceived(&self, _: Hash) -> Result<(), ChainError> {
-            unreachable!()
-        }
-        fn mark_as_received(&self, _: Hash) -> Result<(), ChainError> {
-            unreachable!()
-        }
-        fn mark_block_that_receives(&self, _: Hash, _: AccountHeader) -> Result<(), ChainError> {
-            unreachable!()
-        }
-        fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountHeader>, ChainError> {
-            unreachable!()
-        }
-        fn get_unreceived_account_block_hashes(&self, _: u64) -> Result<Vec<Hash>, ChainError> {
-            unreachable!()
-        }
-        fn for_each_unreceived_account_block_hash(
-            &self,
-            _: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
-        ) -> Result<(), ChainError> {
-            unreachable!()
-        }
-        fn sequencer_push_back(&self, _: AccountHeader) {
-            unreachable!()
-        }
-        fn sequencer_size(&self) -> Result<u64, ChainError> {
-            unreachable!()
-        }
-        fn sequencer_by_height(&self, _: u64) -> Result<Option<AccountHeader>, ChainError> {
-            unreachable!()
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "zenon_vm_verifier_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
         }
     }
 
-    #[derive(Default)]
-    struct StubAccountStore {
-        frontier: Option<AccountBlock>,
-        seq_next: Option<AccountHeader>,
-        received: std::collections::HashSet<Hash>,
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
-    impl Account for StubAccountStore {
-        fn identifier(&self) -> HashHeight {
-            self.frontier
-                .as_ref()
-                .map(|b| b.identifier())
-                .unwrap_or(HashHeight::ZERO)
-        }
-        fn address(&self) -> Address {
-            Address::ZERO
-        }
-        fn storage(&self) -> Arc<dyn Db> {
-            zenon_common::db::new_mem_db()
-        }
-        fn frontier(&self) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(self.frontier.clone())
-        }
-        fn by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn by_height(&self, _: u64) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn more_by_height(&self, _: u64, _: u64) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_balance(&self, _: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn set_balance(&self, _: ZenonTokenStandard, _: &BigInt) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-            Ok(HashMap::new())
-        }
-        fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn add_chain_plasma(&self, _: u64) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn mark_as_received(&self, _: Hash) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn is_received(&self, hash: Hash) -> bool {
-            self.received.contains(&hash)
-        }
-        fn sequencer_front(
-            &self,
-            _: &dyn AccountMailbox,
-        ) -> Result<Option<AccountHeader>, ChainError> {
-            Ok(self.seq_next)
-        }
-        fn sequencer_pop_front(&self) {}
-        fn apply(&self, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn snapshot(&self) -> Arc<dyn Account> {
-            Arc::new(StubAccountStore {
-                frontier: self.frontier.clone(),
-                seq_next: self.seq_next,
-                received: self.received.clone(),
+    struct TestGenesis {
+        chain_id: u64,
+        momentum: NomMomentum,
+    }
+
+    impl TestGenesis {
+        fn new(chain_id: u64) -> Arc<Self> {
+            let mut m = NomMomentum {
+                version: 1,
+                chain_identifier: chain_id,
+                height: 1,
+                timestamp_unix: 1_700_000_000,
+                ..Default::default()
+            };
+            m.hash = m.compute_hash();
+            Arc::new(Self {
+                chain_id,
+                momentum: m,
             })
         }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
+    }
+
+    impl Genesis for TestGenesis {
+        fn chain_identifier(&self) -> u64 {
+            self.chain_id
         }
+        fn is_genesis_momentum(&self, hash: Hash) -> bool {
+            self.momentum.hash == hash
+        }
+        fn get_genesis_momentum(&self) -> NomMomentum {
+            self.momentum.clone()
+        }
+        fn get_genesis_transaction(&self) -> MomentumTransaction {
+            MomentumTransaction::new(self.momentum.clone(), Patch::new())
+        }
+        fn get_spork_address(&self) -> Option<Address> {
+            None
+        }
+    }
+
+    fn open_test_chain(
+        tag: &str,
+        chain_id: u64,
+        params: Arc<ProtocolParams>,
+    ) -> (TestDir, Arc<Chain>, NomMomentum) {
+        let dir = TestDir::new(tag);
+        let cfg = StoreConfig {
+            hot_cache_bytes: 64 * 1024,
+            redb_cache_bytes: 1024 * 1024,
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+            ..StoreConfig::default()
+        };
+        let store = VersionedStore::open_mem(&dir.0, cfg).unwrap();
+        let genesis = TestGenesis::new(chain_id);
+        let gm = genesis.get_genesis_momentum();
+        let chain = Chain::with_params(store, "mem", false, Some(genesis), params);
+        chain.init().unwrap();
+        (dir, chain, gm)
+    }
+
+    fn commit_momentum(
+        chain: &Chain,
+        prev: &NomMomentum,
+        mut patch: Patch,
+        account_blocks: Vec<AccountBlock>,
+    ) -> NomMomentum {
+        let mut content = Vec::with_capacity(account_blocks.len());
+        if !account_blocks.is_empty() {
+            let mut mom_ov = zenon_store::FlatOverlay::for_nom(zenon_store::StateView::Empty);
+            mom_ov.apply_patch(&patch);
+            for b in &account_blocks {
+                let mut acc_ov = zenon_store::FlatOverlay::for_nom(zenon_store::StateView::Empty);
+                let raw = b.serialize().unwrap();
+                AccountStore::new(b.address, &mut acc_ov)
+                    .set_frontier(b.identifier(), &raw)
+                    .unwrap();
+                let acc_patch = acc_ov.into_sorted_patch();
+                MomentumStore::new(None, &mut mom_ov)
+                    .add_account_block_transaction(b.header(), Some(&acc_patch))
+                    .unwrap();
+                content.push(b.header());
+            }
+            patch = mom_ov.into_sorted_patch();
+        }
+        let mut m = NomMomentum {
+            version: 1,
+            chain_identifier: prev.chain_identifier,
+            height: prev.height + 1,
+            previous_hash: prev.hash,
+            timestamp_unix: prev.timestamp_unix + 10,
+            content: zenon_nom::MomentumContent(content),
+            ..Default::default()
+        };
+        m.hash = m.compute_hash();
+        let guard = chain.acquire_insert("verifier test");
+        chain
+            .add_momentum_transaction(&guard, MomentumTransaction::new(m.clone(), patch.clone()))
+            .unwrap();
+        chain
+            .update_cache(
+                &guard,
+                &DetailedMomentum {
+                    momentum: m.clone(),
+                    account_blocks,
+                },
+                Some(&patch),
+            )
+            .unwrap();
+        m
+    }
+
+    fn make_dp_spork_patch(enforcement_height: u64) -> Patch {
+        let spork = Spork {
+            id: DYNAMIC_PLASMA_SPORK.spork_id,
+            name: "dynamic-plasma".into(),
+            description: "dp".into(),
+            activated: true,
+            enforcement_height,
+        };
+        let key = join_bytes(&[
+            ACCOUNT_STORE_PREFIX,
+            SPORK_CONTRACT.bytes(),
+            STORAGE_KEY_PREFIX,
+            &[SPORK_INFO_PREFIX],
+            spork.id.bytes(),
+        ]);
+        let mut patch = Patch::new();
+        patch.put(&key, &spork.data());
+        patch
+    }
+
+    fn make_mem_momentum_store(
+        chain_id: u64,
+        frontier: Option<&NomMomentum>,
+        dp_active: bool,
+    ) -> MomentumStore<Arc<MemKv>> {
+        let genesis = TestGenesis::new(chain_id);
+        let mut ms = MomentumStore::new(Some(genesis.clone()), MemKv::new());
+        if let Some(m) = frontier {
+            ms.set_frontier(m.identifier(), &m.serialize().unwrap())
+                .unwrap();
+        }
+        if dp_active {
+            let spork = Spork {
+                id: DYNAMIC_PLASMA_SPORK.spork_id,
+                name: "dp".into(),
+                description: String::new().into(),
+                activated: true,
+                enforcement_height: 2,
+            };
+            spork
+                .save(&mut ms.account_storage_mut(SPORK_CONTRACT))
+                .unwrap();
+        }
+        MomentumStore::new(Some(genesis), Arc::new(ms.into_inner()))
+    }
+
+    fn make_mem_account_store(
+        addr: Address,
+        frontier: Option<&AccountBlock>,
+    ) -> AccountStore<Arc<MemKv>> {
+        let mut store = AccountStore::new(addr, MemKv::new());
+        if let Some(b) = frontier {
+            store
+                .set_frontier(b.identifier(), &b.serialize().unwrap())
+                .unwrap();
+        }
+        AccountStore::new(addr, Arc::new(store.into_inner()))
     }
 
     struct StubCache {
@@ -1000,15 +1179,15 @@ mod tests {
         err: Option<String>,
     }
 
-    impl Cache for StubCache {
+    impl CacheReader for StubCache {
         fn identifier(&self) -> HashHeight {
             HashHeight::ZERO
         }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
         fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
             if let Some(ref msg) = self.err {
@@ -1019,307 +1198,20 @@ mod tests {
             }
             Ok(false)
         }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
     }
 
-    #[derive(Default)]
-    struct StubMomentumStore {
-        chain_id: u64,
-        frontier: Option<NomMomentum>,
-        dp_active: bool,
-        spork_err: Option<String>,
-        confirm_heights: HashMap<Hash, u64>,
-        blocks: HashMap<Hash, AccountBlock>,
-    }
+    #[derive(Clone)]
+    struct FailingKv(String);
 
-    impl Genesis for StubMomentumStore {
-        fn chain_identifier(&self) -> u64 {
-            self.chain_id
+    impl KvRead for FailingKv {
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            Err(KvError::Corrupt(self.0.clone()))
         }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
+        fn has(&self, _key: &[u8]) -> Result<bool, KvError> {
+            Err(KvError::Corrupt(self.0.clone()))
         }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            NomMomentum::default()
-        }
-        fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(NomMomentum::default(), Patch::new())
-        }
-        fn get_spork_address(&self) -> Option<Address> {
-            None
-        }
-    }
-
-    impl Momentum for StubMomentumStore {
-        fn identifier(&self) -> HashHeight {
-            self.frontier
-                .as_ref()
-                .map(|m| m.identifier())
-                .unwrap_or(HashHeight::ZERO)
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(self.frontier.clone())
-        }
-        fn get_momentum_by_hash(&self, _: Hash) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
-            if let Some(ref f) = self.frontier {
-                if f.height == height {
-                    return Ok(Some(f.clone()));
-                }
-            }
-            Ok(None)
-        }
-        fn get_account_block(&self, _: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_frontier_account_block(
-            &self,
-            _: Address,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_hash(
-            &self,
-            hash: Hash,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(self.blocks.get(&hash).cloned())
-        }
-        fn get_account_block_by_height(
-            &self,
-            _: Address,
-            _: u64,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_blocks_by_height(
-            &self,
-            _: Address,
-            _: u64,
-            _: u64,
-        ) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_hash(
-            &self,
-            _: Hash,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_height(
-            &self,
-            _: u64,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<NomMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentum_before_time(
-            &self,
-            _: SystemTime,
-        ) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
-        }
-        fn prefetch_momentum(&self, _: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
-            unreachable!()
-        }
-        fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
-            Ok(*self.confirm_heights.get(&hash).unwrap_or(&0))
-        }
-        fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
-            if let Some(ref msg) = self.spork_err {
-                return Err(ChainError::Other(msg.clone()));
-            }
-            if spork.spork_id == DYNAMIC_PLASMA_SPORK.spork_id {
-                return Ok(self.dp_active);
-            }
-            Ok(false)
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-            Ok(PlasmaVariables::default())
-        }
-        fn get_token_info_by_ts(&self, _: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-            unreachable!()
-        }
-        fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_account_store(&self, _: Address) -> Arc<dyn Account> {
-            Arc::new(StubAccountStore::default())
-        }
-        fn get_account_db(&self, _: Address) -> Arc<dyn Db> {
-            unreachable!()
-        }
-        fn get_account_mailbox(&self, addr: Address) -> Arc<dyn AccountMailbox> {
-            Arc::new(StubMailbox { addr })
-        }
-        fn snapshot(&self) -> Arc<dyn Momentum> {
-            unreachable!()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-        fn add_account_block_transaction(
-            &self,
-            _: AccountHeader,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
-
-    struct StubChain {
-        frontier_store: Option<Arc<dyn Momentum>>,
-        account_store: Option<Arc<dyn Account>>,
-        cache_store: Option<Arc<dyn Cache>>,
-    }
-
-    impl Genesis for StubChain {
-        fn chain_identifier(&self) -> u64 {
-            1
-        }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
-        }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            NomMomentum::default()
-        }
-        fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(NomMomentum::default(), Patch::new())
-        }
-        fn get_spork_address(&self) -> Option<Address> {
-            None
-        }
-    }
-
-    impl AccountPool for StubChain {
-        fn add_account_block_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: AccountBlockTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn force_add_account_block_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: AccountBlockTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_patch(&self, _: Address, _: HashHeight) -> Option<Patch> {
-            None
-        }
-        fn get_account_store(&self, _: Address, _: HashHeight) -> Option<Arc<dyn Account>> {
-            self.account_store.clone()
-        }
-        fn get_frontier_account_store(&self, _: Address) -> Arc<dyn Account> {
-            self.account_store.clone().unwrap()
-        }
-        fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn get_uncommitted_account_blocks_by_address(&self, _: Address) -> Vec<AccountBlock> {
-            Vec::new()
-        }
-        fn snapshot_uncommitted(&self, _: &InsertGuard<'_>, _: &[Address]) -> UncommittedSnapshot {
-            unreachable!()
-        }
-        fn restore_uncommitted(
-            &self,
-            _: &InsertGuard<'_>,
-            _: Option<UncommittedSnapshot>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
-
-    impl MomentumPool for StubChain {
-        fn capture_branch_above(
-            &self,
-            _: &InsertGuard<'_>,
-            _: HashHeight,
-        ) -> Result<Vec<RemovedMomentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn add_momentum_transaction(
-            &self,
-            _: &InsertGuard<'_>,
-            _: MomentumTransaction,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn rollback_to(&self, _: &InsertGuard<'_>, _: HashHeight) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_frontier_momentum_store(&self) -> Option<Arc<dyn Momentum>> {
-            self.frontier_store.clone()
-        }
-        fn get_momentum_store(&self, _: HashHeight) -> Option<Arc<dyn Momentum>> {
-            self.frontier_store.clone()
-        }
-    }
-
-    impl MomentumEventManager for StubChain {
-        fn register(&self, _: Arc<dyn MomentumEventListener>) {}
-        fn unregister(&self, _: &Arc<dyn MomentumEventListener>) {}
-    }
-
-    impl ChainCache for StubChain {
-        fn update_cache(
-            &self,
-            _: &InsertGuard<'_>,
-            _: &DetailedMomentum,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn rollback_cache_to(&self, _: &InsertGuard<'_>, _: HashHeight) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_cache_store(&self, _: HashHeight) -> Option<Arc<dyn Cache>> {
-            self.cache_store.clone()
-        }
-        fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-            self.cache_store.clone()
-        }
-    }
-
-    impl Chain for StubChain {
-        fn init(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn start(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn stop(&self) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn acquire_insert(&self, _: &str) -> InsertGuard<'_> {
-            unreachable!()
+        fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            Err(KvError::Corrupt(self.0.clone()))
         }
     }
 
@@ -1343,7 +1235,7 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             address: addr,
             to_address: addr,
-            amount: BigInt::ZERO,
+            amount: WireInt::zero(),
             height: 1,
             momentum_acknowledged: ma,
             difficulty,
@@ -1387,7 +1279,16 @@ mod tests {
     #[test]
     fn receive_data_rules() {
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let params = Arc::new(ProtocolParams::default());
+        let params = ProtocolParams::default();
+        let m2 = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 2,
+            hash: Hash::new(b"m2"),
+            ..Default::default()
+        };
+        let dp_store = make_mem_momentum_store(1, Some(&m2), true);
+        let pre_store = make_mem_momentum_store(1, Some(&m2), false);
 
         let block_with_data = AccountBlock {
             version: 1,
@@ -1400,38 +1301,30 @@ mod tests {
         };
 
         // DP enforced -> reject
-        let abv = AccountBlockCheck {
+        let abv = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &block_with_data,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
+            momentum_store: Some(&dp_store),
+            frontier_store: Some(&dp_store),
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv.receive_data(), Err(VerifierError::AbDataMustBeEmpty));
 
         // DP not enforced -> allow
-        let abv_pre = AccountBlockCheck {
+        let abv_pre = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &block_with_data,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                dp_active: false,
-                ..Default::default()
-            })),
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                dp_active: false,
-                ..Default::default()
-            })),
+            momentum_store: Some(&pre_store),
+            frontier_store: Some(&pre_store),
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_pre.receive_data(), Ok(()));
 
@@ -1440,17 +1333,16 @@ mod tests {
             data: Vec::new(),
             ..block_with_data.clone()
         };
-        let abv_empty = AccountBlockCheck {
+        let abv_empty = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &empty_block,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
+            momentum_store: Some(&dp_store),
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_empty.receive_data(), Ok(()));
 
@@ -1460,17 +1352,16 @@ mod tests {
             address: PLASMA_CONTRACT,
             ..block_with_data.clone()
         };
-        let abv_emb = AccountBlockCheck {
+        let abv_emb = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &emb_block,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
+            momentum_store: Some(&dp_store),
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_emb.receive_data(), Ok(()));
 
@@ -1479,32 +1370,30 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             ..block_with_data.clone()
         };
-        let abv_send = AccountBlockCheck {
+        let abv_send = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &send_block,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
+            momentum_store: Some(&dp_store),
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_send.receive_data(), Ok(()));
 
         // Nil momentumStore & nil chain -> ErrABMAMissing
-        let abv_nil_chain = AccountBlockCheck {
+        let abv_nil_chain = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &block_with_data,
             account_store: None,
             momentum_store: None,
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                dp_active: true,
-                ..Default::default()
-            })),
+            frontier_store: Some(&dp_store),
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params,
+            preverified: None,
+            params: &params,
         };
         assert_eq!(
             abv_nil_chain.receive_data(),
@@ -1520,22 +1409,31 @@ mod tests {
             height: 2,
             ..Default::default()
         };
-        let header = send.header();
-        let mut confirm_heights = HashMap::new();
-        confirm_heights.insert(send.hash, 11);
-        let mut blocks = HashMap::new();
-        blocks.insert(send.hash, send.clone());
+        let genesis = TestGenesis::new(1);
+        let mut ms_write = MomentumStore::new(Some(genesis.clone()), MemKv::new());
+        ms_write
+            .account_store_mut(send.address)
+            .set_frontier(send.identifier(), &send.serialize().unwrap())
+            .unwrap();
+        let hdr_key = join_bytes(&[ACCOUNT_HEADER_BY_HASH_PREFIX, send.hash.bytes()]);
+        ms_write
+            .kv_mut()
+            .put(&hdr_key, &send.header().serialize())
+            .unwrap();
+        let conf_key = join_bytes(&[BLOCK_CONFIRMATION_HEIGHT_PREFIX, send.hash.bytes()]);
+        ms_write
+            .kv_mut()
+            .put(&conf_key, &uint64_to_bytes(11))
+            .unwrap();
+        ms_write
+            .account_mailbox_mut(STAKE_CONTRACT)
+            .sequencer_push_back(send.header())
+            .unwrap();
 
-        let frontier: Arc<dyn Momentum> = Arc::new(StubMomentumStore {
-            confirm_heights,
-            blocks,
-            ..Default::default()
-        });
-        let account: Arc<dyn Account> = Arc::new(StubAccountStore {
-            frontier: None,
-            seq_next: Some(header),
-            ..Default::default()
-        });
+        let frontier = MomentumStore::new(Some(genesis), Arc::new(ms_write.into_inner()));
+        let account = make_mem_account_store(STAKE_CONTRACT, None);
+        let params = ProtocolParams::default();
+
         let mut block = AccountBlock {
             block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
             address: STAKE_CONTRACT,
@@ -1549,24 +1447,28 @@ mod tests {
 
         let abv = AccountBlockCheck {
             block: &block,
-            account_store: Some(Arc::clone(&account)),
+            account_store: Some(&account),
             momentum_store: None,
-            frontier_store: Some(Arc::clone(&frontier)),
+            frontier_store: Some(&frontier),
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv.sequencer(), Err(VerifierError::AbSequencerNothing));
 
         block.momentum_acknowledged.height = 11;
         let abv2 = AccountBlockCheck {
             block: &block,
-            account_store: Some(account),
+            account_store: Some(&account),
             momentum_store: None,
-            frontier_store: Some(frontier),
+            frontier_store: Some(&frontier),
             chain: None,
+            cache_at: None,
             strict_pow: true,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv2.sequencer(), Ok(()));
     }
@@ -1574,137 +1476,115 @@ mod tests {
     #[test]
     fn strict_pow_rejects_high_difficulty_pre_dp() {
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let ma = NomMomentum {
-            hash: Hash::new(b"m1"),
-            height: 1,
-            ..Default::default()
-        };
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: Some(ma.clone()),
-                ..Default::default()
-            })),
-            account_store: Some(Arc::new(StubAccountStore::default())),
-            cache_store: Some(Arc::new(StubCache {
-                dp_active: false,
-                err: None,
-            })),
-        });
-        let v = new_account_block_verifier(Arc::clone(&chain), None);
+        let params = Arc::new(ProtocolParams::default());
+        let (_dir, chain, gm) = open_test_chain("strict_pow_pre_dp", 1, Arc::clone(&params));
+        let v =
+            new_account_block_verifier_with_params(Arc::clone(&chain), None, Arc::clone(&params));
 
         for diff in [1u64 << 63, u64::MAX - 1, u64::MAX] {
-            let mut block = new_pow_test_block(addr, ma.identifier(), diff);
+            let mut block = new_pow_test_block(addr, gm.identifier(), diff);
             find_nonce_for(&mut block, pow::check_pow_nonce_legacy);
             assert_eq!(v.account_block(&block), Err(VerifierError::AbPowInvalid));
         }
 
+        let frontier_store = chain.get_frontier_momentum_store().unwrap();
         let over = new_pow_test_block(
             addr,
-            ma.identifier(),
+            gm.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_over = AccountBlockCheck {
+        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
             block: &over,
             account_store: None,
             momentum_store: None,
-            frontier_store: chain.get_frontier_momentum_store(),
-            chain: Some(Arc::clone(&chain)),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&chain),
+            cache_at: None,
             strict_pow: true,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_over.pow_spork_rules(), Err(VerifierError::AbPowInvalid));
 
         let at_cap =
-            new_pow_test_block(addr, ma.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
-        let abv_cap = AccountBlockCheck {
+            new_pow_test_block(addr, gm.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
+        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
             block: &at_cap,
             account_store: None,
             momentum_store: None,
-            frontier_store: chain.get_frontier_momentum_store(),
-            chain: Some(chain),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&chain),
+            cache_at: None,
             strict_pow: true,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_cap.pow_spork_rules(), Ok(()));
+        chain.stop().unwrap();
     }
 
     #[test]
     fn in_momentum_pre_dp_legacy_compatibility() {
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let ma = NomMomentum {
-            hash: Hash::new(b"m1"),
-            height: 1,
-            ..Default::default()
-        };
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: Some(ma.clone()),
-                ..Default::default()
-            })),
-            account_store: Some(Arc::new(StubAccountStore::default())),
-            cache_store: Some(Arc::new(StubCache {
-                dp_active: false,
-                err: None,
-            })),
-        });
-        let v = new_account_block_verifier(Arc::clone(&chain), None);
+        let params = Arc::new(ProtocolParams::default());
+        let (_dir, chain, gm) = open_test_chain("in_mom_pre_dp", 1, Arc::clone(&params));
+        let v =
+            new_account_block_verifier_with_params(Arc::clone(&chain), None, Arc::clone(&params));
 
         for diff in [1u64 << 63, u64::MAX - 1, u64::MAX] {
-            let mut block = new_pow_test_block(addr, ma.identifier(), diff);
+            let mut block = new_pow_test_block(addr, gm.identifier(), diff);
             find_nonce_for(&mut block, pow::check_pow_nonce_legacy);
             assert_eq!(v.account_block_in_momentum(&block), Ok(()));
         }
 
-        let mut invalid_legacy = new_pow_test_block(addr, ma.identifier(), u64::MAX - 1);
+        let mut invalid_legacy = new_pow_test_block(addr, gm.identifier(), u64::MAX - 1);
         find_nonce_for(&mut invalid_legacy, |b| !pow::check_pow_nonce_legacy(b));
         assert_eq!(
             v.account_block_in_momentum(&invalid_legacy),
             Err(VerifierError::AbPowInvalid)
         );
 
+        let frontier_store = chain.get_frontier_momentum_store().unwrap();
         let between = new_pow_test_block(
             addr,
-            ma.identifier(),
+            gm.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_between = AccountBlockCheck {
+        let abv_between = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
             block: &between,
             account_store: None,
             momentum_store: None,
-            frontier_store: chain.get_frontier_momentum_store(),
-            chain: Some(chain),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&chain),
+            cache_at: None,
             strict_pow: false,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_between.pow_spork_rules(), Ok(()));
+        chain.stop().unwrap();
     }
 
     #[test]
     fn in_momentum_post_dp_enforces_cap() {
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let ma = NomMomentum {
-            hash: Hash::new(b"m1"),
+        let params = Arc::new(ProtocolParams::default());
+        let (_dir, chain, gm) = open_test_chain("in_mom_post_dp", 1, Arc::clone(&params));
+        let mut spork_blk = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_GENESIS_RECEIVE,
+            address: SPORK_CONTRACT,
             height: 1,
             ..Default::default()
         };
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: Some(ma.clone()),
-                ..Default::default()
-            })),
-            account_store: Some(Arc::new(StubAccountStore::default())),
-            cache_store: Some(Arc::new(StubCache {
-                dp_active: true,
-                err: None,
-            })),
-        });
-        let v = new_account_block_verifier(Arc::clone(&chain), None);
+        spork_blk.hash = spork_blk.compute_hash();
+        let m2 = commit_momentum(&chain, &gm, make_dp_spork_patch(2), vec![spork_blk]);
+        let v =
+            new_account_block_verifier_with_params(Arc::clone(&chain), None, Arc::clone(&params));
 
         for diff in [1u64 << 63, u64::MAX - 1, u64::MAX] {
-            let mut block = new_pow_test_block(addr, ma.identifier(), diff);
+            let mut block = new_pow_test_block(addr, m2.identifier(), diff);
             find_nonce_for(&mut block, pow::check_pow_nonce_legacy);
             assert_eq!(
                 v.account_block_in_momentum(&block),
@@ -1712,87 +1592,102 @@ mod tests {
             );
         }
 
+        let frontier_store = chain.get_frontier_momentum_store().unwrap();
         let over = new_pow_test_block(
             addr,
-            ma.identifier(),
+            m2.identifier(),
             dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK + 1,
         );
-        let abv_over = AccountBlockCheck {
+        let abv_over = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
             block: &over,
             account_store: None,
             momentum_store: None,
-            frontier_store: chain.get_frontier_momentum_store(),
-            chain: Some(Arc::clone(&chain)),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&chain),
+            cache_at: None,
             strict_pow: false,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_over.pow_spork_rules(), Err(VerifierError::AbPowInvalid));
 
         let at_cap =
-            new_pow_test_block(addr, ma.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
-        let abv_cap = AccountBlockCheck {
+            new_pow_test_block(addr, m2.identifier(), dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
+        let abv_cap = AccountBlockCheck::<Arc<MemKv>, Arc<FrontierView>> {
             block: &at_cap,
             account_store: None,
             momentum_store: None,
-            frontier_store: chain.get_frontier_momentum_store(),
-            chain: Some(Arc::clone(&chain)),
+            frontier_store: Some(&frontier_store),
+            chain: Some(&chain),
+            cache_at: None,
             strict_pow: false,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_cap.pow_spork_rules(), Ok(()));
 
-        let mut valid = new_pow_test_block(addr, ma.identifier(), 1_500);
+        let mut valid = new_pow_test_block(addr, m2.identifier(), 1_500);
         find_nonce_for(&mut valid, pow::check_pow_nonce);
         assert_eq!(v.account_block_in_momentum(&valid), Ok(()));
+        chain.stop().unwrap();
     }
 
     #[test]
     fn pow_spork_rules_unreadable_cache_returns_internal_error() {
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
+        let params = ProtocolParams::default();
         let ma = NomMomentum {
             hash: Hash::new(b"m1"),
             height: 1,
             ..Default::default()
         };
+        let frontier_store = make_mem_momentum_store(1, Some(&ma), false);
+        let account_store = make_mem_account_store(addr, None);
 
-        let caches: Vec<Option<Arc<dyn Cache>>> = vec![
-            Some(Arc::new(StubCache {
-                dp_active: false,
-                err: Some("leveldb: corrupted".into()),
-            })),
-            None,
+        let caches: Vec<CacheStoreAt> = vec![
+            Arc::new(|_| {
+                Some(Arc::new(StubCache {
+                    dp_active: false,
+                    err: Some("store: corrupted".into()),
+                }) as Arc<dyn CacheReader>)
+            }),
+            Arc::new(|_| None),
         ];
-        for cache in caches {
-            let chain: Arc<dyn Chain> = Arc::new(StubChain {
-                frontier_store: Some(Arc::new(StubMomentumStore {
-                    chain_id: 1,
-                    frontier: Some(ma.clone()),
-                    ..Default::default()
-                })),
-                account_store: Some(Arc::new(StubAccountStore::default())),
-                cache_store: cache,
-            });
-            let v = new_account_block_verifier(chain, None);
+        for lookup in caches {
             let mut block = new_pow_test_block(addr, ma.identifier(), u64::MAX);
             find_nonce_for(&mut block, pow::check_pow_nonce_legacy);
 
-            let err = v.account_block_in_momentum(&block).unwrap_err();
+            let abv = AccountBlockCheck {
+                block: &block,
+                account_store: Some(&account_store),
+                momentum_store: None,
+                frontier_store: Some(&frontier_store),
+                chain: None,
+                cache_at: Some(lookup),
+                strict_pow: false,
+                preverified: None,
+                params: &params,
+            };
+            let err = abv.all().unwrap_err();
             assert!(err.is_internal(), "expected internal error, got {err}");
             assert!(!err.is_validation_error());
         }
 
+        let failing_ms = MomentumStore::new(
+            Some(TestGenesis::new(1)),
+            FailingKv("store: corrupted".into()),
+        );
         let block = new_pow_test_block(addr, ma.identifier(), u64::MAX);
-        let abv = AccountBlockCheck {
+        let abv = AccountBlockCheck::<Arc<MemKv>, FailingKv> {
             block: &block,
             account_store: None,
-            momentum_store: Some(Arc::new(StubMomentumStore {
-                spork_err: Some("leveldb: corrupted".into()),
-                ..Default::default()
-            })),
+            momentum_store: Some(&failing_ms),
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params: Arc::new(ProtocolParams::default()),
+            preverified: None,
+            params: &params,
         };
         let err = abv.pow_spork_rules().unwrap_err();
         assert!(err.is_internal());
@@ -1806,7 +1701,14 @@ mod tests {
             hash: Hash::new(b"missing-ma"),
             height: 99,
         };
-        let params = Arc::new(ProtocolParams::default());
+        let params = ProtocolParams::default();
+        let empty_frontier = make_mem_momentum_store(1, None, false);
+        let other_prev = AccountBlock {
+            height: 1,
+            hash: Hash::new(b"other"),
+            ..Default::default()
+        };
+        let acct_other = make_mem_account_store(addr, Some(&other_prev));
 
         let mut block = AccountBlock {
             version: 1,
@@ -1814,7 +1716,7 @@ mod tests {
             block_type: BLOCK_TYPE_USER_SEND,
             address: addr,
             to_address: addr,
-            amount: BigInt::ZERO,
+            amount: WireInt::zero(),
             height: 2,
             previous_hash: Hash::new(b"missing-prev"),
             momentum_acknowledged: ma,
@@ -1825,24 +1727,14 @@ mod tests {
 
         let abv = AccountBlockCheck {
             block: &block,
-            account_store: Some(Arc::new(StubAccountStore {
-                frontier: Some(AccountBlock {
-                    height: 1,
-                    hash: Hash::new(b"other"),
-                    ..Default::default()
-                }),
-                seq_next: None,
-                ..Default::default()
-            })),
+            account_store: Some(&acct_other),
             momentum_store: None,
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: None,
-                ..Default::default()
-            })),
+            frontier_store: Some(&empty_frontier),
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv.all(), Err(VerifierError::AbPowInvalid));
 
@@ -1859,44 +1751,46 @@ mod tests {
             difficulty: u64::MAX,
             ..Default::default()
         };
-        let abv_emb = AccountBlockCheck {
+        let abv_emb = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &emb_block,
             account_store: None,
             momentum_store: None,
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: None,
-                ..Default::default()
-            })),
+            frontier_store: Some(&empty_frontier),
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_emb.all(), Err(VerifierError::AbPowInvalid));
 
         // Fast path <= MaxDifficulty with nil chain succeeds.
         let fast = new_pow_test_block(addr, ma, dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK);
-        let abv_fast = AccountBlockCheck {
+        let abv_fast = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &fast,
             account_store: None,
             momentum_store: None,
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_fast.pow_spork_rules(), Ok(()));
 
         // High difficulty with nil chain and strict_pow == false -> AbMaMissing.
         let high = new_pow_test_block(addr, ma, u64::MAX);
-        let abv_nil = AccountBlockCheck {
+        let abv_nil = AccountBlockCheck::<Arc<MemKv>, Arc<MemKv>> {
             block: &high,
             account_store: None,
             momentum_store: None,
             frontier_store: None,
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params: Arc::clone(&params),
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_nil.pow_spork_rules(), Err(VerifierError::AbMaMissing));
 
@@ -1912,24 +1806,14 @@ mod tests {
             };
             let abv_strict = AccountBlockCheck {
                 block: &strict_block,
-                account_store: Some(Arc::new(StubAccountStore {
-                    frontier: Some(AccountBlock {
-                        height: 1,
-                        hash: Hash::new(b"other"),
-                        ..Default::default()
-                    }),
-                    seq_next: None,
-                    ..Default::default()
-                })),
+                account_store: Some(&acct_other),
                 momentum_store: None,
-                frontier_store: Some(Arc::new(StubMomentumStore {
-                    chain_id: 1,
-                    frontier: None,
-                    ..Default::default()
-                })),
+                frontier_store: Some(&empty_frontier),
                 chain: None,
+                cache_at: None,
                 strict_pow: true,
-                params: Arc::clone(&params),
+                preverified: None,
+                params: &params,
             };
             assert_eq!(abv_strict.all(), Err(VerifierError::AbPowInvalid));
         }
@@ -1941,26 +1825,182 @@ mod tests {
         };
         let abv_in_mom = AccountBlockCheck {
             block: &in_mom_block,
-            account_store: Some(Arc::new(StubAccountStore {
-                frontier: Some(AccountBlock {
-                    height: 1,
-                    hash: Hash::new(b"other"),
-                    ..Default::default()
-                }),
-                seq_next: None,
-                ..Default::default()
-            })),
+            account_store: Some(&acct_other),
             momentum_store: None,
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 1,
-                frontier: None,
-                ..Default::default()
-            })),
+            frontier_store: Some(&empty_frontier),
             chain: None,
+            cache_at: None,
             strict_pow: false,
-            params,
+            preverified: None,
+            params: &params,
         };
         assert_eq!(abv_in_mom.all(), Err(VerifierError::AbPreviousMissing));
+    }
+
+    #[test]
+    fn preverified_flags_preserve_exact_account_block_error_precedence() {
+        let seed = [0x11u8; 32];
+        let pub_key = ed25519_public_key(&seed);
+        let addr = ed25519_pubkey_to_address(&pub_key);
+        let params = ProtocolParams::default();
+        let ma = NomMomentum {
+            version: 1,
+            chain_identifier: 1,
+            height: 1,
+            hash: Hash::new(b"m1"),
+            ..Default::default()
+        };
+        let frontier_store = make_mem_momentum_store(1, Some(&ma), false);
+        let account_store = make_mem_account_store(addr, None);
+
+        let mut valid = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: addr,
+            to_address: addr,
+            amount: WireInt::zero(),
+            height: 1,
+            momentum_acknowledged: ma.identifier(),
+            difficulty: 1_500,
+            ..Default::default()
+        };
+        find_nonce_for(&mut valid, pow::check_pow_nonce);
+        valid.hash = valid.compute_hash();
+        valid.public_key = pub_key.to_vec();
+        valid.signature = ed25519_sign(&seed, valid.hash.bytes()).to_vec();
+
+        let variants: Vec<AccountBlock> = vec![
+            valid.clone(),
+            {
+                let mut b = valid.clone();
+                b.hash = Hash::ZERO;
+                b.signature.clear();
+                b
+            },
+            {
+                let mut b = valid.clone();
+                b.hash = Hash::new(b"wrong");
+                b.signature.clear();
+                b
+            },
+            {
+                let mut b = valid.clone();
+                b.signature.clear();
+                b.public_key.clear();
+                b
+            },
+            {
+                let mut b = valid.clone();
+                b.public_key.clear();
+                b
+            },
+            {
+                let mut b = valid.clone();
+                b.signature[0] ^= 0xff;
+                b
+            },
+            {
+                let mut b = valid.clone();
+                b.nonce.data[0] ^= 0xff;
+                find_nonce_for(&mut b, |blk| !pow::check_pow_nonce(blk));
+                b
+            },
+        ];
+
+        for b in &variants {
+            let flags = preverify_account_block(b);
+            let serial_blk = AccountBlockCheck {
+                block: b,
+                account_store: Some(&account_store),
+                momentum_store: None,
+                frontier_store: Some(&frontier_store),
+                chain: None,
+                cache_at: None,
+                strict_pow: true,
+                preverified: None,
+                params: &params,
+            }
+            .all();
+            let pre_blk = AccountBlockCheck {
+                block: b,
+                account_store: Some(&account_store),
+                momentum_store: None,
+                frontier_store: Some(&frontier_store),
+                chain: None,
+                cache_at: None,
+                strict_pow: true,
+                preverified: Some(flags),
+                params: &params,
+            }
+            .all();
+            assert_eq!(pre_blk, serial_blk);
+
+            let serial_tx = AccountBlockTxCheck {
+                block: b,
+                account_store: Some(&account_store),
+                momentum_store: None,
+                frontier_store: Some(&frontier_store),
+                chain: None,
+                cache_at: None,
+                contract_receive_rules: true,
+                strict_pow: true,
+                preverified: None,
+                params: &params,
+            }
+            .all();
+            let pre_tx = AccountBlockTxCheck {
+                block: b,
+                account_store: Some(&account_store),
+                momentum_store: None,
+                frontier_store: Some(&frontier_store),
+                chain: None,
+                cache_at: None,
+                contract_receive_rules: true,
+                strict_pow: true,
+                preverified: Some(flags),
+                params: &params,
+            }
+            .all();
+            assert_eq!(pre_tx, serial_tx);
+        }
+    }
+
+    #[cfg(feature = "bend-faults")]
+    fn confirm_send_patch(
+        send: &AccountBlock,
+        confirm_height: u64,
+        mark_received_on: Option<Address>,
+    ) -> Patch {
+        let mut ms = MomentumStore::new(None, MemKv::new());
+        ms.account_store_mut(send.address)
+            .set_frontier(send.identifier(), &send.serialize().unwrap())
+            .unwrap();
+        let hdr_key = join_bytes(&[ACCOUNT_HEADER_BY_HASH_PREFIX, send.hash.bytes()]);
+        ms.kv_mut()
+            .put(&hdr_key, &send.header().serialize())
+            .unwrap();
+        let conf_key = join_bytes(&[BLOCK_CONFIRMATION_HEIGHT_PREFIX, send.hash.bytes()]);
+        ms.kv_mut()
+            .put(&conf_key, &uint64_to_bytes(confirm_height))
+            .unwrap();
+        if let Some(receiver) = mark_received_on {
+            let recv_key = join_bytes(&[
+                ACCOUNT_STORE_PREFIX,
+                receiver.bytes(),
+                RECEIVED_BLOCK_PREFIX,
+                send.hash.bytes(),
+            ]);
+            ms.kv_mut()
+                .put(&recv_key, &uint64_to_bytes(RECEIVED))
+                .unwrap();
+        }
+        let mut patch = Patch::new();
+        for item in ms.kv().iter_prefix(&[]).unwrap() {
+            let (k, v) = item.unwrap();
+            patch.put(&k, &v);
+        }
+        patch
     }
 
     #[cfg(feature = "bend-faults")]
@@ -1968,11 +2008,8 @@ mod tests {
     fn bend_fault_no_received_check_bypasses_duplicate_receive() {
         let sender = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
         let receiver = Address::parse("z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").unwrap();
-        let ma = NomMomentum {
-            hash: Hash::new(b"m10"),
-            height: 10,
-            ..Default::default()
-        };
+        let params = Arc::new(ProtocolParams::default());
+        let (_dir, chain, gm) = open_test_chain("bf_no_recv", 100, Arc::clone(&params));
         let send = AccountBlock {
             version: 1,
             chain_identifier: 100,
@@ -1983,29 +2020,10 @@ mod tests {
             height: 1,
             ..Default::default()
         };
+        let patch = confirm_send_patch(&send, 2, Some(receiver));
+        let m2 = commit_momentum(&chain, &gm, patch, vec![send.clone()]);
+        let v = new_account_block_verifier_with_params(Arc::clone(&chain), None, params);
 
-        let mut blocks = HashMap::new();
-        blocks.insert(send.hash, send.clone());
-        let mut confirm_heights = HashMap::new();
-        confirm_heights.insert(send.hash, 5);
-        let mut received = std::collections::HashSet::new();
-        received.insert(send.hash);
-
-        let chain: Arc<dyn Chain> = Arc::new(StubChain {
-            frontier_store: Some(Arc::new(StubMomentumStore {
-                chain_id: 100,
-                frontier: Some(ma.clone()),
-                blocks,
-                confirm_heights,
-                ..Default::default()
-            })),
-            account_store: Some(Arc::new(StubAccountStore {
-                received,
-                ..Default::default()
-            })),
-            cache_store: None,
-        });
-        let v = new_account_block_verifier(chain, None);
         let recv = AccountBlock {
             version: 1,
             chain_identifier: 100,
@@ -2013,7 +2031,7 @@ mod tests {
             address: receiver,
             height: 1,
             from_block_hash: send.hash,
-            momentum_acknowledged: ma.identifier(),
+            momentum_acknowledged: m2.identifier(),
             ..Default::default()
         };
 
@@ -2034,6 +2052,7 @@ mod tests {
                 vec![bend_faults::NO_RECEIVED_CHECK]
             );
         });
+        chain.stop().unwrap();
     }
 
     #[cfg(feature = "bend-faults")]
@@ -2043,18 +2062,16 @@ mod tests {
         let intended = Address::parse("z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").unwrap();
         let wrong_receiver = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
 
-        for (chain_id, frontier_height) in [
-            (100u64, 10u64),
-            (
-                MAINNET_CHAIN_IDENTIFIER,
-                RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT,
-            ),
+        for (tag, chain_id, enforcement_height) in [
+            ("bf_recip_100", 100u64, RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT),
+            ("bf_recip_mainnet", MAINNET_CHAIN_IDENTIFIER, 2u64),
         ] {
-            let ma = NomMomentum {
-                hash: Hash::new(b"ma-recipient"),
-                height: frontier_height,
+            let params = ProtocolParams {
+                receiver_mismatch_enforcement_height: enforcement_height,
                 ..Default::default()
             };
+            let params = Arc::new(params);
+            let (_dir, chain, gm) = open_test_chain(tag, chain_id, Arc::clone(&params));
             let send = AccountBlock {
                 version: 1,
                 chain_identifier: chain_id,
@@ -2065,23 +2082,10 @@ mod tests {
                 height: 1,
                 ..Default::default()
             };
-            let mut blocks = HashMap::new();
-            blocks.insert(send.hash, send.clone());
-            let mut confirm_heights = HashMap::new();
-            confirm_heights.insert(send.hash, 5);
+            let patch = confirm_send_patch(&send, 2, None);
+            let m2 = commit_momentum(&chain, &gm, patch, vec![send.clone()]);
+            let v = new_account_block_verifier_with_params(Arc::clone(&chain), None, params);
 
-            let chain: Arc<dyn Chain> = Arc::new(StubChain {
-                frontier_store: Some(Arc::new(StubMomentumStore {
-                    chain_id,
-                    frontier: Some(ma.clone()),
-                    blocks,
-                    confirm_heights,
-                    ..Default::default()
-                })),
-                account_store: Some(Arc::new(StubAccountStore::default())),
-                cache_store: None,
-            });
-            let v = new_account_block_verifier(chain, None);
             let recv = AccountBlock {
                 version: 1,
                 chain_identifier: chain_id,
@@ -2089,7 +2093,7 @@ mod tests {
                 address: wrong_receiver,
                 height: 1,
                 from_block_hash: send.hash,
-                momentum_acknowledged: ma.identifier(),
+                momentum_acknowledged: m2.identifier(),
                 ..Default::default()
             };
 
@@ -2110,6 +2114,7 @@ mod tests {
                     vec![bend_faults::NO_RECIPIENT_RULE]
                 );
             });
+            chain.stop().unwrap();
         }
     }
 }

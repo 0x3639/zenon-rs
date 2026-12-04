@@ -1,7 +1,6 @@
 //! Shared declarative macros and storage/key helpers eliminating CRUD boilerplate across
 //! all 13 embedded contract definition modules while preserving 100% key/error/ABI parity.
 
-use zenon_common::errors::deal_with_err;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, ADDRESS_SIZE};
@@ -116,17 +115,6 @@ where
     Ok(())
 }
 
-/// Panicking prefix scan matching Go collection readers that call `common.DealWithErr(iterator.Error())`.
-pub(super) fn scan_prefix_panic<F>(db: &dyn KvRead, prefix: &[u8], mut f: F)
-where
-    F: FnMut(&[u8], &[u8]),
-{
-    for item in deal_with_err(db.iter_prefix(prefix)) {
-        let (key, val) = deal_with_err(item);
-        f(&key, &val);
-    }
-}
-
 /// Collects all entries under `prefix`, propagating `DataNonExistent` and parse errors.
 pub(super) fn collect_strict<T, F>(
     db: &dyn KvRead,
@@ -199,15 +187,6 @@ where
 macro_rules! abi_next {
     ($it:expr) => {
         $crate::abi::FromAbiValue::from_abi($it.next().expect("ABI tuple arity"))?
-    };
-}
-
-/// Panicking variant of [`abi_next!`] using `deal_with_err`.
-macro_rules! abi_next_panic {
-    ($it:expr) => {
-        zenon_common::errors::deal_with_err($crate::abi::FromAbiValue::from_abi(
-            $it.next().expect("ABI tuple arity"),
-        ))
     };
 }
 

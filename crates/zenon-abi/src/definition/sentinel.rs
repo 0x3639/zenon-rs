@@ -5,7 +5,6 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
 use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::Address;
@@ -13,7 +12,10 @@ use zenon_common::types::Address;
 use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
-use super::macros::{key_with_prefix, scan_prefix_panic};
+use super::macros::{
+    collect_skip_nonexistent, decode_var_values, get_or_empty, iterate_skip_nonexistent,
+    key_with_prefix,
+};
 use super::serde_helpers::bigint_number;
 
 pub const JSON_SENTINEL: &str = r#"[
@@ -30,8 +32,9 @@ pub const REGISTER_SENTINEL_METHOD_NAME: &str = "Register";
 pub const REVOKE_SENTINEL_METHOD_NAME: &str = "Revoke";
 pub const SENTINEL_INFO_VARIABLE_NAME: &str = "sentinelInfo";
 
-pub static ABI_SENTINEL: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_SENTINEL));
+pub static ABI_SENTINEL: LazyLock<AbiContract> = LazyLock::new(|| {
+    AbiContract::from_json(JSON_SENTINEL).expect("valid static embedded ABI JSON")
+});
 
 pub const SENTINEL_INFO_PREFIX: u8 = 1;
 
@@ -77,52 +80,53 @@ impl SentinelInfo {
         )
     }
 
-    pub fn save(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.delete(&self.key()));
-    }
-}
-
-fn parse_sentinel_info(data: &[u8]) -> SentinelInfo {
-    let mut vals = ABI_SENTINEL
-        .unpack_variable_panic(SENTINEL_INFO_VARIABLE_NAME, data)
-        .into_iter();
-    SentinelInfo {
-        owner: abi_next_panic!(vals),
-        registration_timestamp: abi_next_panic!(vals),
-        revoke_timestamp: abi_next_panic!(vals),
-        znn_amount: abi_next_panic!(vals),
-        qsr_amount: abi_next_panic!(vals),
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 }
 
-pub fn get_sentinel_info_by_owner(db: &dyn KvRead, address: Address) -> Option<SentinelInfo> {
-    let data = deal_with_err(db.get(&SentinelInfoKey { owner: address }.key())).unwrap_or_default();
-    (!data.is_empty()).then(|| parse_sentinel_info(&data))
+fn parse_sentinel_info(data: &[u8]) -> Result<SentinelInfo, DefinitionError> {
+    let mut vals = decode_var_values(&ABI_SENTINEL, SENTINEL_INFO_VARIABLE_NAME, data)?;
+    Ok(SentinelInfo {
+        owner: abi_next!(vals),
+        registration_timestamp: abi_next!(vals),
+        revoke_timestamp: abi_next!(vals),
+        znn_amount: abi_next!(vals),
+        qsr_amount: abi_next!(vals),
+    })
 }
 
-pub fn get_all_sentinel_info(db: &dyn KvRead) -> Vec<SentinelInfo> {
-    let mut list = Vec::new();
-    scan_prefix_panic(db, &[SENTINEL_INFO_PREFIX], |_, data| {
-        if !data.is_empty() {
-            list.push(parse_sentinel_info(data));
-        }
-    });
-    list
+pub fn get_sentinel_info_by_owner(
+    db: &dyn KvRead,
+    address: Address,
+) -> Result<Option<SentinelInfo>, DefinitionError> {
+    let data = get_or_empty(db, &SentinelInfoKey { owner: address }.key())?;
+    if data.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parse_sentinel_info(&data)?))
 }
 
-pub fn iterate_sentinel_entries<F>(db: &dyn KvRead, mut f: F) -> Result<(), DefinitionError>
+pub fn get_all_sentinel_info(db: &dyn KvRead) -> Result<Vec<SentinelInfo>, DefinitionError> {
+    collect_skip_nonexistent(db, &[SENTINEL_INFO_PREFIX], |_, data| {
+        parse_sentinel_info(data)
+    })
+}
+
+pub fn iterate_sentinel_entries<F>(db: &dyn KvRead, f: F) -> Result<(), DefinitionError>
 where
     F: FnMut(SentinelInfo) -> Result<(), DefinitionError>,
 {
-    for item in deal_with_err(db.iter_prefix(&[SENTINEL_INFO_PREFIX])) {
-        let (_, data) = deal_with_err(item);
-        if !data.is_empty() {
-            f(parse_sentinel_info(&data))?;
-        }
-    }
-    Ok(())
+    iterate_skip_nonexistent(
+        db,
+        &[SENTINEL_INFO_PREFIX],
+        |_, data| parse_sentinel_info(data),
+        f,
+    )
 }

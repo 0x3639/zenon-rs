@@ -5,10 +5,11 @@
 
 use std::sync::{Arc, LazyLock};
 
-use num_bigint::Sign;
 use zenon_abi::definition::{ABI_TOKEN, BURN_METHOD_NAME};
-use zenon_chain::store::{Cache, Momentum};
+use zenon_chain::momentum::MomentumStore;
+use zenon_chain::store::{CacheReader, CacheStoreAt};
 use zenon_chain::{Chain, ChainError};
+use zenon_common::storage::KvRead;
 use zenon_common::types::{
     is_embedded_address, ImplementedSpork, EMBEDDED_REFUND_SPORK, TOKEN_CONTRACT,
 };
@@ -23,16 +24,25 @@ static BURN_SELECTOR: LazyLock<[u8; 4]> = LazyLock::new(|| {
 
 /// Returns a lookup closure resolving momentum heights against `frontier` and opening the chain
 /// cache store at each height through `c` (`verifier.CanonicalCacheStores`).
-pub fn canonical_cache_stores(
-    c: Arc<dyn Chain>,
-    frontier: Arc<dyn Momentum>,
-) -> impl FnMut(u64) -> Result<Arc<dyn Cache>, ChainError> {
+pub fn canonical_cache_stores<S: KvRead>(
+    c: Arc<Chain>,
+    frontier: MomentumStore<S>,
+) -> impl FnMut(u64) -> Result<Arc<dyn CacheReader>, ChainError> {
+    let lookup: CacheStoreAt = Arc::new(move |id| c.get_cache_store(id));
+    canonical_cache_stores_with(frontier, lookup)
+}
+
+/// Variant of [`canonical_cache_stores`] accepting an explicit [`CacheStoreAt`] resolver.
+pub(crate) fn canonical_cache_stores_with<S: KvRead>(
+    frontier: MomentumStore<S>,
+    cache_at: CacheStoreAt,
+) -> impl FnMut(u64) -> Result<Arc<dyn CacheReader>, ChainError> {
     move |height: u64| {
         let momentum = frontier.get_momentum_by_height(height)?;
         let Some(momentum) = momentum else {
             return Err(ChainError::Other(format!("no momentum at height {height}")));
         };
-        let Some(cache_store) = c.get_cache_store(momentum.identifier()) else {
+        let Some(cache_store) = cache_at(momentum.identifier()) else {
             return Err(ChainError::Other(format!(
                 "no cache store for momentum {:?}",
                 momentum.identifier()
@@ -52,7 +62,7 @@ pub fn embedded_refund_recovery_height<F>(
     confirmation_height: u64,
 ) -> Result<Option<u64>, ChainError>
 where
-    F: FnMut(u64) -> Result<Arc<dyn Cache>, ChainError>,
+    F: FnMut(u64) -> Result<Arc<dyn CacheReader>, ChainError>,
 {
     embedded_refund_recovery_height_with_spork(
         frontier_height,
@@ -73,7 +83,7 @@ pub fn embedded_refund_recovery_height_with_spork<F>(
     embedded_refund_spork: &ImplementedSpork,
 ) -> Result<Option<u64>, ChainError>
 where
-    F: FnMut(u64) -> Result<Arc<dyn Cache>, ChainError>,
+    F: FnMut(u64) -> Result<Arc<dyn CacheReader>, ChainError>,
 {
     if !is_embedded_burn(send) {
         return Ok(None);
@@ -114,7 +124,7 @@ where
 fn is_embedded_burn(send: &AccountBlock) -> bool {
     is_embedded_address(send.address)
         && send.to_address == TOKEN_CONTRACT
-        && send.amount.sign() == Sign::Plus
+        && send.amount.is_positive()
         && send.data.as_slice() == *BURN_SELECTOR
 }
 
@@ -122,16 +132,15 @@ fn is_embedded_burn(send: &AccountBlock) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
     use zenon_abi::definition::{ABI_COMMON, ABI_TOKEN, BURN_METHOD_NAME, DONATE_METHOD_NAME};
-    use zenon_chain::store::Cache;
+    use zenon_chain::store::CacheReader;
     use zenon_chain::ChainError;
-    use zenon_common::db::Patch;
+    use zenon_common::math::{WireInt, U256};
     use zenon_common::types::{
         Address, HashHeight, ImplementedSpork, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
         LIQUIDITY_CONTRACT, PTLC_CONTRACT, TOKEN_CONTRACT,
     };
-    use zenon_nom::{AccountBlock, DetailedMomentum};
+    use zenon_nom::AccountBlock;
 
     use super::*;
 
@@ -139,31 +148,25 @@ mod tests {
         in_force: bool,
     }
 
-    impl Cache for SporkCache {
+    impl CacheReader for SporkCache {
         fn identifier(&self) -> HashHeight {
             HashHeight::ZERO
         }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
             unreachable!()
         }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
             unreachable!()
         }
         fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
             Ok(self.in_force)
-        }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            unreachable!()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            unreachable!()
         }
     }
 
     fn refund_history<'a>(
         in_force_at: u64,
         lookups: &'a mut usize,
-    ) -> impl FnMut(u64) -> Result<Arc<dyn Cache>, ChainError> + 'a {
+    ) -> impl FnMut(u64) -> Result<Arc<dyn CacheReader>, ChainError> + 'a {
         move |height: u64| {
             *lookups += 1;
             Ok(Arc::new(SporkCache {
@@ -182,54 +185,54 @@ mod tests {
         let burn = AccountBlock {
             address: BRIDGE_CONTRACT,
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: burn_data.clone(),
             ..Default::default()
         };
         let user = AccountBlock {
             address: user_address,
             to_address: PTLC_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             ..Default::default()
         };
         let user_burn = AccountBlock {
             address: user_address,
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: burn_data.clone(),
             ..Default::default()
         };
         let zero = AccountBlock {
             address: BRIDGE_CONTRACT,
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::ZERO,
+            amount: WireInt::zero(),
             data: burn_data,
             ..Default::default()
         };
         let mint_donation = AccountBlock {
             address: TOKEN_CONTRACT,
             to_address: LIQUIDITY_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: donate_data.clone(),
             ..Default::default()
         };
         let fund_donation = AccountBlock {
             address: LIQUIDITY_CONTRACT,
             to_address: ACCELERATOR_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: donate_data.clone(),
             ..Default::default()
         };
         let refund = AccountBlock {
             address: TOKEN_CONTRACT,
             to_address: BRIDGE_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             ..Default::default()
         };
         let not_burn = AccountBlock {
             address: BRIDGE_CONTRACT,
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: donate_data,
             ..Default::default()
         };
@@ -407,7 +410,7 @@ mod tests {
         let burn = AccountBlock {
             address: BRIDGE_CONTRACT,
             to_address: TOKEN_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
             ..Default::default()
         };

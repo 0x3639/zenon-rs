@@ -3,7 +3,7 @@
 //! Computes and caches per-tick producer schedules anchored at the proof momentum two ticks back
 //! (`end(tick - 2)`, or `genesis + 1s` for ticks 0 and 1), accelerates per-proof delegation reads
 //! with [`DelegationIndex`] + a bounded proof-hash LRU cache, provides O(1) 0-loop cached epoch
-//! delegation lookups backed by [`DelegationIndex`]'s `4`-entry `epoch_delegations` LRU, and
+//! delegation lookups backed by a proof-hash-verified `4`-entry `epoch_proof_cache` LRU, and
 //! pre-warms caches on `MomentumEventListener::insert_momentum`.
 
 use std::collections::HashMap;
@@ -139,9 +139,9 @@ pub trait ElectionReader: Ticker + Send + Sync {
         tick: u64,
     ) -> Result<Vec<PillarDelegationDetail>, ConsensusError>;
 
-    /// Optional O(1) 0-loop epoch delegation lookup backed by [`DelegationIndex`]'s
-    /// `epoch_delegations` cache (verified against the pinned store's final proof momentum hash so
-    /// forked/pinned stores never observe another branch's cached result).
+    /// Optional O(1) 0-loop epoch delegation lookup backed by [`ElectionManager`]'s
+    /// proof-hash-verified `epoch_proof_cache` (verified against the pinned store's final proof
+    /// momentum hash so forked/pinned stores never observe another branch's cached result).
     ///
     /// Returns `Ok(None)` when the reader does not implement epoch-level caching (e.g. custom
     /// test doubles), causing `ConsensusApi::get_pillar_delegations_by_epoch` to fall back to the
@@ -165,8 +165,8 @@ pub struct ElectionManager {
     db: Arc<ConsensusDb>,
     /// Keyed by proof momentum `Hash` (cryptographically branch-safe); rank `L5`, never held across I/O.
     delegation_details_cache: Mutex<LruMap<Hash, CachedDelegations>>,
-    /// Maps `epoch -> (last_proof_block_hash, averaged_delegations)` mirrored into
-    /// `DelegationIndex::epoch_delegations` (`4`-entry LRU); rank `L5`, never held across I/O.
+    /// Maps `epoch -> (last_proof_block_hash, averaged_delegations)` in a `4`-entry LRU
+    /// (`DELEGATION_EPOCH_CACHE_CAP`); rank `L5`, never held across I/O.
     epoch_proof_cache: Mutex<LruMap<u64, EpochProofCacheEntry>>,
 }
 
@@ -237,8 +237,8 @@ impl ElectionManager {
 
     /// Resolves detailed pillar delegations at `proof_id`, preferring:
     /// 1. In-RAM `delegation_details_cache` (O(1), keyed by cryptographic `proof_id.hash`).
-    /// 2. Live O(1) `DelegationIndex` when `proof_id` matches the live canonical frontier before
-    ///    and after the read (`0` DB scans).
+    /// 2. Live O(1) `DelegationIndex` via single-lock atomic canonical `HashHeight` verification
+    ///    (`compute_pillar_delegations_if_frontier`, `0` DB scans, zero ABA window).
     /// 3. Historical/pinned `proof_store.compute_pillar_delegations()`.
     fn delegations_for_proof(
         &self,
@@ -514,10 +514,8 @@ impl ElectionReader for ElectionManager {
                 })
             };
             if let Some(cached) = cached_opt {
-                // Serve ONLY the proof-hash-verified copy. `DelegationIndex::epoch_delegations`
-                // is a write-through mirror and must never be read back here: its other writer
-                // (`compute_and_cache_frontier_epoch_delegations`) stores frontier, not averaged,
-                // delegations under the same epoch key.
+                // Serve the proof-hash-verified averaged epoch delegations directly without
+                // re-scanning per-tick proofs.
                 let mut map = HashMap::with_capacity(cached.len());
                 for detail in cached.iter() {
                     map.insert(detail.delegation.name.clone(), detail.clone());

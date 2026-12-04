@@ -56,7 +56,7 @@ pub const PILLAR_EPOCH_HISTORY_VARIABLE_NAME: &str = "pillarEpochHistory";
 pub const PILLAR_EPOCH_TERMS_VARIABLE_NAME: &str = "pillarEpochTerms";
 
 pub static ABI_PILLARS: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_PILLARS));
+    LazyLock::new(|| AbiContract::from_json(JSON_PILLARS).expect("valid static embedded ABI JSON"));
 
 pub const PILLAR_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const PRODUCING_PILLAR_NAME_KEY_PREFIX: [u8; 1] = [2];

@@ -340,14 +340,16 @@ fn test_per_entity_sub_range_iteration() {
     setup_votes(&mut mem6, id1, 2);
     setup_votes(&mut mem6, id2, 5);
     let w6 = CountingDb::new(&mem6);
-    let votes = get_all_pillar_votes(&w6, id1);
+    let votes = get_all_pillar_votes(&w6, id1).unwrap();
     assert_eq!(votes.len(), 2);
     assert_eq!(w6.count(), 2);
     assert!(votes.iter().all(|v| v.id == id1));
 
     let empty_id = make_hash(99);
     let w6_empty = CountingDb::new(&mem6);
-    assert!(get_all_pillar_votes(&w6_empty, empty_id).is_empty());
+    assert!(get_all_pillar_votes(&w6_empty, empty_id)
+        .unwrap()
+        .is_empty());
     assert_eq!(w6_empty.count(), 0);
 }
 
@@ -615,7 +617,7 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
         {"type":"function","name":"ProxyUnlock","inputs":[{"name":"id","type":"hash"},{"name":"destination","type":"address"},{"name":"signature","type":"bytes"}]},
         {"type":"variable","name":"ptlcInfo","inputs":[{"name":"timeLocked","type":"address"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"amount","type":"uint256"},{"name":"expirationTime","type":"int64"},{"name":"pointType","type":"uint8"},{"name":"pointLock","type":"bytes"},{"name":"destination","type":"address"}]}
     ]"#;
-    let before = AbiContract::from_json_panic(JSON_PTLC_BEFORE);
+    let before = AbiContract::from_json(JSON_PTLC_BEFORE).unwrap();
     for name in [
         CREATE_PTLC_METHOD_NAME,
         RECLAIM_PTLC_METHOD_NAME,
@@ -768,7 +770,7 @@ fn test_get_all_sporks_skips_tombstones() {
     context.put(&empty.key(), &[]).unwrap();
     assert_eq!(context.get(&empty.key()), Ok(Some(Vec::new())));
 
-    let sporks = get_all_sporks(&context);
+    let sporks = get_all_sporks(&context).unwrap();
     assert_eq!(sporks.len(), 1);
     assert_eq!(sporks[0].id, real.id);
     assert_eq!(sporks[0].name, "test-spork");
@@ -837,7 +839,7 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
     ctx.put(&SentinelInfoKey { owner: owner3 }.key(), &[])
         .unwrap();
 
-    let sentinels = get_all_sentinel_info(&ctx);
+    let sentinels = get_all_sentinel_info(&ctx).unwrap();
     assert_eq!(sentinels.len(), 1);
     assert_eq!(sentinels[0].owner, owner1);
 
@@ -927,14 +929,14 @@ fn test_vote_breakdown_for_pillars() {
         context.put(&pv.key(), &pv.data()).unwrap();
     }
 
-    let full = get_vote_breakdown(&context, id);
+    let full = get_vote_breakdown(&context, id).unwrap();
     assert_eq!((full.id, full.total, full.yes, full.no), (id, 5, 2, 2));
 
     let eligible: HashSet<GoString> = ["active-yes", "active-no", "active-abstain", "never-voted"]
         .into_iter()
         .map(GoString::from)
         .collect();
-    let filtered = get_vote_breakdown_for_pillars(&context, id, Some(&eligible));
+    let filtered = get_vote_breakdown_for_pillars(&context, id, Some(&eligible)).unwrap();
     assert_eq!(
         (filtered.id, filtered.total, filtered.yes, filtered.no),
         (id, 3, 1, 1)
@@ -947,14 +949,14 @@ fn test_vote_breakdown_for_pillars() {
         vote: VOTE_NO,
     };
     context.put(&pv.key(), &pv.data()).unwrap();
-    let filtered2 = get_vote_breakdown_for_pillars(&context, id, Some(&eligible));
+    let filtered2 = get_vote_breakdown_for_pillars(&context, id, Some(&eligible)).unwrap();
     assert_eq!(filtered2, filtered);
 
     // Empty / None electorate yields all-zero counts.
     let id22 = make_hash(22);
     setup_votes(&mut context, id22, 3);
     assert_eq!(
-        get_vote_breakdown_for_pillars(&context, id22, None),
+        get_vote_breakdown_for_pillars(&context, id22, None).unwrap(),
         VoteBreakdown {
             id: id22,
             total: 0,
@@ -963,7 +965,7 @@ fn test_vote_breakdown_for_pillars() {
         }
     );
     assert_eq!(
-        get_vote_breakdown_for_pillars(&context, id22, Some(&HashSet::new())),
+        get_vote_breakdown_for_pillars(&context, id22, Some(&HashSet::new())).unwrap(),
         VoteBreakdown {
             id: id22,
             total: 0,
@@ -971,7 +973,7 @@ fn test_vote_breakdown_for_pillars() {
             no: 0
         }
     );
-    let unfiltered = get_vote_breakdown(&context, id22);
+    let unfiltered = get_vote_breakdown(&context, id22).unwrap();
     assert_eq!((unfiltered.total, unfiltered.yes, unfiltered.no), (3, 3, 0));
 }
 
@@ -1147,9 +1149,9 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         id: make_hash(55),
         exists: true,
     };
-    vh.save(&mut store);
+    vh.save(&mut store).unwrap();
     assert_eq!(get_votable_hash(&store, vh.id).unwrap(), vh);
-    vh.delete(&mut store);
+    vh.delete(&mut store).unwrap();
     assert!(get_votable_hash(&store, vh.id)
         .unwrap_err()
         .is_data_non_existent());
@@ -1665,7 +1667,7 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         status: VOTING_STATUS,
         phase_ids: vec![make_hash(12)],
     };
-    proj.save(&mut acc_db);
+    proj.save(&mut acc_db).unwrap();
     assert_eq!(get_project_entry(&acc_db, proj.id).unwrap(), proj);
     assert_eq!(get_project_list(&acc_db).unwrap(), vec![proj.clone()]);
 
@@ -1681,10 +1683,10 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         accepted_timestamp: 4,
         status: VOTING_STATUS,
     };
-    ph.save(&mut acc_db);
+    ph.save(&mut acc_db).unwrap();
     assert_eq!(get_phase_entry(&acc_db, ph.id).unwrap(), ph);
 
-    // Common: PillarVote (VoteByName + raw-byte key + deal_with_err parse) & TimeChallengeInfo
+    // Common: PillarVote (VoteByName + raw-byte key + fallible parse) & TimeChallengeInfo
     let vote = PillarVote {
         id: proj.id,
         name: raw_name.clone(),
@@ -1693,7 +1695,7 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     let v_call = vote.pack_vote_by_name().unwrap();
     assert_eq!(PillarVote::unpack_vote_by_name(&v_call).unwrap(), vote);
     let mut vote_db = MemKv::new();
-    vote.save(&mut vote_db);
+    vote.save(&mut vote_db).unwrap();
     assert_eq!(get_pillar_vote(&vote_db, proj.id, &raw_name).unwrap(), vote);
     let tc = TimeChallengeInfo {
         method_name: raw_name.clone(),
@@ -1708,7 +1710,7 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         tc
     );
 
-    // Spork (zero deal_with_err panics!)
+    // Spork (fallible storage & parse)
     let mut spork_db = MemKv::new();
     let spork = Spork {
         id: make_hash(14),
@@ -1717,8 +1719,11 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         activated: true,
         enforcement_height: 500,
     };
-    spork.save(&mut spork_db);
-    assert_eq!(get_spork_info_by_id(&spork_db, spork.id).unwrap(), spork);
+    spork.save(&mut spork_db).unwrap();
+    assert_eq!(
+        get_spork_info_by_id(&spork_db, spork.id).unwrap(),
+        Some(spork)
+    );
 
     // Pillars (raw-byte name key + PillarEpochHistory raw-byte LE key roundtrip)
     let mut pillar_db = MemKv::new();
@@ -2048,7 +2053,8 @@ mod props {
                         name: GoString::from(format!("p{idx}-{k}")),
                         vote: VOTE_YES,
                     }
-                    .save(&mut vote_db);
+                    .save(&mut vote_db)
+                    .map_err(|e| e.to_string())?;
                     for rows in [&mut stake_rows[idx], &mut liq_rows[idx]] {
                         rows.0 += 1;
                         if revoke_time == 0 {
@@ -2091,7 +2097,7 @@ mod props {
             prop_assert_eq!((list.len(), fused), fuse_rows[target]);
 
             let w = CountingDb::new(&vote_db);
-            let votes = get_all_pillar_votes(&w, vote_ids[target]);
+            let votes = get_all_pillar_votes(&w, vote_ids[target]).map_err(|e| e.to_string())?;
             prop_assert_eq!(w.count(), vote_rows[target]);
             prop_assert_eq!(votes.len(), vote_rows[target]);
             prop_assert!(votes.iter().all(|v| v.id == vote_ids[target]));
@@ -2167,4 +2173,188 @@ mod props {
             Ok(())
         });
     }
+}
+
+#[test]
+fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
+    struct FailingKv {
+        corrupt: bool,
+        fail_in_item: bool,
+    }
+
+    impl FailingKv {
+        fn err(&self) -> KvError {
+            if self.corrupt {
+                KvError::Corrupt("injected corrupt page".to_owned())
+            } else {
+                KvError::Io("injected io error".to_owned())
+            }
+        }
+    }
+
+    impl KvRead for FailingKv {
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            Err(self.err())
+        }
+
+        fn has(&self, _key: &[u8]) -> Result<bool, KvError> {
+            Err(self.err())
+        }
+
+        fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            if self.fail_in_item {
+                Ok(Box::new(std::iter::once(Err(self.err()))))
+            } else {
+                Err(self.err())
+            }
+        }
+    }
+
+    impl KvWrite for FailingKv {
+        fn put(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), KvError> {
+            Err(self.err())
+        }
+
+        fn delete(&mut self, _key: &[u8]) -> Result<(), KvError> {
+            Err(self.err())
+        }
+    }
+
+    let proj = Project {
+        id: make_hash(1),
+        owner: make_address(1),
+        name: GoString::from("p"),
+        description: GoString::new(),
+        url: GoString::new(),
+        znn_funds_needed: I512::ZERO,
+        qsr_funds_needed: I512::ZERO,
+        creation_timestamp: 0,
+        last_update_timestamp: 0,
+        status: VOTING_STATUS,
+        phase_ids: Vec::new(),
+    };
+    let phase = Phase {
+        id: make_hash(2),
+        project_id: proj.id,
+        name: GoString::from("ph"),
+        description: GoString::new(),
+        url: GoString::new(),
+        znn_funds_needed: I512::ZERO,
+        qsr_funds_needed: I512::ZERO,
+        creation_timestamp: 0,
+        accepted_timestamp: 0,
+        status: VOTING_STATUS,
+    };
+    let vote = PillarVote {
+        id: proj.id,
+        name: GoString::from("pillar"),
+        vote: VOTE_YES,
+    };
+    let vh = VotableHash {
+        id: proj.id,
+        exists: true,
+    };
+    let sentinel = SentinelInfo {
+        owner: make_address(2),
+        registration_timestamp: 1,
+        revoke_timestamp: 0,
+        znn_amount: I512::ZERO,
+        qsr_amount: I512::ZERO,
+    };
+    let spork = Spork {
+        id: make_hash(3),
+        name: GoString::from("s"),
+        description: GoString::new(),
+        activated: true,
+        enforcement_height: 10,
+    };
+
+    for (corrupt, fail_in_item) in [(false, false), (true, false), (true, true)] {
+        let mut db = FailingKv {
+            corrupt,
+            fail_in_item,
+        };
+        let check = |err: DefinitionError| match err {
+            DefinitionError::Kv(KvError::Corrupt(_)) => assert!(corrupt),
+            DefinitionError::Kv(KvError::Io(_)) => assert!(!corrupt),
+            other => panic!("expected KvError Io/Corrupt, got {other:?}"),
+        };
+
+        check(proj.save(&mut db).unwrap_err());
+        check(proj.delete(&mut db).unwrap_err());
+        check(phase.save(&mut db).unwrap_err());
+        check(phase.delete(&mut db).unwrap_err());
+        check(get_project_list(&db).unwrap_err());
+        check(get_project_entry(&db, proj.id).unwrap_err());
+        check(get_phase_entry(&db, phase.id).unwrap_err());
+
+        check(vote.save(&mut db).unwrap_err());
+        check(vote.delete(&mut db).unwrap_err());
+        check(get_all_pillar_votes(&db, proj.id).unwrap_err());
+        check(get_pillar_vote(&db, proj.id, "pillar").unwrap_err());
+        check(get_vote_breakdown(&db, proj.id).unwrap_err());
+        check(get_vote_breakdown_for_pillars(&db, proj.id, None).unwrap_err());
+        check(vh.save(&mut db).unwrap_err());
+        check(vh.delete(&mut db).unwrap_err());
+
+        check(sentinel.save(&mut db).unwrap_err());
+        check(sentinel.delete(&mut db).unwrap_err());
+        check(get_sentinel_info_by_owner(&db, sentinel.owner).unwrap_err());
+        check(get_all_sentinel_info(&db).unwrap_err());
+        check(iterate_sentinel_entries(&db, |_| Ok(())).unwrap_err());
+
+        check(spork.save(&mut db).unwrap_err());
+        check(get_spork_info_by_id(&db, spork.id).unwrap_err());
+        check(get_all_sporks(&db).unwrap_err());
+        check(read_all_sporks(&db).unwrap_err());
+
+        check(get_network_list(&db).unwrap_err());
+        check(get_all_liquidity_stake_entries(&db).unwrap_err());
+    }
+
+    // Malformed ABI payloads return Err(DefinitionError::Abi(_)) instead of panicking.
+    let mut bad = MemKv::new();
+    let garbage = [0xFFu8; 7];
+    bad.put(&proj.key(), &garbage).unwrap();
+    bad.put(&phase.key(), &garbage).unwrap();
+    bad.put(&vote.key(), &garbage).unwrap();
+    bad.put(&sentinel.key(), &garbage).unwrap();
+    bad.put(&spork.key(), &garbage).unwrap();
+    assert!(matches!(
+        get_project_entry(&bad, proj.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_project_list(&bad),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_phase_entry(&bad, phase.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_pillar_vote(&bad, proj.id, "pillar"),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_all_pillar_votes(&bad, proj.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_sentinel_info_by_owner(&bad, sentinel.owner),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_all_sentinel_info(&bad),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        parse_spork_info(&garbage),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_spork_info_by_id(&bad, spork.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(get_all_sporks(&bad), Err(DefinitionError::Abi(_))));
 }

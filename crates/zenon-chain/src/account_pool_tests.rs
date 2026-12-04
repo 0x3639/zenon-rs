@@ -1186,7 +1186,7 @@ impl Stable for ScriptedStable {
                 activated: true,
                 enforcement_height: 0,
             };
-            spork.save(&mut spork_storage);
+            spork.save(&mut spork_storage).unwrap();
         }
         let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(ms.into_inner());
         Some(MomentumStore::with_params(
@@ -3108,7 +3108,7 @@ fn save_enforced_spork(storage: &mut MemKv, id: Hash, enforcement_height: u64) {
         activated: true,
         enforcement_height,
     };
-    spork.save(storage);
+    spork.save(storage).unwrap();
 }
 
 fn seed_ack_chain(ap: &AccountPool, address: Address, acknowledged: &[u64]) {

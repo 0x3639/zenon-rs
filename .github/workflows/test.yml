@@ -37,10 +37,10 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
-  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet zenon-pow zenon-chain zenon-consensus"
+  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet zenon-pow zenon-chain zenon-consensus zenon-vm"
   # Dependency budget phase enforced unconditionally by scripts/check_dag.py:
   # "pre0" at Commit 0 (53), "0a" at Commit P0a (48), "0".."8" across Phases 0-8 ("8" = 15 direct / <=60 lock / 0 dups).
-  PHASE_NUM: "3"
+  PHASE_NUM: "4"
 
 jobs:
   harden_security:
@@ -111,13 +111,19 @@ jobs:
             case " $PHASE_CRATES " in
               *" zenon-node "*)
                 cargo check --locked --package zenon-node --features bend-faults --all-targets
+                cargo clippy --locked --package zenon-vm --features bend-faults --all-targets -- -D warnings
+                ;;
+              *" zenon-vm "*)
+                cargo check --locked --package zenon-vm --features bend-faults --all-targets
+                cargo clippy --locked --package zenon-vm --features bend-faults --all-targets -- -D warnings
                 ;;
               *)
-                echo "Skipping zenon-node --features bend-faults during refactor prefix phase ($PHASE_CRATES)"
+                echo "Skipping bend-faults check during refactor prefix phase ($PHASE_CRATES)"
                 ;;
             esac
           else
             cargo check --locked --package zenon-node --features bend-faults --all-targets
+            cargo clippy --locked --package zenon-vm --features bend-faults --all-targets -- -D warnings
           fi
       - name: Run Clippy
         run: |
@@ -160,13 +166,18 @@ jobs:
           run_pkg_without_bend_tests() {
             local pkg="$1"
             local skip_test="$2"
-            cargo test --locked -p "$pkg" --lib
-            cargo test --locked -p "$pkg" --doc
+            local features="${3:-}"
+            local feat_args=()
+            if [ -n "$features" ]; then
+              feat_args=(--features "$features")
+            fi
+            cargo test --locked -p "$pkg" ${feat_args[@]+"${feat_args[@]}"} --lib
+            cargo test --locked -p "$pkg" ${feat_args[@]+"${feat_args[@]}"} --doc
             for t in "crates/$pkg/tests/"*.rs; do
               [ -f "$t" ] || continue
               name="$(basename "$t" .rs)"
               [ "$name" = "$skip_test" ] && continue
-              cargo test --locked -p "$pkg" --test "$name"
+              cargo test --locked -p "$pkg" ${feat_args[@]+"${feat_args[@]}"} --test "$name"
             done
           }
           is_refactor=0
@@ -193,6 +204,10 @@ jobs:
                 zenon-consensus)
                   run_pkg_without_bend_tests zenon-consensus bend_elections_index
                   ;;
+                zenon-vm)
+                  run_pkg_without_bend_tests zenon-vm bend_ledger
+                  run_pkg_without_bend_tests zenon-vm bend_ledger bend-faults
+                  ;;
                 zenon-node)
                   run_pkg_without_bend_tests zenon-node bend_laws
                   ;;
@@ -202,12 +217,14 @@ jobs:
               esac
             done
           else
-            cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-chain --exclude zenon-consensus --exclude zenon-node
+            cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-chain --exclude zenon-consensus --exclude zenon-vm --exclude zenon-node
             run_pkg_without_bend_tests zenon-common bend_arith_abi
             run_pkg_without_bend_tests zenon-store bend_storage_overlay
             run_pkg_without_bend_tests zenon-abi bend_arith_abi
             run_pkg_without_bend_tests zenon-chain bend_pool_recency
             run_pkg_without_bend_tests zenon-consensus bend_elections_index
+            run_pkg_without_bend_tests zenon-vm bend_ledger
+            run_pkg_without_bend_tests zenon-vm bend_ledger bend-faults
             run_pkg_without_bend_tests zenon-node bend_laws
           fi
       - name: Verify source-overlay mutation harness (mutate_check.py)

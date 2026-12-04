@@ -4,7 +4,6 @@
 //! height windows, and enforcement delays are read from per-instance [`ProtocolParams`] rather
 //! than process globals.
 
-use num_bigint::Sign;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
     PlasmaTable, VmError, SPORK_DESCRIPTION_MAX_LENGTH, SPORK_NAME_MAX_LENGTH,
@@ -12,22 +11,22 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::{self, Spork, ABI_SPORK};
 use zenon_abi::GoString;
-use zenon_common::errors::deal_with_err;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_common::types::Address;
+use zenon_common::types::{Address, Hash};
+use zenon_common::zdebug;
 use zenon_nom::AccountBlock;
 
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
 
 #[inline]
 fn is_spork_sender_allowed(addr: Address, params: &ProtocolParams) -> bool {
     params.spork_address == Some(addr) || addr == params.community_spork_address
 }
 
-fn check_spork_meta_data_static(name: &GoString, description: &GoString) -> VmResult<()> {
+fn check_spork_meta_data_static(name: &GoString, description: &GoString) -> ExecResult<()> {
     if name.len() < SPORK_NAME_MIN_LENGTH || name.len() > SPORK_NAME_MAX_LENGTH {
         return Err(VmError::ForbiddenParam.into());
     }
@@ -37,11 +36,12 @@ fn check_spork_meta_data_static(name: &GoString, description: &GoString) -> VmRe
     Ok(())
 }
 
-fn check_community_spork_address_validity(context: &dyn AccountVmContext) -> VmResult<()> {
-    let frontier_momentum = deal_with_err(context.get_frontier_momentum())
-        .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+fn check_community_spork_address_validity(ctx: &EmbeddedVmCtx<'_>) -> ExecResult<()> {
+    let frontier_momentum = ctx
+        .get_frontier_momentum()?
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
     let height = frontier_momentum.identifier().height;
-    if definition::is_community_spork_height_authorized(height, context.params()) {
+    if definition::is_community_spork_height_authorized(height, ctx.params()) {
         Ok(())
     } else {
         Err(VmError::PermissionDenied.into())
@@ -55,7 +55,7 @@ pub struct CreateSporkMethod {
 }
 
 impl CreateSporkMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<(GoString, GoString)> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<(GoString, GoString)> {
         let mut vals = ABI_SPORK
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::ForbiddenParam)?
@@ -75,26 +75,26 @@ impl CreateSporkMethod {
 }
 
 impl EmbeddedMethod for CreateSporkMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if !is_spork_sender_allowed(block.address, params) {
             return Err(VmError::PermissionDenied.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
         let (name, description) = self.unpack(&block.data)?;
 
         // Repack for consistency (Go returns ErrForbiddenParam on pack failure).
-        block.data = ABI_SPORK
+        let packed = ABI_SPORK
             .pack_method(
                 self.method_name,
                 &[AbiValue::from(&name), AbiValue::from(&description)],
@@ -102,27 +102,21 @@ impl EmbeddedMethod for CreateSporkMethod {
             .map_err(|_| VmError::ForbiddenParam)?;
 
         check_spork_meta_data_static(&name, &description)?;
-        Ok(())
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "spork",
-                address = %send_block.address,
-                reason = %err,
-                "invalid create - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - syntactic validation failed: contract=spork address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        if send_block.address == context.params().community_spork_address {
-            check_community_spork_address_validity(context)?;
+        if send_block.address == ctx.params().community_spork_address {
+            check_community_spork_address_validity(ctx)?;
         }
 
         let (name, description) = self.unpack(&send_block.data)?;
@@ -135,14 +129,11 @@ impl EmbeddedMethod for CreateSporkMethod {
             activated: false,
             enforcement_height: 0,
         };
-        spork.save(&*context.storage());
+        spork
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "spork",
-            spork = ?spork,
-            "created"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("created: contract=spork spork={:?}", spork));
         Ok(Vec::new())
     }
 }
@@ -154,7 +145,7 @@ pub struct ActivateSporkMethod {
 }
 
 impl ActivateSporkMethod {
-    fn unpack(&self, data: &[u8], err_kind: VmError) -> VmResult<zenon_common::types::Hash> {
+    fn unpack(&self, data: &[u8], err_kind: VmError) -> ExecResult<Hash> {
         let mut vals = ABI_SPORK
             .unpack_method(self.method_name, data)
             .map_err(|_| err_kind)?
@@ -169,50 +160,47 @@ impl ActivateSporkMethod {
 }
 
 impl EmbeddedMethod for ActivateSporkMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if !is_spork_sender_allowed(block.address, params) {
             return Err(VmError::PermissionDenied.into());
         }
         let id = self.unpack(&block.data, VmError::UnpackError)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_SPORK.pack_method(self.method_name, &[id.into()])?;
-        Ok(())
+        let packed = ABI_SPORK
+            .pack_method(self.method_name, &[id.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "spork",
-                address = %send_block.address,
-                reason = %err,
-                "invalid spork activation - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid spork activation - syntactic validation failed: contract=spork address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        if send_block.address == context.params().community_spork_address {
-            check_community_spork_address_validity(context)?;
+        if send_block.address == ctx.params().community_spork_address {
+            check_community_spork_address_validity(ctx)?;
         }
 
         let id = self.unpack(&send_block.data, VmError::ForbiddenParam)?;
 
-        let storage = context.storage();
-        let Some(mut spork) = definition::get_spork_info_by_id(&*storage, id) else {
+        let Some(mut spork) = definition::get_spork_info_by_id(&ctx.storage(), id)
+            .map_err(ExecError::from_dwe_def)?
+        else {
             return Err(VmError::DataNonExistent.into());
         };
         if spork.activated {
@@ -220,19 +208,17 @@ impl EmbeddedMethod for ActivateSporkMethod {
         }
 
         spork.activated = true;
-        let frontier_momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let frontier_momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         spork.enforcement_height = frontier_momentum
             .height
-            .saturating_add(context.params().spork_min_height_delay);
-        spork.save(&*storage);
+            .saturating_add(ctx.params().spork_min_height_delay);
+        spork
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "spork",
-            spork = ?spork,
-            "activated"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("activated: contract=spork spork={:?}", spork));
         Ok(Vec::new())
     }
 }
@@ -241,10 +227,9 @@ impl EmbeddedMethod for ActivateSporkMethod {
 mod tests {
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
     use zenon_abi::constants::ALPHANET_PLASMA_TABLE;
     use zenon_abi::definition::{SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME};
-    use zenon_chain::store::Account;
+    use zenon_common::math::WireInt;
     use zenon_common::types::{Hash, COMMUNITY_SPORK_ADDRESS, SPORK_CONTRACT};
 
     use super::*;
@@ -274,7 +259,7 @@ mod tests {
         let mut ctx = make_test_context(SPORK_CONTRACT, 100, 1000, Arc::clone(&params));
 
         // Unauthorized sender fails at ValidateSendBlock.
-        let mut unauth = AccountBlock {
+        let unauth = AccountBlock {
             address: other,
             to_address: SPORK_CONTRACT,
             data: ABI_SPORK
@@ -289,37 +274,37 @@ mod tests {
             ..Default::default()
         };
         assert!(create
-            .validate_send_block(&mut unauth, &params)
+            .validate_send_block(&unauth, &params)
             .unwrap_err()
             .is_vm_error(VmError::PermissionDenied));
 
         // Non-zero amount fails with InvalidTokenOrAmount.
-        let mut nonzero = AccountBlock {
+        let nonzero = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             data: unauth.data.clone(),
             ..Default::default()
         };
         assert!(create
-            .validate_send_block(&mut nonzero, &params)
+            .validate_send_block(&nonzero, &params)
             .unwrap_err()
             .is_vm_error(VmError::InvalidTokenOrAmount));
 
         // Bad data fails CreateSpork with ForbiddenParam (not UnpackError).
-        let mut bad_data = AccountBlock {
+        let bad_data = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
             data: vec![1, 2, 3],
             ..Default::default()
         };
         assert!(create
-            .validate_send_block(&mut bad_data, &params)
+            .validate_send_block(&bad_data, &params)
             .unwrap_err()
             .is_vm_error(VmError::ForbiddenParam));
 
         // Name too short (<5) fails with ForbiddenParam.
-        let mut short_name = AccountBlock {
+        let short_name = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
             data: ABI_SPORK
@@ -331,13 +316,13 @@ mod tests {
             ..Default::default()
         };
         assert!(create
-            .validate_send_block(&mut short_name, &params)
+            .validate_send_block(&short_name, &params)
             .unwrap_err()
             .is_vm_error(VmError::ForbiddenParam));
 
         // Valid create saves inactive spork keyed by send_block.hash.
         let spork_id = Hash::new(b"test-spork-hash");
-        let mut create_block = AccountBlock {
+        let create_block = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
             hash: spork_id,
@@ -352,10 +337,12 @@ mod tests {
                 .unwrap(),
             ..Default::default()
         };
-        let descendants = create.receive_block(&mut ctx, &mut create_block).unwrap();
+        let descendants = create.receive_block(&mut ctx, &create_block).unwrap();
         assert!(descendants.is_empty());
 
-        let stored = definition::get_spork_info_by_id(&*ctx.storage(), spork_id).unwrap();
+        let stored = definition::get_spork_info_by_id(&ctx.storage(), spork_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.id, spork_id);
         assert_eq!(stored.name, "my-spork");
         assert_eq!(stored.description, "description text");
@@ -363,7 +350,7 @@ mod tests {
         assert_eq!(stored.enforcement_height, 0);
 
         // Activate nonexistent spork fails with DataNonExistent.
-        let mut missing_activate = AccountBlock {
+        let missing_activate = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
             data: ABI_SPORK
@@ -372,12 +359,12 @@ mod tests {
             ..Default::default()
         };
         assert!(activate
-            .receive_block(&mut ctx, &mut missing_activate)
+            .receive_block(&mut ctx, &missing_activate)
             .unwrap_err()
             .is_vm_error(VmError::DataNonExistent));
 
         // Activate existing spork sets enforcement_height = frontier + spork_min_height_delay.
-        let mut act_block = AccountBlock {
+        let act_block = AccountBlock {
             address: admin,
             to_address: SPORK_CONTRACT,
             data: ABI_SPORK
@@ -385,8 +372,10 @@ mod tests {
                 .unwrap(),
             ..Default::default()
         };
-        activate.receive_block(&mut ctx, &mut act_block).unwrap();
-        let activated = definition::get_spork_info_by_id(&*ctx.storage(), spork_id).unwrap();
+        activate.receive_block(&mut ctx, &act_block).unwrap();
+        let activated = definition::get_spork_info_by_id(&ctx.storage(), spork_id)
+            .unwrap()
+            .unwrap();
         assert!(activated.activated);
         assert_eq!(
             activated.enforcement_height,
@@ -395,7 +384,7 @@ mod tests {
 
         // Activating again fails with AlreadyActivated.
         assert!(activate
-            .receive_block(&mut ctx, &mut act_block)
+            .receive_block(&mut ctx, &act_block)
             .unwrap_err()
             .is_vm_error(VmError::AlreadyActivated));
     }
@@ -426,10 +415,10 @@ mod tests {
         // Outside both windows -> PermissionDenied at ReceiveBlock (ValidateSendBlock passes).
         for h in [9u64, 20, 29, 40] {
             let mut ctx = make_test_context(SPORK_CONTRACT, h, 1000, Arc::clone(&params));
-            let mut blk = make_block(&h.to_be_bytes());
-            assert!(create.validate_send_block(&mut blk, &params).is_ok());
+            let blk = make_block(&h.to_be_bytes());
+            assert!(create.validate_send_block(&blk, &params).is_ok());
             assert!(create
-                .receive_block(&mut ctx, &mut blk)
+                .receive_block(&mut ctx, &blk)
                 .unwrap_err()
                 .is_vm_error(VmError::PermissionDenied));
         }
@@ -437,9 +426,11 @@ mod tests {
         // Inside either window -> succeeds.
         for h in [10u64, 19, 30, 39] {
             let mut ctx = make_test_context(SPORK_CONTRACT, h, 1000, Arc::clone(&params));
-            let mut blk = make_block(&h.to_be_bytes());
-            create.receive_block(&mut ctx, &mut blk).unwrap();
-            assert!(definition::get_spork_info_by_id(&*ctx.storage(), blk.hash).is_some());
+            let blk = make_block(&h.to_be_bytes());
+            create.receive_block(&mut ctx, &blk).unwrap();
+            assert!(definition::get_spork_info_by_id(&ctx.storage(), blk.hash)
+                .unwrap()
+                .is_some());
         }
     }
 }

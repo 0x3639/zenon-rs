@@ -67,7 +67,7 @@ pub const fn point_type_witness_size(point_type: u8) -> Option<u8> {
 }
 
 pub static ABI_PTLC: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_PTLC));
+    LazyLock::new(|| AbiContract::from_json(JSON_PTLC).expect("valid static embedded ABI JSON"));
 
 pub const PTLC_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const PTLC_RECLAIM_LOCK_KEY_PREFIX: [u8; 1] = [2];

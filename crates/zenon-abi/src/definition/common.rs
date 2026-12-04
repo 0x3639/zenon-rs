@@ -11,7 +11,6 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use zenon_common::crypto;
-use zenon_common::errors::deal_with_err;
 use zenon_common::math::I512;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, KvWrite};
@@ -22,8 +21,8 @@ use crate::constants::{VmError, MIN_ADMINISTRATOR_DELAY, MIN_SOFT_DELAY};
 
 use super::error::DefinitionError;
 use super::macros::{
-    decode_var_values, get_or_empty, key_with_prefix, or_default_if_nonexistent, scan_prefix_panic,
-    unmarshal_prefixed_addr,
+    collect_skip_nonexistent, decode_var_values, get_or_empty, key_with_prefix,
+    or_default_if_nonexistent, unmarshal_prefixed_addr,
 };
 use super::serde_helpers::{bigint_number, bigint_string};
 
@@ -75,7 +74,7 @@ pub const PROPOSE_ADMINISTRATOR_METHOD_NAME: &str = "ProposeAdministrator";
 pub const SET_VARIABLES_METHOD_NAME: &str = "SetVariables";
 
 pub static ABI_COMMON: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_COMMON));
+    LazyLock::new(|| AbiContract::from_json(JSON_COMMON).expect("valid static embedded ABI JSON"));
 
 pub const REWARD_DEPOSIT_KEY_PREFIX: [u8; 1] = [128];
 pub const LAST_UPDATE_KEY: [u8; 1] = [129];
@@ -378,12 +377,14 @@ impl PillarVote {
         )?)
     }
 
-    pub fn save(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 
     /// Key: `[133] || id[32] || SHA3_256(name)[..20]`.
@@ -404,29 +405,18 @@ impl PillarVote {
 }
 
 fn parse_pillar_vote(data: &[u8]) -> Result<PillarVote, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_COMMON
-        .unpack_variable_panic(PILLAR_VOTE_VARIABLE_NAME, data)
-        .into_iter();
+    let mut vals = decode_var_values(&ABI_COMMON, PILLAR_VOTE_VARIABLE_NAME, data)?;
     Ok(PillarVote {
-        id: abi_next_panic!(vals),
-        name: abi_next_panic!(vals),
-        vote: abi_next_panic!(vals),
+        id: abi_next!(vals),
+        name: abi_next!(vals),
+        vote: abi_next!(vals),
     })
 }
 
 /// Returns every recorded vote for `id`, iterating only the per-`id` sub-range.
-pub fn get_all_pillar_votes(db: &dyn KvRead, id: Hash) -> Vec<PillarVote> {
+pub fn get_all_pillar_votes(db: &dyn KvRead, id: Hash) -> Result<Vec<PillarVote>, DefinitionError> {
     let prefix = key_with_prefix(PILLAR_VOTE_KEY_PREFIX[0], &[id.bytes()]);
-    let mut list = Vec::new();
-    scan_prefix_panic(db, &prefix, |_, val| {
-        if let Ok(vote) = parse_pillar_vote(val) {
-            list.push(vote);
-        }
-    });
-    list
+    collect_skip_nonexistent(db, &prefix, |_, val| parse_pillar_vote(val))
 }
 
 pub fn get_pillar_vote(
@@ -453,12 +443,14 @@ pub struct VotableHash {
 }
 
 impl VotableHash {
-    pub fn save(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &mut dyn KvWrite) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 
     /// Key: `[134] || id[32]`.
@@ -500,21 +492,19 @@ pub struct VoteBreakdown {
     pub no: u32,
 }
 
-pub fn get_vote_breakdown(db: &dyn KvRead, id: Hash) -> VoteBreakdown {
-    tally_votes(id, &get_all_pillar_votes(db, id), None)
+pub fn get_vote_breakdown(db: &dyn KvRead, id: Hash) -> Result<VoteBreakdown, DefinitionError> {
+    let votes = get_all_pillar_votes(db, id)?;
+    Ok(tally_votes(id, &votes, None))
 }
 
 pub fn get_vote_breakdown_for_pillars(
     db: &dyn KvRead,
     id: Hash,
     eligible: Option<&HashSet<GoString>>,
-) -> VoteBreakdown {
+) -> Result<VoteBreakdown, DefinitionError> {
     let empty = HashSet::new();
-    tally_votes(
-        id,
-        &get_all_pillar_votes(db, id),
-        Some(eligible.unwrap_or(&empty)),
-    )
+    let votes = get_all_pillar_votes(db, id)?;
+    Ok(tally_votes(id, &votes, Some(eligible.unwrap_or(&empty))))
 }
 
 fn tally_votes(

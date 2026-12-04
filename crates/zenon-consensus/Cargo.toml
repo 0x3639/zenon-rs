@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 zenon-abi.workspace = true
 zenon-chain.workspace = true
 zenon-common.workspace = true
@@ -16,4 +15,5 @@ zenon-nom.workspace = true
 zenon-store.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
 zenon-testkit.workspace = true

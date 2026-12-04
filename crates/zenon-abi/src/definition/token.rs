@@ -33,7 +33,7 @@ pub const UPDATE_TOKEN_METHOD_NAME: &str = "UpdateToken";
 pub const TOKEN_INFO_VARIABLE_NAME: &str = "tokenInfo";
 
 pub static ABI_TOKEN: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_TOKEN));
+    LazyLock::new(|| AbiContract::from_json(JSON_TOKEN).expect("valid static embedded ABI JSON"));
 
 pub const TOKEN_INFO_KEY_PREFIX: [u8; 1] = [1];
 

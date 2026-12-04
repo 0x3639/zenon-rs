@@ -51,7 +51,7 @@ pub const fn hash_type_digest_size(hash_type: u8) -> Option<u8> {
 }
 
 pub static ABI_HTLC: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_HTLC));
+    LazyLock::new(|| AbiContract::from_json(JSON_HTLC).expect("valid static embedded ABI JSON"));
 
 pub const HTLC_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX: [u8; 1] = [2];

@@ -646,7 +646,7 @@ mod tests {
         };
         {
             let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
-            spork.save(&mut storage);
+            spork.save(&mut storage).unwrap();
         }
 
         assert!(

@@ -38,20 +38,19 @@ pub(crate) fn get_spork_info_key_prefix(id: &[u8]) -> Vec<u8> {
 /// spork record `data` at or below `identifier_height` (preserving the Height-1 guard `bbfe5e92`
 /// and delayed `cache_active_height` semantics).
 #[inline]
-#[must_use]
 pub(crate) fn eval_cached_spork_active(
     identifier_height: u64,
     implemented: &ImplementedSpork,
     data: &[u8],
-) -> bool {
+) -> Result<bool, ChainError> {
     // Height-1 rule (`PORTING.md` §6.2 / `bbfe5e92`): IsSporkActive ALWAYS returns false at height 1.
     if identifier_height == 1 || data.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let spork = parse_spork_info(data);
-    spork.activated
+    let spork = parse_spork_info(data)?;
+    Ok(spork.activated
         && spork.enforcement_height <= identifier_height
-        && spork.id == implemented.spork_id
+        && spork.id == implemented.spork_id)
 }
 
 impl CacheStore {
@@ -67,6 +66,6 @@ impl CacheStore {
 
         let prefix = spork_info_key_prefix_arr(implemented.spork_id);
         let data = self.find_value(&prefix)?;
-        Ok(eval_cached_spork_active(height, implemented, &data))
+        eval_cached_spork_active(height, implemented, &data)
     }
 }

@@ -1,39 +1,85 @@
 //! Shared in-memory test harness for Group A embedded contract unit tests.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use num_bigint::BigInt;
-use parking_lot::RwLock;
-use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
-use zenon_chain::account::new_account_store;
-use zenon_chain::store::{Account, AccountMailbox, Cache, Genesis, Momentum};
+use zenon_abi::definition::{PillarInfo, TokenInfo};
+use zenon_chain::momentum::{get_account_storage_prefix, MomentumStore};
+use zenon_chain::store::{CacheReader, Genesis};
 use zenon_chain::ChainError;
-use zenon_common::db::{new_mem_db, Db, Patch};
+use zenon_common::math::{I512, U256};
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
 use zenon_common::ticker::{new_ticker, Ticker};
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{
-    AccountHeader, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-    ZenonTokenStandard,
+    Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail, PILLAR_CONTRACT,
+    TOKEN_CONTRACT,
 };
 use zenon_consensus::{ConsensusError, EpochStats, PillarReader};
-use zenon_nom::{AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction};
+use zenon_nom::{Momentum as NomMomentum, MomentumTransaction};
+use zenon_store::{FlatOverlay, Patch, StateView};
 
-use crate::vm_context::{new_account_context_with_params, AccountVmContextImpl};
+use crate::vm_context::EmbeddedVmCtx;
 
-/// Mutable test momentum store backing Group A unit tests.
+/// Thread-safe shared [`MemKv`] adapter implementing [`KvRead`] so [`TestMomentumStore`] can
+/// mutate frontier height/timestamp, active pillars, and tokens dynamically between calls while
+/// backing a real concrete [`MomentumStore<Arc<dyn KvRead + Send + Sync>>`].
+struct SharedMemKv(Arc<RwLock<MemKv>>);
+
+impl KvRead for SharedMemKv {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(key)
+    }
+
+    fn iter_prefix(&self, prefix: &[u8]) -> Result<KvIter<'_>, KvError> {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let items: Vec<(Vec<u8>, Vec<u8>)> =
+            guard.iter_prefix(prefix)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(Box::new(items.into_iter().map(Ok)))
+    }
+}
+
+struct TestGenesis(NomMomentum);
+
+impl Genesis for TestGenesis {
+    fn chain_identifier(&self) -> u64 {
+        self.0.chain_identifier
+    }
+
+    fn is_genesis_momentum(&self, hash: Hash) -> bool {
+        hash == self.0.hash
+    }
+
+    fn get_genesis_momentum(&self) -> NomMomentum {
+        self.0.clone()
+    }
+
+    fn get_genesis_transaction(&self) -> MomentumTransaction {
+        MomentumTransaction::new(self.0.clone(), Patch::new())
+    }
+
+    fn get_spork_address(&self) -> Option<Address> {
+        None
+    }
+}
+
+/// Mutable test momentum store backing Group A unit tests via a real [`MomentumStore`].
 pub(crate) struct TestMomentumStore {
-    pub frontier: RwLock<NomMomentum>,
-    pub genesis: NomMomentum,
-    pub pillars: RwLock<Vec<PillarInfo>>,
-    pub tokens: RwLock<HashMap<ZenonTokenStandard, TokenInfo>>,
-    pub account_dbs: RwLock<HashMap<Address, Arc<dyn Db>>>,
+    kv: Arc<RwLock<MemKv>>,
+    frontier: RwLock<NomMomentum>,
+    genesis: NomMomentum,
+    params: Arc<ProtocolParams>,
 }
 
 impl TestMomentumStore {
-    pub fn new(height: u64, frontier_unix: i64, genesis_unix: i64) -> Self {
+    pub fn new(
+        height: u64,
+        frontier_unix: i64,
+        genesis_unix: i64,
+        params: Arc<ProtocolParams>,
+    ) -> Self {
         let frontier = NomMomentum {
             version: 1,
             chain_identifier: 100,
@@ -48,162 +94,64 @@ impl TestMomentumStore {
             timestamp_unix: genesis_unix as u64,
             ..Default::default()
         };
+        let mut kv = MemKv::new();
+        {
+            let mut ms = MomentumStore::with_params(None, &mut kv, Arc::clone(&params));
+            ms.set_frontier(frontier.identifier(), &frontier.serialize().unwrap())
+                .unwrap();
+        }
         Self {
+            kv: Arc::new(RwLock::new(kv)),
             frontier: RwLock::new(frontier),
             genesis,
-            pillars: RwLock::new(Vec::new()),
-            tokens: RwLock::new(HashMap::new()),
-            account_dbs: RwLock::new(HashMap::new()),
+            params,
         }
     }
 
+    fn to_momentum_store(&self) -> MomentumStore<Arc<dyn KvRead + Send + Sync>> {
+        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(SharedMemKv(Arc::clone(&self.kv)));
+        let genesis: Arc<dyn Genesis> = Arc::new(TestGenesis(self.genesis.clone()));
+        MomentumStore::with_params(Some(genesis), kv, Arc::clone(&self.params))
+    }
+
     pub fn set_height(&self, height: u64) {
-        self.frontier.write().height = height;
+        let mut frontier = self.frontier.write().unwrap_or_else(|e| e.into_inner());
+        frontier.height = height;
+        let bytes = frontier.serialize().unwrap();
+        let id = frontier.identifier();
+        let mut kv = self.kv.write().unwrap_or_else(|e| e.into_inner());
+        let mut ms = MomentumStore::with_params(None, &mut *kv, Arc::clone(&self.params));
+        ms.set_frontier(id, &bytes).unwrap();
     }
 
     pub fn set_pillars(&self, pillars: Vec<PillarInfo>) {
-        *self.pillars.write() = pillars;
+        let mut kv = self.kv.write().unwrap_or_else(|e| e.into_inner());
+        let prefix = get_account_storage_prefix(PILLAR_CONTRACT);
+        let old_keys: Vec<Vec<u8>> = kv
+            .iter_prefix(&prefix)
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            .collect();
+        for k in old_keys {
+            kv.delete(&k).unwrap();
+        }
+        let mut ms = MomentumStore::with_params(None, &mut *kv, Arc::clone(&self.params));
+        let mut storage = ms.account_storage_mut(PILLAR_CONTRACT);
+        for pillar in &pillars {
+            pillar.save(&mut storage).unwrap();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_token(&self, token: &TokenInfo) {
+        let mut kv = self.kv.write().unwrap_or_else(|e| e.into_inner());
+        let mut ms = MomentumStore::with_params(None, &mut *kv, Arc::clone(&self.params));
+        let mut storage = ms.account_storage_mut(TOKEN_CONTRACT);
+        token.save(&mut storage).unwrap();
     }
 }
 
-impl Genesis for TestMomentumStore {
-    fn chain_identifier(&self) -> u64 {
-        100
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        hash == self.genesis.hash
-    }
-    fn get_genesis_momentum(&self) -> NomMomentum {
-        self.genesis.clone()
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        MomentumTransaction::new(self.genesis.clone(), Patch::new())
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        None
-    }
-}
-
-impl Momentum for TestMomentumStore {
-    fn identifier(&self) -> HashHeight {
-        self.frontier.read().identifier()
-    }
-    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-        Ok(Some(self.frontier.read().clone()))
-    }
-    fn get_momentum_by_hash(&self, _: Hash) -> Result<Option<NomMomentum>, ChainError> {
-        Ok(None)
-    }
-    fn get_momentum_by_height(&self, _: u64) -> Result<Option<NomMomentum>, ChainError> {
-        Ok(None)
-    }
-    fn get_account_block(&self, _: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_frontier_account_block(&self, _: Address) -> Result<Option<AccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_account_block_by_height(
-        &self,
-        _: Address,
-        _: u64,
-    ) -> Result<Option<AccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_account_blocks_by_height(
-        &self,
-        _: Address,
-        _: u64,
-        _: u64,
-    ) -> Result<Vec<AccountBlock>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn get_momentums_by_hash(
-        &self,
-        _: Hash,
-        _: bool,
-        _: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn get_momentums_by_height(
-        &self,
-        _: u64,
-        _: bool,
-        _: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn get_momentum_before_time(&self, _: SystemTime) -> Result<Option<NomMomentum>, ChainError> {
-        Ok(None)
-    }
-    fn prefetch_momentum(&self, _: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
-        unreachable!()
-    }
-    fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
-        Ok(0)
-    }
-    fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-        Ok(self.pillars.read().clone())
-    }
-    fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
-        Ok(false)
-    }
-    fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-        Ok(BigInt::ZERO)
-    }
-    fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-        Ok(PlasmaVariables::default())
-    }
-    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-        self.tokens
-            .read()
-            .get(&ts)
-            .cloned()
-            .ok_or_else(|| ChainError::Other("data non existent".into()))
-    }
-    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn get_account_store(&self, addr: Address) -> Arc<dyn Account> {
-        let db = self.get_account_db(addr);
-        new_account_store(addr, db)
-    }
-    fn get_account_db(&self, addr: Address) -> Arc<dyn Db> {
-        self.account_dbs
-            .read()
-            .get(&addr)
-            .cloned()
-            .unwrap_or_else(new_mem_db)
-    }
-    fn get_account_mailbox(&self, _: Address) -> Arc<dyn AccountMailbox> {
-        unreachable!()
-    }
-    fn snapshot(&self) -> Arc<dyn Momentum> {
-        unreachable!()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        Ok(Patch::new())
-    }
-    fn add_account_block_transaction(
-        &self,
-        _: AccountHeader,
-        _: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        Ok(())
-    }
-}
-
-/// Configurable spork cache store for unit tests.
+/// Configurable spork [`CacheReader`] for unit tests.
 pub(crate) struct TestCacheStore {
     pub dynamic_plasma: RwLock<bool>,
     pub accelerator: RwLock<bool>,
@@ -226,47 +174,50 @@ impl TestCacheStore {
     }
 }
 
-impl Cache for TestCacheStore {
+impl CacheReader for TestCacheStore {
     fn identifier(&self) -> HashHeight {
         HashHeight::ZERO
     }
-    fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-        Ok(BigInt::ZERO)
+
+    fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+        Ok(U256::ZERO)
     }
-    fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-        Ok(BigInt::ZERO)
+
+    fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+        Ok(U256::ZERO)
     }
+
     fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
         let ids = &self.params.spork_ids;
         if spork.spork_id == ids.dynamic_plasma.spork_id {
-            Ok(*self.dynamic_plasma.read())
+            Ok(*self
+                .dynamic_plasma
+                .read()
+                .unwrap_or_else(|e| e.into_inner()))
         } else if spork.spork_id == ids.accelerator.spork_id {
-            Ok(*self.accelerator.read())
+            Ok(*self.accelerator.read().unwrap_or_else(|e| e.into_inner()))
         } else if spork.spork_id == ids.bridge_and_liquidity.spork_id {
-            Ok(*self.bridge_and_liquidity.read())
+            Ok(*self
+                .bridge_and_liquidity
+                .read()
+                .unwrap_or_else(|e| e.into_inner()))
         } else if spork.spork_id == ids.htlc.spork_id {
-            Ok(*self.htlc.read())
+            Ok(*self.htlc.read().unwrap_or_else(|e| e.into_inner()))
         } else if spork.spork_id == ids.ptlc.spork_id {
-            Ok(*self.ptlc.read())
+            Ok(*self.ptlc.read().unwrap_or_else(|e| e.into_inner()))
         } else {
             Ok(false)
         }
     }
-    fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        Ok(Patch::new())
-    }
 }
 
-/// Configurable consensus `PillarReader` for unit tests.
+/// Configurable consensus [`PillarReader`] for unit tests.
 pub(crate) struct TestPillarReader {
     pub ticker: Arc<dyn Ticker>,
 }
 
 impl TestPillarReader {
-    pub fn new(start_unix: i64, epoch_duration: std::time::Duration) -> Self {
+    pub fn new(start_unix: i64, epoch_duration: Duration) -> Self {
         Self {
             ticker: Arc::new(new_ticker(
                 unix_secs_to_system_time(start_unix),
@@ -277,15 +228,18 @@ impl TestPillarReader {
 }
 
 impl PillarReader for TestPillarReader {
-    fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError> {
+    fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
         Ok(HashMap::new())
     }
+
     fn epoch_ticker(&self) -> Arc<dyn Ticker> {
         Arc::clone(&self.ticker)
     }
+
     fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
         Ok(Some(EpochStats::default()))
     }
+
     fn get_pillar_delegations_by_epoch(
         &self,
         _: u64,
@@ -294,24 +248,16 @@ impl PillarReader for TestPillarReader {
     }
 }
 
-/// Convenience builder for a standalone [`AccountVmContextImpl`] anchored at `height` and
+/// Convenience builder for a standalone [`EmbeddedVmCtx<'static>`] anchored at `height` and
 /// `frontier_unix`, with `genesis_unix = 0` and epoch duration from `params`.
 pub(crate) fn make_test_context(
     contract: Address,
     height: u64,
     frontier_unix: i64,
     params: Arc<ProtocolParams>,
-) -> AccountVmContextImpl {
-    let m_store = Arc::new(TestMomentumStore::new(height, frontier_unix, 0));
-    let cache = Arc::new(TestCacheStore::new(Arc::clone(&params), false));
-    let reader = Arc::new(TestPillarReader::new(0, params.epoch_duration));
-    new_account_context_with_params(
-        Some(m_store),
-        Some(new_account_store(contract, new_mem_db())),
-        Some(cache),
-        Some(reader),
-        params,
-    )
+) -> EmbeddedVmCtx<'static> {
+    let (ctx, _, _) = make_test_env(contract, height, frontier_unix, 0, false, params);
+    ctx
 }
 
 /// Returns `(context, momentum_store, cache_store)` so tests can mutate height, timestamp,
@@ -324,18 +270,25 @@ pub(crate) fn make_test_env(
     dynamic_plasma: bool,
     params: Arc<ProtocolParams>,
 ) -> (
-    AccountVmContextImpl,
+    EmbeddedVmCtx<'static>,
     Arc<TestMomentumStore>,
     Arc<TestCacheStore>,
 ) {
-    let m_store = Arc::new(TestMomentumStore::new(height, frontier_unix, genesis_unix));
+    let m_store = Arc::new(TestMomentumStore::new(
+        height,
+        frontier_unix,
+        genesis_unix,
+        Arc::clone(&params),
+    ));
     let cache = Arc::new(TestCacheStore::new(Arc::clone(&params), dynamic_plasma));
-    let reader = Arc::new(TestPillarReader::new(genesis_unix, params.epoch_duration));
-    let ctx = new_account_context_with_params(
-        Some(Arc::clone(&m_store) as Arc<dyn Momentum>),
-        Some(new_account_store(contract, new_mem_db())),
-        Some(Arc::clone(&cache) as Arc<dyn Cache>),
-        Some(reader),
+    let reader: Arc<dyn PillarReader> =
+        Arc::new(TestPillarReader::new(genesis_unix, params.epoch_duration));
+    let ctx = EmbeddedVmCtx::new(
+        contract,
+        FlatOverlay::for_nom(StateView::Empty),
+        m_store.to_momentum_store(),
+        Arc::clone(&cache) as Arc<dyn CacheReader>,
+        reader,
         params,
     );
     (ctx, m_store, cache)

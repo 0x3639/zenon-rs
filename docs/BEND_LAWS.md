@@ -43,13 +43,14 @@ BEND_MODE=docker NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 # Single rule check:
 RULES=storage_overlay NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
-# Layer-local Rust differential trace parity & law tests (Suites 3, 5, 6, 7, 8):
+# Layer-local Rust differential trace parity & law tests (Suites 1, 3, 5, 6, 7, 8):
 cargo test --locked -p zenon-common --test bend_arith_abi
 cargo test --locked -p zenon-abi --test bend_arith_abi
 cargo test --locked -p zenon-store --test bend_storage_overlay
 cargo test --locked -p zenon-pow --test bend_plasma_dp
 cargo test --locked -p zenon-chain --test bend_pool_recency
 cargo test --locked -p zenon-consensus --test bend_elections_index
+cargo test --locked -p zenon-vm --test bend_ledger
 
 # Fast check skipping Lean kernel re-verification:
 VERDICT=0 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
@@ -96,6 +97,8 @@ DEPTH=4 SHARDS=6 test/bend/run.sh
 ## Rule 1: Ledger Double-Spend & Value Conservation (`test/bend/ledger/`)
 
 Models account balances (`Bal`), account-chain heights, send blocks, confirmation via momentums (`Tick`), and per-receiver `IsReceived` marks (`Send.got`), mirroring `vm.applyTransfer`/`enoughFunds`, `accountBlockVerifier.previous`/`fromHash`, and `accountStore.MarkAsReceived`.
+
+> **Layer-local Rust runner (Phase 4):** `crates/zenon-vm/tests/bend_ledger.rs` (`cargo test --locked -p zenon-vm --test bend_ledger`) drives real v2 `zenon-vm` (`Supervisor`, `Chain`, `ConsensusImpl`, `UserVmCtx`, `GenesisVmCtx`, `Chain::rollback_to`, `VersionedStore`): 1 of 4 tests invokes live Bend 2.0.40 `test/bend/ledger/trace.bend` across scripted & random ledger scenarios (native + docker, panics-never-skips), and 3 tests verify replacement single-spend, `Chain::rollback_to` conservation, and 3-way `ExecError` separation (`Revert` vs `VmRunPanic` vs `FatalStore`).
 
 ### Laws (20)
 
@@ -297,7 +300,7 @@ Models Zenon v2's `L4`/`L5` incremental delegation index, election algorithm, co
 `deleg-index-includes-revoked-pillar`, `deleg-redelegate-forgets-old-weight`, `deleg-znn-updates-non-backer`, `deleg-same-mom-ignores-patch-znn`, `deleg-unwind-applies-forward-order`, `sort-pd-tie-breaks-descending-name`, `select-producers-empty-returns-ok`, `perm-skips-i0-rng-draw`, `election-skips-group-a-sort`, `election-skips-round-reseed`, `filter-random-allows-duplicate-from-group-a`, `point-left-append-skips-end-hash-check`, `point-cache-serves-stale-end-hash`, `epoch-cache-stores-non-canonical-epoch`, `reorg-cap-uses-ge-30-instead-of-gt-30`, `finality-watermark-ignores-floor`, `finality-watermark-allows-regression`.
 
 ### Layer-Local Differential Runner (`crates/zenon-consensus/tests/bend_elections_index.rs`)
-Invokes `test/bend/elections_index/trace.bend` (`Trace.run(qs)`) directly against real production Rust implementations — `zenon_chain::indexes::DelegationIndex`, `zenon_consensus::DefaultElectionAlgorithm` (incl. small-group sorted `group_a` + per-round re-seed), `PointsImpl::{get_point_at, delete_momentum}` (period & compound `EndHash` validation + reorg invalidation), `ElectionManager::epoch_delegations_at` (canonical proof-hash-gated 0-loop `epoch_proof_cache`), and `zenon_store::VersionedStore` `FinalityWatermark` — via `cargo test --locked -p zenon-consensus --test bend_elections_index`. Excluded from `.github/workflows/test.yml` and executed unconditionally in `.github/workflows/bend.yml`.
+Invokes `test/bend/elections_index/trace.bend` (`Trace.run(qs)`) directly against real production Rust implementations — `zenon_chain::indexes::DelegationIndex`, `zenon_consensus::DefaultElectionAlgorithm` (incl. small-group sorted `group_a`; per-round re-seed parity is additionally bound against Go oracle vectors by `oracle_election_algorithm_schedules` in `crates/zenon-consensus/tests/oracle_parity.rs`), `PointsImpl::{get_point_at, delete_momentum}` (period & compound `EndHash` validation + `RS-26` reorg invalidation; multi-epoch range invalidation & rollback cache clearing are additionally bound by `points.rs` unit tests `delete_momentum_rewinds_watermarks_invalidates_db_and_keeps_end_hash_strict` / `delete_momentum_skips_absent_db_keys_without_spurious_writes` and `consensus.rs` `from_chain_end_to_end_indexes_seal_verifier_and_rollback`), `ElectionManager::epoch_delegations_at` (canonical proof-hash-gated 0-loop `epoch_proof_cache`), and `zenon_store::VersionedStore` `FinalityWatermark` — via `cargo test --locked -p zenon-consensus --test bend_elections_index`. Excluded from `.github/workflows/test.yml` and executed unconditionally in `.github/workflows/bend.yml`.
 
 ---
 

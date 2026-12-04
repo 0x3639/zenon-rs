@@ -7,8 +7,6 @@
 //! Includes Bend fault-injection hook `ptlc-unlock-keeps-entry` strictly gated behind
 //! `#[cfg(feature = "bend-faults")]`.
 
-use k256::schnorr::Signature as SchnorrSignature;
-use num_bigint::{BigInt, Sign};
 use zenon_abi::constants::{PlasmaTable, VmError};
 use zenon_abi::definition::{
     self, CreatePtlcParam, CreateWithReclaimLockPtlcParam, DefinitionError, ProxyUnlockPtlcParam,
@@ -16,21 +14,22 @@ use zenon_abi::definition::{
     POINT_TYPE_BIP340, POINT_TYPE_ED25519, POINT_TYPE_SECP256K1_POINT, PTLC_RECLAIM_SIGNATURE_SIZE,
 };
 use zenon_common::crypto::{
-    bip340_parse_pubkey, check_ed25519_point_lock, encode_base64_std, hash_bytes,
-    secp256k1_decompress_pubkey, secp256k1_verify_point_scalar,
+    bip340_parse_pubkey, bip340_verify_raw, check_ed25519_point_lock, ed25519_verify,
+    encode_base64_std, hash_bytes, secp256k1_decompress_pubkey, secp256k1_verify_point_scalar,
 };
-use zenon_common::errors::deal_with_err;
 use zenon_common::logs::targets;
+use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_common::types::{Address, Hash, PTLC_CONTRACT, USER_ADDR_BYTE};
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
-use zenon_wallet::verify_signature;
 
 use crate::bend_faults;
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::implementation::group_b::wire_int_to_i512;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
 
 const COMPRESSED_POINT_EVEN: u8 = 0x02;
 const COMPRESSED_POINT_ODD: u8 = 0x03;
@@ -46,14 +45,6 @@ const SECP256K1_GROUP_ORDER: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
     0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
 ];
-
-fn is_positive_amount(amount: &BigInt) -> bool {
-    amount.sign() == Sign::Plus
-}
-
-fn is_zero_amount(amount: &BigInt) -> bool {
-    amount.sign() == Sign::NoSign
-}
 
 fn signature_hash_for_log(signature: &[u8]) -> String {
     encode_base64_std(&hash_bytes(signature))
@@ -76,7 +67,7 @@ fn is_ptlc_witness_size(size: usize) -> bool {
 
 /// Validates a 32-byte Ed25519 PTLC point-lock matching `filippo.io/edwards25519@v1.1.0`
 /// `Point.SetBytes` + `MultByCofactor != identity` (`implementation.checkED25519PointLock`).
-fn check_ed25519_point_lock_vm(point_lock: &[u8]) -> VmResult<()> {
+fn check_ed25519_point_lock_vm(point_lock: &[u8]) -> ExecResult<()> {
     check_ed25519_point_lock(point_lock).map_err(|_| VmError::InvalidPointLock.into())
 }
 
@@ -87,23 +78,22 @@ pub(crate) fn verify_bip340_signature(
     message: &[u8],
     point_lock: &[u8],
     signature: &[u8],
-) -> VmResult<()> {
+) -> ExecResult<()> {
     if signature.len() != 64
         || signature[..32] >= SECP256K1_FIELD_PRIME[..]
         || signature[32..64] >= SECP256K1_GROUP_ORDER[..]
     {
         return Err(VmError::InvalidPointSignature.into());
     }
-    let vk = bip340_parse_pubkey(point_lock).map_err(|_| VmError::InvalidPointLock)?;
-    let sig = SchnorrSignature::try_from(signature).map_err(|_| VmError::InvalidPointSignature)?;
+    let _ = bip340_parse_pubkey(point_lock).map_err(|_| VmError::InvalidPointLock)?;
     if message.len() != 32 {
         return Err(VmError::InvalidPointSignature.into());
     }
-    vk.verify_raw(message, &sig)
+    bip340_verify_raw(message, point_lock, signature)
         .map_err(|_| VmError::InvalidPointSignature.into())
 }
 
-pub(crate) fn verify_point_scalar(point_lock: &[u8], scalar: &[u8]) -> VmResult<()> {
+pub(crate) fn verify_point_scalar(point_lock: &[u8], scalar: &[u8]) -> ExecResult<()> {
     let expected =
         definition::point_type_witness_size(POINT_TYPE_SECP256K1_POINT).unwrap() as usize;
     if scalar.len() != expected {
@@ -113,7 +103,7 @@ pub(crate) fn verify_point_scalar(point_lock: &[u8], scalar: &[u8]) -> VmResult<
         .map_err(|_| VmError::InvalidPointScalar.into())
 }
 
-pub(crate) fn check_point_lock(point_type: u8, point_lock: &[u8]) -> VmResult<()> {
+pub(crate) fn check_point_lock(point_type: u8, point_lock: &[u8]) -> ExecResult<()> {
     let Some(size) = definition::point_type_pub_key_size(point_type) else {
         return Err(VmError::InvalidPointType.into());
     };
@@ -137,7 +127,7 @@ pub(crate) fn check_point_lock(point_type: u8, point_lock: &[u8]) -> VmResult<()
     Ok(())
 }
 
-pub(crate) fn check_ptlc(param: &CreatePtlcParam) -> VmResult<()> {
+pub(crate) fn check_ptlc(param: &CreatePtlcParam) -> ExecResult<()> {
     check_point_lock(param.point_type, &param.point_lock)?;
 
     if param.point_type == POINT_TYPE_SECP256K1_POINT && param.destination.is_zero() {
@@ -150,8 +140,8 @@ pub(crate) fn check_ptlc(param: &CreatePtlcParam) -> VmResult<()> {
     Ok(())
 }
 
-fn check_reclaimable_ptlc_info(ptlc_info: &PtlcInfo) -> VmResult<()> {
-    if ptlc_info.amount.sign() != Sign::Plus {
+fn check_reclaimable_ptlc_info(ptlc_info: &PtlcInfo) -> ExecResult<()> {
+    if !ptlc_info.amount.is_positive() {
         return Err(VmError::InvalidTokenOrAmount.into());
     }
     if ptlc_info.expiration_time <= 0 {
@@ -160,7 +150,7 @@ fn check_reclaimable_ptlc_info(ptlc_info: &PtlcInfo) -> VmResult<()> {
     Ok(())
 }
 
-pub(crate) fn check_stored_ptlc_info(ptlc_info: &PtlcInfo) -> VmResult<()> {
+pub(crate) fn check_stored_ptlc_info(ptlc_info: &PtlcInfo) -> ExecResult<()> {
     check_reclaimable_ptlc_info(ptlc_info)?;
     check_ptlc(&CreatePtlcParam {
         expiration_time: ptlc_info.expiration_time,
@@ -176,20 +166,13 @@ pub(crate) fn verify_ptlc_witness(
     id: Hash,
     destination: Address,
     witness: &[u8],
-) -> VmResult<()> {
+) -> ExecResult<()> {
     let Some(witness_size) = definition::point_type_witness_size(ptlc_info.point_type) else {
         return Err(VmError::InvalidPointType.into());
     };
 
     if witness.len() != witness_size as usize {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            received_size = witness.len(),
-            expected_size = witness_size,
-            "invalid unlock - witness is wrong size"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - witness is wrong size: contract=ptlc id={} received_size={} expected_size={}", ptlc_info.id, witness.len(), witness_size));
         if ptlc_info.point_type == POINT_TYPE_SECP256K1_POINT {
             return Err(VmError::InvalidPointScalar.into());
         }
@@ -221,12 +204,13 @@ fn verify_point_signature(
     point_lock: &[u8],
     message: &[u8],
     signature: &[u8],
-) -> VmResult<()> {
+) -> ExecResult<()> {
     match point_type {
         POINT_TYPE_ED25519 => {
-            let valid = verify_signature(point_lock, message, signature)
-                .map_err(|_| VmError::InvalidPointLock)?;
-            if !valid {
+            if point_lock.len() != 32 {
+                return Err(VmError::InvalidPointLock.into());
+            }
+            if !ed25519_verify(point_lock, message, signature) {
                 return Err(VmError::InvalidPointSignature.into());
             }
             Ok(())
@@ -240,7 +224,7 @@ pub(crate) fn is_reclaim_point_type(point_type: u8) -> bool {
     point_type == POINT_TYPE_ED25519 || point_type == POINT_TYPE_BIP340
 }
 
-pub(crate) fn check_reclaim_lock(point_type: u8, point_lock: &[u8]) -> VmResult<()> {
+pub(crate) fn check_reclaim_lock(point_type: u8, point_lock: &[u8]) -> ExecResult<()> {
     if !is_reclaim_point_type(point_type) {
         return Err(VmError::InvalidPointType.into());
     }
@@ -252,7 +236,7 @@ pub(crate) fn verify_ptlc_reclaim_signature(
     reclaim_lock: &PtlcReclaimLock,
     chain_identifier: u64,
     signature: &[u8],
-) -> VmResult<()> {
+) -> ExecResult<()> {
     check_reclaim_lock(reclaim_lock.point_type, &reclaim_lock.point_lock)?;
     let expected_size =
         definition::point_type_witness_size(reclaim_lock.point_type).unwrap_or(0) as usize;
@@ -269,18 +253,21 @@ pub(crate) fn verify_ptlc_reclaim_signature(
     )
 }
 
-fn get_ptlc_reclaim_lock(context: &dyn AccountVmContext, id: Hash) -> Option<PtlcReclaimLock> {
-    match definition::get_ptlc_reclaim_lock(&*context.storage(), id) {
-        Ok(lock) => Some(lock),
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => None,
-        Err(err) => deal_with_err(Err(err)),
+fn get_ptlc_reclaim_lock(ctx: &EmbeddedVmCtx<'_>, id: Hash) -> ExecResult<Option<PtlcReclaimLock>> {
+    match definition::get_ptlc_reclaim_lock(&ctx.storage(), id) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(None),
+        Err(err) => Err(ExecError::from_dwe_def(err)),
     }
 }
 
-fn delete_ptlc_reclaim_lock(context: &dyn AccountVmContext, id: Hash) {
-    if let Some(reclaim_lock) = get_ptlc_reclaim_lock(context, id) {
-        deal_with_err(reclaim_lock.delete(&*context.storage()));
+fn delete_ptlc_reclaim_lock(ctx: &mut EmbeddedVmCtx<'_>, id: Hash) -> ExecResult<()> {
+    if let Some(reclaim_lock) = get_ptlc_reclaim_lock(ctx, id)? {
+        reclaim_lock
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
     }
+    Ok(())
 }
 
 /// `Create` embedded method (`implementation.CreatePtlcMethod`): locks sent tokens behind a point
@@ -291,62 +278,45 @@ pub struct CreatePtlcMethod {
 }
 
 impl EmbeddedMethod for CreatePtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = CreatePtlcParam::unpack(&block.data).map_err(|_| VmError::UnpackError)?;
         check_ptlc(&param)?;
 
-        if !is_positive_amount(&block.amount) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %block.address,
-                "invalid create - amount must be positive"
-            );
+        if !block.amount.is_positive() {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - amount must be positive: contract=ptlc address={}", block.address));
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid create - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let param = deal_with_err(CreatePtlcParam::unpack(&send_block.data));
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let param = CreatePtlcParam::unpack(&send_block.data).map_err(ExecError::from_dwe_def)?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let now = system_time_to_unix_secs(momentum.timestamp_time());
 
         if now >= param.expiration_time {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                time = now,
-                expiration_time = param.expiration_time,
-                "invalid create - cannot create already expired"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - cannot create already expired: contract=ptlc address={} time={} expiration_time={}", send_block.address, now, param.expiration_time));
             return Err(VmError::InvalidExpirationTime.into());
         }
 
@@ -354,20 +324,17 @@ impl EmbeddedMethod for CreatePtlcMethod {
             id: send_block.hash,
             time_locked: send_block.address,
             token_standard: send_block.token_standard,
-            amount: send_block.amount.clone(),
+            amount: wire_int_to_i512(&send_block.amount)?,
             expiration_time: param.expiration_time,
             point_type: param.point_type,
             point_lock: param.point_lock,
             destination: param.destination,
         };
 
-        deal_with_err(ptlc_info.save(&*context.storage()));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            ptlc_info = %ptlc_info,
-            "created"
-        );
+        ptlc_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        zdebug!(target: targets::EMBEDDED, &format!("created: contract=ptlc ptlc_info={}", ptlc_info));
         Ok(Vec::new())
     }
 }
@@ -380,7 +347,7 @@ pub struct ReclaimPtlcMethod {
 }
 
 impl ReclaimPtlcMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<Hash> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Hash> {
         let mut vals = ABI_PTLC
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -395,122 +362,84 @@ impl ReclaimPtlcMethod {
 }
 
 impl EmbeddedMethod for ReclaimPtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let id = self.unpack(&block.data)?;
 
-        if !is_zero_amount(&block.amount) {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_PTLC.pack_method(self.method_name, &[id.into()])?;
-        Ok(())
+        let packed = ABI_PTLC
+            .pack_method(self.method_name, &[id.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid reclaim - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let id = deal_with_err(self.unpack(&send_block.data));
-        let storage = context.storage();
-        let ptlc_info = match definition::get_ptlc_info(&*storage, id) {
+        let id = self
+            .unpack(&send_block.data)
+            .map_err(|err| ExecError::vm_panic(err.to_string()))?;
+        let ptlc_info = match definition::get_ptlc_info(&ctx.storage(), id) {
             Ok(info) => info,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                tracing::debug!(
-                    target: targets::EMBEDDED,
-                    contract = "ptlc",
-                    id = %id,
-                    address = %send_block.address,
-                    "invalid reclaim - entry does not exist"
-                );
+                zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry does not exist: contract=ptlc id={} address={}", id, send_block.address));
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         if let Err(err) = check_reclaimable_ptlc_info(&ptlc_info) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                reason = %err,
-                "invalid reclaim - corrupt entry"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - corrupt entry: contract=ptlc id={} address={} reason={}", ptlc_info.id, send_block.address, err));
             return Err(err);
         }
 
         if ptlc_info.time_locked != send_block.address {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                "invalid reclaim - permission denied"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - permission denied: contract=ptlc id={} address={}", ptlc_info.id, send_block.address));
             return Err(VmError::PermissionDenied.into());
         }
 
-        if get_ptlc_reclaim_lock(context, id).is_some() {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                "invalid reclaim - entry has a reclaim lock"
-            );
+        if get_ptlc_reclaim_lock(ctx, id)?.is_some() {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry has a reclaim lock: contract=ptlc id={} address={}", ptlc_info.id, send_block.address));
             return Err(VmError::ReclaimSignatureRequired.into());
         }
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let now = system_time_to_unix_secs(momentum.timestamp_time());
 
         if now < ptlc_info.expiration_time {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                time = now,
-                expiration_time = ptlc_info.expiration_time,
-                "invalid reclaim - entry not expired"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry not expired: contract=ptlc id={} address={} time={} expiration_time={}", ptlc_info.id, send_block.address, now, ptlc_info.expiration_time));
             return Err(VmError::ReclaimNotDue.into());
         }
 
-        deal_with_err(ptlc_info.delete(&*storage));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            ptlc_info = %ptlc_info,
-            "reclaimed"
-        );
+        ptlc_info
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        zdebug!(target: targets::EMBEDDED, &format!("reclaimed: contract=ptlc ptlc_info={}", ptlc_info));
 
         Ok(vec![AccountBlock {
             address: PTLC_CONTRACT,
             to_address: ptlc_info.time_locked,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: ptlc_info.amount,
+            amount: WireInt::from_i512(ptlc_info.amount),
             token_standard: ptlc_info.token_standard,
             data: Vec::new(),
             ..Default::default()
@@ -519,79 +448,43 @@ impl EmbeddedMethod for ReclaimPtlcMethod {
 }
 
 pub(crate) fn unlock_ptlc(
-    context: &dyn AccountVmContext,
+    ctx: &mut EmbeddedVmCtx<'_>,
     send_block: &AccountBlock,
     id: Hash,
     destination: Address,
     witness: &[u8],
-) -> VmResult<Vec<AccountBlock>> {
-    let storage = context.storage();
-    let ptlc_info = match definition::get_ptlc_info(&*storage, id) {
+) -> ExecResult<Vec<AccountBlock>> {
+    let ptlc_info = match definition::get_ptlc_info(&ctx.storage(), id) {
         Ok(info) => info,
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %id,
-                address = %send_block.address,
-                "invalid unlock - entry does not exist"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - entry does not exist: contract=ptlc id={} address={}", id, send_block.address));
             return Err(VmError::DataNonExistent.into());
         }
-        Err(err) => deal_with_err(Err(err)),
+        Err(err) => return Err(ExecError::from_dwe_def(err)),
     };
 
     if let Err(err) = check_stored_ptlc_info(&ptlc_info) {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            address = %send_block.address,
-            reason = %err,
-            "invalid unlock - corrupt entry"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - corrupt entry: contract=ptlc id={} address={} reason={}", ptlc_info.id, send_block.address, err));
         return Err(err);
     }
 
     if !is_payable_destination(destination) {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            address = %send_block.address,
-            destination = %destination,
-            "invalid unlock - destination cannot be paid"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - destination cannot be paid: contract=ptlc id={} address={} destination={}", ptlc_info.id, send_block.address, destination));
         return Err(VmError::InvalidDestination.into());
     }
 
     if !ptlc_info.destination.is_zero() && destination != ptlc_info.destination {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            address = %send_block.address,
-            destination = %destination,
-            expected = %ptlc_info.destination,
-            "invalid unlock - wrong destination"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - wrong destination: contract=ptlc id={} address={} destination={} expected={}", ptlc_info.id, send_block.address, destination, ptlc_info.destination));
         return Err(VmError::PermissionDenied.into());
     }
 
-    let momentum = deal_with_err(context.get_frontier_momentum())
-        .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+    let momentum = ctx
+        .get_frontier_momentum()?
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
     let now = system_time_to_unix_secs(momentum.timestamp_time());
 
     if now >= ptlc_info.expiration_time {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            address = %send_block.address,
-            time = now,
-            expiration_time = ptlc_info.expiration_time,
-            "invalid unlock - entry is expired"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - entry is expired: contract=ptlc id={} address={} time={} expiration_time={}", ptlc_info.id, send_block.address, now, ptlc_info.expiration_time));
         return Err(VmError::Expired.into());
     }
 
@@ -602,37 +495,23 @@ pub(crate) fn unlock_ptlc(
         destination,
         witness,
     ) {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            id = %ptlc_info.id,
-            address = %send_block.address,
-            destination = %destination,
-            witness_hash = %signature_hash_for_log(witness),
-            reason = %err,
-            "invalid unlock - invalid witness"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - invalid witness: contract=ptlc id={} address={} destination={} witness_hash={} reason={}", ptlc_info.id, send_block.address, destination, signature_hash_for_log(witness), err));
         return Err(err);
     }
 
     if !bend_faults::is_fault_armed(bend_faults::PTLC_UNLOCK_KEEPS_ENTRY) {
-        deal_with_err(ptlc_info.delete(&*storage));
+        ptlc_info
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
     }
-    delete_ptlc_reclaim_lock(context, id);
-    tracing::debug!(
-        target: targets::EMBEDDED,
-        contract = "ptlc",
-        ptlc_info = %ptlc_info,
-        destination = %destination,
-        witness_hash = %signature_hash_for_log(witness),
-        "unlocked"
-    );
+    delete_ptlc_reclaim_lock(ctx, id)?;
+    zdebug!(target: targets::EMBEDDED, &format!("unlocked: contract=ptlc ptlc_info={} destination={} witness_hash={}", ptlc_info, destination, signature_hash_for_log(witness)));
 
     Ok(vec![AccountBlock {
         address: PTLC_CONTRACT,
         to_address: destination,
         block_type: BLOCK_TYPE_CONTRACT_SEND,
-        amount: ptlc_info.amount,
+        amount: WireInt::from_i512(ptlc_info.amount),
         token_standard: ptlc_info.token_standard,
         data: Vec::new(),
         ..Default::default()
@@ -647,18 +526,18 @@ pub struct UnlockPtlcMethod {
 }
 
 impl EmbeddedMethod for UnlockPtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = UnlockPtlcParam::unpack(&block.data).map_err(|_| VmError::UnpackError)?;
 
-        if !is_zero_amount(&block.amount) {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
@@ -666,29 +545,23 @@ impl EmbeddedMethod for UnlockPtlcMethod {
             return Err(VmError::InvalidPointSignature.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid unlock - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let param = deal_with_err(UnlockPtlcParam::unpack(&send_block.data));
+        let param = UnlockPtlcParam::unpack(&send_block.data).map_err(ExecError::from_dwe_def)?;
         unlock_ptlc(
-            context,
+            ctx,
             send_block,
             param.id,
             send_block.address,
@@ -705,18 +578,18 @@ pub struct ProxyUnlockPtlcMethod {
 }
 
 impl EmbeddedMethod for ProxyUnlockPtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = ProxyUnlockPtlcParam::unpack(&block.data).map_err(|_| VmError::UnpackError)?;
 
-        if !is_zero_amount(&block.amount) {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
@@ -728,29 +601,24 @@ impl EmbeddedMethod for ProxyUnlockPtlcMethod {
             return Err(VmError::InvalidPointSignature.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid unlock - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let param = deal_with_err(ProxyUnlockPtlcParam::unpack(&send_block.data));
+        let param =
+            ProxyUnlockPtlcParam::unpack(&send_block.data).map_err(ExecError::from_dwe_def)?;
         unlock_ptlc(
-            context,
+            ctx,
             send_block,
             param.id,
             param.destination,
@@ -767,15 +635,15 @@ pub struct CreateWithReclaimLockPtlcMethod {
 }
 
 impl EmbeddedMethod for CreateWithReclaimLockPtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = CreateWithReclaimLockPtlcParam::unpack(&block.data)
             .map_err(|_| VmError::UnpackError)?;
 
@@ -788,59 +656,42 @@ impl EmbeddedMethod for CreateWithReclaimLockPtlcMethod {
 
         check_reclaim_lock(param.reclaim_point_type, &param.reclaim_point_lock)?;
 
-        if !is_positive_amount(&block.amount) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %block.address,
-                "invalid create - amount must be positive"
-            );
+        if !block.amount.is_positive() {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - amount must be positive: contract=ptlc address={}", block.address));
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid create - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let param = deal_with_err(CreateWithReclaimLockPtlcParam::unpack(&send_block.data));
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let param = CreateWithReclaimLockPtlcParam::unpack(&send_block.data)
+            .map_err(ExecError::from_dwe_def)?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let now = system_time_to_unix_secs(momentum.timestamp_time());
 
         if now >= param.expiration_time {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                time = now,
-                expiration_time = param.expiration_time,
-                "invalid create - cannot create already expired"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid create - cannot create already expired: contract=ptlc address={} time={} expiration_time={}", send_block.address, now, param.expiration_time));
             return Err(VmError::InvalidExpirationTime.into());
         }
 
-        let storage = context.storage();
         let ptlc_info = PtlcInfo {
             id: send_block.hash,
             time_locked: send_block.address,
             token_standard: send_block.token_standard,
-            amount: send_block.amount.clone(),
+            amount: wire_int_to_i512(&send_block.amount)?,
             expiration_time: param.expiration_time,
             point_type: param.point_type,
             point_lock: param.point_lock,
@@ -852,15 +703,13 @@ impl EmbeddedMethod for CreateWithReclaimLockPtlcMethod {
             point_lock: param.reclaim_point_lock,
         };
 
-        deal_with_err(ptlc_info.save(&*storage));
-        deal_with_err(reclaim_lock.save(&*storage));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            ptlc_info = %ptlc_info,
-            reclaim_lock = %reclaim_lock,
-            "created"
-        );
+        ptlc_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        reclaim_lock
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        zdebug!(target: targets::EMBEDDED, &format!("created: contract=ptlc ptlc_info={} reclaim_lock={}", ptlc_info, reclaim_lock));
         Ok(Vec::new())
     }
 }
@@ -874,19 +723,19 @@ pub struct ReclaimWithSignaturePtlcMethod {
 }
 
 impl EmbeddedMethod for ReclaimWithSignaturePtlcMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param =
             ReclaimWithSignaturePtlcParam::unpack(&block.data).map_err(|_| VmError::UnpackError)?;
 
-        if !is_zero_amount(&block.amount) {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
@@ -894,91 +743,53 @@ impl EmbeddedMethod for ReclaimWithSignaturePtlcMethod {
             return Err(VmError::InvalidPointSignature.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        if let Err(err) = self.validate_send_block(send_block, context.params()) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                address = %send_block.address,
-                reason = %err,
-                "invalid reclaim - syntactic validation failed"
-            );
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        if let Err(err) = self.validate_send_block(send_block, ctx.params()) {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - syntactic validation failed: contract=ptlc address={} reason={}", send_block.address, err));
             return Err(err);
         }
 
-        let param = deal_with_err(ReclaimWithSignaturePtlcParam::unpack(&send_block.data));
-        let storage = context.storage();
-        let ptlc_info = match definition::get_ptlc_info(&*storage, param.id) {
+        let param = ReclaimWithSignaturePtlcParam::unpack(&send_block.data)
+            .map_err(ExecError::from_dwe_def)?;
+        let ptlc_info = match definition::get_ptlc_info(&ctx.storage(), param.id) {
             Ok(info) => info,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                tracing::debug!(
-                    target: targets::EMBEDDED,
-                    contract = "ptlc",
-                    id = %param.id,
-                    address = %send_block.address,
-                    "invalid reclaim - entry does not exist"
-                );
+                zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry does not exist: contract=ptlc id={} address={}", param.id, send_block.address));
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         if let Err(err) = check_reclaimable_ptlc_info(&ptlc_info) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                reason = %err,
-                "invalid reclaim - corrupt entry"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - corrupt entry: contract=ptlc id={} address={} reason={}", ptlc_info.id, send_block.address, err));
             return Err(err);
         }
 
         if ptlc_info.time_locked != send_block.address {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                "invalid reclaim - permission denied"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - permission denied: contract=ptlc id={} address={}", ptlc_info.id, send_block.address));
             return Err(VmError::PermissionDenied.into());
         }
 
-        let Some(reclaim_lock) = get_ptlc_reclaim_lock(context, param.id) else {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                "invalid reclaim - entry has no reclaim lock"
-            );
+        let Some(reclaim_lock) = get_ptlc_reclaim_lock(ctx, param.id)? else {
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry has no reclaim lock: contract=ptlc id={} address={}", ptlc_info.id, send_block.address));
             return Err(VmError::NoReclaimLock.into());
         };
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         let now = system_time_to_unix_secs(momentum.timestamp_time());
 
         if now < ptlc_info.expiration_time {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                time = now,
-                expiration_time = ptlc_info.expiration_time,
-                "invalid reclaim - entry not expired"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry not expired: contract=ptlc id={} address={} time={} expiration_time={}", ptlc_info.id, send_block.address, now, ptlc_info.expiration_time));
             return Err(VmError::ReclaimNotDue.into());
         }
 
@@ -988,34 +799,23 @@ impl EmbeddedMethod for ReclaimWithSignaturePtlcMethod {
             momentum.chain_identifier,
             &param.signature,
         ) {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "ptlc",
-                id = %ptlc_info.id,
-                address = %send_block.address,
-                signature_hash = %signature_hash_for_log(&param.signature),
-                reason = %err,
-                "invalid reclaim - invalid signature"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - invalid signature: contract=ptlc id={} address={} signature_hash={} reason={}", ptlc_info.id, send_block.address, signature_hash_for_log(&param.signature), err));
             return Err(err);
         }
 
-        deal_with_err(ptlc_info.delete(&*storage));
-        deal_with_err(reclaim_lock.delete(&*storage));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "ptlc",
-            ptlc_info = %ptlc_info,
-            reclaim_lock = %reclaim_lock,
-            signature_hash = %signature_hash_for_log(&param.signature),
-            "reclaimed"
-        );
+        ptlc_info
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        reclaim_lock
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        zdebug!(target: targets::EMBEDDED, &format!("reclaimed: contract=ptlc ptlc_info={} reclaim_lock={} signature_hash={}", ptlc_info, reclaim_lock, signature_hash_for_log(&param.signature)));
 
         Ok(vec![AccountBlock {
             address: PTLC_CONTRACT,
             to_address: ptlc_info.time_locked,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: ptlc_info.amount,
+            amount: WireInt::from_i512(ptlc_info.amount),
             token_standard: ptlc_info.token_standard,
             data: Vec::new(),
             ..Default::default()
@@ -1025,35 +825,29 @@ impl EmbeddedMethod for ReclaimWithSignaturePtlcMethod {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use k256::elliptic_curve::sec1::ToEncodedPoint;
-    use k256::elliptic_curve::PrimeField;
-    use k256::schnorr::SigningKey as SchnorrSigningKey;
-    use k256::{ProjectivePoint, Scalar};
     use zenon_abi::constants::MAX_DATA_LENGTH;
     use zenon_abi::definition::{
         CREATE_PTLC_METHOD_NAME, CREATE_WITH_RECLAIM_LOCK_PTLC_METHOD_NAME,
         PROXY_UNLOCK_PTLC_METHOD_NAME, PTLC_RECLAIM_MESSAGE_DOMAIN, PTLC_UNLOCK_MESSAGE_DOMAIN,
         RECLAIM_PTLC_METHOD_NAME, RECLAIM_WITH_SIGNATURE_PTLC_METHOD_NAME, UNLOCK_PTLC_METHOD_NAME,
     };
-    use zenon_chain::account::new_account_store;
-    use zenon_chain::store::{Account, AccountMailbox, Cache, Momentum};
-    use zenon_chain::ChainError;
-    use zenon_common::bytes::{big_int_to_bytes, join_bytes, uint64_to_bytes};
-    use zenon_common::crypto::ed25519_verify;
-    use zenon_common::db::{new_mem_db, Db, Patch};
-    use zenon_common::ticker::{new_ticker, Ticker};
-    use zenon_common::time::unix_secs_to_system_time;
-    use zenon_common::types::{
-        AccountHeader, HashHeight, PillarDelegationDetail, ZenonTokenStandard, CONTRACT_ADDR_BYTE,
-        HTLC_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, ZERO_ADDRESS, ZNN_TOKEN_STANDARD,
+    use zenon_common::bytes::{join_bytes, uint64_to_bytes};
+    use zenon_common::crypto::{
+        bip340_pubkey, bip340_sign_raw_with_aux, secp256k1_pubkey_compressed,
     };
-    use zenon_consensus::{ConsensusError, EpochStats, PillarReader};
-    use zenon_nom::Momentum as NomMomentum;
-    use zenon_wallet::{derive_with_index, KeyPair};
+    use zenon_common::encoding::hex::decode_hex;
+    use zenon_common::math::{I512, U256};
+    use zenon_common::types::{
+        CONTRACT_ADDR_BYTE, HTLC_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, ZERO_ADDRESS,
+        ZNN_TOKEN_STANDARD,
+    };
+
+    use crate::embedded::implementation::group_b::test_helpers::{
+        GroupBTestHarness, TestEd25519Key,
+    };
+    use crate::embedded::SporkFlags;
 
     use super::*;
 
@@ -1126,12 +920,8 @@ mod tests {
         ),
     ];
 
-    fn test_seed() -> Vec<u8> {
-        hex::decode("01234567890123456789012345678902").unwrap()
-    }
-
-    fn user_key(index: u32) -> KeyPair {
-        derive_with_index(index, &test_seed()).unwrap()
+    fn user_key(index: u32) -> TestEd25519Key {
+        TestEd25519Key::from_index(index)
     }
 
     fn addr_with_prefix(prefix: u8, tag: [u8; 4]) -> Address {
@@ -1154,15 +944,13 @@ mod tests {
     }
 
     fn point_scalar(k: u32) -> Vec<u8> {
-        let s = Scalar::from(k);
-        s.to_bytes().to_vec()
+        let mut out = [0u8; 32];
+        out[28..32].copy_from_slice(&k.to_be_bytes());
+        out.to_vec()
     }
 
     fn point_of(scalar_bytes: &[u8]) -> Vec<u8> {
-        let arr: [u8; 32] = scalar_bytes.try_into().unwrap();
-        let s = Scalar::from_repr(k256::FieldBytes::from(arr)).unwrap();
-        let p = (ProjectivePoint::GENERATOR * s).to_affine();
-        p.to_encoded_point(true).as_bytes().to_vec()
+        secp256k1_pubkey_compressed(scalar_bytes).unwrap().to_vec()
     }
 
     fn off_curve_x() -> Vec<u8> {
@@ -1177,14 +965,14 @@ mod tests {
         panic!("no small x off the curve");
     }
 
-    fn bip340_keypair(fill: u8) -> (SchnorrSigningKey, [u8; 32]) {
-        let sk = SchnorrSigningKey::from_bytes(&[fill; 32]).unwrap();
-        let pk: [u8; 32] = sk.verifying_key().to_bytes().into();
+    fn bip340_keypair(fill: u8) -> ([u8; 32], [u8; 32]) {
+        let sk = [fill; 32];
+        let pk = bip340_pubkey(&sk).unwrap();
         (sk, pk)
     }
 
-    fn schnorr_sign_raw(sk: &SchnorrSigningKey, msg: &[u8; 32], aux: &[u8; 32]) -> Vec<u8> {
-        sk.sign_raw(msg, aux).unwrap().to_bytes().to_vec()
+    fn schnorr_sign_raw(sk: &[u8; 32], msg: &[u8; 32], aux: &[u8; 32]) -> Vec<u8> {
+        bip340_sign_raw_with_aux(sk, msg, aux).unwrap().to_vec()
     }
 
     fn ptlc_unlock_message_for_contract(
@@ -1213,7 +1001,7 @@ mod tests {
         entry: &PtlcInfo,
     ) -> [u8; 32] {
         let chain_bytes = uint64_to_bytes(chain_identifier);
-        let amount_bytes = big_int_to_bytes(&entry.amount);
+        let amount_bytes = WireInt::from_i512(entry.amount).to_bytes32_or_full();
         let exp_bytes = uint64_to_bytes(entry.expiration_time as u64);
         let preimage = join_bytes(&[
             PTLC_RECLAIM_MESSAGE_DOMAIN.as_bytes(),
@@ -1231,156 +1019,19 @@ mod tests {
         hash_bytes(&preimage)
     }
 
-    struct TestPtlcContext {
-        account: Arc<dyn Account>,
-        momentum: NomMomentum,
-        params: Arc<ProtocolParams>,
+    fn new_ptlc_harness(chain_identifier: u64, timestamp_unix: i64) -> GroupBTestHarness {
+        GroupBTestHarness::with_all(
+            PTLC_CONTRACT,
+            chain_identifier,
+            10,
+            timestamp_unix,
+            SporkFlags(SporkFlags::HTLC | SporkFlags::PTLC),
+            Arc::new(ProtocolParams::alphanet()),
+            false,
+        )
     }
 
-    impl TestPtlcContext {
-        fn new(chain_identifier: u64, timestamp_unix: i64) -> Self {
-            let m = NomMomentum {
-                chain_identifier,
-                timestamp_unix: timestamp_unix as u64,
-                timestamp: Some(unix_secs_to_system_time(timestamp_unix)),
-                ..Default::default()
-            };
-            Self {
-                account: new_account_store(PTLC_CONTRACT, new_mem_db()),
-                momentum: m,
-                params: Arc::new(ProtocolParams::alphanet()),
-            }
-        }
-
-        fn set_time(&mut self, timestamp_unix: i64) {
-            self.momentum.timestamp_unix = timestamp_unix as u64;
-            self.momentum.timestamp = Some(unix_secs_to_system_time(timestamp_unix));
-        }
-    }
-
-    impl Account for TestPtlcContext {
-        fn address(&self) -> Address {
-            self.account.address()
-        }
-        fn identifier(&self) -> HashHeight {
-            self.account.identifier()
-        }
-        fn frontier(&self) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.frontier()
-        }
-        fn by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.by_hash(hash)
-        }
-        fn by_height(&self, height: u64) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.by_height(height)
-        }
-        fn more_by_height(&self, height: u64, count: u64) -> Result<Vec<AccountBlock>, ChainError> {
-            self.account.more_by_height(height, count)
-        }
-        fn get_balance(&self, ts: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-            self.account.get_balance(ts)
-        }
-        fn set_balance(&self, ts: ZenonTokenStandard, amount: &BigInt) -> Result<(), ChainError> {
-            self.account.set_balance(ts, amount)
-        }
-        fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-            self.account.get_balance_map()
-        }
-        fn storage(&self) -> Arc<dyn Db> {
-            self.account.storage()
-        }
-        fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-            self.account.get_chain_plasma()
-        }
-        fn add_chain_plasma(&self, add: u64) -> Result<(), ChainError> {
-            self.account.add_chain_plasma(add)
-        }
-        fn is_received(&self, hash: Hash) -> bool {
-            self.account.is_received(hash)
-        }
-        fn mark_as_received(&self, hash: Hash) -> Result<(), ChainError> {
-            self.account.mark_as_received(hash)
-        }
-        fn sequencer_front(
-            &self,
-            mailbox: &dyn AccountMailbox,
-        ) -> Result<Option<AccountHeader>, ChainError> {
-            self.account.sequencer_front(mailbox)
-        }
-        fn sequencer_pop_front(&self) {
-            self.account.sequencer_pop_front()
-        }
-        fn snapshot(&self) -> Arc<dyn Account> {
-            self.account.snapshot()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            self.account.changes()
-        }
-        fn apply(&self, patch: &Patch) -> Result<(), ChainError> {
-            self.account.apply(patch)
-        }
-    }
-
-    impl PillarReader for TestPtlcContext {
-        fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError> {
-            Ok(HashMap::new())
-        }
-        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
-            Arc::new(new_ticker(
-                unix_secs_to_system_time(0),
-                Duration::from_secs(1),
-            ))
-        }
-        fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
-            Ok(None)
-        }
-        fn get_pillar_delegations_by_epoch(
-            &self,
-            _: u64,
-        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
-            Ok(HashMap::new())
-        }
-    }
-
-    impl AccountVmContext for TestPtlcContext {
-        fn params(&self) -> &Arc<ProtocolParams> {
-            &self.params
-        }
-        fn cache_store(&self) -> Option<Arc<dyn Cache>> {
-            None
-        }
-        fn momentum_store(&self) -> Option<Arc<dyn Momentum>> {
-            None
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(Some(self.momentum.clone()))
-        }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            self.momentum.clone()
-        }
-        fn save(&mut self) {}
-        fn reset(&mut self) {}
-        fn done(&mut self) {}
-        fn add_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn sub_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn is_accelerator_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_htlc_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_bridge_and_liquidity_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_dynamic_plasma_spork_enforced(&self) -> bool {
-            false
-        }
-        fn is_ptlc_spork_enforced(&self) -> bool {
-            true
-        }
-    }
-
-    fn assert_vm_err<T: std::fmt::Debug>(res: VmResult<T>, want: Option<VmError>) {
+    fn assert_vm_err<T: std::fmt::Debug>(res: ExecResult<T>, want: Option<VmError>) {
         match want {
             None => assert!(res.is_ok(), "expected Ok, got {res:?}"),
             Some(w) => {
@@ -1435,9 +1086,9 @@ mod tests {
         };
         assert_vm_err(check_ptlc(&param), Some(VmError::InvalidPointLock));
 
-        let mut blk = AccountBlock {
+        let blk = AccountBlock {
             data: param.pack().unwrap(),
-            amount: BigInt::from(1),
+            amount: WireInt::from_u64(1),
             token_standard: ZNN_TOKEN_STANDARD,
             ..Default::default()
         };
@@ -1445,7 +1096,7 @@ mod tests {
             method_name: CREATE_PTLC_METHOD_NAME,
         };
         assert_vm_err(
-            method.validate_send_block(&mut blk, &ProtocolParams::alphanet()),
+            method.validate_send_block(&blk, &ProtocolParams::alphanet()),
             Some(VmError::InvalidPointLock),
         );
     }
@@ -1457,7 +1108,7 @@ mod tests {
             id: Hash::ZERO,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
@@ -1479,13 +1130,13 @@ mod tests {
         );
 
         info.point_lock = user1.public.to_vec();
-        info.amount = BigInt::ZERO;
+        info.amount = I512::ZERO;
         assert_vm_err(
             check_stored_ptlc_info(&info),
             Some(VmError::InvalidTokenOrAmount),
         );
 
-        info.amount = BigInt::from(1);
+        info.amount = I512::ONE;
         info.expiration_time = 0;
         assert_vm_err(
             check_stored_ptlc_info(&info),
@@ -1505,7 +1156,7 @@ mod tests {
             id,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_BIP340,
             point_lock: pk.to_vec(),
@@ -1563,7 +1214,7 @@ mod tests {
             id,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
@@ -1679,7 +1330,7 @@ mod tests {
             id: id_a,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
@@ -1765,63 +1416,63 @@ mod tests {
             (
                 &create as &dyn EmbeddedMethod,
                 &create_data,
-                BigInt::ZERO,
+                WireInt::ZERO,
                 Some(VmError::InvalidTokenOrAmount),
             ),
             (
                 &create,
                 &create_data,
-                BigInt::from(-1),
+                WireInt::from_i64(-1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
-            (&create, &create_data, BigInt::from(1), None),
+            (&create, &create_data, WireInt::from_u64(1), None),
             (
                 &reclaim,
                 &reclaim_data,
-                BigInt::from(1),
+                WireInt::from_u64(1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
             (
                 &reclaim,
                 &reclaim_data,
-                BigInt::from(-1),
+                WireInt::from_i64(-1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
-            (&reclaim, &reclaim_data, BigInt::ZERO, None),
+            (&reclaim, &reclaim_data, WireInt::ZERO, None),
             (
                 &unlock,
                 &unlock_data,
-                BigInt::from(1),
+                WireInt::from_u64(1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
             (
                 &unlock,
                 &unlock_data,
-                BigInt::from(-1),
+                WireInt::from_i64(-1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
-            (&unlock, &unlock_data, BigInt::ZERO, None),
+            (&unlock, &unlock_data, WireInt::ZERO, None),
             (
                 &proxy,
                 &proxy_data,
-                BigInt::from(1),
+                WireInt::from_u64(1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
             (
                 &proxy,
                 &proxy_data,
-                BigInt::from(-1),
+                WireInt::from_i64(-1),
                 Some(VmError::InvalidTokenOrAmount),
             ),
-            (&proxy, &proxy_data, BigInt::ZERO, None),
+            (&proxy, &proxy_data, WireInt::ZERO, None),
         ] {
-            let mut blk = AccountBlock {
+            let blk = AccountBlock {
                 data: data.clone(),
                 amount,
                 token_standard: ZNN_TOKEN_STANDARD,
                 ..Default::default()
             };
-            assert_vm_err(method.validate_send_block(&mut blk, &params), want);
+            assert_vm_err(method.validate_send_block(&blk, &params), want);
         }
     }
 
@@ -1872,9 +1523,9 @@ mod tests {
         ] {
             assert_vm_err(
                 verify_bip340_signature(
-                    &hex::decode(msg).unwrap(),
-                    &hex::decode(pk).unwrap(),
-                    &hex::decode(sig).unwrap(),
+                    &decode_hex(msg).unwrap(),
+                    &decode_hex(pk).unwrap(),
+                    &decode_hex(sig).unwrap(),
                 ),
                 want,
             );
@@ -1889,25 +1540,25 @@ mod tests {
         // Corrupt stored point type rejected on unlock.
         {
             let id = Hash::new(b"corrupt-point-type");
-            let ctx = TestPtlcContext::new(chain_id, 100);
+            let mut h = new_ptlc_harness(chain_id, 100);
             PtlcInfo {
                 id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 200,
                 point_type: 99,
                 point_lock: user1.public.to_vec(),
                 destination: ZERO_ADDRESS,
             }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
             let blk = AccountBlock {
                 address: user1.address,
                 ..Default::default()
             };
             assert_vm_err(
-                unlock_ptlc(&ctx, &blk, id, user1.address, &[]),
+                unlock_ptlc(&mut h.ctx, &blk, id, user1.address, &[]),
                 Some(VmError::InvalidPointType),
             );
         }
@@ -1915,35 +1566,35 @@ mod tests {
         // Reclaim succeeds independent of corrupt point fields.
         {
             let id = Hash::new(b"reclaim-corrupt-point-fields");
-            let mut ctx = TestPtlcContext::new(chain_id, 200);
+            let mut h = new_ptlc_harness(chain_id, 200);
             PtlcInfo {
                 id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 100,
                 point_type: 99,
                 point_lock: vec![0xffu8; 17],
                 destination: ZERO_ADDRESS,
             }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
-            let mut blk = AccountBlock {
+            let blk = AccountBlock {
                 address: user1.address,
                 data: ABI_PTLC.pack_method_panic(RECLAIM_PTLC_METHOD_NAME, &[id.into()]),
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
             let blocks = ReclaimPtlcMethod {
                 method_name: RECLAIM_PTLC_METHOD_NAME,
             }
-            .receive_block(&mut ctx, &mut blk)
+            .receive_block(&mut h.ctx, &blk)
             .unwrap();
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks[0].to_address, user1.address);
-            assert_eq!(blocks[0].amount, BigInt::from(1));
+            assert_eq!(blocks[0].amount, WireInt::from_u64(1));
             assert!(matches!(
-                definition::get_ptlc_info(&*ctx.storage(), id),
+                definition::get_ptlc_info(&h.ctx.storage(), id),
                 Err(DefinitionError::Vm(VmError::DataNonExistent))
             ));
         }
@@ -1951,18 +1602,18 @@ mod tests {
         // Double unlock deletes before second withdrawal.
         {
             let id = Hash::new(b"double-unlock");
-            let ctx = TestPtlcContext::new(chain_id, 100);
+            let mut h = new_ptlc_harness(chain_id, 100);
             let info = PtlcInfo {
                 id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 200,
                 point_type: POINT_TYPE_ED25519,
                 point_lock: user1.public.to_vec(),
                 destination: ZERO_ADDRESS,
             };
-            info.save(&*ctx.storage()).unwrap();
+            info.save(&mut h.ctx.storage_mut()).unwrap();
             let sig = user1.sign(&definition::get_ptlc_unlock_message(
                 chain_id,
                 info.point_type,
@@ -1973,10 +1624,10 @@ mod tests {
                 address: user1.address,
                 ..Default::default()
             };
-            let blocks = unlock_ptlc(&ctx, &blk, id, user1.address, &sig).unwrap();
+            let blocks = unlock_ptlc(&mut h.ctx, &blk, id, user1.address, &sig).unwrap();
             assert_eq!(blocks.len(), 1);
             assert_vm_err(
-                unlock_ptlc(&ctx, &blk, id, user1.address, &sig),
+                unlock_ptlc(&mut h.ctx, &blk, id, user1.address, &sig),
                 Some(VmError::DataNonExistent),
             );
         }
@@ -1984,18 +1635,18 @@ mod tests {
         // Unlock-then-reclaim and reclaim-then-unlock races.
         {
             let unlocked_id = Hash::new(b"unlock-before-reclaim");
-            let mut ctx = TestPtlcContext::new(chain_id, 100);
+            let mut h = new_ptlc_harness(chain_id, 100);
             PtlcInfo {
                 id: unlocked_id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 200,
                 point_type: POINT_TYPE_ED25519,
                 point_lock: user1.public.to_vec(),
                 destination: ZERO_ADDRESS,
             }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
             let sig = user1.sign(&definition::get_ptlc_unlock_message(
                 chain_id,
@@ -2004,7 +1655,7 @@ mod tests {
                 user1.address,
             ));
             unlock_ptlc(
-                &ctx,
+                &mut h.ctx,
                 &AccountBlock {
                     address: user1.address,
                     ..Default::default()
@@ -2014,44 +1665,44 @@ mod tests {
                 &sig,
             )
             .unwrap();
-            let mut reclaim_blk = AccountBlock {
+            let reclaim_blk = AccountBlock {
                 address: user1.address,
                 data: ABI_PTLC.pack_method_panic(RECLAIM_PTLC_METHOD_NAME, &[unlocked_id.into()]),
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
             assert_vm_err(
                 ReclaimPtlcMethod {
                     method_name: RECLAIM_PTLC_METHOD_NAME,
                 }
-                .receive_block(&mut ctx, &mut reclaim_blk),
+                .receive_block(&mut h.ctx, &reclaim_blk),
                 Some(VmError::DataNonExistent),
             );
 
             let reclaimed_id = Hash::new(b"reclaim-before-unlock");
-            let mut ctx2 = TestPtlcContext::new(chain_id, 200);
+            let mut h2 = new_ptlc_harness(chain_id, 200);
             PtlcInfo {
                 id: reclaimed_id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 100,
                 point_type: POINT_TYPE_ED25519,
                 point_lock: user1.public.to_vec(),
                 destination: ZERO_ADDRESS,
             }
-            .save(&*ctx2.storage())
+            .save(&mut h2.ctx.storage_mut())
             .unwrap();
-            let mut reclaim_blk2 = AccountBlock {
+            let reclaim_blk2 = AccountBlock {
                 address: user1.address,
                 data: ABI_PTLC.pack_method_panic(RECLAIM_PTLC_METHOD_NAME, &[reclaimed_id.into()]),
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
             ReclaimPtlcMethod {
                 method_name: RECLAIM_PTLC_METHOD_NAME,
             }
-            .receive_block(&mut ctx2, &mut reclaim_blk2)
+            .receive_block(&mut h2.ctx, &reclaim_blk2)
             .unwrap();
             let sig2 = user1.sign(&definition::get_ptlc_unlock_message(
                 chain_id,
@@ -2061,7 +1712,7 @@ mod tests {
             ));
             assert_vm_err(
                 unlock_ptlc(
-                    &ctx2,
+                    &mut h2.ctx,
                     &AccountBlock {
                         address: user1.address,
                         ..Default::default()
@@ -2096,13 +1747,13 @@ mod tests {
                 Some(VmError::InvalidExpirationTime),
             ),
         ] {
-            let mut ctx = TestPtlcContext::new(100, now);
+            let mut h = new_ptlc_harness(100, now);
             let id = Hash::new(name.as_bytes());
-            let mut send_block = AccountBlock {
+            let send_block = AccountBlock {
                 address: user1.address,
                 hash: id,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from_u64(1),
                 data: CreatePtlcParam {
                     expiration_time: expiration,
                     point_type: POINT_TYPE_ED25519,
@@ -2113,10 +1764,10 @@ mod tests {
                 .unwrap(),
                 ..Default::default()
             };
-            let res = method.receive_block(&mut ctx, &mut send_block);
+            let res = method.receive_block(&mut h.ctx, &send_block);
             if want.is_none() {
                 assert!(res.unwrap().is_empty());
-                let info = definition::get_ptlc_info(&*ctx.storage(), id).unwrap();
+                let info = definition::get_ptlc_info(&h.ctx.storage(), id).unwrap();
                 assert_eq!(info.expiration_time, expiration);
             } else {
                 assert_vm_err(res, want);
@@ -2133,8 +1784,10 @@ mod tests {
         let lock = point_of(&secret);
 
         let arr: [u8; 32] = secret.as_slice().try_into().unwrap();
-        let neg = (-Scalar::from_repr(k256::FieldBytes::from(arr)).unwrap())
-            .to_bytes()
+        let neg = U256::from_be_bytes_32(SECP256K1_GROUP_ORDER)
+            .checked_sub(U256::from_be_bytes_32(arr))
+            .unwrap()
+            .to_be_bytes_32()
             .to_vec();
 
         let mut plus_order = vec![0u8; 32];
@@ -2171,7 +1824,7 @@ mod tests {
             id: Hash::new(b"point"),
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_SECP256K1_POINT,
             point_lock: lock,
@@ -2339,7 +1992,7 @@ mod tests {
                 id: Hash::ZERO,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 1_000_000_000,
                 point_type,
                 point_lock: lock,
@@ -2374,8 +2027,8 @@ mod tests {
             (MAX_DATA_LENGTH + 1, Some(VmError::InvalidPointSignature)),
         ] {
             let w = vec![1u8; size];
-            let mut u_blk = AccountBlock {
-                amount: BigInt::ZERO,
+            let u_blk = AccountBlock {
+                amount: WireInt::ZERO,
                 data: UnlockPtlcParam {
                     id,
                     signature: w.clone(),
@@ -2385,13 +2038,13 @@ mod tests {
                 ..Default::default()
             };
             let u_len = u_blk.data.len();
-            assert_vm_err(unlock.validate_send_block(&mut u_blk, &params), want);
+            assert_vm_err(unlock.validate_send_block(&u_blk, &params), want);
             if want.is_some() {
                 assert_eq!(u_blk.data.len(), u_len);
             }
 
-            let mut p_blk = AccountBlock {
-                amount: BigInt::ZERO,
+            let p_blk = AccountBlock {
+                amount: WireInt::ZERO,
                 data: ProxyUnlockPtlcParam {
                     id,
                     destination: user1.address,
@@ -2402,7 +2055,7 @@ mod tests {
                 ..Default::default()
             };
             let p_len = p_blk.data.len();
-            assert_vm_err(proxy.validate_send_block(&mut p_blk, &params), want);
+            assert_vm_err(proxy.validate_send_block(&p_blk, &params), want);
             if want.is_some() {
                 assert_eq!(p_blk.data.len(), p_len);
             }
@@ -2416,12 +2069,11 @@ mod tests {
 
         // Non-canonical y = p + 18 (valid non-small-order point in filippo.io/edwards25519@v1.1.0).
         let y_p_plus_18 =
-            hex::decode("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
-                .unwrap();
+            decode_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f").unwrap();
         assert_vm_err(check_point_lock(POINT_TYPE_ED25519, &y_p_plus_18), None);
 
         for (name, encoded) in ED25519_SMALL_ORDER_LOCKS {
-            let lock = hex::decode(encoded).unwrap();
+            let lock = decode_hex(encoded).unwrap();
             assert_vm_err(
                 check_point_lock(POINT_TYPE_ED25519, &lock),
                 Some(VmError::InvalidPointLock),
@@ -2430,7 +2082,7 @@ mod tests {
                 id: Hash::ZERO,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 1_000_000_000,
                 point_type: POINT_TYPE_ED25519,
                 point_lock: lock,
@@ -2452,7 +2104,7 @@ mod tests {
         );
 
         // Identity point allows forged Ed25519 sig under RFC 8032/ZIP-215, so Create must reject it.
-        let identity = hex::decode(ED25519_SMALL_ORDER_LOCKS[0].1).unwrap();
+        let identity = decode_hex(ED25519_SMALL_ORDER_LOCKS[0].1).unwrap();
         let mut forged = identity.clone();
         forged.extend_from_slice(&[0u8; 32]);
         let msg = definition::get_ptlc_unlock_message(
@@ -2463,8 +2115,8 @@ mod tests {
         );
         assert!(ed25519_verify(&identity, &msg, &forged));
 
-        let mut create_blk = AccountBlock {
-            amount: BigInt::from(1),
+        let create_blk = AccountBlock {
+            amount: WireInt::from_u64(1),
             data: CreatePtlcParam {
                 expiration_time: 1_000_000_000,
                 point_type: POINT_TYPE_ED25519,
@@ -2479,7 +2131,7 @@ mod tests {
             CreatePtlcMethod {
                 method_name: CREATE_PTLC_METHOD_NAME,
             }
-            .validate_send_block(&mut create_blk, &ProtocolParams::alphanet()),
+            .validate_send_block(&create_blk, &ProtocolParams::alphanet()),
             Some(VmError::InvalidPointLock),
         );
     }
@@ -2493,7 +2145,7 @@ mod tests {
             id,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: 1_000_000_000,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
@@ -2582,8 +2234,8 @@ mod tests {
             (res1, Some(VmError::InvalidDestination)),
             (res2, Some(VmError::InvalidDestination)),
         ] {
-            let mut blk = AccountBlock {
-                amount: BigInt::ZERO,
+            let blk = AccountBlock {
+                amount: WireInt::ZERO,
                 data: ProxyUnlockPtlcParam {
                     id,
                     destination: dest,
@@ -2593,7 +2245,7 @@ mod tests {
                 .unwrap(),
                 ..Default::default()
             };
-            assert_vm_err(proxy.validate_send_block(&mut blk, &params), want);
+            assert_vm_err(proxy.validate_send_block(&blk, &params), want);
         }
 
         // Wildcard lock does not pay unpayable destinations, entry survives and can still be opened.
@@ -2603,18 +2255,18 @@ mod tests {
             .enumerate()
         {
             let entry_id = Hash::new(format!("wildcard-{i}").as_bytes());
-            let ctx = TestPtlcContext::new(chain_id, 100);
+            let mut h = new_ptlc_harness(chain_id, 100);
             let info = PtlcInfo {
                 id: entry_id,
                 time_locked: user1.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: I512::ONE,
                 expiration_time: 200,
                 point_type: POINT_TYPE_ED25519,
                 point_lock: user1.public.to_vec(),
                 destination: ZERO_ADDRESS,
             };
-            info.save(&*ctx.storage()).unwrap();
+            info.save(&mut h.ctx.storage_mut()).unwrap();
 
             let sig = user1.sign(&definition::get_ptlc_unlock_message(
                 chain_id,
@@ -2631,10 +2283,10 @@ mod tests {
                 ..Default::default()
             };
             assert_vm_err(
-                unlock_ptlc(&ctx, &caller, entry_id, dest, &sig),
+                unlock_ptlc(&mut h.ctx, &caller, entry_id, dest, &sig),
                 Some(VmError::InvalidDestination),
             );
-            assert!(definition::get_ptlc_info(&*ctx.storage(), entry_id).is_ok());
+            assert!(definition::get_ptlc_info(&h.ctx.storage(), entry_id).is_ok());
 
             let paid_sig = user1.sign(&definition::get_ptlc_unlock_message(
                 chain_id,
@@ -2642,19 +2294,20 @@ mod tests {
                 entry_id,
                 user1.address,
             ));
-            let blocks = unlock_ptlc(&ctx, &caller, entry_id, user1.address, &paid_sig).unwrap();
+            let blocks =
+                unlock_ptlc(&mut h.ctx, &caller, entry_id, user1.address, &paid_sig).unwrap();
             assert_eq!(blocks.len(), 1);
         }
     }
 
     // === ptlc_reclaim_test.go ports ===
 
-    fn reclaim_test_terms(creator: Address, user1: &KeyPair) -> PtlcInfo {
+    fn reclaim_test_terms(creator: Address, user1: &TestEd25519Key) -> PtlcInfo {
         PtlcInfo {
             id: Hash::ZERO,
             time_locked: creator,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(7),
+            amount: I512::from_u64(7),
             expiration_time: RECLAIM_TEST_EXPIRATION,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
@@ -2663,18 +2316,18 @@ mod tests {
     }
 
     fn create_reclaim_locked_with_terms(
-        ctx: &mut TestPtlcContext,
+        h: &mut GroupBTestHarness,
         name: &str,
         terms: &PtlcInfo,
         reclaim_point_type: u8,
         reclaim_point_lock: &[u8],
     ) -> PtlcInfo {
         let id = Hash::new(name.as_bytes());
-        let mut send_block = AccountBlock {
+        let send_block = AccountBlock {
             address: terms.time_locked,
             hash: id,
             token_standard: terms.token_standard,
-            amount: terms.amount.clone(),
+            amount: WireInt::from_i512(terms.amount),
             data: CreateWithReclaimLockPtlcParam {
                 expiration_time: terms.expiration_time,
                 point_type: terms.point_type,
@@ -2690,21 +2343,21 @@ mod tests {
         let blocks = CreateWithReclaimLockPtlcMethod {
             method_name: CREATE_WITH_RECLAIM_LOCK_PTLC_METHOD_NAME,
         }
-        .receive_block(ctx, &mut send_block)
+        .receive_block(&mut h.ctx, &send_block)
         .unwrap();
         assert!(blocks.is_empty());
-        definition::get_ptlc_info(&*ctx.storage(), id).unwrap()
+        definition::get_ptlc_info(&h.ctx.storage(), id).unwrap()
     }
 
     fn call_reclaim_with_sig(
-        ctx: &mut TestPtlcContext,
+        h: &mut GroupBTestHarness,
         caller: Address,
         id: Hash,
         signature: &[u8],
-    ) -> VmResult<Vec<AccountBlock>> {
-        let mut blk = AccountBlock {
+    ) -> ExecResult<Vec<AccountBlock>> {
+        let blk = AccountBlock {
             address: caller,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ReclaimWithSignaturePtlcParam {
                 id,
                 signature: signature.to_vec(),
@@ -2716,27 +2369,27 @@ mod tests {
         ReclaimWithSignaturePtlcMethod {
             method_name: RECLAIM_WITH_SIGNATURE_PTLC_METHOD_NAME,
         }
-        .receive_block(ctx, &mut blk)
+        .receive_block(&mut h.ctx, &blk)
     }
 
     fn call_plain_reclaim(
-        ctx: &mut TestPtlcContext,
+        h: &mut GroupBTestHarness,
         caller: Address,
         id: Hash,
-    ) -> VmResult<Vec<AccountBlock>> {
-        let mut blk = AccountBlock {
+    ) -> ExecResult<Vec<AccountBlock>> {
+        let blk = AccountBlock {
             address: caller,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ABI_PTLC.pack_method_panic(RECLAIM_PTLC_METHOD_NAME, &[id.into()]),
             ..Default::default()
         };
         ReclaimPtlcMethod {
             method_name: RECLAIM_PTLC_METHOD_NAME,
         }
-        .receive_block(ctx, &mut blk)
+        .receive_block(&mut h.ctx, &blk)
     }
 
-    fn sign_reclaim_ed25519(key: &KeyPair, chain: u64, entry: &PtlcInfo) -> [u8; 64] {
+    fn sign_reclaim_ed25519(key: &TestEd25519Key, chain: u64, entry: &PtlcInfo) -> [u8; 64] {
         key.sign(&definition::get_ptlc_reclaim_message(
             chain,
             POINT_TYPE_ED25519,
@@ -2744,13 +2397,13 @@ mod tests {
         ))
     }
 
-    fn expect_entry_gone(ctx: &TestPtlcContext, id: Hash) {
+    fn expect_entry_gone(h: &GroupBTestHarness, id: Hash) {
         assert!(matches!(
-            definition::get_ptlc_info(&*ctx.storage(), id),
+            definition::get_ptlc_info(&h.ctx.storage(), id),
             Err(DefinitionError::Vm(VmError::DataNonExistent))
         ));
         assert!(matches!(
-            definition::get_ptlc_reclaim_lock(&*ctx.storage(), id),
+            definition::get_ptlc_reclaim_lock(&h.ctx.storage(), id),
             Err(DefinitionError::Vm(VmError::DataNonExistent))
         ));
     }
@@ -2760,7 +2413,7 @@ mod tests {
         let user1 = user_key(1);
         let reclaim_key = user_key(2);
         let (_, bip340_lock) = bip340_keypair(3);
-        let identity = hex::decode(ED25519_SMALL_ORDER_LOCKS[0].1).unwrap();
+        let identity = decode_hex(ED25519_SMALL_ORDER_LOCKS[0].1).unwrap();
 
         assert_vm_err(
             check_reclaim_lock(POINT_TYPE_ED25519, &reclaim_key.public),
@@ -2782,7 +2435,7 @@ mod tests {
 
         for (_, encoded) in ED25519_SMALL_ORDER_LOCKS {
             assert_vm_err(
-                check_reclaim_lock(POINT_TYPE_ED25519, &hex::decode(encoded).unwrap()),
+                check_reclaim_lock(POINT_TYPE_ED25519, &decode_hex(encoded).unwrap()),
                 Some(VmError::InvalidPointLock),
             );
         }
@@ -2826,8 +2479,8 @@ mod tests {
         assert_eq!(reclaim_sig.get_plasma(&pt_table).unwrap(), 22);
 
         let params = ProtocolParams::alphanet();
-        let mut ok_create = AccountBlock {
-            amount: BigInt::from(1),
+        let ok_create = AccountBlock {
+            amount: WireInt::from_u64(1),
             token_standard: ZNN_TOKEN_STANDARD,
             data: CreateWithReclaimLockPtlcParam {
                 expiration_time: 1000,
@@ -2841,10 +2494,10 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        assert_vm_err(create_rl.validate_send_block(&mut ok_create, &params), None);
+        assert_vm_err(create_rl.validate_send_block(&ok_create, &params), None);
 
-        let mut bad_create = AccountBlock {
-            amount: BigInt::from(1),
+        let bad_create = AccountBlock {
+            amount: WireInt::from_u64(1),
             token_standard: ZNN_TOKEN_STANDARD,
             data: CreateWithReclaimLockPtlcParam {
                 expiration_time: 1000,
@@ -2859,7 +2512,7 @@ mod tests {
             ..Default::default()
         };
         assert_vm_err(
-            create_rl.validate_send_block(&mut bad_create, &params),
+            create_rl.validate_send_block(&bad_create, &params),
             Some(VmError::InvalidPointLock),
         );
 
@@ -2871,8 +2524,8 @@ mod tests {
             (64, None),
             (65, Some(VmError::InvalidPointSignature)),
         ] {
-            let mut blk = AccountBlock {
-                amount: BigInt::ZERO,
+            let blk = AccountBlock {
+                amount: WireInt::ZERO,
                 data: ReclaimWithSignaturePtlcParam {
                     id,
                     signature: vec![1u8; size],
@@ -2881,7 +2534,7 @@ mod tests {
                 .unwrap(),
                 ..Default::default()
             };
-            assert_vm_err(reclaim_sig.validate_send_block(&mut blk, &params), want);
+            assert_vm_err(reclaim_sig.validate_send_block(&blk, &params), want);
         }
 
         // Check ReclaimSignatureSize fits every reclaim point type (Ed25519 & BIP-340).
@@ -2905,12 +2558,12 @@ mod tests {
         let other_reclaim_key = user_key(3);
         let reclaim_caller = user_key(4);
 
-        let mut ctx = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+        let mut h = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
         let terms = reclaim_test_terms(user1.address, &user1);
         let valid = sign_reclaim_ed25519(&reclaim_key, RECLAIM_TEST_CHAIN, &terms);
 
         let entry = create_reclaim_locked_with_terms(
-            &mut ctx,
+            &mut h,
             "reclaim-with-signature",
             &terms,
             POINT_TYPE_ED25519,
@@ -2932,9 +2585,9 @@ mod tests {
         );
 
         let mut other_terms = terms.clone();
-        other_terms.amount = BigInt::from(8);
+        other_terms.amount = I512::from_u64(8);
         let other_id = create_reclaim_locked_with_terms(
-            &mut ctx,
+            &mut h,
             "reclaim-with-signature-other",
             &other_terms,
             POINT_TYPE_ED25519,
@@ -2942,7 +2595,7 @@ mod tests {
         )
         .id;
         let same_terms_id = create_reclaim_locked_with_terms(
-            &mut ctx,
+            &mut h,
             "reclaim-with-signature-same-terms",
             &terms,
             POINT_TYPE_ED25519,
@@ -2952,17 +2605,17 @@ mod tests {
 
         // Before expiration -> ReclaimNotDue.
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx, user1.address, id, &valid),
+            call_reclaim_with_sig(&mut h, user1.address, id, &valid),
             Some(VmError::ReclaimNotDue),
         );
-        ctx.set_time(RECLAIM_TEST_EXPIRATION - 1);
+        h.set_time(RECLAIM_TEST_EXPIRATION - 1);
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx, user1.address, id, &valid),
+            call_reclaim_with_sig(&mut h, user1.address, id, &valid),
             Some(VmError::ReclaimNotDue),
         );
 
         // At expiration -> check wrong signatures, permissions, plain reclaim, expired unlock.
-        ctx.set_time(RECLAIM_TEST_EXPIRATION);
+        h.set_time(RECLAIM_TEST_EXPIRATION);
 
         let mut wrong_sigs: Vec<Vec<u8>> = vec![
             vec![0u8; 64],
@@ -3004,69 +2657,69 @@ mod tests {
 
         for sig in wrong_sigs {
             assert_vm_err(
-                call_reclaim_with_sig(&mut ctx, user1.address, id, &sig),
+                call_reclaim_with_sig(&mut h, user1.address, id, &sig),
                 Some(VmError::InvalidPointSignature),
             );
         }
 
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx, reclaim_caller.address, id, &valid),
+            call_reclaim_with_sig(&mut h, reclaim_caller.address, id, &valid),
             Some(VmError::PermissionDenied),
         );
         assert_vm_err(
-            call_plain_reclaim(&mut ctx, user1.address, id),
+            call_plain_reclaim(&mut h, user1.address, id),
             Some(VmError::ReclaimSignatureRequired),
         );
         assert_vm_err(
-            call_plain_reclaim(&mut ctx, reclaim_caller.address, id),
+            call_plain_reclaim(&mut h, reclaim_caller.address, id),
             Some(VmError::PermissionDenied),
         );
 
-        let blocks = call_reclaim_with_sig(&mut ctx, user1.address, id, &valid).unwrap();
+        let blocks = call_reclaim_with_sig(&mut h, user1.address, id, &valid).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].to_address, user1.address);
-        assert_eq!(blocks[0].amount, BigInt::from(7));
-        expect_entry_gone(&ctx, id);
+        assert_eq!(blocks[0].amount, WireInt::from_u64(7));
+        expect_entry_gone(&h, id);
 
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx, user1.address, id, &valid),
+            call_reclaim_with_sig(&mut h, user1.address, id, &valid),
             Some(VmError::DataNonExistent),
         );
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx, user1.address, other_id, &valid),
+            call_reclaim_with_sig(&mut h, user1.address, other_id, &valid),
             Some(VmError::InvalidPointSignature),
         );
         let blocks_other = call_reclaim_with_sig(
-            &mut ctx,
+            &mut h,
             user1.address,
             other_id,
             &sign_reclaim_ed25519(&reclaim_key, RECLAIM_TEST_CHAIN, &other_terms),
         )
         .unwrap();
-        assert_eq!(blocks_other[0].amount, BigInt::from(8));
-        expect_entry_gone(&ctx, other_id);
+        assert_eq!(blocks_other[0].amount, WireInt::from_u64(8));
+        expect_entry_gone(&h, other_id);
 
         let blocks_same =
-            call_reclaim_with_sig(&mut ctx, user1.address, same_terms_id, &valid).unwrap();
-        assert_eq!(blocks_same[0].amount, BigInt::from(7));
-        expect_entry_gone(&ctx, same_terms_id);
+            call_reclaim_with_sig(&mut h, user1.address, same_terms_id, &valid).unwrap();
+        assert_eq!(blocks_same[0].amount, WireInt::from_u64(7));
+        expect_entry_gone(&h, same_terms_id);
 
         // BIP-340 reclaim with signature.
         let (bip_sk, bip_pk) = bip340_keypair(5);
-        let mut ctx_bip = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+        let mut h_bip = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
         let bip_sig = schnorr_sign_raw(
             &bip_sk,
             &definition::get_ptlc_reclaim_message(RECLAIM_TEST_CHAIN, POINT_TYPE_BIP340, &terms),
             &[0u8; 32],
         );
         let bip_entry = create_reclaim_locked_with_terms(
-            &mut ctx_bip,
+            &mut h_bip,
             "reclaim-bip340",
             &terms,
             POINT_TYPE_BIP340,
             &bip_pk,
         );
-        ctx_bip.set_time(RECLAIM_TEST_EXPIRATION);
+        h_bip.set_time(RECLAIM_TEST_EXPIRATION);
 
         let wrong_type_sig = schnorr_sign_raw(
             &bip_sk,
@@ -3078,14 +2731,14 @@ mod tests {
             &[0u8; 32],
         );
         assert_vm_err(
-            call_reclaim_with_sig(&mut ctx_bip, user1.address, bip_entry.id, &wrong_type_sig),
+            call_reclaim_with_sig(&mut h_bip, user1.address, bip_entry.id, &wrong_type_sig),
             Some(VmError::InvalidPointSignature),
         );
         let paid =
-            call_reclaim_with_sig(&mut ctx_bip, user1.address, bip_entry.id, &bip_sig).unwrap();
+            call_reclaim_with_sig(&mut h_bip, user1.address, bip_entry.id, &bip_sig).unwrap();
         assert_eq!(paid.len(), 1);
-        assert_eq!(paid[0].amount, BigInt::from(7));
-        expect_entry_gone(&ctx_bip, bip_entry.id);
+        assert_eq!(paid[0].amount, WireInt::from_u64(7));
+        expect_entry_gone(&h_bip, bip_entry.id);
     }
 
     #[test]
@@ -3095,25 +2748,25 @@ mod tests {
         let reclaim_caller = user_key(4);
 
         // Unlock deletes reclaim lock.
-        let mut ctx = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+        let mut h = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
         let terms = reclaim_test_terms(user1.address, &user1);
         let entry = create_reclaim_locked_with_terms(
-            &mut ctx,
+            &mut h,
             "unlock-deletes-reclaim-lock",
             &terms,
             POINT_TYPE_ED25519,
             &reclaim_key.public,
         );
-        ctx.set_time(RECLAIM_TEST_EXPIRATION - 1);
+        h.set_time(RECLAIM_TEST_EXPIRATION - 1);
         let unlock_sig = user1.sign(&definition::get_ptlc_unlock_message(
             RECLAIM_TEST_CHAIN,
             POINT_TYPE_ED25519,
             entry.id,
             reclaim_caller.address,
         ));
-        let mut u_blk = AccountBlock {
+        let u_blk = AccountBlock {
             address: reclaim_caller.address,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: UnlockPtlcParam {
                 id: entry.id,
                 signature: unlock_sig.to_vec(),
@@ -3125,10 +2778,10 @@ mod tests {
         let paid = UnlockPtlcMethod {
             method_name: UNLOCK_PTLC_METHOD_NAME,
         }
-        .receive_block(&mut ctx, &mut u_blk)
+        .receive_block(&mut h.ctx, &u_blk)
         .unwrap();
         assert_eq!(paid[0].to_address, reclaim_caller.address);
-        expect_entry_gone(&ctx, entry.id);
+        expect_entry_gone(&h, entry.id);
 
         // Unlock without reclaim lock writes exact same patch as deleting PtlcInfo alone.
         let id = Hash::new(b"unlock-no-reclaim-lock");
@@ -3136,14 +2789,14 @@ mod tests {
             id,
             time_locked: user1.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: I512::ONE,
             expiration_time: RECLAIM_TEST_EXPIRATION,
             point_type: POINT_TYPE_ED25519,
             point_lock: user1.public.to_vec(),
             destination: ZERO_ADDRESS,
         };
-        let ctx_u = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
-        info.save(&*ctx_u.storage()).unwrap();
+        let mut h_u = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+        info.save(&mut h_u.ctx.storage_mut()).unwrap();
         let sig = user1.sign(&definition::get_ptlc_unlock_message(
             RECLAIM_TEST_CHAIN,
             POINT_TYPE_ED25519,
@@ -3151,7 +2804,7 @@ mod tests {
             user1.address,
         ));
         unlock_ptlc(
-            &ctx_u,
+            &mut h_u.ctx,
             &AccountBlock {
                 address: user1.address,
                 ..Default::default()
@@ -3161,20 +2814,20 @@ mod tests {
             &sig,
         )
         .unwrap();
-        let after = ctx_u.storage().changes().unwrap();
+        let after = h_u.ctx.changes();
 
-        let reference = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
-        info.save(&*reference.storage()).unwrap();
-        info.delete(&*reference.storage()).unwrap();
-        let expected = reference.storage().changes().unwrap();
+        let mut reference = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+        info.save(&mut reference.ctx.storage_mut()).unwrap();
+        info.delete(&mut reference.ctx.storage_mut()).unwrap();
+        let expected = reference.ctx.changes();
         assert_eq!(after.dump(), expected.dump());
 
         // Plain ReclaimWithSignature on an entry without a reclaim lock returns ErrNoReclaimLock.
-        let mut ctx_no_rl = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_EXPIRATION);
-        info.save(&*ctx_no_rl.storage()).unwrap();
+        let mut h_no_rl = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_EXPIRATION);
+        info.save(&mut h_no_rl.ctx.storage_mut()).unwrap();
         assert_vm_err(
             call_reclaim_with_sig(
-                &mut ctx_no_rl,
+                &mut h_no_rl,
                 user1.address,
                 id,
                 &sign_reclaim_ed25519(&user1, RECLAIM_TEST_CHAIN, &info),
@@ -3205,13 +2858,13 @@ mod tests {
                 Some(VmError::InvalidExpirationTime),
             ),
         ] {
-            let mut ctx = TestPtlcContext::new(RECLAIM_TEST_CHAIN, now);
+            let mut h = new_ptlc_harness(RECLAIM_TEST_CHAIN, now);
             let id = Hash::new(name.as_bytes());
-            let mut send_block = AccountBlock {
+            let send_block = AccountBlock {
                 address: user1.address,
                 hash: id,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from_u64(1),
                 data: CreateWithReclaimLockPtlcParam {
                     expiration_time: expiration,
                     point_type: POINT_TYPE_ED25519,
@@ -3224,14 +2877,14 @@ mod tests {
                 .unwrap(),
                 ..Default::default()
             };
-            let res = method.receive_block(&mut ctx, &mut send_block);
+            let res = method.receive_block(&mut h.ctx, &send_block);
             if want.is_none() {
                 assert!(res.unwrap().is_empty());
-                assert!(definition::get_ptlc_info(&*ctx.storage(), id).is_ok());
-                assert!(definition::get_ptlc_reclaim_lock(&*ctx.storage(), id).is_ok());
+                assert!(definition::get_ptlc_info(&h.ctx.storage(), id).is_ok());
+                assert!(definition::get_ptlc_reclaim_lock(&h.ctx.storage(), id).is_ok());
             } else {
                 assert_vm_err(res, want);
-                expect_entry_gone(&ctx, id);
+                expect_entry_gone(&h, id);
             }
         }
     }
@@ -3246,17 +2899,16 @@ mod tests {
             for now in [RECLAIM_TEST_EXPIRATION - 1, RECLAIM_TEST_EXPIRATION] {
                 for reclaim_first in [true, false] {
                     let name = format!("proxy={is_proxy},now={now},reclaim_first={reclaim_first}");
-                    let mut ctx =
-                        TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+                    let mut h = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
                     let terms = reclaim_test_terms(user1.address, &user1);
                     let entry = create_reclaim_locked_with_terms(
-                        &mut ctx,
+                        &mut h,
                         &name,
                         &terms,
                         POINT_TYPE_ED25519,
                         &reclaim_key.public,
                     );
-                    ctx.set_time(now);
+                    h.set_time(now);
 
                     let reclaim_sig =
                         sign_reclaim_ed25519(&reclaim_key, RECLAIM_TEST_CHAIN, &entry);
@@ -3267,14 +2919,14 @@ mod tests {
                         reclaim_caller.address,
                     ));
 
-                    let do_reclaim = |ctx: &mut TestPtlcContext| {
-                        call_reclaim_with_sig(ctx, user1.address, entry.id, &reclaim_sig)
+                    let do_reclaim = |h: &mut GroupBTestHarness| {
+                        call_reclaim_with_sig(h, user1.address, entry.id, &reclaim_sig)
                     };
-                    let do_claim = |ctx: &mut TestPtlcContext| {
+                    let do_claim = |h: &mut GroupBTestHarness| {
                         if is_proxy {
-                            let mut blk = AccountBlock {
+                            let blk = AccountBlock {
                                 address: user1.address,
-                                amount: BigInt::ZERO,
+                                amount: WireInt::ZERO,
                                 data: ProxyUnlockPtlcParam {
                                     id: entry.id,
                                     destination: reclaim_caller.address,
@@ -3287,11 +2939,11 @@ mod tests {
                             ProxyUnlockPtlcMethod {
                                 method_name: PROXY_UNLOCK_PTLC_METHOD_NAME,
                             }
-                            .receive_block(ctx, &mut blk)
+                            .receive_block(&mut h.ctx, &blk)
                         } else {
-                            let mut blk = AccountBlock {
+                            let blk = AccountBlock {
                                 address: reclaim_caller.address,
-                                amount: BigInt::ZERO,
+                                amount: WireInt::ZERO,
                                 data: UnlockPtlcParam {
                                     id: entry.id,
                                     signature: unlock_sig.to_vec(),
@@ -3303,28 +2955,28 @@ mod tests {
                             UnlockPtlcMethod {
                                 method_name: UNLOCK_PTLC_METHOD_NAME,
                             }
-                            .receive_block(ctx, &mut blk)
+                            .receive_block(&mut h.ctx, &blk)
                         }
                     };
 
                     let mut paid = Vec::new();
                     let results = if reclaim_first {
-                        [do_reclaim(&mut ctx), do_claim(&mut ctx)]
+                        [do_reclaim(&mut h), do_claim(&mut h)]
                     } else {
-                        [do_claim(&mut ctx), do_reclaim(&mut ctx)]
+                        [do_claim(&mut h), do_reclaim(&mut h)]
                     };
                     for blocks in results.into_iter().flatten() {
                         paid.extend(blocks);
                     }
 
                     assert_eq!(paid.len(), 1);
-                    assert_eq!(paid[0].amount, BigInt::from(7));
+                    assert_eq!(paid[0].amount, WireInt::from_u64(7));
                     if now < RECLAIM_TEST_EXPIRATION {
                         assert_eq!(paid[0].to_address, reclaim_caller.address);
                     } else {
                         assert_eq!(paid[0].to_address, user1.address);
                     }
-                    expect_entry_gone(&ctx, entry.id);
+                    expect_entry_gone(&h, entry.id);
                 }
             }
         }
@@ -3355,20 +3007,20 @@ mod tests {
         ];
 
         for (point_type, public, sign) in cases {
-            let mut ctx = TestPtlcContext::new(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
+            let mut h = new_ptlc_harness(RECLAIM_TEST_CHAIN, RECLAIM_TEST_CREATE_TIME);
             let mut terms = reclaim_test_terms(user1.address, &user1);
             terms.point_type = point_type;
             terms.point_lock = public.clone();
 
             let entry = create_reclaim_locked_with_terms(
-                &mut ctx,
+                &mut h,
                 &format!("same-key-{point_type}"),
                 &terms,
                 point_type,
                 &public,
             );
             let claimed = create_reclaim_locked_with_terms(
-                &mut ctx,
+                &mut h,
                 &format!("same-key-claimed-{point_type}"),
                 &terms,
                 point_type,
@@ -3380,11 +3032,11 @@ mod tests {
                 &entry,
             ));
 
-            ctx.set_time(RECLAIM_TEST_EXPIRATION - 1);
+            h.set_time(RECLAIM_TEST_EXPIRATION - 1);
             // Reclaim signature rejected as unlock and proxy unlock witness.
-            let mut u_blk = AccountBlock {
+            let u_blk = AccountBlock {
                 address: reclaim_caller.address,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 data: UnlockPtlcParam {
                     id: entry.id,
                     signature: reclaim_sig.clone(),
@@ -3397,12 +3049,12 @@ mod tests {
                 UnlockPtlcMethod {
                     method_name: UNLOCK_PTLC_METHOD_NAME,
                 }
-                .receive_block(&mut ctx, &mut u_blk),
+                .receive_block(&mut h.ctx, &u_blk),
                 Some(VmError::InvalidPointSignature),
             );
-            let mut p_blk = AccountBlock {
+            let p_blk = AccountBlock {
                 address: user1.address,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 data: ProxyUnlockPtlcParam {
                     id: entry.id,
                     destination: reclaim_caller.address,
@@ -3416,7 +3068,7 @@ mod tests {
                 ProxyUnlockPtlcMethod {
                     method_name: PROXY_UNLOCK_PTLC_METHOD_NAME,
                 }
-                .receive_block(&mut ctx, &mut p_blk),
+                .receive_block(&mut h.ctx, &p_blk),
                 Some(VmError::InvalidPointSignature),
             );
 
@@ -3427,9 +3079,9 @@ mod tests {
                 claimed.id,
                 reclaim_caller.address,
             ));
-            let mut claim_blk = AccountBlock {
+            let claim_blk = AccountBlock {
                 address: reclaim_caller.address,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 data: UnlockPtlcParam {
                     id: claimed.id,
                     signature: unlock_sig,
@@ -3441,14 +3093,14 @@ mod tests {
             let paid = UnlockPtlcMethod {
                 method_name: UNLOCK_PTLC_METHOD_NAME,
             }
-            .receive_block(&mut ctx, &mut claim_blk)
+            .receive_block(&mut h.ctx, &claim_blk)
             .unwrap();
             assert_eq!(paid.len(), 1);
             assert_eq!(paid[0].to_address, reclaim_caller.address);
-            assert_eq!(paid[0].amount, BigInt::from(7));
+            assert_eq!(paid[0].amount, WireInt::from_u64(7));
 
             // At expiration: unlock signatures rejected as reclaim signatures; reclaim_sig succeeds.
-            ctx.set_time(RECLAIM_TEST_EXPIRATION);
+            h.set_time(RECLAIM_TEST_EXPIRATION);
             for dest in [user1.address, reclaim_caller.address] {
                 let u_sig = sign(&definition::get_ptlc_unlock_message(
                     RECLAIM_TEST_CHAIN,
@@ -3457,16 +3109,16 @@ mod tests {
                     dest,
                 ));
                 assert_vm_err(
-                    call_reclaim_with_sig(&mut ctx, user1.address, entry.id, &u_sig),
+                    call_reclaim_with_sig(&mut h, user1.address, entry.id, &u_sig),
                     Some(VmError::InvalidPointSignature),
                 );
             }
             let reclaimed =
-                call_reclaim_with_sig(&mut ctx, user1.address, entry.id, &reclaim_sig).unwrap();
+                call_reclaim_with_sig(&mut h, user1.address, entry.id, &reclaim_sig).unwrap();
             assert_eq!(reclaimed.len(), 1);
             assert_eq!(reclaimed[0].to_address, user1.address);
-            assert_eq!(reclaimed[0].amount, BigInt::from(7));
-            expect_entry_gone(&ctx, entry.id);
+            assert_eq!(reclaimed[0].amount, WireInt::from_u64(7));
+            expect_entry_gone(&h, entry.id);
         }
     }
 }

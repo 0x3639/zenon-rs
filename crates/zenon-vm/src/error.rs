@@ -1,23 +1,254 @@
-//! Unified VM, embedded contract, auto-receive mismatch, and supervisor error types.
+//! Unified 3-way VM execution error ([`ExecError`]), auto-receive mismatch diagnostics,
+//! and outer [`VmExecError`] types (`docs/DEAL_WITH_ERR_LEDGER.md` §2.1, B1 + C2).
 //!
 //! Re-exports [`VmError`] (all 70+ protocol sentinel errors from `zenon_abi::constants`)
-//! alongside [`VmExecError`], [`AutoReceiveMismatchError`], and
-//! [`AutoReceiveFailedGenerationMismatchError`].
+//! alongside [`ExecError`], [`ExecResult`], [`VmExecError`], [`VmResult`],
+//! [`AutoReceiveMismatchError`], and [`AutoReceiveFailedGenerationMismatchError`].
 
 use std::fmt;
+use std::io;
 
 use zenon_abi::abi::AbiError;
 use zenon_abi::definition::DefinitionError;
 use zenon_chain::ChainError;
-use zenon_common::db::DbError;
+use zenon_common::define_error;
+use zenon_common::storage::KvError;
 use zenon_common::types::{Hash, TypeError};
 use zenon_consensus::ConsensusError;
 use zenon_nom::NomError;
-use zenon_wallet::WalletError;
+use zenon_store::StoreError;
 
 pub use zenon_abi::constants::VmError;
 
 use crate::verifier::VerifierError;
+
+define_error! {
+    /// Exact 3-way VM execution error preserving Go `Supervisor` `recover()` and
+    /// `sidechain_rejection.go:128` consensus parity (`docs/DEAL_WITH_ERR_LEDGER.md` §2.1).
+    ///
+    /// **Strict dispatch invariant:**
+    /// 1. [`ExecError::Revert`] — deterministic contract/validation rejection -> rolls back
+    ///    `FlatOverlay` to `saved_cp` and emits status-2 `ContractReceive` / refund.
+    /// 2. [`ExecError::VmRunPanic`] — deterministic VM abort (ABI/proto/RLP/key decode error,
+    ///    `NotFound`/`Closed` on mandatory state, `SubBalance` underflow, unexpected numeric
+    ///    overflow, `ChainTicker` overflow, or defense-in-depth panic caught at the 7 `Supervisor`
+    ///    boundaries) -> discards the whole `FlatOverlay`, produces NO block, and is excluded from
+    ///    `rejected_candidates` & peer quarantine.
+    /// 3. [`ExecError::FatalStore`] — **ONLY** [`StoreError::Io`] or [`StoreError::Corrupt`]
+    ///    (never peer-triggerable; aborts batch immediately). Intentionally has no `From<StoreError>`
+    ///    impl so callers must classify via [`ExecError::from_dwe_store`] / [`ExecError::from_dwe_kv`].
+    #[derive(Debug)]
+    pub enum ExecError {
+        /// Expected deterministic contract/validation rejection (status = 2 / refund).
+        #[from]
+        Revert(err: VmError) => "{err}",
+        /// Non-sentinel deterministic contract revert matching Go's `errors.New(...)` /
+        /// `fmt.Errorf(...)` return paths (status = 2 / refund, never `VmRunPanic`).
+        RevertMsg(msg: String) => "{msg}",
+        /// Deterministic VM execution abort (whole overlay discarded; excluded from quarantine).
+        VmRunPanic(msg: String) => "vm run panic: {msg}",
+        /// Local storage I/O error, CRC-32C mismatch, or corrupt B+Tree page (`Io | Corrupt` ONLY).
+        #[source]
+        FatalStore(err: StoreError) => "{err}",
+    }
+}
+
+/// Convenience result alias for embedded contracts, VM contexts, and inner VM helpers.
+pub type ExecResult<T> = Result<T, ExecError>;
+
+impl ExecError {
+    /// Constructs a deterministic contract rejection (`ExecError::Revert`).
+    #[inline]
+    #[must_use]
+    pub const fn revert(err: VmError) -> Self {
+        Self::Revert(err)
+    }
+
+    /// Constructs a non-sentinel deterministic contract revert (`ExecError::RevertMsg`,
+    /// status = 2 / refund).
+    #[inline]
+    #[must_use]
+    pub fn revert_msg(msg: impl Into<String>) -> Self {
+        Self::RevertMsg(msg.into())
+    }
+
+    /// Constructs a deterministic VM execution abort (`ExecError::VmRunPanic`).
+    #[inline]
+    #[must_use]
+    pub fn vm_panic(msg: impl Into<String>) -> Self {
+        Self::VmRunPanic(msg.into())
+    }
+
+    /// Classifies a [`StoreError`] from a former `DealWithErr` site:
+    /// - `StoreError::Io | StoreError::Corrupt` -> [`ExecError::FatalStore`]
+    /// - All other variants (`NotFound`, `Closed`, `StaleSnapshot`, `InvalidArgument`, etc.) ->
+    ///   [`ExecError::VmRunPanic`]
+    #[inline]
+    #[must_use]
+    pub fn from_dwe_store(err: StoreError) -> Self {
+        if err.is_fatal_io_or_corrupt() {
+            Self::FatalStore(err)
+        } else {
+            Self::VmRunPanic(err.to_string())
+        }
+    }
+
+    /// Classifies a [`KvError`] from a former `DealWithErr` site:
+    /// - `KvError::Io | KvError::Corrupt` -> [`ExecError::FatalStore`]
+    /// - All other variants (`NotFound`, `Closed`, `Other`) -> [`ExecError::VmRunPanic`]
+    #[inline]
+    #[must_use]
+    pub fn from_dwe_kv(err: KvError) -> Self {
+        match err {
+            KvError::Io(msg) => Self::FatalStore(StoreError::Io(io::Error::other(msg))),
+            KvError::Corrupt(msg) => Self::FatalStore(StoreError::Corrupt(msg)),
+            other => Self::VmRunPanic(other.to_string()),
+        }
+    }
+
+    /// Classifies a [`DefinitionError`] from a former `DealWithErr` site (where Go panicked on
+    /// ANY non-nil error):
+    /// - `DefinitionError::Kv(Io | Corrupt)` -> [`ExecError::FatalStore`]
+    /// - All other variants (`Vm`, `Abi`, `Type`, `Kv(NotFound|Closed|Other)`, `InvalidKey`, etc.)
+    ///   -> [`ExecError::VmRunPanic`]
+    #[inline]
+    #[must_use]
+    pub fn from_dwe_def(err: DefinitionError) -> Self {
+        match err {
+            DefinitionError::Kv(kv) => Self::from_dwe_kv(kv),
+            other => Self::VmRunPanic(other.to_string()),
+        }
+    }
+
+    /// Classifies a [`DefinitionError`] from a revertible contract lookup site (where Go returned
+    /// `if err != nil { return err }` rather than `DealWithErr`):
+    /// - `DefinitionError::Vm(vm_err)` (e.g., `VmError::DataNonExistent`) -> [`ExecError::Revert`]
+    /// - `DefinitionError::Kv(Io | Corrupt)` -> [`ExecError::FatalStore`]
+    /// - All other variants (ABI/key/type decode or non-fatal KV) -> [`ExecError::VmRunPanic`]
+    #[inline]
+    #[must_use]
+    pub fn from_revert_def(err: DefinitionError) -> Self {
+        match err {
+            DefinitionError::Vm(vm_err) => Self::Revert(vm_err),
+            DefinitionError::Kv(kv) => Self::from_dwe_kv(kv),
+            other => Self::VmRunPanic(other.to_string()),
+        }
+    }
+
+    /// Classifies a [`ChainError`] from a former `DealWithErr` site, preserving `FatalStore` ONLY
+    /// when the underlying cause is a fatal storage I/O or corruption error.
+    #[must_use]
+    pub fn from_dwe_chain(err: ChainError) -> Self {
+        match err {
+            ChainError::Store(s) => Self::from_dwe_store(s),
+            ChainError::Kv(kv) => Self::from_dwe_kv(kv),
+            ChainError::Definition(def) => Self::from_dwe_def(def),
+            ChainError::Shared(ref inner) => {
+                if let Some(fatal) = clone_fatal_store_from_chain(inner) {
+                    Self::FatalStore(fatal)
+                } else {
+                    Self::VmRunPanic(err.to_string())
+                }
+            }
+            other => Self::VmRunPanic(other.to_string()),
+        }
+    }
+
+    /// Classifies a [`ConsensusError`] from a former `DealWithErr` site.
+    #[must_use]
+    pub fn from_dwe_consensus(err: ConsensusError) -> Self {
+        match err {
+            ConsensusError::Store(s) => Self::from_dwe_store(s),
+            ConsensusError::Kv(kv) => Self::from_dwe_kv(kv),
+            ConsensusError::Chain(c) => Self::from_dwe_chain(c),
+            other => Self::VmRunPanic(other.to_string()),
+        }
+    }
+
+    /// Classifies a pure ABI pack/unpack error from a former `DealWithErr` site (always
+    /// [`ExecError::VmRunPanic`], never [`ExecError::FatalStore`]).
+    #[inline]
+    #[must_use]
+    pub fn from_dwe_abi(err: AbiError) -> Self {
+        Self::VmRunPanic(err.to_string())
+    }
+
+    /// Returns `true` if this error matches the protocol sentinel `target`:
+    /// - `ExecError::Revert(e)` matches `*e == target`
+    /// - `ExecError::VmRunPanic(_)` matches `target == VmError::VmRunPanic`
+    /// - `ExecError::FatalStore(_)` never matches a protocol sentinel
+    #[inline]
+    #[must_use]
+    pub fn is_vm_error(&self, target: VmError) -> bool {
+        match self {
+            Self::Revert(e) => *e == target,
+            Self::RevertMsg(_) => false,
+            Self::VmRunPanic(_) => target == VmError::VmRunPanic,
+            Self::FatalStore(_) => false,
+        }
+    }
+
+    /// Returns `true` if this error is a deterministic contract revert
+    /// (`ExecError::Revert` or `ExecError::RevertMsg`).
+    #[inline]
+    #[must_use]
+    pub const fn is_revert(&self) -> bool {
+        matches!(self, Self::Revert(_) | Self::RevertMsg(_))
+    }
+
+    /// Returns `true` if this error is a deterministic VM abort (`ExecError::VmRunPanic`).
+    #[inline]
+    #[must_use]
+    pub const fn is_vm_run_panic(&self) -> bool {
+        matches!(self, Self::VmRunPanic(_))
+    }
+
+    /// Returns `true` if this error is a fatal local storage failure (`ExecError::FatalStore`).
+    #[inline]
+    #[must_use]
+    pub const fn is_fatal_store(&self) -> bool {
+        matches!(self, Self::FatalStore(_))
+    }
+
+    /// Returns the underlying [`VmError`] if this is [`ExecError::Revert`].
+    #[inline]
+    #[must_use]
+    pub const fn as_vm_error(&self) -> Option<VmError> {
+        match self {
+            Self::Revert(e) => Some(*e),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying [`StoreError`] if this is [`ExecError::FatalStore`].
+    #[inline]
+    #[must_use]
+    pub const fn as_fatal_store(&self) -> Option<&StoreError> {
+        match self {
+            Self::FatalStore(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn clone_fatal_store_from_chain(err: &ChainError) -> Option<StoreError> {
+    match err {
+        ChainError::Store(StoreError::Io(io_err)) => {
+            Some(StoreError::Io(io::Error::other(io_err.to_string())))
+        }
+        ChainError::Store(StoreError::Corrupt(msg)) => Some(StoreError::Corrupt(msg.clone())),
+        ChainError::Kv(KvError::Io(msg)) => Some(StoreError::Io(io::Error::other(msg.clone()))),
+        ChainError::Kv(KvError::Corrupt(msg)) => Some(StoreError::Corrupt(msg.clone())),
+        ChainError::Definition(DefinitionError::Kv(KvError::Io(msg))) => {
+            Some(StoreError::Io(io::Error::other(msg.clone())))
+        }
+        ChainError::Definition(DefinitionError::Kv(KvError::Corrupt(msg))) => {
+            Some(StoreError::Corrupt(msg.clone()))
+        }
+        ChainError::Shared(inner) => clone_fatal_store_from_chain(inner),
+        _ => None,
+    }
+}
 
 /// Reports that an externally supplied `ContractReceive` block disagreed with a deterministic
 /// local embedded execution (`execution_err == None`) (`vm.AutoReceiveMismatchError`).
@@ -89,93 +320,177 @@ impl fmt::Display for AutoReceiveFailedGenerationMismatchError {
     }
 }
 
-impl std::error::Error for AutoReceiveFailedGenerationMismatchError {}
+impl std::error::Error for AutoReceiveFailedGenerationMismatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.execution_err)
+    }
+}
 
-/// Error type returned by [`crate::Vm`], [`crate::Supervisor`], [`crate::embedded::EmbeddedMethod`],
-/// and plasma/embedded helpers.
-#[derive(Debug, thiserror::Error)]
+/// Outer error type returned by [`crate::Vm`], [`crate::Supervisor`], and plasma helpers,
+/// combining [`ExecError`] (3-way execution outcomes) with [`VerifierError`] and auto-receive
+/// mismatch diagnostics.
+#[derive(Debug)]
 pub enum VmExecError {
-    #[error(transparent)]
-    Vm(#[from] VmError),
-
-    #[error(transparent)]
-    Verifier(#[from] VerifierError),
-
-    #[error(transparent)]
+    Exec(ExecError),
+    Verifier(VerifierError),
     AutoReceiveMismatch(Box<AutoReceiveMismatchError>),
-
-    #[error(transparent)]
     AutoReceiveFailedGenerationMismatch(Box<AutoReceiveFailedGenerationMismatchError>),
-
-    #[error(transparent)]
-    Chain(#[from] ChainError),
-
-    #[error(transparent)]
-    Consensus(#[from] ConsensusError),
-
-    #[error(transparent)]
-    Db(#[from] DbError),
-
-    #[error(transparent)]
-    Abi(#[from] AbiError),
-
-    #[error(transparent)]
-    Definition(DefinitionError),
-
-    #[error(transparent)]
-    Nom(#[from] NomError),
-
-    #[error(transparent)]
-    Wallet(#[from] WalletError),
-
-    #[error(transparent)]
-    Type(#[from] TypeError),
-
-    #[error("{0}")]
+    Chain(ChainError),
+    Consensus(ConsensusError),
+    Nom(NomError),
+    Type(TypeError),
     Other(String),
 }
 
+impl fmt::Display for VmExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exec(e) => fmt::Display::fmt(e, f),
+            Self::Verifier(e) => fmt::Display::fmt(e, f),
+            Self::AutoReceiveMismatch(e) => fmt::Display::fmt(e, f),
+            Self::AutoReceiveFailedGenerationMismatch(e) => fmt::Display::fmt(e, f),
+            Self::Chain(e) => fmt::Display::fmt(e, f),
+            Self::Consensus(e) => fmt::Display::fmt(e, f),
+            Self::Nom(e) => fmt::Display::fmt(e, f),
+            Self::Type(e) => fmt::Display::fmt(e, f),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for VmExecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Exec(e) => Some(e),
+            Self::Verifier(e) => Some(e),
+            Self::AutoReceiveMismatch(e) => Some(&**e),
+            Self::AutoReceiveFailedGenerationMismatch(e) => Some(&**e),
+            Self::Chain(e) => Some(e),
+            Self::Consensus(e) => Some(e),
+            Self::Nom(e) => Some(e),
+            Self::Type(e) => Some(e),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<ExecError> for VmExecError {
+    #[inline]
+    fn from(err: ExecError) -> Self {
+        Self::Exec(err)
+    }
+}
+
+impl From<VmError> for VmExecError {
+    #[inline]
+    fn from(err: VmError) -> Self {
+        Self::Exec(ExecError::Revert(err))
+    }
+}
+
+impl From<VerifierError> for VmExecError {
+    #[inline]
+    fn from(err: VerifierError) -> Self {
+        Self::Verifier(err)
+    }
+}
+
 impl From<AutoReceiveMismatchError> for VmExecError {
+    #[inline]
     fn from(err: AutoReceiveMismatchError) -> Self {
         Self::AutoReceiveMismatch(Box::new(err))
     }
 }
 
 impl From<AutoReceiveFailedGenerationMismatchError> for VmExecError {
+    #[inline]
     fn from(err: AutoReceiveFailedGenerationMismatchError) -> Self {
         Self::AutoReceiveFailedGenerationMismatch(Box::new(err))
     }
 }
 
-impl From<DefinitionError> for VmExecError {
-    fn from(err: DefinitionError) -> Self {
-        match err {
-            DefinitionError::Vm(vm_err) => Self::Vm(vm_err),
-            other => Self::Definition(other),
-        }
+impl From<ChainError> for VmExecError {
+    #[inline]
+    fn from(err: ChainError) -> Self {
+        Self::Chain(err)
+    }
+}
+
+impl From<ConsensusError> for VmExecError {
+    #[inline]
+    fn from(err: ConsensusError) -> Self {
+        Self::Consensus(err)
+    }
+}
+
+impl From<NomError> for VmExecError {
+    #[inline]
+    fn from(err: NomError) -> Self {
+        Self::Nom(err)
+    }
+}
+
+impl From<TypeError> for VmExecError {
+    #[inline]
+    fn from(err: TypeError) -> Self {
+        Self::Type(err)
     }
 }
 
 impl VmExecError {
+    /// Constructs a [`VmExecError`] wrapping [`ExecError::VmRunPanic`].
+    #[inline]
+    #[must_use]
+    pub fn vm_panic(msg: impl Into<String>) -> Self {
+        Self::Exec(ExecError::vm_panic(msg))
+    }
+
     /// Returns `true` if this error is (or unwraps to) the protocol sentinel `target`.
     ///
     /// Matches Go's `errors.Is(err, constants.Err...)`:
+    /// - `Exec(Revert(e))` matches `*e == target`.
+    /// - `Exec(VmRunPanic(_))` matches `target == VmError::VmRunPanic`.
     /// - `AutoReceiveMismatch` unwraps to its `cause` (`AutoReceiveChangesHashMismatch` or
     ///   `AutoReceiveHashMismatch`).
     /// - `AutoReceiveFailedGenerationMismatch` intentionally returns `false` for all protocol
     ///   sentinels (issue #239).
     #[inline]
+    #[must_use]
     pub fn is_vm_error(&self, target: VmError) -> bool {
         match self {
-            Self::Vm(e) => *e == target,
+            Self::Exec(e) => e.is_vm_error(target),
             Self::AutoReceiveMismatch(m) => m.cause == target,
-            Self::Definition(DefinitionError::Vm(e)) => *e == target,
             _ => false,
         }
     }
 
+    /// Returns `true` if this error is a deterministic contract revert.
+    #[inline]
+    #[must_use]
+    pub const fn is_revert(&self) -> bool {
+        matches!(
+            self,
+            Self::Exec(ExecError::Revert(_) | ExecError::RevertMsg(_))
+        )
+    }
+
+    /// Returns `true` if this error is a deterministic VM run panic.
+    #[inline]
+    #[must_use]
+    pub const fn is_vm_run_panic(&self) -> bool {
+        matches!(self, Self::Exec(ExecError::VmRunPanic(_)))
+    }
+
+    /// Returns `true` if this error is a fatal local storage failure (`Io | Corrupt`).
+    #[inline]
+    #[must_use]
+    pub const fn is_fatal_store(&self) -> bool {
+        matches!(self, Self::Exec(ExecError::FatalStore(_)))
+    }
+
     /// Returns `true` if this error is a verifier validation verdict (`verifier.IsValidationError`).
     #[inline]
+    #[must_use]
     pub fn is_validation_error(&self) -> bool {
         match self {
             Self::Verifier(v) => v.is_validation_error(),
@@ -185,6 +500,7 @@ impl VmExecError {
 
     /// Returns `true` if this error wraps `ErrVerifierInternal`.
     #[inline]
+    #[must_use]
     pub fn is_verifier_internal(&self) -> bool {
         match self {
             Self::Verifier(v) => v.is_internal(),
@@ -192,9 +508,20 @@ impl VmExecError {
         }
     }
 
+    /// Returns the underlying [`ExecError`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn as_exec_error(&self) -> Option<&ExecError> {
+        match self {
+            Self::Exec(e) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Returns the underlying [`VerifierError`], if any.
     #[inline]
-    pub fn as_verifier_error(&self) -> Option<&VerifierError> {
+    #[must_use]
+    pub const fn as_verifier_error(&self) -> Option<&VerifierError> {
         match self {
             Self::Verifier(v) => Some(v),
             _ => None,
@@ -203,6 +530,7 @@ impl VmExecError {
 
     /// Returns the underlying [`AutoReceiveMismatchError`], if any.
     #[inline]
+    #[must_use]
     pub fn as_auto_receive_mismatch(&self) -> Option<&AutoReceiveMismatchError> {
         match self {
             Self::AutoReceiveMismatch(m) => Some(m),
@@ -212,6 +540,7 @@ impl VmExecError {
 
     /// Returns the underlying [`AutoReceiveFailedGenerationMismatchError`], if any.
     #[inline]
+    #[must_use]
     pub fn as_auto_receive_failed_generation_mismatch(
         &self,
     ) -> Option<&AutoReceiveFailedGenerationMismatchError> {
@@ -222,5 +551,145 @@ impl VmExecError {
     }
 }
 
-/// Convenience result alias for VM, embedded contract, and supervisor operations.
+/// Convenience result alias for outer VM, plasma, and supervisor operations.
 pub type VmResult<T> = Result<T, VmExecError>;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn exec_error_three_way_classification_contract() {
+        // 1a. Revert (protocol sentinel)
+        let rev: ExecError = VmError::InsufficientBalance.into();
+        assert!(rev.is_revert());
+        assert!(!rev.is_vm_run_panic());
+        assert!(!rev.is_fatal_store());
+        assert!(rev.is_vm_error(VmError::InsufficientBalance));
+        assert!(!rev.is_vm_error(VmError::VmRunPanic));
+        assert_eq!(rev.as_vm_error(), Some(VmError::InsufficientBalance));
+        assert!(rev.source().is_some());
+
+        // 1b. RevertMsg (Go non-sentinel revert string -> status-2, never VmRunPanic)
+        let rev_msg = ExecError::revert_msg("network type not supported");
+        assert!(rev_msg.is_revert());
+        assert!(!rev_msg.is_vm_run_panic());
+        assert!(!rev_msg.is_fatal_store());
+        assert!(!rev_msg.is_vm_error(VmError::VmRunPanic));
+        assert_eq!(rev_msg.as_vm_error(), None);
+        assert_eq!(rev_msg.to_string(), "network type not supported");
+
+        // 2. VmRunPanic
+        let panic_err = ExecError::vm_panic("negative balance after sub");
+        assert!(panic_err.is_vm_run_panic());
+        assert!(!panic_err.is_revert());
+        assert!(!panic_err.is_fatal_store());
+        assert!(panic_err.is_vm_error(VmError::VmRunPanic));
+        assert!(!panic_err.is_vm_error(VmError::InsufficientBalance));
+        assert!(panic_err.to_string().contains("negative balance after sub"));
+
+        // 3. FatalStore ONLY from StoreError::Io | Corrupt or KvError::Io | Corrupt
+        let fatal_io = ExecError::from_dwe_store(StoreError::Io(io::Error::other("disk fail")));
+        assert!(fatal_io.is_fatal_store());
+        assert!(!fatal_io.is_vm_error(VmError::VmRunPanic));
+        assert!(fatal_io.source().is_some());
+
+        let fatal_corrupt = ExecError::from_dwe_store(StoreError::Corrupt("bad crc".into()));
+        assert!(fatal_corrupt.is_fatal_store());
+
+        for non_fatal_store in [
+            StoreError::NotFound,
+            StoreError::Closed,
+            StoreError::StaleSnapshot,
+            StoreError::InvalidArgument("bad".into()),
+            StoreError::Finalized {
+                requested: 1,
+                finalized: 5,
+            },
+            StoreError::UnknownActiveSpork(Hash::ZERO),
+        ] {
+            let e = ExecError::from_dwe_store(non_fatal_store);
+            assert!(
+                e.is_vm_run_panic(),
+                "non-fatal StoreError must map to VmRunPanic, got {e:?}"
+            );
+        }
+
+        // KvError split
+        assert!(ExecError::from_dwe_kv(KvError::Io("eio".into())).is_fatal_store());
+        assert!(ExecError::from_dwe_kv(KvError::Corrupt("crc".into())).is_fatal_store());
+        assert!(ExecError::from_dwe_kv(KvError::NotFound).is_vm_run_panic());
+        assert!(ExecError::from_dwe_kv(KvError::Closed).is_vm_run_panic());
+        assert!(ExecError::from_dwe_kv(KvError::Other("misc".into())).is_vm_run_panic());
+
+        // DefinitionError: from_dwe_def vs from_revert_def
+        assert!(
+            ExecError::from_dwe_def(DefinitionError::Vm(VmError::DataNonExistent))
+                .is_vm_run_panic()
+        );
+        assert!(
+            ExecError::from_revert_def(DefinitionError::Vm(VmError::DataNonExistent))
+                .is_vm_error(VmError::DataNonExistent)
+        );
+        assert!(
+            ExecError::from_dwe_def(DefinitionError::Kv(KvError::Corrupt("bad".into())))
+                .is_fatal_store()
+        );
+        assert!(
+            ExecError::from_revert_def(DefinitionError::Kv(KvError::Io("eio".into())))
+                .is_fatal_store()
+        );
+        assert!(
+            ExecError::from_revert_def(DefinitionError::InvalidKey("bad".into())).is_vm_run_panic()
+        );
+
+        // ChainError (including Shared) & ConsensusError split
+        let shared_fatal =
+            ChainError::Shared(Arc::new(ChainError::Kv(KvError::Corrupt("corrupt".into()))));
+        assert!(ExecError::from_dwe_chain(shared_fatal).is_fatal_store());
+        let shared_non_fatal = ChainError::Shared(Arc::new(ChainError::Other("missing".into())));
+        assert!(ExecError::from_dwe_chain(shared_non_fatal).is_vm_run_panic());
+
+        assert!(
+            ExecError::from_dwe_consensus(ConsensusError::ElectionTickOverflow(99))
+                .is_vm_run_panic()
+        );
+        assert!(
+            ExecError::from_dwe_consensus(ConsensusError::Kv(KvError::Io("eio".into())))
+                .is_fatal_store()
+        );
+    }
+
+    #[test]
+    fn auto_receive_mismatch_and_failed_generation_parity() {
+        let mismatch: VmExecError = AutoReceiveMismatchError {
+            cause: VmError::AutoReceiveChangesHashMismatch,
+            expected_changes_hash: Hash::new(b"a"),
+            expected_hash: Hash::new(b"b"),
+            got_changes_hash: Hash::new(b"c"),
+            got_hash: Hash::new(b"d"),
+        }
+        .into();
+        assert!(mismatch.is_vm_error(VmError::AutoReceiveChangesHashMismatch));
+        assert!(!mismatch.is_vm_error(VmError::AutoReceiveHashMismatch));
+
+        // Issue #239: AutoReceiveFailedGenerationMismatch MUST NOT match AutoReceive* sentinels.
+        let failed_gen: VmExecError = AutoReceiveFailedGenerationMismatchError {
+            changes_hash_mismatch: true,
+            expected_changes_hash: Hash::new(b"a"),
+            expected_hash: Hash::new(b"b"),
+            got_changes_hash: Hash::new(b"c"),
+            got_hash: Hash::new(b"d"),
+            execution_err: Box::new(VmExecError::from(VmError::ForbiddenParam)),
+        }
+        .into();
+        assert!(!failed_gen.is_vm_error(VmError::AutoReceiveChangesHashMismatch));
+        assert!(!failed_gen.is_vm_error(VmError::AutoReceiveHashMismatch));
+        assert!(failed_gen
+            .as_auto_receive_failed_generation_mismatch()
+            .is_some());
+    }
+}

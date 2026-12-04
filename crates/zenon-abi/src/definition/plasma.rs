@@ -54,7 +54,7 @@ pub const DEFAULT_MAX_PRICE_CHANGE_PCT: u8 = DEFAULT_MAX_PRICE_CHANGE_PERCENT;
 pub const DEFAULT_PRICE_CHANGE_DENOM: u8 = DEFAULT_PRICE_CHANGE_DENOMINATOR;
 
 pub static ABI_PLASMA: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_PLASMA));
+    LazyLock::new(|| AbiContract::from_json(JSON_PLASMA).expect("valid static embedded ABI JSON"));
 
 pub const FUSION_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const FUSED_AMOUNT_KEY_PREFIX: [u8; 1] = [2];
