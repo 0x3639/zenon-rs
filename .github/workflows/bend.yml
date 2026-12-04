@@ -1,9 +1,9 @@
 name: Bend laws
 
-# Checks all six formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
-# escrow, plasma, rewards, arith_abi, storage_overlay — 202 laws, 129 witnessed
-# mutants, layer-local Rust trace parity tests, 21 Rust fault hooks, and exhaustive
-# trace equivalence; see docs/BEND_LAWS.md).
+# Checks all seven formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
+# escrow, plasma, rewards, arith_abi, storage_overlay, pool_recency — 223 laws,
+# 152 witnessed mutants, layer-local Rust trace parity & law property tests, 21
+# Rust fault hooks, and exhaustive trace equivalence; see docs/BEND_LAWS.md).
 #
 # Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
 # `develop` or `dev` intentionally do NOT trigger this workflow.
@@ -47,7 +47,7 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full test/bend/run.sh (always enforced on main/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** mirror PHASE_CRATES from test.yml.
-  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet"
+  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet zenon-pow zenon-chain"
 
 jobs:
   harden_security:
@@ -62,7 +62,7 @@ jobs:
         uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
 
   bend:
-    name: Bend laws (202 proofs, 129 mutants, 21 faults)
+    name: Bend laws (223 proofs, 152 mutants, 21 faults)
     needs: harden_security
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 90 }}
@@ -84,7 +84,7 @@ jobs:
         # A Bend proof can only stop checking when files under test/bend change,
         # so run Step 2 whenever test/bend or this workflow changes (and always
         # on manual workflow_dispatch or pushes to main/release). Steps 1, 3–6
-        # (proofs, 113 mutants, Rust node differential, 21 fault hooks,
+        # (proofs, 152 mutants, Rust node differential, 21 fault hooks,
         # exhaustive traces), and layer-local Bend differential suites run
         # unconditionally on main/release/**.
         run: |
@@ -138,7 +138,7 @@ jobs:
             exit 1
           fi
           DEPTH="$DEPTH" SHARDS="$SHARDS" test/bend/run.sh
-      - name: Layer-local Bend trace parity (zenon-common, zenon-abi & zenon-store)
+      - name: Layer-local Bend tests (zenon-common, zenon-abi, zenon-store, zenon-pow & zenon-chain)
         run: |
           set -euo pipefail
           BEND_VERSION="${BEND_VERSION:-2.0.40}"
@@ -152,6 +152,9 @@ jobs:
             cargo test --locked -p zenon-abi --test bend_arith_abi -- --nocapture
           BEND_MODE="${BEND_MODE:-auto}" BEND_IMAGE="$BEND_IMG" \
             cargo test --locked -p zenon-store --test bend_storage_overlay -- --nocapture
+          cargo test --locked -p zenon-pow --test bend_plasma_dp -- --nocapture
+          BEND_MODE="${BEND_MODE:-auto}" BEND_IMAGE="$BEND_IMG" \
+            cargo test --locked -p zenon-chain --test bend_pool_recency -- --nocapture
       - name: Dump failure logs
         if: failure()
         env:

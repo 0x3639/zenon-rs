@@ -1,0 +1,376 @@
+//! O(log N) in-RAM paged momentum timestamp index (`TimestampIndex`, rank `L6`).
+//!
+//! Replaces `MomentumStore::get_momentum_before_time` disk `MomentumProto` binary searches
+//! (~15–24 DB reads) with a contiguous 1-based paged `u64` array (`65,536` timestamps/page,
+//! heap-allocated with zero stack spike) searched in RAM via `partition_point` (~40 ns).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use zenon_common::sync::{lock_rank, RwLock};
+use zenon_nom::Momentum;
+use zenon_store::FrontierView;
+
+use crate::error::ChainError;
+
+/// Number of `u64` timestamps stored per heap-allocated page (`65,536 * 8B = 512 KiB`).
+pub const TIMESTAMP_PAGE_SIZE: usize = 65_536;
+
+/// Converts `t` to signed Unix nanoseconds (`< 0` for pre-1970 timestamps), matching Go's
+/// `t.UnixNano()` without `i64` range overflow.
+#[inline]
+#[must_use]
+pub fn system_time_to_unix_nanos(t: SystemTime) -> i128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i128) * 1_000_000_000 + (d.subsec_nanos() as i128),
+        Err(err) => {
+            let d = err.duration();
+            -((d.as_secs() as i128) * 1_000_000_000 + (d.subsec_nanos() as i128))
+        }
+    }
+}
+
+fn alloc_zero_page() -> Box<[u64; TIMESTAMP_PAGE_SIZE]> {
+    // Allocate directly on the heap via Vec to avoid placing a 512 KiB array on the thread stack.
+    vec![0u64; TIMESTAMP_PAGE_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .expect("TIMESTAMP_PAGE_SIZE matches allocated slice length")
+}
+
+struct TimePages {
+    pages: Vec<Box<[u64; TIMESTAMP_PAGE_SIZE]>>,
+    /// Number of indexed momentums (`1..=len`; height `h` is at 0-based index `h - 1`).
+    len: u64,
+}
+
+impl TimePages {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn get_idx(&self, idx: u64) -> u64 {
+        let i = idx as usize;
+        self.pages[i / TIMESTAMP_PAGE_SIZE][i % TIMESTAMP_PAGE_SIZE]
+    }
+
+    fn push_next(&mut self, height: u64, timestamp_unix: u64) -> Result<(), ChainError> {
+        let expected = self.len.saturating_add(1);
+        if height != expected {
+            return Err(ChainError::Other(format!(
+                "TimestampIndex: expected contiguous height {expected}, got {height}"
+            )));
+        }
+        let idx = (height - 1) as usize;
+        let page_idx = idx / TIMESTAMP_PAGE_SIZE;
+        if page_idx == self.pages.len() {
+            self.pages.push(alloc_zero_page());
+        }
+        self.pages[page_idx][idx % TIMESTAMP_PAGE_SIZE] = timestamp_unix;
+        self.len = height;
+        Ok(())
+    }
+
+    fn truncate(&mut self, target_height: u64) {
+        if target_height >= self.len {
+            return;
+        }
+        self.len = target_height;
+        let keep_pages = (target_height as usize).div_ceil(TIMESTAMP_PAGE_SIZE);
+        self.pages.truncate(keep_pages);
+    }
+
+    fn height_before_unix_nanos(&self, target_nanos: i128) -> Option<u64> {
+        if self.len == 0 || target_nanos <= 0 {
+            return None;
+        }
+        // Momentum `ts: u64` satisfies `(ts as i128) * 10^9 < target_nanos` iff
+        // `u128::from(ts) < cutoff_sec`, where `cutoff_sec = ((target_nanos - 1) / 10^9) + 1`.
+        let cutoff_sec = ((target_nanos - 1) / 1_000_000_000) as u128 + 1;
+
+        let mut lo = 0u64;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if u128::from(self.get_idx(mid)) < cutoff_sec {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // `lo` is the 0-based index of the first momentum >= target (also the 1-based height of
+        // the last momentum strictly < target when `lo > 0`).
+        (lo > 0).then_some(lo)
+    }
+}
+
+/// Paged append-only momentum timestamp index protected by an `L6` leaf [`RwLock`].
+pub struct TimestampIndex {
+    inner: RwLock<TimePages>,
+}
+
+impl Default for TimestampIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimestampIndex {
+    /// Creates an empty [`TimestampIndex`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::with_rank(TimePages::new(), lock_rank::L6),
+        }
+    }
+
+    /// Returns the number of indexed momentums (equal to the highest indexed height).
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.inner.read().len
+    }
+
+    /// Returns `true` if no momentums are indexed.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().len == 0
+    }
+
+    /// Returns the current indexed frontier height (`0` when empty).
+    #[inline]
+    #[must_use]
+    pub fn frontier_height(&self) -> u64 {
+        self.len()
+    }
+
+    /// Appends momentum `height`'s Unix-second timestamp (`height` must equal `len() + 1`).
+    ///
+    /// # Panics
+    /// Panics if `height != self.len() + 1` (use [`Self::try_push`] for fallible append).
+    pub fn push(&self, height: u64, timestamp_unix: u64) {
+        self.try_push(height, timestamp_unix)
+            .expect("TimestampIndex::push called out of order");
+    }
+
+    /// Fallible counterpart of [`Self::push`] returning [`ChainError`] if `height != len() + 1`.
+    pub fn try_push(&self, height: u64, timestamp_unix: u64) -> Result<(), ChainError> {
+        self.inner.write().push_next(height, timestamp_unix)
+    }
+
+    /// Truncates the index down to `target_height` (no-op if `target_height >= len()`),
+    /// releasing any fully unused trailing pages.
+    pub fn truncate(&self, target_height: u64) {
+        self.inner.write().truncate(target_height);
+    }
+
+    /// Returns the indexed Unix-second timestamp at 1-based `height`, or `None` if out of range.
+    #[inline]
+    #[must_use]
+    pub fn timestamp_at(&self, height: u64) -> Option<u64> {
+        let guard = self.inner.read();
+        if height == 0 || height > guard.len {
+            return None;
+        }
+        Some(guard.get_idx(height - 1))
+    }
+
+    /// Returns the highest canonical height `h` whose momentum timestamp satisfies
+    /// `(timestamp_unix as i128) * 1_000_000_000 < system_time_to_unix_nanos(target)`.
+    #[inline]
+    #[must_use]
+    pub fn height_before_time(&self, target: SystemTime) -> Option<u64> {
+        self.height_before_unix_nanos(system_time_to_unix_nanos(target))
+    }
+
+    /// Exact Unix-nanosecond counterpart of [`Self::height_before_time`].
+    #[inline]
+    #[must_use]
+    pub fn height_before_unix_nanos(&self, target_nanos: i128) -> Option<u64> {
+        self.inner.read().height_before_unix_nanos(target_nanos)
+    }
+
+    /// Sequentially bootstraps `1..=frontier_height` from `view`'s `HeightLog` without holding
+    /// the `L6` lock during disk I/O, then atomically swaps the table in.
+    pub fn bootstrap_from_view(
+        &self,
+        view: &FrontierView,
+        frontier_height: u64,
+    ) -> Result<(), ChainError> {
+        let mut fresh = TimePages::new();
+        for h in 1..=frontier_height {
+            let bytes = view.read_momentum(h)?.ok_or_else(|| {
+                ChainError::Other(format!(
+                    "TimestampIndex bootstrap: missing momentum at height {h}"
+                ))
+            })?;
+            let momentum = Momentum::deserialize(&bytes)?;
+            fresh.push_next(h, momentum.timestamp_unix)?;
+        }
+        *self.inner.write() = fresh;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::indexes::test_util::TestStore;
+    use zenon_common::types::{Hash, HashHeight};
+    use zenon_store::{MomentumCommitInput, Patch};
+    use zenon_testkit::{check_prop, prop_assert_eq};
+
+    use super::*;
+
+    fn unix_time(secs: u64, nanos: u32) -> SystemTime {
+        UNIX_EPOCH + Duration::new(secs, nanos)
+    }
+
+    #[test]
+    fn empty_pre_epoch_subsecond_exact_and_duplicates() {
+        let idx = TimestampIndex::new();
+        assert!(idx.is_empty());
+        assert_eq!(idx.timestamp_at(0), None);
+        assert_eq!(idx.timestamp_at(1), None);
+        assert_eq!(idx.height_before_time(unix_time(1_000, 0)), None);
+
+        // Push timestamps with duplicates and height-1 = 100s:
+        // h1=100, h2=110, h3=110, h4=110, h5=120.
+        let ts_list = [100u64, 110, 110, 110, 120];
+        for (i, &ts) in ts_list.iter().enumerate() {
+            idx.push((i + 1) as u64, ts);
+        }
+        assert_eq!(idx.len(), 5);
+        assert_eq!(idx.timestamp_at(0), None);
+        assert_eq!(idx.timestamp_at(1), Some(100));
+        assert_eq!(idx.timestamp_at(5), Some(120));
+        assert_eq!(idx.timestamp_at(6), None);
+
+        // Pre-epoch negative SystemTime (< 1970) and exact UNIX_EPOCH -> None.
+        let pre_epoch = UNIX_EPOCH - Duration::new(50, 500_000_000);
+        assert!(system_time_to_unix_nanos(pre_epoch) < 0);
+        assert_eq!(idx.height_before_time(pre_epoch), None);
+        assert_eq!(idx.height_before_time(UNIX_EPOCH), None);
+
+        // At/before genesis (100.0s) -> None; +1ns / +500ms after genesis -> Some(1).
+        assert_eq!(idx.height_before_time(unix_time(99, 999_999_999)), None);
+        assert_eq!(idx.height_before_time(unix_time(100, 0)), None);
+        assert_eq!(idx.height_before_time(unix_time(100, 1)), Some(1));
+        assert_eq!(idx.height_before_time(unix_time(100, 500_000_000)), Some(1));
+
+        // Exact second boundary on duplicate plateau (110.0s -> h1; 110.5s -> h4!).
+        assert_eq!(idx.height_before_time(unix_time(110, 0)), Some(1));
+        assert_eq!(idx.height_before_time(unix_time(110, 500_000_000)), Some(4));
+        assert_eq!(idx.height_before_time(unix_time(119, 999_999_999)), Some(4));
+        assert_eq!(idx.height_before_time(unix_time(120, 0)), Some(4));
+        assert_eq!(idx.height_before_time(unix_time(120, 1)), Some(5));
+        assert_eq!(idx.height_before_time(unix_time(999, 0)), Some(5));
+
+        // Truncate reorg down to height 2 and re-push divergent fork timestamp.
+        idx.truncate(2);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.timestamp_at(3), None);
+        assert_eq!(idx.height_before_time(unix_time(110, 500_000_000)), Some(2));
+        idx.push(3, 115);
+        assert_eq!(idx.timestamp_at(3), Some(115));
+        assert_eq!(idx.height_before_time(unix_time(115, 0)), Some(2));
+        assert_eq!(idx.height_before_time(unix_time(115, 1)), Some(3));
+    }
+
+    #[test]
+    fn multi_page_boundary_and_truncate_reclaims_pages() {
+        let idx = TimestampIndex::new();
+        let total = (TIMESTAMP_PAGE_SIZE as u64) + 5;
+        for h in 1..=total {
+            idx.push(h, h * 10);
+        }
+        assert_eq!(idx.len(), total);
+        assert_eq!(
+            idx.timestamp_at(TIMESTAMP_PAGE_SIZE as u64),
+            Some((TIMESTAMP_PAGE_SIZE as u64) * 10)
+        );
+        assert_eq!(idx.timestamp_at(total), Some(total * 10));
+        assert_eq!(
+            idx.height_before_time(unix_time((TIMESTAMP_PAGE_SIZE as u64) * 10, 500_000_000)),
+            Some(TIMESTAMP_PAGE_SIZE as u64)
+        );
+        assert_eq!(
+            idx.height_before_time(unix_time(total * 10, 0)),
+            Some(total - 1)
+        );
+
+        idx.truncate(10);
+        assert_eq!(idx.len(), 10);
+        assert_eq!(idx.inner.read().pages.len(), 1);
+    }
+
+    #[test]
+    fn bootstrap_from_view_reads_height_log_momentums() {
+        let mut ts = TestStore::open();
+        let store = &mut ts.store;
+
+        for h in 1..=6u64 {
+            let m = Momentum {
+                version: 1,
+                height: h,
+                timestamp_unix: 1_700_000_000 + h * 10,
+                hash: Hash::new(&h.to_be_bytes()),
+                ..Default::default()
+            };
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    HashHeight::new(m.hash, h),
+                    m.serialize().unwrap(),
+                    Patch::new(),
+                ))
+                .unwrap();
+            store.drain().unwrap();
+        }
+
+        let idx = TimestampIndex::new();
+        idx.bootstrap_from_view(&store.frontier_view(), 6).unwrap();
+        assert_eq!(idx.len(), 6);
+        assert_eq!(idx.timestamp_at(1), Some(1_700_000_010));
+        assert_eq!(idx.timestamp_at(6), Some(1_700_000_060));
+        assert_eq!(idx.height_before_time(unix_time(1_700_000_035, 0)), Some(3));
+    }
+
+    #[test]
+    fn prop_timestamp_index_matches_linear_scan() {
+        check_prop("prop_timestamp_index_matches_linear_scan", |g| {
+            let n = g.range_u64(0..=32) as usize;
+            let idx = TimestampIndex::new();
+            let mut ts = Vec::with_capacity(n);
+            let mut cur = g.range_u64(0..=20);
+            for h in 1..=(n as u64) {
+                cur = cur.saturating_add(g.range_u64(0..=5));
+                ts.push(cur);
+                idx.push(h, cur);
+            }
+            for _ in 0..8 {
+                let target_nanos = match g.range_u64(0..=3) {
+                    0 => -(g.range_u64(1..=100) as i128),
+                    1 => 0,
+                    2 => (g.range_u64(0..=200) as i128) * 1_000_000_000,
+                    _ => {
+                        (g.range_u64(0..=200) as i128) * 1_000_000_000
+                            + (g.range_u64(1..=999_999_999) as i128)
+                    }
+                };
+                let expected = ts
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, &t)| (t as i128) * 1_000_000_000 < target_nanos)
+                    .map(|(i, _)| (i + 1) as u64);
+                prop_assert_eq!(idx.height_before_unix_nanos(target_nanos), expected);
+            }
+            Ok(())
+        });
+    }
+}

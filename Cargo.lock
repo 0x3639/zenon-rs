@@ -4589,24 +4589,15 @@ dependencies = [
 name = "zenon-chain"
 version = "0.1.0"
 dependencies = [
- "alloy-rlp",
- "fjall",
- "hex",
- "lru",
- "num-bigint",
- "num-traits",
- "parking_lot",
- "prost 0.13.5",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tracing",
  "zenon-abi",
  "zenon-common",
  "zenon-nom",
  "zenon-pow",
+ "zenon-store",
+ "zenon-testkit",
 ]
 
 [[package]]

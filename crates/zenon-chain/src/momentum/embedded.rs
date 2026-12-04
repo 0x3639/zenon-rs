@@ -1,56 +1,52 @@
 //! Embedded-contract read helpers on [`MomentumStore`] (`chain/momentum/embedded.go`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use num_bigint::BigInt;
 use zenon_abi::abi::GoString;
 use zenon_abi::definition::{
     get_delegations_list, get_fused_amount, get_pillars_list, get_plasma_variables_with_params,
     get_token_info, read_all_sporks, DelegationInfo, PillarInfo, PlasmaVariables, Spork, TokenInfo,
     ANY_PILLAR_TYPE,
 };
+use zenon_common::math::{I512, U256};
+use zenon_common::storage::KvRead;
 use zenon_common::types::{
     sort_pdd_by_weight, Address, ImplementedSpork, PillarDelegation, PillarDelegationDetail,
     ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
 };
 
 use crate::error::ChainError;
-use crate::store::{Account, Momentum as _};
 
 use super::ledger_store::MomentumStore;
 
-impl MomentumStore {
-    pub(crate) fn get_embedded_store(&self, address: Address) -> Arc<dyn Account> {
-        self.get_account_store(address)
-    }
-
-    pub(crate) fn get_active_pillars_impl(&self) -> Result<Vec<PillarInfo>, ChainError> {
-        let sd = self.get_embedded_store(PILLAR_CONTRACT);
-        Ok(get_pillars_list(&*sd.storage(), true, ANY_PILLAR_TYPE)?)
+impl<S: KvRead> MomentumStore<S> {
+    /// Returns all active registered pillars from `PILLAR_CONTRACT` storage.
+    pub fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
+        let storage = self.account_storage(PILLAR_CONTRACT);
+        Ok(get_pillars_list(&storage, true, ANY_PILLAR_TYPE)?)
     }
 
     fn get_all_delegations(&self) -> Result<Vec<DelegationInfo>, ChainError> {
-        let sd = self.get_embedded_store(PILLAR_CONTRACT);
-        Ok(get_delegations_list(&*sd.storage())?)
+        let storage = self.account_storage(PILLAR_CONTRACT);
+        Ok(get_delegations_list(&storage)?)
     }
 
     fn compute_backers(
         &self,
         infos: &[DelegationInfo],
-    ) -> Result<HashMap<GoString, HashMap<Address, BigInt>>, ChainError> {
-        let mut balance_map: HashMap<Address, BigInt> = HashMap::with_capacity(infos.len());
+    ) -> Result<HashMap<GoString, HashMap<Address, I512>>, ChainError> {
+        let mut balance_map: HashMap<Address, I512> = HashMap::with_capacity(infos.len());
         for delegation in infos {
             let balance = self.get_znn_balance(delegation.backer)?;
-            balance_map.insert(delegation.backer, balance);
+            balance_map.insert(delegation.backer, I512::from_uint(balance.widen::<8>()));
         }
 
-        let mut result: HashMap<GoString, HashMap<Address, BigInt>> = HashMap::new();
+        let mut result: HashMap<GoString, HashMap<Address, I512>> = HashMap::new();
         for delegation in infos {
             let balance = balance_map
                 .get(&delegation.backer)
-                .cloned()
-                .unwrap_or(BigInt::ZERO);
+                .copied()
+                .unwrap_or(I512::ZERO);
             result
                 .entry(delegation.name.clone())
                 .or_default()
@@ -59,13 +55,13 @@ impl MomentumStore {
         Ok(result)
     }
 
-    pub(crate) fn compute_pillar_delegations_impl(
-        &self,
-    ) -> Result<Vec<PillarDelegationDetail>, ChainError> {
+    /// Computes delegated weights per active pillar (`NUMERIC_BOUNDS.md` Site #71, accumulated
+    /// in [`I512`]) and sorts descending by weight then ascending by pillar name.
+    pub fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
         let delegations = self.get_all_delegations()?;
         let mut backers = self.compute_backers(&delegations)?;
 
-        let register_list = self.get_active_pillars_impl()?;
+        let register_list = self.get_active_pillars()?;
         let mut pillar_delegation_details: Vec<(GoString, PillarDelegationDetail)> =
             Vec::with_capacity(register_list.len());
         for registration in register_list {
@@ -76,7 +72,7 @@ impl MomentumStore {
                     delegation: PillarDelegation {
                         name: registration.name.to_string(),
                         producing: registration.block_producing_address,
-                        weight: BigInt::ZERO,
+                        weight: I512::ZERO,
                     },
                     backers: HashMap::new(),
                 },
@@ -94,9 +90,11 @@ impl MomentumStore {
             let Some(idx) = matched_idx else {
                 continue;
             };
-            let mut total_balance = BigInt::ZERO;
-            for balance in delegators.values() {
-                total_balance += balance;
+            let mut total_balance = I512::ZERO;
+            for &balance in delegators.values() {
+                total_balance = total_balance
+                    .checked_add(balance)
+                    .ok_or_else(|| ChainError::Other("pillar delegation weight overflow".into()))?;
             }
             let detail = &mut pillar_delegation_details[idx].1;
             detail.delegation.weight = total_balance;
@@ -111,41 +109,47 @@ impl MomentumStore {
         Ok(details)
     }
 
-    pub(crate) fn get_stake_beneficial_amount_impl(
-        &self,
-        addr: Address,
-    ) -> Result<BigInt, ChainError> {
-        let sd = self.get_embedded_store(PLASMA_CONTRACT);
-        let fused = get_fused_amount(&*sd.storage(), addr)?;
-        Ok(fused.amount)
+    /// Returns total fused QSR beneficial to `addr` from `PLASMA_CONTRACT` storage.
+    pub fn get_stake_beneficial_amount(&self, addr: Address) -> Result<U256, ChainError> {
+        let storage = self.account_storage(PLASMA_CONTRACT);
+        let fused = get_fused_amount(&storage, addr)?;
+        if fused.amount.is_negative() {
+            return Err(ChainError::Other(format!(
+                "negative fused amount for {addr}: {}",
+                fused.amount
+            )));
+        }
+        fused.amount.mag.try_narrow::<4>().ok_or_else(|| {
+            ChainError::Other(format!(
+                "fused amount for {addr} exceeds 256 bits: {}",
+                fused.amount
+            ))
+        })
     }
 
-    pub(crate) fn get_plasma_variables_impl(&self) -> Result<PlasmaVariables, ChainError> {
-        let sd = self.get_embedded_store(PLASMA_CONTRACT);
-        Ok(get_plasma_variables_with_params(
-            &*sd.storage(),
-            &self.params,
-        )?)
+    /// Reads Dynamic Plasma variables from `PLASMA_CONTRACT` storage (falling back to params defaults).
+    pub fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
+        let storage = self.account_storage(PLASMA_CONTRACT);
+        Ok(get_plasma_variables_with_params(&storage, &self.params)?)
     }
 
-    pub(crate) fn get_token_info_by_ts_impl(
-        &self,
-        ts: ZenonTokenStandard,
-    ) -> Result<TokenInfo, ChainError> {
-        let sd = self.get_embedded_store(TOKEN_CONTRACT);
-        Ok(get_token_info(&*sd.storage(), ts)?)
+    /// Reads token metadata for `ts` from `TOKEN_CONTRACT` storage.
+    pub fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
+        let storage = self.account_storage(TOKEN_CONTRACT);
+        Ok(get_token_info(&storage, ts)?)
     }
 
-    pub(crate) fn get_all_defined_sporks_impl(&self) -> Result<Vec<Spork>, ChainError> {
-        let sd = self.get_embedded_store(SPORK_CONTRACT);
-        Ok(read_all_sporks(&*sd.storage())?)
+    /// Returns all defined sporks stored in `SPORK_CONTRACT` storage.
+    pub fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
+        let storage = self.account_storage(SPORK_CONTRACT);
+        Ok(read_all_sporks(&storage)?)
     }
 
-    pub(crate) fn is_spork_active_impl(
-        &self,
-        implemented: &ImplementedSpork,
-    ) -> Result<bool, ChainError> {
-        let Some(frontier) = self.get_frontier_momentum_impl()? else {
+    /// Returns whether `implemented` spork is active at the current frontier momentum height.
+    ///
+    /// Enforces the Height-1 rule (`PORTING.md` §6.2): always returns `Ok(false)` at height 1.
+    pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
+        let Some(frontier) = self.get_frontier_momentum()? else {
             return Ok(false);
         };
         // Height-1 rule (`PORTING.md` §6.2): IsSporkActive ALWAYS returns false at height 1.
@@ -153,7 +157,7 @@ impl MomentumStore {
             return Ok(false);
         }
 
-        let sporks = self.get_all_defined_sporks_impl()?;
+        let sporks = self.get_all_defined_sporks()?;
         for spork in sporks {
             if spork.activated
                 && spork.enforcement_height <= frontier.height

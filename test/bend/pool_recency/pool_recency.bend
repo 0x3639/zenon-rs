@@ -114,16 +114,17 @@ def Pool.higher_priority(+a: PoolBlock, +b: PoolBlock) -> Bool:
     case PoolBlock{_, ah, atp, abp, _, _, _, _} PoolBlock{_, bh, btp, bbp, _, _, _, _}:
       Pool.higher_priority.cmp(Nat.cmp(Nat.mul(atp, bbp), Nat.mul(btp, abp)), ah, bh)
 
+# Wire-byte equality matching Go AccountBlock.EqualBytes(): compares all stored
+# fields (including non-hashed sig_tag) while excluding internal pool batch_id.
 def PoolBlock.equal_bytes(+a: PoolBlock, +b: PoolBlock) -> Bool:
   match a b:
-    case PoolBlock{h1, hs1, tp1, bp1, sp1, bid1, ack1, st1} PoolBlock{h2, hs2, tp2, bp2, sp2, bid2, ack2, st2}:
+    case PoolBlock{h1, hs1, tp1, bp1, sp1, _, ack1, st1} PoolBlock{h2, hs2, tp2, bp2, sp2, _, ack2, st2}:
       Bool.and(Nat.is_eq(h1, h2),
         Bool.and(Nat.is_eq(hs1, hs2),
           Bool.and(Nat.is_eq(tp1, tp2),
             Bool.and(Nat.is_eq(bp1, bp2),
               Bool.and(Nat.is_eq(sp1, sp2),
-                Bool.and(Nat.is_eq(bid1, bid2),
-                  Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))))
+                Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2)))))))
 
 def Blocks.equal_bytes(+xs: +List<PoolBlock>, +ys: +List<PoolBlock>) -> Bool:
   match xs ys:
@@ -193,6 +194,42 @@ def Blocks.drop_last(+bs: +List<PoolBlock>) -> +List<PoolBlock>:
       Nil{}
     case Con{h, Con{h2, t}}:
       Con{h, Blocks.drop_last(Con{h2, t})}
+
+# Result of searching all pending batches for a block at height `h`:
+#   - HHead{batch, blk}: matched the head (last) block of `batch`
+#   - HDesc{blk}:        matched a non-head descendant inside a multi-block batch
+#   - HMiss{}:           no pending block at height `h`
+type HeightMatch is Data:
+  HMiss{}
+  HHead{batch: PoolBatch, blk: PoolBlock}
+  HDesc{blk: PoolBlock}
+
+def Blocks.find_match_by_height(+blks: +List<PoolBlock>, +h: Nat, +owner: PoolBatch) -> HeightMatch:
+  match blks:
+    case Nil{}:
+      HMiss{}
+    case Con{PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Nil{}}:
+      Bool.pick(HeightMatch, Nat.is_eq(bh, h), HHead{owner, PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, HMiss{})
+    case Con{PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Con{b2, t}}:
+      Bool.pick(HeightMatch, Nat.is_eq(bh, h), HDesc{PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, Blocks.find_match_by_height(Con{b2, t}, h, owner))
+
+def HeightMatch.or_else(+a: HeightMatch, +b: HeightMatch) -> HeightMatch:
+  match a:
+    case HMiss{}:
+      b
+    case HHead{owner, blk}:
+      HHead{owner, blk}
+    case HDesc{blk}:
+      HDesc{blk}
+
+def HeightMatch.block_of(+hm: HeightMatch) -> Maybe<&2, PoolBlock>:
+  match hm:
+    case HMiss{}:
+      None{}
+    case HHead{_, blk}:
+      Some{blk}
+    case HDesc{blk}:
+      Some{blk}
 
 def Batch.id_of(+b: PoolBatch) -> Nat:
   match b:
@@ -319,6 +356,46 @@ def Batches.rev(+bs: +List<PoolBatch>, +acc: +List<PoolBatch>) -> +List<PoolBatc
     case Con{b, t}:
       Batches.rev(t, Con{b, acc})
 
+# Lookup any pending block at height `h` across ALL batches (distinguishing batch
+# head vs bare descendant), matching Go frontier.ByHeight(identifier.Height) and
+# AccountBlock.EqualBytes() (which includes DescendantBlocks on batch heads).
+def Batches.find_match_by_height(+bs: +List<PoolBatch>, +h: Nat) -> HeightMatch:
+  match bs:
+    case Nil{}:
+      HMiss{}
+    case Con{b, t}:
+      HeightMatch.or_else(Blocks.find_match_by_height(Batch.blocks_of(b), h, b), Batches.find_match_by_height(t, h))
+
+def Batches.find_by_height(+bs: +List<PoolBatch>, +h: Nat) -> Maybe<&2, PoolBlock>:
+  HeightMatch.block_of(Batches.find_match_by_height(bs, h))
+
+def PoolBlock.same_id_blocks(+a: PoolBlock, +b: PoolBlock) -> Bool:
+  match a b:
+    case PoolBlock{h1, hs1, _, _, _, _, _, _} PoolBlock{h2, hs2, _, _, _, _, _, _}:
+      Bool.and(Nat.is_eq(h1, h2), Nat.is_eq(hs1, hs2))
+
+def AcctPool.match_is_dup_noop.head(+cand: PoolBatch, +cand_head: PoolBlock, +existing_batch: PoolBatch, +existing_head: PoolBlock, +force: Bool) -> Bool:
+  +same_id = PoolBlock.same_id_blocks(cand_head, existing_head)
+  +same_rec = Blocks.equal_bytes(Batch.blocks_of(existing_batch), Batch.blocks_of(cand))
+  Bool.and(same_id, Bool.or(Bool.not(force), same_rec))
+
+def AcctPool.match_is_dup_noop.desc(+cand: PoolBatch, +cand_head: PoolBlock, +existing_blk: PoolBlock, +force: Bool) -> Bool:
+  +same_id = PoolBlock.same_id_blocks(cand_head, existing_blk)
+  +single_eq = Bool.and(Nat.is_eq(Batch.len(cand), 1n), PoolBlock.equal_bytes(existing_blk, cand_head))
+  Bool.and(same_id, Bool.or(Bool.not(force), single_eq))
+
+def AcctPool.match_is_dup_noop(+cand: PoolBatch, +cand_head: Maybe<&2, PoolBlock>, +hm: HeightMatch, +force: Bool) -> Bool:
+  match cand_head hm:
+    case Some{ch} HHead{eb, eh}:
+      AcctPool.match_is_dup_noop.head(cand, ch, eb, eh, force)
+    case Some{ch} HDesc{eblk}:
+      AcctPool.match_is_dup_noop.desc(cand, ch, eblk, force)
+    case _ _:
+      False{}
+
+def AcctPool.is_pending_dup_noop(+bs: +List<PoolBatch>, +cand: PoolBatch, +force: Bool) -> Bool:
+  AcctPool.match_is_dup_noop(cand, Batch.head(cand), Batches.find_match_by_height(bs, Batch.end_h(cand)), force)
+
 def AcctPool.frontier_h(+ap: AcctPool) -> Nat:
   match ap:
     case AcctPool{sh, _, bs}:
@@ -400,11 +477,16 @@ def AcctPool.try_replace_keep(+orig: AcctPool, +sh: Nat, +sb: Nat, +above: +List
   +readded = Batches.readd_kept(Batches.rev(above, Nil{}), sh, sb, Con{b, kept})
   Bool.pick(PoolStepOut, fits, PoolOk{AcctPool{sh, sb, readded}}, PoolRefused{orig})
 
-# B3: Exact Go account_pool.go:353-470 replacement & keep-later logic:
-#   - same_id && (!force || same_bytes) -> already-inserted no-op (keeps `above`!)
-#   - same_id && force && !same_bytes   -> replace `comp`, then re-add `above` bottom-up
-#   - !same_id                          -> check priority, drop `above`, push `b` onto `kept`
-def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
+# B3 + Go account_pool.go:348-470 replacement, duplicate-descendant no-op & keep-later:
+#   - First: check Batches.find_by_height(bs, Batch.end_h(b)) across ALL pending blocks
+#     (including descendants inside multi-block batches, matching Go frontier.ByHeight);
+#     if same_id && (!force || same_bytes) -> clean no-op keeping all batches intact!
+#   - Otherwise split at strict batch boundary `prev_h` (SplitMiss -> PoolRefused,
+#     intentional non-consensus safety hardening against mid-batch forks):
+#     - same_id && (!force || same_bytes) -> already-inserted no-op (keeps `above`)
+#     - same_id && force && !same_bytes   -> replace `comp`, re-add `above` bottom-up
+#     - !same_id                          -> check priority, drop `above`, push `b` onto `kept`
+def AcctPool.insert_replace.split(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
   match sp:
     case SplitMiss{}:
       PoolRefused{orig}
@@ -415,6 +497,11 @@ def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<Pool
       Bool.pick(PoolStepOut, is_same_id,
         Bool.pick(PoolStepOut, noop, PoolOk{orig}, AcctPool.try_replace_keep(orig, sh, sb, above, kept, b)),
         Bool.pick(PoolStepOut, prio, AcctPool.try_push(orig, sh, sb, kept, b), PoolRefused{orig}))
+
+def AcctPool.insert_replace(+orig: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool, +sp: SplitRes) -> PoolStepOut:
+  Bool.pick(PoolStepOut, AcctPool.is_pending_dup_noop(bs, b, force),
+    PoolOk{orig},
+    AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))
 
 def AcctPool.insert_valid(+ap: AcctPool, +sh: Nat, +sb: Nat, +bs: +List<PoolBatch>, +b: PoolBatch, +force: Bool) -> PoolStepOut:
   +fh = Batches.frontier_h(bs, sh)

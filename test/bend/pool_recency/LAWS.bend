@@ -67,6 +67,26 @@ def list_append_batches(+xs: +List<M.PoolBatch>, +ys: +List<M.PoolBatch>) -> +Li
     case Con{h, t}:
       Con{h, list_append_batches(t, ys)}
 
+type StepPair is Data:
+  StepPair{keep_later: M.PoolStepOut, dup_desc: M.PoolStepOut}
+
+def spec_block_same_id(+a: M.PoolBlock, +b: M.PoolBlock) -> Bool:
+  match a b:
+    case M.PoolBlock{h1, hs1, _, _, _, _, _, _} M.PoolBlock{h2, hs2, _, _, _, _, _, _}:
+      Bool.and(Nat.is_eq(h1, h2), Nat.is_eq(hs1, hs2))
+
+# Independent whole-record duplicate no-op specification matching Go
+# AccountBlock.EqualBytes() (head match compares all blocks in both batches;
+# bare-descendant match requires single-block equal_bytes when forced).
+def spec_dup_noop(+cand: M.PoolBatch, +cand_head: M.PoolBlock, +hm: M.HeightMatch, +force: Bool) -> Bool:
+  match hm:
+    case M.HMiss{}:
+      False{}
+    case M.HHead{eb, eh}:
+      Bool.and(spec_block_same_id(cand_head, eh), Bool.or(Bool.not(force), M.Blocks.equal_bytes(M.Batch.blocks_of(eb), M.Batch.blocks_of(cand))))
+    case M.HDesc{eblk}:
+      Bool.and(spec_block_same_id(cand_head, eblk), Bool.or(Bool.not(force), Bool.and(Nat.is_eq(M.Batch.len(cand), 1n), M.PoolBlock.equal_bytes(eblk, cand_head))))
+
 # Independent specification of per-spork cache-active freshness (including height-1
 # cache rule ack_h > 1 from chain/cache/spork.go:19 and delayed activation where
 # cache_active_h > enforcement_h) used by Law 16.
@@ -130,6 +150,7 @@ law replacement_drops_competitor_and_descendants:
   for not_old: {Nat.is_lt(M.Batch.prev_h(b2), sh) == False{} : Bool}
   for not_ff: {Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(list_append_batches(above, Con{b1, kept}), sh)) == False{} : Bool}
   for diff_id: {M.Batch.same_id(b2, b1) == False{} : Bool}
+  for not_dup: {M.AcctPool.is_pending_dup_noop(list_append_batches(above, Con{b1, kept}), b2, False{}) == False{} : Bool}
   for beats: {M.Pool.priority_ok(b2, b1, False{}) == True{} : Bool}
   for fits: {Nat.is_le(Nat.add(M.Batch.spend(b2), M.Batches.spend(kept)), sb) == True{} : Bool}
   {M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, False{}) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
@@ -167,6 +188,7 @@ law replacement_equal_or_larger_hash_rejected:
   for above_gt: {batches_all_prev_gt(above, ph) == True{} : Bool}
   for not_ff: {Nat.is_eq(ph, M.Batches.frontier_h(list_append_batches(above, Con{M.PoolBatch{bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1}}, kept}), sh)) == False{} : Bool}
   for diff_id: {M.Batch.same_id(cand, M.PoolBatch{bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1}}) == False{} : Bool}
+  for not_dup: {M.AcctPool.is_pending_dup_noop(list_append_batches(above, Con{M.PoolBatch{bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1}}, kept}), cand, False{}) == False{} : Bool}
   for tied: {Nat.is_eq(Nat.mul(tp2, bp1), Nat.mul(tp1, bp2)) == True{} : Bool}
   for ge_hash: {Nat.is_ge(h2, h1) == True{} : Bool}
   {M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{M.PoolBatch{bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1}}, kept})}, cand, False{}) == M.PoolRefused{M.AcctPool{sh, sb, list_append_batches(above, Con{M.PoolBatch{bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1}}, kept})}} : M.PoolStepOut}
@@ -225,11 +247,23 @@ law batch_atomicity_invariant_preserved:
   for wf: {M.AcctPool.well_formed(ap) == True{} : Bool}
   {M.AcctPool.well_formed(M.AcctPool.run_actions(acts, ap)) == True{} : Bool}
 
-# LAW 10. Real Go AccountPool.force_add keep-later semantics (account_pool.go:353-470):
-# when batch b1 is already pooled beneath arbitrary valid later pending batches `above`:
-#   - force-adding an identical or same-identifier byte-different copy b2 (with
-#     same prev_h & end_h and total spend fitting sb) retains EVERY later pending
-#     batch in `above` intact above b2 (never dropping B(h2) <- C(h3)!).
+# LAW 10. Real Go AccountPool.force_add keep-later & whole-record duplicate no-op
+# semantics (account_pool.go:348-470):
+#   (a) At a batch boundary (`above ++ [b1] ++ kept`), force-adding an identical
+#       or same-identifier byte-different copy `b2` (including `[d2', H3]` where
+#       the head is byte-identical and only a descendant's stored fields differ!)
+#       retains EVERY later pending batch in `above` intact above `b2`
+#       (never dropping B(h2) <- C(h3)!).
+#   (b) Matching Go `frontier.ByHeight(identifier.Height)` & whole-record
+#       `EqualBytes()` (including `DescendantBlocks`): for ANY pending block
+#       matched at `Batch.end_h(dup)` anywhere in `bs_dup` (head or descendant),
+#       re-adding `dup` satisfying `spec_dup_noop` returns `PoolOk{orig}`
+#       unchanged in BOTH forced and non-forced modes.
+#   Scope note: committed-block duplicates (`prev_h < stable_h`) return
+#   `PoolRefused` with the pool unchanged, matching the pool-unchanged post-state
+#   of Go/Rust; strict mid-batch fork refusal (`SplitMiss -> PoolRefused`) and
+#   whole-batch `rebase` preservation are intentional non-consensus safety
+#   hardenings over Go.
 law force_add_identical_and_commit_keep_later_pending:
   for +sh: Nat
   for +sb: Nat
@@ -237,6 +271,7 @@ law force_add_identical_and_commit_keep_later_pending:
   for +b1: M.PoolBatch
   for +b2: M.PoolBatch
   for +kept: +List<M.PoolBatch>
+  for +wf1: {M.Batch.well_formed(b1) == True{} : Bool}
   for +wf2: {M.Batch.well_formed(b2) == True{} : Bool}
   for +same_prev: {M.Batch.prev_h(b1) == M.Batch.prev_h(b2) : Nat}
   for +above_gt: {batches_all_prev_gt(above, M.Batch.prev_h(b2)) == True{} : Bool}
@@ -245,7 +280,18 @@ law force_add_identical_and_commit_keep_later_pending:
   for +same_id: {M.Batch.same_id(b2, b1) == True{} : Bool}
   for +above_wf: {M.Batches.well_formed(above, M.Batch.end_h(b2)) == True{} : Bool}
   for +fits_all: {Nat.is_le(Nat.add(M.Batches.spend(above), Nat.add(M.Batch.spend(b2), M.Batches.spend(kept))), sb) == True{} : Bool}
-  {M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, True{}) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), list_append_batches(above, Con{b1, kept}), list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
+  for +bs_dup: +List<M.PoolBatch>
+  for +dup: M.PoolBatch
+  for +force_dup: Bool
+  for +hm: M.HeightMatch
+  for +c_blk: M.PoolBlock
+  for +wf_dup: {M.Batch.well_formed(dup) == True{} : Bool}
+  for +dup_not_old: {Nat.is_lt(M.Batch.prev_h(dup), sh) == False{} : Bool}
+  for +dup_not_ff: {Nat.is_eq(M.Batch.prev_h(dup), M.Batches.frontier_h(bs_dup, sh)) == False{} : Bool}
+  for +dup_match: {M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)) == hm : M.HeightMatch}
+  for +dup_head: {M.Batch.head(dup) == Some{c_blk} : Maybe<&2, M.PoolBlock>}
+  for +dup_spec: {spec_dup_noop(dup, c_blk, hm, force_dup) == True{} : Bool}
+  {StepPair{M.AcctPool.insert(M.AcctPool{sh, sb, list_append_batches(above, Con{b1, kept})}, b2, True{}), M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)} == StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), list_append_batches(above, Con{b1, kept}), list_append_batches(above, Con{b2, kept}))}}, M.PoolOk{M.AcctPool{sh, sb, bs_dup}}} : StepPair}
 
 # LAW 11. Exact atomic rebase suffix preservation: rebase drops the confirmed
 # bottom prefix (all end_h <= new_sh) and retains the EXACT valid uncommitted

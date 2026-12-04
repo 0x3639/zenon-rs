@@ -107,6 +107,40 @@ def pool_abc() -> M.AcctPool:
 def sys_abc() -> M.PoolSystem:
   M.PoolSystem{[M.StableAcct{1n, 0n, 0n, 100n}], [M.AcctMgrEntry{1n, pool_abc()}], 3n, 1n}
 
+# B1 duplicate-descendant setup: base(1), batch [d2(2), H3(3)], tip(4) = 4 blocks / 3 batches.
+def batch_desc_base() -> M.PoolBatch:
+  M.PoolBatch{20n, 0n, [M.PoolBlock{1n, 201n, 10n, 10n, 10n, 20n, 1n, 1n}]}
+
+def batch_desc_mid() -> M.PoolBatch:
+  M.PoolBatch{21n, 1n, [
+    M.PoolBlock{2n, 202n, 10n, 10n, 10n, 21n, 1n, 1n},
+    M.PoolBlock{3n, 203n, 10n, 10n, 10n, 21n, 1n, 1n}
+  ]}
+
+def batch_desc_tip() -> M.PoolBatch:
+  M.PoolBatch{22n, 3n, [M.PoolBlock{4n, 204n, 10n, 10n, 10n, 22n, 1n, 1n}]}
+
+def pool_with_desc() -> M.AcctPool:
+  M.AcctPool{0n, 100n, [batch_desc_tip(), batch_desc_mid(), batch_desc_base()]}
+
+def batch_d2_copy() -> M.PoolBatch:
+  M.PoolBatch{99n, 1n, [M.PoolBlock{2n, 202n, 10n, 10n, 10n, 99n, 1n, 1n}]}
+
+# B3.3 modified-descendant batch: head H3(3) is byte-identical (sig=1),
+# descendant d2'(2) has same (height, hash) but modified sig_tag = 9 != 1.
+def batch_desc_mid_mod() -> M.PoolBatch:
+  M.PoolBatch{21n, 1n, [
+    M.PoolBlock{2n, 202n, 10n, 10n, 10n, 21n, 1n, 9n},
+    M.PoolBlock{3n, 203n, 10n, 10n, 10n, 21n, 1n, 1n}
+  ]}
+
+def opt_blk_sig_tag(+m: Maybe<&2, M.PoolBlock>) -> Nat:
+  match m:
+    case None{}:
+      0n
+    case Some{M.PoolBlock{_, _, _, _, _, _, _, st}}:
+      st
+
 def pool_two_batches() -> M.AcctPool:
   M.AcctPool{0n, 100n, [
     M.PoolBatch{2n, 1n, [M.PoolBlock{2n, 6n, 10n, 10n, 10n, 2n, 5n, 1n}]},
@@ -160,7 +194,7 @@ def sys_empty_funded() -> M.PoolSystem:
 def ibd_updates() -> +List<M.MomUpdate>:
   [M.MomUpdate{1n, 1n, 101n, 90n, batch_a()}]
 
-# Witnesses (21 total — one per pool_recency mutant in mutants.py)
+# Witnesses (23 total — one per pool_recency mutant in mutants.py)
 # ----------------------------------------------------------------
 
 # LAW 1: higher_priority(a, a) is strictly False (equal hash never replaces itself).
@@ -205,6 +239,25 @@ def force_add_drops_later_pending() -> Bool:
   +ok_diff = Bool.and(Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_diff)), 3n), Nat.is_eq(M.AcctPool.frontier_h(p_diff), 3n))
   +ok_comm = Nat.is_eq(M.PoolSystem.uncommitted_count_of(s_comm), 2n)
   Bool.and(ok_same, Bool.and(ok_diff, ok_comm))
+
+# LAW 10b (B1): on base(1), batch [d2(2), H3(3)], tip(4), BOTH non-forced and forced
+# re-add of a copy of pending descendant d2 MUST succeed as a no-op leaving cnt == 4, batches == 3.
+def insert_ignores_pending_descendant_dup() -> Bool:
+  +o_nonf = M.AcctPool.insert(pool_with_desc(), batch_d2_copy(), False{})
+  +o_forc = M.AcctPool.insert(pool_with_desc(), batch_d2_copy(), True{})
+  +p_nonf = M.PoolStepOut.pool(o_nonf)
+  +p_forc = M.PoolStepOut.pool(o_forc)
+  +ok_nonf = Bool.and(M.PoolStepOut.is_ok(o_nonf), Bool.and(Nat.is_eq(M.AcctPool.block_count(p_nonf), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_nonf)), 3n)))
+  +ok_forc = Bool.and(M.PoolStepOut.is_ok(o_forc), Bool.and(Nat.is_eq(M.AcctPool.block_count(p_forc), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p_forc)), 3n)))
+  Bool.and(ok_nonf, ok_forc)
+
+# LAW 10a/b (B3.3): on base(1), [d2(2, sig=1), H3(3, sig=1)], tip(4), forced re-add of
+# [d2'(2, sig=9), H3(3, sig=1)] MUST replace the batch (storing d2' with sig=9) and keep tip(4).
+def dup_check_compares_head_bytes_only() -> Bool:
+  +o = M.AcctPool.insert(pool_with_desc(), batch_desc_mid_mod(), True{})
+  +p = M.PoolStepOut.pool(o)
+  +sig_at_2 = opt_blk_sig_tag(M.Batches.find_by_height(M.AcctPool.batches_of(p), 2n))
+  Bool.and(M.PoolStepOut.is_ok(o), Bool.and(Nat.is_eq(sig_at_2, 9n), Bool.and(Nat.is_eq(M.AcctPool.block_count(p), 4n), Nat.is_eq(M.Batches.len(M.AcctPool.batches_of(p)), 3n))))
 
 # LAW 11: rebase advancing stable_h to 1 drops confirmed batch 1 and retains exact valid suffix batch 2.
 def rebase_drops_valid_suffix() -> Bool:
@@ -283,6 +336,8 @@ def main() -> IO(Unit):
     IO.print("insert-allows-below-stable " ++ Bool.show(insert_allows_below_stable()))
     IO.print("pop-drops-only-last-block " ++ Bool.show(pop_drops_only_last_block()))
     IO.print("force-add-drops-later-pending " ++ Bool.show(force_add_drops_later_pending()))
+    IO.print("insert-ignores-pending-descendant-dup " ++ Bool.show(insert_ignores_pending_descendant_dup()))
+    IO.print("dup-check-compares-head-bytes-only " ++ Bool.show(dup_check_compares_head_bytes_only()))
     IO.print("rebase-drops-valid-suffix " ++ Bool.show(rebase_drops_valid_suffix()))
     IO.print("rebase-keeps-ack-above-frontier " ++ Bool.show(rebase_keeps_ack_above_frontier()))
     IO.print("ack-enforces-at-height-1 " ++ Bool.show(ack_enforces_at_height_1()))

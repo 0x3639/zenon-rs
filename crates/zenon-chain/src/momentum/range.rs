@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zenon_common::storage::KvRead;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_nom::Momentum;
 
 use crate::error::ChainError;
-use crate::store::Genesis as _;
 
 use super::ledger_store::MomentumStore;
 
@@ -27,13 +27,15 @@ fn momentum_unix_nanos(m: &Momentum) -> i128 {
     (m.timestamp_unix as i128) * 1_000_000_000
 }
 
-impl MomentumStore {
-    pub(crate) fn get_momentum_before_time_impl(
+impl<S: KvRead> MomentumStore<S> {
+    /// Returns the highest momentum with timestamp strictly before `timestamp`, or `Ok(None)` if
+    /// `timestamp <= genesis.timestamp` or the chain is empty.
+    pub fn get_momentum_before_time(
         &self,
         timestamp: SystemTime,
     ) -> Result<Option<Momentum>, ChainError> {
-        let genesis = self.get_genesis_momentum();
-        let Some(frontier_momentum) = self.get_frontier_momentum_impl()? else {
+        let genesis = self.genesis_ref().get_genesis_momentum();
+        let Some(frontier_momentum) = self.get_frontier_momentum()? else {
             return Ok(None);
         };
 
@@ -60,7 +62,7 @@ impl MomentumStore {
 
         while high_boundary.is_none() || low_boundary.is_none() {
             let block = self
-                .get_momentum_by_height_impl(estimate_height)
+                .get_momentum_by_height(estimate_height)
                 .map_err(|err| {
                     ChainError::Other(format!(
                         "GetMomentumByHeight failed; reason: {err}; height: {estimate_height}"
@@ -141,7 +143,7 @@ impl MomentumStore {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let height = start.height + mid as u64;
-            let Some(block) = self.get_momentum_by_height_impl(height)? else {
+            let Some(block) = self.get_momentum_by_height(height)? else {
                 return Err(ChainError::Other(
                     "GetMomentumByHeight failed; reason: block is nill".into(),
                 ));
@@ -162,6 +164,6 @@ impl MomentumStore {
         if let Some(block) = block_map.remove(&(i - 1)) {
             return Ok(Some(block));
         }
-        self.get_momentum_by_height_impl(start.height + (i - 1) as u64)
+        self.get_momentum_by_height(start.height + (i - 1) as u64)
     }
 }

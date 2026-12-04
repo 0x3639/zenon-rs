@@ -1,119 +1,192 @@
 //! `MomentumStore` implementation (`chain/momentum/ledger_store.go`).
 
 use std::sync::Arc;
-use std::time::SystemTime;
 
-use num_bigint::BigInt;
-use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
 use zenon_common::bytes::join_bytes;
-use zenon_common::db::{new_mem_db, Db, DbError, Patch};
-use zenon_common::errors::deal_with_err;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvRead, KvWrite, MemKv, PrefixedKv};
 use zenon_common::types::{
-    is_embedded_address, AccountHeader, Address, Hash, HashHeight, ImplementedSpork,
-    PillarDelegationDetail, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
+    is_embedded_address, AccountHeader, Address, Hash, HashHeight, ZNN_TOKEN_STANDARD,
 };
-use zenon_nom::{
-    AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction,
-    BLOCK_TYPE_GENESIS_RECEIVE,
-};
+use zenon_nom::{Momentum as NomMomentum, MomentumTransaction, BLOCK_TYPE_GENESIS_RECEIVE};
+use zenon_store::{FlatOverlay, Patch, StateView};
 
-use crate::account::mailbox::new_account_mailbox;
-use crate::account::new_account_store;
+use crate::account::mailbox::Mailbox;
+use crate::account::{AccountStore, STORAGE_KEY_PREFIX};
 use crate::error::ChainError;
-use crate::store::{Account, AccountMailbox, Genesis, Momentum};
+use crate::store::{apply_patch, write_frontier_entry, Genesis};
 
 use super::keys::{ACCOUNT_MAILBOX_PREFIX, ACCOUNT_STORE_PREFIX};
 
+/// Builds the 21-byte prefix `[0x03] || address[20]` for an account store subset.
 #[inline]
-pub(crate) fn get_account_store_prefix(address: Address) -> Vec<u8> {
+pub fn get_account_store_prefix(address: Address) -> Vec<u8> {
     join_bytes(&[ACCOUNT_STORE_PREFIX, address.bytes()])
 }
 
+/// Builds the 21-byte prefix `[0x04] || address[20]` for an account mailbox subset.
 #[inline]
-pub(crate) fn get_account_mailbox_prefix(address: Address) -> Vec<u8> {
+pub fn get_account_mailbox_prefix(address: Address) -> Vec<u8> {
     join_bytes(&[ACCOUNT_MAILBOX_PREFIX, address.bytes()])
 }
 
-/// Concrete [`Momentum`] ledger store backed by one version of the momentum-chain database
-/// (`momentum.momentumStore`).
+/// Builds the 22-byte prefix `[0x03] || address[20] || [0x04]` for an account's contract storage.
+#[inline]
+pub fn get_account_storage_prefix(address: Address) -> Vec<u8> {
+    join_bytes(&[ACCOUNT_STORE_PREFIX, address.bytes(), STORAGE_KEY_PREFIX])
+}
+
+/// Concrete momentum ledger store backed by any [`KvRead`]/[`KvWrite`] database
+/// (`MemKv`, `FlatOverlay`, `FrontierView`, `StagedBatchView`, `HistoricalView`).
 #[derive(Clone)]
-pub struct MomentumStore {
+pub struct MomentumStore<S> {
     pub(crate) genesis: Option<Arc<dyn Genesis>>,
-    pub(crate) db: Arc<dyn Db>,
+    pub(crate) kv: S,
     pub(crate) params: Arc<ProtocolParams>,
 }
 
-impl MomentumStore {
+impl<S> MomentumStore<S> {
     /// Creates a new [`MomentumStore`] with default Alphanet [`ProtocolParams`]
     /// (`momentum.NewStore`).
-    pub fn new(genesis: Option<Arc<dyn Genesis>>, db: Arc<dyn Db>) -> Self {
-        Self::with_params(genesis, db, Arc::new(ProtocolParams::default()))
+    pub fn new(genesis: Option<Arc<dyn Genesis>>, kv: S) -> Self {
+        Self::with_params(genesis, kv, Arc::new(ProtocolParams::default()))
     }
 
     /// Creates a new [`MomentumStore`] with explicit [`ProtocolParams`].
     pub fn with_params(
         genesis: Option<Arc<dyn Genesis>>,
-        db: Arc<dyn Db>,
+        kv: S,
         params: Arc<ProtocolParams>,
     ) -> Self {
         Self {
             genesis,
-            db,
+            kv,
             params,
         }
     }
 
-    /// Creates an empty in-memory [`MomentumStore`] with no genesis configuration, used while
-    /// building the genesis momentum (`momentum.NewGenesisStore`).
-    pub fn new_genesis() -> Self {
-        Self::new(None, new_mem_db())
+    /// Borrows the backing KV store.
+    #[inline]
+    pub fn kv(&self) -> &S {
+        &self.kv
     }
 
-    /// Creates an empty in-memory genesis [`MomentumStore`] with explicit [`ProtocolParams`].
-    pub fn new_genesis_with_params(params: Arc<ProtocolParams>) -> Self {
-        Self::with_params(None, new_mem_db(), params)
+    /// Mutably borrows the backing KV store.
+    #[inline]
+    pub fn kv_mut(&mut self) -> &mut S {
+        &mut self.kv
     }
 
-    fn get_account_mailbox_writable(&self, address: Address) -> Arc<dyn AccountMailbox> {
-        new_account_mailbox(
+    /// Consumes this store and returns its backing KV store.
+    #[inline]
+    pub fn into_inner(self) -> S {
+        self.kv
+    }
+
+    /// Returns the configured [`ProtocolParams`].
+    #[inline]
+    pub fn params(&self) -> &Arc<ProtocolParams> {
+        &self.params
+    }
+
+    /// Returns the optional [`Genesis`] descriptor.
+    #[inline]
+    pub fn genesis(&self) -> Option<&Arc<dyn Genesis>> {
+        self.genesis.as_ref()
+    }
+
+    /// Returns a read-only [`AccountStore`] scoped to `address` (`[0x03] || addr[20]`).
+    #[inline]
+    pub fn account_store(&self, address: Address) -> AccountStore<PrefixedKv<&S>> {
+        AccountStore::new(
             address,
-            self.db.subset(&get_account_mailbox_prefix(address)),
+            PrefixedKv::new(&self.kv, get_account_store_prefix(address)),
         )
     }
 
-    fn genesis_ref(&self) -> &dyn Genesis {
+    /// Returns a read-write [`AccountStore`] scoped to `address` (`[0x03] || addr[20]`).
+    #[inline]
+    pub fn account_store_mut(&mut self, address: Address) -> AccountStore<PrefixedKv<&mut S>> {
+        AccountStore::new(
+            address,
+            PrefixedKv::new(&mut self.kv, get_account_store_prefix(address)),
+        )
+    }
+
+    /// Returns a read-only [`Mailbox`] scoped to `address` (`[0x04] || addr[20]`).
+    #[inline]
+    pub fn account_mailbox(&self, address: Address) -> Mailbox<PrefixedKv<&S>> {
+        Mailbox::new(
+            address,
+            PrefixedKv::new(&self.kv, get_account_mailbox_prefix(address)),
+        )
+    }
+
+    /// Returns a read-write [`Mailbox`] scoped to `address` (`[0x04] || addr[20]`).
+    #[inline]
+    pub fn account_mailbox_mut(&mut self, address: Address) -> Mailbox<PrefixedKv<&mut S>> {
+        Mailbox::new(
+            address,
+            PrefixedKv::new(&mut self.kv, get_account_mailbox_prefix(address)),
+        )
+    }
+
+    /// Returns a read-only 1-hop contract storage view (`[0x03] || addr[20] || [0x04]`).
+    #[inline]
+    pub fn account_storage(&self, address: Address) -> PrefixedKv<&S> {
+        PrefixedKv::new(&self.kv, get_account_storage_prefix(address))
+    }
+
+    /// Returns a read-write 1-hop contract storage view (`[0x03] || addr[20] || [0x04]`).
+    #[inline]
+    pub fn account_storage_mut(&mut self, address: Address) -> PrefixedKv<&mut S> {
+        PrefixedKv::new(&mut self.kv, get_account_storage_prefix(address))
+    }
+
+    #[inline]
+    pub(crate) fn genesis_ref(&self) -> &dyn Genesis {
         self.genesis
             .as_deref()
             .expect("momentum store has no genesis configured")
     }
 }
 
-/// Convenience constructor returning `Arc<dyn store::Momentum>` (`momentum.NewStore`).
-pub fn new_store(genesis: Option<Arc<dyn Genesis>>, db: Arc<dyn Db>) -> Arc<dyn Momentum> {
-    Arc::new(MomentumStore::new(genesis, db))
+impl MomentumStore<MemKv> {
+    /// Creates an empty in-memory [`MomentumStore`] with no genesis configuration, used while
+    /// building the genesis momentum (`momentum.NewGenesisStore`).
+    pub fn new_genesis() -> Self {
+        Self::new(None, MemKv::new())
+    }
+
+    /// Creates an empty in-memory genesis [`MomentumStore`] with explicit [`ProtocolParams`].
+    pub fn new_genesis_with_params(params: Arc<ProtocolParams>) -> Self {
+        Self::with_params(None, MemKv::new(), params)
+    }
 }
 
-/// Convenience constructor with explicit [`ProtocolParams`].
-pub fn new_store_with_params(
-    genesis: Option<Arc<dyn Genesis>>,
-    db: Arc<dyn Db>,
-    params: Arc<ProtocolParams>,
-) -> Arc<dyn Momentum> {
-    Arc::new(MomentumStore::with_params(genesis, db, params))
+impl<'base> MomentumStore<FlatOverlay<'base>> {
+    /// Creates a lock-free single-owner [`FlatOverlay`]-backed [`MomentumStore`] over `base`.
+    pub fn new_overlay(
+        genesis: Option<Arc<dyn Genesis>>,
+        base: StateView<'base>,
+        params: Arc<ProtocolParams>,
+    ) -> Self {
+        Self::with_params(genesis, FlatOverlay::for_nom(base), params)
+    }
+
+    /// Computes exact `SHA3_256(Patch::dump())` over active overlay mutations without materializing
+    /// an intermediate dump buffer.
+    pub fn changes_hash(&mut self) -> Hash {
+        self.kv.stream_changes_hash()
+    }
+
+    /// Materializes active overlay mutations in ascending key order as a [`Patch`].
+    pub fn into_sorted_patch(&mut self) -> Patch {
+        self.kv.into_sorted_patch()
+    }
 }
 
-/// Convenience constructor returning an empty in-memory store (`momentum.NewGenesisStore`).
-pub fn new_genesis_store() -> Arc<dyn Momentum> {
-    Arc::new(MomentumStore::new_genesis())
-}
-
-/// Convenience constructor returning an empty in-memory store with explicit [`ProtocolParams`].
-pub fn new_genesis_store_with_params(params: Arc<ProtocolParams>) -> Arc<dyn Momentum> {
-    Arc::new(MomentumStore::new_genesis_with_params(params))
-}
-
-impl Genesis for MomentumStore {
+impl<S: Send + Sync> Genesis for MomentumStore<S> {
     fn chain_identifier(&self) -> u64 {
         self.genesis_ref().chain_identifier()
     }
@@ -135,153 +208,33 @@ impl Genesis for MomentumStore {
     }
 }
 
-impl Momentum for MomentumStore {
-    fn identifier(&self) -> HashHeight {
-        match self.get_frontier_momentum_impl() {
-            Ok(Some(frontier)) => frontier.identifier(),
-            Ok(None) => HashHeight::ZERO,
-            Err(ChainError::Db(DbError::NotFound)) => HashHeight::ZERO,
-            Err(err) => deal_with_err(Err::<HashHeight, ChainError>(err)),
+impl<S: KvRead> MomentumStore<S> {
+    /// Returns the frontier momentum [`HashHeight`], or [`HashHeight::ZERO`] if empty.
+    pub fn identifier(&self) -> Result<HashHeight, ChainError> {
+        match self.get_frontier_momentum()? {
+            Some(frontier) => Ok(frontier.identifier()),
+            None => Ok(HashHeight::ZERO),
         }
     }
+}
 
-    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-        self.get_frontier_momentum_impl()
+impl<S: KvWrite> MomentumStore<S> {
+    /// Writes `[0x00]` frontier identifier, `[0x01]||hash` height index, and `[0x02]||height`
+    /// momentum bytes.
+    pub fn set_frontier(&mut self, id: HashHeight, entry_bytes: &[u8]) -> Result<(), ChainError> {
+        write_frontier_entry(&mut self.kv, id, entry_bytes)
     }
 
-    fn get_momentum_by_hash(&self, hash: Hash) -> Result<Option<NomMomentum>, ChainError> {
-        self.get_momentum_by_hash_impl(hash)
+    /// Applies every mutation in `patch` onto this momentum store.
+    pub fn apply(&mut self, patch: &Patch) -> Result<(), ChainError> {
+        apply_patch(&mut self.kv, patch)
     }
 
-    fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
-        self.get_momentum_by_height_impl(height)
-    }
-
-    fn get_account_block(&self, header: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-        self.get_account_block_impl(header)
-    }
-
-    fn get_frontier_account_block(
-        &self,
-        address: Address,
-    ) -> Result<Option<AccountBlock>, ChainError> {
-        self.get_frontier_account_block_impl(address)
-    }
-
-    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        self.get_account_block_by_hash_impl(hash)
-    }
-
-    fn get_account_block_by_height(
-        &self,
-        address: Address,
-        height: u64,
-    ) -> Result<Option<AccountBlock>, ChainError> {
-        self.get_account_block_by_height_impl(address, height)
-    }
-
-    fn get_account_blocks_by_height(
-        &self,
-        address: Address,
-        height: u64,
-        count: u64,
-    ) -> Result<Vec<AccountBlock>, ChainError> {
-        self.get_account_blocks_by_height_impl(address, height, count)
-    }
-
-    fn get_momentums_by_hash(
-        &self,
-        block_hash: Hash,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.get_momentums_by_hash_impl(block_hash, higher, count)
-    }
-
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.get_momentums_by_height_impl(height, higher, count)
-    }
-
-    fn get_momentum_before_time(
-        &self,
-        timestamp: SystemTime,
-    ) -> Result<Option<NomMomentum>, ChainError> {
-        self.get_momentum_before_time_impl(timestamp)
-    }
-
-    fn prefetch_momentum(&self, momentum: &NomMomentum) -> Result<DetailedMomentum, ChainError> {
-        self.prefetch_momentum_impl(momentum)
-    }
-
-    fn get_block_which_receives(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        self.get_block_which_receives_impl(hash)
-    }
-
-    fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
-        self.get_block_confirmation_height_impl(hash)
-    }
-
-    fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-        self.get_all_defined_sporks_impl()
-    }
-
-    fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-        self.get_active_pillars_impl()
-    }
-
-    fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
-        self.is_spork_active_impl(implemented)
-    }
-
-    fn get_stake_beneficial_amount(&self, addr: Address) -> Result<BigInt, ChainError> {
-        self.get_stake_beneficial_amount_impl(addr)
-    }
-
-    fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-        self.get_plasma_variables_impl()
-    }
-
-    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-        self.get_token_info_by_ts_impl(ts)
-    }
-
-    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-        self.compute_pillar_delegations_impl()
-    }
-
-    fn get_account_store(&self, address: Address) -> Arc<dyn Account> {
-        new_account_store(address, self.get_account_db(address))
-    }
-
-    fn get_account_db(&self, address: Address) -> Arc<dyn Db> {
-        self.db
-            .subset(&get_account_store_prefix(address))
-            .snapshot()
-    }
-
-    fn get_account_mailbox(&self, address: Address) -> Arc<dyn AccountMailbox> {
-        self.get_account_mailbox_writable(address).snapshot()
-    }
-
-    fn snapshot(&self) -> Arc<dyn Momentum> {
-        new_store_with_params(
-            self.genesis.clone(),
-            self.db.snapshot(),
-            Arc::clone(&self.params),
-        )
-    }
-
-    fn changes(&self) -> Result<Patch, ChainError> {
-        Ok(self.db.changes()?)
-    }
-
-    fn add_account_block_transaction(
-        &self,
+    /// Applies one confirmed account-block `patch` to its account subset, updates the cached ZNN
+    /// balance, indexes the block + descendants, updates confirmation heights, and maintains
+    /// send/receive mailboxes and embedded FIFO sequencers.
+    pub fn add_account_block_transaction(
+        &mut self,
         header: AccountHeader,
         patch: Option<&Patch>,
     ) -> Result<(), ChainError> {
@@ -291,22 +244,20 @@ impl Momentum for MomentumStore {
             )));
         };
         // Skip batched blocks.
-        if patch.dump().is_empty() {
+        if patch.is_empty() {
             return Ok(());
         }
 
-        let identifier = self.identifier();
-        self.db
-            .subset(&get_account_store_prefix(header.address))
-            .apply(patch)?;
+        let identifier = self.identifier()?;
+        self.account_store_mut(header.address).apply(patch)?;
 
         // Set ZNN balance cache.
-        let account_store = self.get_account_store(header.address);
-        let znn_balance = account_store.get_balance(ZNN_TOKEN_STANDARD)?;
-        self.set_znn_balance(header.address, &znn_balance)?;
+        let znn_balance = self
+            .account_store(header.address)
+            .get_balance(ZNN_TOKEN_STANDARD)?;
+        self.set_znn_balance(header.address, znn_balance)?;
 
-        let block = self.get_account_block_impl(header)?;
-        let Some(block) = block else {
+        let Some(block) = self.get_account_block(header)? else {
             return Err(ChainError::Other(format!(
                 "can't find block for header {header:?}"
             )));
@@ -323,24 +274,23 @@ impl Momentum for MomentumStore {
             self.set_block_confirmation_height(b.hash, identifier.height + 1)?;
 
             if b.is_send_block() {
-                let oth_store = self.get_account_mailbox_writable(b.to_address);
+                let mut oth_store = self.account_mailbox_mut(b.to_address);
                 oth_store.mark_as_unreceived(b.hash)?;
 
                 if is_embedded_address(b.to_address) {
-                    oth_store.sequencer_push_back(b.header());
+                    oth_store.sequencer_push_back(b.header())?;
                 }
             } else if b.block_type != BLOCK_TYPE_GENESIS_RECEIVE {
-                let from_block = self.get_account_block_by_hash_impl(b.from_block_hash)?;
-                let Some(from_block) = from_block else {
+                let Some(from_block) = self.get_account_block_by_hash(b.from_block_hash)? else {
                     return Err(ChainError::Other(
                         "Impossible. Can't find from-block in store".into(),
                     ));
                 };
-                let from_store = self.get_account_mailbox_writable(from_block.address);
-                from_store.mark_block_that_receives(b.from_block_hash, b.header())?;
+                self.account_mailbox_mut(from_block.address)
+                    .mark_block_that_receives(b.from_block_hash, b.header())?;
 
-                let my_store = self.get_account_mailbox_writable(b.address);
-                my_store.mark_as_received(b.from_block_hash)?;
+                self.account_mailbox_mut(b.address)
+                    .mark_as_received(b.from_block_hash)?;
             }
         }
 
@@ -351,93 +301,60 @@ impl Momentum for MomentumStore {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use prost::Message;
-    use zenon_common::db::{set_frontier, StorageIterator};
-    use zenon_common::errors::format_panic_payload;
-    use zenon_common::types::{HashProto, PILLAR_CONTRACT, SPORK_CONTRACT};
-    use zenon_nom::{MomentumContent, BLOCK_TYPE_USER_SEND};
+    use zenon_abi::definition::{DelegationInfo, PillarInfo, Spork};
+    use zenon_common::math::{I512, U256};
+    use zenon_common::storage::{KvError, KvIter};
+    use zenon_common::types::{HashProto, ImplementedSpork, PILLAR_CONTRACT, SPORK_CONTRACT};
+    use zenon_nom::{
+        AccountBlock, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+    };
 
     use super::*;
 
-    struct FailingApplyDb {
-        inner: Arc<dyn Db>,
+    struct FailingPutKv {
+        inner: MemKv,
     }
 
-    impl Db for FailingApplyDb {
-        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+    impl KvRead for FailingPutKv {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
             self.inner.get(key)
         }
-        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
-            self.inner.has(key)
-        }
-        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-            self.inner.put(key, value)
-        }
-        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-            self.inner.delete(key)
-        }
-        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
-            self.inner.new_iterator(prefix)
-        }
-        fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
-            Arc::new(FailingApplyDb {
-                inner: self.inner.subset(prefix),
-            })
-        }
-        fn apply(&self, _patch: &Patch) -> Result<(), DbError> {
-            Err(DbError::Other("forced apply failure".into()))
-        }
-        fn changes(&self) -> Result<Patch, DbError> {
-            self.inner.changes()
-        }
-        fn snapshot(&self) -> Arc<dyn Db> {
-            Arc::new(FailingApplyDb {
-                inner: self.inner.snapshot(),
-            })
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.inner.iter_prefix(prefix)
         }
     }
 
-    struct BoundedReadDb {
-        inner: Arc<dyn Db>,
+    impl KvWrite for FailingPutKv {
+        fn put(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), KvError> {
+            Err(KvError::Other("forced apply failure".into()))
+        }
+
+        fn delete(&mut self, _key: &[u8]) -> Result<(), KvError> {
+            Err(KvError::Other("forced apply failure".into()))
+        }
+    }
+
+    struct BoundedReadKv<S> {
+        inner: S,
         reads: Arc<AtomicUsize>,
         limit: usize,
     }
 
-    impl Db for BoundedReadDb {
-        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+    impl<S: KvRead> KvRead for BoundedReadKv<S> {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
             let n = self.reads.fetch_add(1, Ordering::SeqCst);
             if n >= self.limit {
-                return Err(DbError::Other("read budget exhausted".into()));
+                return Err(KvError::Other("read budget exhausted".into()));
             }
             self.inner.get(key)
         }
-        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
-            self.inner.has(key)
-        }
-        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-            self.inner.put(key, value)
-        }
-        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-            self.inner.delete(key)
-        }
-        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
-            self.inner.new_iterator(prefix)
-        }
-        fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
-            self.inner.subset(prefix)
-        }
-        fn apply(&self, patch: &Patch) -> Result<(), DbError> {
-            self.inner.apply(patch)
-        }
-        fn changes(&self) -> Result<Patch, DbError> {
-            self.inner.changes()
-        }
-        fn snapshot(&self) -> Arc<dyn Db> {
-            self.inner.snapshot()
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.inner.iter_prefix(prefix)
         }
     }
 
@@ -463,19 +380,16 @@ mod tests {
         }
     }
 
-    fn store_account_block(ms: &MomentumStore, block: &AccountBlock) {
+    fn store_account_block<S: KvWrite>(ms: &mut MomentumStore<S>, block: &AccountBlock) {
         let data = block.serialize().unwrap();
-        set_frontier(
-            &*ms.db.subset(&get_account_store_prefix(block.address)),
-            block.identifier(),
-            &data,
-        )
-        .unwrap();
+        ms.account_store_mut(block.address)
+            .set_frontier(block.identifier(), &data)
+            .unwrap();
     }
 
     #[test]
     fn get_account_block_rejects_header_with_another_hash() {
-        let ms = MomentumStore::new(None, new_mem_db());
+        let mut ms = MomentumStore::new(None, MemKv::new());
         let mut block = AccountBlock {
             address: PILLAR_CONTRACT,
             block_type: BLOCK_TYPE_USER_SEND,
@@ -483,7 +397,7 @@ mod tests {
             ..Default::default()
         };
         block.hash = block.compute_hash();
-        store_account_block(&ms, &block);
+        store_account_block(&mut ms, &block);
 
         let got = ms.get_account_block(block.header()).unwrap().unwrap();
         assert_eq!(got.hash, block.hash);
@@ -503,11 +417,11 @@ mod tests {
 
     #[test]
     fn add_account_block_transaction_propagates_apply_error() {
-        let store = new_store(
+        let mut store = MomentumStore::new(
             None,
-            Arc::new(FailingApplyDb {
-                inner: new_mem_db(),
-            }),
+            FailingPutKv {
+                inner: MemKv::new(),
+            },
         );
         let mut patch = Patch::new();
         patch.put(b"key", b"value");
@@ -520,14 +434,14 @@ mod tests {
 
     #[test]
     fn add_account_block_transaction_rejects_nil_patch() {
-        let store = new_store(None, new_mem_db());
+        let mut store = MomentumStore::new(None, MemKv::new());
         let header = AccountHeader::new(PILLAR_CONTRACT, HashHeight::new(Hash::ZERO, 1));
         assert!(store.add_account_block_transaction(header, None).is_err());
     }
 
     #[test]
-    fn identifier_malformed_frontier_momentum_panics_with_field() {
-        let mem = new_mem_db();
+    fn identifier_malformed_frontier_momentum_returns_field_error() {
+        let mut store = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
         let mut h2 = [0u8; 32];
@@ -550,45 +464,47 @@ mod tests {
             hash: vec![1, 2, 3, 4, 5],
         });
         let bad_data = pb.encode_to_vec();
-        set_frontier(&*mem, HashHeight::new(Hash(h1), 1), &bad_data).unwrap();
+        store
+            .set_frontier(HashHeight::new(Hash(h1), 1), &bad_data)
+            .unwrap();
 
-        let store = new_store(None, mem);
-        let res = catch_unwind(AssertUnwindSafe(|| store.identifier()));
-        let msg = format_panic_payload(&*res.expect_err("expected panic"));
-        assert!(msg.contains("invalid previous hash"), "got: {msg}");
+        let err = store.identifier().unwrap_err();
+        assert!(
+            err.to_string().contains("invalid previous hash"),
+            "got: {err}"
+        );
     }
 
     #[test]
-    fn identifier_corrupt_frontier_entry_panics_with_height() {
-        let mem = new_mem_db();
+    fn identifier_corrupt_frontier_entry_returns_height_error() {
+        let mut ms = MomentumStore::new(None, MemKv::new());
         let mut h1 = [0u8; 32];
         h1[0] = 1;
-        set_frontier(&*mem, HashHeight::new(Hash(h1), 1), &[0xff, 0xfe, 0xfd]).unwrap();
-        let ms = MomentumStore::new(None, mem);
-        let res = catch_unwind(AssertUnwindSafe(|| ms.identifier()));
-        let msg = format_panic_payload(&*res.expect_err("expected panic"));
+        ms.set_frontier(HashHeight::new(Hash(h1), 1), &[0xff, 0xfe, 0xfd])
+            .unwrap();
+        let err = ms.identifier().unwrap_err();
         assert!(
-            msg.contains("momentum store: frontier momentum entry at height 1"),
-            "got: {msg}"
+            err.to_string()
+                .contains("momentum store: frontier momentum entry at height 1"),
+            "got: {err}"
         );
     }
 
     #[test]
     fn get_momentums_by_height_hole_below_frontier_is_error() {
-        let mem = new_mem_db();
+        let mut ms = MomentumStore::new(None, MemKv::new());
         let mut frontier = NomMomentum {
             height: 3,
             ..Default::default()
         };
         frontier.hash = frontier.compute_hash();
         let data = frontier.serialize().unwrap();
-        set_frontier(&*mem, frontier.identifier(), &data).unwrap();
-        let ms = MomentumStore::new(None, mem);
+        ms.set_frontier(frontier.identifier(), &data).unwrap();
         assert!(ms.get_momentums_by_height(1, true, 3).is_err());
     }
 
-    fn timed_chain(count: u64, genesis_unix: u64, omit: &[u64]) -> MomentumStore {
-        let mem = new_mem_db();
+    fn timed_chain(count: u64, genesis_unix: u64, omit: &[u64]) -> MomentumStore<MemKv> {
+        let mut ms = MomentumStore::new(None, MemKv::new());
         let omitted: HashSet<u64> = omit.iter().copied().collect();
         let mut genesis = None;
         let mut prev_hash = Hash::ZERO;
@@ -605,7 +521,7 @@ mod tests {
             m.ensure_cache();
             let data = m.serialize().unwrap();
             if !omitted.contains(&height) {
-                set_frontier(&*mem, m.identifier(), &data).unwrap();
+                ms.set_frontier(m.identifier(), &data).unwrap();
             }
             if height == 1 {
                 genesis = Some(m.clone());
@@ -616,7 +532,7 @@ mod tests {
             Some(Arc::new(FixedGenesis {
                 momentum: genesis.unwrap(),
             })),
-            mem,
+            ms.into_inner(),
         )
     }
 
@@ -664,17 +580,20 @@ mod tests {
         let count = 50u64;
         let genesis_unix = 1_700_000_000u64;
         for (height, want) in [(1u64, 1u64), (20, 20), (count, count)] {
-            let mut ms = timed_chain(count, genesis_unix, &[]);
+            let base = timed_chain(count, genesis_unix, &[]);
             let reads = Arc::new(AtomicUsize::new(0));
-            ms.db = Arc::new(BoundedReadDb {
-                inner: ms.db,
-                reads: Arc::clone(&reads),
-                limit: 1000,
-            });
+            let bounded = MomentumStore::new(
+                base.genesis().cloned(),
+                BoundedReadKv {
+                    inner: base.into_inner(),
+                    reads: Arc::clone(&reads),
+                    limit: 1000,
+                },
+            );
             let target = UNIX_EPOCH
                 + Duration::from_secs(genesis_unix + (height - 1) * 10)
                 + Duration::from_millis(500);
-            let got = ms.get_momentum_before_time(target).unwrap().unwrap();
+            let got = bounded.get_momentum_before_time(target).unwrap().unwrap();
             assert_eq!(got.height, want);
             assert!(reads.load(Ordering::SeqCst) < 100);
         }
@@ -684,16 +603,19 @@ mod tests {
     fn get_momentum_before_time_logarithmic_reads_on_large_span() {
         let count = 5_000u64;
         let genesis_unix = 1_700_000_000u64;
-        let mut ms = timed_chain(count, genesis_unix, &[]);
+        let base = timed_chain(count, genesis_unix, &[]);
         let reads = Arc::new(AtomicUsize::new(0));
-        ms.db = Arc::new(BoundedReadDb {
-            inner: ms.db,
-            reads: Arc::clone(&reads),
-            limit: 100,
-        });
+        let bounded = MomentumStore::new(
+            base.genesis().cloned(),
+            BoundedReadKv {
+                inner: base.into_inner(),
+                reads: Arc::clone(&reads),
+                limit: 100,
+            },
+        );
         // Height 777 sits at genesis + 7760s; target 1s later -> height 777.
         let target = UNIX_EPOCH + Duration::from_secs(genesis_unix + 776 * 10 + 1);
-        let got = ms.get_momentum_before_time(target).unwrap().unwrap();
+        let got = bounded.get_momentum_before_time(target).unwrap().unwrap();
         assert_eq!(got.height, 777);
         assert!(
             reads.load(Ordering::SeqCst) < 40,
@@ -704,14 +626,15 @@ mod tests {
 
     #[test]
     fn is_spork_active_height_one_always_false() {
-        let mem = new_mem_db();
+        let mut ms = MomentumStore::new(None, MemKv::new());
         let mut m1 = NomMomentum {
             version: 1,
             height: 1,
             ..Default::default()
         };
         m1.hash = m1.compute_hash();
-        set_frontier(&*mem, m1.identifier(), &m1.serialize().unwrap()).unwrap();
+        ms.set_frontier(m1.identifier(), &m1.serialize().unwrap())
+            .unwrap();
 
         let spork_id = Hash::new(b"test-spork");
         let spork = Spork {
@@ -721,12 +644,11 @@ mod tests {
             activated: true,
             enforcement_height: 0,
         };
-        let spork_account_db = mem
-            .subset(&get_account_store_prefix(SPORK_CONTRACT))
-            .subset(crate::account::STORAGE_KEY_PREFIX);
-        spork.save(&*spork_account_db);
+        {
+            let mut storage = ms.account_storage_mut(SPORK_CONTRACT);
+            spork.save(&mut storage);
+        }
 
-        let ms = MomentumStore::new(None, Arc::clone(&mem));
         assert!(
             !ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap(),
             "height 1 must always return false for IsSporkActive"
@@ -739,7 +661,8 @@ mod tests {
             ..Default::default()
         };
         m2.hash = m2.compute_hash();
-        set_frontier(&*mem, m2.identifier(), &m2.serialize().unwrap()).unwrap();
+        ms.set_frontier(m2.identifier(), &m2.serialize().unwrap())
+            .unwrap();
         assert!(ms.is_spork_active(&ImplementedSpork { spork_id }).unwrap());
     }
 
@@ -762,5 +685,135 @@ mod tests {
         // Normal queries remain unaffected.
         assert_eq!(ms.get_momentums_by_height(2, true, 3).unwrap().len(), 3);
         assert_eq!(ms.get_momentums_by_height(4, false, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn flat_overlay_add_account_block_transaction_and_delegations_roundtrip() {
+        let user = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
+        let mut ms =
+            MomentumStore::new_overlay(None, StateView::Empty, Arc::new(ProtocolParams::default()));
+
+        // Empty patch is a strict no-op (batched blocks).
+        let dummy = AccountHeader::new(user, HashHeight::new(Hash::ZERO, 1));
+        ms.add_account_block_transaction(dummy, Some(&Patch::new()))
+            .unwrap();
+        assert!(ms.into_sorted_patch().is_empty());
+
+        // Seed momentum 1 so confirmation height = identifier.height + 1 == 2.
+        let mut m1 = NomMomentum {
+            version: 1,
+            height: 1,
+            ..Default::default()
+        };
+        m1.hash = m1.compute_hash();
+        ms.set_frontier(m1.identifier(), &m1.serialize().unwrap())
+            .unwrap();
+
+        // Build send block patch (user -> PILLAR_CONTRACT) with ZNN balance = 5000.
+        let mut send_block = AccountBlock {
+            version: 1,
+            chain_identifier: 100,
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: user,
+            to_address: PILLAR_CONTRACT,
+            height: 1,
+            ..Default::default()
+        };
+        send_block.hash = send_block.compute_hash();
+        let mut send_ov = FlatOverlay::for_nom(StateView::Empty);
+        {
+            let mut acc = AccountStore::new(user, &mut send_ov);
+            acc.set_balance(ZNN_TOKEN_STANDARD, U256::from_u64(5_000))
+                .unwrap();
+            acc.set_frontier(send_block.identifier(), &send_block.serialize().unwrap())
+                .unwrap();
+        }
+        let send_patch = send_ov.into_sorted_patch();
+        ms.add_account_block_transaction(send_block.header(), Some(&send_patch))
+            .unwrap();
+
+        assert_eq!(ms.get_znn_balance(user).unwrap(), U256::from_u64(5_000));
+        assert_eq!(
+            ms.get_block_confirmation_height(send_block.hash).unwrap(),
+            2
+        );
+        assert_eq!(
+            ms.account_mailbox(PILLAR_CONTRACT)
+                .get_unreceived_account_block_hashes(10)
+                .unwrap(),
+            vec![send_block.hash]
+        );
+        assert_eq!(
+            ms.account_mailbox(PILLAR_CONTRACT)
+                .sequencer_size()
+                .unwrap(),
+            1
+        );
+
+        // Apply receive block from PILLAR_CONTRACT receiving send_block.
+        let mut recv_block = AccountBlock {
+            version: 1,
+            chain_identifier: 100,
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: PILLAR_CONTRACT,
+            from_block_hash: send_block.hash,
+            height: 1,
+            ..Default::default()
+        };
+        recv_block.hash = recv_block.compute_hash();
+        let mut recv_ov = FlatOverlay::for_nom(StateView::Empty);
+        {
+            let mut acc = AccountStore::new(PILLAR_CONTRACT, &mut recv_ov);
+            acc.set_frontier(recv_block.identifier(), &recv_block.serialize().unwrap())
+                .unwrap();
+        }
+        let recv_patch = recv_ov.into_sorted_patch();
+        ms.add_account_block_transaction(recv_block.header(), Some(&recv_patch))
+            .unwrap();
+
+        assert!(ms
+            .account_mailbox(PILLAR_CONTRACT)
+            .get_unreceived_account_block_hashes(10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ms.get_block_which_receives(send_block.hash)
+                .unwrap()
+                .map(|b| b.hash),
+            Some(recv_block.hash)
+        );
+
+        // Verify compute_pillar_delegations accumulates in I512 (Site #71).
+        {
+            let mut pillar_storage = ms.account_storage_mut(PILLAR_CONTRACT);
+            let pillar = PillarInfo {
+                name: "Alpha".into(),
+                block_producing_address: user,
+                stake_address: user,
+                reward_withdraw_address: user,
+                amount: I512::from_u64(15_000),
+                registration_time: 100,
+                revoke_time: 0,
+                give_block_reward_percentage: 0,
+                give_delegate_reward_percentage: 100,
+                pillar_type: 1,
+            };
+            pillar.save(&mut pillar_storage).unwrap();
+            let delegation = DelegationInfo {
+                name: "Alpha".into(),
+                backer: user,
+            };
+            delegation.save(&mut pillar_storage).unwrap();
+        }
+        let details = ms.compute_pillar_delegations().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].delegation.name, "Alpha");
+        assert_eq!(details[0].delegation.weight, I512::from_u64(5_000));
+        assert_eq!(details[0].backers.get(&user), Some(&I512::from_u64(5_000)));
+
+        // Streaming ChangesHash MUST match materialized Patch::hash() byte-for-byte.
+        let streamed = ms.changes_hash();
+        let patch = ms.into_sorted_patch();
+        assert_eq!(streamed, patch.hash());
     }
 }

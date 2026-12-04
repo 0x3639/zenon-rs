@@ -247,21 +247,22 @@ def split_at_skip_gt(+above: +List<M.PoolBatch>, +b1: M.PoolBatch, +kept: +List<
       %Equal.sym(Bool, Nat.is_eq(M.Batch.prev_h(a), ph), False{}, eq_f) : {Bool.pick(M.SplitRes, _, M.SplitFound{Nil{}, a, Laws.list_append_batches(t, Con{b1, kept})}, M.Batches.split_cons(a, M.Batches.split_at(Laws.list_append_batches(t, Con{b1, kept}), ph))) == M.SplitFound{Con{a, t}, b1, kept} : M.SplitRes}
       Equal.cong(M.SplitRes, M.SplitRes, r => M.Batches.split_cons(a, r), M.Batches.split_at(Laws.list_append_batches(t, Con{b1, kept}), ph), M.SplitFound{t, b1, kept}, ih)
 
-def Laws.replacement_drops_competitor_and_descendants(sh, sb, above, b1, b2, kept, wf2, same_prev, above_gt, not_old, not_ff, diff_id, beats, fits):
+def Laws.replacement_drops_competitor_and_descendants(sh, sb, above, b1, b2, kept, wf2, same_prev, above_gt, not_old, not_ff, diff_id, not_dup, beats, fits):
   +bs = Laws.list_append_batches(above, Con{b1, kept})
   +orig = mk_pool(sh, sb, bs)
   +sp_eq = split_at_skip_gt(above, b1, kept, M.Batch.prev_h(b2), above_gt, same_prev)
   %Equal.sym(Bool, M.Batch.well_formed(b2), True{}, wf2) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.insert_valid(orig, sh, sb, bs, b2, False{}), M.PoolRefused{orig}) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   %Equal.sym(Bool, Nat.is_lt(M.Batch.prev_h(b2), sh), False{}, not_old) : {Bool.pick(M.PoolStepOut, _, M.PoolRefused{orig}, Bool.pick(M.PoolStepOut, Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(bs, sh)), M.AcctPool.try_push(orig, sh, sb, bs, b2), M.AcctPool.insert_replace(orig, sh, sb, bs, b2, False{}, M.Batches.split_at(bs, M.Batch.prev_h(b2))))) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   %Equal.sym(Bool, Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(bs, sh)), False{}, not_ff) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, bs, b2), M.AcctPool.insert_replace(orig, sh, sb, bs, b2, False{}, M.Batches.split_at(bs, M.Batch.prev_h(b2)))) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
-  %Equal.sym(M.SplitRes, M.Batches.split_at(bs, M.Batch.prev_h(b2)), M.SplitFound{above, b1, kept}, sp_eq) : {M.AcctPool.insert_replace(orig, sh, sb, bs, b2, False{}, _) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
+  %Equal.sym(Bool, M.AcctPool.is_pending_dup_noop(bs, b2, False{}), False{}, not_dup) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b2, False{}, M.Batches.split_at(bs, M.Batch.prev_h(b2)))) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
+  %Equal.sym(M.SplitRes, M.Batches.split_at(bs, M.Batch.prev_h(b2)), M.SplitFound{above, b1, kept}, sp_eq) : {M.AcctPool.insert_replace.split(orig, sh, sb, bs, b2, False{}, _) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   %Equal.sym(Bool, M.Batch.same_id(b2, b1), False{}, diff_id) : {Bool.pick(M.PoolStepOut, _, Bool.pick(M.PoolStepOut, Bool.or(Bool.not(False{}), M.Batch.same_bytes(b2, b1)), M.PoolOk{orig}, M.AcctPool.try_replace_keep(orig, sh, sb, above, kept, b2)), Bool.pick(M.PoolStepOut, M.Pool.priority_ok(b2, b1, False{}), M.AcctPool.try_push(orig, sh, sb, kept, b2), M.PoolRefused{orig})) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   %Equal.sym(Bool, M.Pool.priority_ok(b2, b1, False{}), True{}, beats) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, kept, b2), M.PoolRefused{orig}) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   %Equal.sym(Bool, Nat.is_le(Nat.add(M.Batch.spend(b2), M.Batches.spend(kept)), sb), True{}, fits) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}}, M.PoolRefused{orig}) == M.PoolOk{M.AcctPool{sh, sb, Con{b2, kept}}} : M.PoolStepOut}
   {==}
 
 # Law 4: replacement_equal_or_larger_hash_rejected
-def law4_pick_wf(+wf: Bool, +too_old: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +above: +List<M.PoolBatch>, +b1: M.PoolBatch, +cand: M.PoolBatch, +kept: +List<M.PoolBatch>, +ph: Nat, +cand_prev: {M.Batch.prev_h(cand) == ph : Nat}, +not_ff: {Nat.is_eq(ph, M.Batches.frontier_h(bs, sh)) == False{} : Bool}, +sp_eq: {M.Batches.split_at(bs, ph) == M.SplitFound{above, b1, kept} : M.SplitRes}, +diff_id: {M.Batch.same_id(cand, b1) == False{} : Bool}, +prio_f: {M.Pool.priority_ok(cand, b1, False{}) == False{} : Bool}) -> {Bool.pick(M.PoolStepOut, wf, Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{orig}, Bool.pick(M.PoolStepOut, Nat.is_eq(M.Batch.prev_h(cand), M.Batches.frontier_h(bs, sh)), M.AcctPool.try_push(orig, sh, sb, bs, cand), M.AcctPool.insert_replace(orig, sh, sb, bs, cand, False{}, M.Batches.split_at(bs, M.Batch.prev_h(cand))))), M.PoolRefused{orig}) == M.PoolRefused{orig} : M.PoolStepOut}:
+def law4_pick_wf(+wf: Bool, +too_old: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +above: +List<M.PoolBatch>, +b1: M.PoolBatch, +cand: M.PoolBatch, +kept: +List<M.PoolBatch>, +ph: Nat, +cand_prev: {M.Batch.prev_h(cand) == ph : Nat}, +not_ff: {Nat.is_eq(ph, M.Batches.frontier_h(bs, sh)) == False{} : Bool}, +sp_eq: {M.Batches.split_at(bs, ph) == M.SplitFound{above, b1, kept} : M.SplitRes}, +diff_id: {M.Batch.same_id(cand, b1) == False{} : Bool}, +not_dup: {M.AcctPool.is_pending_dup_noop(bs, cand, False{}) == False{} : Bool}, +prio_f: {M.Pool.priority_ok(cand, b1, False{}) == False{} : Bool}) -> {Bool.pick(M.PoolStepOut, wf, Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{orig}, Bool.pick(M.PoolStepOut, Nat.is_eq(M.Batch.prev_h(cand), M.Batches.frontier_h(bs, sh)), M.AcctPool.try_push(orig, sh, sb, bs, cand), M.AcctPool.insert_replace(orig, sh, sb, bs, cand, False{}, M.Batches.split_at(bs, M.Batch.prev_h(cand))))), M.PoolRefused{orig}) == M.PoolRefused{orig} : M.PoolStepOut}:
   match wf too_old:
     case False{} _:
       {==}
@@ -270,12 +271,13 @@ def law4_pick_wf(+wf: Bool, +too_old: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Na
     case True{} False{}:
       %Equal.sym(Nat, M.Batch.prev_h(cand), ph, cand_prev) : {Bool.pick(M.PoolStepOut, Nat.is_eq(_, M.Batches.frontier_h(bs, sh)), M.AcctPool.try_push(orig, sh, sb, bs, cand), M.AcctPool.insert_replace(orig, sh, sb, bs, cand, False{}, M.Batches.split_at(bs, _))) == M.PoolRefused{orig} : M.PoolStepOut}
       %Equal.sym(Bool, Nat.is_eq(ph, M.Batches.frontier_h(bs, sh)), False{}, not_ff) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, bs, cand), M.AcctPool.insert_replace(orig, sh, sb, bs, cand, False{}, M.Batches.split_at(bs, ph))) == M.PoolRefused{orig} : M.PoolStepOut}
-      %Equal.sym(M.SplitRes, M.Batches.split_at(bs, ph), M.SplitFound{above, b1, kept}, sp_eq) : {M.AcctPool.insert_replace(orig, sh, sb, bs, cand, False{}, _) == M.PoolRefused{orig} : M.PoolStepOut}
+      %Equal.sym(Bool, M.AcctPool.is_pending_dup_noop(bs, cand, False{}), False{}, not_dup) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, cand, False{}, M.Batches.split_at(bs, ph))) == M.PoolRefused{orig} : M.PoolStepOut}
+      %Equal.sym(M.SplitRes, M.Batches.split_at(bs, ph), M.SplitFound{above, b1, kept}, sp_eq) : {M.AcctPool.insert_replace.split(orig, sh, sb, bs, cand, False{}, _) == M.PoolRefused{orig} : M.PoolStepOut}
       %Equal.sym(Bool, M.Batch.same_id(cand, b1), False{}, diff_id) : {Bool.pick(M.PoolStepOut, _, Bool.pick(M.PoolStepOut, Bool.or(Bool.not(False{}), M.Batch.same_bytes(cand, b1)), M.PoolOk{orig}, M.AcctPool.try_replace_keep(orig, sh, sb, above, kept, cand)), Bool.pick(M.PoolStepOut, M.Pool.priority_ok(cand, b1, False{}), M.AcctPool.try_push(orig, sh, sb, kept, cand), M.PoolRefused{orig})) == M.PoolRefused{orig} : M.PoolStepOut}
       %Equal.sym(Bool, M.Pool.priority_ok(cand, b1, False{}), False{}, prio_f) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, kept, cand), M.PoolRefused{orig}) == M.PoolRefused{orig} : M.PoolStepOut}
       {==}
 
-def Laws.replacement_equal_or_larger_hash_rejected(sh, sb, above, kept, bid1, ph, ht1, h1, tp1, bp1, sp1, ack1, st1, d1, cand, ht2, h2, tp2, bp2, sp2, bid2, ack2, st2, cand_prev, cand_head, above_gt, not_ff, diff_id, tied, ge_hash):
+def Laws.replacement_equal_or_larger_hash_rejected(sh, sb, above, kept, bid1, ph, ht1, h1, tp1, bp1, sp1, ack1, st1, d1, cand, ht2, h2, tp2, bp2, sp2, bid2, ack2, st2, cand_prev, cand_head, above_gt, not_ff, diff_id, not_dup, tied, ge_hash):
   +b1 = mk_batch(bid1, ph, Con{M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}, d1})
   +bs = Laws.list_append_batches(above, Con{b1, kept})
   +orig = mk_pool(sh, sb, bs)
@@ -284,7 +286,7 @@ def Laws.replacement_equal_or_larger_hash_rejected(sh, sb, above, kept, bid1, ph
   +lt_f = ge_to_lt_false(h2, h1, ge_hash)
   +hp_f = Equal.trans(Bool, M.Pool.higher_priority.cmp(Nat.cmp(Nat.mul(tp2, bp1), Nat.mul(tp1, bp2)), h2, h1), Nat.is_lt(h2, h1), False{}, Equal.cong(Cmp, Bool, c => M.Pool.higher_priority.cmp(c, h2, h1), Nat.cmp(Nat.mul(tp2, bp1), Nat.mul(tp1, bp2)), EQ{}, ceq), lt_f)
   +prio_f = Equal.trans(Bool, M.Pool.priority_ok.roots(M.Batch.head(cand), M.Batch.first(b1)), M.Pool.higher_priority(M.PoolBlock{ht2, h2, tp2, bp2, sp2, bid2, ack2, st2}, M.PoolBlock{ht1, h1, tp1, bp1, sp1, bid1, ack1, st1}), False{}, Equal.cong(Maybe<&2, M.PoolBlock>, Bool, m => M.Pool.priority_ok.roots(m, M.Batch.first(b1)), M.Batch.head(cand), Some{M.PoolBlock{ht2, h2, tp2, bp2, sp2, bid2, ack2, st2}}, cand_head), hp_f)
-  law4_pick_wf(M.Batch.well_formed(cand), Nat.is_lt(M.Batch.prev_h(cand), sh), orig, sh, sb, bs, above, b1, cand, kept, ph, cand_prev, not_ff, sp_eq, diff_id, prio_f)
+  law4_pick_wf(M.Batch.well_formed(cand), Nat.is_lt(M.Batch.prev_h(cand), sh), orig, sh, sb, bs, above, b1, cand, kept, ph, cand_prev, not_ff, sp_eq, diff_id, not_dup, prio_f)
 
 # Law 5: pool_spend_never_exceeds_stable_balance
 def try_push_spend_go(+fits: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +kept: +List<M.PoolBatch>, +b: M.PoolBatch, +ef: {Nat.is_le(Nat.add(M.Batch.spend(b), M.Batches.spend(kept)), sb) == fits : Bool}, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(orig), M.AcctPool.stable_bal_of(orig)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, fits, M.PoolOk{M.AcctPool{sh, sb, Con{b, kept}}}, M.PoolRefused{orig}))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, fits, M.PoolOk{M.AcctPool{sh, sb, Con{b, kept}}}, M.PoolRefused{orig})))) == True{} : Bool}:
@@ -334,12 +336,22 @@ def insert_replace_spend_pick(+same_id: Bool, +noop: Bool, +prio: Bool, +orig: M
     case False{} _ False{}:
       orig_ok
 
-def insert_replace_spend(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(orig), M.AcctPool.stable_bal_of(orig)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp)))) == True{} : Bool}:
+def insert_replace_spend_split(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(orig), M.AcctPool.stable_bal_of(orig)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp)))) == True{} : Bool}:
   match sp:
     case M.SplitMiss{}:
       orig_ok
     case M.SplitFound{above, comp, kept}:
       insert_replace_spend_pick(M.Batch.same_id(b, comp), Bool.or(Bool.not(force), M.Batch.same_bytes(b, comp)), M.Pool.priority_ok(b, comp, force), orig, sh, sb, above, kept, b, orig_ok)
+
+def insert_replace_spend_dup(+dup: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(orig), M.AcctPool.stable_bal_of(orig)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, dup, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp)))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, dup, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))))) == True{} : Bool}:
+  match dup:
+    case True{}:
+      orig_ok
+    case False{}:
+      insert_replace_spend_split(orig, sh, sb, bs, b, force, sp, orig_ok)
+
+def insert_replace_spend(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(orig), M.AcctPool.stable_bal_of(orig)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp)))) == True{} : Bool}:
+  insert_replace_spend_dup(M.AcctPool.is_pending_dup_noop(bs, b, force), orig, sh, sb, bs, b, force, sp, orig_ok)
 
 def insert_valid_spend_pick(+too_old: Bool, +is_ff: Bool, +ap: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +orig_ok: {Nat.is_le(M.AcctPool.pending_spend(ap), M.AcctPool.stable_bal_of(ap)) == True{} : Bool}) -> {Nat.is_le(M.AcctPool.pending_spend(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{ap}, Bool.pick(M.PoolStepOut, is_ff, M.AcctPool.try_push(ap, sh, sb, bs, b), M.AcctPool.insert_replace(ap, sh, sb, bs, b, force, M.Batches.split_at(bs, M.Batch.prev_h(b))))))), M.AcctPool.stable_bal_of(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{ap}, Bool.pick(M.PoolStepOut, is_ff, M.AcctPool.try_push(ap, sh, sb, bs, b), M.AcctPool.insert_replace(ap, sh, sb, bs, b, force, M.Batches.split_at(bs, M.Batch.prev_h(b)))))))) == True{} : Bool}:
   match too_old is_ff:
@@ -502,13 +514,23 @@ def insert_replace_wf_pick(+same_id: Bool, +noop: Bool, +prio: Bool, +orig: M.Ac
     case False{} _ False{}:
       orig_wf
 
-def insert_replace_wf(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_wf: {M.AcctPool.well_formed(orig) == True{} : Bool}, +wf_b: {M.Batch.well_formed(b) == True{} : Bool}, +sp_ok: {split_wf_ok(sp, sh, M.Batch.prev_h(b)) == True{} : Bool}) -> {M.AcctPool.well_formed(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))) == True{} : Bool}:
+def insert_replace_wf_split(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_wf: {M.AcctPool.well_formed(orig) == True{} : Bool}, +wf_b: {M.Batch.well_formed(b) == True{} : Bool}, +sp_ok: {split_wf_ok(sp, sh, M.Batch.prev_h(b)) == True{} : Bool}) -> {M.AcctPool.well_formed(M.PoolStepOut.pool(M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))) == True{} : Bool}:
   match sp:
     case M.SplitMiss{}:
       orig_wf
     case M.SplitFound{above, comp, kept}:
       +new_wf = and_intro(M.Batch.well_formed(b), Bool.and(Nat.is_eq(M.Batch.prev_h(b), M.Batches.frontier_h(kept, sh)), M.Batches.well_formed(kept, sh)), wf_b, sp_ok)
       insert_replace_wf_pick(M.Batch.same_id(b, comp), Bool.or(Bool.not(force), M.Batch.same_bytes(b, comp)), M.Pool.priority_ok(b, comp, force), orig, sh, sb, above, kept, b, orig_wf, new_wf)
+
+def insert_replace_wf_dup(+dup: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_wf: {M.AcctPool.well_formed(orig) == True{} : Bool}, +wf_b: {M.Batch.well_formed(b) == True{} : Bool}, +sp_ok: {split_wf_ok(sp, sh, M.Batch.prev_h(b)) == True{} : Bool}) -> {M.AcctPool.well_formed(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, dup, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp)))) == True{} : Bool}:
+  match dup:
+    case True{}:
+      orig_wf
+    case False{}:
+      insert_replace_wf_split(orig, sh, sb, bs, b, force, sp, orig_wf, wf_b, sp_ok)
+
+def insert_replace_wf(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +orig_wf: {M.AcctPool.well_formed(orig) == True{} : Bool}, +wf_b: {M.Batch.well_formed(b) == True{} : Bool}, +sp_ok: {split_wf_ok(sp, sh, M.Batch.prev_h(b)) == True{} : Bool}) -> {M.AcctPool.well_formed(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))) == True{} : Bool}:
+  insert_replace_wf_dup(M.AcctPool.is_pending_dup_noop(bs, b, force), orig, sh, sb, bs, b, force, sp, orig_wf, wf_b, sp_ok)
 
 def insert_valid_wf_pick(+too_old: Bool, +is_ff: Bool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +eff: {Nat.is_eq(M.Batch.prev_h(b), M.Batches.frontier_h(bs, sh)) == is_ff : Bool}, +bs_wf: {M.Batches.well_formed(bs, sh) == True{} : Bool}, +wf_b: {M.Batch.well_formed(b) == True{} : Bool}) -> {M.AcctPool.well_formed(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{M.AcctPool{sh, sb, bs}}, Bool.pick(M.PoolStepOut, is_ff, M.AcctPool.try_push(M.AcctPool{sh, sb, bs}, sh, sb, bs, b), M.AcctPool.insert_replace(M.AcctPool{sh, sb, bs}, sh, sb, bs, b, force, M.Batches.split_at(bs, M.Batch.prev_h(b))))))) == True{} : Bool}:
   match too_old is_ff:
@@ -601,27 +623,288 @@ def readd_kept_keeps_all(+stack: +List<M.PoolBatch>, +sh: Nat, +sb: Nat, +b2: M.
       +step_eq = Equal.cong(Bool, +List<M.PoolBatch>, k => Bool.pick(+List<M.PoolBatch>, k, M.Batches.readd_kept(tail_asc, sh, sb, Con{b, cur}), cur), Bool.and(M.Batch.well_formed(b), Bool.and(Nat.is_eq(M.Batch.prev_h(b), M.Batches.frontier_h(cur, sh)), Nat.is_le(Nat.add(M.Batch.spend(b), M.Batches.spend(cur)), sb))), True{}, ok_t)
       Equal.trans(+List<M.PoolBatch>, M.Batches.readd_kept(M.Batches.rev(t, Con{b, tail_asc}), sh, sb, base), M.Batches.readd_kept(Con{b, tail_asc}, sh, sb, cur), M.Batches.readd_kept(tail_asc, sh, sb, Con{b, cur}), ih, step_eq)
 
-def law10_pick_sb(+same_b: Bool, +sh: Nat, +sb: Nat, +above: +List<M.PoolBatch>, +b1: M.PoolBatch, +b2: M.PoolBatch, +kept: +List<M.PoolBatch>, +above_wf: {M.Batches.well_formed(above, M.Batch.end_h(b2)) == True{} : Bool}, +fits_all: {Nat.is_le(Nat.add(M.Batches.spend(above), Nat.add(M.Batch.spend(b2), M.Batches.spend(kept))), sb) == True{} : Bool}) -> {Bool.pick(M.PoolStepOut, same_b, M.PoolOk{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}}, M.AcctPool.try_replace_keep(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, sh, sb, above, kept, b2)) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, same_b, Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}:
+def nat_is_eq_sym(+a: Nat, +b: Nat) -> {Nat.is_eq(a, b) == Nat.is_eq(b, a) : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      nat_is_eq_sym(ap, bp)
+
+def pool_block_eq_bytes_sym(+a: M.PoolBlock, +b: M.PoolBlock) -> {M.PoolBlock.equal_bytes(a, b) == M.PoolBlock.equal_bytes(b, a) : Bool}:
+  match a b:
+    case M.PoolBlock{h1, hs1, tp1, bp1, sp1, _, ack1, st1} M.PoolBlock{h2, hs2, tp2, bp2, sp2, _, ack2, st2}:
+      %nat_is_eq_sym(h1, h2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(_, Bool.and(Nat.is_eq(hs2, hs1), Bool.and(Nat.is_eq(tp2, tp1), Bool.and(Nat.is_eq(bp2, bp1), Bool.and(Nat.is_eq(sp2, sp1), Bool.and(Nat.is_eq(ack2, ack1), Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(hs1, hs2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(_, Bool.and(Nat.is_eq(tp2, tp1), Bool.and(Nat.is_eq(bp2, bp1), Bool.and(Nat.is_eq(sp2, sp1), Bool.and(Nat.is_eq(ack2, ack1), Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(tp1, tp2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(_, Bool.and(Nat.is_eq(bp2, bp1), Bool.and(Nat.is_eq(sp2, sp1), Bool.and(Nat.is_eq(ack2, ack1), Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(bp1, bp2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(_, Bool.and(Nat.is_eq(sp2, sp1), Bool.and(Nat.is_eq(ack2, ack1), Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(sp1, sp2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(_, Bool.and(Nat.is_eq(ack2, ack1), Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(ack1, ack2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(_, Nat.is_eq(st2, st1))))))) : Bool}
+      %nat_is_eq_sym(st1, st2) : {Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), Nat.is_eq(st1, st2))))))) == Bool.and(Nat.is_eq(h1, h2), Bool.and(Nat.is_eq(hs1, hs2), Bool.and(Nat.is_eq(tp1, tp2), Bool.and(Nat.is_eq(bp1, bp2), Bool.and(Nat.is_eq(sp1, sp2), Bool.and(Nat.is_eq(ack1, ack2), _)))))) : Bool}
+      {==}
+
+def blocks_equal_bytes_sym(+xs: +List<M.PoolBlock>, +ys: +List<M.PoolBlock>) -> {M.Blocks.equal_bytes(xs, ys) == M.Blocks.equal_bytes(ys, xs) : Bool}:
+  match xs ys:
+    case Nil{} Nil{}:
+      {==}
+    case Nil{} Con{_, _}:
+      {==}
+    case Con{_, _} Nil{}:
+      {==}
+    case Con{x, tx} Con{y, ty}:
+      %pool_block_eq_bytes_sym(x, y) : {Bool.and(M.PoolBlock.equal_bytes(x, y), M.Blocks.equal_bytes(tx, ty)) == Bool.and(_, M.Blocks.equal_bytes(ty, tx)) : Bool}
+      %blocks_equal_bytes_sym(tx, ty) : {Bool.and(M.PoolBlock.equal_bytes(x, y), M.Blocks.equal_bytes(tx, ty)) == Bool.and(M.PoolBlock.equal_bytes(x, y), _) : Bool}
+      {==}
+
+def gt_succ_l(+a: Nat, +b: Nat, +gt: {Nat.is_gt(a, b) == True{} : Bool}) -> {Nat.is_gt(1n+a, b) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      Empty.absurd({True{} == True{} : Bool}, N.false_is_not_true(gt))
+    case 0n 1n+bp:
+      Empty.absurd({Nat.is_gt(1n, 1n+bp) == True{} : Bool}, N.false_is_not_true(gt))
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      gt_succ_l(ap, bp, gt)
+
+def le_add_r(+a: Nat, +b: Nat) -> {Nat.is_le(a, Nat.add(a, b)) == True{} : Bool}:
+  match a:
+    case 0n:
+      zero_le(b)
+    case 1n+ap:
+      le_add_r(ap, b)
+
+def le_imp_succ_gt(+a: Nat, +b: Nat, +le: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_gt(1n+b, a) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      Empty.absurd({Nat.is_gt(1n, 1n+ap) == True{} : Bool}, N.false_is_not_true(le))
+    case 1n+ap 1n+bp:
+      le_imp_succ_gt(ap, bp, le)
+
+def add_pos_eq_false(+a: Nat, +b: Nat, +pos: {Nat.is_gt(b, 0n) == True{} : Bool}) -> {Nat.is_eq(a, Nat.add(a, b)) == False{} : Bool}:
+  match a b:
+    case 0n 0n:
+      Empty.absurd({True{} == False{} : Bool}, N.false_is_not_true(pos))
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      Empty.absurd({Nat.is_eq(1n+ap, 1n+Nat.add(ap, 0n)) == False{} : Bool}, N.false_is_not_true(pos))
+    case 1n+ap 1n+bp:
+      add_pos_eq_false(ap, 1n+bp, {==})
+
+def blocks_find_match_above(+blks: +List<M.PoolBlock>, +start_h: Nat, +target_h: Nat, +owner: M.PoolBatch, +contig: {M.Blocks.heights_contig(blks, start_h) == True{} : Bool}, +gt: {Nat.is_gt(start_h, target_h) == True{} : Bool}) -> {M.Blocks.find_match_by_height(blks, target_h, owner) == M.HMiss{} : M.HeightMatch}:
+  match blks:
+    case Nil{}:
+      {==}
+    case Con{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Nil{}}:
+      +bh_eq = N.is_eq_sound(bh, start_h, and_true_l(Nat.is_eq(bh, start_h), True{}, contig))
+      +eq_f = Equal.trans(Bool, Nat.is_eq(bh, target_h), Nat.is_eq(start_h, target_h), False{}, Equal.cong(Nat, Bool, x => Nat.is_eq(x, target_h), bh, start_h, bh_eq), gt_to_eq_false(start_h, target_h, gt))
+      %Equal.sym(Bool, Nat.is_eq(bh, target_h), False{}, eq_f) : {Bool.pick(M.HeightMatch, _, M.HHead{owner, M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, M.HMiss{}) == M.HMiss{} : M.HeightMatch}
+      {==}
+    case Con{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Con{b2, t}}:
+      +bh_eq = N.is_eq_sound(bh, start_h, and_true_l(Nat.is_eq(bh, start_h), M.Blocks.heights_contig(Con{b2, t}, 1n+start_h), contig))
+      +tail_c = and_true_r(Nat.is_eq(bh, start_h), M.Blocks.heights_contig(Con{b2, t}, 1n+start_h), contig)
+      +eq_f = Equal.trans(Bool, Nat.is_eq(bh, target_h), Nat.is_eq(start_h, target_h), False{}, Equal.cong(Nat, Bool, x => Nat.is_eq(x, target_h), bh, start_h, bh_eq), gt_to_eq_false(start_h, target_h, gt))
+      %Equal.sym(Bool, Nat.is_eq(bh, target_h), False{}, eq_f) : {Bool.pick(M.HeightMatch, _, M.HDesc{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, M.Blocks.find_match_by_height(Con{b2, t}, target_h, owner)) == M.HMiss{} : M.HeightMatch}
+      blocks_find_match_above(Con{b2, t}, 1n+start_h, target_h, owner, tail_c, gt_succ_l(start_h, target_h, gt))
+
+def well_formed_frontier_ge(+stack: +List<M.PoolBatch>, +base_h: Nat, +wf: {M.Batches.well_formed(stack, base_h) == True{} : Bool}) -> {Nat.is_le(base_h, M.Batches.frontier_h(stack, base_h)) == True{} : Bool}:
+  match stack:
+    case Nil{}:
+      A.le_refl(base_h)
+    case Con{M.PoolBatch{bid, ph, blks}, t}:
+      +r = and_true_r(M.Batch.well_formed(M.PoolBatch{bid, ph, blks}), Bool.and(Nat.is_eq(ph, M.Batches.frontier_h(t, base_h)), M.Batches.well_formed(t, base_h)), wf)
+      +ph_eq_fh = N.is_eq_sound(ph, M.Batches.frontier_h(t, base_h), and_true_l(Nat.is_eq(ph, M.Batches.frontier_h(t, base_h)), M.Batches.well_formed(t, base_h), r))
+      +t_wf = and_true_r(Nat.is_eq(ph, M.Batches.frontier_h(t, base_h)), M.Batches.well_formed(t, base_h), r)
+      +b_le_fh = well_formed_frontier_ge(t, base_h, t_wf)
+      +b_le_ph = Equal.trans(Bool, Nat.is_le(base_h, ph), Nat.is_le(base_h, M.Batches.frontier_h(t, base_h)), True{}, Equal.cong(Nat, Bool, x => Nat.is_le(base_h, x), ph, M.Batches.frontier_h(t, base_h), ph_eq_fh), b_le_fh)
+      A.le_trans(base_h, ph, Nat.add(ph, M.Blocks.len(blks)), b_le_ph, le_add_r(ph, M.Blocks.len(blks)))
+
+def batches_find_match_skip_above(+above: +List<M.PoolBatch>, +rest: +List<M.PoolBatch>, +target_h: Nat, +wf: {M.Batches.well_formed(above, target_h) == True{} : Bool}) -> {M.Batches.find_match_by_height(Laws.list_append_batches(above, rest), target_h) == M.Batches.find_match_by_height(rest, target_h) : M.HeightMatch}:
+  match above:
+    case Nil{}:
+      {==}
+    case Con{M.PoolBatch{bid, ph, blks}, t}:
+      +wf_a = and_true_l(M.Batch.well_formed(M.PoolBatch{bid, ph, blks}), Bool.and(Nat.is_eq(ph, M.Batches.frontier_h(t, target_h)), M.Batches.well_formed(t, target_h)), wf)
+      +r = and_true_r(M.Batch.well_formed(M.PoolBatch{bid, ph, blks}), Bool.and(Nat.is_eq(ph, M.Batches.frontier_h(t, target_h)), M.Batches.well_formed(t, target_h)), wf)
+      +ph_eq_fh = N.is_eq_sound(ph, M.Batches.frontier_h(t, target_h), and_true_l(Nat.is_eq(ph, M.Batches.frontier_h(t, target_h)), M.Batches.well_formed(t, target_h), r))
+      +t_wf = and_true_r(Nat.is_eq(ph, M.Batches.frontier_h(t, target_h)), M.Batches.well_formed(t, target_h), r)
+      +wf_a_r = and_true_r(Nat.is_gt(M.Blocks.len(blks), 0n), Bool.and(M.Blocks.all_batch_id(blks, bid), M.Blocks.heights_contig(blks, 1n+ph)), wf_a)
+      +contig = and_true_r(M.Blocks.all_batch_id(blks, bid), M.Blocks.heights_contig(blks, 1n+ph), wf_a_r)
+      +t_le_fh = well_formed_frontier_ge(t, target_h, t_wf)
+      +t_le_ph = Equal.trans(Bool, Nat.is_le(target_h, ph), Nat.is_le(target_h, M.Batches.frontier_h(t, target_h)), True{}, Equal.cong(Nat, Bool, x => Nat.is_le(target_h, x), ph, M.Batches.frontier_h(t, target_h), ph_eq_fh), t_le_fh)
+      +gt = le_imp_succ_gt(target_h, ph, t_le_ph)
+      +miss = blocks_find_match_above(blks, 1n+ph, target_h, M.PoolBatch{bid, ph, blks}, contig, gt)
+      %Equal.sym(M.HeightMatch, M.Blocks.find_match_by_height(blks, target_h, M.PoolBatch{bid, ph, blks}), M.HMiss{}, miss) : {M.HeightMatch.or_else(_, M.Batches.find_match_by_height(Laws.list_append_batches(t, rest), target_h)) == M.Batches.find_match_by_height(rest, target_h) : M.HeightMatch}
+      batches_find_match_skip_above(t, rest, target_h, t_wf)
+
+def opt_to_hhead(+owner: M.PoolBatch, +m: Maybe<&2, M.PoolBlock>) -> M.HeightMatch:
+  match m:
+    case None{}:
+      M.HMiss{}
+    case Some{blk}:
+      M.HHead{owner, blk}
+
+def blocks_find_match_last(+blks: +List<M.PoolBlock>, +ph: Nat, +owner: M.PoolBatch, +pos: {Nat.is_gt(M.Blocks.len(blks), 0n) == True{} : Bool}, +contig: {M.Blocks.heights_contig(blks, 1n+ph) == True{} : Bool}) -> {M.Blocks.find_match_by_height(blks, Nat.add(ph, M.Blocks.len(blks)), owner) == opt_to_hhead(owner, M.Blocks.last(blks)) : M.HeightMatch}:
+  match blks:
+    case Nil{}:
+      Empty.absurd({M.HMiss{} == M.HMiss{} : M.HeightMatch}, N.false_is_not_true(pos))
+    case Con{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Nil{}}:
+      +add1 = Equal.trans(Nat, Nat.add(ph, 1n), 1n+Nat.add(ph, 0n), 1n+ph, N.add_succ(ph, 0n), Equal.cong(Nat, Nat, x => 1n+x, Nat.add(ph, 0n), ph, N.add_zero(ph)))
+      +bh_eq = N.is_eq_sound(bh, 1n+ph, and_true_l(Nat.is_eq(bh, 1n+ph), True{}, contig))
+      +eq_t = Equal.trans(Bool, Nat.is_eq(bh, Nat.add(ph, 1n)), Nat.is_eq(1n+ph, 1n+ph), True{}, Equal.trans(Bool, Nat.is_eq(bh, Nat.add(ph, 1n)), Nat.is_eq(1n+ph, Nat.add(ph, 1n)), Nat.is_eq(1n+ph, 1n+ph), Equal.cong(Nat, Bool, x => Nat.is_eq(x, Nat.add(ph, 1n)), bh, 1n+ph, bh_eq), Equal.cong(Nat, Bool, y => Nat.is_eq(1n+ph, y), Nat.add(ph, 1n), 1n+ph, add1)), N.is_eq_same(1n+ph))
+      %Equal.sym(Bool, Nat.is_eq(bh, Nat.add(ph, 1n)), True{}, eq_t) : {Bool.pick(M.HeightMatch, _, M.HHead{owner, M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, M.HMiss{}) == M.HHead{owner, M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}} : M.HeightMatch}
+      {==}
+    case Con{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}, Con{b2, t}}:
+      +bh_eq = N.is_eq_sound(bh, 1n+ph, and_true_l(Nat.is_eq(bh, 1n+ph), M.Blocks.heights_contig(Con{b2, t}, 1n+1n+ph), contig))
+      +tail_c = and_true_r(Nat.is_eq(bh, 1n+ph), M.Blocks.heights_contig(Con{b2, t}, 1n+1n+ph), contig)
+      +add_s = N.add_succ(ph, 1n+M.Blocks.len(t))
+      +eq_f = Equal.trans(Bool, Nat.is_eq(bh, Nat.add(ph, 1n+1n+M.Blocks.len(t))), Nat.is_eq(1n+ph, Nat.add(1n+ph, 1n+M.Blocks.len(t))), False{}, Equal.trans(Bool, Nat.is_eq(bh, Nat.add(ph, 1n+1n+M.Blocks.len(t))), Nat.is_eq(1n+ph, Nat.add(ph, 1n+1n+M.Blocks.len(t))), Nat.is_eq(1n+ph, Nat.add(1n+ph, 1n+M.Blocks.len(t))), Equal.cong(Nat, Bool, x => Nat.is_eq(x, Nat.add(ph, 1n+1n+M.Blocks.len(t))), bh, 1n+ph, bh_eq), Equal.cong(Nat, Bool, y => Nat.is_eq(1n+ph, y), Nat.add(ph, 1n+1n+M.Blocks.len(t)), Nat.add(1n+ph, 1n+M.Blocks.len(t)), add_s)), add_pos_eq_false(1n+ph, 1n+M.Blocks.len(t), {==}))
+      %Equal.sym(Bool, Nat.is_eq(bh, Nat.add(ph, 1n+1n+M.Blocks.len(t))), False{}, eq_f) : {Bool.pick(M.HeightMatch, _, M.HDesc{M.PoolBlock{bh, hs, tp, bp, sp, bid, ack, st}}, M.Blocks.find_match_by_height(Con{b2, t}, Nat.add(ph, 1n+1n+M.Blocks.len(t)), owner)) == opt_to_hhead(owner, M.Blocks.last(Con{b2, t})) : M.HeightMatch}
+      %Equal.sym(Nat, Nat.add(ph, 1n+1n+M.Blocks.len(t)), Nat.add(1n+ph, 1n+M.Blocks.len(t)), add_s) : {M.Blocks.find_match_by_height(Con{b2, t}, _, owner) == opt_to_hhead(owner, M.Blocks.last(Con{b2, t})) : M.HeightMatch}
+      blocks_find_match_last(Con{b2, t}, 1n+ph, owner, {==}, tail_c)
+
+def opt_blk_height(+m: Maybe<&2, M.PoolBlock>) -> Nat:
+  match m:
+    case None{}:
+      0n
+    case Some{M.PoolBlock{h, _, _, _, _, _, _, _}}:
+      h
+
+def blocks_last_height(+blks: +List<M.PoolBlock>, +ph: Nat, +pos: {Nat.is_gt(M.Blocks.len(blks), 0n) == True{} : Bool}, +contig: {M.Blocks.heights_contig(blks, 1n+ph) == True{} : Bool}) -> {opt_blk_height(M.Blocks.last(blks)) == Nat.add(ph, M.Blocks.len(blks)) : Nat}:
+  match blks:
+    case Nil{}:
+      Empty.absurd({0n == Nat.add(ph, 0n) : Nat}, N.false_is_not_true(pos))
+    case Con{M.PoolBlock{bh, _, _, _, _, _, _, _}, Nil{}}:
+      +add1 = Equal.trans(Nat, Nat.add(ph, 1n), 1n+Nat.add(ph, 0n), 1n+ph, N.add_succ(ph, 0n), Equal.cong(Nat, Nat, x => 1n+x, Nat.add(ph, 0n), ph, N.add_zero(ph)))
+      +bh_eq = N.is_eq_sound(bh, 1n+ph, and_true_l(Nat.is_eq(bh, 1n+ph), True{}, contig))
+      Equal.trans(Nat, bh, 1n+ph, Nat.add(ph, 1n), bh_eq, Equal.sym(Nat, Nat.add(ph, 1n), 1n+ph, add1))
+    case Con{M.PoolBlock{bh, _, _, _, _, _, _, _}, Con{b2, t}}:
+      +tail_c = and_true_r(Nat.is_eq(bh, 1n+ph), M.Blocks.heights_contig(Con{b2, t}, 1n+1n+ph), contig)
+      Equal.trans(Nat, opt_blk_height(M.Blocks.last(Con{b2, t})), Nat.add(1n+ph, 1n+M.Blocks.len(t)), Nat.add(ph, 1n+1n+M.Blocks.len(t)), blocks_last_height(Con{b2, t}, 1n+ph, {==}, tail_c), Equal.sym(Nat, Nat.add(ph, 1n+1n+M.Blocks.len(t)), Nat.add(1n+ph, 1n+M.Blocks.len(t)), N.add_succ(ph, 1n+M.Blocks.len(t))))
+
+def opt_is_some(+m: Maybe<&2, M.PoolBlock>) -> Bool:
+  match m:
+    case None{}:
+      False{}
+    case Some{_}:
+      True{}
+
+def blocks_last_is_some(+blks: +List<M.PoolBlock>, +pos: {Nat.is_gt(M.Blocks.len(blks), 0n) == True{} : Bool}) -> {opt_is_some(M.Blocks.last(blks)) == True{} : Bool}:
+  match blks:
+    case Nil{}:
+      Empty.absurd({False{} == True{} : Bool}, N.false_is_not_true(pos))
+    case Con{_, Nil{}}:
+      {==}
+    case Con{_, Con{b2, t}}:
+      blocks_last_is_some(Con{b2, t}, {==})
+
+def or_else_opt_hhead(+b1: M.PoolBatch, +m: Maybe<&2, M.PoolBlock>, +rest: M.HeightMatch, +is_s: {opt_is_some(m) == True{} : Bool}) -> {M.HeightMatch.or_else(opt_to_hhead(b1, m), rest) == opt_to_hhead(b1, m) : M.HeightMatch}:
+  match m:
+    case None{}:
+      Empty.absurd({rest == M.HMiss{} : M.HeightMatch}, N.false_is_not_true(is_s))
+    case Some{blk}:
+      {==}
+
+def match_hhead_eq_same_bytes(+b1: M.PoolBatch, +b2: M.PoolBatch, +m1: Maybe<&2, M.PoolBlock>, +m2: Maybe<&2, M.PoolBlock>, +s1: {opt_is_some(m1) == True{} : Bool}, +s2: {opt_is_some(m2) == True{} : Bool}, +h1_eq: {opt_blk_height(m1) == M.Batch.end_h(b1) : Nat}, +h2_eq: {opt_blk_height(m2) == M.Batch.end_h(b2) : Nat}, +end_eq: {M.Batch.end_h(b2) == M.Batch.end_h(b1) : Nat}, +hash_eq: {Nat.is_eq(M.PoolBlock.hash_of_opt(m2), M.PoolBlock.hash_of_opt(m1)) == True{} : Bool}) -> {M.AcctPool.match_is_dup_noop(b2, m2, opt_to_hhead(b1, m1), True{}) == M.Blocks.equal_bytes(M.Batch.blocks_of(b2), M.Batch.blocks_of(b1)) : Bool}:
+  match m1 m2:
+    case None{} _:
+      Empty.absurd({M.AcctPool.match_is_dup_noop(b2, m2, M.HMiss{}, True{}) == M.Blocks.equal_bytes(M.Batch.blocks_of(b2), M.Batch.blocks_of(b1)) : Bool}, N.false_is_not_true(s1))
+    case Some{_} None{}:
+      Empty.absurd({False{} == M.Blocks.equal_bytes(M.Batch.blocks_of(b2), M.Batch.blocks_of(b1)) : Bool}, N.false_is_not_true(s2))
+    case Some{M.PoolBlock{ht1, hs1, _, _, _, _, _, _}} Some{M.PoolBlock{ht2, hs2, _, _, _, _, _, _}}:
+      +ht_eq = Equal.trans(Nat, ht2, M.Batch.end_h(b2), ht1, h2_eq, Equal.trans(Nat, M.Batch.end_h(b2), M.Batch.end_h(b1), ht1, end_eq, Equal.sym(Nat, ht1, M.Batch.end_h(b1), h1_eq)))
+      +ht_is_eq = Equal.trans(Bool, Nat.is_eq(ht2, ht1), Nat.is_eq(ht1, ht1), True{}, Equal.cong(Nat, Bool, x => Nat.is_eq(x, ht1), ht2, ht1, ht_eq), N.is_eq_same(ht1))
+      +sid_t = and_intro(Nat.is_eq(ht2, ht1), Nat.is_eq(hs2, hs1), ht_is_eq, hash_eq)
+      %Equal.sym(Bool, Bool.and(Nat.is_eq(ht2, ht1), Nat.is_eq(hs2, hs1)), True{}, sid_t) : {Bool.and(_, M.Blocks.equal_bytes(M.Batch.blocks_of(b1), M.Batch.blocks_of(b2))) == M.Blocks.equal_bytes(M.Batch.blocks_of(b2), M.Batch.blocks_of(b1)) : Bool}
+      blocks_equal_bytes_sym(M.Batch.blocks_of(b1), M.Batch.blocks_of(b2))
+
+def law10_dup_eq_same_bytes(+above: +List<M.PoolBatch>, +b1: M.PoolBatch, +b2: M.PoolBatch, +kept: +List<M.PoolBatch>, +wf1: {M.Batch.well_formed(b1) == True{} : Bool}, +wf2: {M.Batch.well_formed(b2) == True{} : Bool}, +same_id: {M.Batch.same_id(b2, b1) == True{} : Bool}, +above_wf: {M.Batches.well_formed(above, M.Batch.end_h(b2)) == True{} : Bool}) -> {M.AcctPool.is_pending_dup_noop(Laws.list_append_batches(above, Con{b1, kept}), b2, True{}) == M.Batch.same_bytes(b2, b1) : Bool}:
+  match b1 b2:
+    case M.PoolBatch{bid1, ph1, blks1} M.PoolBatch{bid2, ph2, blks2}:
+      +pb1 = mk_batch(bid1, ph1, blks1)
+      +pb2 = mk_batch(bid2, ph2, blks2)
+      +pos1 = and_true_l(Nat.is_gt(M.Blocks.len(blks1), 0n), Bool.and(M.Blocks.all_batch_id(blks1, bid1), M.Blocks.heights_contig(blks1, 1n+ph1)), wf1)
+      +r1 = and_true_r(Nat.is_gt(M.Blocks.len(blks1), 0n), Bool.and(M.Blocks.all_batch_id(blks1, bid1), M.Blocks.heights_contig(blks1, 1n+ph1)), wf1)
+      +c1 = and_true_r(M.Blocks.all_batch_id(blks1, bid1), M.Blocks.heights_contig(blks1, 1n+ph1), r1)
+      +pos2 = and_true_l(Nat.is_gt(M.Blocks.len(blks2), 0n), Bool.and(M.Blocks.all_batch_id(blks2, bid2), M.Blocks.heights_contig(blks2, 1n+ph2)), wf2)
+      +r2 = and_true_r(Nat.is_gt(M.Blocks.len(blks2), 0n), Bool.and(M.Blocks.all_batch_id(blks2, bid2), M.Blocks.heights_contig(blks2, 1n+ph2)), wf2)
+      +c2 = and_true_r(M.Blocks.all_batch_id(blks2, bid2), M.Blocks.heights_contig(blks2, 1n+ph2), r2)
+      +end_eq = N.is_eq_sound(M.Batch.end_h(pb2), M.Batch.end_h(pb1), and_true_l(Nat.is_eq(M.Batch.end_h(pb2), M.Batch.end_h(pb1)), Nat.is_eq(M.Batch.head_hash(pb2), M.Batch.head_hash(pb1)), same_id))
+      +hash_eq = and_true_r(Nat.is_eq(M.Batch.end_h(pb2), M.Batch.end_h(pb1)), Nat.is_eq(M.Batch.head_hash(pb2), M.Batch.head_hash(pb1)), same_id)
+      +s1 = blocks_last_is_some(blks1, pos1)
+      +s2 = blocks_last_is_some(blks2, pos2)
+      +skip = batches_find_match_skip_above(above, Con{pb1, kept}, M.Batch.end_h(pb2), above_wf)
+      +f_b1 = Equal.trans(M.HeightMatch, M.Blocks.find_match_by_height(blks1, M.Batch.end_h(pb2), pb1), M.Blocks.find_match_by_height(blks1, M.Batch.end_h(pb1), pb1), opt_to_hhead(pb1, M.Blocks.last(blks1)), Equal.cong(Nat, M.HeightMatch, h => M.Blocks.find_match_by_height(blks1, h, pb1), M.Batch.end_h(pb2), M.Batch.end_h(pb1), end_eq), blocks_find_match_last(blks1, ph1, pb1, pos1, c1))
+      +f_con = Equal.trans(M.HeightMatch, M.Batches.find_match_by_height(Con{pb1, kept}, M.Batch.end_h(pb2)), M.HeightMatch.or_else(opt_to_hhead(pb1, M.Blocks.last(blks1)), M.Batches.find_match_by_height(kept, M.Batch.end_h(pb2))), opt_to_hhead(pb1, M.Blocks.last(blks1)), Equal.cong(M.HeightMatch, M.HeightMatch, x => M.HeightMatch.or_else(x, M.Batches.find_match_by_height(kept, M.Batch.end_h(pb2))), M.Blocks.find_match_by_height(blks1, M.Batch.end_h(pb2), pb1), opt_to_hhead(pb1, M.Blocks.last(blks1)), f_b1), or_else_opt_hhead(pb1, M.Blocks.last(blks1), M.Batches.find_match_by_height(kept, M.Batch.end_h(pb2)), s1))
+      +f_all = Equal.trans(M.HeightMatch, M.Batches.find_match_by_height(Laws.list_append_batches(above, Con{pb1, kept}), M.Batch.end_h(pb2)), M.Batches.find_match_by_height(Con{pb1, kept}, M.Batch.end_h(pb2)), opt_to_hhead(pb1, M.Blocks.last(blks1)), skip, f_con)
+      +lhs_eq = Equal.trans(Bool, M.AcctPool.is_pending_dup_noop(Laws.list_append_batches(above, Con{pb1, kept}), pb2, True{}), M.AcctPool.match_is_dup_noop(pb2, M.Blocks.last(blks2), opt_to_hhead(pb1, M.Blocks.last(blks1)), True{}), M.Blocks.equal_bytes(blks2, blks1), Equal.cong(M.HeightMatch, Bool, hm => M.AcctPool.match_is_dup_noop(pb2, M.Blocks.last(blks2), hm, True{}), M.Batches.find_match_by_height(Laws.list_append_batches(above, Con{pb1, kept}), M.Batch.end_h(pb2)), opt_to_hhead(pb1, M.Blocks.last(blks1)), f_all), match_hhead_eq_same_bytes(pb1, pb2, M.Blocks.last(blks1), M.Blocks.last(blks2), s1, s2, blocks_last_height(blks1, ph1, pos1, c1), blocks_last_height(blks2, ph2, pos2, c2), end_eq, hash_eq))
+      %Equal.sym(Bool, M.Batch.same_id(pb2, pb1), True{}, same_id) : {M.AcctPool.is_pending_dup_noop(Laws.list_append_batches(above, Con{pb1, kept}), pb2, True{}) == Bool.and(_, M.Blocks.equal_bytes(blks2, blks1)) : Bool}
+      lhs_eq
+
+def law10_pick_sb(+same_b: Bool, +sh: Nat, +sb: Nat, +above: +List<M.PoolBatch>, +b1: M.PoolBatch, +b2: M.PoolBatch, +kept: +List<M.PoolBatch>, +same_id: {M.Batch.same_id(b2, b1) == True{} : Bool}, +above_wf: {M.Batches.well_formed(above, M.Batch.end_h(b2)) == True{} : Bool}, +fits_all: {Nat.is_le(Nat.add(M.Batches.spend(above), Nat.add(M.Batch.spend(b2), M.Batches.spend(kept))), sb) == True{} : Bool}) -> {Bool.pick(M.PoolStepOut, same_b, M.PoolOk{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}}, Bool.pick(M.PoolStepOut, M.Batch.same_id(b2, b1), Bool.pick(M.PoolStepOut, same_b, M.PoolOk{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}}, M.AcctPool.try_replace_keep(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, sh, sb, above, kept, b2)), Bool.pick(M.PoolStepOut, True{}, M.AcctPool.try_push(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, sh, sb, kept, b2), M.PoolRefused{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}}))) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, same_b, Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}:
   match same_b:
     case True{}:
       {==}
     case False{}:
       +orig = mk_pool(sh, sb, Laws.list_append_batches(above, Con{b1, kept}))
+      %Equal.sym(Bool, M.Batch.same_id(b2, b1), True{}, same_id) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_replace_keep(orig, sh, sb, above, kept, b2), Bool.pick(M.PoolStepOut, True{}, M.AcctPool.try_push(orig, sh, sb, kept, b2), M.PoolRefused{orig})) == M.PoolOk{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b2, kept})}} : M.PoolStepOut}
       +fits_b2 = le_of_add_le_r(M.Batches.spend(above), Nat.add(M.Batch.spend(b2), M.Batches.spend(kept)), sb, fits_all)
       %Equal.sym(Bool, Nat.is_le(Nat.add(M.Batch.spend(b2), M.Batches.spend(kept)), sb), True{}, fits_b2) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{M.AcctPool{sh, sb, M.Batches.readd_kept(M.Batches.rev(above, Nil{}), sh, sb, Con{b2, kept})}}, M.PoolRefused{orig}) == M.PoolOk{M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b2, kept})}} : M.PoolStepOut}
       +rk = readd_kept_keeps_all(above, sh, sb, b2, kept, Nil{}, above_wf, fits_all)
       Equal.cong(+List<M.PoolBatch>, M.PoolStepOut, r => M.PoolOk{M.AcctPool{sh, sb, r}}, M.Batches.readd_kept(M.Batches.rev(above, Nil{}), sh, sb, Con{b2, kept}), Laws.list_append_batches(above, Con{b2, kept}), rk)
 
-def Laws.force_add_identical_and_commit_keep_later_pending(sh, sb, above, b1, b2, kept, wf2, same_prev, above_gt, not_old, not_ff, same_id, above_wf, fits_all):
+def law10_keep_later(+sh: Nat, +sb: Nat, +above: +List<M.PoolBatch>, +b1: M.PoolBatch, +b2: M.PoolBatch, +kept: +List<M.PoolBatch>, +wf1: {M.Batch.well_formed(b1) == True{} : Bool}, +wf2: {M.Batch.well_formed(b2) == True{} : Bool}, +same_prev: {M.Batch.prev_h(b1) == M.Batch.prev_h(b2) : Nat}, +above_gt: {Laws.batches_all_prev_gt(above, M.Batch.prev_h(b2)) == True{} : Bool}, +not_old: {Nat.is_lt(M.Batch.prev_h(b2), sh) == False{} : Bool}, +not_ff: {Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(Laws.list_append_batches(above, Con{b1, kept}), sh)) == False{} : Bool}, +same_id: {M.Batch.same_id(b2, b1) == True{} : Bool}, +above_wf: {M.Batches.well_formed(above, M.Batch.end_h(b2)) == True{} : Bool}, +fits_all: {Nat.is_le(Nat.add(M.Batches.spend(above), Nat.add(M.Batch.spend(b2), M.Batches.spend(kept))), sb) == True{} : Bool}) -> {M.AcctPool.insert(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, b2, True{}) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}:
   +bs = Laws.list_append_batches(above, Con{b1, kept})
   +orig = mk_pool(sh, sb, bs)
   +sp_eq = split_at_skip_gt(above, b1, kept, M.Batch.prev_h(b2), above_gt, same_prev)
+  +dup_eq = law10_dup_eq_same_bytes(above, b1, b2, kept, wf1, wf2, same_id, above_wf)
   %Equal.sym(Bool, M.Batch.well_formed(b2), True{}, wf2) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.insert_valid(orig, sh, sb, bs, b2, True{}), M.PoolRefused{orig}) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
   %Equal.sym(Bool, Nat.is_lt(M.Batch.prev_h(b2), sh), False{}, not_old) : {Bool.pick(M.PoolStepOut, _, M.PoolRefused{orig}, Bool.pick(M.PoolStepOut, Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(bs, sh)), M.AcctPool.try_push(orig, sh, sb, bs, b2), M.AcctPool.insert_replace(orig, sh, sb, bs, b2, True{}, M.Batches.split_at(bs, M.Batch.prev_h(b2))))) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
   %Equal.sym(Bool, Nat.is_eq(M.Batch.prev_h(b2), M.Batches.frontier_h(bs, sh)), False{}, not_ff) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, bs, b2), M.AcctPool.insert_replace(orig, sh, sb, bs, b2, True{}, M.Batches.split_at(bs, M.Batch.prev_h(b2)))) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
   %Equal.sym(M.SplitRes, M.Batches.split_at(bs, M.Batch.prev_h(b2)), M.SplitFound{above, b1, kept}, sp_eq) : {M.AcctPool.insert_replace(orig, sh, sb, bs, b2, True{}, _) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
-  %Equal.sym(Bool, M.Batch.same_id(b2, b1), True{}, same_id) : {Bool.pick(M.PoolStepOut, _, Bool.pick(M.PoolStepOut, M.Batch.same_bytes(b2, b1), M.PoolOk{orig}, M.AcctPool.try_replace_keep(orig, sh, sb, above, kept, b2)), Bool.pick(M.PoolStepOut, True{}, M.AcctPool.try_push(orig, sh, sb, kept, b2), M.PoolRefused{orig})) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
-  law10_pick_sb(M.Batch.same_bytes(b2, b1), sh, sb, above, b1, b2, kept, above_wf, fits_all)
+  %Equal.sym(Bool, M.AcctPool.is_pending_dup_noop(bs, b2, True{}), M.Batch.same_bytes(b2, b1), dup_eq) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b2, True{}, M.SplitFound{above, b1, kept})) == M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), bs, Laws.list_append_batches(above, Con{b2, kept}))}} : M.PoolStepOut}
+  law10_pick_sb(M.Batch.same_bytes(b2, b1), sh, sb, above, b1, b2, kept, same_id, above_wf, fits_all)
+
+def block_same_id_eq_spec(+a: M.PoolBlock, +b: M.PoolBlock) -> {M.PoolBlock.same_id_blocks(a, b) == Laws.spec_block_same_id(a, b) : Bool}:
+  match a b:
+    case M.PoolBlock{_, _, _, _, _, _, _, _} M.PoolBlock{_, _, _, _, _, _, _, _}:
+      {==}
+
+def match_dup_eq_spec(+cand: M.PoolBatch, +c_blk: M.PoolBlock, +hm: M.HeightMatch, +force: Bool) -> {M.AcctPool.match_is_dup_noop(cand, Some{c_blk}, hm, force) == Laws.spec_dup_noop(cand, c_blk, hm, force) : Bool}:
+  match hm:
+    case M.HMiss{}:
+      {==}
+    case M.HHead{eb, eh}:
+      Equal.cong(Bool, Bool, x => Bool.and(x, Bool.or(Bool.not(force), M.Blocks.equal_bytes(M.Batch.blocks_of(eb), M.Batch.blocks_of(cand)))), M.PoolBlock.same_id_blocks(c_blk, eh), Laws.spec_block_same_id(c_blk, eh), block_same_id_eq_spec(c_blk, eh))
+    case M.HDesc{eblk}:
+      Equal.cong(Bool, Bool, x => Bool.and(x, Bool.or(Bool.not(force), Bool.and(Nat.is_eq(M.Batch.len(cand), 1n), M.PoolBlock.equal_bytes(eblk, c_blk)))), M.PoolBlock.same_id_blocks(c_blk, eblk), Laws.spec_block_same_id(c_blk, eblk), block_same_id_eq_spec(c_blk, eblk))
+
+def law10_dup_desc_noop(+sh: Nat, +sb: Nat, +bs_dup: +List<M.PoolBatch>, +dup: M.PoolBatch, +force_dup: Bool, +hm: M.HeightMatch, +c_blk: M.PoolBlock, +wf_dup: {M.Batch.well_formed(dup) == True{} : Bool}, +dup_not_old: {Nat.is_lt(M.Batch.prev_h(dup), sh) == False{} : Bool}, +dup_not_ff: {Nat.is_eq(M.Batch.prev_h(dup), M.Batches.frontier_h(bs_dup, sh)) == False{} : Bool}, +dup_match: {M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)) == hm : M.HeightMatch}, +dup_head: {M.Batch.head(dup) == Some{c_blk} : Maybe<&2, M.PoolBlock>}, +dup_spec: {Laws.spec_dup_noop(dup, c_blk, hm, force_dup) == True{} : Bool}) -> {M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup) == M.PoolOk{M.AcctPool{sh, sb, bs_dup}} : M.PoolStepOut}:
+  +orig = mk_pool(sh, sb, bs_dup)
+  +h1 = Equal.cong(Maybe<&2, M.PoolBlock>, Bool, m => M.AcctPool.match_is_dup_noop(dup, m, M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)), force_dup), M.Batch.head(dup), Some{c_blk}, dup_head)
+  +h2 = Equal.cong(M.HeightMatch, Bool, m => M.AcctPool.match_is_dup_noop(dup, Some{c_blk}, m, force_dup), M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)), hm, dup_match)
+  +h3 = Equal.trans(Bool, M.AcctPool.match_is_dup_noop(dup, Some{c_blk}, hm, force_dup), Laws.spec_dup_noop(dup, c_blk, hm, force_dup), True{}, match_dup_eq_spec(dup, c_blk, hm, force_dup), dup_spec)
+  +dup_t = Equal.trans(Bool, M.AcctPool.is_pending_dup_noop(bs_dup, dup, force_dup), M.AcctPool.match_is_dup_noop(dup, Some{c_blk}, hm, force_dup), True{}, Equal.trans(Bool, M.AcctPool.is_pending_dup_noop(bs_dup, dup, force_dup), M.AcctPool.match_is_dup_noop(dup, Some{c_blk}, M.Batches.find_match_by_height(bs_dup, M.Batch.end_h(dup)), force_dup), M.AcctPool.match_is_dup_noop(dup, Some{c_blk}, hm, force_dup), h1, h2), h3)
+  %Equal.sym(Bool, M.Batch.well_formed(dup), True{}, wf_dup) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.insert_valid(orig, sh, sb, bs_dup, dup, force_dup), M.PoolRefused{orig}) == M.PoolOk{orig} : M.PoolStepOut}
+  %Equal.sym(Bool, Nat.is_lt(M.Batch.prev_h(dup), sh), False{}, dup_not_old) : {Bool.pick(M.PoolStepOut, _, M.PoolRefused{orig}, Bool.pick(M.PoolStepOut, Nat.is_eq(M.Batch.prev_h(dup), M.Batches.frontier_h(bs_dup, sh)), M.AcctPool.try_push(orig, sh, sb, bs_dup, dup), M.AcctPool.insert_replace(orig, sh, sb, bs_dup, dup, force_dup, M.Batches.split_at(bs_dup, M.Batch.prev_h(dup))))) == M.PoolOk{orig} : M.PoolStepOut}
+  %Equal.sym(Bool, Nat.is_eq(M.Batch.prev_h(dup), M.Batches.frontier_h(bs_dup, sh)), False{}, dup_not_ff) : {Bool.pick(M.PoolStepOut, _, M.AcctPool.try_push(orig, sh, sb, bs_dup, dup), M.AcctPool.insert_replace(orig, sh, sb, bs_dup, dup, force_dup, M.Batches.split_at(bs_dup, M.Batch.prev_h(dup)))) == M.PoolOk{orig} : M.PoolStepOut}
+  %Equal.sym(Bool, M.AcctPool.is_pending_dup_noop(bs_dup, dup, force_dup), True{}, dup_t) : {Bool.pick(M.PoolStepOut, _, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs_dup, dup, force_dup, M.Batches.split_at(bs_dup, M.Batch.prev_h(dup)))) == M.PoolOk{orig} : M.PoolStepOut}
+  {==}
+
+def Laws.force_add_identical_and_commit_keep_later_pending(sh, sb, above, b1, b2, kept, wf1, wf2, same_prev, above_gt, not_old, not_ff, same_id, above_wf, fits_all, bs_dup, dup, force_dup, hm, c_blk, wf_dup, dup_not_old, dup_not_ff, dup_match, dup_head, dup_spec):
+  +p1 = law10_keep_later(sh, sb, above, b1, b2, kept, wf1, wf2, same_prev, above_gt, not_old, not_ff, same_id, above_wf, fits_all)
+  +p2 = law10_dup_desc_noop(sh, sb, bs_dup, dup, force_dup, hm, c_blk, wf_dup, dup_not_old, dup_not_ff, dup_match, dup_head, dup_spec)
+  +e1 = Equal.cong(M.PoolStepOut, Laws.StepPair, x => Laws.StepPair{x, M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)}, M.AcctPool.insert(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, b2, True{}), M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}}, p1)
+  +e2 = Equal.cong(M.PoolStepOut, Laws.StepPair, y => Laws.StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}}, y}, M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup), M.PoolOk{M.AcctPool{sh, sb, bs_dup}}, p2)
+  Equal.trans(Laws.StepPair, Laws.StepPair{M.AcctPool.insert(M.AcctPool{sh, sb, Laws.list_append_batches(above, Con{b1, kept})}, b2, True{}), M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)}, Laws.StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}}, M.AcctPool.insert(M.AcctPool{sh, sb, bs_dup}, dup, force_dup)}, Laws.StepPair{M.PoolOk{M.AcctPool{sh, sb, Bool.pick(+List<M.PoolBatch>, M.Batch.same_bytes(b2, b1), Laws.list_append_batches(above, Con{b1, kept}), Laws.list_append_batches(above, Con{b2, kept}))}}, M.PoolOk{M.AcctPool{sh, sb, bs_dup}}}, e1, e2)
 
 # Law 11: rebase_preserves_valid_suffix_and_evicts_above_frontier
 def batches_append_assoc(+xs: +List<M.PoolBatch>, +ys: +List<M.PoolBatch>, +zs: +List<M.PoolBatch>) -> {Laws.list_append_batches(Laws.list_append_batches(xs, ys), zs) == Laws.list_append_batches(xs, Laws.list_append_batches(ys, zs)) : +List<M.PoolBatch>}:
@@ -1130,7 +1413,7 @@ def insert_replace_all_end_le_pick(+same_id: Bool, +noop: Bool, +prio: Bool, +or
     case False{} _ False{}:
       orig_le
 
-def insert_replace_all_end_le(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +h: Nat, +orig_le: {M.Batches.all_end_le(M.AcctPool.batches_of(orig), h) == True{} : Bool}, +b_ok: {Nat.is_le(M.Batch.end_h(b), h) == True{} : Bool}, +sp_le: {split_all_end_le(sp, h) == True{} : Bool}) -> {M.Batches.all_end_le(M.AcctPool.batches_of(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))), h) == True{} : Bool}:
+def insert_replace_all_end_le_split(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +h: Nat, +orig_le: {M.Batches.all_end_le(M.AcctPool.batches_of(orig), h) == True{} : Bool}, +b_ok: {Nat.is_le(M.Batch.end_h(b), h) == True{} : Bool}, +sp_le: {split_all_end_le(sp, h) == True{} : Bool}) -> {M.Batches.all_end_le(M.AcctPool.batches_of(M.PoolStepOut.pool(M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp))), h) == True{} : Bool}:
   match sp:
     case M.SplitMiss{}:
       orig_le
@@ -1138,6 +1421,16 @@ def insert_replace_all_end_le(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<
       +ea = and_true_l(M.Batches.all_end_le(above, h), M.Batches.all_end_le(kept, h), sp_le)
       +ek = and_true_r(M.Batches.all_end_le(above, h), M.Batches.all_end_le(kept, h), sp_le)
       insert_replace_all_end_le_pick(M.Batch.same_id(b, comp), Bool.or(Bool.not(force), M.Batch.same_bytes(b, comp)), M.Pool.priority_ok(b, comp, force), orig, sh, sb, above, kept, b, h, orig_le, b_ok, ea, ek)
+
+def insert_replace_all_end_le_dup(+dup: Bool, +orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +h: Nat, +orig_le: {M.Batches.all_end_le(M.AcctPool.batches_of(orig), h) == True{} : Bool}, +b_ok: {Nat.is_le(M.Batch.end_h(b), h) == True{} : Bool}, +sp_le: {split_all_end_le(sp, h) == True{} : Bool}) -> {M.Batches.all_end_le(M.AcctPool.batches_of(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, dup, M.PoolOk{orig}, M.AcctPool.insert_replace.split(orig, sh, sb, bs, b, force, sp)))), h) == True{} : Bool}:
+  match dup:
+    case True{}:
+      orig_le
+    case False{}:
+      insert_replace_all_end_le_split(orig, sh, sb, bs, b, force, sp, h, orig_le, b_ok, sp_le)
+
+def insert_replace_all_end_le(+orig: M.AcctPool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +sp: M.SplitRes, +h: Nat, +orig_le: {M.Batches.all_end_le(M.AcctPool.batches_of(orig), h) == True{} : Bool}, +b_ok: {Nat.is_le(M.Batch.end_h(b), h) == True{} : Bool}, +sp_le: {split_all_end_le(sp, h) == True{} : Bool}) -> {M.Batches.all_end_le(M.AcctPool.batches_of(M.PoolStepOut.pool(M.AcctPool.insert_replace(orig, sh, sb, bs, b, force, sp))), h) == True{} : Bool}:
+  insert_replace_all_end_le_dup(M.AcctPool.is_pending_dup_noop(bs, b, force), orig, sh, sb, bs, b, force, sp, h, orig_le, b_ok, sp_le)
 
 def insert_valid_all_end_le_pick(+too_old: Bool, +is_ff: Bool, +sh: Nat, +sb: Nat, +bs: +List<M.PoolBatch>, +b: M.PoolBatch, +force: Bool, +h: Nat, +bs_le: {M.Batches.all_end_le(bs, h) == True{} : Bool}, +b_ok: {Nat.is_le(M.Batch.end_h(b), h) == True{} : Bool}) -> {M.Batches.all_end_le(M.AcctPool.batches_of(M.PoolStepOut.pool(Bool.pick(M.PoolStepOut, too_old, M.PoolRefused{M.AcctPool{sh, sb, bs}}, Bool.pick(M.PoolStepOut, is_ff, M.AcctPool.try_push(M.AcctPool{sh, sb, bs}, sh, sb, bs, b), M.AcctPool.insert_replace(M.AcctPool{sh, sb, bs}, sh, sb, bs, b, force, M.Batches.split_at(bs, M.Batch.prev_h(b))))))), h) == True{} : Bool}:
   match too_old is_ff:

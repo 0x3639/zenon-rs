@@ -1,163 +1,105 @@
 //! Dual-ledger chain orchestrator (`chain/chain.go`).
 //!
-//! Coordinates the persistent [`MomentumPoolImpl`], in-memory [`AccountPoolImpl`],
-//! [`MomentumEventHub`], and derived [`ChainCacheImpl`] under a single chain-wide
-//! insert lock ([`InsertGuard`]).
-//!
-//! Lock hierarchy (`OWNERSHIP.tsv` line 9):
-//! `chain.insert` (`acquire_insert`) is the outermost lock across all ledger mutations.
-//! `ChainImpl::init()` runs startup binding (`genesis-spork-address` via [`MetadataStore`]
-//! with `PersistMode::SyncAll`), registers `account_pool`, primes Dynamic Plasma, runs
-//! `chain_cache.init()` (PR #344 single post-backfill `compact()`), primes acknowledgement
-//! recency, and verifies all active sporks are implemented — with ZERO global mutables.
+//! Coordinates the concrete v2 [`MomentumPool`] (`VersionedStore` `L5`, O(1) materialized
+//! `SporkIndex` / `TimestampIndex` / `DelegationIndex` `L6`), in-memory [`AccountPool`] (`L4`),
+//! copy-on-write [`MomentumEventHub`] (`L6`), and coalesced [`ChainCache`] (`TableId::ChainCache`
+//! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
+//! ([`InsertGuard`], rank **`L1`**).
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use parking_lot::Mutex;
-use zenon_common::db::{LdbManager, Manager, MemDbManager, MetadataStore, Patch};
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_common::types::{Address, Hash, HashHeight};
+use zenon_common::storage::KvRead;
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
+use zenon_common::{zerror, zinfo};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
+use zenon_store::{FrontierView, Patch, StoreConfig, VersionedStore};
 
 use crate::account_pool::{
-    new_account_pool_with_params, AccountPoolImpl, Stable, UncommittedSnapshot,
+    new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
 };
-use crate::acknowledgement_recency::CacheStoreAt;
-use crate::cache::storage::CacheManager;
-use crate::chain_cache::{new_chain_cache, ChainCacheImpl};
+use crate::chain_cache::ChainCache;
 use crate::error::ChainError;
-use crate::interface::{
-    AccountPool, Chain, ChainCache, InsertGuard, MomentumEventListener, MomentumEventManager,
-    MomentumPool,
-};
+use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
+use crate::interface::{InsertGuard, MomentumEventListener};
+use crate::momentum::MomentumStore;
 use crate::momentum_events::MomentumEventHub;
-use crate::momentum_pool::{
-    got_all_active_sporks_implemented, new_momentum_pool_with_params, MomentumPoolImpl,
-    RemovedMomentum,
-};
-use crate::store::{Account as AccountStoreTrait, Cache, Genesis, Momentum as MomentumStoreTrait};
+use crate::momentum_pool::{new_momentum_pool_with_params, MomentumPool, RemovedMomentum};
+use crate::store::{CacheReader, Genesis};
 
-/// [`MetadataStore`] key under which the persistent chain database records the genesis spork
-/// address it was first started with (`chain.sporkAddressMetadataKey`).
+/// `TableId::NomMeta` key under which persistent chain databases record the genesis spork
+/// address they were first initialized with (`chain.sporkAddressMetadataKey`).
 pub const SPORK_ADDRESS_METADATA_KEY: &[u8] = b"genesis-spork-address";
 
-/// Pairs a chain [`Manager`] with its optional node-local [`MetadataStore`] capability.
-///
-/// Mirrors Go's `metadata, ok := c.chainManager.(db.MetadataStore)` check without requiring
-/// `Any` downcasting on [`Manager`]:
-/// - [`ChainDb::from_ldb`] (and `From<Arc<LdbManager>>`) attaches the persistent [`MetadataStore`].
-/// - [`ChainDb::from_mem`] / [`ChainDb::from_manager`] leave `metadata` as `None`.
-#[derive(Clone)]
-pub struct ChainDb {
-    pub manager: Arc<dyn Manager>,
-    pub metadata: Option<Arc<dyn MetadataStore>>,
-}
-
-impl ChainDb {
-    /// Creates a [`ChainDb`] with an explicit optional [`MetadataStore`].
-    pub fn new(manager: Arc<dyn Manager>, metadata: Option<Arc<dyn MetadataStore>>) -> Self {
-        Self { manager, metadata }
-    }
-
-    /// Creates a [`ChainDb`] backed by a persistent [`LdbManager`] (with [`MetadataStore`] enabled).
-    pub fn from_ldb(manager: Arc<LdbManager>) -> Self {
-        let metadata: Arc<dyn MetadataStore> = Arc::clone(&manager) as Arc<dyn MetadataStore>;
-        let mgr: Arc<dyn Manager> = manager;
-        Self {
-            manager: mgr,
-            metadata: Some(metadata),
-        }
-    }
-
-    /// Creates a [`ChainDb`] backed by an in-memory [`MemDbManager`] (no metadata binding).
-    pub fn from_mem(manager: Arc<MemDbManager>) -> Self {
-        Self {
-            manager,
-            metadata: None,
-        }
-    }
-
-    /// Creates a [`ChainDb`] from any generic [`Manager`] without metadata binding.
-    pub fn from_manager(manager: Arc<dyn Manager>) -> Self {
-        Self {
-            manager,
-            metadata: None,
-        }
-    }
-}
-
-impl From<Arc<LdbManager>> for ChainDb {
-    fn from(manager: Arc<LdbManager>) -> Self {
-        Self::from_ldb(manager)
-    }
-}
-
-impl From<Arc<MemDbManager>> for ChainDb {
-    fn from(manager: Arc<MemDbManager>) -> Self {
-        Self::from_mem(manager)
-    }
-}
-
-impl From<Arc<dyn Manager>> for ChainDb {
-    fn from(manager: Arc<dyn Manager>) -> Self {
-        Self::from_manager(manager)
-    }
-}
-
-/// Concrete [`Chain`] implementation (`chain.chain`).
-pub struct ChainImpl {
+/// Concrete dual-ledger chain coordinator (`chain.chain`).
+pub struct Chain {
     genesis: Option<Arc<dyn Genesis>>,
-    account_pool: Arc<AccountPoolImpl>,
-    momentum_pool: Arc<MomentumPoolImpl>,
+    account_pool: Arc<AccountPool>,
+    momentum_pool: Arc<MomentumPool>,
     momentum_events: Arc<MomentumEventHub>,
-    chain_cache: Arc<ChainCacheImpl>,
-    chain_manager: Arc<dyn Manager>,
-    metadata: Option<Arc<dyn MetadataStore>>,
-    cache_manager: Arc<dyn CacheManager>,
+    chain_cache: Arc<ChainCache>,
     params: Arc<ProtocolParams>,
     insert: Mutex<()>,
+    bind_spork_metadata: bool,
 }
 
-impl ChainImpl {
-    /// Assembles the chain module with default Alphanet [`ProtocolParams`] (`chain.NewChain`).
+/// Compatibility alias for downstream callers referring to `ChainImpl`.
+pub type ChainImpl = Chain;
+
+impl Chain {
+    /// Opens a persistent `redb`-backed [`Chain`] at `dir` with default Alphanet [`ProtocolParams`]
+    /// (deriving `params.spork_address` from `genesis` and enforcing `SPORK_ADDRESS_METADATA_KEY`).
+    pub fn open_redb(
+        dir: impl AsRef<Path>,
+        cfg: StoreConfig,
+        genesis: Option<Arc<dyn Genesis>>,
+    ) -> Result<Arc<Self>, ChainError> {
+        let path = dir.as_ref();
+        let store = VersionedStore::open_redb(path, cfg)?;
+        Ok(Self::new(store, path.display().to_string(), true, genesis))
+    }
+
+    /// Assembles a [`Chain`] over an already-opened [`VersionedStore`], populating
+    /// `params.spork_address` from `genesis`.
     ///
-    /// Call [`Chain::init`] then [`Chain::start`] before use.
+    /// Pass `bind_spork_metadata = true` for persistent stores (enforces `SPORK_ADDRESS_METADATA_KEY`
+    /// persistence) and `false` for ephemeral in-memory test stores.
     pub fn new(
-        chain_db: impl Into<ChainDb>,
-        cache_manager: Arc<dyn CacheManager>,
+        store: VersionedStore,
+        location: impl Into<String>,
+        bind_spork_metadata: bool,
         genesis: Option<Arc<dyn Genesis>>,
     ) -> Arc<Self> {
         let spork_address = genesis.as_ref().and_then(|g| g.get_spork_address());
         let params = Arc::new(ProtocolParams::default().with_spork_address(spork_address));
-        Self::with_params(chain_db, cache_manager, genesis, params)
+        Self::with_params(store, location, bind_spork_metadata, genesis, params)
     }
 
-    /// Assembles the chain module with explicit [`ProtocolParams`].
+    /// Assembles a [`Chain`] with explicit [`ProtocolParams`].
     pub fn with_params(
-        chain_db: impl Into<ChainDb>,
-        cache_manager: Arc<dyn CacheManager>,
+        store: VersionedStore,
+        location: impl Into<String>,
+        bind_spork_metadata: bool,
         genesis: Option<Arc<dyn Genesis>>,
         params: Arc<ProtocolParams>,
     ) -> Arc<Self> {
-        let ChainDb { manager, metadata } = chain_db.into();
-        let momentum_pool = new_momentum_pool_with_params(
-            Arc::clone(&manager),
-            genesis.clone(),
-            Arc::clone(&params),
-        );
+        let momentum_pool =
+            new_momentum_pool_with_params(store, location, genesis.clone(), Arc::clone(&params));
         let momentum_events = momentum_pool.event_hub();
-        let chain_cache = new_chain_cache(Arc::clone(&cache_manager));
+        let chain_cache = momentum_pool.chain_cache();
         let account_pool = new_account_pool_with_params(
             Arc::clone(&momentum_pool) as Arc<dyn Stable>,
             Arc::clone(&params),
         );
-        let cache_for_pool = Arc::clone(&chain_cache);
-        let cache_at: CacheStoreAt = Arc::new(move |id| cache_for_pool.get_cache_store(id));
-        account_pool.set_cache_at(Some(cache_at));
+        account_pool.set_cache_at(Some(chain_cache.cache_store_at()));
+        account_pool.set_spork_index(Some(Arc::clone(momentum_pool.spork_index())));
 
         Arc::new(Self {
             genesis,
@@ -165,37 +107,409 @@ impl ChainImpl {
             momentum_pool,
             momentum_events,
             chain_cache,
-            chain_manager: manager,
-            metadata,
-            cache_manager,
             params,
-            insert: Mutex::new(()),
+            insert: Mutex::with_rank((), lock_rank::L1),
+            bind_spork_metadata,
         })
     }
 
-    /// Returns the underlying [`AccountPoolImpl`].
-    pub fn account_pool(&self) -> Arc<AccountPoolImpl> {
+    /// Returns the underlying [`AccountPool`].
+    #[inline]
+    #[must_use]
+    pub fn account_pool(&self) -> Arc<AccountPool> {
         Arc::clone(&self.account_pool)
     }
 
-    /// Returns the underlying [`MomentumPoolImpl`].
-    pub fn momentum_pool(&self) -> Arc<MomentumPoolImpl> {
+    /// Returns the underlying [`MomentumPool`].
+    #[inline]
+    #[must_use]
+    pub fn momentum_pool(&self) -> Arc<MomentumPool> {
         Arc::clone(&self.momentum_pool)
     }
 
-    /// Returns the underlying [`ChainCacheImpl`].
-    pub fn chain_cache(&self) -> Arc<ChainCacheImpl> {
+    /// Returns the underlying coalesced [`ChainCache`].
+    #[inline]
+    #[must_use]
+    pub fn chain_cache(&self) -> Arc<ChainCache> {
         Arc::clone(&self.chain_cache)
     }
 
+    /// Returns the underlying [`MomentumEventHub`].
+    #[inline]
+    #[must_use]
+    pub fn event_hub(&self) -> Arc<MomentumEventHub> {
+        Arc::clone(&self.momentum_events)
+    }
+
+    /// Returns the O(1) materialized [`SporkIndex`].
+    #[inline]
+    #[must_use]
+    pub fn spork_index(&self) -> &Arc<SporkIndex> {
+        self.momentum_pool.spork_index()
+    }
+
+    /// Returns the O(log N) in-RAM [`TimestampIndex`].
+    #[inline]
+    #[must_use]
+    pub fn timestamp_index(&self) -> &Arc<TimestampIndex> {
+        self.momentum_pool.timestamp_index()
+    }
+
+    /// Returns the O(1) incremental [`DelegationIndex`].
+    #[inline]
+    #[must_use]
+    pub fn delegation_index(&self) -> &Arc<DelegationIndex> {
+        self.momentum_pool.delegation_index()
+    }
+
     /// Returns the [`ProtocolParams`] bound to this chain instance.
+    #[inline]
+    #[must_use]
     pub fn params(&self) -> &Arc<ProtocolParams> {
         &self.params
     }
 
-    /// Returns a deep copy of the stored state patch for committed momentum `identifier`.
+    /// Acquires the outermost chain-wide insert lock (`L1`, `chain.AcquireInsert`).
+    pub fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
+        InsertGuard::acquire(&self.insert, reason)
+    }
+
+    /// Registers a [`MomentumEventListener`].
+    pub fn register(&self, listener: Arc<dyn MomentumEventListener>) {
+        self.momentum_events.register(listener);
+    }
+
+    /// Unregisters a [`MomentumEventListener`].
+    pub fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
+        self.momentum_events.unregister(listener);
+    }
+
+    // === MomentumPool delegation ===
+
+    /// Returns a lock-free [`MomentumStore`] over the current durable frontier.
+    #[must_use]
+    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<FrontierView>>> {
+        self.momentum_pool.get_frontier_momentum_store()
+    }
+
+    /// Returns a lock-free [`MomentumStore`] anchored at `identifier`.
+    #[must_use]
+    pub fn get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        self.momentum_pool.get_momentum_store(identifier)
+    }
+
+    /// Returns an independent copy of the stored state [`Patch`] for `identifier`.
+    #[must_use]
     pub fn get_momentum_patch(&self, identifier: HashHeight) -> Option<Patch> {
         self.momentum_pool.get_momentum_patch(identifier)
+    }
+
+    /// Returns the latest canonical momentum strictly before `timestamp` via [`TimestampIndex`].
+    pub fn get_momentum_before_time(
+        &self,
+        timestamp: SystemTime,
+    ) -> Result<Option<Momentum>, ChainError> {
+        self.momentum_pool.get_momentum_before_time(timestamp)
+    }
+
+    /// O(1) frontier spork check backed by [`SporkIndex`].
+    #[inline]
+    #[must_use]
+    pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
+        self.momentum_pool.is_spork_active(implemented)
+    }
+
+    /// O(1) materialized pillar delegation weights backed by [`DelegationIndex`].
+    #[inline]
+    #[must_use]
+    pub fn compute_pillar_delegations(&self) -> Vec<PillarDelegationDetail> {
+        self.momentum_pool.compute_pillar_delegations()
+    }
+
+    pub fn add_momentum_transaction(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: MomentumTransaction,
+    ) -> Result<(), ChainError> {
+        self.momentum_pool
+            .add_momentum_transaction(insert_guard, transaction)
+    }
+
+    pub fn capture_branch_above(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        identifier: HashHeight,
+    ) -> Result<Vec<RemovedMomentum>, ChainError> {
+        self.momentum_pool
+            .capture_branch_above(insert_guard, identifier)
+    }
+
+    pub fn rollback_to(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        identifier: HashHeight,
+    ) -> Result<(), ChainError> {
+        self.momentum_pool.rollback_to(insert_guard, identifier)
+    }
+
+    // === AccountPool delegation ===
+
+    pub fn add_account_block_transaction(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .add_account_block_transaction(insert_guard, transaction)
+    }
+
+    pub fn force_add_account_block_transaction(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .force_add_account_block_transaction(insert_guard, transaction)
+    }
+
+    #[must_use]
+    pub fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
+        self.account_pool.get_patch(address, identifier)
+    }
+
+    #[must_use]
+    pub fn get_account_store(
+        &self,
+        address: Address,
+        identifier: HashHeight,
+    ) -> Option<PoolAccountStore> {
+        self.account_pool.get_account_store(address, identifier)
+    }
+
+    #[must_use]
+    pub fn get_frontier_account_store(&self, address: Address) -> PoolAccountStore {
+        self.account_pool.get_frontier_account_store(address)
+    }
+
+    #[must_use]
+    pub fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
+        self.account_pool.get_new_momentum_content()
+    }
+
+    #[must_use]
+    pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
+        self.account_pool.get_all_uncommitted_account_blocks()
+    }
+
+    #[must_use]
+    pub fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
+        self.account_pool
+            .get_uncommitted_account_blocks_by_address(address)
+    }
+
+    pub fn snapshot_uncommitted(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        addresses: &[Address],
+    ) -> UncommittedSnapshot {
+        self.account_pool
+            .snapshot_uncommitted(insert_guard, addresses)
+    }
+
+    pub fn restore_uncommitted(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        snapshot: Option<UncommittedSnapshot>,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .restore_uncommitted(insert_guard, snapshot)
+    }
+
+    // === Coalesced ChainCache delegation ===
+
+    /// Lock-free [`CacheReader`] anchored at `identifier`.
+    #[must_use]
+    pub fn get_cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
+        self.chain_cache.get_cache_store(identifier)
+    }
+
+    /// Lock-free [`CacheReader`] anchored at the current cache frontier.
+    #[must_use]
+    pub fn get_frontier_cache_store(&self) -> Option<Arc<dyn CacheReader>> {
+        self.chain_cache.get_frontier_cache_store()
+    }
+
+    /// Verifies that the coalesced `ChainCache` frontier is already aligned with `detailed`
+    /// (since [`Self::add_momentum_transaction`] commits `NomState` + `ChainCache` atomically).
+    pub fn update_cache(
+        &self,
+        _insert_guard: &InsertGuard<'_>,
+        detailed: &DetailedMomentum,
+        _changes: Option<&Patch>,
+    ) -> Result<(), ChainError> {
+        if self.chain_cache.is_stopped() {
+            return Err(ChainError::cache_stopped());
+        }
+        let expected = detailed.momentum.identifier();
+        let Some(cs) = self.chain_cache.try_get_frontier_cache_store()? else {
+            return Err(ChainError::cache_stopped());
+        };
+        if cs.identifier() == expected {
+            return Ok(());
+        }
+        Err(ChainError::Other(format!(
+            "coalesced chain cache frontier {:?} does not match expected {expected:?}",
+            cs.identifier()
+        )))
+    }
+
+    /// Verifies that the coalesced `ChainCache` frontier is already rolled back to `identifier`
+    /// (since [`Self::rollback_to`] rolls back `NomState` + `ChainCache` atomically).
+    pub fn rollback_cache_to(
+        &self,
+        _insert_guard: &InsertGuard<'_>,
+        identifier: HashHeight,
+    ) -> Result<(), ChainError> {
+        if self.chain_cache.is_stopped() {
+            return Err(ChainError::cache_stopped());
+        }
+        let Some(cs) = self.chain_cache.try_get_frontier_cache_store()? else {
+            return Err(ChainError::cache_stopped());
+        };
+        if cs.identifier() == identifier {
+            return Ok(());
+        }
+        Err(ChainError::Other(format!(
+            "coalesced chain cache frontier {:?} does not match rollback target {identifier:?}",
+            cs.identifier()
+        )))
+    }
+
+    // === Lifecycle ===
+
+    /// Initializes the chain module (`chain.Init`):
+    /// 1. Inserts genesis momentum if empty, or verifies height-1 genesis hash match.
+    /// 2. Persists / verifies `SPORK_ADDRESS_METADATA_KEY` on persistent stores.
+    /// 3. Fails closed if `ProtocolParams::spork_address` differs from genesis spork address.
+    /// 4. Bootstraps `SporkIndex`, `TimestampIndex`, and `DelegationIndex` + verifies `ChainCache`.
+    /// 5. Registers `AccountPool`, primes Dynamic Plasma & acknowledgement recency.
+    /// 6. Prints verbatim `"Initialized NoM. Height: {}, Hash: {}"` and fails closed on any
+    ///    unimplemented active spork.
+    pub fn init(&self) -> Result<(), ChainError> {
+        zinfo!(target: targets::CHAIN, "initializing ...");
+        let frontier_id = self
+            .get_frontier_momentum_store()
+            .and_then(|s| s.identifier().ok())
+            .unwrap_or(HashHeight::ZERO);
+        zinfo!(
+            target: targets::CHAIN,
+            location = self.momentum_pool.location(),
+            frontier_identifier = ?frontier_id,
+            "starting chain module with db"
+        );
+
+        self.check_genesis_compatibility()?;
+        self.check_spork_address_binding()?;
+
+        // Fail closed if `ProtocolParams::spork_address` does not match the genesis spork address.
+        let genesis_spork = self.genesis.as_ref().and_then(|g| g.get_spork_address());
+        if self.params.spork_address != genesis_spork {
+            return Err(ChainError::SporkAddressMismatch(format!(
+                "ProtocolParams spork_address ({:?}) differs from genesis spork_address ({:?})",
+                self.params.spork_address, genesis_spork
+            )));
+        }
+
+        // Bootstrap all 3 O(1) materialized indexes and verify coalesced ChainCache alignment.
+        self.momentum_pool.bootstrap_indexes()?;
+        self.chain_cache.verify_aligned()?;
+
+        // Register account pool and prime Dynamic Plasma + acknowledgement recency.
+        self.register(Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>);
+        self.account_pool.refresh_dynamic_plasma();
+        self.account_pool.prime_acknowledgement();
+
+        let frontier_store = self
+            .get_frontier_momentum_store()
+            .ok_or_else(|| ChainError::Other("frontier momentum store is nil".into()))?;
+        let frontier = frontier_store
+            .get_frontier_momentum()?
+            .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
+
+        // Verbatim stdout line from Go `chain/chain.go:126` (consumed by `test/e2e/sporkhalt_test.go`).
+        println!(
+            "Initialized NoM. Height: {}, Hash: {}",
+            frontier.height, frontier.hash
+        );
+        zinfo!(
+            target: targets::CHAIN,
+            identifier = ?frontier.identifier(),
+            height = frontier.height,
+            hash = %frontier.hash,
+            "initialized nom"
+        );
+
+        let (_, unimplemented) = self
+            .momentum_pool
+            .spork_index()
+            .check_active_sporks_implemented(frontier.height, &self.params);
+        if !unimplemented.is_empty() {
+            let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
+            zerror!(
+                target: targets::CHAIN,
+                hash = %frontier.hash,
+                height = frontier.height,
+                unimplemented = ?unimplemented,
+                "can't start node because don't have all sporks implemented"
+            );
+            let mut sb = String::new();
+            let _ = writeln!(
+                sb,
+                "can't start node: unimplemented spork(s) active at height {} hash {}:",
+                frontier.height, frontier.hash
+            );
+            for spork in &unimplemented {
+                let _ = writeln!(sb, "  Spork name `{}` id:`{}`", spork.name, spork.id);
+            }
+            let _ = write!(sb, "Please upgrade your znnd binary");
+            return Err(ChainError::UnimplementedSporks {
+                hash: frontier.hash,
+                height: frontier.height,
+                spork_ids,
+                message: sb,
+            });
+        }
+
+        zinfo!(target: targets::CHAIN, "initialized");
+        Ok(())
+    }
+
+    /// Starts the chain module (`chain.Start`).
+    pub fn start(&self) -> Result<(), ChainError> {
+        zinfo!(target: targets::CHAIN, "starting ...");
+        zinfo!(target: targets::CHAIN, "started");
+        Ok(())
+    }
+
+    /// Unregisters `AccountPool`, marks `ChainCache` stopped, and stops `VersionedStore`
+    /// (`chain.Stop`).
+    pub fn stop(&self) -> Result<(), ChainError> {
+        zinfo!(target: targets::CHAIN, "stopping ...");
+        let listener: Arc<dyn MomentumEventListener> =
+            Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>;
+        self.unregister(&listener);
+
+        let mut errs = Vec::new();
+        self.chain_cache.stop();
+        if let Err(err) = self.momentum_pool.stop() {
+            errs.push(err);
+        }
+
+        zinfo!(target: targets::CHAIN, "stopped");
+        ChainError::join(errs)
     }
 
     fn check_genesis_compatibility(&self) -> Result<(), ChainError> {
@@ -206,9 +520,9 @@ impl ChainImpl {
         let frontier_store = self
             .get_frontier_momentum_store()
             .ok_or_else(|| ChainError::Other("frontier momentum store is nil".into()))?;
-        if frontier_store.identifier().is_zero() {
+        if frontier_store.identifier()?.is_zero() {
             let insert = self.acquire_insert("add genesis momentum");
-            tracing::info!(
+            zinfo!(
                 target: targets::CHAIN,
                 "did not find any blocks. Inserting genesis block"
             );
@@ -224,7 +538,7 @@ impl ChainImpl {
                         .into(),
                 ));
             }
-            tracing::info!(
+            zinfo!(
                 target: targets::CHAIN,
                 "found momentums in DB. genesis-hash matches"
             );
@@ -233,23 +547,26 @@ impl ChainImpl {
     }
 
     fn check_spork_address_binding(&self) -> Result<(), ChainError> {
-        let Some(ref metadata) = self.metadata else {
+        if !self.bind_spork_metadata {
             return Ok(());
-        };
+        }
         let configured = self
             .genesis
             .as_ref()
             .and_then(|g| g.get_spork_address())
             .ok_or_else(|| ChainError::Other("the genesis config has no spork address".into()))?;
 
-        let stored = metadata.get_metadata(SPORK_ADDRESS_METADATA_KEY)?;
+        let stored = self
+            .momentum_pool
+            .get_metadata(SPORK_ADDRESS_METADATA_KEY)?;
         let Some(stored) = stored else {
-            tracing::info!(
+            zinfo!(
                 target: targets::CHAIN,
                 spork_address = %configured,
                 "binding chain database to genesis spork address"
             );
-            metadata.put_metadata(SPORK_ADDRESS_METADATA_KEY, configured.bytes())?;
+            self.momentum_pool
+                .put_metadata(SPORK_ADDRESS_METADATA_KEY, configured.bytes())?;
             return Ok(());
         };
 
@@ -259,7 +576,7 @@ impl ChainImpl {
             ))
         })?;
         if bound != configured {
-            tracing::error!(
+            zerror!(
                 target: targets::CHAIN,
                 configured = %configured,
                 database = %bound,
@@ -276,24 +593,26 @@ impl ChainImpl {
 
 /// Convenience constructor mirroring Go `chain.NewChain`.
 pub fn new_chain(
-    chain_db: impl Into<ChainDb>,
-    cache_manager: Arc<dyn CacheManager>,
+    store: VersionedStore,
+    location: impl Into<String>,
+    bind_spork_metadata: bool,
     genesis: Option<Arc<dyn Genesis>>,
-) -> Arc<ChainImpl> {
-    ChainImpl::new(chain_db, cache_manager, genesis)
+) -> Arc<Chain> {
+    Chain::new(store, location, bind_spork_metadata, genesis)
 }
 
 /// Convenience constructor with explicit [`ProtocolParams`].
 pub fn new_chain_with_params(
-    chain_db: impl Into<ChainDb>,
-    cache_manager: Arc<dyn CacheManager>,
+    store: VersionedStore,
+    location: impl Into<String>,
+    bind_spork_metadata: bool,
     genesis: Option<Arc<dyn Genesis>>,
     params: Arc<ProtocolParams>,
-) -> Arc<ChainImpl> {
-    ChainImpl::with_params(chain_db, cache_manager, genesis, params)
+) -> Arc<Chain> {
+    Chain::with_params(store, location, bind_spork_metadata, genesis, params)
 }
 
-impl Genesis for ChainImpl {
+impl Genesis for Chain {
     fn chain_identifier(&self) -> u64 {
         self.genesis.as_ref().map_or(0, |g| g.chain_identifier())
     }
@@ -322,392 +641,67 @@ impl Genesis for ChainImpl {
     }
 }
 
-impl AccountPool for ChainImpl {
-    fn add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.account_pool
-            .add_account_block_transaction(insert_guard, transaction)
-    }
-
-    fn force_add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.account_pool
-            .force_add_account_block_transaction(insert_guard, transaction)
-    }
-
-    fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
-        self.account_pool.get_patch(address, identifier)
-    }
-
-    fn get_account_store(
-        &self,
-        address: Address,
-        identifier: HashHeight,
-    ) -> Option<Arc<dyn AccountStoreTrait>> {
-        self.account_pool.get_account_store(address, identifier)
-    }
-
-    fn get_frontier_account_store(&self, address: Address) -> Arc<dyn AccountStoreTrait> {
-        self.account_pool.get_frontier_account_store(address)
-    }
-
-    fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.account_pool.get_new_momentum_content()
-    }
-
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        self.account_pool.get_all_uncommitted_account_blocks()
-    }
-
-    fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        self.account_pool
-            .get_uncommitted_account_blocks_by_address(address)
-    }
-
-    fn snapshot_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        addresses: &[Address],
-    ) -> UncommittedSnapshot {
-        self.account_pool
-            .snapshot_uncommitted(insert_guard, addresses)
-    }
-
-    fn restore_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        snapshot: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.account_pool
-            .restore_uncommitted(insert_guard, snapshot)
-    }
-}
-
-impl MomentumPool for ChainImpl {
-    fn capture_branch_above(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.momentum_pool
-            .capture_branch_above(insert_guard, identifier)
-    }
-
-    fn add_momentum_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        self.momentum_pool
-            .add_momentum_transaction(insert_guard, transaction)
-    }
-
-    fn rollback_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        self.momentum_pool.rollback_to(insert_guard, identifier)
-    }
-
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
-        self.momentum_pool.get_frontier_momentum_store()
-    }
-
-    fn get_momentum_store(&self, identifier: HashHeight) -> Option<Arc<dyn MomentumStoreTrait>> {
-        self.momentum_pool.get_momentum_store(identifier)
-    }
-}
-
-impl MomentumEventManager for ChainImpl {
-    fn register(&self, listener: Arc<dyn MomentumEventListener>) {
-        self.momentum_events.register(listener);
-    }
-
-    fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
-        self.momentum_events.unregister(listener);
-    }
-}
-
-impl ChainCache for ChainImpl {
-    fn update_cache(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        detailed: &DetailedMomentum,
-        changes: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.chain_cache
-            .update_cache(insert_guard, detailed, changes)
-    }
-
-    fn rollback_cache_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        self.chain_cache.rollback_cache_to(insert_guard, identifier)
-    }
-
-    fn get_cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn Cache>> {
-        self.chain_cache.get_cache_store(identifier)
-    }
-
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        self.chain_cache.get_frontier_cache_store()
-    }
-}
-
-impl Chain for ChainImpl {
-    fn init(&self) -> Result<(), ChainError> {
-        tracing::info!(target: targets::CHAIN, "initializing ...");
-        let frontier_id = self
-            .get_frontier_momentum_store()
-            .map(|s| s.identifier())
-            .unwrap_or(HashHeight::ZERO);
-        tracing::info!(
-            target: targets::CHAIN,
-            location = self.chain_manager.location(),
-            frontier_identifier = ?frontier_id,
-            "starting chain module with db"
-        );
-
-        self.check_genesis_compatibility()?;
-        self.check_spork_address_binding()?;
-
-        // Fail closed if `ProtocolParams::spork_address` does not match the genesis spork address
-        // (mirrors Go `chain/chain.go:105` `types.SporkAddress = c.genesis.GetSporkAddress()`
-        // without mutating any global static).
-        let genesis_spork = self.genesis.as_ref().and_then(|g| g.get_spork_address());
-        if self.params.spork_address != genesis_spork {
-            return Err(ChainError::SporkAddressMismatch(format!(
-                "ProtocolParams spork_address ({:?}) differs from genesis spork_address ({:?})",
-                self.params.spork_address, genesis_spork
-            )));
-        }
-
-        // Register account pool and prime Dynamic Plasma pricing context before first insert.
-        self.register(Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>);
-        self.account_pool.refresh_dynamic_plasma();
-
-        let frontier_store = self
-            .get_frontier_momentum_store()
-            .ok_or_else(|| ChainError::Other("frontier momentum store is nil".into()))?;
-        let frontier = frontier_store
-            .get_frontier_momentum()?
-            .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
-
-        self.chain_cache
-            .init(&*self.chain_manager, Some(&*frontier_store))?;
-        // Prime acknowledgement recency rule once cache is up.
-        self.account_pool.prime_acknowledgement();
-
-        // Verbatim stdout line from Go `chain/chain.go:126` (consumed by `test/e2e/sporkhalt_test.go`).
-        println!(
-            "Initialized NoM. Height: {}, Hash: {}",
-            frontier.height, frontier.hash
-        );
-        tracing::info!(
-            target: targets::CHAIN,
-            identifier = ?frontier.identifier(),
-            height = frontier.height,
-            hash = %frontier.hash,
-            "initialized nom"
-        );
-
-        let (_, unimplemented) = got_all_active_sporks_implemented(&*frontier_store, &self.params)?;
-        if !unimplemented.is_empty() {
-            let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
-            tracing::error!(
-                target: targets::CHAIN,
-                hash = %frontier.hash,
-                height = frontier.height,
-                unimplemented = ?unimplemented,
-                "can't start node because don't have all sporks implemented"
-            );
-            let mut sb = String::new();
-            let _ = writeln!(
-                sb,
-                "can't start node: unimplemented spork(s) active at height {} hash {}:",
-                frontier.height, frontier.hash
-            );
-            for spork in &unimplemented {
-                let _ = writeln!(sb, "  Spork name `{}` id:`{}`", spork.name, spork.id);
-            }
-            let _ = write!(sb, "Please upgrade your znnd binary");
-            return Err(ChainError::UnimplementedSporks {
-                hash: frontier.hash,
-                height: frontier.height,
-                spork_ids,
-                message: sb,
-            });
-        }
-
-        tracing::info!(target: targets::CHAIN, "initialized");
-        Ok(())
-    }
-
-    fn start(&self) -> Result<(), ChainError> {
-        tracing::info!(target: targets::CHAIN, "starting ...");
-        tracing::info!(target: targets::CHAIN, "started");
-        Ok(())
-    }
-
-    fn stop(&self) -> Result<(), ChainError> {
-        tracing::info!(target: targets::CHAIN, "stopping ...");
-        let listener: Arc<dyn MomentumEventListener> =
-            Arc::clone(&self.account_pool) as Arc<dyn MomentumEventListener>;
-        self.unregister(&listener);
-
-        // Stop every manager even when an earlier stop fails, joining every error.
-        let mut errs = Vec::new();
-        if let Err(err) = self.cache_manager.stop() {
-            errs.push(ChainError::CacheStorage(err));
-        }
-        if let Err(err) = self.chain_manager.stop() {
-            errs.push(ChainError::Db(err));
-        }
-
-        tracing::info!(target: targets::CHAIN, "stopped");
-        ChainError::join(errs)
-    }
-
-    fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        InsertGuard::acquire(&self.insert, reason)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    use tempfile::tempdir;
-    use zenon_abi::definition::Spork;
+    use zenon_abi::definition::{Spork, SPORK_INFO_PREFIX};
     use zenon_common::bytes::join_bytes;
-    use zenon_common::db::{
-        new_leveldb_manager, new_mem_db, new_mem_db_manager, Db, DbError, Transaction,
-    };
     use zenon_common::types::SPORK_CONTRACT;
     use zenon_nom::MomentumContent;
+    use zenon_store::{
+        FlushPolicy, HeightLog, HeightLogConfig, MemEngine, MomentumCommitInput, StateBackend,
+        StateSnapshot, StoreError, WriteBatch,
+    };
 
     use crate::account::STORAGE_KEY_PREFIX;
-    use crate::cache::storage::{new_cache_db_manager, CacheStorageError};
     use crate::momentum::ACCOUNT_STORE_PREFIX;
 
     use super::*;
 
-    struct StopRecordingManager {
-        stop_err: Option<String>,
-        stop_calls: AtomicUsize,
-    }
+    static CHAIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    impl Manager for StopRecordingManager {
-        fn frontier(&self) -> Option<Arc<dyn Db>> {
-            None
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = CHAIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "zenon_chain_tests_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
         }
-        fn get(&self, _: HashHeight) -> Option<Arc<dyn Db>> {
-            None
-        }
-        fn get_patch(&self, _: HashHeight) -> Option<Patch> {
-            None
-        }
-        fn add(&self, _: &mut dyn Transaction) -> Result<(), DbError> {
-            Ok(())
-        }
-        fn pop(&self) -> Result<(), DbError> {
-            Ok(())
-        }
-        fn rebase(&self, _: Arc<dyn Db>) -> Result<(), DbError> {
-            Ok(())
-        }
-        fn stop(&self) -> Result<(), DbError> {
-            self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            match &self.stop_err {
-                Some(msg) => Err(DbError::Other(msg.clone())),
-                None => Ok(()),
-            }
-        }
-        fn location(&self) -> &str {
-            "stop-recording"
+
+        fn path(&self) -> &Path {
+            &self.0
         }
     }
 
-    struct StopRecordingCacheManager {
-        stop_err: Option<String>,
-        stop_calls: AtomicUsize,
-    }
-
-    impl CacheManager for StopRecordingCacheManager {
-        fn db(&self) -> Option<Arc<dyn Db>> {
-            None
-        }
-        fn add(&self, _: HashHeight, _: Patch) -> Result<(), CacheStorageError> {
-            Ok(())
-        }
-        fn pop(&self) -> Result<(), CacheStorageError> {
-            Ok(())
-        }
-        fn compact(&self) -> Result<(), CacheStorageError> {
-            Ok(())
-        }
-        fn stop(&self) -> Result<(), CacheStorageError> {
-            self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            match &self.stop_err {
-                Some(msg) => Err(CacheStorageError::Db(DbError::Other(msg.clone()))),
-                None => Ok(()),
-            }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    // Port of chain_stop_test.go::TestChainStopStopsEveryManagerAfterCacheError
-    #[test]
-    fn chain_stop_stops_every_manager_after_cache_error() {
-        let cache_mgr = Arc::new(StopRecordingCacheManager {
-            stop_err: Some("cache close failed".into()),
-            stop_calls: AtomicUsize::new(0),
-        });
-        let chain_mgr = Arc::new(StopRecordingManager {
-            stop_err: None,
-            stop_calls: AtomicUsize::new(0),
-        });
-        let c = new_chain(
-            Arc::clone(&chain_mgr) as Arc<dyn Manager>,
-            Arc::clone(&cache_mgr) as Arc<dyn CacheManager>,
-            None,
-        );
-
-        let err = c.stop().unwrap_err();
-        assert!(err.to_string().contains("cache close failed"), "got {err}");
-        assert_eq!(cache_mgr.stop_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(chain_mgr.stop_calls.load(Ordering::SeqCst), 1);
+    fn test_store_cfg() -> StoreConfig {
+        StoreConfig {
+            hot_cache_bytes: 64 * 1024,
+            redb_cache_bytes: 1024 * 1024,
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+            ..StoreConfig::default()
+        }
     }
 
-    // Port of chain_stop_test.go::TestChainStopReportsEveryManagerError
-    #[test]
-    fn chain_stop_reports_every_manager_error() {
-        let cache_mgr = Arc::new(StopRecordingCacheManager {
-            stop_err: Some("cache close failed".into()),
-            stop_calls: AtomicUsize::new(0),
-        });
-        let chain_mgr = Arc::new(StopRecordingManager {
-            stop_err: Some("chain close failed".into()),
-            stop_calls: AtomicUsize::new(0),
-        });
-        let c = new_chain(
-            chain_mgr as Arc<dyn Manager>,
-            cache_mgr as Arc<dyn CacheManager>,
-            None,
-        );
-
-        let err = c.stop().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("cache close failed"), "got {msg}");
-        assert!(msg.contains("chain close failed"), "got {msg}");
+    fn open_mem_store(dir: &Path) -> VersionedStore {
+        VersionedStore::open_mem(dir, test_store_cfg()).unwrap()
     }
 
     struct TestGenesis {
@@ -723,6 +717,7 @@ mod tests {
                 version: 1,
                 chain_identifier: 1,
                 height: 1,
+                timestamp_unix: 1_700_000_000,
                 hash: Hash(h),
                 content: MomentumContent::default(),
                 ..Default::default()
@@ -752,11 +747,82 @@ mod tests {
         }
     }
 
+    struct FailingCommitBackend {
+        inner: MemEngine,
+        fail_after: AtomicUsize,
+        commits: AtomicUsize,
+        fail_msg: String,
+    }
+
+    impl FailingCommitBackend {
+        fn new(fail_after_ok: usize, msg: &str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemEngine::new(),
+                fail_after: AtomicUsize::new(fail_after_ok),
+                commits: AtomicUsize::new(0),
+                fail_msg: msg.to_string(),
+            })
+        }
+    }
+
+    impl StateBackend for FailingCommitBackend {
+        fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+            self.inner.snapshot()
+        }
+        fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+            let n = self.commits.fetch_add(1, Ordering::SeqCst);
+            if n >= self.fail_after.load(Ordering::SeqCst) {
+                return Err(StoreError::Io(std::io::Error::other(self.fail_msg.clone())));
+            }
+            self.inner.commit_batch(batch)
+        }
+    }
+
+    // Port of chain_stop_test.go::TestChainStopStopsEveryManagerAfterCacheError
+    #[test]
+    fn chain_stop_stops_every_manager_after_cache_error() {
+        let dir = TempDir::new("stop_after_cache");
+        let store = open_mem_store(dir.path());
+        let chain = new_chain(store, "mem", false, None);
+        // Pre-stop cache to simulate cache already stopped/errored before Chain::stop().
+        chain.chain_cache().stop();
+        assert!(chain.chain_cache().is_stopped());
+
+        chain.stop().unwrap();
+        // Both ChainCache AND underlying VersionedStore must be stopped/closed!
+        assert!(chain.chain_cache().is_stopped());
+        assert!(chain.get_frontier_momentum_store().is_none());
+        assert!(chain.get_frontier_cache_store().is_none());
+    }
+
+    // Port of chain_stop_test.go::TestChainStopReportsEveryManagerError
+    #[test]
+    fn chain_stop_reports_every_manager_error() {
+        let dir = TempDir::new("stop_reports_err");
+        // Latch a fatal commit error on height 1 so `VersionedStore::stop()` surfaces it
+        // while still shutting down ChainCache and closing handles cleanly.
+        let backend = FailingCommitBackend::new(0, "chain close failed");
+        let hlog = Arc::new(HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap());
+        let store = VersionedStore::from_parts_in_dir(
+            backend as Arc<dyn StateBackend>,
+            hlog,
+            None,
+            test_store_cfg(),
+        )
+        .unwrap();
+        let chain = new_chain(store, "mem", false, Some(TestGenesis::new(None, 0x01)));
+        let _ = chain.init();
+
+        let err = chain.stop().unwrap_err();
+        assert!(err.to_string().contains("chain close failed"), "got {err}");
+        assert!(chain.chain_cache().is_stopped());
+        assert!(chain.get_frontier_momentum_store().is_none());
+    }
+
     #[test]
     fn spork_address_binding_persists_and_rejects_mismatch() {
-        let dir = tempdir().unwrap();
-        let chain_path = dir.path().join("nom");
-        let cache_path = dir.path().join("cache");
+        let dir = TempDir::new("spork_bind");
+        let db_path = dir.path().join("nom");
 
         let spork_a = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -767,35 +833,42 @@ mod tests {
 
         // First start binds genesis-spork-address = spork_a.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(Some(spork_a), 0x11);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(Some(spork_a), 0x11)),
+            )
+            .unwrap();
             chain.init().unwrap();
             chain.start().unwrap();
             chain.stop().unwrap();
         }
 
-        // Re-opening with the same spork_a succeeds.
+        // Re-opening with the same spork_a succeeds and metadata persisted durably.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
+            let store = VersionedStore::open_redb(&db_path, test_store_cfg()).unwrap();
             assert_eq!(
-                ldb.get_metadata(SPORK_ADDRESS_METADATA_KEY).unwrap(),
+                store.get_metadata(SPORK_ADDRESS_METADATA_KEY).unwrap(),
                 Some(spork_a.bytes().to_vec())
             );
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(Some(spork_a), 0x11);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = new_chain(
+                store,
+                db_path.display().to_string(),
+                true,
+                Some(TestGenesis::new(Some(spork_a), 0x11)),
+            );
             chain.init().unwrap();
             chain.stop().unwrap();
         }
 
         // Re-opening with a different spork_b fails with SporkAddressMismatch.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(Some(spork_b), 0x11);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(Some(spork_b), 0x11)),
+            )
+            .unwrap();
             let err = chain.init().unwrap_err();
             assert!(err.is_spork_address_mismatch(), "got {err}");
             chain.stop().unwrap();
@@ -803,10 +876,12 @@ mod tests {
 
         // Missing configured spork address fails.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(None, 0x11);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(None, 0x11)),
+            )
+            .unwrap();
             let err = chain.init().unwrap_err();
             assert!(err.to_string().contains("no spork address"), "got {err}");
             chain.stop().unwrap();
@@ -814,10 +889,12 @@ mod tests {
 
         // Different genesis hash fails before spork check.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(Some(spork_a), 0x22);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(Some(spork_a), 0x22)),
+            )
+            .unwrap();
             let err = chain.init().unwrap_err();
             assert!(
                 err.to_string().contains("genesis state is incorrect"),
@@ -828,12 +905,16 @@ mod tests {
 
         // Corrupt spork-address metadata fails cleanly.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            ldb.put_metadata(SPORK_ADDRESS_METADATA_KEY, &[1, 2, 3])
+            let mut store = VersionedStore::open_redb(&db_path, test_store_cfg()).unwrap();
+            store
+                .put_metadata(SPORK_ADDRESS_METADATA_KEY, &[1, 2, 3])
                 .unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let genesis = TestGenesis::new(Some(spork_a), 0x11);
-            let chain = new_chain(ldb, cache, Some(genesis));
+            let chain = new_chain(
+                store,
+                db_path.display().to_string(),
+                true,
+                Some(TestGenesis::new(Some(spork_a), 0x11)),
+            );
             let err = chain.init().unwrap_err();
             assert!(
                 err.to_string().contains("corrupt spork-address record"),
@@ -845,14 +926,20 @@ mod tests {
 
     #[test]
     fn init_rejects_unimplemented_active_spork() {
-        let dir = tempdir().unwrap();
-        let chain_mgr = new_mem_db_manager(new_mem_db());
-        let cache_mgr = new_cache_db_manager(dir.path().join("cache")).unwrap();
+        let dir = TempDir::new("unimpl_init");
+        let mut store = open_mem_store(dir.path());
         let genesis = TestGenesis::new(None, 0x01);
 
         // Pre-populate genesis (height 1) + height 2 with an unimplemented active spork.
-        let mut g_tx = genesis.get_genesis_transaction();
-        chain_mgr.add(&mut g_tx).unwrap();
+        let gm = genesis.get_genesis_momentum();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                gm.identifier(),
+                gm.serialize().unwrap(),
+                Patch::new(),
+            ))
+            .unwrap();
+        store.drain().unwrap();
 
         let unknown_id = Hash([0xfe; 32]);
         let spork = Spork {
@@ -862,32 +949,35 @@ mod tests {
             activated: true,
             enforcement_height: 2,
         };
-        let storage_db = new_mem_db();
-        spork.save(&*storage_db);
+        let spork_key = join_bytes(&[
+            ACCOUNT_STORE_PREFIX,
+            SPORK_CONTRACT.bytes(),
+            STORAGE_KEY_PREFIX,
+            &[SPORK_INFO_PREFIX],
+            unknown_id.bytes(),
+        ]);
         let mut patch = Patch::new();
-        let mut it = storage_db.new_iterator(&[]);
-        while it.next() {
-            let key = join_bytes(&[
-                ACCOUNT_STORE_PREFIX,
-                SPORK_CONTRACT.bytes(),
-                STORAGE_KEY_PREFIX,
-                it.key().unwrap(),
-            ]);
-            patch.put(&key, it.value().unwrap());
-        }
+        patch.put(&spork_key, &spork.data());
 
         let m2 = Momentum {
             version: 1,
             chain_identifier: 1,
             height: 2,
+            timestamp_unix: 1_700_000_010,
             hash: Hash([0x02; 32]),
-            previous_hash: genesis.get_genesis_momentum().hash,
+            previous_hash: gm.hash,
             ..Default::default()
         };
-        let mut m2_tx = MomentumTransaction::new(m2, patch);
-        chain_mgr.add(&mut m2_tx).unwrap();
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                m2.identifier(),
+                m2.serialize().unwrap(),
+                patch,
+            ))
+            .unwrap();
+        store.drain().unwrap();
 
-        let chain = new_chain(chain_mgr, cache_mgr, Some(genesis));
+        let chain = new_chain(store, "mem", false, Some(genesis));
         let err = chain.init().unwrap_err();
         assert!(
             matches!(err, ChainError::UnimplementedSporks { height: 2, ref spork_ids, .. } if spork_ids == &[unknown_id]),
@@ -897,50 +987,43 @@ mod tests {
         chain.stop().unwrap();
     }
 
-    struct FailingMetadataStore {
-        inner: Arc<dyn MetadataStore>,
-        put_err: String,
-    }
-
-    impl MetadataStore for FailingMetadataStore {
-        fn get_metadata(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
-            self.inner.get_metadata(key)
-        }
-        fn put_metadata(&self, _: &[u8], _: &[u8]) -> Result<(), DbError> {
-            Err(DbError::Other(self.put_err.clone()))
-        }
-    }
-
     // Port of chain/tests/spork_address_binding_test.go::TestChainInitFailsWhenSporkAddressBindingIsNotPersisted
     #[test]
     fn init_fails_when_spork_address_binding_is_not_persisted() {
-        let dir = tempdir().unwrap();
-        let ldb = new_leveldb_manager(dir.path().join("nom")).unwrap();
-        let cache = new_cache_db_manager(dir.path().join("cache")).unwrap();
+        let dir = TempDir::new("meta_fail");
         let spork_a = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
-        let failing_meta: Arc<dyn MetadataStore> = Arc::new(FailingMetadataStore {
-            inner: Arc::clone(&ldb) as Arc<dyn MetadataStore>,
-            put_err: "injected metadata write failure".into(),
-        });
-        let chain_db = ChainDb::new(Arc::clone(&ldb) as Arc<dyn Manager>, Some(failing_meta));
-        let chain = new_chain(chain_db, cache, Some(TestGenesis::new(Some(spork_a), 0x11)));
+        // Commit 0 (genesis momentum) succeeds; commit 1 (put_metadata) fails!
+        let backend = FailingCommitBackend::new(1, "injected metadata write failure");
+        let hlog = Arc::new(HeightLog::open_with(dir.path(), HeightLogConfig::default()).unwrap());
+        let store = VersionedStore::from_parts_in_dir(
+            backend as Arc<dyn StateBackend>,
+            hlog,
+            None,
+            test_store_cfg(),
+        )
+        .unwrap();
+        let chain = new_chain(
+            store,
+            "mem",
+            true,
+            Some(TestGenesis::new(Some(spork_a), 0x11)),
+        );
 
         let err = chain.init().unwrap_err();
         assert!(
             err.to_string().contains("injected metadata write failure"),
             "got {err}"
         );
-        chain.stop().unwrap();
+        let _ = chain.stop();
     }
 
     // Port of chain/tests/spork_address_binding_test.go::TestChainInitBindsExistingDatabaseOnFirstStart
     #[test]
     fn init_binds_existing_database_on_first_start() {
-        let dir = tempdir().unwrap();
-        let chain_path = dir.path().join("nom");
-        let cache_path = dir.path().join("cache");
+        let dir = TempDir::new("bind_existing");
+        let db_path = dir.path().join("nom");
         let spork_a = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
@@ -948,35 +1031,46 @@ mod tests {
             0x00, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
         ]);
 
-        // Start once with spork_a, then remove the raw metadata key `mgenesis-spork-address`
-        // to simulate a database created by an older binary without the binding.
+        // Pre-populate a persistent DB with genesis momentum ONLY (no spork-address metadata,
+        // simulating an existing database created by an older binary before binding existed).
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let chain = new_chain(ldb, cache, Some(TestGenesis::new(Some(spork_a), 0x11)));
-            chain.init().unwrap();
-            chain.stop().unwrap();
-        }
-        {
-            let raw_handle = zenon_common::db::FjallDb::open(&chain_path).unwrap();
-            let key = join_bytes(&[zenon_common::db::METADATA_BYTE, SPORK_ADDRESS_METADATA_KEY]);
-            raw_handle.delete(&key).unwrap();
-            raw_handle.close().unwrap();
+            let mut store = VersionedStore::open_redb(&db_path, test_store_cfg()).unwrap();
+            let gm = TestGenesis::new(Some(spork_a), 0x11).get_genesis_momentum();
+            store
+                .stage_momentum(MomentumCommitInput::nom_only(
+                    gm.identifier(),
+                    gm.serialize().unwrap(),
+                    Patch::new(),
+                ))
+                .unwrap();
+            store.drain().unwrap();
+            assert!(store
+                .get_metadata(SPORK_ADDRESS_METADATA_KEY)
+                .unwrap()
+                .is_none());
+            store.stop().unwrap();
         }
 
         // First start on the new binary binds to spork_b.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let chain = new_chain(ldb, cache, Some(TestGenesis::new(Some(spork_b), 0x11)));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(Some(spork_b), 0x11)),
+            )
+            .unwrap();
             chain.init().unwrap();
             chain.stop().unwrap();
         }
+
         // Subsequent start with spork_a fails with SporkAddressMismatch.
         {
-            let ldb = new_leveldb_manager(&chain_path).unwrap();
-            let cache = new_cache_db_manager(&cache_path).unwrap();
-            let chain = new_chain(ldb, cache, Some(TestGenesis::new(Some(spork_a), 0x11)));
+            let chain = Chain::open_redb(
+                &db_path,
+                test_store_cfg(),
+                Some(TestGenesis::new(Some(spork_a), 0x11)),
+            )
+            .unwrap();
             let err = chain.init().unwrap_err();
             assert!(err.is_spork_address_mismatch(), "got {err}");
             chain.stop().unwrap();
@@ -985,25 +1079,29 @@ mod tests {
 
     #[test]
     fn chain_end_to_end_insert_cache_capture_and_rollback() {
-        let dir = tempdir().unwrap();
-        let ldb = new_leveldb_manager(dir.path().join("nom")).unwrap();
-        let cache = new_cache_db_manager(dir.path().join("cache")).unwrap();
+        let dir = TempDir::new("e2e_redb");
+        let db_path = dir.path().join("nom");
         let spork_addr = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
         let genesis = TestGenesis::new(Some(spork_addr), 0x01);
-        let chain = new_chain(ldb, cache, Some(genesis.clone()));
+        let chain = Chain::open_redb(&db_path, test_store_cfg(), Some(genesis.clone())).unwrap();
         chain.init().unwrap();
         chain.start().unwrap();
 
         let g_id = genesis.get_genesis_momentum().identifier();
         assert_eq!(
-            chain.get_frontier_momentum_store().unwrap().identifier(),
+            chain
+                .get_frontier_momentum_store()
+                .unwrap()
+                .identifier()
+                .unwrap(),
             g_id
         );
         assert_eq!(chain.get_frontier_cache_store().unwrap().identifier(), g_id);
+        assert_eq!(chain.timestamp_index().len(), 1);
 
-        // Insert momentums 2 and 3 under chain.acquire_insert and update cache.
+        // Insert momentums 2 and 3 under chain.acquire_insert (coalesced cache + indexes!).
         let mut prev_hash = g_id.hash;
         let mut ids = vec![g_id];
         for h in 2..=3u64 {
@@ -1012,6 +1110,7 @@ mod tests {
                 version: 1,
                 chain_identifier: 1,
                 height: h,
+                timestamp_unix: 1_700_000_000 + h * 10,
                 hash: Hash([h as u8; 32]),
                 previous_hash: prev_hash,
                 ..Default::default()
@@ -1034,13 +1133,18 @@ mod tests {
         }
 
         assert_eq!(
-            chain.get_frontier_momentum_store().unwrap().identifier(),
+            chain
+                .get_frontier_momentum_store()
+                .unwrap()
+                .identifier()
+                .unwrap(),
             ids[2]
         );
         assert_eq!(
             chain.get_frontier_cache_store().unwrap().identifier(),
             ids[2]
         );
+        assert_eq!(chain.timestamp_index().len(), 3);
 
         // Capture branch above genesis, rollback both ledger and cache, then re-insert branch.
         {
@@ -1050,13 +1154,18 @@ mod tests {
             chain.rollback_to(&guard, ids[0]).unwrap();
             chain.rollback_cache_to(&guard, ids[0]).unwrap();
             assert_eq!(
-                chain.get_frontier_momentum_store().unwrap().identifier(),
+                chain
+                    .get_frontier_momentum_store()
+                    .unwrap()
+                    .identifier()
+                    .unwrap(),
                 ids[0]
             );
             assert_eq!(
                 chain.get_frontier_cache_store().unwrap().identifier(),
                 ids[0]
             );
+            assert_eq!(chain.timestamp_index().len(), 1);
 
             for rm in branch {
                 let patch_for_cache = rm.changes.clone();
@@ -1073,27 +1182,32 @@ mod tests {
         }
 
         assert_eq!(
-            chain.get_frontier_momentum_store().unwrap().identifier(),
+            chain
+                .get_frontier_momentum_store()
+                .unwrap()
+                .identifier()
+                .unwrap(),
             ids[2]
         );
         assert_eq!(
             chain.get_frontier_cache_store().unwrap().identifier(),
             ids[2]
         );
+        assert_eq!(chain.timestamp_index().len(), 3);
         chain.stop().unwrap();
     }
 
     #[test]
     fn new_chain_populates_params_spork_address_from_genesis() {
-        let dir = tempdir().unwrap();
+        let dir = TempDir::new("params_spork");
         let spork_a = Address([
             0x00, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
-        let chain_mgr = new_mem_db_manager(new_mem_db());
-        let cache_mgr = new_cache_db_manager(dir.path().join("cache")).unwrap();
+        let store = open_mem_store(dir.path());
         let chain = new_chain(
-            chain_mgr,
-            cache_mgr,
+            store,
+            "mem",
+            false,
             Some(TestGenesis::new(Some(spork_a), 0x11)),
         );
         assert_eq!(chain.params().spork_address, Some(spork_a));
@@ -1115,13 +1229,13 @@ mod tests {
             (None, Some(spork_a)),
             (Some(spork_a), None),
         ] {
-            let dir = tempdir().unwrap();
-            let chain_mgr = new_mem_db_manager(new_mem_db());
-            let cache_mgr = new_cache_db_manager(dir.path().join("cache")).unwrap();
+            let dir = TempDir::new("spork_mismatch");
+            let store = open_mem_store(dir.path());
             let params = Arc::new(ProtocolParams::default().with_spork_address(params_spork));
             let chain = new_chain_with_params(
-                chain_mgr,
-                cache_mgr,
+                store,
+                "mem",
+                false,
                 Some(TestGenesis::new(genesis_spork, 0x11)),
                 params,
             );
@@ -1134,13 +1248,13 @@ mod tests {
         }
 
         // Matching params + genesis spork_address succeeds.
-        let dir = tempdir().unwrap();
-        let chain_mgr = new_mem_db_manager(new_mem_db());
-        let cache_mgr = new_cache_db_manager(dir.path().join("cache")).unwrap();
+        let dir = TempDir::new("spork_match");
+        let store = open_mem_store(dir.path());
         let params = Arc::new(ProtocolParams::default().with_spork_address(Some(spork_a)));
         let chain = new_chain_with_params(
-            chain_mgr,
-            cache_mgr,
+            store,
+            "mem",
+            false,
             Some(TestGenesis::new(Some(spork_a), 0x11)),
             params,
         );

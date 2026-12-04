@@ -1,28 +1,44 @@
 //! Persistent momentum-chain pool (`chain/momentum_pool.go`).
 //!
-//! CRITICAL LOCK INVARIANT (`OWNERSHIP.tsv` line 10 & `PORTING.md` §5.2):
-//! `MomentumPoolImpl::add_momentum_transaction` and `rollback_to` MUST drop `self.changes`
-//! BEFORE calling `broadcast_insert_momentum` / `broadcast_delete_momentum` (while still under
-//! `chain.insert`), because `AccountPool` listeners acquire `accountPool.changes` and call back
-//! into `momentumPool.changes` & `chainCache.changes`.
+//! Concrete v2 coordinator owning:
+//! - `store: Mutex<VersionedStore>` (rank **`L5`**) with lock-free `AtomicView<FrontierView>`
+//!   and `RollbackCache` reader handles.
+//! - Coalesced `ChainCache` (`TableId::ChainCache` + `TableId::ChainCacheRb`, `L6` `last_plasma`).
+//! - O(1) materialized indexes: [`SporkIndex`], [`TimestampIndex`], [`DelegationIndex`] (`L6`).
+//! - Copy-on-write [`MomentumEventHub`] (`L6`, Unlock-Before-Callback Law).
+//!
+//! CRITICAL LOCK INVARIANT (`OWNERSHIP.tsv` line 10 & `docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1):
+//! `add_momentum_transaction` and `rollback_to` MUST drop `self.store` (`L5`) BEFORE invoking
+//! `broadcast_insert_momentum` / `broadcast_delete_momentum` (while still under `L1` `InsertGuard`),
+//! because listeners (e.g. `AccountPool`, `L4`) call back into `MomentumPool` & `ChainCache`.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use parking_lot::Mutex;
 use zenon_abi::definition::Spork;
-use zenon_common::db::{frontier_write_keys, remove_keys, Db, Manager, Patch};
-use zenon_common::errors::deal_with_err;
+use zenon_common::atomic_view::AtomicView;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_common::types::{Address, HashHeight};
-use zenon_nom::{DetailedMomentum, MomentumTransaction};
+use zenon_common::storage::{KvRead, PrefixedKv};
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
+use zenon_common::{zerror, zinfo};
+use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
+use zenon_store::patch::remove_keys;
+use zenon_store::{
+    entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView, HistoricalView,
+    MomentumCommitInput, Patch, RollbackCache, StateView, TableId, VersionedStore,
+    FRONTIER_IDENTIFIER_KEY,
+};
 
 use crate::account_pool::Stable;
+use crate::chain_cache::ChainCache;
 use crate::error::ChainError;
-use crate::interface::{InsertGuard, MomentumEventListener, MomentumEventManager, MomentumPool};
-use crate::momentum::new_store_with_params;
+use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
+use crate::interface::{InsertGuard, MomentumEventListener};
+use crate::momentum::{get_account_store_prefix, MomentumStore};
 use crate::momentum_events::MomentumEventHub;
-use crate::store::{Genesis, Momentum as MomentumStoreTrait};
+use crate::store::{read_frontier_identifier, Genesis};
 
 /// One momentum taken off the canonical chain by a rollback, paired with the state patch
 /// (with frontier bookkeeping keys stripped) that re-inserts it (`chain.RemovedMomentum`).
@@ -32,15 +48,15 @@ pub struct RemovedMomentum {
     pub changes: Patch,
 }
 
-/// Checks every spork defined on-chain against `params.implemented_sporks`
+/// Checks every spork defined on-chain in `store` against `params.implemented_sporks`
 /// (`chain.GotAllActiveSporksImplemented`).
 ///
 /// Returns `(just_now, unimplemented)`:
 /// - `just_now`: the activated spork whose `enforcement_height == frontier.height`, if any.
 /// - `unimplemented`: all activated sporks with `enforcement_height <= frontier.height` absent
 ///   from `params.implemented_sporks`.
-pub fn got_all_active_sporks_implemented(
-    store: &dyn MomentumStoreTrait,
+pub fn got_all_active_sporks_implemented<S: KvRead>(
+    store: &MomentumStore<S>,
     params: &ProtocolParams,
 ) -> Result<(Option<Spork>, Vec<Spork>), ChainError> {
     let Some(momentum) = store.get_frontier_momentum()? else {
@@ -66,206 +82,457 @@ pub fn got_all_active_sporks_implemented(
     Ok((just_now, unimplemented))
 }
 
-/// Concrete [`MomentumPool`] managing the persistent momentum chain (`chain.momentumPool`).
-pub struct MomentumPoolImpl {
-    pub(crate) events: Arc<MomentumEventHub>,
-    chain_manager: Arc<dyn Manager>,
+/// Concrete persistent momentum-chain pool (`chain.momentumPool`).
+pub struct MomentumPool {
+    store: Mutex<VersionedStore>,
+    frontier_view: Arc<AtomicView<FrontierView>>,
+    rollback_cache: Arc<RollbackCache>,
+    location: String,
     genesis: Option<Arc<dyn Genesis>>,
     params: Arc<ProtocolParams>,
-    changes: Mutex<()>,
+    chain_cache: Arc<ChainCache>,
+    events: Arc<MomentumEventHub>,
+    sporks: Arc<SporkIndex>,
+    timestamps: Arc<TimestampIndex>,
+    delegations: Arc<DelegationIndex>,
 }
 
-impl MomentumPoolImpl {
-    /// Creates a new [`MomentumPoolImpl`] with default Alphanet [`ProtocolParams`]
+impl MomentumPool {
+    /// Creates a new [`MomentumPool`] with default Alphanet [`ProtocolParams`]
     /// (`chain.NewMomentumPool`).
-    pub fn new(chain_manager: Arc<dyn Manager>, genesis: Option<Arc<dyn Genesis>>) -> Arc<Self> {
-        Self::with_params(chain_manager, genesis, Arc::new(ProtocolParams::default()))
+    pub fn new(
+        store: VersionedStore,
+        location: impl Into<String>,
+        genesis: Option<Arc<dyn Genesis>>,
+    ) -> Arc<Self> {
+        Self::with_params(
+            store,
+            location,
+            genesis,
+            Arc::new(ProtocolParams::default()),
+        )
     }
 
-    /// Creates a new [`MomentumPoolImpl`] with explicit [`ProtocolParams`].
+    /// Creates a new [`MomentumPool`] with explicit [`ProtocolParams`].
     pub fn with_params(
-        chain_manager: Arc<dyn Manager>,
+        store: VersionedStore,
+        location: impl Into<String>,
         genesis: Option<Arc<dyn Genesis>>,
         params: Arc<ProtocolParams>,
     ) -> Arc<Self> {
+        let chain_cache = ChainCache::new(store.shared_frontier_view());
+        Self::with_parts(store, location, genesis, params, chain_cache)
+    }
+
+    /// Creates a new [`MomentumPool`] sharing an existing [`ChainCache`] over `store`.
+    pub fn with_parts(
+        store: VersionedStore,
+        location: impl Into<String>,
+        genesis: Option<Arc<dyn Genesis>>,
+        params: Arc<ProtocolParams>,
+        chain_cache: Arc<ChainCache>,
+    ) -> Arc<Self> {
+        let frontier_view = store.shared_frontier_view();
+        let rollback_cache = store.rollback_cache();
+        let sporks = Arc::new(SporkIndex::new(Arc::clone(&params)));
         Arc::new(Self {
-            events: Arc::new(MomentumEventHub::new()),
-            chain_manager,
+            store: Mutex::with_rank(store, lock_rank::L5),
+            frontier_view,
+            rollback_cache,
+            location: location.into(),
             genesis,
             params,
-            changes: Mutex::new(()),
+            chain_cache,
+            events: Arc::new(MomentumEventHub::new()),
+            sporks,
+            timestamps: Arc::new(TimestampIndex::new()),
+            delegations: Arc::new(DelegationIndex::new()),
         })
     }
 
-    /// Returns a shared reference to the underlying [`MomentumEventHub`].
+    /// Returns the human-readable storage location label (directory path or `"mem"`).
+    #[inline]
+    #[must_use]
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    /// Returns the [`ProtocolParams`] bound to this pool.
+    #[inline]
+    #[must_use]
+    pub fn params(&self) -> &Arc<ProtocolParams> {
+        &self.params
+    }
+
+    /// Returns the configured [`Genesis`] descriptor, if any.
+    #[inline]
+    #[must_use]
+    pub fn genesis(&self) -> Option<&Arc<dyn Genesis>> {
+        self.genesis.as_ref()
+    }
+
+    /// Returns the coalesced [`ChainCache`] sharing this pool's [`VersionedStore`].
+    #[inline]
+    #[must_use]
+    pub fn chain_cache(&self) -> Arc<ChainCache> {
+        Arc::clone(&self.chain_cache)
+    }
+
+    /// Returns the copy-on-write [`MomentumEventHub`].
+    #[inline]
+    #[must_use]
     pub fn event_hub(&self) -> Arc<MomentumEventHub> {
         Arc::clone(&self.events)
     }
 
-    /// Returns a copy-on-write snapshot store over the current frontier momentum.
-    pub fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
-        let _guard = self.changes.lock();
-        self.get_frontier_store_locked()
+    /// Returns the O(1) materialized [`SporkIndex`].
+    #[inline]
+    #[must_use]
+    pub fn spork_index(&self) -> &Arc<SporkIndex> {
+        &self.sporks
     }
 
-    /// Returns a deep copy of the stored state patch for `identifier` (including frontier writes),
-    /// or `None` if absent (`momentumPool.GetMomentumPatch`).
-    pub fn get_momentum_patch(&self, identifier: HashHeight) -> Option<Patch> {
-        let _guard = self.changes.lock();
-        let stored = self.chain_manager.get_patch(identifier)?;
-        let copied_bytes = stored.dump().to_vec();
-        Some(deal_with_err(Patch::from_dump(&copied_bytes)))
+    /// Returns the O(log N) in-RAM [`TimestampIndex`].
+    #[inline]
+    #[must_use]
+    pub fn timestamp_index(&self) -> &Arc<TimestampIndex> {
+        &self.timestamps
     }
 
-    fn get_frontier_store_locked(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
-        let momentum_db = self.chain_manager.frontier()?;
-        Some(new_store_with_params(
+    /// Returns the O(1) incremental [`DelegationIndex`].
+    #[inline]
+    #[must_use]
+    pub fn delegation_index(&self) -> &Arc<DelegationIndex> {
+        &self.delegations
+    }
+
+    /// Returns the lock-free shared [`AtomicView<FrontierView>`].
+    #[inline]
+    #[must_use]
+    pub fn shared_frontier_view(&self) -> Arc<AtomicView<FrontierView>> {
+        Arc::clone(&self.frontier_view)
+    }
+
+    /// Clones the latest durably committed [`FrontierView`] lock-free (`0` mutexes).
+    #[inline]
+    #[must_use]
+    pub fn frontier_view(&self) -> Arc<FrontierView> {
+        self.frontier_view.load()
+    }
+
+    /// Registers a [`MomentumEventListener`].
+    pub fn register(&self, listener: Arc<dyn MomentumEventListener>) {
+        self.events.register(listener);
+    }
+
+    /// Unregisters a previously registered [`MomentumEventListener`].
+    pub fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
+        self.events.unregister(listener);
+    }
+
+    /// Returns a lock-free [`MomentumStore`] over the current durable frontier (`None` if closed).
+    #[must_use]
+    pub fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<FrontierView>>> {
+        let view = self.frontier_view.load();
+        if view.is_closed() {
+            return None;
+        }
+        Some(MomentumStore::with_params(
             self.genesis.clone(),
-            momentum_db,
+            view,
             Arc::clone(&self.params),
         ))
     }
 
-    fn rollback_failed_insert(&self, cause: ChainError, identifier: HashHeight) -> ChainError {
-        if let Err(pop_err) = self.chain_manager.pop() {
-            tracing::error!(
-                target: targets::CHAIN,
-                submodule = "momentum-pool",
-                reason = %pop_err,
-                cause = %cause,
-                identifier = ?identifier,
-                "failed to roll back canonical chain after failed momentum insertion"
-            );
-            return ChainError::CanonicalStateUncertain {
-                cause: Box::new(cause),
-                rollback_err: Box::new(ChainError::Db(pop_err)),
-            };
+    /// Returns a lock-free [`MomentumStore`] anchored at historical or frontier `identifier`,
+    /// or `None` if not on the canonical chain or closed.
+    #[must_use]
+    pub fn get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        let view = self.frontier_view.load();
+        if view.is_closed() {
+            return None;
         }
-        cause
-    }
-}
-
-/// Convenience constructor mirroring Go's `chain.NewMomentumPool`.
-pub fn new_momentum_pool(
-    chain_manager: Arc<dyn Manager>,
-    genesis: Option<Arc<dyn Genesis>>,
-) -> Arc<MomentumPoolImpl> {
-    MomentumPoolImpl::new(chain_manager, genesis)
-}
-
-/// Convenience constructor with explicit [`ProtocolParams`].
-pub fn new_momentum_pool_with_params(
-    chain_manager: Arc<dyn Manager>,
-    genesis: Option<Arc<dyn Genesis>>,
-    params: Arc<ProtocolParams>,
-) -> Arc<MomentumPoolImpl> {
-    MomentumPoolImpl::with_params(chain_manager, genesis, params)
-}
-
-impl MomentumEventManager for MomentumPoolImpl {
-    fn register(&self, listener: Arc<dyn MomentumEventListener>) {
-        self.events.register(listener);
-    }
-
-    fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
-        self.events.unregister(listener);
-    }
-}
-
-impl Stable for MomentumPoolImpl {
-    fn get_stable_account_db(&self, address: Address) -> Arc<dyn Db> {
-        let _guard = self.changes.lock();
-        self.get_frontier_store_locked()
-            .expect("momentum pool frontier store is unavailable")
-            .get_account_db(address)
+        let frontier = view.frontier();
+        if frontier == identifier {
+            let kv: Arc<dyn KvRead + Send + Sync> = view;
+            return Some(MomentumStore::with_params(
+                self.genesis.clone(),
+                kv,
+                Arc::clone(&self.params),
+            ));
+        }
+        if identifier.height == 0 || identifier.height > frontier.height {
+            return None;
+        }
+        let hv = HistoricalView::reconstruct(view, identifier.height, &self.rollback_cache).ok()?;
+        let got_id = read_frontier_identifier(&hv).ok()?;
+        if got_id != identifier {
+            return None;
+        }
+        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(hv);
+        Some(MomentumStore::with_params(
+            self.genesis.clone(),
+            kv,
+            Arc::clone(&self.params),
+        ))
     }
 
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
-        MomentumPool::get_frontier_momentum_store(self)
+    /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping
+    /// keys) for committed momentum `identifier`, or `None` if absent (`momentumPool.GetMomentumPatch`).
+    #[must_use]
+    pub fn get_momentum_patch(&self, identifier: HashHeight) -> Option<Patch> {
+        let view = self.frontier_view.load();
+        if view.is_closed() || identifier.height == 0 || identifier.height > view.frontier().height
+        {
+            return None;
+        }
+        let bytes = view.read_momentum(identifier.height).ok()??;
+        let momentum = Momentum::deserialize(&bytes).ok()?;
+        if momentum.hash != identifier.hash {
+            return None;
+        }
+        view.read_patch(identifier.height).ok()?
     }
-}
 
-impl MomentumPool for MomentumPoolImpl {
-    fn add_momentum_transaction(
+    /// Returns the latest canonical momentum strictly before `timestamp` using the O(log N)
+    /// in-RAM [`TimestampIndex`] (1 `HeightLog` `pread` instead of 15–24 DB seeks).
+    pub fn get_momentum_before_time(
+        &self,
+        timestamp: SystemTime,
+    ) -> Result<Option<Momentum>, ChainError> {
+        let view = self.frontier_view.load();
+        if view.is_closed() {
+            return Err(ChainError::Store(zenon_store::StoreError::Closed));
+        }
+        let frontier_h = view.frontier().height;
+        if frontier_h == 0 {
+            return Ok(None);
+        }
+        if self.timestamps.len() == frontier_h {
+            let Some(h) = self.timestamps.height_before_time(timestamp) else {
+                return Ok(None);
+            };
+            let bytes = view.read_momentum(h)?.ok_or_else(|| {
+                ChainError::Other(format!(
+                    "get_momentum_before_time: missing momentum at indexed height {h}"
+                ))
+            })?;
+            return Ok(Some(Momentum::deserialize(&bytes)?));
+        }
+        // Fallback when `TimestampIndex` has not been bootstrapped yet.
+        let store =
+            MomentumStore::with_params(self.genesis.clone(), view, Arc::clone(&self.params));
+        store.get_momentum_before_time(timestamp)
+    }
+
+    /// O(1) frontier spork check backed by [`SporkIndex`] (`~2 ns` lock-free atomic load for all
+    /// built-in sporks, respecting the height-1 guard & raw non-implication semantics).
+    #[inline]
+    #[must_use]
+    pub fn is_spork_active(&self, implemented: &ImplementedSpork) -> bool {
+        if let Some(bit) = self.sporks.spork_bit_for(&implemented.spork_id) {
+            self.sporks.is_frontier_active(bit)
+        } else {
+            self.sporks
+                .is_spork_active(&implemented.spork_id, self.sporks.frontier_height())
+        }
+    }
+
+    /// O(1) materialized pillar delegation weights backed by [`DelegationIndex`].
+    #[inline]
+    #[must_use]
+    pub fn compute_pillar_delegations(&self) -> Vec<PillarDelegationDetail> {
+        self.delegations.compute_pillar_delegations()
+    }
+
+    /// Bootstraps all three O(1) materialized indexes (`SporkIndex`, `TimestampIndex`,
+    /// `DelegationIndex`) from the current durable [`FrontierView`].
+    pub fn bootstrap_indexes(&self) -> Result<(), ChainError> {
+        let view = self.frontier_view.load();
+        self.bootstrap_indexes_from_view(&view)
+    }
+
+    fn bootstrap_indexes_from_view(&self, view: &FrontierView) -> Result<(), ChainError> {
+        let h = view.frontier().height;
+        self.sporks.bootstrap_from_view(view, h)?;
+        self.timestamps.bootstrap_from_view(view, h)?;
+        self.delegations.bootstrap_from_view(view, h)?;
+        Ok(())
+    }
+
+    /// Reads a node-local metadata entry from `TableId::NomMeta` (`L5`).
+    pub fn get_metadata(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+        Ok(self.store.lock().get_metadata(key)?)
+    }
+
+    /// Durably writes a node-local metadata entry into `TableId::NomMeta` (`L5`).
+    pub fn put_metadata(&self, key: &[u8], value: &[u8]) -> Result<(), ChainError> {
+        Ok(self.store.lock().put_metadata(key, value)?)
+    }
+
+    /// Stops `ChainCache` and cleanly drains/closes the underlying [`VersionedStore`] (`L5`).
+    pub fn stop(&self) -> Result<(), ChainError> {
+        self.chain_cache.stop();
+        Ok(self.store.lock().stop()?)
+    }
+
+    /// Atomically commits `transaction` across `VersionedStore` (`NomState` + coalesced
+    /// `ChainCache` + `ChainCacheRb`) and updates `SporkIndex`, `TimestampIndex`, and
+    /// `DelegationIndex` under `L5`, rolling back cleanly on any post-stage validation failure
+    /// and dropping `L5` BEFORE broadcasting `insert_momentum`.
+    pub fn add_momentum_transaction(
         &self,
         _insert_guard: &InsertGuard<'_>,
-        mut transaction: MomentumTransaction,
+        transaction: MomentumTransaction,
     ) -> Result<(), ChainError> {
-        let momentum = transaction.momentum.clone();
-        tracing::info!(
+        let momentum = transaction.momentum;
+        let nom_patch = transaction.changes.unwrap_or_default();
+        let id = momentum.identifier();
+        zinfo!(
             target: targets::CHAIN,
             submodule = "momentum-pool",
-            identifier = ?momentum.identifier(),
+            identifier = ?id,
             "inserting new momentum"
         );
 
+        let momentum_proto = momentum.serialize()?;
+        let expected_prev = if momentum.height <= 1 {
+            HashHeight::ZERO
+        } else {
+            HashHeight::new(momentum.previous_hash, momentum.height - 1)
+        };
+
         let (detailed, just_now) = {
-            let _guard = self.changes.lock();
-
-            self.chain_manager.add(&mut transaction)?;
-
-            let store = match self.get_frontier_store_locked() {
-                Some(s) => s,
-                None => {
-                    return Err(self.rollback_failed_insert(
-                        ChainError::Other("momentum pool frontier store is nil".into()),
-                        momentum.identifier(),
-                    ));
-                }
-            };
-            let detailed = match store.prefetch_momentum(&momentum) {
-                Ok(d) => d,
-                Err(err) => return Err(self.rollback_failed_insert(err, momentum.identifier())),
-            };
-
-            let frontier = match self.get_frontier_store_locked() {
-                Some(f) => f,
-                None => {
-                    return Err(self.rollback_failed_insert(
-                        ChainError::Other("momentum pool frontier store is nil".into()),
-                        momentum.identifier(),
-                    ));
-                }
-            };
-            let (just_now, unimplemented) =
-                match got_all_active_sporks_implemented(&*frontier, &self.params) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return Err(self.rollback_failed_insert(err, momentum.identifier()));
-                    }
-                };
-            if !unimplemented.is_empty() {
-                let spork_ids = unimplemented.iter().map(|s| s.id).collect();
-                let names: Vec<String> = unimplemented.iter().map(|s| s.name.to_string()).collect();
-                tracing::error!(
-                    target: targets::CHAIN,
-                    submodule = "momentum-pool",
-                    hash = %momentum.hash,
-                    height = momentum.height,
-                    unimplemented = ?names,
-                    "can't insert momentum because don't have all sporks implemented"
-                );
-                let message = format!(
-                    "can't insert momentum {} height {}: detected unimplemented spork(s): {:?}",
-                    momentum.hash, momentum.height, names
-                );
-                let cause = ChainError::UnimplementedSporks {
-                    hash: momentum.hash,
-                    height: momentum.height,
-                    spork_ids,
-                    message,
-                };
-                return Err(self.rollback_failed_insert(cause, momentum.identifier()));
+            let mut store = self.store.lock();
+            if self.chain_cache.is_stopped() {
+                return Err(ChainError::cache_stopped());
             }
 
+            let prev_frontier = store.staged_frontier();
+            if expected_prev != prev_frontier
+                || momentum.height != prev_frontier.height.saturating_add(1)
+            {
+                return Err(ChainError::Store(zenon_store::StoreError::InvalidArgument(
+                    format!(
+                        "momentum {id:?} (prev {expected_prev:?}) does not extend frontier {prev_frontier:?}"
+                    ),
+                )));
+            }
+
+            let base_view = store.frontier_view();
+            // Ensure indexes are synced if this pool was opened over a pre-populated store
+            // without a prior `Chain::init()` call.
+            if prev_frontier.height > 0 && self.timestamps.len() != prev_frontier.height {
+                self.bootstrap_indexes_from_view(&base_view)?;
+            }
+
+            // Prefetch `DetailedMomentum` over a temporary `FlatOverlay` so `ChainCache`
+            // extraction observes exact `detailed.account_blocks` BEFORE atomic staging.
+            let detailed = if momentum.content.0.is_empty() {
+                DetailedMomentum::new(momentum.clone(), Vec::new())
+            } else {
+                let staged = store.staged_view();
+                let mut overlay = FlatOverlay::new(StateView::Staged(&staged), TableId::NomState);
+                overlay.apply_patch(&nom_patch);
+                let ms = MomentumStore::with_params(
+                    self.genesis.clone(),
+                    &overlay,
+                    Arc::clone(&self.params),
+                );
+                ms.prefetch_momentum(&momentum)?
+            };
+
+            // Extract coalesced `TableId::ChainCache` patch against `base_height = height - 1`.
+            let cache_patch = {
+                let staged = store.staged_view();
+                self.chain_cache.extract_momentum_patch(
+                    &detailed,
+                    &nom_patch,
+                    StateView::Staged(&staged),
+                )?
+            };
+
+            let input = MomentumCommitInput {
+                identifier: id,
+                momentum_proto,
+                nom_patch: nom_patch.clone(),
+                chain_cache_patch: cache_patch,
+                consensus_ops: Vec::new(),
+                meta_ops: Vec::new(),
+            };
+
+            if let Err(err) = store
+                .stage_momentum_checked(input, expected_prev)
+                .and_then(|()| store.drain())
+            {
+                self.chain_cache.on_rollback(prev_frontier.height);
+                return Err(ChainError::Store(err));
+            }
+
+            // Post-stage index updates & unimplemented-spork gate: any failure rolls back
+            // `VersionedStore`, `ChainCache`, and all 3 materialized indexes atomically!
+            let post_stage_res: Result<Option<Spork>, ChainError> = (|| {
+                self.sporks.apply_patch(momentum.height, &nom_patch)?;
+                self.timestamps
+                    .try_push(momentum.height, momentum.timestamp_unix)?;
+                self.delegations.apply_patch_from_frontier(
+                    momentum.height,
+                    &nom_patch,
+                    &base_view,
+                )?;
+
+                let (just_now, unimplemented) = self
+                    .sporks
+                    .check_active_sporks_implemented(momentum.height, &self.params);
+                if !unimplemented.is_empty() {
+                    let spork_ids: Vec<Hash> = unimplemented.iter().map(|s| s.id).collect();
+                    let names: Vec<String> =
+                        unimplemented.iter().map(|s| s.name.to_string()).collect();
+                    zerror!(
+                        target: targets::CHAIN,
+                        submodule = "momentum-pool",
+                        hash = %momentum.hash,
+                        height = momentum.height,
+                        unimplemented = ?names,
+                        "can't insert momentum because don't have all sporks implemented"
+                    );
+                    let message = format!(
+                        "can't insert momentum {} height {}: detected unimplemented spork(s): {:?}",
+                        momentum.hash, momentum.height, names
+                    );
+                    return Err(ChainError::UnimplementedSporks {
+                        hash: momentum.hash,
+                        height: momentum.height,
+                        spork_ids,
+                        message,
+                    });
+                }
+                Ok(just_now)
+            })();
+
+            let just_now = match post_stage_res {
+                Ok(jn) => jn,
+                Err(cause) => {
+                    return Err(self.rollback_failed_insert(
+                        &mut store,
+                        prev_frontier.height,
+                        cause,
+                        id,
+                    ));
+                }
+            };
+
             (detailed, just_now)
-            // MANDATORY: `_guard` (`self.changes`) is DROPPED here BEFORE broadcasting!
+            // MANDATORY: `store` (`L5`) is DROPPED here BEFORE broadcasting!
         };
 
         self.events.broadcast_insert_momentum(&detailed);
 
         if let Some(spork) = just_now {
-            tracing::info!(
+            zinfo!(
                 target: targets::CHAIN,
                 submodule = "momentum-pool",
                 spork = %spork.name,
@@ -277,85 +544,105 @@ impl MomentumPool for MomentumPoolImpl {
         Ok(())
     }
 
-    fn capture_branch_above(
+    fn rollback_failed_insert(
+        &self,
+        store: &mut VersionedStore,
+        prev_height: u64,
+        cause: ChainError,
+        identifier: HashHeight,
+    ) -> ChainError {
+        if let Err(pop_err) = store.pop_to(prev_height) {
+            zerror!(
+                target: targets::CHAIN,
+                submodule = "momentum-pool",
+                reason = %pop_err,
+                cause = %cause,
+                identifier = ?identifier,
+                "failed to roll back canonical chain after failed momentum insertion"
+            );
+            return ChainError::CanonicalStateUncertain {
+                cause: Box::new(cause),
+                rollback_err: Box::new(ChainError::Store(pop_err)),
+            };
+        }
+        let restored = store.frontier_view();
+        self.chain_cache.on_rollback(prev_height);
+        self.timestamps.truncate(prev_height);
+        if let Err(idx_err) = self
+            .sporks
+            .unwind_to(prev_height, &restored)
+            .and_then(|()| self.delegations.unwind_to(prev_height, &restored))
+        {
+            return ChainError::CanonicalStateUncertain {
+                cause: Box::new(cause),
+                rollback_err: Box::new(idx_err),
+            };
+        }
+        cause
+    }
+
+    /// Captures all canonical momentums strictly above `identifier` along with their stripped
+    /// forward state patches (`chain.CaptureBranchAbove`), ready for rollback & re-application.
+    pub fn capture_branch_above(
         &self,
         _insert_guard: &InsertGuard<'_>,
         identifier: HashHeight,
     ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        let _guard = self.changes.lock();
+        let view = {
+            let store = self.store.lock();
+            store.frontier_view()
+        };
+        if view.is_closed() {
+            return Err(ChainError::Store(zenon_store::StoreError::Closed));
+        }
 
-        let store = self
-            .get_frontier_store_locked()
-            .ok_or_else(|| ChainError::Other("momentum pool frontier store is nil".into()))?;
-        let target = store.get_momentum_by_height(identifier.height)?;
-        if target.as_ref().is_none_or(|t| t.hash != identifier.hash) {
-            return Err(ChainError::Other(format!(
-                "can't capture branch above {identifier:?}. Not on the canonical chain"
-            )));
-        }
-        let frontier = store
-            .get_frontier_momentum()?
-            .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
-
-        if frontier.height <= identifier.height {
-            return Ok(Vec::new());
-        }
-        let cap = usize::try_from(frontier.height - identifier.height)
-            .unwrap_or(1024)
-            .min(1024);
-        let mut removed = Vec::with_capacity(cap);
-        for height in (identifier.height + 1)..=frontier.height {
-            let Some(momentum) = store.get_momentum_by_height(height)? else {
-                return Err(ChainError::Other(format!(
-                    "can't capture branch above {identifier:?}. Missing momentum at height {height}"
-                )));
-            };
-            let detailed = store.prefetch_momentum(&momentum)?;
-            let Some(stored) = self.chain_manager.get_patch(momentum.identifier()) else {
-                return Err(ChainError::Other(format!(
-                    "can't capture branch above {identifier:?}. Missing patch for momentum {:?}",
-                    momentum.identifier()
-                )));
-            };
-            let fw_keys = frontier_write_keys(momentum.identifier());
-            let fw_slices: Vec<&[u8]> = fw_keys.iter().map(Vec::as_slice).collect();
-            let changes = remove_keys(&stored, &fw_slices);
-            removed.push(RemovedMomentum { detailed, changes });
-        }
-        Ok(removed)
+        capture_branch_above_in_store(
+            &self.genesis,
+            &self.params,
+            view.clone(),
+            |height| view.read_patch(height).map_err(ChainError::from),
+            identifier,
+        )
     }
 
-    fn rollback_to(
+    /// Rolls back the canonical chain, coalesced `ChainCache`, and all three materialized indexes
+    /// one height at a time down to `identifier`, dropping `L5` BEFORE each `delete_momentum`
+    /// broadcast and wrapping any failure after `>= 1` pop in [`ChainError::CanonicalStateUncertain`].
+    pub fn rollback_to(
         &self,
         _insert_guard: &InsertGuard<'_>,
         identifier: HashHeight,
     ) -> Result<(), ChainError> {
-        tracing::info!(
+        zinfo!(
             target: targets::CHAIN,
             submodule = "momentum-pool",
             to_identifier = ?identifier,
             "rollbacking momentums"
         );
 
+        // Validate target is on the canonical chain before mutating anything.
         {
-            let _guard = self.changes.lock();
-            tracing::info!(
+            let store = self.store.lock();
+            zinfo!(
                 target: targets::CHAIN,
                 submodule = "momentum-pool",
                 identifier = ?identifier,
                 "preparing to rollback momentums"
             );
-            let store = self
-                .get_frontier_store_locked()
-                .ok_or_else(|| ChainError::Other("momentum pool frontier store is nil".into()))?;
-            let frontier_height = store.identifier().height;
+            let view = store.frontier_view();
+            if view.is_closed() {
+                return Err(ChainError::Store(zenon_store::StoreError::Closed));
+            }
+            let ms =
+                MomentumStore::with_params(self.genesis.clone(), view, Arc::clone(&self.params));
+            let frontier_height = ms.identifier()?.height;
             if identifier.height > frontier_height {
                 return Err(ChainError::Other(format!(
                     "can't rollback momentums. Target height {} exceeds frontier height {frontier_height}",
                     identifier.height
                 )));
             }
-            let Some(momentum) = store.get_momentum_by_height(identifier.height)? else {
+            let Some(momentum) = ms.get_momentum_by_height(identifier.height)? else {
                 return Err(ChainError::Other(format!(
                     "can't rollback momentums. No momentum at height {} for {identifier:?}",
                     identifier.height
@@ -385,14 +672,20 @@ impl MomentumPool for MomentumPoolImpl {
 
         loop {
             let detailed = {
-                let _guard = self.changes.lock();
-                let store = self.get_frontier_store_locked().ok_or_else(|| {
-                    wrap_rollback_err(
+                let mut store = self.store.lock();
+                let view = store.frontier_view();
+                if view.is_closed() {
+                    return Err(wrap_rollback_err(
                         popped,
-                        ChainError::Other("momentum pool frontier store is nil".into()),
-                    )
-                })?;
-                let frontier = match store.get_frontier_momentum() {
+                        ChainError::Store(zenon_store::StoreError::Closed),
+                    ));
+                }
+                let ms = MomentumStore::with_params(
+                    self.genesis.clone(),
+                    view,
+                    Arc::clone(&self.params),
+                );
+                let frontier = match ms.get_frontier_momentum() {
                     Ok(Some(f)) => f,
                     Ok(None) => {
                         return Err(wrap_rollback_err(
@@ -415,22 +708,37 @@ impl MomentumPool for MomentumPoolImpl {
                         )),
                     ));
                 }
-                tracing::info!(
+
+                zinfo!(
                     target: targets::CHAIN,
                     submodule = "momentum-pool",
                     momentum_identifier = ?frontier.identifier(),
                     "rollbacking"
                 );
-                let detailed = match store.prefetch_momentum(&frontier) {
+                let detailed = match ms.prefetch_momentum(&frontier) {
                     Ok(d) => d,
                     Err(err) => return Err(wrap_rollback_err(popped, err)),
                 };
-                if let Err(err) = self.chain_manager.pop() {
-                    return Err(wrap_rollback_err(popped, ChainError::Db(err)));
+
+                let next_height = frontier.height - 1;
+                if let Err(err) = store.pop_to(next_height) {
+                    return Err(wrap_rollback_err(popped, ChainError::Store(err)));
                 }
                 popped += 1;
+
+                let restored = store.frontier_view();
+                self.chain_cache.on_rollback(next_height);
+                self.timestamps.truncate(next_height);
+                if let Err(err) = self
+                    .sporks
+                    .unwind_to(next_height, &restored)
+                    .and_then(|()| self.delegations.unwind_to(next_height, &restored))
+                {
+                    return Err(wrap_rollback_err(popped, err));
+                }
+
                 detailed
-                // MANDATORY: `_guard` (`self.changes`) is DROPPED here BEFORE broadcasting!
+                // MANDATORY: `store` (`L5`) is DROPPED here BEFORE broadcasting!
             };
 
             self.events.broadcast_delete_momentum(&detailed);
@@ -438,136 +746,237 @@ impl MomentumPool for MomentumPoolImpl {
 
         Ok(())
     }
+}
 
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStoreTrait>> {
-        let _guard = self.changes.lock();
-        self.get_frontier_store_locked()
+/// Compatibility alias for downstream crates still referring to `MomentumPoolImpl`.
+pub type MomentumPoolImpl = MomentumPool;
+
+impl Stable for MomentumPool {
+    fn get_stable_account_kv(&self, address: Address) -> Arc<dyn KvRead + Send + Sync> {
+        Arc::new(PrefixedKv::new(
+            self.frontier_view.load(),
+            get_account_store_prefix(address),
+        ))
     }
 
-    fn get_momentum_store(&self, identifier: HashHeight) -> Option<Arc<dyn MomentumStoreTrait>> {
-        let _guard = self.changes.lock();
-        let momentum_db = self.chain_manager.get(identifier)?;
-        Some(new_store_with_params(
+    fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        let view = self.frontier_view.load();
+        if view.is_closed() {
+            return None;
+        }
+        let kv: Arc<dyn KvRead + Send + Sync> = view;
+        Some(MomentumStore::with_params(
             self.genesis.clone(),
-            momentum_db,
+            kv,
             Arc::clone(&self.params),
         ))
     }
 }
 
+/// Convenience constructor mirroring Go's `chain.NewMomentumPool`.
+pub fn new_momentum_pool(
+    store: VersionedStore,
+    location: impl Into<String>,
+    genesis: Option<Arc<dyn Genesis>>,
+) -> Arc<MomentumPool> {
+    MomentumPool::new(store, location, genesis)
+}
+
+/// Convenience constructor with explicit [`ProtocolParams`].
+pub fn new_momentum_pool_with_params(
+    store: VersionedStore,
+    location: impl Into<String>,
+    genesis: Option<Arc<dyn Genesis>>,
+    params: Arc<ProtocolParams>,
+) -> Arc<MomentumPool> {
+    MomentumPool::with_params(store, location, genesis, params)
+}
+
+fn capture_branch_above_in_store<S, F>(
+    genesis: &Option<Arc<dyn Genesis>>,
+    params: &Arc<ProtocolParams>,
+    kv: S,
+    mut read_patch: F,
+    identifier: HashHeight,
+) -> Result<Vec<RemovedMomentum>, ChainError>
+where
+    S: KvRead,
+    F: FnMut(u64) -> Result<Option<Patch>, ChainError>,
+{
+    let ms = MomentumStore::with_params(genesis.clone(), kv, Arc::clone(params));
+    let target = ms.get_momentum_by_height(identifier.height)?;
+    if target.as_ref().is_none_or(|t| t.hash != identifier.hash) {
+        return Err(ChainError::Other(format!(
+            "can't capture branch above {identifier:?}. Not on the canonical chain"
+        )));
+    }
+    let frontier = ms
+        .get_frontier_momentum()?
+        .ok_or_else(|| ChainError::Other("frontier momentum is nil".into()))?;
+
+    let Some(start_height) = identifier.height.checked_add(1) else {
+        return Ok(Vec::new());
+    };
+    if frontier.height < start_height {
+        return Ok(Vec::new());
+    }
+    let cap = usize::try_from(frontier.height - identifier.height)
+        .unwrap_or(1024)
+        .min(1024);
+    let mut removed = Vec::with_capacity(cap);
+    for height in start_height..=frontier.height {
+        let Some(momentum) = ms.get_momentum_by_height(height)? else {
+            return Err(ChainError::Other(format!(
+                "can't capture branch above {identifier:?}. Missing momentum at height {height}"
+            )));
+        };
+        let detailed = ms.prefetch_momentum(&momentum)?;
+        let Some(stored) = read_patch(height)? else {
+            return Err(ChainError::Other(format!(
+                "can't capture branch above {identifier:?}. Missing patch for momentum {:?}",
+                momentum.identifier()
+            )));
+        };
+        let h_by_hash_k = height_by_hash_key(momentum.hash);
+        let entry_by_h_k = entry_by_height_key(momentum.height);
+        let changes = remove_keys(
+            &stored,
+            &[
+                FRONTIER_IDENTIFIER_KEY,
+                h_by_hash_k.as_slice(),
+                entry_by_h_k.as_slice(),
+            ],
+        );
+        removed.push(RemovedMomentum { detailed, changes });
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::error::Error as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
+    use zenon_abi::definition::SPORK_INFO_PREFIX;
     use zenon_common::bytes::{join_bytes, uint64_to_bytes};
-    use zenon_common::db::{
-        get_frontier_identifier, new_mem_db, new_mem_db_manager, set_frontier, DbError, Transaction,
-    };
-    use zenon_common::types::{AccountHeader, Hash, SPORK_CONTRACT};
+    use zenon_common::types::{AccountHeader, Address, Hash, SPORK_CONTRACT};
     use zenon_nom::{Momentum, MomentumContent};
+    use zenon_store::{
+        FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot,
+        StoreConfig, StoreError, WriteBatch,
+    };
 
+    use crate::account::STORAGE_KEY_PREFIX;
     use crate::momentum::ACCOUNT_STORE_PREFIX;
 
     use super::*;
 
-    struct FakeMomentumManagerState {
-        frontier_db: Option<Arc<dyn Db>>,
-        frontiers: Vec<Arc<dyn Db>>,
-        add_err: Option<String>,
-        pop_err: Option<String>,
-        pop_err_at: usize,
-        add_calls: usize,
-        pop_calls: usize,
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "zenon_chain_mpool_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
     }
 
-    struct FakeMomentumManager {
-        state: Mutex<FakeMomentumManagerState>,
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
-    impl FakeMomentumManager {
-        fn new(frontier_db: Arc<dyn Db>) -> Arc<Self> {
+    /// Test-only `StateBackend` wrapper around `MemEngine` that fails the N-th `commit_batch` call
+    /// (allowing exact verification of clean rollback & `CanonicalStateUncertain` error wrapping
+    /// with ZERO production fault hooks).
+    struct FaultBackend {
+        inner: MemEngine,
+        commit_calls: AtomicUsize,
+        fail_on_call: AtomicUsize, // 0 = disabled, N >= 1 = fail on N-th commit_batch call
+        err_msg: Mutex<String>,
+    }
+
+    impl FaultBackend {
+        fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(FakeMomentumManagerState {
-                    frontier_db: Some(frontier_db),
-                    frontiers: Vec::new(),
-                    add_err: None,
-                    pop_err: None,
-                    pop_err_at: 0,
-                    add_calls: 0,
-                    pop_calls: 0,
-                }),
+                inner: MemEngine::new(),
+                commit_calls: AtomicUsize::new(0),
+                fail_on_call: AtomicUsize::new(0),
+                err_msg: Mutex::new("injected backend failure".into()),
             })
         }
 
-        fn with_frontiers(frontiers: Vec<Arc<dyn Db>>) -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(FakeMomentumManagerState {
-                    frontier_db: None,
-                    frontiers,
-                    add_err: None,
-                    pop_err: None,
-                    pop_err_at: 0,
-                    add_calls: 0,
-                    pop_calls: 0,
-                }),
-            })
-        }
-
-        fn pop_calls(&self) -> usize {
-            self.state.lock().pop_calls
+        fn arm_fail_after(&self, ok_commits: usize, msg: &str) {
+            let cur = self.commit_calls.load(Ordering::SeqCst);
+            *self.err_msg.lock() = msg.to_string();
+            self.fail_on_call
+                .store(cur + ok_commits + 1, Ordering::SeqCst);
         }
     }
 
-    impl Manager for FakeMomentumManager {
-        fn frontier(&self) -> Option<Arc<dyn Db>> {
-            let st = self.state.lock();
-            if let Some(last) = st.frontiers.last() {
-                return Some(Arc::clone(last));
+    impl StateBackend for FaultBackend {
+        fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+            self.inner.snapshot()
+        }
+
+        fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+            let call = self.commit_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let fail_at = self.fail_on_call.load(Ordering::SeqCst);
+            if fail_at != 0 && call == fail_at {
+                return Err(StoreError::Io(std::io::Error::other(
+                    self.err_msg.lock().clone(),
+                )));
             }
-            st.frontier_db.clone()
+            self.inner.commit_batch(batch)
         }
-        fn get(&self, _: HashHeight) -> Option<Arc<dyn Db>> {
-            None
+    }
+
+    fn test_store_cfg() -> StoreConfig {
+        StoreConfig {
+            hot_cache_bytes: 64 * 1024,
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+            ..StoreConfig::default()
         }
-        fn get_patch(&self, _: HashHeight) -> Option<Patch> {
-            None
-        }
-        fn add(&self, _: &mut dyn Transaction) -> Result<(), DbError> {
-            let mut st = self.state.lock();
-            st.add_calls += 1;
-            if let Some(ref e) = st.add_err {
-                return Err(DbError::Other(e.clone()));
-            }
-            Ok(())
-        }
-        fn pop(&self) -> Result<(), DbError> {
-            let mut st = self.state.lock();
-            st.pop_calls += 1;
-            if let Some(ref e) = st.pop_err {
-                if st.pop_err_at == 0 || st.pop_err_at == st.pop_calls {
-                    return Err(DbError::Other(e.clone()));
-                }
-            }
-            if st.frontiers.len() > 1 {
-                st.frontiers.pop();
-            }
-            Ok(())
-        }
-        fn rebase(&self, _: Arc<dyn Db>) -> Result<(), DbError> {
-            Ok(())
-        }
-        fn stop(&self) -> Result<(), DbError> {
-            Ok(())
-        }
-        fn location(&self) -> &str {
-            "fake"
-        }
+    }
+
+    fn open_pool_with_fault(tag: &str) -> (TempDir, Arc<FaultBackend>, Arc<MomentumPool>) {
+        let dir = TempDir::new(tag);
+        let backend = FaultBackend::new();
+        let hlog = Arc::new(HeightLog::open_with(&dir.0, HeightLogConfig::default()).unwrap());
+        let store = VersionedStore::from_parts_in_dir(
+            Arc::clone(&backend) as Arc<dyn StateBackend>,
+            hlog,
+            None,
+            test_store_cfg(),
+        )
+        .unwrap();
+        let pool = new_momentum_pool(store, "mem", None);
+        (dir, backend, pool)
+    }
+
+    fn open_pool(tag: &str) -> (TempDir, Arc<MomentumPool>) {
+        let (dir, _, pool) = open_pool_with_fault(tag);
+        (dir, pool)
     }
 
     struct FakeMomentumListener {
         inserts: AtomicUsize,
         deletes: AtomicUsize,
-        callback_pool: Option<Arc<MomentumPoolImpl>>,
+        callback_pool: Option<Arc<MomentumPool>>,
     }
 
     impl FakeMomentumListener {
@@ -583,138 +992,144 @@ mod tests {
     impl MomentumEventListener for FakeMomentumListener {
         fn insert_momentum(&self, _: &DetailedMomentum) {
             if let Some(ref pool) = self.callback_pool {
-                // Re-enters momentumPool.changes — would self-deadlock if lock wasn't dropped!
+                // Re-enters MomentumPool reads & L6 indexes — verifies L5 was dropped!
                 let _ = pool.get_frontier_momentum_store();
+                let _ = pool.compute_pillar_delegations();
             }
             self.inserts.fetch_add(1, Ordering::SeqCst);
         }
+
         fn delete_momentum(&self, _: &DetailedMomentum) {
             if let Some(ref pool) = self.callback_pool {
                 let _ = pool.get_frontier_momentum_store();
+                let _ = pool.compute_pillar_delegations();
             }
             self.deletes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     fn test_hash_height(height: u64) -> HashHeight {
-        HashHeight::new(Hash::new(&uint64_to_bytes(height)), height)
-    }
-
-    fn new_frontier_momentum_db(identifier: HashHeight) -> Arc<dyn Db> {
-        let mem = new_mem_db();
-        let m = Momentum {
-            hash: identifier.hash,
-            height: identifier.height,
-            ..Default::default()
-        };
-        let data = m.serialize().unwrap();
-        set_frontier(&*mem, identifier, &data).unwrap();
-        mem
-    }
-
-    fn new_momentum_frontiers(height: u64) -> Vec<Arc<dyn Db>> {
-        let mut frontiers = Vec::with_capacity(height as usize);
-        for fh in 1..=height {
-            let mem = new_mem_db();
-            for mh in 1..=fh {
-                let id = test_hash_height(mh);
-                let prev = test_hash_height(mh - 1);
-                let m = Momentum {
-                    hash: id.hash,
-                    previous_hash: prev.hash,
-                    height: mh,
-                    ..Default::default()
-                };
-                let data = m.serialize().unwrap();
-                set_frontier(&*mem, id, &data).unwrap();
-            }
-            frontiers.push(mem);
+        if height == 0 {
+            HashHeight::ZERO
+        } else {
+            HashHeight::new(Hash::new(&uint64_to_bytes(height)), height)
         }
-        frontiers
     }
 
-    fn test_transaction(content: MomentumContent) -> MomentumTransaction {
+    fn make_tx(height: u64, content: MomentumContent, patch: Patch) -> MomentumTransaction {
+        let id = test_hash_height(height);
+        let prev = test_hash_height(height.saturating_sub(1));
         MomentumTransaction::new(
             Momentum {
-                hash: Hash::new(&uint64_to_bytes(1)),
-                height: 1,
+                version: 1,
+                chain_identifier: 1,
+                hash: id.hash,
+                previous_hash: prev.hash,
+                height,
+                timestamp_unix: 1_700_000_000 + height * 10,
                 content,
                 ..Default::default()
             },
-            Patch::new(),
+            patch,
         )
+    }
+
+    fn spork_nom_key(id: Hash) -> Vec<u8> {
+        join_bytes(&[
+            ACCOUNT_STORE_PREFIX,
+            SPORK_CONTRACT.bytes(),
+            STORAGE_KEY_PREFIX,
+            &[SPORK_INFO_PREFIX],
+            id.bytes(),
+        ])
+    }
+
+    fn commit_chain(pool: &MomentumPool, heights: u64) {
+        let guard = InsertGuard::standalone("seed");
+        for h in 1..=heights {
+            pool.add_momentum_transaction(
+                &guard,
+                make_tx(h, MomentumContent::default(), Patch::new()),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
     fn add_momentum_transaction_add_fails() {
-        let mgr = FakeMomentumManager::new(new_frontier_momentum_db(test_hash_height(0)));
-        mgr.state.lock().add_err = Some("add failed".into());
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, backend, pool) = open_pool_with_fault("add_fails");
+        backend.arm_fail_after(0, "add failed");
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
         let guard = InsertGuard::standalone("test");
         let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
+            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), Patch::new()))
             .unwrap_err();
-        assert!(err.to_string().contains("add failed"));
-        assert_eq!(mgr.pop_calls(), 0);
+        assert!(err.to_string().contains("add failed"), "got {err}");
+        assert!(!err.is_canonical_state_uncertain());
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn add_momentum_transaction_prefetch_fails_pop_succeeds() {
-        let frontier = new_frontier_momentum_db(test_hash_height(0));
-        let missing_addr = Address::ZERO;
-        let missing_header = AccountHeader::new(missing_addr, HashHeight::new(Hash::ZERO, 1));
-        let acct_prefix = join_bytes(&[ACCOUNT_STORE_PREFIX, missing_addr.bytes()]);
-        set_frontier(
-            &*frontier.subset(&acct_prefix),
-            HashHeight::new(Hash::ZERO, 1),
-            &[0xff],
-        )
-        .unwrap();
-
-        let mgr = FakeMomentumManager::new(frontier);
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, pool) = open_pool("prefetch_fails");
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+
+        // Reference a corrupt account block in momentum content so prefetch_momentum fails.
+        let missing_addr = Address::ZERO;
+        let missing_header = AccountHeader::new(missing_addr, HashHeight::new(Hash::ZERO, 1));
+        let mut bad_patch = Patch::new();
+        let corrupt_acct_key = join_bytes(&[
+            ACCOUNT_STORE_PREFIX,
+            missing_addr.bytes(),
+            &entry_by_height_key(1),
+        ]);
+        bad_patch.put(&corrupt_acct_key, &[0xff]);
 
         let guard = InsertGuard::standalone("test");
         let err = pool
             .add_momentum_transaction(
                 &guard,
-                test_transaction(MomentumContent(vec![missing_header])),
+                make_tx(1, MomentumContent(vec![missing_header]), bad_patch),
             )
             .unwrap_err();
         assert!(!err.is_canonical_state_uncertain());
-        assert_eq!(mgr.pop_calls(), 1);
+        assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn add_momentum_transaction_spork_validation_fails_pop_succeeds() {
-        let frontier = new_frontier_momentum_db(test_hash_height(1));
-        set_frontier(&*frontier, test_hash_height(1), &[0xff]).unwrap();
-
-        let mgr = FakeMomentumManager::new(frontier);
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, pool) = open_pool("spork_decode_fails");
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
+        // Corrupt sporkInfo ABI bytes fail SporkIndex::apply_patch post-stage -> clean rollback!
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(Hash::new(b"corrupt")), &[0xff]);
+
         let guard = InsertGuard::standalone("test");
         let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
+            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), patch))
             .unwrap_err();
-        assert!(!err.is_canonical_state_uncertain());
-        assert_eq!(mgr.pop_calls(), 1);
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert_eq!(pool.frontier_view().frontier(), HashHeight::ZERO);
+        assert_eq!(pool.spork_index().frontier_height(), 0);
+        assert_eq!(pool.timestamp_index().len(), 0);
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn add_momentum_transaction_unimplemented_spork_rolls_back() {
-        let frontier = new_frontier_momentum_db(test_hash_height(5));
+        let (_dir, pool) = open_pool("unimplemented_spork");
+        commit_chain(&pool, 4);
+
+        let listener = FakeMomentumListener::new();
+        pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+
         let unknown_spork_id = Hash::new(b"unknown-future-spork");
         let spork = Spork {
             id: unknown_spork_id,
@@ -723,222 +1138,233 @@ mod tests {
             activated: true,
             enforcement_height: 5,
         };
-        let spork_storage = frontier
-            .subset(&join_bytes(&[ACCOUNT_STORE_PREFIX, SPORK_CONTRACT.bytes()]))
-            .subset(crate::account::STORAGE_KEY_PREFIX);
-        spork.save(&*spork_storage);
-
-        let mgr = FakeMomentumManager::new(frontier);
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
-        let listener = FakeMomentumListener::new();
-        pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(unknown_spork_id), &spork.data());
 
         let guard = InsertGuard::standalone("test");
         let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
+            .add_momentum_transaction(&guard, make_tx(5, MomentumContent::default(), patch))
             .unwrap_err();
-        assert!(matches!(err, ChainError::UnimplementedSporks { .. }));
-        assert_eq!(mgr.pop_calls(), 1);
+        assert!(matches!(
+            err,
+            ChainError::UnimplementedSporks { height: 5, .. }
+        ));
+        assert!(!err.is_canonical_state_uncertain());
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(4));
+        assert_eq!(pool.spork_index().frontier_height(), 4);
+        assert_eq!(pool.timestamp_index().len(), 4);
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn add_momentum_transaction_pop_fails_is_unrecoverable() {
-        let frontier = new_frontier_momentum_db(test_hash_height(1));
-        set_frontier(&*frontier, test_hash_height(1), &[0xff]).unwrap();
-
-        let mgr = FakeMomentumManager::new(frontier);
-        mgr.state.lock().pop_err = Some("pop failed".into());
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, backend, pool) = open_pool_with_fault("pop_fails_uncertain");
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
+        // Allow momentum-1 commit_batch (call 1) to succeed, then fail the rollback pop_to (call 2)!
+        backend.arm_fail_after(1, "pop failed");
+
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(Hash::new(b"corrupt")), &[0xff]);
+
         let guard = InsertGuard::standalone("test");
         let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
+            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), patch))
             .unwrap_err();
-        assert!(err.is_canonical_state_uncertain());
-        assert_eq!(mgr.pop_calls(), 1);
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let source = err
+            .source()
+            .expect("CanonicalStateUncertain must expose cause via Error::source");
+        assert!(
+            err.to_string().contains(&source.to_string()),
+            "display '{err}' should contain source '{source}'"
+        );
         assert_eq!(listener.inserts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn add_and_rollback_unlock_before_broadcast_no_self_deadlock() {
-        let mgr = FakeMomentumManager::with_frontiers(new_momentum_frontiers(2));
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
-        let reentrant_listener = Arc::new(FakeMomentumListener {
+        let (_dir, pool) = open_pool("unlock_before_broadcast");
+        let reentrant = Arc::new(FakeMomentumListener {
             inserts: AtomicUsize::new(0),
             deletes: AtomicUsize::new(0),
             callback_pool: Some(Arc::clone(&pool)),
         });
-        pool.register(Arc::clone(&reentrant_listener) as Arc<dyn MomentumEventListener>);
+        pool.register(Arc::clone(&reentrant) as Arc<dyn MomentumEventListener>);
 
         let guard = InsertGuard::standalone("test");
-        pool.add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
+        pool.add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), Patch::new()))
             .unwrap();
-        assert_eq!(reentrant_listener.inserts.load(Ordering::SeqCst), 1);
+        pool.add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), Patch::new()))
+            .unwrap();
+        assert_eq!(reentrant.inserts.load(Ordering::SeqCst), 2);
+
+        // Also verify O(log N) TimestampIndex lookup via MomentumPool.
+        let m1 = pool
+            .get_momentum_before_time(UNIX_EPOCH + Duration::from_secs(1_700_000_015))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1.height, 1);
 
         pool.rollback_to(&guard, test_hash_height(1)).unwrap();
-        assert_eq!(reentrant_listener.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(reentrant.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(1));
+        assert_eq!(pool.timestamp_index().len(), 1);
     }
 
     #[test]
     fn rollback_to_failure_after_pop_is_unrecoverable() {
-        let mgr = FakeMomentumManager::with_frontiers(new_momentum_frontiers(3));
-        {
-            let mut st = mgr.state.lock();
-            st.pop_err = Some("second pop failed".into());
-            st.pop_err_at = 2;
-        }
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, backend, pool) = open_pool_with_fault("rb_fail_after_pop");
+        commit_chain(&pool, 3);
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
+        // 1st pop (3 -> 2) succeeds; 2nd pop (2 -> 1) fails -> CanonicalStateUncertain!
+        backend.arm_fail_after(1, "second pop failed");
+
         let guard = InsertGuard::standalone("test");
         let err = pool.rollback_to(&guard, test_hash_height(1)).unwrap_err();
-        assert!(err.is_canonical_state_uncertain());
-        assert_eq!(mgr.pop_calls(), 2);
-        assert_eq!(listener.deletes.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            get_frontier_identifier(&*mgr.frontier().unwrap()),
-            test_hash_height(2)
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let source = err
+            .source()
+            .expect("CanonicalStateUncertain must expose cause via Error::source");
+        assert!(
+            source
+                .to_string()
+                .contains("stopped after 1 successful pop(s)"),
+            "expected source to carry rollback cause, got '{source}'"
         );
+        assert!(err.to_string().contains("second pop failed"), "got {err}");
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
     }
 
     #[test]
     fn rollback_to_first_pop_failure_leaves_canonical_state_certain() {
-        let mgr = FakeMomentumManager::with_frontiers(new_momentum_frontiers(2));
-        {
-            let mut st = mgr.state.lock();
-            st.pop_err = Some("first pop failed".into());
-            st.pop_err_at = 1;
-        }
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, backend, pool) = open_pool_with_fault("rb_first_pop_fails");
+        commit_chain(&pool, 2);
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
+        // Fail the very first pop (2 -> 1): canonical state has NOT yet been mutated!
+        backend.arm_fail_after(0, "first pop failed");
+
         let guard = InsertGuard::standalone("test");
         let err = pool.rollback_to(&guard, test_hash_height(1)).unwrap_err();
-        assert!(err.to_string().contains("first pop failed"));
-        assert!(!err.is_canonical_state_uncertain());
-        assert_eq!(mgr.pop_calls(), 1);
+        assert!(err.to_string().contains("first pop failed"), "got {err}");
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            get_frontier_identifier(&*mgr.frontier().unwrap()),
-            test_hash_height(2)
-        );
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
     }
 
     #[test]
     fn get_momentum_patch_returns_independent_copy() {
-        let manager = new_mem_db_manager(new_mem_db());
-        let pool = new_momentum_pool(Arc::clone(&manager) as Arc<dyn Manager>, None);
-
+        let (_dir, pool) = open_pool("patch_copy");
         let mut changes = Patch::new();
         changes.put(b"key", b"value");
-        let mut tx = test_transaction(MomentumContent::default());
-        tx.changes = Some(changes);
+        let tx = make_tx(1, MomentumContent::default(), changes);
         let id = tx.momentum.identifier();
-        manager.add(&mut tx).unwrap();
+        let guard = InsertGuard::standalone("test");
+        pool.add_momentum_transaction(&guard, tx).unwrap();
 
-        let stored = manager.get_patch(id).unwrap().dump().to_vec();
+        let original = pool.get_momentum_patch(id).unwrap().dump();
         let mut returned = pool.get_momentum_patch(id).unwrap();
         returned.put(b"mutated", b"1");
 
-        assert_eq!(manager.get_patch(id).unwrap().dump(), stored.as_slice());
-        assert_eq!(
-            pool.get_momentum_patch(id).unwrap().dump(),
-            stored.as_slice()
-        );
+        assert_eq!(pool.get_momentum_patch(id).unwrap().dump(), original);
     }
 
     #[test]
     fn rollback_to_missing_target_is_error() {
-        let mgr = FakeMomentumManager::with_frontiers(new_momentum_frontiers(2));
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+        let (_dir, pool) = open_pool("rb_missing");
+        commit_chain(&pool, 2);
         let listener = FakeMomentumListener::new();
         pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
         let guard = InsertGuard::standalone("test");
         assert!(pool.rollback_to(&guard, test_hash_height(3)).is_err());
-        assert_eq!(mgr.pop_calls(), 0);
+        assert!(pool
+            .rollback_to(&guard, HashHeight::new(Hash::new(b"wrong-hash"), 1))
+            .is_err());
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            get_frontier_identifier(&*mgr.frontier().unwrap()),
-            test_hash_height(2)
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
+    }
+
+    #[test]
+    fn add_momentum_transaction_stopped_store_and_post_stage_rollback_error() {
+        // Case 1: stopped pool refuses insert cleanly (!CanonicalStateUncertain).
+        let (_dir1, pool1) = open_pool("stopped_add");
+        pool1.stop().unwrap();
+        let guard = InsertGuard::standalone("test");
+        let err = pool1
+            .add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), Patch::new()))
+            .unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert!(err.is_closed() || err.is_cache_stopped(), "got {err}");
+
+        // Case 2: unimplemented spork fails post-stage AND rollback pop fails -> CanonicalStateUncertain!
+        let (_dir2, backend2, pool2) = open_pool_with_fault("unimpl_pop_fail");
+        commit_chain(&pool2, 1);
+        backend2.arm_fail_after(1, "closed during rollback");
+        let unknown_id = Hash::new(b"unimpl-rollback-fail");
+        let spork = Spork {
+            id: unknown_id,
+            name: "u".into(),
+            description: "d".into(),
+            activated: true,
+            enforcement_height: 2,
+        };
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(unknown_id), &spork.data());
+        let err2 = pool2
+            .add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), patch))
+            .unwrap_err();
+        assert!(err2.is_canonical_state_uncertain(), "got {err2}");
+        let source2 = err2
+            .source()
+            .expect("CanonicalStateUncertain must expose UnimplementedSporks cause via source()");
+        assert!(
+            source2
+                .downcast_ref::<ChainError>()
+                .is_some_and(|e| matches!(e, ChainError::UnimplementedSporks { height: 2, .. })),
+            "unexpected source: {source2}"
         );
     }
 
     #[test]
-    fn add_momentum_transaction_nil_frontier_after_add_rolls_back_and_reports_uncertain() {
-        // Case 1: frontier() returns None after add(), pop() succeeds -> rolled back cleanly.
-        struct NilFrontierAfterAdd {
-            pop_err: Option<String>,
-            pop_calls: AtomicUsize,
-            add_called: std::sync::atomic::AtomicBool,
-        }
-        impl Manager for NilFrontierAfterAdd {
-            fn frontier(&self) -> Option<Arc<dyn Db>> {
-                None
-            }
-            fn get(&self, _: HashHeight) -> Option<Arc<dyn Db>> {
-                None
-            }
-            fn get_patch(&self, _: HashHeight) -> Option<Patch> {
-                None
-            }
-            fn add(&self, _: &mut dyn Transaction) -> Result<(), DbError> {
-                self.add_called.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-            fn pop(&self) -> Result<(), DbError> {
-                self.pop_calls.fetch_add(1, Ordering::SeqCst);
-                match &self.pop_err {
-                    Some(msg) => Err(DbError::Other(msg.clone())),
-                    None => Ok(()),
-                }
-            }
-            fn rebase(&self, _: Arc<dyn Db>) -> Result<(), DbError> {
-                Ok(())
-            }
-            fn stop(&self) -> Result<(), DbError> {
-                Ok(())
-            }
-            fn location(&self) -> &str {
-                "nil-frontier-after-add"
-            }
-        }
-
+    fn capture_branch_above_at_frontier_returns_empty_and_above_target_strips_frontier_keys() {
+        let (_dir, pool) = open_pool("capture_branch");
         let guard = InsertGuard::standalone("test");
-        let mgr_ok_pop = Arc::new(NilFrontierAfterAdd {
-            pop_err: None,
-            pop_calls: AtomicUsize::new(0),
-            add_called: std::sync::atomic::AtomicBool::new(false),
-        });
-        let pool = new_momentum_pool(Arc::clone(&mgr_ok_pop) as Arc<dyn Manager>, None);
-        let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
-            .unwrap_err();
-        assert!(!err.is_canonical_state_uncertain(), "got {err}");
-        assert_eq!(mgr_ok_pop.pop_calls.load(Ordering::SeqCst), 1);
+        let mut p1 = Patch::new();
+        p1.put(b"k1", b"v1");
+        pool.add_momentum_transaction(&guard, make_tx(1, MomentumContent::default(), p1))
+            .unwrap();
+        let mut p2 = Patch::new();
+        p2.put(b"k2", b"v2");
+        pool.add_momentum_transaction(&guard, make_tx(2, MomentumContent::default(), p2))
+            .unwrap();
 
-        // Case 2: frontier() returns None AND pop() fails -> CanonicalStateUncertain!
-        let mgr_fail_pop = Arc::new(NilFrontierAfterAdd {
-            pop_err: Some("closed".into()),
-            pop_calls: AtomicUsize::new(0),
-            add_called: std::sync::atomic::AtomicBool::new(false),
-        });
-        let pool = new_momentum_pool(Arc::clone(&mgr_fail_pop) as Arc<dyn Manager>, None);
-        let err = pool
-            .add_momentum_transaction(&guard, test_transaction(MomentumContent::default()))
-            .unwrap_err();
-        assert!(err.is_canonical_state_uncertain(), "got {err}");
-        assert_eq!(mgr_fail_pop.pop_calls.load(Ordering::SeqCst), 1);
+        // At frontier itself -> empty without overflow.
+        let empty = pool
+            .capture_branch_above(&guard, test_hash_height(2))
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Above height 1 -> captures height 2 with [0x00]/[0x01]/[0x02] stripped cleanly!
+        let branch = pool
+            .capture_branch_above(&guard, test_hash_height(1))
+            .unwrap();
+        assert_eq!(branch.len(), 1);
+        assert_eq!(branch[0].detailed.momentum.height, 2);
+        let keys: Vec<&[u8]> = branch[0].changes.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![b"k2".as_slice()]);
     }
 
     #[test]
     fn capture_branch_above_at_u64_max_returns_empty() {
-        let mem = new_mem_db();
+        let (_dir, pool) = open_pool("capture_branch_u64_max");
+        let view = pool.frontier_view();
         let max_id = test_hash_height(u64::MAX);
         let m = Momentum {
             version: 1,
@@ -947,30 +1373,35 @@ mod tests {
             hash: max_id.hash,
             ..Default::default()
         };
-        set_frontier(&*mem, max_id, &m.serialize().unwrap()).unwrap();
-        let mgr = FakeMomentumManager::new(mem);
-        let pool = new_momentum_pool(mgr as Arc<dyn Manager>, None);
-        let guard = InsertGuard::standalone("test");
-        let branch = pool.capture_branch_above(&guard, max_id).unwrap();
+        let mut patch = Patch::new();
+        patch.put(FRONTIER_IDENTIFIER_KEY, &max_id.serialize());
+        patch.put(&height_by_hash_key(max_id.hash), &u64::MAX.to_be_bytes());
+        patch.put(&entry_by_height_key(u64::MAX), &m.serialize().unwrap());
+        let mut overlay = FlatOverlay::new(StateView::Frontier(&view), TableId::NomState);
+        overlay.apply_patch(&patch);
+
+        let branch = capture_branch_above_in_store(
+            &pool.genesis,
+            &pool.params,
+            &overlay,
+            |_| Ok(None),
+            max_id,
+        )
+        .unwrap();
         assert!(branch.is_empty());
     }
 
     #[test]
-    fn rollback_to_overshoot_below_target_errors_instead_of_looping() {
-        // Construct frontiers [height 1, height 3] (skipping 2) with height 2 present in DB at 3.
-        // Popping from 3 jumps straight to 1 (< target 2), so rollback must fail cleanly on overshoot.
-        let mut frontiers = new_momentum_frontiers(3);
-        // Remove height 2 snapshot so popping height 3 lands directly on height 1.
-        frontiers.remove(1);
-        let mgr = FakeMomentumManager::with_frontiers(frontiers);
-        let pool = new_momentum_pool(Arc::clone(&mgr) as Arc<dyn Manager>, None);
+    fn rollback_to_non_contiguous_or_finalized_target_fails_cleanly() {
+        let (_dir, pool) = open_pool("finalized_rb");
+        commit_chain(&pool, 3);
+        // Pin finality watermark at height 2: pop 3 -> 2 succeeds, then pop 2 -> 1 fails with Finalized -> CanonicalStateUncertain!
+        pool.store.lock().finality().advance(2);
+
         let guard = InsertGuard::standalone("test");
-        let err = pool.rollback_to(&guard, test_hash_height(2)).unwrap_err();
+        let err = pool.rollback_to(&guard, test_hash_height(1)).unwrap_err();
         assert!(err.is_canonical_state_uncertain(), "got {err}");
-        assert!(
-            err.to_string().contains("dropped below target"),
-            "got {err}"
-        );
-        assert_eq!(mgr.pop_calls(), 1);
+        assert_eq!(pool.frontier_view().frontier(), test_hash_height(2));
+        assert_eq!(pool.timestamp_index().len(), 2);
     }
 }
