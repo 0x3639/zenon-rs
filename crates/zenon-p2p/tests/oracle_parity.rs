@@ -8,14 +8,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy_rlp::{Decodable, Encodable};
 use k256::ecdsa::SigningKey;
 use serde::Deserialize;
 use sha3::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
 
 use zenon_p2p::config::generate_key;
 use zenon_p2p::discover::database::{
@@ -38,7 +39,7 @@ use zenon_p2p::libp2p::identity::{node_id_from_peer_id, peer_id_from_ecdsa, peer
 use zenon_p2p::libp2p::{
     AddrInfo, Libp2pServer, Libp2pServerConfig, StreamMeta, StreamRw, TokioCompatStream,
 };
-use zenon_p2p::message::{Msg, MsgReader, MsgWriter};
+use zenon_p2p::message::{Msg, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use zenon_p2p::peer_error::{
     decode_disc_reason, decode_disc_reason_lenient, encode_disc_reason, DiscReason,
 };
@@ -84,15 +85,15 @@ async fn libp2p_eth1_framing_oracle_parity_all_9_codes() {
     let vectors = load_p2p_vectors();
 
     for v in &vectors {
-        let rlp_bytes = hex::decode(&v.rlp_hex)
-            .unwrap_or_else(|e| panic!("decode rlp_hex for {}: {e}", v.name));
+        let rlp_bytes =
+            decode_hex(&v.rlp_hex).unwrap_or_else(|e| panic!("decode rlp_hex for {}: {e}", v.name));
         assert_eq!(
             rlp_bytes.len() as u32,
             v.rlp_len,
             "rlp_len mismatch for {}",
             v.name
         );
-        let expected_frame = hex::decode(&v.libp2p_frame_hex)
+        let expected_frame = decode_hex(&v.libp2p_frame_hex)
             .unwrap_or_else(|e| panic!("decode libp2p_frame_hex for {}: {e}", v.name));
 
         // 1. Write through StreamRw and verify exact raw wire bytes match Go oracle.
@@ -109,7 +110,7 @@ async fn libp2p_eth1_framing_oracle_parity_all_9_codes() {
             .await
             .unwrap_or_else(|e| panic!("read raw frame {} failed: {e}", v.name));
         assert_eq!(
-            hex::encode(&wire),
+            encode_hex(&wire),
             v.libp2p_frame_hex,
             "encoded /znn/eth/1 frame mismatch for {} ({})",
             v.name,
@@ -130,7 +131,7 @@ async fn libp2p_eth1_framing_oracle_parity_all_9_codes() {
         assert_eq!(msg.code, v.code, "decoded code mismatch for {}", v.name);
         assert_eq!(msg.size, v.rlp_len, "decoded size mismatch for {}", v.name);
         assert_eq!(
-            msg.read_all().as_ref(),
+            msg.read_all().as_slice(),
             rlp_bytes.as_slice(),
             "decoded RLP payload mismatch for {}",
             v.name
@@ -143,17 +144,17 @@ async fn libp2p_eth1_framing_oracle_parity_all_9_codes() {
     let rw_b = StreamRw::new(TokioCompatStream(b), StreamMeta::default());
 
     for v in &vectors {
-        let rlp_bytes = hex::decode(&v.rlp_hex).expect("hex");
+        let rlp_bytes = decode_hex(&v.rlp_hex).expect("hex");
         rw_a.write_msg(Msg::from_bytes(v.code, rlp_bytes))
             .await
             .expect("pipelined write");
     }
     for v in &vectors {
-        let expected_rlp = hex::decode(&v.rlp_hex).expect("hex");
+        let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
         let mut got = rw_b.read_msg().await.expect("pipelined read");
         assert_eq!(got.code, v.code);
         assert_eq!(got.size, v.rlp_len);
-        assert_eq!(got.read_all().as_ref(), expected_rlp.as_slice());
+        assert_eq!(got.read_all().as_slice(), expected_rlp.as_slice());
     }
 }
 
@@ -211,14 +212,14 @@ async fn rlpx_live_loopback_all_9_oracle_messages() {
 
         // Receive all 9 messages from client and echo them back.
         for v in &vecs_srv {
-            let expected_rlp = hex::decode(&v.rlp_hex).expect("hex");
+            let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
             let mut got = rlpx.read_msg().await.expect("server read_msg");
             assert_eq!(got.code, BASE_PROTOCOL_LENGTH + v.code);
             assert_eq!(got.size, v.rlp_len);
-            assert_eq!(got.read_all().as_ref(), expected_rlp.as_slice());
+            assert_eq!(got.read_all().as_slice(), expected_rlp.as_slice());
         }
         for v in &vecs_srv {
-            let rlp = hex::decode(&v.rlp_hex).expect("hex");
+            let rlp = decode_hex(&v.rlp_hex).expect("hex");
             rlpx.write_msg(Msg::from_bytes(BASE_PROTOCOL_LENGTH + v.code, rlp))
                 .await
                 .expect("server write_msg");
@@ -240,18 +241,18 @@ async fn rlpx_live_loopback_all_9_oracle_messages() {
     client_rlpx.raise_frame_limit();
 
     for v in &vectors {
-        let rlp = hex::decode(&v.rlp_hex).expect("hex");
+        let rlp = decode_hex(&v.rlp_hex).expect("hex");
         client_rlpx
             .write_msg(Msg::from_bytes(BASE_PROTOCOL_LENGTH + v.code, rlp))
             .await
             .expect("client write_msg");
     }
     for v in &vectors {
-        let expected_rlp = hex::decode(&v.rlp_hex).expect("hex");
+        let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
         let mut got = client_rlpx.read_msg().await.expect("client read_msg");
         assert_eq!(got.code, BASE_PROTOCOL_LENGTH + v.code);
         assert_eq!(got.size, v.rlp_len);
-        assert_eq!(got.read_all().as_ref(), expected_rlp.as_slice());
+        assert_eq!(got.read_all().as_slice(), expected_rlp.as_slice());
     }
 
     tokio::time::timeout(Duration::from_secs(5), server_task)
@@ -299,7 +300,7 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
             let done_b = done_b.clone();
             Box::pin(async move {
                 for v in &vecs_b {
-                    let rlp = hex::decode(&v.rlp_hex).expect("hex");
+                    let rlp = decode_hex(&v.rlp_hex).expect("hex");
                     rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
                 }
                 done_b.cancelled().await;
@@ -336,7 +337,7 @@ async fn libp2p_live_loopback_all_9_oracle_messages() {
     srv_b.start_server().await.expect("start libp2p B");
 
     for v in &vectors {
-        let expected_rlp = hex::decode(&v.rlp_hex).expect("hex");
+        let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
         let (code, payload) = tokio::time::timeout(Duration::from_secs(10), recv_rx.recv())
             .await
             .unwrap_or_else(|_| panic!("timeout waiting for {} over /znn/eth/1", v.name))
@@ -397,7 +398,7 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
             let done_b = done_b.clone();
             Box::pin(async move {
                 for v in &vecs_b {
-                    let rlp = hex::decode(&v.rlp_hex).expect("hex");
+                    let rlp = decode_hex(&v.rlp_hex).expect("hex");
                     rw.write_msg(Msg::from_bytes(v.code, rlp)).await?;
                 }
                 done_b.cancelled().await;
@@ -430,7 +431,7 @@ async fn legacy_server_live_loopback_all_9_oracle_messages() {
     srv_b.start_server().await.expect("start legacy B");
 
     for v in &vectors {
-        let expected_rlp = hex::decode(&v.rlp_hex).expect("hex");
+        let expected_rlp = decode_hex(&v.rlp_hex).expect("hex");
         let (code, payload) = tokio::time::timeout(Duration::from_secs(10), recv_rx.recv())
             .await
             .unwrap_or_else(|_| panic!("timeout waiting for {} over legacy RLPx", v.name))
@@ -635,7 +636,7 @@ fn load_p2p_oracle() -> P2pOracleFile {
 }
 
 fn decode_hex_32(s: &str) -> [u8; 32] {
-    let b = hex::decode(s).expect("hex32");
+    let b = decode_hex(s).expect("hex32");
     b.try_into().expect("expected 32 bytes")
 }
 
@@ -663,12 +664,12 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
             v.name
         );
 
-        let raw = hex::decode(&v.raw_packet_hex).expect("raw_packet_hex");
-        assert_eq!(hex::encode(&raw[..32]), v.mac_hex, "mac slice {}", v.name);
-        assert_eq!(hex::encode(&raw[32..97]), v.sig_hex, "sig slice {}", v.name);
+        let raw = decode_hex(&v.raw_packet_hex).expect("raw_packet_hex");
+        assert_eq!(encode_hex(&raw[..32]), v.mac_hex, "mac slice {}", v.name);
+        assert_eq!(encode_hex(&raw[32..97]), v.sig_hex, "sig slice {}", v.name);
         assert_eq!(raw[97], v.packet_type, "ptype byte {}", v.name);
         assert_eq!(
-            hex::encode(&raw[98..]),
+            encode_hex(&raw[98..]),
             v.rlp_payload_hex,
             "rlp payload slice {}",
             v.name
@@ -684,7 +685,7 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
             v.name
         );
         assert_eq!(
-            hex::encode(mac),
+            encode_hex(&mac),
             v.decoded_mac_hex,
             "decoded_mac {}",
             v.name
@@ -698,12 +699,12 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
                 let expected = Ping {
                     version: v.version.expect("ping.version"),
                     from: RpcEndpoint {
-                        ip: hex::decode(&from_v.ip_hex).unwrap(),
+                        ip: decode_hex(&from_v.ip_hex).unwrap(),
                         udp: from_v.udp,
                         tcp: from_v.tcp,
                     },
                     to: RpcEndpoint {
-                        ip: hex::decode(&to_v.ip_hex).unwrap(),
+                        ip: decode_hex(&to_v.ip_hex).unwrap(),
                         udp: to_v.udp,
                         tcp: to_v.tcp,
                     },
@@ -716,11 +717,11 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
                 let to_v = v.to.as_ref().expect("pong.to");
                 let expected = Pong {
                     to: RpcEndpoint {
-                        ip: hex::decode(&to_v.ip_hex).unwrap(),
+                        ip: decode_hex(&to_v.ip_hex).unwrap(),
                         udp: to_v.udp,
                         tcp: to_v.tcp,
                     },
-                    reply_tok: hex::decode(v.reply_tok_hex.as_ref().unwrap()).unwrap(),
+                    reply_tok: decode_hex(v.reply_tok_hex.as_ref().unwrap()).unwrap(),
                     expiration: v.expiration,
                 };
                 assert_eq!(pkt, Packet::Pong(expected.clone()), "decoded {}", v.name);
@@ -744,7 +745,7 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
                     .nodes
                     .iter()
                     .map(|n| RpcNode {
-                        ip: hex::decode(&n.ip_hex).unwrap(),
+                        ip: decode_hex(&n.ip_hex).unwrap(),
                         udp: n.udp,
                         tcp: n.tcp,
                         id: node_id_from_hex(&n.node_id_hex),
@@ -767,7 +768,7 @@ fn p2p_oracle_discv4_packets_encode_decode_parity() {
 
         // Exact byte-for-byte packet parity (RFC 6979 secp256k1 sig + Keccak MAC + RLP).
         assert_eq!(
-            hex::encode(&reencoded),
+            encode_hex(&reencoded),
             v.raw_packet_hex,
             "byte-for-byte raw discv4 packet mismatch for {}",
             v.name
@@ -794,14 +795,14 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
             id: node_id_from_hex(&v.id_hex),
         };
         let mut enc = Vec::new();
-        hs.encode(&mut enc);
+        hs.rlp_encode(&mut enc);
         assert_eq!(
-            hex::encode(&enc),
+            encode_hex(&enc),
             v.rlp_hex,
             "protoHandshake encode mismatch for {}",
             v.name
         );
-        let dec = ProtoHandshake::decode(&mut enc.as_slice()).expect("decode protoHandshake");
+        let dec = ProtoHandshake::rlp_decode(&mut enc.as_slice()).expect("decode protoHandshake");
         assert_eq!(dec, hs, "protoHandshake decode mismatch for {}", v.name);
     }
 
@@ -811,12 +812,7 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
         let reason = DiscReason(v.code);
         assert_eq!(reason.to_string(), v.name, "DiscReason({}) name", v.code);
         let enc = encode_disc_reason(reason);
-        assert_eq!(
-            hex::encode(&enc),
-            v.rlp_hex,
-            "DiscReason({}) encode",
-            v.code
-        );
+        assert_eq!(encode_hex(&enc), v.rlp_hex, "DiscReason({}) encode", v.code);
         assert_eq!(decode_disc_reason(&enc).unwrap(), reason);
         assert_eq!(decode_disc_reason_lenient(&enc), reason);
     }
@@ -824,7 +820,7 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
     // 3. DiscReason strict vs lenient edge-case decode parity
     assert_eq!(oracle.disc_reason_decode_cases.len(), 8);
     for c in &oracle.disc_reason_decode_cases {
-        let raw = hex::decode(&c.input_hex).unwrap();
+        let raw = decode_hex(&c.input_hex).unwrap();
         // Lenient decode matches Go `var r [1]DiscReason; rlp.Decode(msg.Payload, &r); r[0]`.
         assert_eq!(
             decode_disc_reason_lenient(&raw),
@@ -855,8 +851,8 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
     assert_eq!(oracle.node_rlp_cases.len(), 5);
     for c in &oracle.node_rlp_cases {
         let id = node_id_from_hex(&c.id_hex);
-        let rlp_bytes = hex::decode(&c.rlp_hex).unwrap();
-        let decoded = Node::decode(&mut rlp_bytes.as_slice())
+        let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
+        let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice())
             .unwrap_or_else(|e| panic!("Node::decode {} failed: {e}", c.name));
         assert_eq!(decoded.id, id, "node.id {}", c.name);
         assert_eq!(decoded.udp, c.udp, "node.udp {}", c.name);
@@ -868,9 +864,9 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
             assert_eq!(decoded, expected, "decoded Node {}", c.name);
 
             let mut enc = Vec::new();
-            expected.encode(&mut enc);
+            expected.rlp_encode(&mut enc);
             assert_eq!(
-                hex::encode(&enc),
+                encode_hex(&enc),
                 c.rlp_hex,
                 "Node::encode mismatch for {}",
                 c.name
@@ -904,7 +900,7 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
         let id = node_id_from_hex(&c.node_id_hex);
         let key = make_key(id, &c.field);
         assert_eq!(
-            hex::encode(&key),
+            encode_hex(&key),
             c.key_hex,
             "make_key mismatch for {}",
             c.name
@@ -928,7 +924,7 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
     for c in &oracle.nodedb_varints {
         let enc = encode_signed_varint(c.value);
         assert_eq!(
-            hex::encode(&enc),
+            encode_hex(&enc),
             c.varint_hex,
             "encode_signed_varint mismatch for {}",
             c.name
@@ -944,13 +940,13 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
         let sk = signing_key_from_hex(&c.privkey_hex);
         let vk = sk.verifying_key();
         assert_eq!(
-            hex::encode(vk.to_encoded_point(true).as_bytes()),
+            encode_hex(vk.to_encoded_point(true).as_bytes()),
             c.compressed_pubkey_hex,
             "compressed pubkey {}",
             c.name
         );
         assert_eq!(
-            hex::encode(vk.to_encoded_point(false).as_bytes()),
+            encode_hex(vk.to_encoded_point(false).as_bytes()),
             c.uncompressed_pubkey_hex,
             "uncompressed pubkey {}",
             c.name
@@ -967,7 +963,7 @@ fn p2p_oracle_nodedb_keys_varints_and_peer_id_parity() {
             c.name
         );
         assert_eq!(
-            hex::encode(pid_from_key.to_bytes()),
+            encode_hex(&pid_from_key.to_bytes()),
             c.peer_id_bytes_hex,
             "peer_id_bytes {}",
             c.name
@@ -1021,20 +1017,20 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
 
     let init_nonce = decode_hex_32(&t.initiator_nonce_hex);
     let resp_nonce = decode_hex_32(&t.responder_nonce_hex);
-    let auth_packet = hex::decode(&t.auth_packet_hex).unwrap();
-    let auth_resp_packet = hex::decode(&t.auth_resp_packet_hex).unwrap();
+    let auth_packet = decode_hex(&t.auth_packet_hex).unwrap();
+    let auth_resp_packet = decode_hex(&t.auth_resp_packet_hex).unwrap();
 
     // 1. ECIES_AES128_SHA256 decryption of Go-encrypted auth & authResp packets.
     let dec_auth = decrypt(&resp_static, &auth_packet).expect("decrypt Go auth packet");
     assert_eq!(
-        hex::encode(&dec_auth),
+        encode_hex(&dec_auth),
         t.auth_plaintext_hex,
         "decrypted auth plaintext mismatch"
     );
     let dec_auth_resp =
         decrypt(&init_static, &auth_resp_packet).expect("decrypt Go authResp packet");
     assert_eq!(
-        hex::encode(&dec_auth_resp),
+        encode_hex(&dec_auth_resp),
         t.auth_resp_plaintext_hex,
         "decrypted authResp plaintext mismatch"
     );
@@ -1060,12 +1056,12 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
 
     assert_eq!(init_sec.remote_id, resp_id);
     assert_eq!(resp_sec.remote_id, init_id);
-    assert_eq!(hex::encode(init_sec.aes), t.secrets.aes_secret_hex);
-    assert_eq!(hex::encode(resp_sec.aes), t.secrets.aes_secret_hex);
-    assert_eq!(hex::encode(init_sec.mac), t.secrets.mac_secret_hex);
-    assert_eq!(hex::encode(resp_sec.mac), t.secrets.mac_secret_hex);
-    assert_eq!(hex::encode(init_sec.token), t.secrets.token_hex);
-    assert_eq!(hex::encode(resp_sec.token), t.secrets.token_hex);
+    assert_eq!(encode_hex(&init_sec.aes), t.secrets.aes_secret_hex);
+    assert_eq!(encode_hex(&resp_sec.aes), t.secrets.aes_secret_hex);
+    assert_eq!(encode_hex(&init_sec.mac), t.secrets.mac_secret_hex);
+    assert_eq!(encode_hex(&resp_sec.mac), t.secrets.mac_secret_hex);
+    assert_eq!(encode_hex(&init_sec.token), t.secrets.token_hex);
+    assert_eq!(encode_hex(&resp_sec.token), t.secrets.token_hex);
 
     // Confirm ECDHE secret explicitly matches Go oracle.
     let ecdhe = k256::ecdh::diffie_hellman(
@@ -1073,7 +1069,7 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
         resp_eph.verifying_key().as_affine(),
     );
     assert_eq!(
-        hex::encode(ecdhe.raw_secret_bytes()),
+        encode_hex(ecdhe.raw_secret_bytes()),
         t.secrets.ecdhe_secret_hex
     );
 
@@ -1084,19 +1080,19 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
     let resp_ingress_sum: [u8; 32] = resp_sec.ingress_mac.clone().finalize().into();
 
     assert_eq!(
-        hex::encode(init_egress_sum),
+        encode_hex(&init_egress_sum),
         t.secrets.initiator_egress_mac_initial_sum_hex
     );
     assert_eq!(
-        hex::encode(init_ingress_sum),
+        encode_hex(&init_ingress_sum),
         t.secrets.initiator_ingress_mac_initial_sum_hex
     );
     assert_eq!(
-        hex::encode(resp_egress_sum),
+        encode_hex(&resp_egress_sum),
         t.secrets.responder_egress_mac_initial_sum_hex
     );
     assert_eq!(
-        hex::encode(resp_ingress_sum),
+        encode_hex(&resp_ingress_sum),
         t.secrets.responder_ingress_mac_initial_sum_hex
     );
 
@@ -1106,7 +1102,7 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
     }
     let wrong_keccak = zenon_common::crypto::keccak256(&[&mac_xor_resp, &auth_packet]);
     assert_ne!(
-        hex::encode(wrong_keccak),
+        encode_hex(&wrong_keccak),
         t.secrets.initiator_egress_mac_initial_sum_hex,
         "FIPS-202 Sha3_256 MUST differ from legacy Keccak-256"
     );
@@ -1135,28 +1131,28 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
     );
 
     for f in &t.frames {
-        let payload = hex::decode(&f.payload_rlp_hex).unwrap();
-        let expected_wire = hex::decode(&f.wire_bytes_hex).unwrap();
+        let payload = decode_hex(&f.payload_rlp_hex).unwrap();
+        let expected_wire = decode_hex(&f.wire_bytes_hex).unwrap();
         assert_eq!(
-            hex::encode(&expected_wire[..16]),
+            encode_hex(&expected_wire[..16]),
             f.header_ciphertext_hex,
             "vector header_ciphertext slice {}",
             f.name
         );
         assert_eq!(
-            hex::encode(&expected_wire[16..32]),
+            encode_hex(&expected_wire[16..32]),
             f.header_mac_hex,
             "vector header_mac slice {}",
             f.name
         );
         assert_eq!(
-            hex::encode(&expected_wire[32..expected_wire.len() - 16]),
+            encode_hex(&expected_wire[32..expected_wire.len() - 16]),
             f.body_ciphertext_hex,
             "vector body_ciphertext slice {}",
             f.name
         );
         assert_eq!(
-            hex::encode(&expected_wire[expected_wire.len() - 16..]),
+            encode_hex(&expected_wire[expected_wire.len() - 16..]),
             f.frame_mac_hex,
             "vector frame_mac slice {}",
             f.name
@@ -1199,20 +1195,20 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
         };
 
         assert_eq!(
-            hex::encode(&wire_out),
+            encode_hex(&wire_out),
             f.wire_bytes_hex,
             "RLPx encrypted wire bytes mismatch for {}",
             f.name
         );
         assert_eq!(
-            hex::encode(post_mac_sum),
+            encode_hex(&post_mac_sum),
             f.post_egress_mac_sum_hex,
             "post-frame FIPS-202 egress MAC sum mismatch for {}",
             f.name
         );
         assert_eq!(decoded.code, f.code, "decoded code mismatch for {}", f.name);
         assert_eq!(
-            decoded.read_all().as_ref(),
+            decoded.read_all().as_slice(),
             payload.as_slice(),
             "decoded RLP payload mismatch for {}",
             f.name
@@ -1224,7 +1220,7 @@ async fn p2p_oracle_rlpx_full_deterministic_transcript_and_sha3_mac_parity() {
     }
 
     // 4. Negative control: flipping 1 bit in header MAC or frame MAC must be rejected.
-    let first_wire = hex::decode(&t.frames[0].wire_bytes_hex).unwrap();
+    let first_wire = decode_hex(&t.frames[0].wire_bytes_hex).unwrap();
     {
         let mut tampered_hdr = first_wire.clone();
         tampered_hdr[16] ^= 0x01;

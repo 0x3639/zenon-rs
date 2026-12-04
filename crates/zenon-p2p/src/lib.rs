@@ -1,11 +1,14 @@
 //! Peer-to-peer networking stack: legacy devp2p/RLPx, UDP discovery, libp2p, and
 //! spork-gated dual-stack switcher (`p2p/`).
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod discover;
 pub mod legacy;
 pub mod libp2p;
 pub mod message;
+pub mod modern;
 pub mod peer;
 pub mod peer_error;
 pub mod protocol;
@@ -20,8 +23,8 @@ pub use config::{
     DEFAULT_PEERSTORE_DIR_NAME, DEFAULT_SEEDERS, DEFAULT_WS_PORT,
 };
 pub use message::{
-    expect_msg, msg_pipe, send, send_empty_list, send_items, Msg, MsgPayload, MsgPipeRw,
-    MsgReadWriter, MsgReader, MsgWriter, NetWrapper,
+    expect_msg, msg_pipe, send, send_empty_list, send_items, send_raw, BoxFuture, Msg, MsgPayload,
+    MsgPipeRw, MsgReadWriter, MsgReader, MsgWriter, NetWrapper, RlpDecode, RlpEncode,
 };
 pub use peer::{Peer, PeerInfo, RemoteAddr};
 pub use peer_error::{

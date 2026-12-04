@@ -5,35 +5,25 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use alloy_rlp::Encodable;
-use bytes::Bytes;
-use futures::future::BoxFuture;
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
-use zenon_chain::account_pool::UncommittedSnapshot;
-use zenon_chain::momentum_pool::RemovedMomentum;
-use zenon_chain::store::{Account, Cache, Genesis, Momentum as MomentumStore};
-use zenon_chain::{
-    AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-    MomentumEventManager, MomentumPool,
-};
-use zenon_common::db::Patch;
-use zenon_common::types::{Address, Hash, HashHeight};
+use zenon_chain::Genesis;
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
-use zenon_p2p::{Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
 
 use crate::broadcaster::new_broadcaster_with_fatal;
 use crate::clock::SteppedClock;
-use crate::error::Error;
-use crate::handler::{ProtocolManager, ERR_SHUTTING_DOWN};
+use crate::error::{Error, ProtocolError};
+use crate::handler::ProtocolManager;
 use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{StatusData, STATUS_MSG};
-use crate::quarantine::ERR_PEER_QUARANTINED;
-use crate::sidechain_rejection::SideChainRejected;
 use crate::tests::{hash_of, new_stub_peer, StubChainBridge, StubP2pPeer};
 
 // --- handler_stop_test.go ----------------------------------------------------
@@ -75,7 +65,7 @@ async fn announce_peer_returns_after_stop() {
         .await
         .expect("announce_peer blocked after stop");
     let err = res.expect_err("announce_peer returned Ok after stop");
-    assert!(err.is(&ERR_SHUTTING_DOWN));
+    assert!(matches!(err, ProtocolError::ShuttingDown));
 }
 
 /// `TestAnnouncePeerQueuesWhileRunning`.
@@ -106,13 +96,13 @@ async fn reject_peer_quarantines_only_on_side_chain_rejection() {
 
     // SideChainRejected quarantines and removes.
     let rejected = Error::wrap(
-        Error::new(SideChainRejected {
-            momentum: HashHeight {
+        ProtocolError::side_chain_rejected(
+            HashHeight {
                 height: 5,
                 hash: hash_of(5),
             },
-            cause: Error::from(VerifierError::MSignatureInvalid),
-        }),
+            Error::from(VerifierError::MSignatureInvalid),
+        ),
         "Block import failed",
     );
     pm.reject_peer(&p.id, &rejected);
@@ -133,18 +123,18 @@ async fn handle_refuses_quarantined_peer_before_handshake() {
         .handle(Arc::clone(&p))
         .await
         .expect_err("expected refusal");
-    assert!(err.is(&ERR_PEER_QUARANTINED));
+    assert!(matches!(err, ProtocolError::PeerQuarantined));
     assert!(pm.peers.peer(&p.id).is_none());
 
     // After the quarantine period elapses, handle proceeds past the quarantine
-    // gate (failing only at the stub rw handshake, not with ERR_PEER_QUARANTINED).
+    // gate (failing only at the stub rw handshake, not with PeerQuarantined).
     clock.advance(crate::quarantine::PEER_QUARANTINE_PERIOD);
     let err2 = pm
         .handle(Arc::clone(&p))
         .await
         .expect_err("stub rw fails handshake");
     assert!(
-        !err2.is(&ERR_PEER_QUARANTINED),
+        !matches!(err2, ProtocolError::PeerQuarantined),
         "peer remained quarantined after PEER_QUARANTINE_PERIOD: {err2}"
     );
     pm.stop().await;
@@ -160,7 +150,7 @@ struct GatedStatusRw {
     released: AtomicBool,
     held_done: AtomicBool,
     served: AtomicBool,
-    status: Bytes,
+    status: Vec<u8>,
 }
 
 impl GatedStatusRw {
@@ -172,8 +162,7 @@ impl GatedStatusRw {
             current_block: Hash::ZERO,
             genesis_block: Hash::ZERO,
         };
-        let mut buf = Vec::with_capacity(s.length());
-        s.encode(&mut buf);
+        let buf = s.rlp_encode_to_vec();
         Arc::new(Self {
             reading: Notify::new(),
             release: Notify::new(),
@@ -182,7 +171,7 @@ impl GatedStatusRw {
             released: AtomicBool::new(false),
             held_done: AtomicBool::new(false),
             served: AtomicBool::new(false),
-            status: Bytes::from(buf),
+            status: buf,
         })
     }
 
@@ -273,13 +262,13 @@ async fn admission_refuses_peer_quarantined_during_handshake() {
         .expect("handshake did not start");
 
     let rejected = Error::wrap(
-        Error::new(SideChainRejected {
-            momentum: HashHeight {
+        ProtocolError::side_chain_rejected(
+            HashHeight {
                 height: 9,
                 hash: hash_of(9),
             },
-            cause: Error::from(VerifierError::MChangesHashInvalid),
-        }),
+            Error::from(VerifierError::MChangesHashInvalid),
+        ),
         "Block import failed",
     );
     pm.reject_peer(&p.id, &rejected);
@@ -292,7 +281,7 @@ async fn admission_refuses_peer_quarantined_during_handshake() {
         .expect("handle did not exit")
         .unwrap();
     let err = res.expect_err("expected refusal");
-    assert!(err.is(&ERR_PEER_QUARANTINED));
+    assert!(matches!(err, ProtocolError::PeerQuarantined));
     assert!(pm.peers.peer(&p.id).is_none());
     assert!(!downloader_has(&pm, &p.id));
     pm.stop().await;
@@ -359,13 +348,13 @@ async fn reject_peer_removes_admitted_connection() {
     await_admitted(&pm, &p.id).await;
 
     let rejected = Error::wrap(
-        Error::new(SideChainRejected {
-            momentum: HashHeight {
+        ProtocolError::side_chain_rejected(
+            HashHeight {
                 height: 12,
                 hash: hash_of(12),
             },
-            cause: Error::from(VerifierError::MSignatureInvalid),
-        }),
+            Error::from(VerifierError::MSignatureInvalid),
+        ),
         "Block import failed",
     );
     pm.reject_peer(&p.id, &rejected);
@@ -429,10 +418,10 @@ impl ChainManager for RelayStub {
         self.inserted_flag.store(true, Ordering::SeqCst);
         self.inserted.notify_waiters();
         let rejected = Error::wrap(
-            Error::new(SideChainRejected {
-                momentum: momentums[0].momentum.identifier(),
-                cause: Error::from(VerifierError::MSignatureInvalid),
-            }),
+            ProtocolError::side_chain_rejected(
+                momentums[0].momentum.identifier(),
+                Error::from(VerifierError::MSignatureInvalid),
+            ),
             "Block import failed",
         );
         (0, Some(rejected))
@@ -502,295 +491,151 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
 
 // --- broadcaster.rs unit tests -----------------------------------------------
 
-struct MockBroadcasterChain {
-    inner: Arc<zenon_chain::ChainImpl>,
-    order: parking_lot::Mutex<Vec<&'static str>>,
-    add_err: parking_lot::Mutex<Option<ChainError>>,
-    rollback_cache_err: parking_lot::Mutex<Option<ChainError>>,
-}
-
-impl MockBroadcasterChain {
-    fn new(
-        inner: Arc<zenon_chain::ChainImpl>,
-        add_err: Option<ChainError>,
-        rollback_cache_err: Option<ChainError>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            order: parking_lot::Mutex::new(Vec::new()),
-            add_err: parking_lot::Mutex::new(add_err),
-            rollback_cache_err: parking_lot::Mutex::new(rollback_cache_err),
-        })
-    }
-}
-
-impl Genesis for MockBroadcasterChain {
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-    fn get_genesis_momentum(&self) -> Momentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-}
-
-impl AccountPool for MockBroadcasterChain {
-    fn add_account_block_transaction(
-        &self,
-        _g: &InsertGuard<'_>,
-        _tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.order.lock().push("add_ab");
-        Ok(())
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        _g: &InsertGuard<'_>,
-        _tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn get_patch(&self, _addr: Address, _id: HashHeight) -> Option<Patch> {
-        None
-    }
-    fn get_account_store(&self, _addr: Address, _id: HashHeight) -> Option<Arc<dyn Account>> {
-        None
-    }
-    fn get_frontier_account_store(&self, addr: Address) -> Arc<dyn Account> {
-        self.inner.get_frontier_account_store(addr)
-    }
-    fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        Vec::new()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        Vec::new()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, _addr: Address) -> Vec<AccountBlock> {
-        Vec::new()
-    }
-    fn snapshot_uncommitted(&self, g: &InsertGuard<'_>, addrs: &[Address]) -> UncommittedSnapshot {
-        self.inner.snapshot_uncommitted(g, addrs)
-    }
-    fn restore_uncommitted(
-        &self,
-        _g: &InsertGuard<'_>,
-        _s: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        Ok(())
-    }
-}
-
-impl MomentumPool for MockBroadcasterChain {
-    fn capture_branch_above(
-        &self,
-        _g: &InsertGuard<'_>,
-        _id: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        Ok(Vec::new())
-    }
-    fn add_momentum_transaction(
-        &self,
-        _g: &InsertGuard<'_>,
-        _tx: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        self.order.lock().push("add_momentum");
-        if let Some(err) = self.add_err.lock().take() {
-            return Err(err);
-        }
-        Ok(())
-    }
-    fn rollback_to(&self, _g: &InsertGuard<'_>, _id: HashHeight) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
-        None
-    }
-    fn get_momentum_store(&self, _id: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        None
-    }
-}
-
-impl MomentumEventManager for MockBroadcasterChain {
-    fn register(&self, _l: Arc<dyn MomentumEventListener>) {}
-    fn unregister(&self, _l: &Arc<dyn MomentumEventListener>) {}
-}
-
-impl ChainCache for MockBroadcasterChain {
-    fn update_cache(
-        &self,
-        _g: &InsertGuard<'_>,
-        _d: &DetailedMomentum,
-        _c: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.order.lock().push("update_cache");
-        Ok(())
-    }
-    fn rollback_cache_to(&self, _g: &InsertGuard<'_>, _id: HashHeight) -> Result<(), ChainError> {
-        self.order.lock().push("rollback_cache");
-        if let Some(err) = self.rollback_cache_err.lock().take() {
-            return Err(err);
-        }
-        Ok(())
-    }
-    fn get_cache_store(&self, _id: HashHeight) -> Option<Arc<dyn Cache>> {
-        None
-    }
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        None
-    }
-}
-
-impl Chain for MockBroadcasterChain {
-    fn init(&self) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(reason)
-    }
-}
-
-/// Verifies `BroadcasterImpl::create_momentum` runs `UpdateCache` BEFORE
-/// `AddMomentumTransaction`, rolls back cache on normal error, and invokes
-/// `FatalHandler` on `CanonicalStateUncertain` and on failed cache rollback.
+/// Verifies `BroadcasterImpl::create_momentum` (v2 atomic `add_momentum_transaction` +
+/// coalesced `update_cache` verification + B3 `drain_storage` barrier) and
+/// `BroadcasterImpl::create_account_block` on concrete `zenon_chain::Chain`.
 #[tokio::test]
 async fn broadcaster_cache_first_and_fail_closed_semantics() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mem_db = zenon_common::db::new_mem_db_manager(zenon_common::db::new_mem_db());
-    let cache_mgr =
-        zenon_chain::cache::storage::CacheDbManager::open(dir.path()).expect("cache manager");
-    let real_chain = zenon_chain::new_chain(mem_db, cache_mgr, None);
+    let genesis_cfg = zenon_genesis::mock::embedded_genesis();
+    let params = Arc::new(
+        zenon_common::params::ProtocolParams::default()
+            .with_spork_address(genesis_cfg.spork_address),
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "zenon-proto-bcast-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let genesis = zenon_genesis::new_genesis_with_params(genesis_cfg, Arc::clone(&params));
+    let real_chain = zenon_chain::Chain::with_params(
+        VersionedStore::open_mem(&dir, StoreConfig::default()).expect("open_mem"),
+        "mem",
+        false,
+        Some(genesis),
+        Arc::clone(&params),
+    );
+    real_chain.init().expect("chain init");
+    real_chain.start().expect("chain start");
 
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+    let fatal = Arc::new(AtomicBool::new(false));
+    let f_c = Arc::clone(&fatal);
+    let b = new_broadcaster_with_fatal(
+        Arc::clone(&real_chain),
+        Arc::clone(&pm),
+        Arc::new(move |_, _| f_c.store(true, Ordering::SeqCst)),
+    );
 
-    let mk_tx = || {
-        let mut m = Momentum {
-            height: 2,
-            ..Default::default()
-        };
-        m.hash = m.compute_hash();
-        (
-            MomentumTransaction::new(m.clone(), Patch::new()),
-            DetailedMomentum::new(m, Vec::new()),
-        )
+    // 1. Valid local momentum commits atomically, passes update_cache alignment + B3 drain,
+    //    and advances frontier height without calling fatal.
+    let frontier1 = real_chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_frontier_momentum()
+        .unwrap()
+        .unwrap();
+    let mut m2 = Momentum {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        previous_hash: frontier1.hash,
+        height: 2,
+        timestamp_unix: frontier1.timestamp_unix + 10,
+        ..Default::default()
     };
+    m2.hash = m2.compute_hash();
+    b.create_momentum(
+        MomentumTransaction::new(m2.clone(), Patch::new()),
+        DetailedMomentum::new(m2.clone(), Vec::new()),
+    );
+    assert!(!fatal.load(Ordering::SeqCst));
+    assert_eq!(
+        real_chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .identifier()
+            .unwrap()
+            .height,
+        2
+    );
 
-    // 1. Normal add error: update_cache -> add_momentum -> rollback_cache, fatal NOT called.
-    {
-        let mock = MockBroadcasterChain::new(
-            Arc::clone(&real_chain),
-            Some(ChainError::Other("transient".into())),
-            None,
-        );
-        let fatal = Arc::new(AtomicBool::new(false));
-        let f_c = Arc::clone(&fatal);
-        let b = new_broadcaster_with_fatal(
-            Arc::clone(&mock) as Arc<dyn Chain>,
-            Arc::clone(&pm),
-            Arc::new(move |_, _| f_c.store(true, Ordering::SeqCst)),
-        );
-        let (tx, dm) = mk_tx();
-        b.create_momentum(tx, dm);
-        assert_eq!(
-            *mock.order.lock(),
-            vec!["update_cache", "add_momentum", "rollback_cache"]
-        );
-        assert!(!fatal.load(Ordering::SeqCst));
-    }
+    // 2. Non-extending momentum fails add_momentum_transaction cleanly (fatal NOT called).
+    let mut bad_m = Momentum {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        previous_hash: hash_of(0x99),
+        height: 5,
+        timestamp_unix: frontier1.timestamp_unix + 50,
+        ..Default::default()
+    };
+    bad_m.hash = bad_m.compute_hash();
+    b.create_momentum(
+        MomentumTransaction::new(bad_m.clone(), Patch::new()),
+        DetailedMomentum::new(bad_m, Vec::new()),
+    );
+    assert!(!fatal.load(Ordering::SeqCst));
+    assert_eq!(
+        real_chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .identifier()
+            .unwrap()
+            .height,
+        2
+    );
 
-    // 2. CanonicalStateUncertain: update_cache -> add_momentum -> fatal (no rollback_cache).
-    {
-        let mock = MockBroadcasterChain::new(
-            Arc::clone(&real_chain),
-            Some(ChainError::CanonicalStateUncertain {
-                cause: Box::new(ChainError::Other("unimplemented spork".into())),
-                rollback_err: Box::new(ChainError::Other("io".into())),
-            }),
-            None,
-        );
-        let fatal = Arc::new(AtomicBool::new(false));
-        let f_c = Arc::clone(&fatal);
-        let b = new_broadcaster_with_fatal(
-            Arc::clone(&mock) as Arc<dyn Chain>,
-            Arc::clone(&pm),
-            Arc::new(move |_, _| f_c.store(true, Ordering::SeqCst)),
-        );
-        let (tx, dm) = mk_tx();
-        b.create_momentum(tx, dm);
-        assert_eq!(*mock.order.lock(), vec!["update_cache", "add_momentum"]);
-        assert!(fatal.load(Ordering::SeqCst));
-    }
+    // 3. CreateAccountBlock inserts into AccountPool and succeeds.
+    assert!(!b.ready_to_produce());
+    assert_eq!(b.sync_info().current_height, 0);
+    let mut ab = AccountBlock {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        address: zenon_common::types::Address([0x55; 20]),
+        height: 1,
+        ..Default::default()
+    };
+    ab.hash = ab.compute_hash();
+    b.create_account_block(AccountBlockTransaction::new(ab.clone(), Patch::new()))
+        .expect("create_account_block");
+    assert_eq!(
+        real_chain
+            .get_uncommitted_account_blocks_by_address(ab.address)
+            .len(),
+        1
+    );
 
-    // 3. Cache rollback failure after normal add error -> fatal invoked.
-    {
-        let mock = MockBroadcasterChain::new(
-            Arc::clone(&real_chain),
-            Some(ChainError::Other("add failed".into())),
-            Some(ChainError::Other("cache rollback failed".into())),
-        );
-        let fatal = Arc::new(AtomicBool::new(false));
-        let f_c = Arc::clone(&fatal);
-        let b = new_broadcaster_with_fatal(
-            Arc::clone(&mock) as Arc<dyn Chain>,
-            Arc::clone(&pm),
-            Arc::new(move |_, _| f_c.store(true, Ordering::SeqCst)),
-        );
-        let (tx, dm) = mk_tx();
-        b.create_momentum(tx, dm);
-        assert_eq!(
-            *mock.order.lock(),
-            vec!["update_cache", "add_momentum", "rollback_cache"]
-        );
-        assert!(fatal.load(Ordering::SeqCst));
-    }
-
-    // 4. CreateAccountBlock inserts and succeeds.
-    {
-        let mock = MockBroadcasterChain::new(Arc::clone(&real_chain), None, None);
-        let b = new_broadcaster_with_fatal(
-            Arc::clone(&mock) as Arc<dyn Chain>,
-            Arc::clone(&pm),
-            Arc::new(|_, _| panic!("unexpected fatal")),
-        );
-        assert!(!b.ready_to_produce());
-        assert_eq!(b.sync_info().current_height, 0);
-        let mut ab = AccountBlock {
-            height: 1,
-            ..Default::default()
-        };
-        ab.hash = ab.compute_hash();
-        b.create_account_block(AccountBlockTransaction::new(ab, Patch::new()))
-            .expect("create_account_block");
-        assert_eq!(*mock.order.lock(), vec!["add_ab"]);
-    }
-
+    // 4. Stopped chain rejects subsequent create_momentum cleanly without panicking.
     let _ = real_chain.stop();
+    let mut m3 = Momentum {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        previous_hash: m2.hash,
+        height: 3,
+        timestamp_unix: m2.timestamp_unix + 10,
+        ..Default::default()
+    };
+    m3.hash = m3.compute_hash();
+    b.create_momentum(
+        MomentumTransaction::new(m3.clone(), Patch::new()),
+        DetailedMomentum::new(m3, Vec::new()),
+    );
     pm.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- M3 / L1 / L2 regression tests -------------------------------------------
 
 struct FatalRecorder {
     handler: crate::FatalHandler,
-    recorded: Arc<parking_lot::Mutex<Option<(String, String)>>>,
+    recorded: Arc<Mutex<Option<(String, String)>>>,
     notify: Arc<Notify>,
 }
 
 fn make_fatal_recorder() -> FatalRecorder {
-    let recorded = Arc::new(parking_lot::Mutex::new(None));
+    let recorded = Arc::new(Mutex::with_rank(None, lock_rank::L6));
     let notify = Arc::new(Notify::new());
     let rec_c = Arc::clone(&recorded);
     let n_c = Arc::clone(&notify);
@@ -1046,7 +891,7 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
             .write_msg(Msg::with_declared_size(
                 crate::protocol::TX_MSG,
                 len,
-                Bytes::from(payload),
+                payload,
             ))
             .await
             .expect("write TX_MSG");
@@ -1081,7 +926,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         parent: Momentum,
         inserted_dm: Notify,
         inserted_dm_flag: AtomicBool,
-        added_txs: parking_lot::Mutex<Vec<Hash>>,
+        added_txs: Mutex<Vec<Hash>>,
         tx_notify: Notify,
     }
     impl TxPool for TrailingBridge {
@@ -1155,7 +1000,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         parent,
         inserted_dm: Notify::new(),
         inserted_dm_flag: AtomicBool::new(false),
-        added_txs: parking_lot::Mutex::new(Vec::new()),
+        added_txs: Mutex::with_rank(Vec::new(), lock_rank::L6),
         tx_notify: Notify::new(),
     });
     let pm = ProtocolManager::new(1, 1, Arc::clone(&bridge) as Arc<dyn ChainBridge>);
@@ -1174,7 +1019,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
             let send_t = tokio::spawn(async move {
                 let len = raw.len() as u32;
                 app_s
-                    .write_msg(Msg::with_declared_size(code, len, Bytes::from(raw)))
+                    .write_msg(Msg::with_declared_size(code, len, raw))
                     .await
                     .expect("write msg");
             });
@@ -1309,5 +1154,223 @@ async fn aborted_handle_task_unregisters_peer_and_allows_immediate_reconnect() {
         .await
         .expect("reconnect handle did not exit");
     assert!(pm.peers.peer(&p2.id).is_none());
+    pm.stop().await;
+}
+
+/// Binds `(self.fatal)` in `broadcaster.rs` (`create_momentum` when `add_momentum_transaction`
+/// returns `CanonicalStateUncertain`).
+#[tokio::test]
+async fn broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain() {
+    use std::sync::atomic::AtomicUsize;
+    use zenon_abi::definition::Spork;
+    use zenon_common::types::SPORK_CONTRACT;
+    use zenon_store::{
+        FlushPolicy, HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot,
+        StoreError, WriteBatch,
+    };
+
+    struct FaultBackend {
+        inner: MemEngine,
+        commit_calls: AtomicUsize,
+        fail_on_call: AtomicUsize,
+    }
+    impl StateBackend for FaultBackend {
+        fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+            self.inner.snapshot()
+        }
+        fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+            let call = self.commit_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let fail_at = self.fail_on_call.load(Ordering::SeqCst);
+            if fail_at != 0 && call == fail_at {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "injected rollback io",
+                )));
+            }
+            self.inner.commit_batch(batch)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "zenon-proto-bcast-fatal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let backend = Arc::new(FaultBackend {
+        inner: MemEngine::new(),
+        commit_calls: AtomicUsize::new(0),
+        fail_on_call: AtomicUsize::new(0),
+    });
+    let hlog = Arc::new(HeightLog::open_with(&dir, HeightLogConfig::default()).unwrap());
+    let cfg = StoreConfig {
+        hot_cache_bytes: 64 * 1024,
+        flush_policy: FlushPolicy {
+            max_count: 1,
+            ..FlushPolicy::default()
+        },
+        ..StoreConfig::default()
+    };
+    let store = VersionedStore::from_parts_in_dir(
+        Arc::clone(&backend) as Arc<dyn StateBackend>,
+        hlog,
+        None,
+        cfg,
+    )
+    .expect("fault store");
+
+    let genesis_cfg = zenon_genesis::mock::embedded_genesis();
+    let params = Arc::new(
+        zenon_common::params::ProtocolParams::default()
+            .with_spork_address(genesis_cfg.spork_address),
+    );
+    let genesis = zenon_genesis::new_genesis_with_params(genesis_cfg, Arc::clone(&params));
+    let real_chain = zenon_chain::Chain::with_params(store, "mem", false, Some(genesis), params);
+    real_chain.init().expect("chain init");
+    real_chain.start().expect("chain start");
+
+    // Seed height 2 carrying an unimplemented spork with enforcement_height == 3.
+    let f1 = real_chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_frontier_momentum()
+        .unwrap()
+        .unwrap();
+    let mut spork_kv = zenon_common::storage::MemKv::new();
+    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+    {
+        let mut s = spork_acc.storage_mut();
+        Spork {
+            id: Hash::new(b"bcast-unimplemented-spork"),
+            name: "unimpl".into(),
+            description: "unimpl".into(),
+            activated: true,
+            enforcement_height: 3,
+        }
+        .save(&mut s)
+        .unwrap();
+    }
+    let mut spork_prefix = Vec::with_capacity(21);
+    spork_prefix.push(0x03);
+    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+    let mut patch2 = Patch::new();
+    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+        let (k, v) = item.unwrap();
+        let mut full_k = spork_prefix.clone();
+        full_k.extend_from_slice(&k);
+        patch2.put(&full_k, &v);
+    }
+    let mut m2 = Momentum {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        previous_hash: f1.hash,
+        height: 2,
+        timestamp_unix: f1.timestamp_unix + 10,
+        changes_hash: patch2.hash(),
+        ..Default::default()
+    };
+    m2.hash = m2.compute_hash();
+    let insert = real_chain.acquire_insert("seed h2");
+    real_chain
+        .add_momentum_transaction(
+            &insert,
+            MomentumTransaction::new(m2.clone(), patch2.clone()),
+        )
+        .expect("h2");
+    real_chain
+        .update_cache(
+            &insert,
+            &DetailedMomentum::new(m2.clone(), Vec::new()),
+            Some(&patch2),
+        )
+        .expect("cache h2");
+    drop(insert);
+    real_chain.drain_storage().unwrap();
+
+    // Arm FaultBackend: 1st commit_batch (h=3 stage flush) succeeds, post-stage unimplemented
+    // spork check triggers rollback pop_to(2) -> 2nd commit_batch fails -> CanonicalStateUncertain!
+    let cur = backend.commit_calls.load(Ordering::SeqCst);
+    backend.fail_on_call.store(cur + 2, Ordering::SeqCst);
+
+    let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+    let fatal_fired = Arc::new(AtomicBool::new(false));
+    let f_c = Arc::clone(&fatal_fired);
+    let b = new_broadcaster_with_fatal(
+        Arc::clone(&real_chain),
+        Arc::clone(&pm),
+        Arc::new(move |msg, err| {
+            assert!(msg.contains("canonical chain state uncertain"));
+            assert!(err.is_canonical_state_uncertain());
+            f_c.store(true, Ordering::SeqCst);
+        }),
+    );
+
+    let mut m3 = Momentum {
+        version: 1,
+        chain_identifier: real_chain.chain_identifier(),
+        previous_hash: m2.hash,
+        height: 3,
+        timestamp_unix: m2.timestamp_unix + 10,
+        changes_hash: Patch::new().hash(),
+        ..Default::default()
+    };
+    m3.hash = m3.compute_hash();
+    b.create_momentum(
+        MomentumTransaction::new(m3.clone(), Patch::new()),
+        DetailedMomentum::new(m3, Vec::new()),
+    );
+    assert!(
+        fatal_fired.load(Ordering::SeqCst),
+        "BroadcasterImpl::create_momentum must invoke fatal on CanonicalStateUncertain"
+    );
+
+    pm.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Binds Stage-5 `drain_storage()` at end of a download session (`sync.rs`).
+#[tokio::test]
+async fn sync_session_end_calls_drain_storage() {
+    let clock = SteppedClock::new();
+    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    let peer = crate::tests::add_peer(&pm, 41, 20);
+    *pm.downloader.inner.synchronise_mock.lock() = Some(Box::new(|_, _| Ok(())));
+
+    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
+    pm.synchronise(Some(peer)).await;
+    assert_eq!(
+        bridge.drain_calls.load(Ordering::SeqCst),
+        1,
+        "synchronise must drain Stage-5 storage once session imports settle"
+    );
+    pm.stop().await;
+}
+
+/// Binds Stage-5 `drain_storage()` on idle `force_sync` ticks (`sync.rs`).
+#[tokio::test(start_paused = true)]
+async fn syncer_idle_tick_calls_drain_storage() {
+    let clock = SteppedClock::new();
+    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    pm.start();
+    // Let the spawned `syncer` task initialize its `force_sync` interval before advancing virtual time.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
+    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
+    for _ in 0..64 {
+        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
+        "idle syncer force_sync tick must drain Stage-5 storage"
+    );
     pm.stop().await;
 }

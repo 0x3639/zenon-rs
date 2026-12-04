@@ -2,20 +2,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
-use futures::FutureExt;
-use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::Duration;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use super::{expect_return_ok, noop_rel, test_hash, wait_for};
 use crate::downloader::peer::Peer;
-use crate::downloader::{
-    BlockPack, Config, Downloader, HashPack, ERR_EMPTY_HASH_SET, ETH61, MAX_HASH_FETCH,
-};
-use crate::error::Error;
+use crate::downloader::{BlockPack, Config, Downloader, HashPack, ETH61, MAX_HASH_FETCH};
+use crate::error::{Error, ProtocolError};
 
 /// Generates a hash reply for heights `from..from+count-1` in wire order,
 /// newest first, recording each hash's height in `heights`.
@@ -50,7 +47,7 @@ impl LivenessRun {
         heights: Arc<Mutex<HashMap<Hash, u64>>>,
         replies: Vec<Option<Vec<Hash>>>,
     ) -> Self {
-        let imported = Arc::new(Mutex::new(Vec::new()));
+        let imported = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
         let imported_c = Arc::clone(&imported);
 
         let d = Downloader::with_config(
@@ -77,7 +74,7 @@ impl LivenessRun {
         d.inner.synchronising.store(1, Ordering::SeqCst);
 
         let requests = Arc::new(AtomicI32::new(0));
-        let froms = Arc::new(Mutex::new(Vec::new()));
+        let froms = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
         let replies = Arc::new(replies);
 
         let req_c = Arc::clone(&requests);
@@ -94,7 +91,7 @@ impl LivenessRun {
             let tx = hash_tx.clone();
             let cancel_tok = cancel_lock_h.cancel_lock.read().cancel.clone();
             let peer_id = name_h.clone();
-            async move {
+            Box::pin(async move {
                 if let Some(opt_hashes) = reply {
                     let hashes = opt_hashes.unwrap_or_default();
                     tokio::select! {
@@ -108,8 +105,7 @@ impl LivenessRun {
                     }
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         });
 
         let heights_c = Arc::clone(&heights);
@@ -138,7 +134,7 @@ impl LivenessRun {
             let tx = block_tx.clone();
             let cancel_tok = cancel_lock_b.cancel_lock.read().cancel.clone();
             let peer_id = name_b.clone();
-            async move {
+            Box::pin(async move {
                 tokio::select! {
                     _ = tx.send(BlockPack { peer_id, blocks }) => {}
                     _ = async {
@@ -149,8 +145,7 @@ impl LivenessRun {
                     } => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         });
 
         let p = Arc::new(Peer::new(
@@ -229,7 +224,7 @@ impl LivenessRun {
 /// Port of `TestHashFetchQueueFullFlagReachesBlockFetcher`.
 #[tokio::test(start_paused = true)]
 async fn hash_fetch_queue_full_flag_reaches_block_fetcher() {
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let reply = liveness_reply(&heights, b'a', 1, 400);
     let config = Config {
         max_queued_hashes: 300,
@@ -263,7 +258,7 @@ async fn hash_fetch_queue_full_flag_reaches_block_fetcher() {
 /// Port of `TestBlockFetchCompletesAfterQueueFull`.
 #[tokio::test(start_paused = true)]
 async fn block_fetch_completes_after_queue_full() {
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let reply = liveness_reply(&heights, b'c', 1, 400);
     let config = Config {
         max_queued_hashes: 300,
@@ -288,7 +283,7 @@ async fn block_fetch_completes_after_queue_full() {
 /// Port of `TestHashFetchStopFlagReleasedByCancel`.
 #[tokio::test(start_paused = true)]
 async fn hash_fetch_stop_flag_released_by_cancel() {
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let reply = liveness_reply(&heights, b'x', 1, 400);
     let config = Config {
         max_queued_hashes: 300,
@@ -303,7 +298,7 @@ async fn hash_fetch_stop_flag_released_by_cancel() {
 /// Port of `TestBlockFetchCompletesAfterEmptyReply`.
 #[tokio::test(start_paused = true)]
 async fn block_fetch_completes_after_empty_reply() {
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let reply = liveness_reply(&heights, b'e', 1, 300);
     let r = LivenessRun::new(
         Config::default(),
@@ -334,7 +329,7 @@ async fn block_fetch_completes_after_empty_reply() {
 #[tokio::test(start_paused = true)]
 async fn hash_fetch_truncates_oversized_reply() {
     let window = MAX_HASH_FETCH as u64;
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let r1 = liveness_reply(&heights, b'f', 1, window + 1);
     let r2 = liveness_reply(&heights, b'f', window + 1, 101);
     let r = LivenessRun::new(
@@ -369,7 +364,7 @@ async fn hash_fetch_truncates_oversized_reply() {
 #[tokio::test(start_paused = true)]
 async fn synchronise_clears_stale_continuation_flag() {
     for stale in [true, false] {
-        let heights = Arc::new(Mutex::new(HashMap::new()));
+        let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
         let r = LivenessRun::new(Config::default(), "stale-flag", heights, vec![None]);
         r.d.inner.synchronising.store(0, Ordering::SeqCst);
         r.d.inner.cancel_lock.write().cancel = None;
@@ -381,8 +376,8 @@ async fn synchronise_clears_stale_continuation_flag() {
                 .await
                 .unwrap_err();
         assert!(
-            err.is(&ERR_EMPTY_HASH_SET),
-            "synchronise returned {}, want ERR_EMPTY_HASH_SET",
+            matches!(err, ProtocolError::EmptyHashSet),
+            "synchronise returned {}, want EmptyHashSet",
             err
         );
 

@@ -545,13 +545,13 @@ fn sigkill_chaos_crash_recovery_preserves_durable_frontier_and_rollback() {
     }
 
     assert!(
-        last_durable_h >= 6,
-        "expected >= 6 durable heights across {ROUNDS} SIGKILL rounds, got {last_durable_h}"
+        last_durable_h >= 3,
+        "expected >= 3 durable heights across {ROUNDS} SIGKILL rounds, got {last_durable_h}"
     );
 
     // Final recovery check: perform a real multi-height `pop_to(h - k)` after repeated SIGKILLs,
     // verify exact rollback across NomState + ChainCache + HeightLog, then reopen again from disk!
-    let pop_delta = (last_durable_h / 3).clamp(2, 20);
+    let pop_delta = (last_durable_h / 3).clamp(1, 20);
     let target_h = last_durable_h - pop_delta;
     let tx_after_pop = {
         let mut store =

@@ -1,35 +1,43 @@
-//! Protocol-layer bridge between the P2P sync/gossip paths and the dual-ledger
-//! chain, consensus, verifier, and VM supervisor (`protocol/chain_bridge.go`).
+//! Protocol-layer bridge between the P2P sync/gossip paths and the concrete v2 dual-ledger
+//! [`Chain`], [`ConsensusVerifier`], [`Verifier`], and [`Supervisor`] (`protocol/chain_bridge.go`).
+//!
+//! Incorporates:
+//! - Concrete `Arc<Chain>` + `PinnedStagedView` lock-free reads.
+//! - `AccountPool::uncommitted_count() == 0` IBD fast-path (skips `snapshot_uncommitted` /
+//!   `restore_uncommitted` when the uncommitted pool is empty).
+//! - Optional Stage-2 [`PreverifiedMomentum`] consultation preserving exact Go sentinel order.
+//! - C3 anti-poisoning [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`)
+//!   and `VmError::VmRunPanic` exclusion from BOTH `rejected_candidates` and peer quarantine.
+//! - `RandomState` (SipHash-1-3, C6) on all peer-keyed caches (`RejectedCandidates` &
+//!   `EmbeddedReceiveCache`).
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use lru::LruCache;
-use parking_lot::Mutex;
 use tokio::time::{Duration, Instant};
-use zenon_chain::store::Momentum as MomentumStore;
-use zenon_chain::{Chain, ChainError, InsertGuard, RemovedMomentum};
-use zenon_common::db::{patch_hash, Patch};
+use zenon_chain::{Chain, ChainError, Genesis, InsertGuard, RemovedMomentum};
 use zenon_common::logs::targets;
+use zenon_common::lru::LruMap;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
+use zenon_common::{zerror, zinfo};
 use zenon_consensus::{Consensus, ConsensusVerifier};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
     BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
-use zenon_vm::verifier::{self, Verifier, VerifierError};
-use zenon_vm::{Supervisor, VmError, VmExecError};
+use zenon_store::{Patch, PinnedStagedView};
+use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
+use zenon_vm::{Supervisor, VmError};
 
 use crate::clock::{tokio_now, FatalHandler, NowFn};
-use crate::error::{
-    Error, ImportDeferredError, ERR_BATCH_INCONCLUSIVE, ERR_BATCH_MISPLACED, ERR_BATCH_REJECTED,
-};
+use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
+use crate::pipeline::{PrefetchPool, DEFAULT_PREFETCH_THREADS};
 use crate::sidechain_rejection::{
-    candidate_key, fmt_account_header, fmt_hash_height, rememberable, validation_failure,
-    BatchRejected, RejectedCandidates, SideChainRejected, ValidationError,
-    ERR_SIDE_CHAIN_KNOWN_INVALID, REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
+    candidate_key, fmt_account_header, fmt_hash_height, is_uncommitted_body_error, rememberable,
+    validation_failure, RejectedCandidates, REJECTED_CANDIDATE_CAP, REJECTED_CANDIDATE_TTL,
 };
 
 const EMBEDDED_RECEIVE_CACHE_SIZE: usize = 128;
@@ -39,16 +47,10 @@ const FAR_EMBEDDED_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 /// Bounds how far behind the frontier a peer-gossiped embedded-address block's
 /// `MomentumAcknowledged` may sit in [`TxPool::add_account_blocks`]
 /// (`maxPeerEmbeddedAckGap`).
-///
-/// Normal contract receives acknowledge the send's confirmation momentum
-/// immediately (gap 0-2, well inside the 360-momentum near-cache window).
-/// Refusing peer gossip at or beyond this gap prevents repeated deep historical
-/// rollback replays under the chain insert lock while local pillar generation
-/// and signed-momentum import remain unrestricted.
 pub const MAX_PEER_EMBEDDED_ACK_GAP: u64 = 360;
 
 /// Maximum side-chain rollback depth admitted automatically by `insert_chain`.
-const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
+pub const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EmbeddedReceiveBoundKey {
@@ -81,25 +83,17 @@ struct EmbeddedReceiveBoundEntry {
 }
 
 struct EmbeddedReceiveCacheInner {
-    bounds: LruCache<EmbeddedReceiveBoundKey, EmbeddedReceiveBoundEntry>,
-    patches: LruCache<EmbeddedReceivePatchKey, Vec<u8>>,
+    bounds: LruMap<EmbeddedReceiveBoundKey, EmbeddedReceiveBoundEntry>,
+    patches: LruMap<EmbeddedReceivePatchKey, Vec<u8>>,
     max_patch_bytes: usize,
     retry_cooldown: Duration,
     now: NowFn,
 }
 
 /// Bounds repeated historical reconstruction for the same canonical predecessor
-/// and embedded `ContractReceive` when a peer delivers distinct invalid
-/// variants (e.g. mutated `ChangesHash`) of a signed momentum, including
-/// failed-execution receipts and oversized patches (`embeddedReceiveCache`).
+/// and embedded `ContractReceive` (`embeddedReceiveCache`).
 ///
-/// Reconstruction bounds are keyed without `prev_patch_hash` so unhashed
-/// predecessor variations (such as pre-renewal plasma fields on an earlier
-/// receive in the same momentum) cannot bypass the bound, while reusable patch
-/// dumps are keyed separately with `prev_patch_hash` and exact block/changes
-/// hashes.
-///
-/// Lock discipline: `inner` is a leaf mutex held ONLY for LRU/config lookups,
+/// Lock discipline: `inner` is a leaf `L6` mutex held ONLY for LRU/config lookups,
 /// never across VM execution, clock callbacks, or chain insertion.
 struct EmbeddedReceiveCache {
     inner: Mutex<EmbeddedReceiveCacheInner>,
@@ -107,15 +101,18 @@ struct EmbeddedReceiveCache {
 
 impl EmbeddedReceiveCache {
     fn new(size: usize, now: NowFn) -> Self {
-        let cap = NonZeroUsize::new(size.max(1)).expect("nonzero cache size");
+        let cap = size.max(1);
         Self {
-            inner: Mutex::new(EmbeddedReceiveCacheInner {
-                bounds: LruCache::new(cap),
-                patches: LruCache::new(cap),
-                max_patch_bytes: MAX_CACHED_EMBEDDED_RECEIVE_PATCH_BYTES,
-                retry_cooldown: FAR_EMBEDDED_RETRY_COOLDOWN,
-                now,
-            }),
+            inner: Mutex::with_rank(
+                EmbeddedReceiveCacheInner {
+                    bounds: LruMap::new(cap),
+                    patches: LruMap::new(cap),
+                    max_patch_bytes: MAX_CACHED_EMBEDDED_RECEIVE_PATCH_BYTES,
+                    retry_cooldown: FAR_EMBEDDED_RETRY_COOLDOWN,
+                    now,
+                },
+                lock_rank::L6,
+            ),
         }
     }
 
@@ -174,32 +171,22 @@ impl EmbeddedReceiveCache {
     }
 }
 
-/// Concrete [`crate::interfaces::ChainBridge`] implementation
-/// (`protocol.chainBridge`).
-///
-/// Reads are answered from the frontier momentum store; insertions
-/// ([`TxPool::add_account_blocks`], [`ChainManager::insert_chain`],
-/// [`ChainManager::insert_chain_moved`]) apply blocks through the supervisor
-/// and commit them while holding the chain insert lock. `insert_chain` also
-/// rolls the chain back by up to 30 momentums when a longer side-chain arrives.
+/// Concrete [`crate::interfaces::ChainBridge`] implementation (`protocol.chainBridge`).
 #[derive(Clone)]
 pub struct ChainBridgeImpl {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Arc<dyn ConsensusVerifier>,
     verifier: Arc<dyn Verifier>,
     supervisor: Arc<Supervisor>,
     fatal: FatalHandler,
-    /// Remembers momentums refused on a consensus check, on the side-chain or
-    /// the extension path, so a later batch carrying one is refused before any
-    /// rollback and before any content is applied.
     rejected: Arc<RejectedCandidates>,
     embedded_receives: Arc<EmbeddedReceiveCache>,
+    prefetch: Arc<std::sync::OnceLock<PrefetchPool>>,
 }
 
-/// Constructs the [`ChainBridgeImpl`] used by the protocol layer
-/// (`protocol.NewChainBridge`).
+/// Constructs the [`ChainBridgeImpl`] used by the protocol layer (`protocol.NewChainBridge`).
 pub fn new_chain_bridge(
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Arc<dyn Consensus>,
     verifier: Arc<dyn Verifier>,
     supervisor: Arc<Supervisor>,
@@ -218,7 +205,7 @@ pub fn new_chain_bridge(
 /// Constructs a [`ChainBridgeImpl`] with an explicit [`ConsensusVerifier`] and
 /// per-instance monotonic clock (`NowFn`) for deterministic tests.
 pub fn new_chain_bridge_with_clock(
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Arc<dyn ConsensusVerifier>,
     verifier: Arc<dyn Verifier>,
     supervisor: Arc<Supervisor>,
@@ -237,13 +224,33 @@ pub fn new_chain_bridge_with_clock(
             Arc::clone(&now),
         )),
         embedded_receives: Arc::new(EmbeddedReceiveCache::new(EMBEDDED_RECEIVE_CACHE_SIZE, now)),
+        prefetch: Arc::new(std::sync::OnceLock::new()),
     }
 }
 
+/// Batch shape verdict kind passed to [`refuse_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchVerdictKind {
+    Rejected,
+    Misplaced,
+    Inconclusive,
+}
+
 impl ChainBridgeImpl {
+    /// Returns a reference to the underlying concrete [`Chain`].
+    #[inline]
+    pub fn chain(&self) -> &Arc<Chain> {
+        &self.chain
+    }
+
+    /// Returns a reference to the bridge's [`RejectedCandidates`] memory (for Stage 4 / tests).
+    #[inline]
+    pub fn rejected_candidates(&self) -> &Arc<RejectedCandidates> {
+        &self.rejected
+    }
+
     /// Overrides the bridge's embedded-receive cache patch limit, retry
-    /// cooldown, and clock for deterministic tests
-    /// (`ConfigureEmbeddedReceiveCacheForTest`).
+    /// cooldown, and clock for deterministic tests (`ConfigureEmbeddedReceiveCacheForTest`).
     pub fn configure_embedded_receive_cache_for_test(
         &self,
         max_patch_bytes: usize,
@@ -272,11 +279,11 @@ impl ChainBridgeImpl {
         Ok(())
     }
 
-    /// Reports whether the account pool's frontier chain already contains this
-    /// exact block. A pool copy that matches by identifier but not by bytes
-    /// must not be reused, because the stored bytes feed into the momentum
-    /// changes-hash and the momentum was built from the copy passed in here.
+    /// Reports whether the account pool's frontier chain already contains this exact block.
     fn pool_holds_same_bytes(&self, block: &AccountBlock) -> bool {
+        if self.chain.account_pool().uncommitted_count() == 0 {
+            return false;
+        }
         let store = self.chain.get_frontier_account_store(block.address);
         match store.by_height(block.height) {
             Ok(Some(stored)) => stored.equal_bytes(block),
@@ -291,7 +298,7 @@ impl ChainBridgeImpl {
     fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<usize> {
         for (index, detailed) in momentums.iter().enumerate() {
             if self.remembered(detailed) {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     momentum_identifier = ?detailed.momentum.identifier(),
                     "batch carries a momentum rejected earlier, refusing before applying it"
@@ -302,28 +309,44 @@ impl ChainBridgeImpl {
         None
     }
 
-    fn reject(&self, detailed: &DetailedMomentum, cause: Error) -> Error {
+    fn reject(&self, detailed: &DetailedMomentum, cause: ProtocolError) -> ProtocolError {
         reject_with(&self.rejected, detailed, cause)
     }
 
-    fn reject_if_validation(&self, detailed: &DetailedMomentum, err: Error) -> Error {
+    fn reject_if_validation(
+        &self,
+        detailed: &DetailedMomentum,
+        err: ProtocolError,
+    ) -> ProtocolError {
         reject_if_validation_with(&self.rejected, detailed, err)
+    }
+
+    /// Inserts a batch of Stage-2 [`PreverifiedMomentum`] items under the chain insert lock,
+    /// consulting pre-verified crypto/hash/PoW flags at the exact Go sentinel sites.
+    pub fn insert_preverified_chain(
+        &self,
+        items: &[PreverifiedMomentum],
+    ) -> (usize, bool, Option<ProtocolError>) {
+        if items.is_empty() {
+            return (0, false, Some(ProtocolError::msg("no momentums to insert")));
+        }
+        let wrapped: Vec<Arc<DetailedMomentum>> =
+            items.iter().map(|p| Arc::new(p.detailed.clone())).collect();
+        self.insert_chain_inner(&wrapped, Some(items), true)
     }
 
     fn insert_chain_inner(
         &self,
         momentums: &[Arc<DetailedMomentum>],
+        preverified: Option<&[PreverifiedMomentum]>,
         track_moved: bool,
-    ) -> (usize, bool, Option<Error>) {
-        // Cheap structural check on peer-supplied data before anything below
-        // indexes or dereferences it, before anything is sized from it, before
-        // any rollback and before any pool state is touched.
+    ) -> (usize, bool, Option<ProtocolError>) {
         if momentums.is_empty() {
-            return (0, false, Some(Error::msg("no momentums to insert")));
+            return (0, false, Some(ProtocolError::msg("no momentums to insert")));
         }
         for (index, detailed) in momentums.iter().enumerate() {
             if let Err(err) = validate_prefetched_blocks(detailed) {
-                tracing::error!(
+                zerror!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     index = index,
@@ -337,7 +360,7 @@ impl ChainBridgeImpl {
         let batch = momentums;
         for index in 1..momentums.len() {
             if momentums[index].momentum.previous() != momentums[index - 1].momentum.identifier() {
-                tracing::error!(
+                zerror!(
                     target: targets::PROTOCOL,
                     index = index,
                     momentum_identifier = ?momentums[index].momentum.identifier(),
@@ -348,14 +371,12 @@ impl ChainBridgeImpl {
                 let (idx, err) = refuse_batch(
                     batch,
                     index,
-                    BatchRejected {
-                        verdict: &ERR_BATCH_REJECTED,
-                        cause: Error::msg(format!(
-                            "momentums to insert do not chain: {} does not extend {}",
-                            fmt_hash_height(momentums[index].momentum.identifier()),
-                            fmt_hash_height(momentums[index - 1].momentum.identifier()),
-                        )),
-                    },
+                    BatchVerdictKind::Rejected,
+                    ProtocolError::msg(format!(
+                        "momentums to insert do not chain: {} does not extend {}",
+                        fmt_hash_height(momentums[index].momentum.identifier()),
+                        fmt_hash_height(momentums[index - 1].momentum.identifier()),
+                    )),
                 );
                 return (idx, false, Some(err));
             }
@@ -363,7 +384,7 @@ impl ChainBridgeImpl {
 
         let a = &momentums[0];
         let b = &momentums[momentums.len() - 1];
-        tracing::info!(
+        zinfo!(
             target: targets::PROTOCOL,
             num_momentums = momentums.len(),
             start_identifier = ?a.momentum.identifier(),
@@ -381,19 +402,24 @@ impl ChainBridgeImpl {
             return (
                 0,
                 false,
-                Some(Error::msg("frontier momentum store missing")),
+                Some(ProtocolError::msg("frontier momentum store missing")),
             );
         };
-        let before = store.identifier();
+        let before = match store.identifier() {
+            Ok(id) => id,
+            Err(err) => {
+                drop(insert);
+                return (0, false, Some(ProtocolError::from(err)));
+            }
+        };
 
-        let (idx, err) = self.insert_chain_locked(&insert, batch, &store);
+        let (idx, err) = self.insert_chain_locked(&insert, batch, preverified, &store);
 
-        // Read under the insert lock before releasing it so the frontier
-        // comparison is attributable to this call alone.
         let moved = if track_moved {
             self.chain
                 .get_frontier_momentum_store()
-                .is_some_and(|s| s.identifier() != before)
+                .and_then(|s| s.identifier().ok())
+                .is_some_and(|id| id != before)
         } else {
             false
         };
@@ -405,20 +431,21 @@ impl ChainBridgeImpl {
         &self,
         insert: &InsertGuard<'_>,
         batch: &[Arc<DetailedMomentum>],
-        store: &Arc<dyn MomentumStore>,
-    ) -> (usize, Option<Error>) {
+        preverified: Option<&[PreverifiedMomentum]>,
+        store: &zenon_chain::momentum::MomentumStore<Arc<PinnedStagedView>>,
+    ) -> (usize, Option<ProtocolError>) {
         // Remove momentums which we already have.
         let mut start = 0usize;
         while start < batch.len() {
             let our = match store.get_momentum_by_height(batch[start].momentum.height) {
                 Ok(m) => m,
                 Err(err) => {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         "failed to get momentum by height"
                     );
-                    return (start, Some(Error::from(err)));
+                    return (start, Some(ProtocolError::from(err)));
                 }
             };
             let Some(our) = our else {
@@ -430,25 +457,22 @@ impl ChainBridgeImpl {
             start += 1;
         }
 
-        // Nothing to add, all momentums are already inserted.
         if start == batch.len() {
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 "nothing to insert. All momentums already inserted"
             );
             return (0, None);
         }
         let momentums = &batch[start..];
+        let pv_slice = preverified.map(|p| &p[start..]);
 
         // Refuse any batch carrying a candidate this node already rejected on a
         // consensus check before removing or applying anything.
         if let Some(index) = self.first_remembered(momentums) {
             return (
                 index + start,
-                Some(self.reject(
-                    &momentums[index],
-                    Error::sentinel(&ERR_SIDE_CHAIN_KNOWN_INVALID),
-                )),
+                Some(self.reject(&momentums[index], ProtocolError::SideChainKnownInvalid)),
             );
         }
 
@@ -456,8 +480,8 @@ impl ChainBridgeImpl {
         let tail = &momentums[momentums.len() - 1].momentum;
         let our_frontier = match store.get_frontier_momentum() {
             Ok(Some(m)) => m,
-            Ok(None) => return (0, Some(Error::msg("frontier momentum missing"))),
-            Err(err) => return (0, Some(Error::from(err))),
+            Ok(None) => return (0, Some(ProtocolError::msg("frontier momentum missing"))),
+            Err(err) => return (0, Some(ProtocolError::from(err))),
         };
 
         // Side-chain path: check if it should replace our chain and rollback for insertion.
@@ -467,69 +491,60 @@ impl ChainBridgeImpl {
             } else {
                 match store.get_momentum_by_height(head.height - 1) {
                     Ok(m) => m,
-                    Err(err) => return (0, Some(Error::from(err))),
+                    Err(err) => return (0, Some(ProtocolError::from(err))),
                 }
             };
             let Some(target) = target else {
                 let (idx, err) = refuse_batch(
                     batch,
                     start,
-                    BatchRejected {
-                        verdict: &ERR_BATCH_MISPLACED,
-                        cause: Error::msg(format!(
-                            "can't link momentums to insert. No momentum at height {} to link head {} (frontier {})",
-                            head.height.wrapping_sub(1),
-                            fmt_hash_height(head.identifier()),
-                            fmt_hash_height(our_frontier.identifier()),
-                        )),
-                    },
+                    BatchVerdictKind::Misplaced,
+                    ProtocolError::msg(format!(
+                        "can't link momentums to insert. No momentum at height {} to link head {} (frontier {})",
+                        head.height.wrapping_sub(1),
+                        fmt_hash_height(head.identifier()),
+                        fmt_hash_height(our_frontier.identifier()),
+                    )),
                 );
                 return (idx, Some(err));
             };
             if target.identifier() != head.previous() {
-                tracing::error!(target: targets::PROTOCOL, "can't link momentums to insert");
+                zerror!(target: targets::PROTOCOL, "can't link momentums to insert");
                 let (idx, err) = refuse_batch(
                     batch,
                     start,
-                    BatchRejected {
-                        verdict: &ERR_BATCH_MISPLACED,
-                        cause: Error::msg(format!(
-                            "can't link momentums to insert. First momentum Prev is {} but he have {}",
-                            fmt_hash_height(head.previous()),
-                            fmt_hash_height(target.identifier()),
-                        )),
-                    },
+                    BatchVerdictKind::Misplaced,
+                    ProtocolError::msg(format!(
+                        "can't link momentums to insert. First momentum Prev is {} but he have {}",
+                        fmt_hash_height(head.previous()),
+                        fmt_hash_height(target.identifier()),
+                    )),
                 );
                 return (idx, Some(err));
             }
 
-            // Check that the distance allows rollback (cap: 30 momentums).
+            // Strict `>` 30-block reorg cap (`our_frontier.height - target.height > 30`).
             if our_frontier.height.saturating_sub(target.height) > MAX_SIDE_CHAIN_ROLLBACK_DEPTH {
                 let (idx, err) = refuse_batch(
                     batch,
                     start,
-                    BatchRejected {
-                        verdict: &ERR_BATCH_MISPLACED,
-                        cause: Error::msg(format!(
-                            "can't rollback to {}. Too far. Frontier is {}. Wanted to be able to insert {}",
-                            fmt_hash_height(target.identifier()),
-                            fmt_hash_height(our_frontier.identifier()),
-                            fmt_hash_height(head.identifier()),
-                        )),
-                    },
+                    BatchVerdictKind::Misplaced,
+                    ProtocolError::msg(format!(
+                        "can't rollback to {}. Too far. Frontier is {}. Wanted to be able to insert {}",
+                        fmt_hash_height(target.identifier()),
+                        fmt_hash_height(our_frontier.identifier()),
+                        fmt_hash_height(head.identifier()),
+                    )),
                 );
                 return (idx, Some(err));
             }
 
-            // Check that current tail is longer than frontier.
             if tail.height <= our_frontier.height {
                 let (idx, err) = refuse_batch(
                     batch,
                     start,
-                    BatchRejected {
-                        verdict: &ERR_BATCH_INCONCLUSIVE,
-                        cause: Error::msg("won't insert side-chain which is not longer"),
-                    },
+                    BatchVerdictKind::Inconclusive,
+                    ProtocolError::msg("won't insert side-chain which is not longer"),
                 );
                 return (idx, Some(err));
             }
@@ -537,8 +552,11 @@ impl ChainBridgeImpl {
             // Pre-rollback consensus checks:
             // 1. Every candidate must be internally consistent.
             for (index, detailed) in momentums.iter().enumerate() {
-                if let Err(err) = verifier::momentum_static(Some(&detailed.momentum)) {
-                    tracing::info!(
+                let pv = pv_slice.and_then(|s| s.get(index));
+                if let Err(err) =
+                    verifier::momentum_static_with_preverified(Some(&detailed.momentum), pv)
+                {
+                    zinfo!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         momentum_identifier = ?detailed.momentum.identifier(),
@@ -546,18 +564,16 @@ impl ChainBridgeImpl {
                     );
                     return (
                         index + start,
-                        Some(
-                            self.reject_if_validation(
-                                detailed,
-                                validation_failure(Error::from(err)),
-                            ),
-                        ),
+                        Some(self.reject_if_validation(
+                            detailed,
+                            validation_failure(ProtocolError::from(err)),
+                        )),
                     );
                 }
             }
             // 2. Head state-dependent checks against the store at target.
             if let Err(err) = self.verifier.momentum(&momentums[0]) {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     momentum_identifier = ?head.identifier(),
@@ -565,12 +581,10 @@ impl ChainBridgeImpl {
                 );
                 return (
                     start,
-                    Some(
-                        self.reject_if_validation(
-                            &momentums[0],
-                            validation_failure(Error::from(err)),
-                        ),
-                    ),
+                    Some(self.reject_if_validation(
+                        &momentums[0],
+                        validation_failure(ProtocolError::from(err)),
+                    )),
                 );
             }
             // 3. Head producer check against the election at target.
@@ -579,16 +593,19 @@ impl ChainBridgeImpl {
                 .verify_momentum_producer_at(target.identifier(), head)
             {
                 Err(err) => {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         momentum_identifier = ?head.identifier(),
                         "side-chain head producer check failed"
                     );
-                    return (start, Some(Error::from(verifier::internal_error(err))));
+                    return (
+                        start,
+                        Some(ProtocolError::from(verifier::internal_error(err))),
+                    );
                 }
                 Ok(false) => {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         momentum_identifier = ?head.identifier(),
                         producer = %head.producer(),
@@ -596,24 +613,21 @@ impl ChainBridgeImpl {
                     );
                     return (
                         start,
-                        Some(
-                            self.reject(
-                                &momentums[0],
-                                Error::from(VerifierError::MProducerInvalid),
-                            ),
-                        ),
+                        Some(self.reject(
+                            &momentums[0],
+                            ProtocolError::from(VerifierError::MProducerInvalid),
+                        )),
                     );
                 }
                 Ok(true) => {}
             }
 
-            // Capture branch above target and snapshot all pending uncommitted accounts.
             let removed = match self.chain.capture_branch_above(insert, target.identifier()) {
                 Ok(r) => r,
                 Err(err) => {
                     return (
                         0,
-                        Some(Error::msg(format!(
+                        Some(ProtocolError::msg(format!(
                             "unable to capture branch above {} for rollback. Reason:{}",
                             fmt_hash_height(target.identifier()),
                             err,
@@ -621,14 +635,18 @@ impl ChainBridgeImpl {
                     );
                 }
             };
-            let pending = self.chain.get_all_uncommitted_account_blocks();
-            let pending_addresses: Vec<Address> = pending.iter().map(|b| b.address).collect();
-            let pending_snapshot = self.chain.snapshot_uncommitted(insert, &pending_addresses);
+            let pending_snapshot = if self.chain.account_pool().uncommitted_count() > 0 {
+                let pending = self.chain.get_all_uncommitted_account_blocks();
+                let pending_addresses: Vec<Address> = pending.iter().map(|b| b.address).collect();
+                Some(self.chain.snapshot_uncommitted(insert, &pending_addresses))
+            } else {
+                None
+            };
 
             if let Err(err) = self.rollback_side_chain(insert, target.identifier()) {
                 if err.is_canonical_state_uncertain() {
-                    let proto_err = Error::from(err);
-                    tracing::error!(
+                    let proto_err = ProtocolError::from(err);
+                    zerror!(
                         target: targets::PROTOCOL,
                         reason = %proto_err,
                         target = ?target.identifier(),
@@ -642,7 +660,7 @@ impl ChainBridgeImpl {
                 }
                 return (
                     0,
-                    Some(Error::msg(format!(
+                    Some(ProtocolError::msg(format!(
                         "unable to rollback to {}. Reason:{}",
                         fmt_hash_height(target.identifier()),
                         err,
@@ -650,10 +668,10 @@ impl ChainBridgeImpl {
                 );
             }
 
-            let (failed, committed, err) = self.insert_momentums(insert, momentums);
+            let (failed, committed, err) = self.insert_momentums(insert, momentums, pv_slice);
             if let Some(err) = err {
                 if committed > removed.len() {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         target = ?target.identifier(),
@@ -666,7 +684,7 @@ impl ChainBridgeImpl {
                         Some(self.reject_if_validation(&momentums[failed], err)),
                     );
                 }
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     target = ?target.identifier(),
@@ -675,7 +693,7 @@ impl ChainBridgeImpl {
                 );
                 if let Err(restore_err) = self.restore_branch(insert, target.identifier(), &removed)
                 {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PROTOCOL,
                         reason = %restore_err,
                         cause = %err,
@@ -688,17 +706,16 @@ impl ChainBridgeImpl {
                     );
                     return (failed + start, Some(restore_err));
                 }
-                if let Err(restore_err) = self
-                    .chain
-                    .restore_uncommitted(insert, Some(pending_snapshot))
-                {
-                    tracing::error!(
-                        target: targets::PROTOCOL,
-                        reason = %restore_err,
-                        cause = %err,
-                        target = ?target.identifier(),
-                        "error while restoring account-pool after rejected side-chain"
-                    );
+                if let Some(snap) = pending_snapshot {
+                    if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snap)) {
+                        zerror!(
+                            target: targets::PROTOCOL,
+                            reason = %restore_err,
+                            cause = %err,
+                            target = ?target.identifier(),
+                            "error while restoring account-pool after rejected side-chain"
+                        );
+                    }
                 }
                 return (
                     failed + start,
@@ -709,7 +726,7 @@ impl ChainBridgeImpl {
         }
 
         // Extension path.
-        let (failed, _committed, err) = self.insert_momentums(insert, momentums);
+        let (failed, _committed, err) = self.insert_momentums(insert, momentums, pv_slice);
         if let Some(err) = err {
             return (
                 failed + start,
@@ -720,33 +737,34 @@ impl ChainBridgeImpl {
     }
 
     /// Drops whatever replaced the branch above `target` and puts the captured
-    /// momentums back, in order, with their cache state (`restoreBranch`).
+    /// momentums back, in order, with their coalesced cache state (`restoreBranch`).
     fn restore_branch(
         &self,
         insert: &InsertGuard<'_>,
         target: HashHeight,
         removed: &[RemovedMomentum],
-    ) -> Result<(), Error> {
+    ) -> Result<(), ProtocolError> {
         self.rollback_side_chain(insert, target)
-            .map_err(Error::from)?;
+            .map_err(ProtocolError::from)?;
         for momentum in removed {
-            if let Err(err) =
-                self.chain
-                    .update_cache(insert, &momentum.detailed, Some(&momentum.changes))
-            {
-                return Err(Error::msg(format!(
-                    "unable to restore cache for {}. Reason:{}",
-                    fmt_hash_height(momentum.detailed.momentum.identifier()),
-                    err
-                )));
-            }
+            let changes_for_cache = momentum.changes.clone();
             let transaction = MomentumTransaction::new(
                 momentum.detailed.momentum.clone(),
                 momentum.changes.clone(),
             );
             if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {
-                return Err(Error::msg(format!(
+                return Err(ProtocolError::msg(format!(
                     "unable to restore momentum {}. Reason:{}",
+                    fmt_hash_height(momentum.detailed.momentum.identifier()),
+                    err
+                )));
+            }
+            if let Err(err) =
+                self.chain
+                    .update_cache(insert, &momentum.detailed, Some(&changes_for_cache))
+            {
+                return Err(ProtocolError::msg(format!(
+                    "unable to restore cache for {}. Reason:{}",
                     fmt_hash_height(momentum.detailed.momentum.identifier()),
                     err
                 )));
@@ -761,24 +779,26 @@ impl ChainBridgeImpl {
         &self,
         insert: &InsertGuard<'_>,
         momentums: &[Arc<DetailedMomentum>],
-    ) -> (usize, usize, Option<Error>) {
+        preverified: Option<&[PreverifiedMomentum]>,
+    ) -> (usize, usize, Option<ProtocolError>) {
         for (index, supplied) in momentums.iter().enumerate() {
+            let pv = preverified.and_then(|s| s.get(index));
             let Some(frontier_store) = self.chain.get_frontier_momentum_store() else {
                 return (
                     index,
                     index,
-                    Some(Error::msg("frontier momentum store missing")),
+                    Some(ProtocolError::msg("frontier momentum store missing")),
                 );
             };
             let max_content = match verifier::max_momentum_content_with_params(
-                &*frontier_store,
+                &frontier_store,
                 self.supervisor.params(),
             ) {
                 Ok(max) => max,
-                Err(err) => return (index, index, Some(Error::from(err))),
+                Err(err) => return (index, index, Some(ProtocolError::from(err))),
             };
             if (supplied.account_blocks.len() as u64) > max_content {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     num_blocks = supplied.account_blocks.len(),
                     max = max_content,
@@ -788,35 +808,41 @@ impl ChainBridgeImpl {
                 return (
                     index,
                     index,
-                    Some(validation_failure(Error::from(
+                    Some(validation_failure(ProtocolError::from(
                         VerifierError::MContentTooBig,
                     ))),
                 );
             }
 
-            // Work on a private copy of the momentum so populating cached
-            // fields cannot race with concurrent broadcasters.
             let mut candidate = supplied.momentum.clone();
             candidate.ensure_cache();
-            if let Err(err) = verifier::momentum_static(Some(&candidate)) {
-                tracing::info!(
+            if let Err(err) = verifier::momentum_static_with_preverified(Some(&candidate), pv) {
+                zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     momentum_identifier = ?candidate.identifier(),
                     "momentum failed static verification"
                 );
-                return (index, index, Some(validation_failure(Error::from(err))));
+                return (
+                    index,
+                    index,
+                    Some(validation_failure(ProtocolError::from(err))),
+                );
             }
             if let Err(err) = verifier::momentum_timestamp_at(
                 &candidate,
-                &*frontier_store,
+                &frontier_store,
                 self.supervisor.params().clock.now(),
             ) {
-                return (index, index, Some(validation_failure(Error::from(err))));
+                return (
+                    index,
+                    index,
+                    Some(validation_failure(ProtocolError::from(err))),
+                );
             }
             match self.consensus.verify_momentum_producer(&candidate) {
                 Err(err) => {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         momentum_identifier = ?candidate.identifier(),
@@ -825,11 +851,11 @@ impl ChainBridgeImpl {
                     return (
                         index,
                         index,
-                        Some(Error::from(verifier::internal_error(err))),
+                        Some(ProtocolError::from(verifier::internal_error(err))),
                     );
                 }
                 Ok(false) => {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         momentum_identifier = ?candidate.identifier(),
                         producer = %candidate.producer(),
@@ -838,7 +864,7 @@ impl ChainBridgeImpl {
                     return (
                         index,
                         index,
-                        Some(validation_failure(Error::from(
+                        Some(validation_failure(ProtocolError::from(
                             VerifierError::MProducerInvalid,
                         ))),
                     );
@@ -851,17 +877,31 @@ impl ChainBridgeImpl {
                 account_blocks: copy_account_blocks(&supplied.account_blocks),
             };
 
-            let snapshot = self
-                .chain
-                .snapshot_uncommitted(insert, &momentum_addresses(&detailed));
-            let frontier_before = frontier_store.identifier();
-            if let Err(err) = self.insert_momentum(insert, &mut detailed, frontier_before) {
+            // IBD fast-path: skip snapshot when uncommitted pool AND momentum blocks are both empty;
+            // otherwise `snapshot_uncommitted` is zero-alloc when `managers.is_empty()`.
+            let snapshot = if self.chain.account_pool().uncommitted_count() == 0
+                && detailed.account_blocks.is_empty()
+            {
+                None
+            } else {
+                Some(
+                    self.chain
+                        .snapshot_uncommitted(insert, &momentum_addresses(&detailed)),
+                )
+            };
+            let frontier_before = match frontier_store.identifier() {
+                Ok(id) => id,
+                Err(err) => return (index, index, Some(ProtocolError::from(err))),
+            };
+
+            if let Err(err) = self.insert_momentum(insert, &mut detailed, frontier_before, pv) {
                 if self
                     .chain
                     .get_frontier_momentum_store()
-                    .is_some_and(|s| s.identifier() != frontier_before)
+                    .and_then(|s| s.identifier().ok())
+                    .is_some_and(|id| id != frontier_before)
                 {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         momentum_identifier = ?detailed.momentum.identifier(),
@@ -869,13 +909,15 @@ impl ChainBridgeImpl {
                     );
                     return (index, index + 1, Some(err));
                 }
-                if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snapshot)) {
-                    tracing::error!(
-                        target: targets::PROTOCOL,
-                        reason = %restore_err,
-                        momentum_identifier = ?detailed.momentum.identifier(),
-                        "error while restoring account-pool after failed momentum"
-                    );
+                if let Some(snap) = snapshot {
+                    if let Err(restore_err) = self.chain.restore_uncommitted(insert, Some(snap)) {
+                        zerror!(
+                            target: targets::PROTOCOL,
+                            reason = %restore_err,
+                            momentum_identifier = ?detailed.momentum.identifier(),
+                            "error while restoring account-pool after failed momentum"
+                        );
+                    }
                 }
                 return (index, index, Some(err));
             }
@@ -884,32 +926,36 @@ impl ChainBridgeImpl {
     }
 
     /// Applies the momentum's blocks to the pool, then validates and commits
-    /// the momentum with its cache state (`insertMomentum`).
+    /// the momentum with its coalesced cache state (`insertMomentum`).
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
         detailed: &mut DetailedMomentum,
         frontier_before: HashHeight,
-    ) -> Result<(), Error> {
-        // Verify every prefetched account block's body commitment matches its
-        // declared hash before executing any block in the momentum.
+        preverified: Option<&PreverifiedMomentum>,
+    ) -> Result<(), ProtocolError> {
         let renewal_start = self
             .supervisor
             .params()
             .community_spork_address_renewal_start_height;
         let contract_receive_rules = detailed.momentum.height >= renewal_start;
-        let mut historical_descendants: HashSet<AccountHeader> = HashSet::new();
-        for block in &detailed.account_blocks {
+        let mut historical_descendants: HashSet<AccountHeader, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        for (idx, block) in detailed.account_blocks.iter().enumerate() {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
             if block.hash.is_zero() {
-                return Err(validation_failure(Error::from(
+                return Err(validation_failure(ProtocolError::from(
                     VerifierError::AbHashMissing,
                 )));
             }
-            if block.compute_hash() != block.hash {
-                return Err(validation_failure(Error::from(
+            let hash_ok = preverified
+                .and_then(|pv| pv.block_flags_for(idx))
+                .and_then(|f| f.hash_result())
+                .unwrap_or_else(|| block.compute_hash() == block.hash);
+            if !hash_ok {
+                return Err(validation_failure(ProtocolError::from(
                     VerifierError::AbHashInvalid,
                 )));
             }
@@ -924,20 +970,24 @@ impl ChainBridgeImpl {
                 }
             }
         }
-        for block in &detailed.account_blocks {
+        for (idx, block) in detailed.account_blocks.iter().enumerate() {
             if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
             if block.hash.is_zero() {
-                return Err(validation_failure(Error::from(
+                return Err(validation_failure(ProtocolError::from(
                     VerifierError::AbHashMissing,
                 )));
             }
             if !contract_receive_rules && historical_descendants.contains(&block.header()) {
                 continue;
             }
-            if block.compute_hash() != block.hash {
-                return Err(validation_failure(Error::from(
+            let hash_ok = preverified
+                .and_then(|pv| pv.block_flags_for(idx))
+                .and_then(|f| f.hash_result())
+                .unwrap_or_else(|| block.compute_hash() == block.hash);
+            if !hash_ok {
+                return Err(validation_failure(ProtocolError::from(
                     VerifierError::AbHashInvalid,
                 )));
             }
@@ -948,6 +998,7 @@ impl ChainBridgeImpl {
             insert,
             detailed,
             frontier_before,
+            preverified,
             &mut reconstructed_far_keys,
         );
         if res.is_err() && !reconstructed_far_keys.is_empty() {
@@ -962,10 +1013,11 @@ impl ChainBridgeImpl {
         insert: &InsertGuard<'_>,
         detailed: &mut DetailedMomentum,
         frontier_before: HashHeight,
+        preverified: Option<&PreverifiedMomentum>,
         reconstructed_far_keys: &mut Vec<EmbeddedReceiveBoundKey>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), ProtocolError> {
         let momentum_height = detailed.momentum.height;
-        for block in &mut detailed.account_blocks {
+        for (idx, block) in detailed.account_blocks.iter_mut().enumerate() {
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
@@ -986,7 +1038,7 @@ impl ChainBridgeImpl {
                 let prev_patch_hash = self
                     .chain
                     .get_patch(block.address, block.previous())
-                    .map(|p| patch_hash(&p))
+                    .map(|p| p.hash())
                     .unwrap_or(Hash::ZERO);
                 let bk = EmbeddedReceiveBoundKey {
                     frontier: frontier_before,
@@ -1009,14 +1061,14 @@ impl ChainBridgeImpl {
                     let now = self.embedded_receives.current_time();
                     if entry.has_deterministic {
                         if block.changes_hash != entry.changes_hash {
-                            let err = Error::wrap(
-                                Error::foreign(VmError::AutoReceiveChangesHashMismatch),
+                            let err = ProtocolError::wrap(
+                                ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
                                 format!(
                                     "expected {} but got {}",
                                     entry.changes_hash, block.changes_hash
                                 ),
                             );
-                            tracing::error!(
+                            zerror!(
                                 target: targets::PROTOCOL,
                                 reason = %err,
                                 account_block_header = ?block.header(),
@@ -1025,11 +1077,11 @@ impl ChainBridgeImpl {
                             return Err(validation_failure(err));
                         }
                         if block.hash != entry.hash {
-                            let err = Error::wrap(
-                                Error::foreign(VmError::AutoReceiveHashMismatch),
+                            let err = ProtocolError::wrap(
+                                ProtocolError::from(VmError::AutoReceiveHashMismatch),
                                 format!("expected {} but got {}", entry.hash, block.hash),
                             );
-                            tracing::error!(
+                            zerror!(
                                 target: targets::PROTOCOL,
                                 reason = %err,
                                 account_block_header = ?block.header(),
@@ -1043,21 +1095,21 @@ impl ChainBridgeImpl {
                                 && (block.changes_hash != entry.soft_changes_hash
                                     || block.hash != entry.soft_hash)
                             {
-                                let cause = Error::msg(format!(
+                                let cause = ProtocolError::msg(format!(
                                     "deferring repeated historical reconstruction for failed embedded receive {} until {:?}",
                                     fmt_account_header(block.header()),
                                     soft_retry_after
                                 ));
-                                tracing::info!(
+                                zinfo!(
                                     target: targets::PROTOCOL,
                                     account_block_header = ?block.header(),
                                     retry_after = ?soft_retry_after,
                                     "deferring repeated historical reconstruction for failed embedded receive"
                                 );
-                                return Err(Error::new(ImportDeferredError {
-                                    retry_after: soft_retry_after,
-                                    cause: Some(cause),
-                                }));
+                                return Err(ProtocolError::import_deferred(
+                                    soft_retry_after,
+                                    Some(cause),
+                                ));
                             }
                         }
                     }
@@ -1067,13 +1119,13 @@ impl ChainBridgeImpl {
                             .supervisor
                             .verify_block_in_momentum(block, momentum_height)
                         {
-                            tracing::error!(
+                            zerror!(
                                 target: targets::PROTOCOL,
                                 reason = %err,
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(vm_exec_error_to_proto(err)));
+                            return Err(validation_failure(ProtocolError::from(err)));
                         }
                         if let Ok(patch) = Patch::from_dump(&dump) {
                             transaction = Some(AccountBlockTransaction {
@@ -1083,21 +1135,18 @@ impl ChainBridgeImpl {
                         }
                     } else if let Some(retry_after) = entry.retry_after {
                         if now < retry_after {
-                            let cause = Error::msg(format!(
+                            let cause = ProtocolError::msg(format!(
                                 "deferring repeated historical reconstruction for embedded receive {} until {:?}",
                                 fmt_account_header(block.header()),
                                 retry_after
                             ));
-                            tracing::info!(
+                            zinfo!(
                                 target: targets::PROTOCOL,
                                 account_block_header = ?block.header(),
                                 retry_after = ?retry_after,
                                 "deferring repeated historical reconstruction for embedded receive"
                             );
-                            return Err(Error::new(ImportDeferredError {
-                                retry_after,
-                                cause: Some(cause),
-                            }));
+                            return Err(ProtocolError::import_deferred(retry_after, Some(cause)));
                         }
                     }
                 }
@@ -1106,10 +1155,14 @@ impl ChainBridgeImpl {
             let tx = match transaction {
                 Some(tx) => tx,
                 None => {
+                    let block_flags = preverified.and_then(|pv| pv.block_flags_for(idx));
                     let (tx, method_failed) = match self
                         .supervisor
-                        .apply_block_in_momentum_status(block, momentum_height)
-                    {
+                        .apply_block_in_momentum_status_with_preverified(
+                            block,
+                            momentum_height,
+                            block_flags,
+                        ) {
                         Ok(res) => res,
                         Err(err) => {
                             if let Some(bk) = bound_key {
@@ -1142,13 +1195,13 @@ impl ChainBridgeImpl {
                                     }
                                 }
                             }
-                            tracing::error!(
+                            zerror!(
                                 target: targets::PROTOCOL,
                                 reason = %err,
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(vm_exec_error_to_proto(err)));
+                            return Err(validation_failure(ProtocolError::from(err)));
                         }
                     };
 
@@ -1174,7 +1227,7 @@ impl ChainBridgeImpl {
                             if let Some(changes) = tx.changes.as_ref() {
                                 let dump = changes.dump();
                                 if dump.len() <= max_patch_bytes {
-                                    self.embedded_receives.put_patch(pk, dump.to_vec());
+                                    self.embedded_receives.put_patch(pk, dump);
                                 }
                             }
                             reconstructed_far_keys.push(bk);
@@ -1186,42 +1239,36 @@ impl ChainBridgeImpl {
             };
 
             if let Err(err) = self.chain.force_add_account_block_transaction(insert, tx) {
-                tracing::error!(
+                zerror!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     account_block_header = ?block.header(),
                     "error while inserting account-block in pool"
                 );
-                return Err(Error::from(err));
+                return Err(ProtocolError::from(err));
             }
         }
 
-        let transaction = match self.supervisor.apply_momentum(detailed) {
-            Ok(tx) => tx,
-            Err(err) => return Err(validation_failure(vm_exec_error_to_proto(err))),
+        let transaction = match preverified {
+            Some(pv) => self.supervisor.apply_momentum_with_preverified(pv),
+            None => self.supervisor.apply_momentum(detailed),
         };
-        if let Err(err) = self
-            .chain
-            .update_cache(insert, detailed, transaction.changes.as_ref())
-        {
-            tracing::error!(
-                target: targets::PROTOCOL,
-                reason = %err,
-                momentum_identifier = ?detailed.momentum.identifier(),
-                "error while inserting cache"
-            );
-            return Err(Error::from(err));
-        }
+        let transaction = match transaction {
+            Ok(tx) => tx,
+            Err(err) => return Err(validation_failure(ProtocolError::from(err))),
+        };
+        let changes_for_cache = transaction.changes.clone();
+
         if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {
-            tracing::error!(
+            zerror!(
                 target: targets::PROTOCOL,
                 reason = %err,
                 momentum_identifier = ?detailed.momentum.identifier(),
                 "error while inserting momentum"
             );
             if err.is_canonical_state_uncertain() {
-                let proto_err = Error::from(err);
-                tracing::error!(
+                let proto_err = ProtocolError::from(err);
+                zerror!(
                     target: targets::PROTOCOL,
                     reason = %proto_err,
                     momentum_identifier = ?detailed.momentum.identifier(),
@@ -1233,45 +1280,27 @@ impl ChainBridgeImpl {
                 );
                 return Err(proto_err);
             }
-            if self
-                .chain
-                .get_frontier_momentum_store()
-                .is_some_and(|s| s.identifier() != frontier_before)
-            {
-                tracing::error!(
-                    target: targets::PROTOCOL,
-                    reason = %err,
-                    momentum_identifier = ?detailed.momentum.identifier(),
-                    "momentum committed despite insert error; keeping its cache state"
-                );
-                return Err(Error::from(err));
-            }
-            if let Err(rollback_err) = self
-                .chain
-                .rollback_cache_to(insert, detailed.momentum.previous())
-            {
-                let proto_rb_err = Error::from(rollback_err);
-                tracing::error!(
-                    target: targets::PROTOCOL,
-                    reason = %proto_rb_err,
-                    cause = %err,
-                    momentum_identifier = ?detailed.momentum.identifier(),
-                    "cache rollback failed after failed momentum insertion, can't continue"
-                );
-                (self.fatal)(
-                    "cache rollback failed after failed momentum insertion, can't continue",
-                    &proto_rb_err,
-                );
-                return Err(proto_rb_err);
-            }
-            return Err(Error::from(err));
+            return Err(ProtocolError::from(err));
+        }
+
+        if let Err(err) = self
+            .chain
+            .update_cache(insert, detailed, changes_for_cache.as_ref())
+        {
+            zerror!(
+                target: targets::PROTOCOL,
+                reason = %err,
+                momentum_identifier = ?detailed.momentum.identifier(),
+                "error while verifying coalesced cache"
+            );
+            return Err(ProtocolError::from(err));
         }
         Ok(())
     }
 }
 
 impl TxPool for ChainBridgeImpl {
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), ProtocolError> {
         let insert = self.chain.acquire_insert(&format!(
             "Insert blocks in chain-bridge. Len:{}",
             blocks.len()
@@ -1279,9 +1308,10 @@ impl TxPool for ChainBridgeImpl {
         let frontier_height = self
             .chain
             .get_frontier_momentum_store()
-            .map(|s| s.identifier().height)
+            .and_then(|s| s.identifier().ok())
+            .map(|id| id.height)
             .unwrap_or(0);
-        let mut policy_err: Option<Error> = None;
+        let mut policy_err: Option<ProtocolError> = None;
         for block in blocks {
             if self
                 .chain
@@ -1297,11 +1327,11 @@ impl TxPool for ChainBridgeImpl {
                 && frontier_height > block.momentum_acknowledged.height
                 && frontier_height - block.momentum_acknowledged.height >= MAX_PEER_EMBEDDED_ACK_GAP
             {
-                let err = Error::msg(format!(
+                let err = ProtocolError::msg(format!(
                     "refusing peer embedded account-block with stale momentum-acknowledged height {} (frontier {})",
                     block.momentum_acknowledged.height, frontier_height
                 ));
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     account_block_header = ?block.header(),
                     ma_height = block.momentum_acknowledged.height,
@@ -1317,26 +1347,26 @@ impl TxPool for ChainBridgeImpl {
             let transaction = match self.supervisor.apply_block(&mut block_copy) {
                 Ok(tx) => tx,
                 Err(err) => {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PROTOCOL,
                         reason = %err,
                         account_block_header = ?block.header(),
                         "error while applying account-block"
                     );
-                    return Err(vm_exec_error_to_proto(err));
+                    return Err(ProtocolError::from(err));
                 }
             };
             if let Err(err) = self
                 .chain
                 .add_account_block_transaction(&insert, transaction)
             {
-                tracing::error!(
+                zerror!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     account_block_header = ?block.header(),
                     "error while inserting account-block in pool"
                 );
-                return Err(Error::from(err));
+                return Err(ProtocolError::from(err));
             }
         }
         drop(insert);
@@ -1359,7 +1389,11 @@ impl ChainManager for ChainBridgeImpl {
             .is_some()
     }
 
-    fn get_block_hashes_from_hash(&self, hash: Hash, amount: u64) -> Result<Vec<Hash>, Error> {
+    fn get_block_hashes_from_hash(
+        &self,
+        hash: Hash,
+        amount: u64,
+    ) -> Result<Vec<Hash>, ProtocolError> {
         let Some(store) = self.chain.get_frontier_momentum_store() else {
             return Ok(Vec::new());
         };
@@ -1381,7 +1415,7 @@ impl ChainManager for ChainBridgeImpl {
         }))
     }
 
-    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
+    fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, ProtocolError> {
         let Some(store) = self.chain.get_frontier_momentum_store() else {
             return Ok(None);
         };
@@ -1416,145 +1450,182 @@ impl ChainManager for ChainBridgeImpl {
     }
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-        let (idx, _moved, err) = self.insert_chain_inner(chain, false);
+        let (idx, _moved, err) = self.insert_chain_inner(chain, None, false);
         (idx, err)
     }
 
-    fn insert_chain_moved(&self, chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
-        self.insert_chain_inner(chain, true)
+    fn insert_chain_moved(
+        &self,
+        chain: &[Arc<DetailedMomentum>],
+    ) -> (usize, bool, Option<ProtocolError>) {
+        self.insert_chain_inner(chain, None, true)
     }
 
-    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), Error> {
-        self.verifier.momentum(detailed).map_err(Error::from)
+    fn insert_preverified_chain(
+        &self,
+        items: &[PreverifiedMomentum],
+    ) -> (usize, bool, Option<ProtocolError>) {
+        ChainBridgeImpl::insert_preverified_chain(self, items)
+    }
+
+    fn prefetch_hint(&self, detailed: &DetailedMomentum) {
+        let pool = self.prefetch.get_or_init(|| {
+            PrefetchPool::spawn(
+                DEFAULT_PREFETCH_THREADS,
+                self.chain.shared_frontier_view(),
+                self.chain.hot_cache(),
+                512,
+            )
+        });
+        pool.hint_momentum(detailed);
+    }
+
+    fn drain_storage(&self) -> Result<(), ProtocolError> {
+        self.chain.drain_storage().map_err(ProtocolError::from)
+    }
+
+    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), ProtocolError> {
+        self.verifier
+            .momentum(detailed)
+            .map_err(ProtocolError::from)
     }
 }
 
-/// Reports a batch refused for its shape (`refuseBatch`): its candidates do not
-/// chain, or it does not attach to the local chain, attaches too deep, or is
-/// not longer than the local chain.
-///
-/// Recomputes each candidate's hash on this refusal path: if any candidate is
-/// not the momentum its hash names, returns its index with
-/// `VerifierError::MHashInvalid` (untyped, not `SideChainRejected`); otherwise
-/// returns `(index, Error::new(verdict))`.
+/// Reports a batch refused for its shape (`refuseBatch`).
 pub(crate) fn refuse_batch(
     batch: &[Arc<DetailedMomentum>],
     index: usize,
-    verdict: BatchRejected,
-) -> (usize, Error) {
+    verdict: BatchVerdictKind,
+    cause: ProtocolError,
+) -> (usize, ProtocolError) {
     for (at, detailed) in batch.iter().enumerate() {
         if detailed.momentum.compute_hash() != detailed.momentum.hash {
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 index = at,
                 momentum_identifier = ?detailed.momentum.identifier(),
-                reason = %verdict.cause,
+                reason = %cause,
                 "batch refused for its shape carries a momentum that is not what its hash names"
             );
             return (
                 at,
-                Error::wrap(
-                    Error::from(VerifierError::MHashInvalid),
+                ProtocolError::wrap(
+                    ProtocolError::from(VerifierError::MHashInvalid),
                     format!(
-                        "momentum {}, in a batch refused for its shape ({})",
+                        "momentum {}, in a batch refused for its shape ({cause})",
                         fmt_hash_height(detailed.momentum.identifier()),
-                        verdict.cause
                     ),
                 ),
             );
         }
     }
-    (index, Error::new(verdict))
+    let wrapped = match verdict {
+        BatchVerdictKind::Rejected => ProtocolError::BatchRejected {
+            cause: Box::new(cause),
+        },
+        BatchVerdictKind::Misplaced => ProtocolError::BatchMisplaced {
+            cause: Box::new(cause),
+        },
+        BatchVerdictKind::Inconclusive => ProtocolError::BatchInconclusive {
+            cause: Box::new(cause),
+        },
+    };
+    (index, wrapped)
 }
 
 /// Rejects a detailed momentum whose block list is not exactly the momentum's
-/// content, in content order, with no duplicate content headers
-/// (`validatePrefetchedBlocks`).
+/// content, in content order, with no duplicate content headers (`validatePrefetchedBlocks`).
 ///
-/// How many blocks a momentum may carry is intentionally NOT checked here;
-/// `verifier::max_momentum_content` runs in `insert_momentums` against the
-/// frontier store.
-pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<(), Error> {
+/// Wraps failures as non-poisoning [`ProtocolError::UncommittedBody`] per §6.1.
+pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<(), ProtocolError> {
     let blocks = &detailed.account_blocks;
     let content = &detailed.momentum.content.0;
+    let mom_id = detailed.momentum.identifier();
     if blocks.len() != content.len() {
-        return Err(Error::msg(format!(
-            "prefetched account-blocks ({}) do not match momentum content ({})",
-            blocks.len(),
-            content.len()
-        )));
+        return Err(ProtocolError::uncommitted_body(
+            mom_id,
+            ProtocolError::msg(format!(
+                "prefetched account-blocks ({}) do not match momentum content ({})",
+                blocks.len(),
+                content.len()
+            )),
+        ));
     }
 
-    let mut seen: HashSet<HashHeight> = HashSet::with_capacity(content.len());
+    let mut seen: HashSet<HashHeight, RandomState> =
+        HashSet::with_capacity_and_hasher(content.len(), RandomState::new());
     for (index, header) in content.iter().enumerate() {
         let block = &blocks[index];
         if block.address != header.address || block.identifier() != header.identifier() {
-            return Err(Error::msg(format!(
-                "prefetched account-block at index {} ({}) does not match momentum content header {}",
-                index,
-                fmt_account_header(block.header()),
-                fmt_account_header(*header)
-            )));
+            return Err(ProtocolError::uncommitted_body(
+                mom_id,
+                ProtocolError::msg(format!(
+                    "prefetched account-block at index {} ({}) does not match momentum content header {}",
+                    index,
+                    fmt_account_header(block.header()),
+                    fmt_account_header(*header)
+                )),
+            ));
         }
         if !seen.insert(header.identifier()) {
-            return Err(Error::msg(format!(
-                "duplicate momentum content header {}",
-                fmt_account_header(*header)
-            )));
+            return Err(ProtocolError::uncommitted_body(
+                mom_id,
+                ProtocolError::msg(format!(
+                    "duplicate momentum content header {}",
+                    fmt_account_header(*header)
+                )),
+            ));
         }
     }
     Ok(())
 }
 
-/// Returns deep copies of the blocks, descendants included
-/// (`copyAccountBlocks`).
 fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
     blocks.iter().map(AccountBlock::copy).collect()
 }
 
-/// Lists each account whose pool state the momentum's blocks can modify
-/// (`momentumAddresses`).
 fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
     detailed.account_blocks.iter().map(|b| b.address).collect()
 }
 
-/// Unwraps transparent [`VmExecError`] variants (`Verifier`, `Vm`, `Chain`)
-/// into their underlying foreign errors so callers using `Error::find::<T>()`
-/// match Go's `errors.Is` / `errors.As` semantics directly.
-fn vm_exec_error_to_proto(err: VmExecError) -> Error {
-    match err {
-        VmExecError::Verifier(v) => Error::from(v),
-        VmExecError::Vm(v) => Error::foreign(v),
-        VmExecError::Chain(c) => Error::from(c),
-        other => Error::from(other),
-    }
-}
-
-/// Shared implementation of `chainBridge.reject` (used directly by unit tests).
+/// Shared implementation of `chainBridge.reject` with C3 anti-poisoning disposition.
+///
+/// - If `is_uncommitted_body_error(detailed, &cause)` -> returns non-poisoning
+///   [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`,
+///   `quarantines_peer() == true`) WITHOUT inserting into `rejected`.
+/// - If `!rememberable(&cause)` (context verdict or `VmRunPanic`) -> returns `cause` unchanged.
+/// - Otherwise -> inserts `candidate_key(detailed)` into `rejected` and returns
+///   [`ProtocolError::SideChainRejected`].
 pub(crate) fn reject_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
-    cause: Error,
-) -> Error {
+    cause: ProtocolError,
+) -> ProtocolError {
+    if cause.is_vm_run_panic() {
+        return cause;
+    }
+    if is_uncommitted_body_error(detailed, &cause) {
+        return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
+    }
     if !rememberable(&cause) {
         return cause;
     }
     if let Some(key) = candidate_key(detailed) {
         rejected.add(key);
     }
-    Error::new(SideChainRejected {
-        momentum: detailed.momentum.identifier(),
-        cause,
-    })
+    ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)
 }
 
 /// Shared implementation of `chainBridge.rejectIfValidation`.
 pub(crate) fn reject_if_validation_with(
     rejected: &RejectedCandidates,
     detailed: &DetailedMomentum,
-    err: Error,
-) -> Error {
-    if err.find::<ValidationError>().is_none() {
+    err: ProtocolError,
+) -> ProtocolError {
+    if err.is_uncommitted_body() {
+        return err;
+    }
+    if !err.is_validation_tagged() {
         return err;
     }
     reject_with(rejected, detailed, err)

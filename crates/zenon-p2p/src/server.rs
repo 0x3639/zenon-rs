@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
-
 use crate::discover::Node;
+use crate::message::BoxFuture;
 use crate::peer::Peer;
 use crate::peer_error::P2pError;
 

@@ -6,7 +6,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::Rng;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::rand::WyRand;
 
 use super::peer::LegacyPeer;
 use super::server::{ConnFlag, LegacyServer};
@@ -145,7 +146,7 @@ impl fmt::Display for DialTask {
                 write!(
                     f,
                     "{flags} {} {}:{}",
-                    hex::encode(&dest.id.0[..8]),
+                    encode_hex(&dest.id.0[..8]),
                     dest.ip,
                     dest.tcp
                 )
@@ -369,6 +370,6 @@ impl DialState {
 
 pub(crate) fn random_node_id() -> NodeId {
     let mut raw = [0u8; 64];
-    rand::thread_rng().fill(&mut raw);
+    WyRand::from_entropy().fill_bytes(&mut raw);
     NodeId(raw)
 }

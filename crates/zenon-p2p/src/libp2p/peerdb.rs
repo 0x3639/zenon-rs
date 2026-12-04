@@ -1,21 +1,26 @@
 //! Persistent Zenon-owned libp2p peer database (`p2p/libp2p/peerdb.go`).
 //!
-//! Backed by [`FjallDb`] with exact JSON record schema, observed-origin diversity grouping,
-//! round-robin seed selection, and two-tier (newcomer newest-first, then established
-//! largest-group oldest-lastSeen) over-cap eviction.
+//! Backed by [`zenon_store::AtomicSnapFile`] + [`zenon_common::fs_lock::DirLock`] with exact JSON
+//! record schema, observed-origin diversity grouping, round-robin seed selection, and two-tier
+//! (newcomer newest-first, then established largest-group oldest-lastSeen) over-cap eviction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol as MaProtocol;
 use libp2p::{Multiaddr, PeerId};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha3::{Digest as _, Sha3_256};
 
-use zenon_common::db::FjallDb;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::fs_lock::DirLock;
+use zenon_common::logs::targets;
+use zenon_common::sync::Mutex;
+use zenon_common::zwarn;
+use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::bootstrap::AddrInfo;
 use crate::peer_error::P2pError;
@@ -30,6 +35,11 @@ pub const PEER_DB_TENURE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub const UNOBSERVED_GROUP: &str = "unobserved";
 pub const RELAYED_ORIGIN: &str = "relayed";
+
+const PEER_DB_SNAP_FILE: &str = "peerdb.snap";
+const PEER_DB_SNAP_MAGIC: &[u8; 8] = b"ZNNPDB01";
+const PEER_DB_LOCK_FILE: &str = "ZENON.LOCK";
+const PEER_DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -62,24 +72,186 @@ pub struct PeerDbRecord {
 
 type ClockFn = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
+fn encode_peer_snap(map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(PEER_DB_SNAP_MAGIC);
+    body.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for (k, v) in map {
+        body.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        body.extend_from_slice(k);
+        body.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        body.extend_from_slice(v);
+    }
+    let checksum: [u8; 32] = Sha3_256::digest(&body).into();
+    body.extend_from_slice(&checksum);
+    body
+}
+
+fn decode_peer_snap(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
+    if bytes.len() < PEER_DB_SNAP_MAGIC.len() + 4 + 32 {
+        return Err(StoreError::Corrupt("peerdb snapshot truncated".into()));
+    }
+    let payload_end = bytes.len() - 32;
+    let payload = &bytes[..payload_end];
+    let want_sum = &bytes[payload_end..];
+    let got_sum: [u8; 32] = Sha3_256::digest(payload).into();
+    if got_sum.as_slice() != want_sum {
+        return Err(StoreError::Corrupt(
+            "peerdb snapshot checksum mismatch".into(),
+        ));
+    }
+    if &payload[..8] != PEER_DB_SNAP_MAGIC {
+        return Err(StoreError::Corrupt("peerdb snapshot invalid magic".into()));
+    }
+    let mut pos = 8usize;
+    let count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        if pos + 4 > payload.len() {
+            return Err(StoreError::Corrupt(
+                "peerdb snapshot truncated key len".into(),
+            ));
+        }
+        let klen = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + klen + 4 > payload.len() {
+            return Err(StoreError::Corrupt(
+                "peerdb snapshot truncated key/val len".into(),
+            ));
+        }
+        let k = payload[pos..pos + klen].to_vec();
+        pos += klen;
+        let vlen = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + vlen > payload.len() {
+            return Err(StoreError::Corrupt("peerdb snapshot truncated val".into()));
+        }
+        let v = payload[pos..pos + vlen].to_vec();
+        pos += vlen;
+        map.insert(k, v);
+    }
+    if pos != payload.len() {
+        return Err(StoreError::Corrupt("peerdb snapshot trailing bytes".into()));
+    }
+    Ok(map)
+}
+
 struct PeerDbInner {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    snap_path: PathBuf,
+    lock: Option<DirLock>,
+    dirty: bool,
+    last_flush: Option<Instant>,
     new_since_expire: usize,
     now: ClockFn,
 }
 
+impl PeerDbInner {
+    fn flush_now(&mut self) -> Result<(), StoreError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let encoded = encode_peer_snap(&self.map);
+        AtomicSnapFile::save(&self.snap_path, PEER_DB_VERSION as u32, &encoded)?;
+        self.dirty = false;
+        self.last_flush = Some(Instant::now());
+        Ok(())
+    }
+
+    fn maybe_flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let due = self
+            .last_flush
+            .is_none_or(|t| t.elapsed() >= PEER_DB_FLUSH_INTERVAL);
+        if due {
+            if let Err(err) = self.flush_now() {
+                zwarn!(target: targets::P2P, reason = %err, "peer database write failed");
+            }
+        }
+    }
+
+    fn get_raw(&self, key: &[u8]) -> Option<PeerDbRecord> {
+        let data = self.map.get(key)?;
+        let rec: PeerDbRecord = serde_json::from_slice(data).ok()?;
+        (rec.version == PEER_DB_VERSION).then_some(rec)
+    }
+
+    fn put_raw(&mut self, key: &[u8], rec: &PeerDbRecord) {
+        let Ok(data) = serde_json::to_vec(rec) else {
+            return;
+        };
+        self.map.insert(key.to_vec(), data);
+        self.dirty = true;
+        self.maybe_flush();
+    }
+}
+
 /// Persistent warm-bootstrap peer database (`OWNERSHIP.tsv` row 39, `libp2p.peerDB`).
 pub struct PeerDb {
-    db: Arc<FjallDb>,
     mu: Mutex<PeerDbInner>,
+}
+
+impl Drop for PeerDb {
+    fn drop(&mut self) {
+        let mut inner = self.mu.lock();
+        let _ = inner.flush_now();
+    }
 }
 
 impl PeerDb {
     /// Opens (creating if needed) the peer database at `path` and runs one expiry pass.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, P2pError> {
-        let db = FjallDb::open_with_max_open_files(path, 10)?;
+        let path = path.as_ref();
+        std::fs::create_dir_all(path)?;
+        // Acquire exclusive directory lock BEFORE inspecting/quarantining files so lock
+        // contention returns an error without `StoreError::Corrupt` (never quarantining).
+        let lock = DirLock::acquire(path, PEER_DB_LOCK_FILE)
+            .map_err(|e| P2pError::other(format!("peer database locked or unavailable: {e}")))?;
+        let snap_path = path.join(PEER_DB_SNAP_FILE);
+        let map = match AtomicSnapFile::load(&snap_path) {
+            Ok((ver, bytes)) => {
+                if ver != PEER_DB_VERSION as u32 {
+                    return Err(P2pError::Store(StoreError::Corrupt(format!(
+                        "unsupported peerdb snapshot version {ver}"
+                    ))));
+                }
+                decode_peer_snap(&bytes).map_err(P2pError::Store)?
+            }
+            Err(StoreError::NotFound) => {
+                // Detect unexpected legacy/corrupt files in an initialized directory lacking
+                // `peerdb.snap` so `open_or_recover` quarantines corrupt dirs cleanly.
+                let mut unexpected = false;
+                for entry in std::fs::read_dir(path)? {
+                    let name = entry?.file_name();
+                    let s = name.to_string_lossy();
+                    if s != PEER_DB_LOCK_FILE
+                        && s != PEER_DB_SNAP_FILE
+                        && !s.starts_with(PEER_DB_SNAP_FILE)
+                    {
+                        unexpected = true;
+                        break;
+                    }
+                }
+                if unexpected {
+                    return Err(P2pError::Store(StoreError::Corrupt(format!(
+                        "corrupt or legacy peerdb directory at {}",
+                        path.display()
+                    ))));
+                }
+                BTreeMap::new()
+            }
+            Err(e) => return Err(P2pError::Store(e)),
+        };
         let pdb = Arc::new(Self {
-            db,
             mu: Mutex::new(PeerDbInner {
+                map,
+                snap_path,
+                lock: Some(lock),
+                dirty: false,
+                last_flush: None,
                 new_since_expire: 0,
                 now: Arc::new(SystemTime::now),
             }),
@@ -98,12 +270,13 @@ impl PeerDb {
             Err(err)
                 if matches!(
                     &err,
-                    P2pError::Db(db_err) if crate::discover::database::is_db_corruption(db_err)
+                    P2pError::Store(store_err) if crate::discover::database::is_store_corruption(store_err)
                 ) && path.exists() =>
             {
                 match crate::discover::database::quarantine_corrupt_path(path) {
                     Ok(backup) => {
-                        tracing::warn!(
+                        zwarn!(
+                            target: targets::P2P,
                             path = %path.display(),
                             backup = %backup.display(),
                             err = %err,
@@ -112,7 +285,8 @@ impl PeerDb {
                         Self::open(path)
                     }
                     Err(qerr) => {
-                        tracing::warn!(
+                        zwarn!(
+                            target: targets::P2P,
                             path = %path.display(),
                             err = %err,
                             quarantine_err = %qerr,
@@ -127,7 +301,10 @@ impl PeerDb {
     }
 
     pub fn close(&self) -> Result<(), P2pError> {
-        self.db.close().map_err(P2pError::Db)
+        let mut inner = self.mu.lock();
+        let res = inner.flush_now().map_err(P2pError::Store);
+        inner.lock.take();
+        res
     }
 
     /// Upserts a peer that completed a Zenon handshake (`peerDB.recordConnected`).
@@ -143,7 +320,7 @@ impl PeerDb {
     ) {
         let mut inner = self.mu.lock();
         let now = system_time_to_unix((inner.now)());
-        let existing = self.get_raw(key);
+        let existing = inner.get_raw(key);
         let created = existing.is_none();
         let mut rec = existing.unwrap_or(PeerDbRecord {
             version: PEER_DB_VERSION,
@@ -164,30 +341,30 @@ impl PeerDb {
         }
         rec.last_seen = now;
         rec.fail_count = 0;
-        self.put_raw(key, &rec);
+        inner.put_raw(key, &rec);
 
         if created {
             inner.new_since_expire += 1;
             if inner.new_since_expire >= PEER_DB_MAX_RECORDS {
-                self.expire_locked(&mut inner);
+                Self::expire_locked(&mut inner);
             }
         }
     }
 
     /// Increments the consecutive dial-failure counter for a known peer (`peerDB.recordDialFail`).
     pub fn record_dial_fail(&self, id: &PeerId) {
-        let _inner = self.mu.lock();
+        let mut inner = self.mu.lock();
         let key = id.to_bytes();
-        if let Some(mut rec) = self.get_raw(&key) {
+        if let Some(mut rec) = inner.get_raw(&key) {
             rec.fail_count += 1;
-            self.put_raw(&key, &rec);
+            inner.put_raw(&key, &rec);
         }
     }
 
     /// Returns up to `n` (or all if `n == 0`) warm-bootstrap candidates grouped by observed
     /// origin and interleaved round-robin (`peerDB.seeds`).
     pub fn seeds(&self, n: usize) -> Vec<AddrInfo> {
-        let inner = self.mu.lock();
+        let mut inner = self.mu.lock();
         let cutoff = system_time_to_unix((inner.now)()) - PEER_DB_MAX_AGE.as_secs() as i64;
 
         struct Candidate {
@@ -198,48 +375,45 @@ impl PeerDb {
 
         let mut cands = Vec::new();
         let mut bad_keys = Vec::new();
-        {
-            let mut it = self.db.new_raw_iterator(&[]);
-            while it.next() {
-                let (Some(k), Some(v)) = (it.key(), it.value()) else {
-                    continue;
-                };
-                let rec: PeerDbRecord = match serde_json::from_slice::<PeerDbRecord>(v) {
-                    Ok(r) if r.version == PEER_DB_VERSION => r,
-                    _ => {
-                        bad_keys.push(k.to_vec());
-                        continue;
-                    }
-                };
-                if rec.last_seen < cutoff
-                    || rec.fail_count > PEER_DB_MAX_FAIL_COUNT
-                    || rec.addrs.is_empty()
-                {
+        for (k, v) in &inner.map {
+            let rec: PeerDbRecord = match serde_json::from_slice::<PeerDbRecord>(v) {
+                Ok(r) if r.version == PEER_DB_VERSION => r,
+                _ => {
+                    bad_keys.push(k.clone());
                     continue;
                 }
-                let Ok(pid) = PeerId::from_bytes(k) else {
-                    bad_keys.push(k.to_vec());
-                    continue;
-                };
-                let addrs: Vec<Multiaddr> = rec
-                    .addrs
-                    .iter()
-                    .filter_map(|s| s.parse::<Multiaddr>().ok())
-                    .collect();
-                if addrs.is_empty() {
-                    continue;
-                }
-                let group = record_group(&rec);
-                cands.push(Candidate {
-                    info: AddrInfo { id: pid, addrs },
-                    last_seen: rec.last_seen,
-                    group,
-                });
+            };
+            if rec.last_seen < cutoff
+                || rec.fail_count > PEER_DB_MAX_FAIL_COUNT
+                || rec.addrs.is_empty()
+            {
+                continue;
             }
-            it.release();
+            let Ok(pid) = PeerId::from_bytes(k) else {
+                bad_keys.push(k.clone());
+                continue;
+            };
+            let addrs: Vec<Multiaddr> = rec
+                .addrs
+                .iter()
+                .filter_map(|s| s.parse::<Multiaddr>().ok())
+                .collect();
+            if addrs.is_empty() {
+                continue;
+            }
+            let group = record_group(&rec);
+            cands.push(Candidate {
+                info: AddrInfo { id: pid, addrs },
+                last_seen: rec.last_seen,
+                group,
+            });
         }
-        for key in bad_keys {
-            let _ = self.db.delete(&key);
+        if !bad_keys.is_empty() {
+            for key in bad_keys {
+                inner.map.remove(&key);
+            }
+            inner.dirty = true;
+            inner.maybe_flush();
         }
 
         cands.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
@@ -281,10 +455,10 @@ impl PeerDb {
     /// (`peerDB.expire`).
     pub fn expire(&self) {
         let mut inner = self.mu.lock();
-        self.expire_locked(&mut inner);
+        Self::expire_locked(&mut inner);
     }
 
-    fn expire_locked(&self, inner: &mut PeerDbInner) {
+    fn expire_locked(inner: &mut PeerDbInner) {
         inner.new_since_expire = 0;
 
         #[derive(Clone)]
@@ -300,35 +474,35 @@ impl PeerDb {
 
         let mut survivors = Vec::new();
         let mut to_delete = Vec::new();
-        {
-            let mut it = self.db.new_raw_iterator(&[]);
-            while it.next() {
-                let (Some(k), Some(v)) = (it.key(), it.value()) else {
+        for (k, v) in &inner.map {
+            if let Ok(rec) = serde_json::from_slice::<PeerDbRecord>(v) {
+                if rec.version == PEER_DB_VERSION
+                    && rec.last_seen >= cutoff
+                    && rec.fail_count <= PEER_DB_MAX_FAIL_COUNT
+                {
+                    survivors.push(Kept {
+                        key: k.clone(),
+                        group: record_group(&rec),
+                        first_seen: rec.first_seen,
+                        last_seen: rec.last_seen,
+                    });
                     continue;
-                };
-                if let Ok(rec) = serde_json::from_slice::<PeerDbRecord>(v) {
-                    if rec.version == PEER_DB_VERSION
-                        && rec.last_seen >= cutoff
-                        && rec.fail_count <= PEER_DB_MAX_FAIL_COUNT
-                    {
-                        survivors.push(Kept {
-                            key: k.to_vec(),
-                            group: record_group(&rec),
-                            first_seen: rec.first_seen,
-                            last_seen: rec.last_seen,
-                        });
-                        continue;
-                    }
                 }
-                to_delete.push(k.to_vec());
             }
-            it.release();
+            to_delete.push(k.clone());
         }
+        let mut mutated = false;
         for key in to_delete {
-            let _ = self.db.delete(&key);
+            if inner.map.remove(&key).is_some() {
+                mutated = true;
+            }
         }
 
         if survivors.len() <= PEER_DB_MAX_RECORDS {
+            if mutated {
+                inner.dirty = true;
+                inner.maybe_flush();
+            }
             return;
         }
         let mut excess = survivors.len() - PEER_DB_MAX_RECORDS;
@@ -354,9 +528,12 @@ impl PeerDb {
 
         for k in newcomers {
             if excess == 0 {
+                inner.dirty = true;
+                inner.maybe_flush();
                 return;
             }
-            let _ = self.db.delete(&k.key);
+            inner.map.remove(&k.key);
+            mutated = true;
             excess -= 1;
         }
 
@@ -398,33 +575,23 @@ impl PeerDb {
                 }
             }
             let Some(v) = victim_idx else {
-                return;
+                break;
             };
             let vkey = &group_keys[v];
             let evicted = groups.get_mut(vkey).unwrap().remove(0);
-            let _ = self.db.delete(&evicted.key);
+            inner.map.remove(&evicted.key);
+            mutated = true;
             excess -= 1;
+        }
+        if mutated {
+            inner.dirty = true;
+            inner.maybe_flush();
         }
     }
 
     pub fn record(&self, id: &PeerId) -> Option<PeerDbRecord> {
-        let _inner = self.mu.lock();
-        self.get_raw(&id.to_bytes())
-    }
-
-    fn get_raw(&self, key: &[u8]) -> Option<PeerDbRecord> {
-        let data = self.db.get(key).ok()?;
-        let rec: PeerDbRecord = serde_json::from_slice(&data).ok()?;
-        (rec.version == PEER_DB_VERSION).then_some(rec)
-    }
-
-    fn put_raw(&self, key: &[u8], rec: &PeerDbRecord) {
-        let Ok(data) = serde_json::to_vec(rec) else {
-            return;
-        };
-        if let Err(err) = self.db.put(key, &data) {
-            tracing::warn!(reason = %err, "peer database write failed");
-        }
+        let inner = self.mu.lock();
+        inner.get_raw(&id.to_bytes())
     }
 
     #[cfg(test)]
@@ -434,30 +601,30 @@ impl PeerDb {
 
     #[cfg(test)]
     pub(crate) fn put_raw_bytes(&self, key: &[u8], val: &[u8]) {
-        self.db.put(key, val).unwrap();
+        let mut inner = self.mu.lock();
+        inner.map.insert(key.to_vec(), val.to_vec());
+        inner.dirty = true;
     }
 
     #[cfg(test)]
-    pub(crate) fn get_raw_bytes(&self, key: &[u8]) -> Result<Vec<u8>, zenon_common::db::DbError> {
-        self.db.get(key)
+    pub(crate) fn get_raw_bytes(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.mu
+            .lock()
+            .map
+            .get(key)
+            .cloned()
+            .ok_or(StoreError::NotFound)
     }
 
     #[cfg(test)]
     pub(crate) fn record_raw(&self, key: &[u8]) -> Option<PeerDbRecord> {
-        let _g = self.mu.lock();
-        self.get_raw(key)
+        let inner = self.mu.lock();
+        inner.get_raw(key)
     }
 
     #[cfg(test)]
     pub(crate) fn count_records(&self) -> usize {
-        let _g = self.mu.lock();
-        let mut it = self.db.new_raw_iterator(&[]);
-        let mut n = 0;
-        while it.next() {
-            n += 1;
-        }
-        it.release();
-        n
+        self.mu.lock().map.len()
     }
 }
 
@@ -478,7 +645,7 @@ pub fn subnet_key(ip: Option<IpAddr>) -> String {
                 return format!("4:{}.{}", o[0], o[1]);
             }
             let o = v6.octets();
-            format!("6:{}", hex::encode(&o[..6]))
+            format!("6:{}", encode_hex(&o[..6]))
         }
     }
 }
@@ -542,10 +709,10 @@ fn system_time_to_unix(t: SystemTime) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::SigningKey;
-    use rand::rngs::OsRng;
+    use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::libp2p::identity::peer_id_from_ecdsa;
 
     fn must_addr(s: &str) -> Multiaddr {
@@ -553,7 +720,7 @@ mod tests {
     }
 
     fn rand_peer_id() -> PeerId {
-        peer_id_from_ecdsa(&SigningKey::random(&mut OsRng)).unwrap()
+        peer_id_from_ecdsa(&generate_key()).unwrap()
     }
 
     fn syn_key(group: usize, n: usize) -> Vec<u8> {
@@ -577,8 +744,8 @@ mod tests {
         ))]
     }
 
-    fn open_test_peerdb() -> (tempfile::TempDir, Arc<PeerDb>, Arc<Mutex<SystemTime>>) {
-        let dir = tempfile::tempdir().unwrap();
+    fn open_test_peerdb() -> (ScratchDir, Arc<PeerDb>, Arc<Mutex<SystemTime>>) {
+        let dir = ScratchDir::new("peerdb").unwrap();
         let db = PeerDb::open(dir.path().join("peerdb")).unwrap();
         let clock = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
         let c = Arc::clone(&clock);
@@ -602,7 +769,7 @@ mod tests {
     /// empty addrs, subnet keys, observed origin diversity, legacy records).
     #[test]
     fn peerdb_core_semantics_and_persistence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("peerdb-core").unwrap();
         let path = dir.path().join("peerdb");
         let pid = rand_peer_id();
         let addr = must_addr("/ip4/10.1.2.3/tcp/35995");
@@ -626,7 +793,7 @@ mod tests {
             assert_eq!(seeds.len(), 1);
             assert!(matches!(
                 d.get_raw_bytes(foreign),
-                Err(zenon_common::db::DbError::NotFound)
+                Err(StoreError::NotFound)
             ));
 
             // Fail count pruning & reset on reconnect.
@@ -887,7 +1054,7 @@ mod tests {
 
     #[test]
     fn peerdb_corrupt_dir_is_quarantined_and_recreated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("peerdb-corrupt").unwrap();
         let path = dir.path().join("peerdb");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("version"), b"corrupt-garbage-not-fjall").unwrap();
@@ -914,7 +1081,7 @@ mod tests {
 
     #[test]
     fn locked_peerdb_returns_error_without_quarantine_and_preserves_data() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("peerdb-locked").unwrap();
         let path = dir.path().join("peerdb");
         let pid = rand_peer_id();
         let addr = must_addr("/ip4/10.5.6.7/tcp/35995");

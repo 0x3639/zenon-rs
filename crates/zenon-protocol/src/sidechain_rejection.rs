@@ -1,142 +1,37 @@
-//! Side-chain / extension consensus rejection tracking and batch refusal types
-//! (`protocol/sidechain_rejection.go`).
+//! Side-chain / extension consensus rejection tracking, anti-poisoning C3 classification,
+//! and batch refusal helpers (`protocol/sidechain_rejection.go` + `ARCHITECTURE_UPGRADE_PLAN.md` §6.1).
+//!
+//! Uses `std::collections::hash_map::RandomState` (SipHash-1-3, C6 HashDoS protection) on
+//! `RejectedCandidates`.
 
-use std::any::Any;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::fmt;
 
-use parking_lot::Mutex;
 use tokio::time::{Duration, Instant};
 use zenon_common::bytes::join_bytes;
-use zenon_common::types::{AccountHeader, Hash, HashHeight};
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::types::{AccountHeader, Hash};
 use zenon_nom::DetailedMomentum;
 use zenon_vm::verifier::VerifierError;
-use zenon_vm::{AutoReceiveMismatchError, VmError, VmExecError};
+use zenon_vm::VmError;
 
 use crate::clock::NowFn;
-use crate::error::{Error, GoError, Sentinel};
+use crate::error::ProtocolError;
+
+pub(crate) use crate::error::fmt_hash_height;
 
 /// How long the bridge remembers a side-chain candidate it rejected on a
-/// consensus check (`rejectedCandidateTTL`). A peer that keeps serving the same
-/// bytes is refused before any rollback for this long after the last time they
-/// were offered.
+/// consensus check (`rejectedCandidateTTL`).
 pub const REJECTED_CANDIDATE_TTL: Duration = Duration::from_secs(3600);
 
 /// Bound on remembered rejected candidates (`rejectedCandidateCap`); the oldest
 /// entry is evicted when full.
 pub const REJECTED_CANDIDATE_CAP: usize = 4096;
 
-/// Cause carried by [`SideChainRejected`] when a batch is refused because it
-/// contains a candidate this node already rejected, before any canonical
-/// momentum is removed and before any content is applied
-/// (`ErrSideChainKnownInvalid`).
-pub static ERR_SIDE_CHAIN_KNOWN_INVALID: Sentinel =
-    Sentinel::new("side-chain momentum was already rejected");
-
-/// Formats a [`HashHeight`] identically to Go's `fmt.Sprintf("%v", hh)`.
-#[inline]
-pub(crate) fn fmt_hash_height(hh: HashHeight) -> String {
-    format!("{{{} {}}}", hh.hash, hh.height)
-}
-
 /// Formats an [`AccountHeader`] identically to Go's `fmt.Sprintf("%v", hdr)`.
 #[inline]
 pub(crate) fn fmt_account_header(hdr: AccountHeader) -> String {
     format!("{{{} {}}}", hdr.address, fmt_hash_height(hdr.hash_height))
-}
-
-/// Returned by `insert_chain` when a candidate fails a consensus check: the
-/// static or state checks of the verifier, the producer election, or the VM
-/// while applying its content (`protocol.SideChainRejected`).
-///
-/// Despite the name it covers both insert paths, a side-chain that would
-/// replace part of the local chain and a batch that extends the local frontier.
-/// The protocol layer quarantines the peer that served it. When the verdict is
-/// one the candidate's own bytes reproduce, the bridge also remembers those
-/// bytes and refuses any later batch that carries them before rolling anything
-/// back, whichever peer serves them.
-#[derive(Debug)]
-pub struct SideChainRejected {
-    pub momentum: HashHeight,
-    pub cause: Error,
-}
-
-impl fmt::Display for SideChainRejected {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "side-chain momentum {} rejected: {}",
-            fmt_hash_height(self.momentum),
-            self.cause
-        )
-    }
-}
-
-impl GoError for SideChainRejected {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn unwrap_err(&self) -> Option<&Error> {
-        Some(&self.cause)
-    }
-}
-
-/// Returned by `insert_chain` when a batch is refused for its shape and every
-/// candidate in it is the momentum its hash names (`protocol.BatchRejected`).
-///
-/// It is a verdict on the batch and not on the candidate at the returned index
-/// or on the peer that delivered it. Nothing is remembered and nobody is
-/// quarantined for it. It reports its cause's text unchanged, and `Error::is`
-/// holds for [`Self::verdict`].
-#[derive(Debug)]
-pub struct BatchRejected {
-    pub cause: Error,
-    pub verdict: &'static Sentinel,
-}
-
-impl fmt::Display for BatchRejected {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.cause, f)
-    }
-}
-
-impl GoError for BatchRejected {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn unwrap_err(&self) -> Option<&Error> {
-        Some(&self.cause)
-    }
-
-    fn is_sentinel(&self, target: &'static Sentinel) -> bool {
-        std::ptr::eq(self.verdict, target)
-    }
-}
-
-/// Marks an error raised while validating or applying a momentum's content, as
-/// opposed to one raised while committing it (`validationError`). Reports the
-/// wrapped error's text unchanged so logs do not change.
-#[derive(Debug)]
-pub(crate) struct ValidationError {
-    pub(crate) err: Error,
-}
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.err, f)
-    }
-}
-
-impl GoError for ValidationError {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn unwrap_err(&self) -> Option<&Error> {
-        Some(&self.err)
-    }
 }
 
 fn verifier_matches(v: &VerifierError, pred: &impl Fn(&VerifierError) -> bool) -> bool {
@@ -149,73 +44,42 @@ fn verifier_matches(v: &VerifierError, pred: &impl Fn(&VerifierError) -> bool) -
     false
 }
 
-fn any_verifier_error(err: &Error, pred: impl Fn(&VerifierError) -> bool) -> bool {
+fn any_verifier_error(err: &ProtocolError, pred: impl Fn(&VerifierError) -> bool) -> bool {
     let mut cur = Some(err);
     while let Some(e) = cur {
-        let any = e.inner().as_any();
-        if let Some(v) = any.downcast_ref::<VerifierError>() {
+        if let Some(v) = e.verifier_error() {
             if verifier_matches(v, &pred) {
                 return true;
             }
         }
-        if let Some(vm) = any.downcast_ref::<VmExecError>() {
-            if let Some(v) = vm.as_verifier_error() {
-                if verifier_matches(v, &pred) {
-                    return true;
-                }
-            }
-        }
-        cur = e.unwrap_err();
+        cur = e.inner_proto();
     }
     false
 }
 
-fn any_vm_error(err: &Error, target: VmError) -> bool {
-    let mut cur = Some(err);
-    while let Some(e) = cur {
-        let any = e.inner().as_any();
-        if let Some(v) = any.downcast_ref::<VmError>() {
-            if *v == target {
-                return true;
-            }
-        }
-        if let Some(vm) = any.downcast_ref::<VmExecError>() {
-            if vm.is_vm_error(target) {
-                return true;
-            }
-        }
-        if let Some(m) = any.downcast_ref::<AutoReceiveMismatchError>() {
-            if m.cause == target {
-                return true;
-            }
-        }
-        cur = e.unwrap_err();
-    }
-    false
-}
-
-/// Tags `err` when it is a consensus verdict on the momentum, one a later offer
-/// of the same momentum reproduces (`validationFailure`).
+/// Tags `err` with [`ProtocolError::Validation`] when it is a reproducible consensus verdict on
+/// the momentum (`validationFailure`).
 ///
-/// Everything else is returned unchanged, so it is never remembered and never
-/// quarantines the peer: store errors, `VerifierError::Internal`,
-/// `VmError::VmRunPanic`, `AutoReceiveFailedGenerationMismatchError`, and
-/// `VerifierError::MTimestampInTheFuture` (clock-dependent).
-pub fn validation_failure(err: Error) -> Error {
+/// Everything else is returned unchanged, so it is never remembered and never quarantines the
+/// peer: store errors, `VerifierError::Internal`, `VmError::VmRunPanic`,
+/// `AutoReceiveFailedGenerationMismatch`, and `VerifierError::MTimestampInTheFuture`.
+pub fn validation_failure(err: ProtocolError) -> ProtocolError {
     if any_verifier_error(&err, |v| {
         v.is_internal() || matches!(v, VerifierError::MTimestampInTheFuture)
-    }) || any_vm_error(&err, VmError::VmRunPanic)
+    }) || err.is_vm_run_panic()
     {
         return err;
     }
     if any_verifier_error(&err, VerifierError::is_validation_error)
-        || any_vm_error(&err, VmError::AutoReceiveChangesHashMismatch)
-        || any_vm_error(&err, VmError::AutoReceiveHashMismatch)
-        || any_vm_error(&err, VmError::BlockPlasmaLimitReached)
-        || any_vm_error(&err, VmError::NotEnoughPlasma)
-        || any_vm_error(&err, VmError::NotEnoughTotalPlasma)
+        || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
+        || err.is_vm_error(VmError::AutoReceiveHashMismatch)
+        || err.is_vm_error(VmError::BlockPlasmaLimitReached)
+        || err.is_vm_error(VmError::NotEnoughPlasma)
+        || err.is_vm_error(VmError::NotEnoughTotalPlasma)
     {
-        return Error::new(ValidationError { err });
+        return ProtocolError::Validation {
+            cause: Box::new(err),
+        };
     }
     err
 }
@@ -235,8 +99,54 @@ fn is_context_verdict(v: &VerifierError) -> bool {
 
 /// Reports whether `cause` is a verdict the candidate's own bytes reproduce, so
 /// that remembering those bytes is sound (`rememberable`).
-pub fn rememberable(cause: &Error) -> bool {
+pub fn rememberable(cause: &ProtocolError) -> bool {
+    if cause.is_uncommitted_body() || cause.is_vm_run_panic() {
+        return false;
+    }
     !any_verifier_error(cause, is_context_verdict)
+}
+
+/// Reports whether `err` stems strictly from wire bytes **not** committed under `Momentum.Hash`
+/// (`ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3 anti-poisoning rule):
+///
+/// 1. `AccountBlock` body hash mismatch (`AbHashMissing` / `AbHashInvalid`) — delivered body does
+///    not match `Content[i].hash`.
+/// 2. Failures strictly in the **5 `AccountBlock` fields excluded from `AccountBlock.compute_hash()`**
+///    (`public_key`, `signature`, `base_plasma`, `total_plasma`, `changes_hash`), including
+///    `VmError::AutoReceiveChangesHashMismatch`.
+/// 3. `Momentum.ChangesHash` mismatch (`VerifierError::MChangesHashInvalid`) whenever
+///    `!detailed.momentum.content.0.is_empty()` — prevents an account owner from re-signing an
+///    included block with an alternate valid signature so all per-block checks pass while poisoning
+///    `Momentum.Hash` (`go-zenon-v1/internal/vm/supervisor/momentum_vm.go:238-242`).
+///    When `detailed.momentum.content.0.is_empty()`, `MChangesHashInvalid` IS committed and poisons
+///    `rejected_candidates`!
+/// 4. V1 momentum (`version == 1`) carrying non-zero `NextFusionPrice` / `NextWorkPrice`
+///    (excluded from V1 `Momentum.compute_hash()`).
+pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolError) -> bool {
+    if err.is_uncommitted_body() {
+        return true;
+    }
+    if err.is_vm_error(VmError::AutoReceiveChangesHashMismatch) {
+        return true;
+    }
+    let has_content = !detailed.momentum.content.0.is_empty();
+    let is_v1 = detailed.momentum.version == 1;
+    any_verifier_error(err, |v| match v {
+        VerifierError::AbHashMissing
+        | VerifierError::AbHashInvalid
+        | VerifierError::AbPublicKeyWrongAddress
+        | VerifierError::AbPublicKeyMissing
+        | VerifierError::AbPublicKeyMustBeZero
+        | VerifierError::AbSignatureInvalid
+        | VerifierError::AbSignatureMissing
+        | VerifierError::AbSignatureMustBeZero
+        | VerifierError::AbPlasmaMustBeZero => true,
+        VerifierError::MChangesHashInvalid => has_content,
+        VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
+            is_v1
+        }
+        _ => false,
+    })
 }
 
 /// Identifies a candidate by every byte the peer served for it: the momentum
@@ -258,12 +168,13 @@ pub fn candidate_key(detailed: &DetailedMomentum) -> Option<Hash> {
 /// Remembers candidate keys rejected on a consensus check, each until an expiry
 /// read from the per-instance clock (`rejectedCandidates`).
 ///
-/// The internal `Mutex` is a leaf lock held only for map lookup/insert/eviction.
+/// Uses `RandomState` (SipHash-1-3, C6) and a leaf `L6` mutex held only for
+/// map lookup/insert/eviction.
 pub struct RejectedCandidates {
     ttl: Duration,
     cap: usize,
     now: NowFn,
-    until: Mutex<HashMap<Hash, Instant>>,
+    until: Mutex<HashMap<Hash, Instant, RandomState>>,
 }
 
 impl RejectedCandidates {
@@ -273,7 +184,7 @@ impl RejectedCandidates {
             ttl,
             cap,
             now,
-            until: Mutex::new(HashMap::new()),
+            until: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
         }
     }
 
@@ -326,7 +237,9 @@ impl RejectedCandidates {
 mod tests {
     use super::*;
     use crate::clock::SteppedClock;
-    use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
+    use zenon_common::types::Address;
+    use zenon_nom::{AccountBlock, Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
+    use zenon_vm::VmExecError;
 
     fn hash_of(b: u8) -> Hash {
         Hash::new(&[b])
@@ -386,98 +299,98 @@ mod tests {
     /// Port of Go `sidechain_rejection_test.go::TestValidationFailureClassification`.
     #[test]
     fn validation_failure_classification() {
-        let cases: Vec<(&str, Error, bool)> = vec![
+        let cases: Vec<(&str, ProtocolError, bool)> = vec![
             (
                 "verifier verdict",
-                Error::from(VerifierError::MChangesHashInvalid),
+                ProtocolError::from(VerifierError::MChangesHashInvalid),
                 true,
             ),
             (
                 "wrapped verdict",
-                Error::wrap(Error::from(VerifierError::MProducerInvalid), "ctx"),
+                ProtocolError::wrap(ProtocolError::from(VerifierError::MProducerInvalid), "ctx"),
                 true,
             ),
             (
                 "auto-receive mismatch",
-                Error::wrap(
-                    Error::foreign(VmError::AutoReceiveChangesHashMismatch),
+                ProtocolError::wrap(
+                    ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
                     "expected a but got b",
                 ),
                 true,
             ),
             (
                 "auto-receive hash mismatch",
-                Error::wrap(
-                    Error::foreign(VmError::AutoReceiveHashMismatch),
+                ProtocolError::wrap(
+                    ProtocolError::from(VmError::AutoReceiveHashMismatch),
                     "expected a but got b",
                 ),
                 true,
             ),
             (
                 "contract-block cap",
-                Error::from(VerifierError::MContractBlocksTooMany { count: 3, max: 2 }),
+                ProtocolError::from(VerifierError::MContractBlocksTooMany { count: 3, max: 2 }),
                 true,
             ),
             (
                 "block price too small",
-                Error::from(VerifierError::MBlockPriceTooSmall),
+                ProtocolError::from(VerifierError::MBlockPriceTooSmall),
                 true,
             ),
             (
                 "fusion price mismatch",
-                Error::from(VerifierError::MFusionPriceMismatch { have: 1, want: 2 }),
+                ProtocolError::from(VerifierError::MFusionPriceMismatch { have: 1, want: 2 }),
                 true,
             ),
             (
                 "work price mismatch",
-                Error::from(VerifierError::MWorkPriceMismatch { have: 1, want: 2 }),
+                ProtocolError::from(VerifierError::MWorkPriceMismatch { have: 1, want: 2 }),
                 true,
             ),
             (
                 "plasma bound",
-                Error::foreign(VmError::NotEnoughPlasma),
+                ProtocolError::from(VmError::NotEnoughPlasma),
                 true,
             ),
             (
                 "block plasma limit",
-                Error::foreign(VmError::BlockPlasmaLimitReached),
+                ProtocolError::from(VmError::BlockPlasmaLimitReached),
                 true,
             ),
             (
                 "total plasma bound",
-                Error::foreign(VmError::NotEnoughTotalPlasma),
+                ProtocolError::from(VmError::NotEnoughTotalPlasma),
                 true,
             ),
             (
                 "clock-dependent verdict",
-                Error::from(VerifierError::MTimestampInTheFuture),
+                ProtocolError::from(VerifierError::MTimestampInTheFuture),
                 false,
             ),
             (
                 "verifier internal",
-                Error::from(zenon_vm::verifier::internal_error("store")),
+                ProtocolError::from(zenon_vm::verifier::internal_error("store")),
                 false,
             ),
             (
                 "descendant wrapping internal",
-                Error::from(VerifierError::descendant_verify(
+                ProtocolError::from(VerifierError::descendant_verify(
                     zenon_vm::verifier::internal_error("store"),
                 )),
                 false,
             ),
-            ("vm panic", Error::foreign(VmError::VmRunPanic), false),
+            ("vm panic", ProtocolError::from(VmError::VmRunPanic), false),
             (
                 "vm exec panic",
-                Error::from(VmExecError::Vm(VmError::VmRunPanic)),
+                ProtocolError::from(VmExecError::vm_panic("boom")),
                 false,
             ),
-            ("raw store error", Error::msg("leveldb: closed"), false),
+            ("raw store error", ProtocolError::msg("redb: closed"), false),
         ];
 
         for (name, err, want_validation) in cases {
             let orig_text = err.to_string();
             let got = validation_failure(err.clone());
-            let tagged = got.find::<ValidationError>().is_some();
+            let tagged = got.is_validation_tagged();
             assert_eq!(
                 tagged, want_validation,
                 "{name}: tagged={tagged}, want {want_validation}"
@@ -490,13 +403,17 @@ mod tests {
             );
             if want_validation {
                 let unwrapped = got
-                    .unwrap_err()
+                    .inner_proto()
                     .expect("validation error must unwrap to its cause");
-                assert!(unwrapped.same(&err), "{name}: wrapped error lost its cause");
+                assert_eq!(
+                    unwrapped.to_string(),
+                    orig_text,
+                    "{name}: wrapped error lost its cause"
+                );
             } else {
                 assert!(
-                    got.same(&err),
-                    "{name}: non-validation error must be returned unchanged"
+                    !got.is_validation_tagged(),
+                    "{name}: non-validation error must not be tagged"
                 );
             }
         }
@@ -523,20 +440,19 @@ mod tests {
             VerifierError::AbMaMissing,
             VerifierError::AbFromBlockMissing,
         ] {
-            let wrapped = Error::wrap(Error::from(verdict.clone()), "ctx");
+            let wrapped = ProtocolError::wrap(ProtocolError::from(verdict.clone()), "ctx");
             assert!(
                 !rememberable(&wrapped),
                 "{verdict} depends on the batch or the state and must not be remembered"
             );
-            // Mirrors `bridge.rejectIfValidation(candidate, validationFailure(wrapped))`:
             let vf = validation_failure(wrapped);
             let out = crate::chain_bridge::reject_if_validation_with(&rejected, &candidate, vf);
             assert!(
-                out.find::<SideChainRejected>().is_none(),
+                !out.is_side_chain_rejected() && !out.is_uncommitted_body(),
                 "{verdict} must come back untyped, got {out}"
             );
             assert_eq!(
-                out.find::<VerifierError>(),
+                out.verifier_error(),
                 Some(&verdict),
                 "{verdict} must preserve its cause, got {out}"
             );
@@ -544,10 +460,10 @@ mod tests {
         }
 
         for verdict in [
-            Error::from(VerifierError::MChangesHashInvalid),
-            Error::from(VerifierError::MProducerInvalid),
-            Error::foreign(VmError::AutoReceiveChangesHashMismatch),
-            Error::sentinel(&ERR_SIDE_CHAIN_KNOWN_INVALID),
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            ProtocolError::from(VerifierError::MProducerInvalid),
+            ProtocolError::from(VmError::AutoReceiveHashMismatch),
+            ProtocolError::SideChainKnownInvalid,
         ] {
             assert!(
                 rememberable(&verdict),
@@ -611,5 +527,103 @@ mod tests {
             .unwrap();
             assert_ne!(k, key, "{name}: a tampered block must change the key");
         }
+    }
+
+    /// C3 / §6.1 anti-poisoning contract:
+    /// - `MChangesHashInvalid` with `Content.is_empty()` -> poisoning `SideChainRejected`
+    /// - `MChangesHashInvalid` with `!Content.is_empty()` -> non-poisoning `UncommittedBody`
+    /// - `AccountBlock.ChangesHash` / `AbSignatureInvalid` -> non-poisoning `UncommittedBody`
+    /// - `VmRunPanic` -> neither poisons nor quarantines
+    #[test]
+    fn c3_anti_poisoning_split_disposition() {
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 16, clock.now_fn());
+
+        let empty_mom = DetailedMomentum {
+            momentum: Momentum {
+                version: 1,
+                chain_identifier: 1,
+                height: 2,
+                hash: hash_of(2),
+                ..Momentum::default()
+            },
+            account_blocks: Vec::new(),
+        };
+        let hdr = AccountHeader::new(
+            Address([1u8; 20]),
+            zenon_common::types::HashHeight::new(hash_of(9), 1),
+        );
+        let non_empty_mom = DetailedMomentum {
+            momentum: Momentum {
+                version: 1,
+                chain_identifier: 1,
+                height: 3,
+                hash: hash_of(3),
+                content: MomentumContent(vec![hdr]),
+                ..Momentum::default()
+            },
+            account_blocks: vec![AccountBlock {
+                version: 1,
+                chain_identifier: 1,
+                address: hdr.address,
+                height: 1,
+                hash: hdr.hash_height.hash,
+                ..AccountBlock::default()
+            }],
+        };
+
+        // Empty momentum + MChangesHashInvalid -> POISONS rejected_candidates & quarantines peer!
+        let err_empty = crate::chain_bridge::reject_if_validation_with(
+            &rejected,
+            &empty_mom,
+            validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid)),
+        );
+        assert!(err_empty.is_side_chain_rejected());
+        assert!(err_empty.poisons_candidate_hash());
+        assert!(err_empty.quarantines_peer());
+        assert_eq!(rejected.len(), 1);
+
+        // Non-empty momentum + MChangesHashInvalid (e.g. alternate valid signature!) ->
+        // UncommittedBody: quarantines peer, NEVER poisons rejected_candidates!
+        let err_non_empty = crate::chain_bridge::reject_if_validation_with(
+            &rejected,
+            &non_empty_mom,
+            validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid)),
+        );
+        assert!(err_non_empty.is_uncommitted_body());
+        assert!(!err_non_empty.poisons_candidate_hash());
+        assert!(err_non_empty.quarantines_peer());
+        assert_eq!(
+            rejected.len(),
+            1,
+            "non-empty Momentum.ChangesHash mismatch must NOT poison rejected_candidates"
+        );
+
+        // AccountBlock unhashed field (AbSignatureInvalid / AutoReceiveChangesHashMismatch) ->
+        // UncommittedBody: quarantines peer, NEVER poisons rejected_candidates!
+        for cause in [
+            ProtocolError::from(VerifierError::AbSignatureInvalid),
+            ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
+        ] {
+            let err = crate::chain_bridge::reject_if_validation_with(
+                &rejected,
+                &non_empty_mom,
+                validation_failure(cause),
+            );
+            assert!(err.is_uncommitted_body());
+            assert!(!err.poisons_candidate_hash());
+            assert!(err.quarantines_peer());
+        }
+        assert_eq!(rejected.len(), 1);
+
+        // VmRunPanic -> NEVER poisons AND NEVER quarantines!
+        let err_panic = crate::chain_bridge::reject_if_validation_with(
+            &rejected,
+            &non_empty_mom,
+            validation_failure(ProtocolError::from(VmError::VmRunPanic)),
+        );
+        assert!(!err_panic.poisons_candidate_hash());
+        assert!(!err_panic.quarantines_peer());
+        assert_eq!(rejected.len(), 1);
     }
 }

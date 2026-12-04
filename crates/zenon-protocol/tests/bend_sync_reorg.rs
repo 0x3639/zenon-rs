@@ -1,0 +1,2046 @@
+//! Live differential parity between the formal Bend 2.0.40 `sync_reorg` model
+//! (`test/bend/sync_reorg/{sync_reorg,trace}.bend`, 19 Lean-verified laws, 14 witnessed mutants)
+//! and the real Rust `zenon-protocol` + `zenon-vm` multi-core sync pipeline (Stages 1–5 + Stage 4b),
+//! `ChainBridgeImpl`, `RejectedCandidates`, `PeerQuarantine`, and `RequestBudget`:
+//!
+//! 1. `bend_sync_reorg_s1_parallel_preverify_matches_serial`:
+//!    Real `PreverifyPool` (OS worker threads + `VerifyingKeyCache` PR #350 length guard) +
+//!    `momentum_static` vs `momentum_static_with_preverified` (all 16 truth-table rows) AND
+//!    `preverify_account_block_cached` + `AccountBlockVerifierImpl::account_block_with_preverified`
+//!    and `Supervisor::apply_block_in_momentum_with_preverified` (hash-zero precedence, empty-sig/pk
+//!    precedence, invalid sig, PoW, PR #339 pre/post-DP trailing bytes & non-canonical padding).
+//! 2. `bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig`:
+//!    Real `Stage4bBatchTracker` + real `Stage4bVerifier` OS workers + real `Chain` (`rollback_to`
+//!    unwinding `B_staging` + `TimestampIndex` / `SporkIndex` / `DelegationIndex`) + real
+//!    `RejectedCandidates`: strict `< j` ordering, within-height wait before `PostProducerInvalid`,
+//!    exact `>= i` rewind, explicit **alternate-valid-signature** `Content.len() > 0`
+//!    `Momentum.ChangesHash` -> non-poisoning `UncommittedBody`, `Content.is_empty()` -> poisoning
+//!    `SideChainRejected`, `VmRunPanic` non-quarantine, and `ImportDeferred` non-blocking commit.
+//! 3. `bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets`:
+//!    Real `validation_failure`, `rememberable`, `is_uncommitted_body_error`, `RejectedCandidates`,
+//!    and `PeerQuarantine` (with `SteppedClock`) across all 8 failure categories and exact TTL
+//!    expiry (`now + ttl - 1` active vs `now + ttl` expired).
+//! 4. `bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred`:
+//!    Real `ChainBridgeImpl::insert_chain` verifying exact `depth == 30` allowed vs `depth == 31`
+//!    `BatchMisplaced`, `tail <= frontier` `BatchInconclusive`, missing/mismatched target
+//!    `BatchMisplaced`, mid-batch restore (`committed <= removed_len`) vs keep-longer-prefix
+//!    (`committed > removed_len`), and non-blocking `ImportDeferred` via `Stage4bBatchTracker` +
+//!    `DeferSyncSchedule`.
+//! 5. `bend_sync_reorg_s5_request_budget_8x_miss_penalty`:
+//!    Real `TokenBucket` & `RequestBudget` (`REQUEST_LOOKUP_RATE = 8192`,
+//!    `REQUEST_LOOKUP_BURST = 32768`, `REQUEST_MISS_COST = 8.0`) with `SteppedClock` verifying 8x
+//!    miss cost, immediate-admit boundaries (`7` vs `8`), and burst-cap clamping.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use zenon_abi::abi::AbiValue;
+use zenon_abi::definition::{FusedAmount, Spork, ABI_PLASMA, CANCEL_FUSE_METHOD_NAME};
+use zenon_chain::{Chain, Genesis};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::math::{WireInt, I512};
+use zenon_common::params::ProtocolParams;
+use zenon_common::ticker::{new_ticker, Ticker};
+use zenon_common::time::{unix_secs_to_system_time, MockClock};
+use zenon_common::types::{
+    AccountHeader, Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT,
+    SPORK_CONTRACT, ZNN_TOKEN_STANDARD,
+};
+use zenon_consensus::chain_ticker::ConsensusMomentumStore;
+use zenon_consensus::{
+    Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
+    PillarReader,
+};
+use zenon_genesis::mock::{embedded_genesis, PILLAR1, USER1, USER2};
+use zenon_genesis::new_genesis_with_params;
+use zenon_nom::{
+    AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction, Nonce,
+    BLOCK_TYPE_USER_SEND,
+};
+use zenon_pow::pow;
+use zenon_protocol::chain_bridge::new_chain_bridge_with_clock;
+use zenon_protocol::clock::{FatalHandler, SteppedClock};
+use zenon_protocol::error::ProtocolError;
+use zenon_protocol::interfaces::ChainManager;
+use zenon_protocol::pipeline::{
+    preverify_account_block_cached, ChangesHashKind, ChangesHashTask, DeferSyncSchedule,
+    PipelineControl, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker, VerifyingKeyCache,
+};
+use zenon_protocol::quarantine::PeerQuarantine;
+use zenon_protocol::request_budget::{
+    TokenBucket, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
+};
+use zenon_protocol::sidechain_rejection::{
+    candidate_key, is_uncommitted_body_error, rememberable, validation_failure, RejectedCandidates,
+};
+use zenon_store::{Patch, StoreConfig, VersionedStore};
+use zenon_vm::verifier::{
+    momentum_static, momentum_static_with_preverified, new_account_block_verifier_with_params,
+    new_verifier_with_params, AccountBlockVerifier, PreverifiedFlags, VerifierError,
+};
+use zenon_vm::{
+    canonical_base_plasma_with_params, new_supervisor_with_params, VmError, VmExecError,
+};
+
+const SYNC_REORG_BEND_HEADER: &str = "\
+import Base
+import ./sync_reorg/sync_reorg.bend as M
+import ./sync_reorg/trace.bend as T
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+";
+
+// =============================================================================
+// Bend 2.0.40 Live Runner (`BEND_MODE=auto|native|docker`)
+// =============================================================================
+
+fn bend_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("test/bend")
+        .canonicalize()
+        .expect("test/bend directory exists")
+}
+
+fn resolve_native_bend() -> Option<PathBuf> {
+    let candidates = [
+        env::var("BEND_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        env::var("BEND_HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join("bin/bend")),
+        env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".bend/bin/bend")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+fn docker_image_exists(image: &str) -> bool {
+    Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn resolve_docker_bend_image() -> String {
+    if let Ok(explicit) = env::var("BEND_IMAGE") {
+        if !explicit.is_empty() {
+            assert!(
+                docker_image_exists(&explicit),
+                "BEND_IMAGE={explicit} not present in local Docker cache"
+            );
+            return explicit;
+        }
+    }
+    for candidate in ["zenon-rs-bend:2.0.40", "go-zenon-bend:2.0.40"] {
+        if docker_image_exists(candidate) {
+            return candidate.to_string();
+        }
+    }
+    panic!(
+        "Bend 2.0.40 unavailable: install native bend or local Docker image zenon-rs-bend:2.0.40"
+    );
+}
+
+fn run_bend_queries(name: &str, query_exprs: &[String]) -> Vec<String> {
+    let here = bend_dir();
+    let scratch = ScratchDir::new(&format!("zenon_proto_bend_sync_reorg_{name}"))
+        .expect("create scratch dir");
+    let dst = scratch.path().join("sync_reorg");
+    fs::create_dir_all(&dst).expect("create bend rule dir");
+    for fname in ["sync_reorg.bend", "trace.bend"] {
+        fs::copy(here.join("sync_reorg").join(fname), dst.join(fname)).expect("copy .bend file");
+    }
+
+    let mut program = String::from(SYNC_REORG_BEND_HEADER);
+    for expr in query_exprs {
+        program.push_str(&format!("    IO.print(T.Trace.run([{expr}]) ++ \"\\n\")\n"));
+    }
+    fs::write(scratch.path().join("run.bend"), &program).expect("write run.bend");
+
+    let mode = env::var("BEND_MODE").unwrap_or_else(|_| "auto".to_string());
+    let native_bin = resolve_native_bend();
+    let use_native = match mode.as_str() {
+        "native" => {
+            assert!(
+                native_bin.is_some(),
+                "BEND_MODE=native requested but no native bend binary found"
+            );
+            true
+        }
+        "docker" => false,
+        _ => native_bin.is_some(),
+    };
+
+    let output = if use_native {
+        Command::new(native_bin.expect("native bend binary"))
+            .arg("run.bend")
+            .current_dir(scratch.path())
+            .env("BEND_NO_TELEMETRY", "1")
+            .output()
+            .expect("spawn native bend")
+    } else {
+        let image = resolve_docker_bend_image();
+        let mount = format!("{}:/work", scratch.path().display());
+        Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "-v",
+                &mount,
+                "-w",
+                "/work",
+                "-e",
+                "BEND_NO_TELEMETRY=1",
+                &image,
+                "run.bend",
+            ])
+            .output()
+            .expect("spawn docker bend")
+    };
+
+    assert!(
+        output.status.success(),
+        "bend {name} failed (status {:?})\nstdout:\n{}\nstderr:\n{}\nprogram:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("bend stdout utf-8");
+    let lines: Vec<String> = stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        query_exprs.len(),
+        "bend {name} line count mismatch\nstdout:\n{stdout}"
+    );
+    lines
+}
+
+fn bend_bool(b: bool) -> &'static str {
+    if b {
+        "True{}"
+    } else {
+        "False{}"
+    }
+}
+
+fn assert_traces_match(suite: &str, bend_queries: &[String], rust_lines: &[String]) {
+    let bend_lines = run_bend_queries(suite, bend_queries);
+    assert_eq!(rust_lines.len(), bend_lines.len());
+    for (i, (rust_line, bend_line)) in rust_lines.iter().zip(bend_lines.iter()).enumerate() {
+        assert_eq!(
+            rust_line, bend_line,
+            "[{suite}] mismatch at query #{i}\n  query: {}\n  rust : {rust_line}\n  bend : {bend_line}",
+            bend_queries[i]
+        );
+    }
+}
+
+// =============================================================================
+// Shared Real Chain / Consensus / Supervisor / Bridge Helpers
+// =============================================================================
+
+struct Pillar1Consensus {
+    ticker: Arc<dyn Ticker>,
+}
+
+impl Pillar1Consensus {
+    fn new(params: &ProtocolParams) -> Arc<Self> {
+        Arc::new(Self {
+            ticker: Arc::new(new_ticker(
+                unix_secs_to_system_time(0),
+                params.epoch_duration,
+            )),
+        })
+    }
+}
+
+impl PillarReader for Pillar1Consensus {
+    fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
+        Ok(HashMap::new())
+    }
+
+    fn epoch_ticker(&self) -> Arc<dyn Ticker> {
+        Arc::clone(&self.ticker)
+    }
+
+    fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
+        Ok(Some(EpochStats::default()))
+    }
+
+    fn get_pillar_delegations_by_epoch(
+        &self,
+        _: u64,
+    ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
+        Ok(HashMap::new())
+    }
+}
+
+impl ConsensusVerifier for Pillar1Consensus {
+    fn verify_momentum_producer(&self, momentum: &Momentum) -> Result<bool, ConsensusError> {
+        Ok(momentum.public_key == PILLAR1.public.as_slice())
+    }
+
+    fn verify_momentum_producer_at(
+        &self,
+        _frontier: HashHeight,
+        momentum: &Momentum,
+    ) -> Result<bool, ConsensusError> {
+        Ok(momentum.public_key == PILLAR1.public.as_slice())
+    }
+}
+
+impl EventManager for Pillar1Consensus {
+    fn register(&self, _callback: Arc<dyn EventListener>) {}
+    fn unregister(&self, _callback: &Arc<dyn EventListener>) {}
+}
+
+impl Consensus for Pillar1Consensus {
+    fn init(&self) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+    fn start(&self) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+    fn stop(&self) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+    fn get_momentum_producer(&self, _time: SystemTime) -> Result<Address, ConsensusError> {
+        Ok(PILLAR1.address)
+    }
+    fn frontier_pillar_reader(&self) -> Arc<dyn PillarReader> {
+        Arc::new(Self {
+            ticker: Arc::clone(&self.ticker),
+        })
+    }
+    fn fixed_pillar_reader(&self, _identifier: HashHeight) -> Arc<dyn PillarReader> {
+        self.frontier_pillar_reader()
+    }
+    fn fixed_pillar_reader_for_store(
+        &self,
+        _store: Option<Arc<dyn ConsensusMomentumStore>>,
+    ) -> Arc<dyn PillarReader> {
+        self.frontier_pillar_reader()
+    }
+}
+
+fn open_test_chain(
+    tag: &str,
+    target_height: u64,
+    dp_active: bool,
+) -> (ScratchDir, Arc<Chain>, Arc<ProtocolParams>) {
+    let dir = ScratchDir::new(&format!("zenon_proto_bend_{tag}")).expect("scratch dir");
+    let genesis_cfg = embedded_genesis();
+    let clock = Arc::new(MockClock::from_unix(
+        (genesis_cfg.genesis_timestamp_sec + 100_000) as i64,
+    ));
+    let params = Arc::new(
+        ProtocolParams::default()
+            .with_clock(clock)
+            .with_spork_address(genesis_cfg.spork_address),
+    );
+    let genesis = new_genesis_with_params(genesis_cfg, Arc::clone(&params));
+    let chain = Chain::with_params(
+        VersionedStore::open_mem(dir.path(), StoreConfig::default()).expect("open_mem"),
+        "mem",
+        false,
+        Some(genesis),
+        Arc::clone(&params),
+    );
+    chain.init().expect("chain init");
+    chain.start().expect("chain start");
+
+    for h in 2..=target_height {
+        let frontier = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+        let mut patch = Patch::new();
+        let mut content_headers = Vec::new();
+        let mut content_blocks = Vec::new();
+        if h == 2 {
+            // Seed fused QSR for USER1 so valid account blocks pass plasma checks cleanly.
+            let fused = FusedAmount {
+                beneficiary: USER1.address,
+                amount: I512::from_u64(1_000 * 100_000_000),
+            };
+            let mut p_kv = zenon_common::storage::MemKv::new();
+            fused.save(&mut p_kv).unwrap();
+            let p_prefix = zenon_chain::momentum::get_account_storage_prefix(PLASMA_CONTRACT);
+            for item in zenon_common::storage::KvRead::iter_prefix(&p_kv, &[]).unwrap() {
+                let (k, v) = item.unwrap();
+                let mut full_key = p_prefix.clone();
+                full_key.extend_from_slice(&k);
+                patch.put(&full_key, &v);
+            }
+            if dp_active {
+                // Activate DynamicPlasmaSpork in SPORK_CONTRACT storage with a SPORK_CONTRACT
+                // content block so ChainCache::extract_momentum_patch & SporkIndex enforce it!
+                let mut spork_kv = zenon_common::storage::MemKv::new();
+                let mut spork_acc =
+                    zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+                {
+                    let mut spork_storage = spork_acc.storage_mut();
+                    Spork {
+                        id: params.spork_ids.dynamic_plasma.spork_id,
+                        name: "dp".into(),
+                        description: "dp".into(),
+                        activated: true,
+                        enforcement_height: 2,
+                    }
+                    .save(&mut spork_storage)
+                    .unwrap();
+                }
+                let prev_spork = chain
+                    .get_frontier_account_store(SPORK_CONTRACT)
+                    .frontier()
+                    .unwrap();
+                let mut spork_blk = AccountBlock {
+                    version: 1,
+                    chain_identifier: chain.chain_identifier(),
+                    block_type: zenon_nom::BLOCK_TYPE_GENESIS_RECEIVE,
+                    address: SPORK_CONTRACT,
+                    height: prev_spork.as_ref().map_or(1, |b| b.height + 1),
+                    previous_hash: prev_spork.as_ref().map_or(Hash::ZERO, |b| b.hash),
+                    ..Default::default()
+                };
+                spork_blk.hash = spork_blk.compute_hash();
+                spork_acc
+                    .set_frontier(spork_blk.identifier(), &spork_blk.serialize().unwrap())
+                    .unwrap();
+                let mut spork_acct_prefix = Vec::with_capacity(21);
+                spork_acct_prefix.push(0x03);
+                spork_acct_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+                for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+                    let (k, v) = item.unwrap();
+                    let mut full_key = spork_acct_prefix.clone();
+                    full_key.extend_from_slice(&k);
+                    patch.put(&full_key, &v);
+                }
+                content_headers.push(spork_blk.header());
+                content_blocks.push(spork_blk);
+            }
+        }
+        let mut m = Momentum {
+            version: 1,
+            chain_identifier: chain.chain_identifier(),
+            previous_hash: frontier.hash,
+            height: h,
+            timestamp_unix: frontier.timestamp_unix + 10,
+            content: MomentumContent(content_headers),
+            changes_hash: patch.hash(),
+            ..Default::default()
+        };
+        m.hash = m.compute_hash();
+        m.signature = PILLAR1.sign(m.hash.bytes()).to_vec();
+        m.public_key = PILLAR1.public.to_vec();
+        let insert = chain.acquire_insert("bend_sync_reorg seed");
+        let tx = MomentumTransaction::new(m.clone(), patch.clone());
+        let detailed = DetailedMomentum {
+            momentum: m,
+            account_blocks: content_blocks,
+        };
+        chain.add_momentum_transaction(&insert, tx).unwrap();
+        chain
+            .update_cache(&insert, &detailed, Some(&patch))
+            .unwrap();
+    }
+    chain.drain_storage().unwrap();
+    (dir, chain, params)
+}
+
+fn make_signed_momentum(
+    chain_id: u64,
+    height: u64,
+    prev: Hash,
+    timestamp_unix: u64,
+    content: Vec<AccountHeader>,
+    changes_hash: Hash,
+) -> Momentum {
+    let mut m = Momentum {
+        version: 1,
+        chain_identifier: chain_id,
+        height,
+        previous_hash: prev,
+        timestamp_unix,
+        content: MomentumContent(content),
+        changes_hash,
+        ..Default::default()
+    };
+    m.hash = m.compute_hash();
+    m.signature = PILLAR1.sign(m.hash.bytes()).to_vec();
+    m.public_key = PILLAR1.public.to_vec();
+    m
+}
+
+fn fmt_mom_static_res(res: Result<(), VerifierError>) -> &'static str {
+    match res {
+        Ok(()) => "ok",
+        Err(VerifierError::MHashInvalid) => "err_hash",
+        Err(VerifierError::MSignatureMissing) => "err_sig_missing",
+        Err(VerifierError::MPublicKeyMissing) => "err_pk_missing",
+        Err(VerifierError::MSignatureInvalid) => "err_sig_invalid",
+        Err(other) => panic!("unexpected momentum_static error: {other:?}"),
+    }
+}
+
+fn fmt_ab_verifier_err(err: &VerifierError) -> &'static str {
+    match err {
+        VerifierError::AbHashMissing => "err_hash_missing",
+        VerifierError::AbHashInvalid => "err_hash_invalid",
+        VerifierError::AbSignatureMissing => "err_sig_missing",
+        VerifierError::AbPublicKeyMissing => "err_pk_missing",
+        VerifierError::AbSignatureInvalid => "err_sig_invalid",
+        VerifierError::AbPowInvalid => "err_pow_invalid",
+        other => panic!("unexpected account_block verifier error: {other:?}"),
+    }
+}
+
+fn fmt_ab_exec_err(err: &VmExecError) -> &'static str {
+    match err {
+        VmExecError::Verifier(v) => fmt_ab_verifier_err(v),
+        VmExecError::Exec(e) if e.is_vm_error(VmError::AbDataTrailingBytes) => "err_trailing",
+        other => panic!("unexpected supervisor apply error: {other:?}"),
+    }
+}
+
+// =============================================================================
+// S1: Stage-2 Parallel Pre-Verify Matches Serial Sentinel Precedence
+// =============================================================================
+
+#[test]
+fn bend_sync_reorg_s1_parallel_preverify_matches_serial() {
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+
+    // --- 1a. All 16 (hash_ok, sig_empty, pk_empty, sig_valid) rows via real PreverifyPool ---
+    let mut pool = PreverifyPool::spawn(2, 64, 128);
+    let mut mom_cases = Vec::new();
+    for hash_ok in [false, true] {
+        for sig_empty in [false, true] {
+            for pk_empty in [false, true] {
+                for sig_valid in [false, true] {
+                    mom_cases.push((hash_ok, sig_empty, pk_empty, sig_valid));
+                }
+            }
+        }
+    }
+
+    for (idx, &(hash_ok, sig_empty, pk_empty, sig_valid)) in mom_cases.iter().enumerate() {
+        bend_queries.push(format!(
+            "T.QMomPreverify{{{}, {}, {}, {}}}",
+            bend_bool(hash_ok),
+            bend_bool(sig_empty),
+            bend_bool(pk_empty),
+            bend_bool(sig_valid),
+        ));
+
+        let mut m = make_signed_momentum(
+            1,
+            10 + idx as u64,
+            Hash::new(&[idx as u8]),
+            1_700_000_100 + idx as u64,
+            Vec::new(),
+            Patch::new().hash(),
+        );
+        if !hash_ok {
+            m.hash = Hash::new(b"tampered-mom-hash");
+        }
+        if sig_empty {
+            m.signature.clear();
+        } else if !sig_valid {
+            // Exercise PR #350: mix flipped-byte 64B sig and wrong-length 63B sig (never panic!).
+            if idx % 2 == 0 {
+                m.signature[0] ^= 0xff;
+            } else {
+                m.signature.pop();
+            }
+        }
+        if pk_empty {
+            m.public_key.clear();
+        } else if !sig_valid && idx % 3 == 0 {
+            // PR #350 short public key -> ErrMSignatureInvalid (never panic!).
+            m.public_key.pop();
+        }
+
+        let detailed = DetailedMomentum {
+            momentum: m.clone(),
+            account_blocks: Vec::new(),
+        };
+        pool.submit("peer-1".to_string(), detailed).unwrap();
+        let out = pool.recv_ordered().expect("Stage 2 output");
+        let ser = fmt_mom_static_res(momentum_static(Some(&m)));
+        let par = fmt_mom_static_res(momentum_static_with_preverified(
+            Some(&out.preverified.detailed.momentum),
+            Some(&out.preverified),
+        ));
+        rust_lines.push(format!("mpre ser {ser} par {par}"));
+    }
+    pool.shutdown();
+
+    // --- 1b. Real AccountBlockVerifier + Supervisor serial vs preverified (incl. PR #339 pre/post DP) ---
+    let (_dir_pre, chain_pre, params_pre) = open_test_chain("s1_pre", 3, false);
+    let (_dir_post, chain_post, params_post) = open_test_chain("s1_post", 3, true);
+    let cons_pre: Arc<dyn Consensus> = Pillar1Consensus::new(&params_pre);
+    let cons_post: Arc<dyn Consensus> = Pillar1Consensus::new(&params_post);
+    let verifier_pre = new_account_block_verifier_with_params(
+        Arc::clone(&chain_pre),
+        Some(Arc::clone(&cons_pre)),
+        Arc::clone(&params_pre),
+    );
+    let verifier_post = new_account_block_verifier_with_params(
+        Arc::clone(&chain_post),
+        Some(Arc::clone(&cons_post)),
+        Arc::clone(&params_post),
+    );
+    let sup_pre = new_supervisor_with_params(
+        Some(Arc::clone(&chain_pre)),
+        Some(cons_pre),
+        Arc::clone(&params_pre),
+    );
+    let sup_post = new_supervisor_with_params(
+        Some(Arc::clone(&chain_post)),
+        Some(cons_post),
+        Arc::clone(&params_post),
+    );
+    let mut vk_cache = VerifyingKeyCache::new(64);
+
+    struct AbCase {
+        hash_zero: bool,
+        hash_ok: bool,
+        sig_empty: bool,
+        pk_empty: bool,
+        sig_valid: bool,
+        diff_ge_2_63: bool,
+        pow_ok: bool,
+        abi_trailing: bool,
+        abi_noncanon: bool,
+        dp_active: bool,
+    }
+
+    let ab_cases = vec![
+        // 1. hash_zero beats hash_ok=false & sig_valid=false!
+        AbCase {
+            hash_zero: true,
+            hash_ok: false,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: false,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 2. hash_ok=false beats sig_empty=true!
+        AbCase {
+            hash_zero: false,
+            hash_ok: false,
+            sig_empty: true,
+            pk_empty: false,
+            sig_valid: false,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 3. sig_empty=true beats sig_valid=false!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: true,
+            pk_empty: false,
+            sig_valid: false,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 4. pk_empty=true beats sig_valid=false!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: true,
+            sig_valid: false,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 5. Invalid signature -> ErrAbSignatureInvalid!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: false,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 6. difficulty >= 2^63 -> ErrAbPowInvalid!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: true,
+            diff_ge_2_63: true,
+            pow_ok: false,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 7. Invalid PoW nonce with difficulty < 2^63 -> ErrAbPowInvalid!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: true,
+            diff_ge_2_63: false,
+            pow_ok: false,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 8. PR #339 POST-DP trailing bytes -> AbDataTrailingBytes!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: true,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: true,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+        // 9. PR #339 PRE-DP trailing bytes -> AbHashInvalid!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: true,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: true,
+            abi_noncanon: false,
+            dp_active: false,
+        },
+        // 10. Clean valid block -> AbOk!
+        AbCase {
+            hash_zero: false,
+            hash_ok: true,
+            sig_empty: false,
+            pk_empty: false,
+            sig_valid: true,
+            diff_ge_2_63: false,
+            pow_ok: true,
+            abi_trailing: false,
+            abi_noncanon: false,
+            dp_active: true,
+        },
+    ];
+
+    for c in ab_cases {
+        bend_queries.push(format!(
+            "T.QAbPreverify{{{}, {}, {}, {}, {}, {}, {}, {}, {}, {}}}",
+            bend_bool(c.hash_zero),
+            bend_bool(c.hash_ok),
+            bend_bool(c.sig_empty),
+            bend_bool(c.pk_empty),
+            bend_bool(c.sig_valid),
+            bend_bool(c.diff_ge_2_63),
+            bend_bool(c.pow_ok),
+            bend_bool(c.abi_trailing),
+            bend_bool(c.abi_noncanon),
+            bend_bool(c.dp_active),
+        ));
+
+        let (chain, verifier, sup) = if c.dp_active {
+            (&chain_post, &verifier_post, &sup_post)
+        } else {
+            (&chain_pre, &verifier_pre, &sup_pre)
+        };
+        let frontier = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+
+        let (to_addr, data) = if c.abi_trailing {
+            let mut packed = ABI_PLASMA
+                .pack_method(CANCEL_FUSE_METHOD_NAME, &[AbiValue::from(Hash::new(b"id"))])
+                .unwrap();
+            packed.extend_from_slice(&[0xde, 0xad]);
+            (PLASMA_CONTRACT, packed)
+        } else {
+            (USER2.address, Vec::new())
+        };
+
+        let user1_frontier = chain
+            .get_frontier_account_store(USER1.address)
+            .frontier()
+            .unwrap()
+            .unwrap();
+
+        let mut blk = AccountBlock {
+            version: 1,
+            chain_identifier: chain.chain_identifier(),
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: USER1.address,
+            to_address: to_addr,
+            height: user1_frontier.height + 1,
+            previous_hash: user1_frontier.hash,
+            momentum_acknowledged: frontier.identifier(),
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::ZERO,
+            data,
+            fused_plasma: 100_000,
+            difficulty: if c.diff_ge_2_63 {
+                1u64 << 63
+            } else if !c.pow_ok {
+                1_000_000_000
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        if !c.diff_ge_2_63 && !c.pow_ok {
+            blk.nonce = Nonce::from([0u8; 8]);
+            if pow::check_pow_nonce(&blk) {
+                blk.nonce = Nonce::from([1, 0, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+        if c.hash_zero {
+            blk.hash = Hash::ZERO;
+        } else if !c.hash_ok {
+            blk.hash = Hash::new(b"wrong-ab-hash");
+        } else {
+            blk.hash = blk.compute_hash();
+        }
+        if !c.pk_empty {
+            blk.public_key = USER1.public.to_vec();
+        }
+        if !c.sig_empty {
+            let mut sig = USER1.sign(blk.hash.bytes()).to_vec();
+            if !c.sig_valid {
+                sig[0] ^= 0xff;
+            }
+            blk.signature = sig;
+        }
+
+        let eval_ab = |pre: Option<PreverifiedFlags>| -> &'static str {
+            if let Err(err) = verifier.account_block_with_preverified(&blk, true, pre) {
+                return fmt_ab_verifier_err(&err);
+            }
+            let mut b_copy = blk.clone();
+            match sup.apply_block_in_momentum_with_preverified(
+                &mut b_copy,
+                frontier.height + 1,
+                pre,
+            ) {
+                Ok(_) => "ok",
+                Err(err) => fmt_ab_exec_err(&err),
+            }
+        };
+
+        let flags = preverify_account_block_cached(&blk, &mut vk_cache);
+        let ser = eval_ab(None);
+        let par = eval_ab(Some(flags));
+        rust_lines.push(format!("abpre ser {ser} par {par}"));
+    }
+
+    assert_traces_match("s1_preverify", &bend_queries, &rust_lines);
+}
+
+// =============================================================================
+// S2: Stage-4b Off-Thread ChangesHash Equivalence, Ordering & Alt-Sig C3
+// =============================================================================
+
+#[test]
+fn bend_sync_reorg_s2_stage4b_changes_hash_matches_serial_and_alt_sig() {
+    #[derive(Clone, Copy)]
+    enum SpecPre {
+        None,
+        StaticInvalid,
+        VmRunPanic,
+        ImportDeferred(u64),
+    }
+    #[derive(Clone, Copy)]
+    enum SpecPost {
+        None,
+        ProducerInvalid,
+    }
+    #[derive(Clone, Copy)]
+    struct SpecItem {
+        content_len: u64,
+        pre: SpecPre,
+        ab_ch_ok: bool,
+        mom_ch_ok: bool,
+        post: SpecPost,
+    }
+
+    let batches: Vec<Vec<SpecItem>> = vec![
+        // 1. Clean 3-momentum batch -> commits all 3!
+        vec![
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 2,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 2. Lower-height (i=0) AB ChangesHash failure beats higher-height (j=1) PreStaticInvalid & unwinds!
+        vec![
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::None,
+                ab_ch_ok: false,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::StaticInvalid,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 3. Valid i=0, then i=1 AB ChangesHash failure beats j=2 PostProducerInvalid; prefix 0..1 kept & >=1 unwound!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::None,
+                ab_ch_ok: false,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::ProducerInvalid,
+            },
+        ],
+        // 4. Same-height (i=0) ChangesHash failure waits & beats PostProducerInvalid!
+        vec![SpecItem {
+            content_len: 1,
+            pre: SpecPre::None,
+            ab_ch_ok: true,
+            mom_ch_ok: false,
+            post: SpecPost::ProducerInvalid,
+        }],
+        // 5. EXPLICIT ALTERNATE-VALID-SIGNATURE ANTI-POISONING (C3):
+        //    Content.len() == 1 (re-signed AccountBlock with valid alternate Ed25519 signature so
+        //    all per-block checks pass while Momentum.ChangesHash differs) -> non-poisoning UncommittedBody!
+        vec![SpecItem {
+            content_len: 1,
+            pre: SpecPre::None,
+            ab_ch_ok: true,
+            mom_ch_ok: false,
+            post: SpecPost::None,
+        }],
+        // 6. Empty-content (Content.len() == 0) Momentum.ChangesHash mismatch -> poisoning SideChainRejected!
+        vec![SpecItem {
+            content_len: 0,
+            pre: SpecPre::None,
+            ab_ch_ok: true,
+            mom_ch_ok: false,
+            post: SpecPost::None,
+        }],
+        // 7. Mid-batch VmRunPanic at i=1 -> commits 0..1, nopenalty (no poison, no quarantine)!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::VmRunPanic,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+        // 8. Mid-batch ImportDeferred at i=1 -> commits 0..1, DeferSync without blocking Stage 4!
+        vec![
+            SpecItem {
+                content_len: 0,
+                pre: SpecPre::None,
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+            SpecItem {
+                content_len: 1,
+                pre: SpecPre::ImportDeferred(30),
+                ab_ch_ok: true,
+                mom_ch_ok: true,
+                post: SpecPost::None,
+            },
+        ],
+    ];
+
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+
+    for (b_idx, batch) in batches.iter().enumerate() {
+        let (_dir, chain, _params) = open_test_chain(&format!("s2_{b_idx}"), 3, true);
+        let clock = SteppedClock::new();
+        let base_instant = clock.now();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+
+        let base_frontier = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+        let base_id = base_frontier.identifier();
+
+        let mut bend_items = Vec::new();
+        let mut tracker = Stage4bBatchTracker::new(2);
+        let insert = chain.acquire_insert("bend_sync_reorg s2");
+
+        let mut prev_hash = base_frontier.hash;
+        let mut prev_ts = base_frontier.timestamp_unix;
+        let mut staged_count = 0usize;
+        let mut items_for_reconcile: Vec<(String, DetailedMomentum, Stage4ItemOutcome)> =
+            Vec::new();
+        let mut serial_inputs: Vec<(DetailedMomentum, Patch, Patch, Hash, Hash, SpecItem)> =
+            Vec::new();
+        let mut stop_staging = false;
+
+        for (i, item) in batch.iter().enumerate() {
+            let h = base_frontier.height + 1 + i as u64;
+            let pre_b = match item.pre {
+                SpecPre::None => "M.PreNone{}".to_string(),
+                SpecPre::StaticInvalid => "M.PreStaticInvalid{}".to_string(),
+                SpecPre::VmRunPanic => "M.PreVmRunPanic{}".to_string(),
+                SpecPre::ImportDeferred(u) => format!("M.PreImportDeferred{{{u}n}}"),
+            };
+            let post_b = match item.post {
+                SpecPost::None => "M.PostNone{}".to_string(),
+                SpecPost::ProducerInvalid => "M.PostProducerInvalid{}".to_string(),
+            };
+            bend_items.push(format!(
+                "M.BatchItem{{{}n, {}n, {}n, {}, {}, {}, {}}}",
+                h,
+                100 + i,
+                item.content_len,
+                pre_b,
+                bend_bool(item.ab_ch_ok),
+                bend_bool(item.mom_ch_ok),
+                post_b,
+            ));
+
+            // Construct real AccountBlocks (including a genuinely valid Ed25519 signature!) so
+            // content_len > 0 exercises the real alternate-valid-signature path AND writes real
+            // account-store entries into `mom_patch` so `Chain::add_momentum_transaction` prefetches them!
+            let mut blocks = Vec::new();
+            let mut headers = Vec::new();
+            let mut mom_patch = Patch::new();
+            mom_patch.put(&[0x99, i as u8], &[1, 2, 3]);
+            let base_acct_h = chain
+                .get_frontier_account_store(USER1.address)
+                .frontier()
+                .unwrap()
+                .map_or(0, |b| b.height);
+            let mut cur_acct_prev = chain
+                .get_frontier_account_store(USER1.address)
+                .frontier()
+                .unwrap()
+                .map_or(Hash::ZERO, |b| b.hash);
+            for bi in 0..item.content_len {
+                let mut ab = AccountBlock {
+                    version: 1,
+                    chain_identifier: chain.chain_identifier(),
+                    block_type: BLOCK_TYPE_USER_SEND,
+                    address: USER1.address,
+                    to_address: USER2.address,
+                    height: base_acct_h + 1 + bi,
+                    previous_hash: cur_acct_prev,
+                    token_standard: ZNN_TOKEN_STANDARD,
+                    amount: WireInt::from_u64(1),
+                    ..Default::default()
+                };
+                ab.hash = ab.compute_hash();
+                ab.signature = USER1.sign(ab.hash.bytes()).to_vec();
+                ab.public_key = USER1.public.to_vec();
+                cur_acct_prev = ab.hash;
+                let mut acct_kv = zenon_common::storage::MemKv::new();
+                let mut acct_store =
+                    zenon_chain::account::AccountStore::new(ab.address, &mut acct_kv);
+                acct_store
+                    .set_frontier(ab.identifier(), &ab.serialize().unwrap())
+                    .unwrap();
+                let mut acct_prefix = Vec::with_capacity(21);
+                acct_prefix.push(0x03);
+                acct_prefix.extend_from_slice(ab.address.bytes());
+                for kv_item in zenon_common::storage::KvRead::iter_prefix(&acct_kv, &[]).unwrap() {
+                    let (k, v) = kv_item.unwrap();
+                    let mut full_k = acct_prefix.clone();
+                    full_k.extend_from_slice(&k);
+                    mom_patch.put(&full_k, &v);
+                }
+                headers.push(ab.header());
+                blocks.push(ab);
+            }
+            let expected_mom_ch = if item.mom_ch_ok {
+                mom_patch.hash()
+            } else {
+                Hash::new(b"alt-sig-mismatched-mom-changes-hash")
+            };
+            let m = make_signed_momentum(
+                chain.chain_identifier(),
+                h,
+                prev_hash,
+                prev_ts + 10,
+                headers,
+                expected_mom_ch,
+            );
+            let detailed = DetailedMomentum {
+                momentum: m.clone(),
+                account_blocks: blocks,
+            };
+            let ab_patch = Patch::new();
+            let expected_ab_ch = if item.ab_ch_ok {
+                ab_patch.hash()
+            } else {
+                Hash::new(b"tampered-ab-changes-hash")
+            };
+            serial_inputs.push((
+                detailed.clone(),
+                ab_patch.clone(),
+                mom_patch.clone(),
+                expected_ab_ch,
+                expected_mom_ch,
+                *item,
+            ));
+
+            if stop_staging {
+                prev_hash = m.hash;
+                prev_ts = m.timestamp_unix;
+                continue;
+            }
+
+            let outcome = match item.pre {
+                SpecPre::StaticInvalid => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::side_chain_rejected(
+                        m.identifier(),
+                        ProtocolError::from(VerifierError::MSignatureInvalid),
+                    ))
+                }
+                SpecPre::VmRunPanic => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::from(VmError::VmRunPanic))
+                }
+                SpecPre::ImportDeferred(u) => {
+                    stop_staging = true;
+                    Stage4ItemOutcome::PreChangesHashErr(ProtocolError::import_deferred(
+                        base_instant + Duration::from_secs(u),
+                        None,
+                    ))
+                }
+                SpecPre::None => {
+                    chain
+                        .add_momentum_transaction(
+                            &insert,
+                            MomentumTransaction::new(m.clone(), mom_patch.clone()),
+                        )
+                        .unwrap();
+                    chain
+                        .update_cache(&insert, &detailed, Some(&mom_patch))
+                        .unwrap();
+                    staged_count += 1;
+
+                    tracker
+                        .submit_hash_check(ChangesHashTask {
+                            batch_index: i,
+                            momentum_id: m.identifier(),
+                            kind: ChangesHashKind::AccountBlock { block_index: 0 },
+                            expected_hash: expected_ab_ch,
+                            patch: ab_patch,
+                        })
+                        .unwrap();
+                    tracker
+                        .submit_hash_check(ChangesHashTask {
+                            batch_index: i,
+                            momentum_id: m.identifier(),
+                            kind: ChangesHashKind::Momentum {
+                                has_content: !m.content.0.is_empty(),
+                            },
+                            expected_hash: expected_mom_ch,
+                            patch: mom_patch,
+                        })
+                        .unwrap();
+
+                    match item.post {
+                        SpecPost::None => Stage4ItemOutcome::Staged,
+                        SpecPost::ProducerInvalid => {
+                            stop_staging = true;
+                            Stage4ItemOutcome::PostChangesHashErr(
+                                ProtocolError::side_chain_rejected(
+                                    m.identifier(),
+                                    ProtocolError::from(VerifierError::MProducerInvalid),
+                                ),
+                            )
+                        }
+                    }
+                }
+            };
+
+            prev_hash = m.hash;
+            prev_ts = m.timestamp_unix;
+            items_for_reconcile.push(("peer-a".to_string(), detailed, outcome));
+        }
+
+        let out = tracker
+            .reconcile_and_commit(
+                &chain,
+                &insert,
+                &rejected,
+                base_id,
+                &items_for_reconcile,
+                staged_count,
+                true,
+            )
+            .unwrap();
+        drop(insert);
+        tracker.shutdown();
+
+        // Independent real serial reference execution on a fresh concrete `Chain`:
+        // verifies pre -> synchronous AB ChangesHash -> synchronous Momentum ChangesHash ->
+        // post -> commit in strict height order without speculative staging or Stage-4b offload.
+        let (_ser_dir, ser_chain, _ser_params) =
+            open_test_chain(&format!("s2_ser_{b_idx}"), 3, true);
+        let ser_rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let ser_insert = ser_chain.acquire_insert("bend_sync_reorg s2 serial ref");
+        let mut ser_committed = 0usize;
+        let mut ser_failed: Option<(usize, String)> = None;
+        for (i, (detailed, ab_patch, mom_patch, exp_ab_ch, exp_mom_ch, spec)) in
+            serial_inputs.iter().enumerate()
+        {
+            match spec.pre {
+                SpecPre::StaticInvalid => {
+                    let key = candidate_key(detailed).unwrap();
+                    ser_rejected.add(key);
+                    ser_failed = Some((i, "poison".to_string()));
+                    break;
+                }
+                SpecPre::VmRunPanic => {
+                    ser_failed = Some((i, "nopenalty".to_string()));
+                    break;
+                }
+                SpecPre::ImportDeferred(u) => {
+                    ser_failed = Some((i, format!("defer:{u}")));
+                    break;
+                }
+                SpecPre::None => {}
+            }
+            if ab_patch.hash() != *exp_ab_ch {
+                ser_failed = Some((i, "uncommitted".to_string()));
+                break;
+            }
+            if mom_patch.hash() != *exp_mom_ch {
+                let raw =
+                    validation_failure(ProtocolError::from(VerifierError::MChangesHashInvalid));
+                if is_uncommitted_body_error(detailed, &raw) {
+                    ser_failed = Some((i, "uncommitted".to_string()));
+                } else {
+                    let key = candidate_key(detailed).unwrap();
+                    ser_rejected.add(key);
+                    ser_failed = Some((i, "poison".to_string()));
+                }
+                break;
+            }
+            if matches!(spec.post, SpecPost::ProducerInvalid) {
+                let key = candidate_key(detailed).unwrap();
+                ser_rejected.add(key);
+                ser_failed = Some((i, "poison".to_string()));
+                break;
+            }
+            ser_chain
+                .add_momentum_transaction(
+                    &ser_insert,
+                    MomentumTransaction::new(detailed.momentum.clone(), mom_patch.clone()),
+                )
+                .unwrap();
+            ser_chain
+                .update_cache(&ser_insert, detailed, Some(mom_patch))
+                .unwrap();
+            ser_committed += 1;
+        }
+        drop(ser_insert);
+        let ser_final_h = ser_chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap()
+            .height;
+        let ser_indexes_len = (ser_final_h - base_frontier.height) as usize;
+        assert_eq!(ser_indexes_len, ser_committed);
+        let ser_str = match ser_failed {
+            None => format!("{ser_committed}:{ser_indexes_len}:False:0:ok"),
+            Some((fi, disp)) => format!("{ser_committed}:{ser_indexes_len}:True:{fi}:{disp}"),
+        };
+
+        let final_h = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap()
+            .height;
+        let indexes_len = (final_h - base_frontier.height) as usize;
+        assert_eq!(indexes_len, out.committed_prefix);
+        assert_eq!(
+            final_h, ser_final_h,
+            "Stage-4b final height must match independent serial Chain run on batch #{b_idx}"
+        );
+
+        let disp_str = match &out.error {
+            None => {
+                assert!(out.control.is_none());
+                "ok".to_string()
+            }
+            Some(err) => {
+                let fail_idx = out.failed_index.unwrap();
+                let key = candidate_key(&items_for_reconcile[fail_idx].1).unwrap();
+                if let Some(until) = err.import_deferred_until() {
+                    assert!(!rejected.has(key));
+                    assert!(!ser_rejected.has(key));
+                    assert!(matches!(
+                        out.control,
+                        Some(PipelineControl::DeferSync { .. })
+                    ));
+                    let secs = until.duration_since(base_instant).as_secs();
+                    format!("defer:{secs}")
+                } else if err.is_vm_run_panic() {
+                    assert!(!rejected.has(key));
+                    assert!(!ser_rejected.has(key));
+                    assert!(out.control.is_none());
+                    "nopenalty".to_string()
+                } else if err.is_uncommitted_body() {
+                    assert!(!err.poisons_candidate_hash());
+                    assert!(err.quarantines_peer());
+                    assert!(
+                        !rejected.has(key),
+                        "UncommittedBody MUST NOT poison rejected_candidates!"
+                    );
+                    assert!(!ser_rejected.has(key));
+                    assert!(matches!(
+                        out.control,
+                        Some(PipelineControl::QuarantinePeer {
+                            poisons_candidate_hash: false,
+                            ..
+                        })
+                    ));
+                    "uncommitted".to_string()
+                } else {
+                    assert!(err.poisons_candidate_hash());
+                    assert!(err.quarantines_peer());
+                    assert!(
+                        rejected.has(key),
+                        "Poisoning failure MUST record candidate in rejected_candidates!"
+                    );
+                    assert!(ser_rejected.has(key));
+                    assert!(matches!(
+                        out.control,
+                        Some(PipelineControl::QuarantinePeer {
+                            poisons_candidate_hash: true,
+                            ..
+                        })
+                    ));
+                    "poison".to_string()
+                }
+            }
+        };
+
+        let failed_flag = if out.failed_index.is_some() {
+            "True"
+        } else {
+            "False"
+        };
+        let fi_num = out.failed_index.unwrap_or(0);
+        let par_str = format!(
+            "{}:{}:{}:{}:{}",
+            out.committed_prefix, indexes_len, failed_flag, fi_num, disp_str
+        );
+
+        bend_queries.push(format!("T.QStage4b{{[{}]}}", bend_items.join(", ")));
+        rust_lines.push(format!("s4b ser {ser_str} par {par_str}"));
+    }
+
+    assert_traces_match("s2_stage4b", &bend_queries, &rust_lines);
+}
+
+// =============================================================================
+// S3: UncommittedBody Anti-Poisoning, VmRunPanic Non-Quarantine & TTL Expiry
+// =============================================================================
+
+#[test]
+fn bend_sync_reorg_s3_uncommitted_body_vm_run_panic_and_ttl_sets() {
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+
+    let empty_mom = make_signed_momentum(1, 10, Hash::ZERO, 1_700_000_010, Vec::new(), Hash::ZERO);
+    let detailed_empty = DetailedMomentum {
+        momentum: empty_mom.clone(),
+        account_blocks: Vec::new(),
+    };
+    let mut nonempty_mom = empty_mom;
+    nonempty_mom.content = MomentumContent(vec![AccountHeader {
+        address: USER1.address,
+        hash_height: HashHeight::new(Hash::new(b"blk1"), 1),
+    }]);
+    let detailed_nonempty = DetailedMomentum {
+        momentum: nonempty_mom,
+        account_blocks: Vec::new(),
+    };
+
+    let ttl_secs = 3600u64;
+    let clock_base_cases: Vec<(&str, &DetailedMomentum, ProtocolError, u64)> = vec![
+        // 1. Committed consensus failure (empty MChangesHashInvalid) -> active at ttl-1, expired at ttl!
+        (
+            "M.FailCommittedConsensus{}",
+            &detailed_empty,
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            3599,
+        ),
+        (
+            "M.FailCommittedConsensus{}",
+            &detailed_empty,
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            3600,
+        ),
+        // 2. UncommittedBody (non-empty MChangesHashInvalid: alt-sig!) -> quarantines peer, NEVER poisons!
+        (
+            "M.FailUncommittedBody{}",
+            &detailed_nonempty,
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            3599,
+        ),
+        (
+            "M.FailUncommittedBody{}",
+            &detailed_nonempty,
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+            3600,
+        ),
+        // 3. UncommittedBody (AccountBlock signature invalid, unhashed field!) -> quarantines, NEVER poisons!
+        (
+            "M.FailUncommittedBody{}",
+            &detailed_nonempty,
+            ProtocolError::from(VerifierError::AbSignatureInvalid),
+            100,
+        ),
+        // 4. VmRunPanic -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailVmRunPanic{}",
+            &detailed_empty,
+            ProtocolError::from(VmError::VmRunPanic),
+            100,
+        ),
+        // 5. Internal / store error -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailInternalOrStore{}",
+            &detailed_empty,
+            ProtocolError::from(VerifierError::Internal("disk io".into())),
+            100,
+        ),
+        // 6. Clock-dependent (MTimestampInTheFuture) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailClockDependent{}",
+            &detailed_empty,
+            ProtocolError::from(VerifierError::MTimestampInTheFuture),
+            100,
+        ),
+        // 7. Context verdict (MPreviousMissing) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailContextVerdict{}",
+            &detailed_empty,
+            ProtocolError::from(VerifierError::MPreviousMissing),
+            100,
+        ),
+        // 8. Batch shape verdict (BatchMisplaced) -> NEVER poisons, NEVER quarantines!
+        (
+            "M.FailBatchShape{}",
+            &detailed_empty,
+            ProtocolError::batch_misplaced(ProtocolError::msg("too deep")),
+            100,
+        ),
+    ];
+
+    for (bend_kind, detailed, raw_err, probe_offset) in clock_base_cases {
+        bend_queries.push(format!(
+            "T.QGuard{{{}, 42n, 7n, 100n, {}n, {}n}}",
+            bend_kind,
+            ttl_secs,
+            100 + probe_offset,
+        ));
+
+        let clock = SteppedClock::new();
+        let rejected = RejectedCandidates::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
+        let quarantine = PeerQuarantine::new(Duration::from_secs(ttl_secs), 64, clock.now_fn());
+
+        let tagged = validation_failure(raw_err);
+        let final_err = if tagged.is_validation_tagged() {
+            if !rememberable(&tagged) {
+                tagged
+            } else if is_uncommitted_body_error(detailed, &tagged) {
+                ProtocolError::uncommitted_body(detailed.momentum.identifier(), tagged)
+            } else {
+                ProtocolError::side_chain_rejected(detailed.momentum.identifier(), tagged)
+            }
+        } else {
+            tagged
+        };
+
+        let key = candidate_key(detailed).unwrap();
+        let poisons = final_err.poisons_candidate_hash();
+        let quarantines = final_err.quarantines_peer();
+        if poisons {
+            rejected.add(key);
+        }
+        if quarantines {
+            quarantine.add("peer-7");
+        }
+        let rej_now = rejected.has(key);
+        let quar_now = quarantine.active("peer-7");
+
+        clock.advance(Duration::from_secs(probe_offset));
+        let rej_probe = rejected.has(key);
+        let quar_probe = quarantine.active("peer-7");
+
+        let b = |v: bool| if v { "True" } else { "False" };
+        rust_lines.push(format!(
+            "guard pois {} quar {} rej_now {} quar_now {} rej_probe {} quar_probe {}",
+            b(poisons),
+            b(quarantines),
+            b(rej_now),
+            b(quar_now),
+            b(rej_probe),
+            b(quar_probe),
+        ));
+    }
+
+    assert_traces_match("s3_guard", &bend_queries, &rust_lines);
+}
+
+// =============================================================================
+// S4: Strict > 30-Block Reorg Cap, Restore vs Prefix Keep & ImportDeferred
+// =============================================================================
+
+#[test]
+fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+
+    let make_bridge = |tag: &str, frontier_h: u64| {
+        let (dir, chain, params) = open_test_chain(tag, frontier_h, false);
+        let consensus = Pillar1Consensus::new(&params);
+        let consensus_dyn: Arc<dyn Consensus> = consensus.clone();
+        let consensus_ver: Arc<dyn ConsensusVerifier> = consensus;
+        let supervisor = new_supervisor_with_params(
+            Some(Arc::clone(&chain)),
+            Some(Arc::clone(&consensus_dyn)),
+            Arc::clone(&params),
+        );
+        let verifier = new_verifier_with_params(
+            Arc::clone(&chain),
+            Some(consensus_dyn),
+            Arc::new({
+                let p = Arc::clone(&params);
+                move |c, b| {
+                    canonical_base_plasma_with_params(c.expect("chain present"), b, Arc::clone(&p))
+                        .map_err(|e| VerifierError::Other(e.to_string()))
+                }
+            }),
+            Arc::clone(&params),
+        );
+        let clock = SteppedClock::new();
+        let fatal: FatalHandler =
+            Arc::new(|code, msg| panic!("unexpected fatal handler ({code}): {msg}"));
+        let bridge = new_chain_bridge_with_clock(
+            Arc::clone(&chain),
+            consensus_ver,
+            Arc::new(verifier),
+            Arc::new(supervisor),
+            fatal,
+            clock.now_fn(),
+        );
+        (dir, chain, bridge)
+    };
+
+    let build_side_chain = |chain: &Chain,
+                            target_h: u64,
+                            prev_override: Option<Hash>,
+                            len: usize,
+                            fail_at: Option<usize>|
+     -> Vec<DetailedMomentum> {
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let (mut prev_hash, mut prev_ts) = if let Some(h) = prev_override {
+            (h, 1_700_000_000)
+        } else {
+            let target = store.get_momentum_by_height(target_h).unwrap().unwrap();
+            (target.hash, target.timestamp_unix)
+        };
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let h = target_h + 1 + i as u64;
+            let ts = prev_ts + 11;
+            let ch = if fail_at == Some(i) {
+                Hash::new(b"bad-sidechain-changes-hash")
+            } else {
+                Patch::new().hash()
+            };
+            let m =
+                make_signed_momentum(chain.chain_identifier(), h, prev_hash, ts, Vec::new(), ch);
+            prev_hash = m.hash;
+            prev_ts = ts;
+            out.push(DetailedMomentum {
+                momentum: m,
+                account_blocks: Vec::new(),
+            });
+        }
+        out
+    };
+
+    struct ReorgCase {
+        tag: &'static str,
+        target_exists: bool,
+        target_hash_eq: bool,
+        frontier_h: u64,
+        target_h: u64,
+        side_len: usize,
+        fail_at: Option<usize>,
+    }
+
+    let reorg_cases = vec![
+        // 1. Exact depth == 30 (frontier=35, target=5), fails after 31 committed > 30 -> KEPT prefix at 36!
+        ReorgCase {
+            tag: "d30_ok",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 35,
+            target_h: 5,
+            side_len: 32,
+            fail_at: Some(31),
+        },
+        // 2. Depth == 31 (frontier=36, target=5) -> BatchMisplaced (strict > 30)!
+        ReorgCase {
+            tag: "d31_too_deep",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 36,
+            target_h: 5,
+            side_len: 32,
+            fail_at: None,
+        },
+        // 3. Equal-length side-chain (frontier=10, target=5, tail=10) -> BatchInconclusive!
+        ReorgCase {
+            tag: "eq_len",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 10,
+            target_h: 5,
+            side_len: 5,
+            fail_at: None,
+        },
+        // 4. Shorter side-chain (frontier=10, target=5, tail=8) -> BatchInconclusive!
+        ReorgCase {
+            tag: "shorter",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 10,
+            target_h: 5,
+            side_len: 3,
+            fail_at: None,
+        },
+        // 5. Missing target (head.height == 1 -> parent height 0 does not exist in store) -> BatchMisplaced!
+        ReorgCase {
+            tag: "missing_target",
+            target_exists: false,
+            target_hash_eq: false,
+            frontier_h: 10,
+            target_h: 0,
+            side_len: 2,
+            fail_at: None,
+        },
+        // 6. Mismatched target hash -> BatchMisplaced!
+        ReorgCase {
+            tag: "bad_target_hash",
+            target_exists: true,
+            target_hash_eq: false,
+            frontier_h: 10,
+            target_h: 5,
+            side_len: 6,
+            fail_at: None,
+        },
+        // 7. Depth == 5 (frontier=10, target=5), fails at index 5 (committed == 5 == removed_len) -> RESTORES to 10!
+        ReorgCase {
+            tag: "fail_restore_eq",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 10,
+            target_h: 5,
+            side_len: 7,
+            fail_at: Some(5),
+        },
+        // 8. Depth == 5 (frontier=10, target=5), fails at index 6 (committed == 6 > 5 removed_len) -> KEEPS prefix at 11!
+        ReorgCase {
+            tag: "fail_keep_gt",
+            target_exists: true,
+            target_hash_eq: true,
+            frontier_h: 10,
+            target_h: 5,
+            side_len: 7,
+            fail_at: Some(6),
+        },
+    ];
+
+    for c in reorg_cases {
+        let tail_h = c.target_h + c.side_len as u64;
+        let committed_probe = c.fail_at.unwrap_or(0) as u64;
+        bend_queries.push(format!(
+            "T.QReorg{{{}, {}, {}n, {}n, {}n, {}n}}",
+            bend_bool(c.target_exists),
+            bend_bool(c.target_hash_eq),
+            c.frontier_h,
+            c.target_h,
+            tail_h,
+            committed_probe,
+        ));
+
+        let (_dir, chain, bridge) = make_bridge(c.tag, c.frontier_h);
+        let prev_override = if !c.target_exists || !c.target_hash_eq {
+            Some(Hash::new(b"non-matching-prev-hash"))
+        } else {
+            None
+        };
+        let side: Vec<Arc<DetailedMomentum>> =
+            build_side_chain(&chain, c.target_h, prev_override, c.side_len, c.fail_at)
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+        let res = bridge.insert_chain(&side);
+        let final_h = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap()
+            .height;
+
+        let depth = c.frontier_h.saturating_sub(c.target_h);
+        let (chk_str, fail_str) = match res.1 {
+            Some(ref err) if err.is_batch_misplaced() => {
+                assert_eq!(final_h, c.frontier_h);
+                (
+                    "misplaced".to_string(),
+                    format!("restored:{}", c.frontier_h),
+                )
+            }
+            Some(ref err) if err.is_batch_inconclusive() => {
+                assert_eq!(final_h, c.frontier_h);
+                (
+                    "inconclusive".to_string(),
+                    format!("restored:{}", c.frontier_h),
+                )
+            }
+            Some(_) => {
+                let kept_or_restored = if final_h > c.frontier_h {
+                    format!("kept:{final_h}")
+                } else {
+                    assert_eq!(final_h, c.frontier_h);
+                    format!("restored:{final_h}")
+                };
+                (format!("ok:{depth}"), kept_or_restored)
+            }
+            None => {
+                assert_eq!(final_h, tail_h);
+                (format!("ok:{depth}"), format!("kept:{final_h}"))
+            }
+        };
+        rust_lines.push(format!("reorg chk {chk_str} fail {fail_str}"));
+    }
+
+    // --- 4b. Non-blocking ImportDeferred via REAL Stage4bBatchTracker + DeferSyncSchedule ---
+    for (prefix_len, until_secs) in [(0u64, 30u64), (3u64, 45u64)] {
+        let base_h = 10u64;
+        bend_queries.push(format!(
+            "T.QDefer{{{}n, {}n, 7n, {}n}}",
+            base_h, prefix_len, until_secs
+        ));
+
+        let (_dir, chain, _params) =
+            open_test_chain(&format!("s4_defer_{prefix_len}"), base_h, true);
+        let clock = SteppedClock::new();
+        let t0 = clock.now();
+        let rejected = RejectedCandidates::new(Duration::from_secs(3600), 64, clock.now_fn());
+        let mut tracker = Stage4bBatchTracker::new(2);
+        let insert = chain.acquire_insert("bend_sync_reorg defer");
+
+        let base_m = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+        let mut prev_hash = base_m.hash;
+        let mut prev_ts = base_m.timestamp_unix;
+        let mut items = Vec::new();
+        for i in 0..prefix_len {
+            let h = base_h + 1 + i;
+            let patch = Patch::new();
+            let m = make_signed_momentum(
+                chain.chain_identifier(),
+                h,
+                prev_hash,
+                prev_ts + 10,
+                Vec::new(),
+                patch.hash(),
+            );
+            let detailed = DetailedMomentum {
+                momentum: m.clone(),
+                account_blocks: Vec::new(),
+            };
+            chain
+                .add_momentum_transaction(
+                    &insert,
+                    MomentumTransaction::new(m.clone(), patch.clone()),
+                )
+                .unwrap();
+            chain
+                .update_cache(&insert, &detailed, Some(&patch))
+                .unwrap();
+            prev_hash = m.hash;
+            prev_ts = m.timestamp_unix;
+            items.push(("peer-7".to_string(), detailed, Stage4ItemOutcome::Staged));
+        }
+        let def_h = base_h + 1 + prefix_len;
+        let def_m = make_signed_momentum(
+            chain.chain_identifier(),
+            def_h,
+            prev_hash,
+            prev_ts + 10,
+            Vec::new(),
+            Patch::new().hash(),
+        );
+        let def_detailed = DetailedMomentum {
+            momentum: def_m,
+            account_blocks: Vec::new(),
+        };
+        items.push((
+            "peer-7".to_string(),
+            def_detailed.clone(),
+            Stage4ItemOutcome::PreChangesHashErr(ProtocolError::import_deferred(
+                t0 + Duration::from_secs(until_secs),
+                None,
+            )),
+        ));
+
+        let out = tracker
+            .reconcile_and_commit(
+                &chain,
+                &insert,
+                &rejected,
+                base_m.identifier(),
+                &items,
+                prefix_len as usize,
+                true,
+            )
+            .unwrap();
+        drop(insert);
+        tracker.shutdown();
+
+        let nf = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap()
+            .height;
+        let err = out.error.as_ref().unwrap();
+        let pois = err.poisons_candidate_hash();
+        let quar = err.quarantines_peer();
+        let key = candidate_key(&def_detailed).unwrap();
+        assert!(!rejected.has(key));
+
+        let sched = DeferSyncSchedule::new(clock.now_fn());
+        let (peer_num, resume_secs, from_h) = match out.control {
+            Some(PipelineControl::DeferSync {
+                peer,
+                resume_at,
+                from_height,
+            }) => {
+                assert_eq!(peer, "peer-7");
+                sched.defer(peer, resume_at, from_height);
+                assert!(sched.is_deferred("peer-7"));
+                clock.advance(Duration::from_secs(until_secs));
+                assert!(!sched.is_deferred("peer-7"));
+                (7u64, resume_at.duration_since(t0).as_secs(), from_height)
+            }
+            other => panic!("expected DeferSync control, got {other:?}"),
+        };
+        let b = |v: bool| if v { "True" } else { "False" };
+        rust_lines.push(format!(
+            "defer nf {nf} blk False pois {} quar {} peer {peer_num} at {resume_secs} from {from_h}",
+            b(pois),
+            b(quar),
+        ));
+    }
+
+    assert_traces_match("s4_reorg_defer", &bend_queries, &rust_lines);
+}
+
+// =============================================================================
+// S5: Inbound Per-Peer Dual Token Bucket (8x DB-Miss Cost Penalty)
+// =============================================================================
+
+#[test]
+fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
+    assert_eq!(REQUEST_LOOKUP_RATE, 8192.0);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32768.0);
+    assert_eq!(REQUEST_MISS_COST, 8.0);
+
+    let cases: Vec<(u64, u64, u64, u64, bool)> = vec![
+        // (initial_tokens, elapsed_secs, rate, cap, is_miss)
+        (0, 1, 8192, 32768, false),
+        (0, 1, 8192, 32768, true),
+        (0, 10, 8192, 32768, true), // burst clamp to 32768!
+        (7, 0, 8192, 32768, false), // hit immediate (7 -> 6)
+        (7, 0, 8192, 32768, true),  // miss paces into negative debt (7 -> -1, debt 1)!
+        (0, 0, 8192, 32768, true),  // empty bucket paces into negative debt (0 -> -8, debt 8)!
+        (8, 0, 8192, 32768, true),  // exact immediate miss boundary (8 -> 0)
+        (4, 0, 8192, 4, true),      // cost (8) > burst (4) -> refused, balance unchanged (4)
+        (7, 0, 0, 32768, true),     // deficit with rate == 0 -> refused, balance unchanged (7)
+        (100, 1, 8192, 32768, true),
+    ];
+
+    let mut bend_queries = Vec::new();
+    let mut rust_lines = Vec::new();
+
+    for (init_tokens, elapsed, rate, cap, is_miss) in cases {
+        bend_queries.push(format!(
+            "T.QBudget{{{}n, {}n, {}n, {}n, {}}}",
+            init_tokens,
+            elapsed,
+            rate,
+            cap,
+            bend_bool(is_miss),
+        ));
+
+        let clock = SteppedClock::new();
+        let mut bucket = TokenBucket::new(rate as f64, cap as f64, Some(clock.now_fn()));
+        let drain = cap - init_tokens;
+        if drain > 0 {
+            assert_eq!(bucket.reserve(drain as f64), Some(Duration::ZERO));
+        }
+        if elapsed > 0 {
+            clock.advance(Duration::from_secs(elapsed));
+            assert_eq!(bucket.reserve(0.0), Some(Duration::ZERO));
+        }
+        let refilled = bucket.tokens().round() as u64;
+        let cost = if is_miss {
+            REQUEST_MISS_COST as u64
+        } else {
+            1u64
+        };
+        let reserved = bucket.reserve(cost as f64);
+        // Observe the ACTUAL post-reserve signed balance from `TokenBucket::tokens()`!
+        let post_balance = bucket.tokens().round() as i64;
+        let out_str = match reserved {
+            None => {
+                assert_eq!(
+                    post_balance, refilled as i64,
+                    "refused reserve must leave token balance unchanged"
+                );
+                format!("refused:{post_balance}")
+            }
+            Some(wait) if wait.is_zero() => {
+                assert!(
+                    post_balance >= 0,
+                    "immediate reserve must leave non-negative balance"
+                );
+                format!("imm:{post_balance}")
+            }
+            Some(wait) => {
+                assert!(
+                    post_balance < 0,
+                    "paced reserve must deduct into negative debt, got {post_balance}"
+                );
+                let debt = (-post_balance) as u64;
+                let expected_nanos = (debt as f64 / rate as f64 * 1e9) as u64;
+                assert_eq!(wait, Duration::from_nanos(expected_nanos));
+                format!("paced:{debt}")
+            }
+        };
+        rust_lines.push(format!(
+            "budget refilled {refilled} cost {cost} out {out_str}"
+        ));
+    }
+
+    assert_traces_match("s5_budget", &bend_queries, &rust_lines);
+}

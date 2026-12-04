@@ -2,27 +2,20 @@
 //! dispatcher, peer admission/quarantine, and broadcast fan-out
 //! (`protocol/handler.go`).
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use zenon_common::rlp::RlpError;
 use zenon_common::types::Hash;
 use zenon_nom::{encode_detailed_momentum, DetailedMomentum};
 
 use crate::downloader::MAX_BLOCK_FETCH;
-use crate::error::{Error, Sentinel};
+use crate::error::ProtocolError;
 use crate::protocol::{ErrCode, MAX_BLOCKS_REQUEST, SOFT_RESPONSE_LIMIT};
 use crate::request_budget::{err_resp, RequestBudget};
 
-/// Returned to a protocol task that connects after `Stop` has quit the syncer
-/// (`errShuttingDown`).
-pub static ERR_SHUTTING_DOWN: Sentinel = Sentinel::new("protocol manager shutting down");
-
 /// Lazy streaming RLP reader over an outer RLP list of 32-byte [`Hash`] items.
-///
-/// `alloy-rlp` has no streaming `rlp.Stream` type, so this parses the outer RLP
-/// list header by hand and decodes one hash per call to [`Self::next_hash`],
-/// stopping lazily at `MAX_BLOCKS_REQUEST`, `SOFT_RESPONSE_LIMIT`, or
-/// `MAX_BLOCK_FETCH` without reading or decoding the rest of the payload.
 #[derive(Debug)]
 pub struct RlpListStream<'a> {
     buf: &'a [u8],
@@ -31,45 +24,43 @@ pub struct RlpListStream<'a> {
 
 impl<'a> RlpListStream<'a> {
     /// Opens an RLP list from `payload`, enforcing `input_limit` (when non-zero)
-    /// just like `go-ethereum/rlp.NewStream(r, uint64(msg.Size))` followed by
-    /// `Stream.List()`.
-    pub fn open(payload: &'a [u8], input_limit: usize) -> Result<Self, alloy_rlp::Error> {
+    /// just like `go-ethereum/rlp.NewStream(r, uint64(msg.Size))` followed by `Stream.List()`.
+    pub fn open(payload: &'a [u8], input_limit: usize) -> Result<Self, RlpError> {
         let data = if input_limit > 0 {
             &payload[..payload.len().min(input_limit)]
         } else {
             payload
         };
         if data.is_empty() {
-            return Err(alloy_rlp::Error::InputTooShort);
+            return Err(RlpError::UnexpectedEof);
         }
         let b0 = data[0];
         if b0 < 0xc0 {
-            return Err(alloy_rlp::Error::UnexpectedString);
+            return Err(RlpError::ExpectedList);
         }
         let (header_len, list_len_u64) = if b0 <= 0xf7 {
             (1usize, (b0 - 0xc0) as u64)
         } else {
             let len_of_len = (b0 - 0xf7) as usize;
             if data.len() < 1 + len_of_len {
-                return Err(alloy_rlp::Error::InputTooShort);
+                return Err(RlpError::UnexpectedEof);
             }
             if data[1] == 0 {
-                return Err(alloy_rlp::Error::LeadingZero);
+                return Err(RlpError::NonCanonicalLength);
             }
             let mut len = 0u64;
             for &b in &data[1..1 + len_of_len] {
                 len = (len << 8) | (b as u64);
             }
             if len < 56 {
-                return Err(alloy_rlp::Error::NonCanonicalSize);
+                return Err(RlpError::NonCanonicalLength);
             }
             (1 + len_of_len, len)
         };
         if input_limit > 0 && list_len_u64 > (input_limit.saturating_sub(header_len)) as u64 {
-            return Err(alloy_rlp::Error::InputTooShort);
+            return Err(RlpError::UnexpectedEof);
         }
-        let list_remaining =
-            usize::try_from(list_len_u64).map_err(|_| alloy_rlp::Error::InputTooShort)?;
+        let list_remaining = usize::try_from(list_len_u64).map_err(|_| RlpError::UnexpectedEof)?;
         Ok(Self {
             buf: &data[header_len..],
             list_remaining,
@@ -77,35 +68,38 @@ impl<'a> RlpListStream<'a> {
     }
 
     /// Decodes the next 32-byte [`Hash`] element from the list.
-    ///
-    /// Returns `Ok(None)` at end-of-list (equivalent to `rlp.EOL`).
-    pub fn next_hash(&mut self) -> Result<Option<Hash>, alloy_rlp::Error> {
+    pub fn next_hash(&mut self) -> Result<Option<Hash>, RlpError> {
         if self.list_remaining == 0 {
             return Ok(None);
         }
         if self.buf.is_empty() {
-            return Err(alloy_rlp::Error::InputTooShort);
+            return Err(RlpError::UnexpectedEof);
         }
         let b0 = self.buf[0];
         if b0 >= 0xc0 {
-            return Err(alloy_rlp::Error::UnexpectedList);
+            return Err(RlpError::ExpectedString);
         }
-        // A canonical 32-byte RLP string always starts with 0x80 + 32 = 0xa0.
         if b0 != 0xa0 {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::InvalidLength {
+                expected: 32,
+                got: usize::from(b0.saturating_sub(0x80)),
+            });
         }
         const ITEM_LEN: usize = 33;
         if self.list_remaining < ITEM_LEN {
-            return Err(alloy_rlp::Error::ListLengthMismatch {
-                expected: self.list_remaining,
-                got: ITEM_LEN,
+            return Err(RlpError::InvalidLength {
+                expected: ITEM_LEN,
+                got: self.list_remaining,
             });
         }
         if self.buf.len() < ITEM_LEN {
-            return Err(alloy_rlp::Error::InputTooShort);
+            return Err(RlpError::UnexpectedEof);
         }
-        let hash = Hash::from_bytes(&self.buf[1..ITEM_LEN])
-            .map_err(|_| alloy_rlp::Error::UnexpectedLength)?;
+        let hash =
+            Hash::from_bytes(&self.buf[1..ITEM_LEN]).map_err(|_| RlpError::InvalidLength {
+                expected: 32,
+                got: 0,
+            })?;
         self.buf = &self.buf[ITEM_LEN..];
         self.list_remaining -= ITEM_LEN;
         Ok(Some(hash))
@@ -118,7 +112,7 @@ impl<'a> RlpListStream<'a> {
 pub async fn gather_blocks_for_reply<F>(
     stream: &mut RlpListStream<'_>,
     get_block: F,
-) -> (Vec<Arc<DetailedMomentum>>, usize, Option<Error>)
+) -> (Vec<Arc<DetailedMomentum>>, usize, Option<ProtocolError>)
 where
     F: FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
 {
@@ -127,21 +121,24 @@ where
     (blocks, hash_count, err)
 }
 
-/// Like [`gather_blocks_for_reply`], charging the peer's request budget: one
-/// lookup unit per unique hash before it is looked up, and the miss remainder
-/// after a lookup finds nothing (`gatherBlocksForReplyBudgeted`).
+/// Like [`gather_blocks_for_reply`], charging the peer's request budget (`8x` miss penalty).
 pub async fn gather_blocks_for_reply_budgeted<F>(
     stream: &mut RlpListStream<'_>,
     mut get_block: F,
     budget: Option<&RequestBudget>,
-) -> (Vec<Arc<DetailedMomentum>>, usize, usize, Option<Error>)
+) -> (
+    Vec<Arc<DetailedMomentum>>,
+    usize,
+    usize,
+    Option<ProtocolError>,
+)
 where
     F: FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
 {
     let mut blocks = Vec::new();
     let mut hash_count = 0usize;
     let mut reply_size = 0usize;
-    let mut seen: HashSet<Hash> = HashSet::new();
+    let mut seen: HashSet<Hash, RandomState> = HashSet::with_hasher(RandomState::new());
 
     loop {
         if hash_count >= MAX_BLOCKS_REQUEST {
@@ -161,8 +158,6 @@ where
         };
         hash_count += 1;
 
-        // Skip duplicates: counted toward MAX_BLOCKS_REQUEST above, but
-        // redundant lookup and budget charge are skipped (issue #124).
         if !seen.insert(hash) {
             continue;
         }
@@ -183,8 +178,6 @@ where
         let Ok(encoded) = encode_detailed_momentum(&block) else {
             continue;
         };
-        // Include the block, then stop if the reply has grown past the soft
-        // limit (at least one block is always returned).
         reply_size = reply_size.saturating_add(encoded.len());
         blocks.push(block);
         if reply_size > SOFT_RESPONSE_LIMIT {
@@ -201,67 +194,62 @@ mod integrated {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Weak};
 
-    use alloy_rlp::Encodable;
-    use bytes::Bytes;
-    use parking_lot::Mutex;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
-    use tokio_util::sync::CancellationToken;
-    use tokio_util::task::TaskTracker;
+    use zenon_common::cancel::CancellationToken;
     use zenon_common::logs::targets;
+    use zenon_common::rlp::{decode_header, RlpError};
+    use zenon_common::sync::{lock_rank, Mutex};
     use zenon_common::types::{Hash, HASH_SIZE};
+    use zenon_common::{zdebug, zerror, zinfo};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
         encode_account_blocks, encode_detailed_momentum, AccountBlock, DetailedMomentum,
     };
     use zenon_p2p::{DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer, Protocol};
 
-    use crate::clock::{process_exit_fatal_handler, tokio_now, FatalHandler, NowFn};
+    use crate::clock::{
+        process_exit_fatal_handler, tokio_now, FatalHandler, LocalTaskTracker, NowFn,
+    };
     use crate::downloader::{
         AbsoluteHashFetcherFn, BlockFetcherFn, Config as DownloaderConfig, Downloader,
         RelativeHashFetcherFn, MAX_HASH_FETCH,
     };
-    use crate::error::Error;
+    use crate::error::ProtocolError;
     use crate::fetcher::{BlockRequesterFn, Fetcher};
     use crate::interfaces::{ChainBridge, ChainManager, SyncInfo, SyncState, TxPool};
     use crate::peer::{ensure_momentum_wire_cache, Peer, PeerSet};
     use crate::peer_broadcast::{BroadcastMsg, EnqueueResult};
+    use crate::pipeline::{PreverifyPool, DEFAULT_VK_CACHE_CAP};
     use crate::protocol::{
-        ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG,
-        GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG,
-        NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_LENGTHS, PROTOCOL_MAX_MSG_SIZE,
-        PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
+        decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesData,
+        GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
+        GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, NEW_BLOCK_HASHES_MSG,
+        NEW_BLOCK_MSG, PROTOCOL_LENGTHS, PROTOCOL_MAX_MSG_SIZE, PROTOCOL_VERSIONS, STATUS_MSG,
+        TX_MSG,
     };
-    use crate::quarantine::{
-        PeerQuarantine, ERR_PEER_QUARANTINED, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD,
-    };
+    use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
     use crate::readiness::ProducerProgress;
     use crate::request_budget::err_resp;
-    use crate::sidechain_rejection::SideChainRejected;
     use crate::sync::{ChildAdmission, SyncSession, TxSync, UNPRODUCTIVE_PEER_BACKOFF};
 
-    use super::{gather_blocks_for_reply_budgeted, RlpListStream, ERR_SHUTTING_DOWN};
+    use super::{gather_blocks_for_reply_budgeted, RlpListStream};
 
     /// Slices the exact first top-level RLP item (string or list) from `raw`,
-    /// ignoring any trailing bytes after it (matching Go's `rlp.Stream` /
-    /// `msg.Decode` behavior).
-    fn first_rlp_item(raw: &[u8]) -> Result<&[u8], alloy_rlp::Error> {
+    /// ignoring any trailing bytes after it (matching Go's `rlp.Stream` / `msg.Decode`).
+    fn first_rlp_item(raw: &[u8]) -> Result<&[u8], RlpError> {
         let mut cursor = raw;
-        let header = alloy_rlp::Header::decode(&mut cursor)?;
+        let header = decode_header(&mut cursor)?;
         let header_len = raw.len() - cursor.len();
         let total_len = header_len
-            .checked_add(header.payload_length)
-            .ok_or(alloy_rlp::Error::InputTooShort)?;
+            .checked_add(header.payload_len)
+            .ok_or(RlpError::UnexpectedEof)?;
         if total_len > raw.len() {
-            return Err(alloy_rlp::Error::InputTooShort);
+            return Err(RlpError::UnexpectedEof);
         }
         Ok(&raw[..total_len])
     }
 
-    /// RAII teardown guard for an admitted peer in [`ProtocolManager::handle`],
-    /// matching Go's `defer p.stopBroadcast(); defer pm.removePeer(p.id)` so a
-    /// panic or task cancellation always unregisters the peer and stops its
-    /// broadcast loop cleanly.
     struct PeerTeardownGuard<'a> {
         pm: &'a ProtocolManager,
         peer: Arc<Peer>,
@@ -300,18 +288,11 @@ mod integrated {
         handles: Vec<JoinHandle<()>>,
     }
 
-    /// Drives the eth/61 Zenon subprotocol on top of the p2p server
-    /// (`protocol.ProtocolManager`).
-    ///
-    /// Lock order (`OWNERSHIP.tsv`):
-    /// `admission` -> `{quarantine.mu, peers.lock, downloader.peers.lock}`;
-    /// ALWAYS drop `admission` BEFORE calling `peer.p2p.disconnect(...)`.
+    /// Drives the eth/61 Zenon subprotocol on top of the p2p server (`protocol.ProtocolManager`).
     pub struct ProtocolManager {
         pub(crate) min_peers: usize,
-
         pub(crate) txpool: Arc<dyn TxPool>,
         pub(crate) chainman: Arc<dyn ChainManager>,
-
         pub(crate) downloader: Arc<Downloader>,
         pub(crate) fetcher: Arc<Fetcher>,
         pub(crate) peers: Arc<PeerSet>,
@@ -322,25 +303,20 @@ mod integrated {
         pub(crate) gossip_children: ChildAdmission,
         pub(crate) admission: Mutex<()>,
         pub(crate) progress: Arc<ProducerProgress>,
-
         pub sub_protocols: Vec<Protocol>,
-
         pub(crate) new_peer_tx: mpsc::Sender<Arc<Peer>>,
         pub(crate) sync_req_tx: mpsc::Sender<()>,
         pub(crate) txsync_tx: mpsc::Sender<TxSync>,
         pub(crate) quit_sync: CancellationToken,
-
+        pub(crate) preverify_pool: Mutex<Option<PreverifyPool>>,
         loops: Mutex<LoopChannels>,
         stop_mu: tokio::sync::Mutex<bool>,
         quit: AtomicBool,
-
-        tx_tracker: TaskTracker,
+        tx_tracker: LocalTaskTracker,
         fatal: FatalHandler,
     }
 
     impl ProtocolManager {
-        /// `NewProtocolManager` using the default tokio clock and production
-        /// fail-closed [`FatalHandler`].
         pub fn new(min_peers: usize, network_id: u64, bridge: Arc<dyn ChainBridge>) -> Arc<Self> {
             Self::new_with_clock_and_fatal(
                 min_peers,
@@ -351,8 +327,6 @@ mod integrated {
             )
         }
 
-        /// `NewProtocolManager` with an injected monotonic clock (used by
-        /// deterministic readiness/quarantine/backoff tests).
         pub fn new_with_clock(
             min_peers: usize,
             network_id: u64,
@@ -368,9 +342,6 @@ mod integrated {
             )
         }
 
-        /// `NewProtocolManager` with an injected monotonic clock and
-        /// [`FatalHandler`] routed to the downloader, fetcher, and txpool
-        /// import panic paths.
         pub fn new_with_clock_and_fatal(
             min_peers: usize,
             network_id: u64,
@@ -399,7 +370,9 @@ mod integrated {
                             let pm_weak = Weak::clone(&pm_weak);
                             Box::pin(async move {
                                 let Some(pm) = pm_weak.upgrade() else {
-                                    return Err(P2pError::other(ERR_SHUTTING_DOWN.message()));
+                                    return Err(P2pError::other(
+                                        ProtocolError::ShuttingDown.to_string(),
+                                    ));
                                 };
                                 let peer = pm.new_peer(version as u64, network_id, p, rw);
                                 pm.announce_peer(Arc::clone(&peer))
@@ -413,7 +386,6 @@ mod integrated {
                     });
                 }
 
-                // Downloader callbacks (weak refs prevent Arc cycles).
                 let cm_has = Arc::clone(&chainman);
                 let cm_get = Arc::clone(&chainman);
                 let cm_head = Arc::clone(&chainman);
@@ -428,7 +400,7 @@ mod integrated {
                     Arc::new(move || cm_head.current_block()),
                     Arc::new(move |momentums| match w_insert.upgrade() {
                         Some(pm) => pm.insert_from_download(momentums),
-                        None => (0, Some(Error::sentinel(&ERR_SHUTTING_DOWN))),
+                        None => (0, Some(ProtocolError::ShuttingDown)),
                     }),
                     Arc::new(move |id| {
                         if let Some(pm) = w_drop.upgrade() {
@@ -443,7 +415,6 @@ mod integrated {
                     Arc::clone(&fatal),
                 );
 
-                // Fetcher callbacks (no rejectPeer hook — see handler.go:149).
                 let f_get = Arc::clone(&chainman);
                 let f_verify = Arc::clone(&chainman);
                 let f_height = Arc::clone(&chainman);
@@ -490,22 +461,26 @@ mod integrated {
                     prefer_waiting: AtomicBool::new(false),
                     session: SyncSession::new(),
                     gossip_children: ChildAdmission::new(),
-                    admission: Mutex::new(()),
+                    admission: Mutex::with_rank((), lock_rank::L4),
                     progress: Arc::new(ProducerProgress::new(now)),
                     sub_protocols,
                     new_peer_tx,
                     sync_req_tx,
                     txsync_tx,
                     quit_sync: CancellationToken::new(),
-                    loops: Mutex::new(LoopChannels {
-                        new_peer_rx: Some(new_peer_rx),
-                        sync_req_rx: Some(sync_req_rx),
-                        txsync_rx: Some(txsync_rx),
-                        handles: Vec::new(),
-                    }),
+                    preverify_pool: Mutex::with_rank(None, lock_rank::L6),
+                    loops: Mutex::with_rank(
+                        LoopChannels {
+                            new_peer_rx: Some(new_peer_rx),
+                            sync_req_rx: Some(sync_req_rx),
+                            txsync_rx: Some(txsync_rx),
+                            handles: Vec::new(),
+                        },
+                        lock_rank::L5,
+                    ),
                     stop_mu: tokio::sync::Mutex::new(false),
                     quit: AtomicBool::new(false),
-                    tx_tracker: TaskTracker::new(),
+                    tx_tracker: LocalTaskTracker::new(),
                     fatal,
                 }
             })
@@ -513,10 +488,14 @@ mod integrated {
 
         /// Downloader's import-failure hook (`rejectPeer`).
         ///
-        /// Lock order: acquires `admission`, updates `quarantine` and unregisters
-        /// peer, drops `admission` BEFORE disconnecting.
-        pub fn reject_peer(&self, id: &str, err: &Error) {
-            let Some(rejected) = err.find::<SideChainRejected>() else {
+        /// Quarantines `id` for BOTH [`ProtocolError::SideChainRejected`] AND C3
+        /// [`ProtocolError::UncommittedBody`], while NEVER quarantining on `VmRunPanic`,
+        /// `ImportDeferred`, `Batch*`, or store errors.
+        pub fn reject_peer(&self, id: &str, err: &ProtocolError) {
+            if !err.quarantines_peer() {
+                return;
+            }
+            let Some((momentum, cause)) = err.quarantine_reason() else {
                 return;
             };
             let peer = {
@@ -524,11 +503,11 @@ mod integrated {
                 self.quarantine.add(id);
                 self.unregister_locked(id)
             };
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 peer_id = id,
-                momentum_identifier = ?rejected.momentum,
-                reason = %rejected.cause,
+                momentum_identifier = ?momentum,
+                reason = %cause,
                 period = ?PEER_QUARANTINE_PERIOD,
                 "quarantining peer after rejected side-chain"
             );
@@ -537,25 +516,19 @@ mod integrated {
             }
         }
 
-        /// Exposes `reject_peer` for tests (`export_test.go:ReportImportFailure`).
-        pub fn report_import_failure(&self, id: &str, err: &Error) {
+        pub fn report_import_failure(&self, id: &str, err: &ProtocolError) {
             self.reject_peer(id, err);
         }
 
-        /// Reports whether `id` is quarantined (`export_test.go:Quarantined`).
         pub fn quarantined(&self, id: &str) -> bool {
             self.quarantine.active(id)
         }
 
-        /// Downloader's peer drop hook (`dropFromDownload`).
         pub fn drop_from_download(&self, id: &str) {
             self.session.dropped(id);
             self.remove_peer(id);
         }
 
-        /// Unregisters and disconnects `id` (`removePeer`).
-        ///
-        /// Always drops `admission` before calling `disconnect`.
         pub fn remove_peer(&self, id: &str) {
             let peer = {
                 let _guard = self.admission.lock();
@@ -564,27 +537,23 @@ mod integrated {
             let Some(peer) = peer else {
                 return;
             };
-            tracing::debug!(target: targets::PROTOCOL, peer_id = id, "removing peer");
+            zdebug!(target: targets::PROTOCOL, peer_id = id, "removing peer");
             peer.p2p.disconnect(DiscReason::USELESS_PEER);
         }
 
-        /// Caller holds `self.admission`. Removes the peer from both the
-        /// downloader and peer set (`unregister`).
         fn unregister_locked(&self, id: &str) -> Option<Arc<Peer>> {
             let peer = self.peers.peer(id)?;
             let _ = self.downloader.unregister_peer(id);
             if let Err(err) = self.peers.unregister(id) {
-                tracing::error!(target: targets::PROTOCOL, peer_id = id, reason = %err, "peer removal failed");
+                zerror!(target: targets::PROTOCOL, peer_id = id, reason = %err, "peer removal failed");
             }
             Some(peer)
         }
 
-        /// Registers `p` with the peer set and downloader under `admission`
-        /// (`admit`).
-        pub(crate) fn admit(&self, p: &Arc<Peer>) -> Result<(), Error> {
+        pub(crate) fn admit(&self, p: &Arc<Peer>) -> Result<(), ProtocolError> {
             let _guard = self.admission.lock();
             if self.quarantine.active(&p.id) {
-                return Err(Error::sentinel(&ERR_PEER_QUARANTINED));
+                return Err(ProtocolError::PeerQuarantined);
             }
             self.peers.register(Arc::clone(p))?;
 
@@ -609,14 +578,13 @@ mod integrated {
                     .register_peer(&p.id, p.version as i32, p.head(), rel, abs, blk)
             {
                 if let Err(uerr) = self.peers.unregister(&p.id) {
-                    tracing::error!(target: targets::PROTOCOL, peer_id = %p.id, reason = %uerr, "peer removal failed");
+                    zerror!(target: targets::PROTOCOL, peer_id = %p.id, reason = %uerr, "peer removal failed");
                 }
                 return Err(err);
             }
             Ok(())
         }
 
-        /// Launches the background sync and transaction-sync loops (`Start`).
         pub fn start(self: &Arc<Self>) {
             let mut loops = self.loops.lock();
             if self.quit.load(Ordering::SeqCst) {
@@ -638,26 +606,23 @@ mod integrated {
             }
         }
 
-        /// Hands a freshly connected peer to the syncer (`announcePeer`).
-        pub(crate) async fn announce_peer(&self, p: Arc<Peer>) -> Result<(), Error> {
+        pub(crate) async fn announce_peer(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
             tokio::select! {
                 biased;
-                _ = self.quit_sync.cancelled() => Err(Error::sentinel(&ERR_SHUTTING_DOWN)),
+                _ = self.quit_sync.cancelled() => Err(ProtocolError::ShuttingDown),
                 res = self.new_peer_tx.send(p) => {
-                    res.map_err(|_| Error::sentinel(&ERR_SHUTTING_DOWN))
+                    res.map_err(|_| ProtocolError::ShuttingDown)
                 }
             }
         }
 
-        /// Terminates the sync loops and waits for in-flight download and
-        /// processing work to drain. Idempotent (`Stop`).
         pub async fn stop(&self) {
             let mut stopped = self.stop_mu.lock().await;
             if *stopped {
                 return;
             }
             *stopped = true;
-            tracing::info!(target: targets::PROTOCOL, "Stopping protocol handler...");
+            zinfo!(target: targets::PROTOCOL, "Stopping protocol handler...");
 
             let handles: Vec<JoinHandle<()>> = {
                 let mut loops = self.loops.lock();
@@ -666,7 +631,6 @@ mod integrated {
                 std::mem::take(&mut loops.handles)
             };
             if handles.is_empty() {
-                // Start() was never called; still terminate downloader & fetcher cleanly.
                 self.downloader.terminate().await;
                 self.fetcher.stop().await;
             } else {
@@ -675,13 +639,38 @@ mod integrated {
                 }
             }
 
-            // Wait for any in-flight TxMsg pool insertions.
             self.tx_tracker.close();
             self.tx_tracker.wait().await;
-            tracing::info!(target: targets::PROTOCOL, "Protocol handler stopped");
+            if let Some(pool) = self.preverify_pool.lock().take() {
+                pool.shutdown();
+            }
+            if let Err(err) = self.chainman.drain_storage() {
+                zenon_common::zwarn!(
+                    target: targets::PROTOCOL,
+                    reason = %err,
+                    "failed to drain storage on protocol handler stop"
+                );
+            }
+            zinfo!(target: targets::PROTOCOL, "Protocol handler stopped");
         }
 
-        /// Wraps a p2p peer and message stream (`newPeer`).
+        pub(crate) fn preverify_batch_sync(
+            &self,
+            momentums: &[Arc<DetailedMomentum>],
+        ) -> Vec<zenon_vm::verifier::PreverifiedMomentum> {
+            let mut guard = self.preverify_pool.lock();
+            let pool =
+                guard.get_or_insert_with(|| PreverifyPool::spawn(0, DEFAULT_VK_CACHE_CAP, 512));
+            let items: Vec<(String, DetailedMomentum)> = momentums
+                .iter()
+                .map(|dm| (String::new(), (**dm).clone()))
+                .collect();
+            pool.preverify_batch(items)
+                .into_iter()
+                .map(|out| out.preverified)
+                .collect()
+        }
+
         pub fn new_peer(
             &self,
             pv: u64,
@@ -692,18 +681,17 @@ mod integrated {
             Arc::new(Peer::new(pv, nv, p, rw))
         }
 
-        /// Manages the full lifecycle of an eth peer (`handle`).
-        pub async fn handle(&self, p: Arc<Peer>) -> Result<(), Error> {
+        pub async fn handle(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
             if self.quarantine.active(&p.id) {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     peer_id = %p.id,
                     address = %p.p2p.remote_addr(),
                     "refusing quarantined peer"
                 );
-                return Err(Error::sentinel(&ERR_PEER_QUARANTINED));
+                return Err(ProtocolError::PeerQuarantined);
             }
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 peer_id = %p.id,
                 address = %p.p2p.remote_addr(),
@@ -711,10 +699,9 @@ mod integrated {
                 "peer connected"
             );
 
-            // Execute the Ethereum handshake
             let (td, head, genesis) = self.chainman.status();
             if let Err(err) = p.handshake(td, head, genesis).await {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     peer = %p,
                     name = %p.p2p.name(),
@@ -723,17 +710,16 @@ mod integrated {
                 return Err(err);
             }
 
-            // Register the peer locally and in the downloader.
             if let Err(err) = self.admit(&p) {
-                if err.is(&ERR_PEER_QUARANTINED) {
-                    tracing::info!(
+                if err.is_peer_quarantined() {
+                    zinfo!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,
                         address = %p.p2p.remote_addr(),
                         "refusing peer quarantined during handshake"
                     );
                 } else {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,
                         reason = %err,
@@ -743,16 +729,13 @@ mod integrated {
                 return Err(err);
             }
 
-            // Start the peer's broadcast writer and arm RAII teardown so
-            // panic, task cancellation, or normal error exit all unregister
-            // the peer and tear down its broadcast writer (Go reversed defers).
             let teardown = PeerTeardownGuard::new(self, Arc::clone(&p));
             p.start_broadcast();
             self.sync_transactions(Arc::clone(&p)).await;
 
             let result = loop {
                 if let Err(err) = self.handle_msg(&p).await {
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,
                         reason = %err,
@@ -766,8 +749,7 @@ mod integrated {
             result
         }
 
-        /// Reads and dispatches one inbound message from `p` (`handleMsg`).
-        pub async fn handle_msg(&self, p: &Arc<Peer>) -> Result<(), Error> {
+        pub async fn handle_msg(&self, p: &Arc<Peer>) -> Result<(), ProtocolError> {
             let mut msg = p.rw.read_msg().await?;
             if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
                 let err = err_resp(
@@ -782,7 +764,7 @@ mod integrated {
             res
         }
 
-        async fn dispatch_msg(&self, p: &Arc<Peer>, msg: &mut Msg) -> Result<(), Error> {
+        async fn dispatch_msg(&self, p: &Arc<Peer>, msg: &mut Msg) -> Result<(), ProtocolError> {
             match msg.code {
                 STATUS_MSG => Err(err_resp(
                     ErrCode::ExtraStatusMsg,
@@ -790,8 +772,8 @@ mod integrated {
                 )),
 
                 GET_BLOCK_HASHES_MSG => {
-                    let mut request: GetBlockHashesData = msg
-                        .decode()
+                    let raw = msg.read_all();
+                    let mut request = GetBlockHashesData::rlp_decode(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     if request.amount > MAX_HASH_FETCH as u64 {
                         request.amount = MAX_HASH_FETCH as u64;
@@ -803,7 +785,7 @@ mod integrated {
                         .get_block_hashes_from_hash(request.hash, request.amount)?;
                     if hashes.is_empty() {
                         let b = request.hash.as_bytes();
-                        tracing::info!(
+                        zinfo!(
                             target: targets::PROTOCOL,
                             hash = %format_args!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]),
                             "invalid block hash"
@@ -816,8 +798,8 @@ mod integrated {
                 }
 
                 GET_BLOCK_HASHES_FROM_NUMBER_MSG => {
-                    let mut request: GetBlockHashesFromNumberData = msg
-                        .decode()
+                    let raw = msg.read_all();
+                    let mut request = GetBlockHashesFromNumberData::rlp_decode(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     if request.amount > MAX_HASH_FETCH as u64 {
                         request.amount = MAX_HASH_FETCH as u64;
@@ -827,8 +809,6 @@ mod integrated {
                     if request.amount == 0 {
                         return p.send_block_hashes(&[]).await;
                     }
-                    // Preserve Go's uint64 wrapping arithmetic (pinned by
-                    // TestGetBlockHashesFromNumber_BoundsRecomputedAmount "addition-wrap").
                     let endpoint = request.number.wrapping_add(request.amount).wrapping_sub(1);
                     let mut last = self.chainman.get_block_by_number(endpoint)?;
                     if last.is_none() {
@@ -860,9 +840,8 @@ mod integrated {
                 }
 
                 BLOCK_HASHES_MSG => {
-                    let raw = msg.payload.read_all();
-                    let mut slice = raw.as_ref();
-                    let hashes: Vec<Hash> = match alloy_rlp::Decodable::decode(&mut slice) {
+                    let raw = msg.read_all();
+                    let hashes = match decode_hash_list(&raw) {
                         Ok(h) => h,
                         Err(_) => return Ok(()),
                     };
@@ -871,15 +850,15 @@ mod integrated {
                         .deliver_hashes(&p.id, hashes, p.closed.clone())
                         .await
                     {
-                        tracing::debug!(target: targets::PROTOCOL, reason = %err, "failed to deliver hashes");
+                        zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver hashes");
                     }
                     Ok(())
                 }
 
                 GET_BLOCKS_MSG => {
-                    let raw = msg.payload.read_all();
+                    let raw = msg.read_all();
                     let mut stream = RlpListStream::open(&raw, msg.size as usize)
-                        .map_err(|err| Error::msg(err.to_string()))?;
+                        .map_err(|err| ProtocolError::msg(err.to_string()))?;
                     let budget = p.request_budget();
                     budget.admit_lookups(1.0).await?;
                     let (blocks, hash_count, reply_size, err) = gather_blocks_for_reply_budgeted(
@@ -892,7 +871,7 @@ mod integrated {
                         return Err(err);
                     }
                     if blocks.is_empty() && hash_count > 0 {
-                        tracing::debug!(
+                        zdebug!(
                             target: targets::PROTOCOL,
                             peer_id = %p.id,
                             count = hash_count,
@@ -904,19 +883,19 @@ mod integrated {
                 }
 
                 BLOCKS_MSG => {
-                    let raw = msg.payload.read_all();
+                    let raw = msg.read_all();
                     let item = match first_rlp_item(&raw) {
                         Ok(slice) => slice,
                         Err(err) => {
-                            tracing::debug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
-                            return Err(Error::foreign(err));
+                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
+                            return Err(ProtocolError::from(err));
                         }
                     };
                     let decoded = match decode_detailed_momentums(item) {
                         Ok(b) => b,
                         Err(err) => {
-                            tracing::debug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
-                            return Err(Error::foreign(err));
+                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
+                            return Err(ProtocolError::msg(err.to_string()));
                         }
                     };
                     let blocks: Vec<Arc<DetailedMomentum>> = decoded
@@ -934,16 +913,15 @@ mod integrated {
                             .deliver_blocks(&p.id, remaining, p.closed.clone())
                             .await
                         {
-                            tracing::debug!(target: targets::PROTOCOL, reason = %err, "failed to deliver blocks");
+                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver blocks");
                         }
                     }
                     Ok(())
                 }
 
                 NEW_BLOCK_HASHES_MSG => {
-                    let raw = msg.payload.read_all();
-                    let mut slice = raw.as_ref();
-                    let hashes: Vec<Hash> = match alloy_rlp::Decodable::decode(&mut slice) {
+                    let raw = msg.read_all();
+                    let hashes = match decode_hash_list(&raw) {
                         Ok(h) => h,
                         Err(_) => return Ok(()),
                     };
@@ -970,7 +948,7 @@ mod integrated {
                 }
 
                 NEW_BLOCK_MSG => {
-                    let raw = msg.payload.read_all();
+                    let raw = msg.read_all();
                     let item = first_rlp_item(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     let mut detailed = decode_detailed_momentum(item)
@@ -1005,7 +983,7 @@ mod integrated {
                 }
 
                 TX_MSG => {
-                    let raw = msg.payload.read_all();
+                    let raw = msg.read_all();
                     let item = first_rlp_item(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("msg {msg}: {err}")))?;
                     let txs = decode_account_blocks(item)
@@ -1022,7 +1000,9 @@ mod integrated {
                         if join_err.is_panic() {
                             (self.fatal)(
                                 "protocol txpool import task panicked",
-                                &Error::msg(format!("add_account_blocks panicked: {join_err}")),
+                                &ProtocolError::msg(format!(
+                                    "add_account_blocks panicked: {join_err}"
+                                )),
                             );
                         }
                     }
@@ -1033,8 +1013,6 @@ mod integrated {
             }
         }
 
-        /// Propagates a momentum to a subset of peers and/or announces its hash
-        /// (`BroadcastMomentum`).
         pub fn broadcast_momentum(&self, detailed: Arc<DetailedMomentum>, propagate: bool) {
             let hash = detailed.momentum.hash;
             let peers = self.peers.peers_without_block(hash);
@@ -1049,10 +1027,10 @@ mod integrated {
                 if !transfer.is_empty() {
                     let mut dm = (*detailed).clone();
                     ensure_momentum_wire_cache(&mut dm.momentum);
-                    let payload = match encode_detailed_momentum(&dm) {
-                        Ok(b) => Bytes::from(b),
+                    let payload: Arc<[u8]> = match encode_detailed_momentum(&dm) {
+                        Ok(b) => b.into(),
                         Err(err) => {
-                            tracing::error!(
+                            zerror!(
                                 target: targets::PROTOCOL,
                                 momentum_identifier = ?detailed.momentum.identifier(),
                                 reason = %err,
@@ -1065,12 +1043,12 @@ mod integrated {
                     for p in transfer {
                         match p.queue_new_momentum(
                             hash,
-                            BroadcastMsg::new(NEW_BLOCK_MSG, payload.clone()),
+                            BroadcastMsg::new(NEW_BLOCK_MSG, Arc::clone(&payload)),
                         ) {
                             EnqueueResult::Enqueued => queued += 1,
                             EnqueueResult::QueueFull => {
                                 dropped += 1;
-                                tracing::debug!(
+                                zdebug!(
                                     target: targets::PROTOCOL,
                                     peer_id = %p.id,
                                     momentum_identifier = ?detailed.momentum.identifier(),
@@ -1080,7 +1058,7 @@ mod integrated {
                             EnqueueResult::QueueClosed => {}
                         }
                     }
-                    tracing::info!(
+                    zinfo!(
                         target: targets::PROTOCOL,
                         num_peers = queued,
                         dropped = dropped,
@@ -1093,19 +1071,17 @@ mod integrated {
 
             if self.chainman.has_block(hash) {
                 let hashes = vec![hash];
-                let mut buf = Vec::with_capacity(hashes.length());
-                hashes.encode(&mut buf);
-                let payload = Bytes::from(buf);
+                let payload: Arc<[u8]> = encode_hash_list(&hashes).into();
                 let (mut queued, mut dropped) = (0usize, 0usize);
                 for p in announce {
                     match p.queue_new_block_hashes(
                         &hashes,
-                        BroadcastMsg::new(NEW_BLOCK_HASHES_MSG, payload.clone()),
+                        BroadcastMsg::new(NEW_BLOCK_HASHES_MSG, Arc::clone(&payload)),
                     ) {
                         EnqueueResult::Enqueued => queued += 1,
                         EnqueueResult::QueueFull => {
                             dropped += 1;
-                            tracing::debug!(
+                            zdebug!(
                                 target: targets::PROTOCOL,
                                 peer_id = %p.id,
                                 momentum_identifier = ?detailed.momentum.identifier(),
@@ -1115,7 +1091,7 @@ mod integrated {
                         EnqueueResult::QueueClosed => {}
                     }
                 }
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     num_peers = queued,
                     dropped = dropped,
@@ -1125,18 +1101,16 @@ mod integrated {
             }
         }
 
-        /// Propagates an account block to all peers not known to have it
-        /// (`BroadcastAccountBlock`).
         pub fn broadcast_account_block(&self, tx: &AccountBlock) {
             let peers = self.peers.peers_without_tx(tx.hash);
             if peers.is_empty() {
                 return;
             }
             let txs = std::slice::from_ref(tx);
-            let payload = match encode_account_blocks(txs) {
-                Ok(b) => Bytes::from(b),
+            let payload: Arc<[u8]> = match encode_account_blocks(txs) {
+                Ok(b) => b.into(),
                 Err(err) => {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PROTOCOL,
                         account_block_header = ?tx.header(),
                         reason = %err,
@@ -1147,11 +1121,11 @@ mod integrated {
             };
             let (mut queued, mut overflowed) = (0usize, 0usize);
             for p in &peers {
-                match p.queue_transactions(txs, BroadcastMsg::new(TX_MSG, payload.clone())) {
+                match p.queue_transactions(txs, BroadcastMsg::new(TX_MSG, Arc::clone(&payload))) {
                     EnqueueResult::Enqueued => queued += 1,
                     EnqueueResult::QueueFull => {
                         overflowed += 1;
-                        tracing::debug!(
+                        zdebug!(
                             target: targets::PROTOCOL,
                             peer_id = %p.id,
                             account_block_header = ?tx.header(),
@@ -1161,7 +1135,7 @@ mod integrated {
                     EnqueueResult::QueueClosed => {}
                 }
             }
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 num_peers = queued,
                 overflowed = overflowed,
@@ -1170,22 +1144,18 @@ mod integrated {
             );
         }
 
-        /// Reports current sync state and frontier/target heights (`SyncInfo`).
         pub fn sync_info(&self) -> SyncInfo {
             self.sync_info_inner()
         }
 
-        /// Accessor for the peer set (used by node/RPC/tests).
         pub fn peers(&self) -> &Arc<PeerSet> {
             &self.peers
         }
 
-        /// Accessor for the downloader (used by tests).
         pub fn downloader(&self) -> &Arc<Downloader> {
             &self.downloader
         }
 
-        /// Accessor for the fetcher (used by tests).
         pub fn fetcher(&self) -> &Arc<Fetcher> {
             &self.fetcher
         }

@@ -2,25 +2,21 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use futures::FutureExt;
-use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use super::{
-    expect_return_ok, expect_return_sentinel, new_idle_downloader, new_idle_downloader_with_config,
+    expect_return_err, expect_return_ok, new_idle_downloader, new_idle_downloader_with_config,
     noop_abs, noop_blocks, noop_rel, test_hash,
 };
 use crate::downloader::peer::Peer;
 use crate::downloader::queue::Queue;
-use crate::downloader::{
-    Block, BlockPack, Config, Downloader, StallNoProgressError, ERR_PEERS_UNAVAILABLE,
-    ERR_STALL_CACHE_FULL, ERR_STALL_NO_PROGRESS, ETH61,
-};
-use crate::error::Error;
+use crate::downloader::{Block, BlockPack, Config, Downloader, ETH61};
+use crate::error::ProtocolError;
 
 fn stall_hash(heights: &Mutex<HashMap<Hash, u64>>, prefix: u8, height: u64) -> Hash {
     let h = test_hash(prefix, height);
@@ -44,7 +40,7 @@ async fn block_fetch_withheld_head_ends_session() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
 
     let register_staller = |id: &str| {
         let heights_c = Arc::clone(&heights);
@@ -80,7 +76,7 @@ async fn block_fetch_withheld_head_ends_session() {
                 let tx = block_tx.clone();
                 let cancel_tok = cancel_c.clone();
                 let peer_id = id_str.clone();
-                async move {
+                Box::pin(async move {
                     if blocks.is_empty() {
                         return Ok(());
                     }
@@ -89,8 +85,7 @@ async fn block_fetch_withheld_head_ends_session() {
                         _ = cancel_tok.cancelled() => {}
                     }
                     Ok(())
-                }
-                .boxed()
+                }) as crate::downloader::FetchFuture
             }),
         ));
         d.inner.peers.register(p).expect("register peer");
@@ -110,10 +105,11 @@ async fn block_fetch_withheld_head_ends_session() {
         let _ = tx.send(d_clone.inner.fetch_blocks(1).await);
     });
 
-    expect_return_sentinel(
+    expect_return_err(
         "fetchBlocks",
         rx,
-        &ERR_PEERS_UNAVAILABLE,
+        "PeersUnavailable",
+        |e| matches!(e, ProtocolError::PeersUnavailable),
         Duration::from_secs(15),
     )
     .await;
@@ -140,8 +136,8 @@ async fn block_fetch_no_stall_while_import_busy() {
 
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let entered_tx = Arc::new(Mutex::with_rank(Some(entered_tx), lock_rank::L6));
+    let release_rx = Arc::new(Mutex::with_rank(Some(release_rx), lock_rank::L6));
 
     let entered_c = Arc::clone(&entered_tx);
     let release_c = Arc::clone(&release_rx);
@@ -167,7 +163,7 @@ async fn block_fetch_no_stall_while_import_busy() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let heights_c = Arc::clone(&heights);
     let block_tx = d.inner.block_tx.clone();
     let cancel_c = cancel.clone();
@@ -200,7 +196,7 @@ async fn block_fetch_no_stall_while_import_busy() {
             };
             let tx = block_tx.clone();
             let cancel_tok = cancel_c.clone();
-            async move {
+            Box::pin(async move {
                 if blocks.is_empty() {
                     return Ok(());
                 }
@@ -209,8 +205,7 @@ async fn block_fetch_no_stall_while_import_busy() {
                     _ = cancel_tok.cancelled() => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         }),
     ));
     d.inner.peers.register(p).expect("register peer");
@@ -238,10 +233,11 @@ async fn block_fetch_no_stall_while_import_busy() {
     );
 
     let _ = release_tx.send(());
-    expect_return_sentinel(
+    expect_return_err(
         "fetchBlocks",
         block_rx_res,
-        &ERR_STALL_NO_PROGRESS,
+        "StallNoProgress",
+        |e| matches!(e, ProtocolError::StallNoProgress { .. }),
         Duration::from_secs(15),
     )
     .await;
@@ -264,7 +260,7 @@ async fn block_fetch_progress_resets_stall_timer() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     const PACE: Duration = Duration::from_millis(200);
 
     let heights_c = Arc::clone(&heights);
@@ -296,7 +292,7 @@ async fn block_fetch_progress_resets_stall_timer() {
             };
             let tx = block_tx.clone();
             let cancel_tok = cancel_c.clone();
-            async move {
+            Box::pin(async move {
                 tokio::select! {
                     _ = tokio::time::sleep(PACE) => {
                         tokio::select! {
@@ -307,8 +303,7 @@ async fn block_fetch_progress_resets_stall_timer() {
                     _ = cancel_tok.cancelled() => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         }),
     ));
     d.inner.peers.register(p).expect("register peer");
@@ -388,8 +383,8 @@ async fn block_fetch_long_import_resets_stall_window() {
 
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let entered_tx = Arc::new(Mutex::with_rank(Some(entered_tx), lock_rank::L6));
+    let release_rx = Arc::new(Mutex::with_rank(Some(release_rx), lock_rank::L6));
 
     let entered_c = Arc::clone(&entered_tx);
     let release_c = Arc::clone(&release_rx);
@@ -415,7 +410,7 @@ async fn block_fetch_long_import_resets_stall_window() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let heights_c = Arc::clone(&heights);
     let block_tx = d.inner.block_tx.clone();
     let cancel_c = cancel.clone();
@@ -448,7 +443,7 @@ async fn block_fetch_long_import_resets_stall_window() {
             };
             let tx = block_tx.clone();
             let cancel_tok = cancel_c.clone();
-            async move {
+            Box::pin(async move {
                 if blocks.is_empty() {
                     return Ok(());
                 }
@@ -457,8 +452,7 @@ async fn block_fetch_long_import_resets_stall_window() {
                     _ = cancel_tok.cancelled() => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         }),
     ));
     d.inner.peers.register(p).expect("register peer");
@@ -492,10 +486,11 @@ async fn block_fetch_long_import_resets_stall_window() {
         "stall deadline fired without a fresh window after the import"
     );
 
-    expect_return_sentinel(
+    expect_return_err(
         "fetchBlocks",
         rx,
-        &ERR_STALL_NO_PROGRESS,
+        "StallNoProgress",
+        |e| matches!(e, ProtocolError::StallNoProgress { .. }),
         Duration::from_secs(15),
     )
     .await;
@@ -526,7 +521,7 @@ async fn synchronise_stall_drop_gated_on_in_flight() {
     ];
 
     for (name, in_flight, want_drop) in cases {
-        let dropped = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dropped = Arc::new(Mutex::with_rank(Vec::<String>::new(), lock_rank::L6));
         let dropped_c = Arc::clone(&dropped);
         let d = Downloader::new(
             Arc::new(|_| false),
@@ -537,7 +532,7 @@ async fn synchronise_stall_drop_gated_on_in_flight() {
             None,
         );
         *d.inner.synchronise_mock.lock() = Some(Box::new(move |_, _| {
-            Err(Error::new(StallNoProgressError::new(in_flight)))
+            Err(ProtocolError::StallNoProgress { in_flight })
         }));
 
         d.synchronise("origin", Hash::ZERO, 100).await;
@@ -558,7 +553,7 @@ async fn synchronise_stall_drop_gated_on_in_flight() {
 /// Port of `TestSynchroniseCacheFullStallNoDrop`.
 #[tokio::test(start_paused = true)]
 async fn synchronise_cache_full_stall_no_drop() {
-    let dropped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let dropped = Arc::new(Mutex::with_rank(Vec::<String>::new(), lock_rank::L6));
     let dropped_c = Arc::clone(&dropped);
     let d = Downloader::new(
         Arc::new(|_| false),
@@ -568,8 +563,7 @@ async fn synchronise_cache_full_stall_no_drop() {
         Arc::new(move |id| dropped_c.lock().push(id.to_string())),
         None,
     );
-    *d.inner.synchronise_mock.lock() =
-        Some(Box::new(|_, _| Err(Error::sentinel(&ERR_STALL_CACHE_FULL))));
+    *d.inner.synchronise_mock.lock() = Some(Box::new(|_, _| Err(ProtocolError::StallCacheFull)));
 
     d.synchronise("origin", Hash::ZERO, 100).await;
     assert!(
@@ -591,7 +585,7 @@ async fn block_fetch_stall_captures_in_flight() {
     d.inner.cancel_lock.write().cancel = Some(CancellationToken::new());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let p = Arc::new(Peer::new(
         "silent",
         ETH61,
@@ -617,10 +611,11 @@ async fn block_fetch_stall_captures_in_flight() {
         .expect("fetchBlocks did not return")
         .unwrap()
         .unwrap_err();
-    let stalled = err
-        .find::<StallNoProgressError>()
-        .unwrap_or_else(|| panic!("fetchBlocks returned {}, want StallNoProgressError", err));
-    assert_eq!(stalled.in_flight, 1, "deadline captured wrong in_flight");
+    let in_flight = match err {
+        ProtocolError::StallNoProgress { in_flight } => in_flight,
+        other => panic!("fetchBlocks returned {}, want StallNoProgress", other),
+    };
+    assert_eq!(in_flight, 1, "deadline captured wrong in_flight");
 
     d.inner.end_session();
     d.inner.synchronising.store(0, Ordering::SeqCst);
@@ -650,7 +645,7 @@ async fn block_fetch_dead_state_guard() {
     ));
     d.inner.peers.register(p).expect("register peer");
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let hashes: Vec<Hash> = (1..=10).map(|i| stall_hash(&heights, b'd', i)).collect();
     d.inner.queue.prepare(1);
     d.inner.queue.insert(&hashes, true);
@@ -682,10 +677,11 @@ async fn block_fetch_dead_state_guard() {
         let _ = tx.send(d_clone.inner.fetch_blocks(1).await);
     });
 
-    expect_return_sentinel(
+    expect_return_err(
         "fetchBlocks",
         rx,
-        &ERR_STALL_CACHE_FULL,
+        "StallCacheFull",
+        |e| matches!(e, ProtocolError::StallCacheFull),
         Duration::from_secs(15),
     )
     .await;
@@ -713,7 +709,7 @@ async fn block_fetch_omitted_head_cache_full() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let heights_c = Arc::clone(&heights);
     let block_tx = d.inner.block_tx.clone();
     let cancel_c = cancel.clone();
@@ -744,14 +740,13 @@ async fn block_fetch_omitted_head_cache_full() {
             };
             let tx = block_tx.clone();
             let cancel_tok = cancel_c.clone();
-            async move {
+            Box::pin(async move {
                 tokio::select! {
                     _ = tx.send(BlockPack { peer_id: "honest".to_string(), blocks }) => {}
                     _ = cancel_tok.cancelled() => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         }),
     ));
     d.inner.peers.register(p).expect("register peer");
@@ -768,10 +763,11 @@ async fn block_fetch_omitted_head_cache_full() {
         let _ = tx.send(d_clone.inner.fetch_blocks(1).await);
     });
 
-    expect_return_sentinel(
+    expect_return_err(
         "fetchBlocks",
         rx,
-        &ERR_STALL_CACHE_FULL,
+        "StallCacheFull",
+        |e| matches!(e, ProtocolError::StallCacheFull),
         Duration::from_secs(15),
     )
     .await;
@@ -799,7 +795,7 @@ async fn block_fetch_import_frees_capacity_during_pass() {
     d.inner.cancel_lock.write().cancel = Some(cancel.clone());
     d.inner.synchronising.store(1, Ordering::SeqCst);
 
-    let heights = Arc::new(Mutex::new(HashMap::new()));
+    let heights = Arc::new(Mutex::with_rank(HashMap::new(), lock_rank::L6));
     let heights_c = Arc::clone(&heights);
     let block_tx = d.inner.block_tx.clone();
     let cancel_c = cancel.clone();
@@ -830,14 +826,13 @@ async fn block_fetch_import_frees_capacity_during_pass() {
             };
             let tx = block_tx.clone();
             let cancel_tok = cancel_c.clone();
-            async move {
+            Box::pin(async move {
                 tokio::select! {
                     _ = tx.send(BlockPack { peer_id: "server".to_string(), blocks }) => {}
                     _ = cancel_tok.cancelled() => {}
                 }
                 Ok(())
-            }
-            .boxed()
+            }) as crate::downloader::FetchFuture
         }),
     ));
     d.inner.peers.register(p).expect("register peer");
@@ -916,8 +911,8 @@ fn queue_no_progress() {
     }
     assert!(
         dead.no_progress(0, false)
-            .is_some_and(|e| e.is(&ERR_STALL_CACHE_FULL)),
-        "dead state must return ERR_STALL_CACHE_FULL"
+            .is_some_and(|e| matches!(e, ProtocolError::StallCacheFull)),
+        "dead state must return StallCacheFull"
     );
     assert!(
         dead.no_progress(0, true).is_none(),
@@ -925,7 +920,7 @@ fn queue_no_progress() {
     );
     assert!(
         dead.no_progress(0, false)
-            .is_some_and(|e| e.is(&ERR_STALL_CACHE_FULL)),
+            .is_some_and(|e| matches!(e, ProtocolError::StallCacheFull)),
         "dead state not stable across ticks"
     );
 
@@ -945,7 +940,7 @@ fn queue_no_progress() {
     room.insert(&h, true);
     assert!(
         room.no_progress(8, false)
-            .is_some_and(|e| e.is(&ERR_PEERS_UNAVAILABLE)),
+            .is_some_and(|e| matches!(e, ProtocolError::PeersUnavailable)),
         "guard did not fire with room before and after the pass"
     );
     assert!(

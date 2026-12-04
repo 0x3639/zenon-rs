@@ -16,10 +16,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
-use futures::future::BoxFuture;
-use futures::StreamExt;
 use k256::ecdsa::SigningKey;
+use libp2p::futures::StreamExt;
 use libp2p::multiaddr::Protocol as MaProtocol;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
@@ -27,11 +25,15 @@ use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{
     identify, kad, noise, ping, tcp, upnp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
-use parking_lot::{Mutex as SyncMutex, RwLock};
-use rand::Rng;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::atomic_view::AtomicView;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
+use zenon_common::rand::WyRand;
+use zenon_common::sync::{Mutex as SyncMutex, RwLock};
+use zenon_common::{zdebug, zinfo, zwarn};
 
 use super::bootstrap::AddrInfo;
 use super::identity::{
@@ -47,7 +49,7 @@ use super::stream_rw::{StreamMeta, StreamRw};
 use crate::config::DEFAULT_MAX_PENDING_PEERS;
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
-use crate::message::send;
+use crate::message::{send, BoxFuture};
 use crate::peer::Peer;
 use crate::peer_error::{decode_disc_reason, DiscReason, P2pError};
 use crate::protocol::Protocol;
@@ -337,8 +339,8 @@ pub struct Libp2pServer {
     peer_mu: Arc<RwLock<PeerTable>>,
     /// Per-peer exponential dial backoff (`backoff_mu` in `OWNERSHIP.tsv` row 38).
     backoff_mu: SyncMutex<HashMap<String, DialBackoff>>,
-    /// Lock-free handle to persistent peer database (`ArcSwapOption<PeerDb>`).
-    peerdb: ArcSwapOption<PeerDb>,
+    /// Lock-free handle to persistent peer database (`AtomicView<Option<Arc<PeerDb>>>`).
+    peerdb: AtomicView<Option<Arc<PeerDb>>>,
     refreshing_dht: Arc<std::sync::atomic::AtomicBool>,
     handles: RwLock<Option<Arc<RunningHandles>>>,
     swarm_handle: AsyncMutex<Option<JoinHandle<()>>>,
@@ -370,7 +372,7 @@ impl Libp2pServer {
             running: std::sync::atomic::AtomicBool::new(false),
             peer_mu: Arc::new(RwLock::new(PeerTable::default())),
             backoff_mu: SyncMutex::new(HashMap::new()),
-            peerdb: ArcSwapOption::empty(),
+            peerdb: AtomicView::new(Arc::new(None)),
             refreshing_dht: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handles: RwLock::new(None),
             swarm_handle: AsyncMutex::new(None),
@@ -416,7 +418,7 @@ impl Libp2pServer {
     }
 
     pub fn peerdb(&self) -> Option<Arc<PeerDb>> {
-        self.peerdb.load_full()
+        self.peerdb.load().as_ref().clone()
     }
 
     /// Number of peer slots reserved for outbound peers (`Server.reservedOutbound`).
@@ -512,7 +514,7 @@ impl Libp2pServer {
         if self.running.load(std::sync::atomic::Ordering::Acquire) {
             return Err(P2pError::ServerAlreadyRunning);
         }
-        tracing::info!("Starting Server (libp2p)");
+        zinfo!(target: targets::P2P, "Starting Server (libp2p)");
 
         let Some(ref priv_key) = self.cfg.private_key else {
             return Err(P2pError::other(
@@ -556,8 +558,8 @@ impl Libp2pServer {
                     self.cfg.peerstore_dir
                 ))
             })?;
-            self.peerdb.store(Some(pdb));
-            tracing::info!(path = %self.cfg.peerstore_dir, "peer database opened");
+            self.peerdb.store(Arc::new(Some(pdb)));
+            zinfo!(target: targets::P2P, path = %self.cfg.peerstore_dir, "peer database opened");
         }
 
         // Build rust-libp2p Swarm (always unwind PeerDb on any builder failure).
@@ -791,14 +793,15 @@ impl Libp2pServer {
                 tokio::spawn(async move {
                     let _g = guard;
                     if let Err(err) = srv.dial_peer(pi.clone()).await {
-                        tracing::debug!(peer = %pi.id, error = %err, "bootstrap dial failed");
+                        zdebug!(target: targets::P2P, peer = %pi.id, error = %err, "bootstrap dial failed");
                     }
                 });
             }
 
             let warm_dials = self.warm_bootstrap(&loop_wg);
             if self.cfg.bootstrap_peers.is_empty() && warm_dials == 0 {
-                tracing::warn!(
+                zwarn!(
+                    target: targets::P2P,
                     "no libp2p bootstrap peers configured and no remembered peers; node awaits inbound peers"
                 );
             }
@@ -837,12 +840,12 @@ impl Libp2pServer {
             });
         }
 
-        tracing::info!(addrs = ?swarm_shared.listen_addrs.read().as_slice(), "Listening (libp2p)");
+        zinfo!(target: targets::P2P, addrs = ?swarm_shared.listen_addrs.read().as_slice(), "Listening (libp2p)");
         Ok(())
     }
 
     fn cleanup_peerdb_only(&self) {
-        if let Some(pdb) = self.peerdb.swap(None) {
+        if let Some(pdb) = self.peerdb.swap(Arc::new(None)).as_ref().clone() {
             let _ = pdb.close();
         }
     }
@@ -907,7 +910,7 @@ impl Libp2pServer {
                 let _ = jh.await;
             }
 
-            let pdb = self.peerdb.swap(None);
+            let pdb = self.peerdb.swap(Arc::new(None)).as_ref().clone();
             let lwg = handles.map(|h| Arc::clone(&h.loop_wg));
             (lwg, pdb)
         };
@@ -919,7 +922,7 @@ impl Libp2pServer {
 
         if let Some(pdb) = peerdb {
             if let Err(err) = pdb.close() {
-                tracing::warn!(reason = %err, "error closing peer database");
+                zwarn!(target: targets::P2P, reason = %err, "error closing peer database");
             }
         }
     }
@@ -997,7 +1000,7 @@ impl Libp2pServer {
         let phs = match self.do_proto_handshake(&rw, &handles.our_handshake).await {
             Ok(h) => h,
             Err(err) => {
-                tracing::debug!(peer = %remote_peer, error = %err, "proto handshake failed");
+                zdebug!(target: targets::P2P, peer = %remote_peer, error = %err, "proto handshake failed");
                 rw.reset_and_drop().await;
                 handles.swarm_shared.close_peer_if_unadopted(remote_peer);
                 return;
@@ -1008,14 +1011,14 @@ impl Libp2pServer {
         let expected_id = match node_id_from_peer_id(&remote_peer) {
             Ok(id) => id,
             Err(err) => {
-                tracing::warn!(peer = %remote_peer, error = %err, "rejecting non-secp256k1 peer");
+                zwarn!(target: targets::P2P, peer = %remote_peer, error = %err, "rejecting non-secp256k1 peer");
                 rw.reset();
                 handles.swarm_shared.close_peer_nonblocking(remote_peer);
                 return;
             }
         };
         if remote_id != expected_id {
-            tracing::warn!(peer = %remote_peer, "NodeID mismatch; disconnecting peer");
+            zwarn!(target: targets::P2P, peer = %remote_peer, "NodeID mismatch; disconnecting peer");
             rw.reset();
             handles.swarm_shared.close_peer_nonblocking(remote_peer);
             return;
@@ -1081,7 +1084,7 @@ impl Libp2pServer {
             }
             AdoptOutcome::Refused(refusal) => {
                 handles.swarm_shared.close_peer_if_unadopted(remote_peer);
-                tracing::debug!(peer = %remote_peer, refusal, "rejecting inbound peer");
+                zdebug!(target: targets::P2P, peer = %remote_peer, refusal = refusal, "rejecting inbound peer");
                 rw.reset_and_drop().await;
                 return;
             }
@@ -1297,7 +1300,7 @@ impl Libp2pServer {
     }
 
     fn record_peer_connected(&self, pid: &PeerId, origin: Option<&Multiaddr>, extra: &[Multiaddr]) {
-        let Some(pdb) = self.peerdb.load_full() else {
+        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return;
         };
         let mut addrs = self
@@ -1311,7 +1314,7 @@ impl Libp2pServer {
     }
 
     fn warm_bootstrap(self: &Arc<Self>, loop_wg: &Arc<TaskCounter>) -> usize {
-        let Some(pdb) = self.peerdb.load_full() else {
+        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return 0;
         };
         let target = if self.cfg.min_connected_peers > 0 {
@@ -1343,7 +1346,7 @@ impl Libp2pServer {
                 let _g = guard;
                 if let Err(err) = srv.dial_peer(info.clone()).await {
                     srv.record_dial_failure(&pkey);
-                    tracing::debug!(peer = %info.id, error = %err, "warm-bootstrap dial failed");
+                    zdebug!(target: targets::P2P, peer = %info.id, error = %err, "warm-bootstrap dial failed");
                 } else {
                     srv.record_dial_success(&pkey);
                 }
@@ -1361,7 +1364,7 @@ impl Libp2pServer {
     }
 
     pub(crate) fn record_dial_failure(&self, peer_id: &str) {
-        if let Some(pdb) = self.peerdb.load_full() {
+        if let Some(pdb) = self.peerdb.load().as_ref().clone() {
             if let Ok(pid) = peer_id.parse::<PeerId>() {
                 pdb.record_dial_fail(&pid);
             }
@@ -1378,7 +1381,8 @@ impl Libp2pServer {
             .saturating_mul(1u128 << shift)
             .min(DIAL_BACKOFF_CAP.as_millis()) as i64;
         let jitter_range = ((base_ms as f64) * DIAL_BACKOFF_JITTER * 2.0).max(1.0) as i64;
-        let offset = rand::thread_rng().gen_range(0..jitter_range) - (jitter_range / 2);
+        let sample = (WyRand::from_entropy().next_u64() % (jitter_range as u64)) as i64;
+        let offset = sample - (jitter_range / 2);
         let wait_ms = (base_ms + offset).max(1) as u64;
         entry.next_dial = Instant::now() + Duration::from_millis(wait_ms);
     }
@@ -1546,7 +1550,7 @@ impl Libp2pServer {
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = ticker.tick() => {
-                    if let Some(pdb) = self.peerdb.load_full() {
+                    if let Some(pdb) = self.peerdb.load().as_ref().clone() {
                         pdb.expire();
                     }
                 }
@@ -1592,7 +1596,7 @@ impl Libp2pServer {
                 }
             }
         }
-        tracing::debug!(peer = %peer, %reason, "Removed libp2p peer");
+        zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed libp2p peer");
     }
     pub fn peers(&self) -> Vec<Arc<dyn Peer>> {
         self.peer_mu
@@ -1609,28 +1613,28 @@ impl Libp2pServer {
 
     pub fn add_peer_arc(self: &Arc<Self>, node: Node) {
         if self.cfg.no_dial {
-            tracing::warn!(%node, "AddPeer called with NoDial set; ignoring");
+            zwarn!(target: targets::P2P, node = %node, "AddPeer called with NoDial set; ignoring");
             return;
         }
         if !self.is_running() {
-            tracing::warn!(%node, "AddPeer called before Server.Start; ignoring");
+            zwarn!(target: targets::P2P, node = %node, "AddPeer called before Server.Start; ignoring");
             return;
         }
         let info = match node_to_addr_info(&node) {
             Ok(info) => info,
             Err(err) => {
-                tracing::warn!(%node, error = %err, "AddPeer: cannot convert node to multiaddr");
+                zwarn!(target: targets::P2P, node = %node, error = %err, "AddPeer: cannot convert node to multiaddr");
                 return;
             }
         };
         let Some(handles) = self.handles.read().clone() else {
-            tracing::warn!(%node, "AddPeer called while server handles unavailable; ignoring");
+            zwarn!(target: targets::P2P, node = %node, "AddPeer called while server handles unavailable; ignoring");
             return;
         };
         let srv = Arc::clone(self);
         handles.rt_handle.spawn(async move {
             if let Err(err) = srv.dial_peer(info.clone()).await {
-                tracing::warn!(peer = %info.id, error = %err, "AddPeer: dial failed");
+                zwarn!(target: targets::P2P, peer = %info.id, error = %err, "AddPeer: dial failed");
             }
         });
     }
@@ -2073,7 +2077,7 @@ async fn run_swarm_driver(
         });
         drop(pt);
         for pid in victims {
-            tracing::debug!(peer = %pid, "connmgr trimming unprotected connection");
+            zdebug!(target: targets::P2P, peer = %pid, "connmgr trimming unprotected connection");
             let _ = swarm.disconnect_peer_id(pid);
         }
     };
@@ -2189,7 +2193,7 @@ async fn run_swarm_driver(
                     SwarmEvent::NewExternalAddrCandidate { address } => {
                         // Do NOT confirm on a single candidate event; confirmation requires
                         // >= 4 distinct remote Identify observers via `obs_tracker`.
-                        tracing::trace!(%address, "external addr candidate observed (awaiting quorum)");
+                        zdebug!(target: targets::P2P, address = %address, "external addr candidate observed (awaiting quorum)");
                     }
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         // Strip trailing `/p2p/<peer_id>` from outbound dial multiaddrs so
@@ -2432,9 +2436,10 @@ pub fn derive_peer_id(key: &SigningKey) -> Result<PeerId, P2pError> {
 
 #[cfg(test)]
 mod tests {
-    use rand::rngs::OsRng;
+    use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::message::{expect_msg, send, MsgReader};
 
     async fn wait_for_peers(srv: &Libp2pServer, min_peers: usize, timeout: Duration) {
@@ -2451,7 +2456,7 @@ mod tests {
 
     #[test]
     fn inbound_reservation_and_origin_bounds_math() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let srv = Libp2pServer::new(Libp2pServerConfig {
             private_key: Some(key),
             max_peers: 60,
@@ -2464,7 +2469,7 @@ mod tests {
 
         // Capped at MaxPeers / 2 when MinConnectedPeers > MaxPeers / 2
         let srv_small = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 6,
             min_connected_peers: 10,
             ..Default::default()
@@ -2475,7 +2480,7 @@ mod tests {
 
         // NoDial reserves 0 outbound slots
         let srv_nodial = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 10,
             min_connected_peers: 4,
             no_dial: true,
@@ -2485,7 +2490,7 @@ mod tests {
         assert_eq!(srv_nodial.max_inbound_peers(), 10);
 
         // Exempt local/private/link-local/ip6zone origins return ""
-        let rand_pid = peer_id_from_ecdsa(&SigningKey::random(&mut OsRng)).unwrap();
+        let rand_pid = peer_id_from_ecdsa(&generate_key()).unwrap();
         for exempt in [
             "/ip4/127.0.0.1/tcp/35995",
             "/ip4/10.0.0.5/tcp/35995",
@@ -2512,17 +2517,17 @@ mod tests {
     #[tokio::test]
     async fn start_rejects_zero_max_peers_and_cleans_up_on_hook_failure() {
         let srv_zero = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 0,
             listen_addr: "127.0.0.1:0".into(),
             ..Default::default()
         });
         assert!(srv_zero.start_server().await.is_err());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("libp2p-test").unwrap();
         let pdb_path = dir.path().join("peerdb");
         let srv = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 4,
             listen_addr: "127.0.0.1:0".into(),
             peerstore_dir: pdb_path.to_string_lossy().into_owned(),
@@ -2544,10 +2549,10 @@ mod tests {
     /// and warm-bootstrap persistence across restart (`TestWarmBootstrapAcrossRestart`).
     #[tokio::test]
     async fn live_loopback_handshake_subprotocol_and_warm_bootstrap() {
-        let key_a = SigningKey::random(&mut OsRng);
-        let key_b = SigningKey::random(&mut OsRng);
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
+        let key_a = generate_key();
+        let key_b = generate_key();
+        let dir_a = ScratchDir::new("libp2p-test").unwrap();
+        let dir_b = ScratchDir::new("libp2p-test").unwrap();
 
         let (got_tx, got_rx) = oneshot::channel::<String>();
         let got_tx = Arc::new(SyncMutex::new(Some(got_tx)));
@@ -2744,7 +2749,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_waits_for_in_flight_dht_refresh_before_closing_dht() {
         let srv = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "refresh-stop-test".into(),
             max_peers: 8,
             discovery: true,
@@ -2807,8 +2812,8 @@ mod tests {
     /// Port of Go `TestStopRejectsInFlightDialAdoption` (`p2p/libp2p/server_test.go`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_rejects_in_flight_dial_adoption() {
-        let key_a = SigningKey::random(&mut OsRng);
-        let key_b = SigningKey::random(&mut OsRng);
+        let key_a = generate_key();
+        let key_b = generate_key();
 
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
             private_key: Some(key_a),
@@ -2882,7 +2887,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_handshake_cap_per_peer() {
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "pending-cap-target".into(),
             max_peers: 8,
             max_pending_peers: 2,
@@ -2898,7 +2903,7 @@ mod tests {
         };
 
         // Raw attacker libp2p host opens 5 stalled `/znn/eth/1` streams (> max_pending_peers=2).
-        let attacker_kp = ecdsa_to_libp2p_keypair(&SigningKey::random(&mut OsRng)).unwrap();
+        let attacker_kp = ecdsa_to_libp2p_keypair(&generate_key()).unwrap();
         let mut attacker_swarm = SwarmBuilder::with_existing_identity(attacker_kp)
             .with_tokio()
             .with_tcp(
@@ -2952,7 +2957,7 @@ mod tests {
                 .open_stream(pid_a, StreamProtocol::new(PROTO_ID))
                 .await
                 .unwrap();
-            use futures::AsyncWriteExt as _;
+            use libp2p::futures::AsyncWriteExt as _;
             let _ = s.write_all(&[0u8]).await;
             let _ = s.flush().await;
             held_streams.push(s);
@@ -2962,7 +2967,7 @@ mod tests {
 
         // Legitimate peer B must complete handshake well under HANDSHAKE_TIMEOUT (5s).
         let srv_b = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "pending-cap-legit".into(),
             max_peers: 8,
             no_dial: true,
@@ -2985,7 +2990,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn adopted_peer_survives_failed_second_handshake() {
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "second-hs-target".into(),
             max_peers: 8,
             no_dial: true,
@@ -2993,7 +2998,7 @@ mod tests {
             ..Default::default()
         });
         let srv_b = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "second-hs-dialer".into(),
             max_peers: 8,
             no_dial: true,
@@ -3035,9 +3040,9 @@ mod tests {
     /// Port of Go `TestDuplicateStreamAtCapacityIsResetNotClosed` (`p2p/libp2p/server_test.go`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn duplicate_stream_at_capacity_is_reset_not_closed() {
-        let key_b = SigningKey::random(&mut OsRng);
+        let key_b = generate_key();
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "dup-target".into(),
             max_peers: 1,
             no_dial: true,
@@ -3103,7 +3108,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_handshake_closes_unadopted_peer_under_lock() {
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "close-decision-target".into(),
             max_peers: 8,
             no_dial: true,
@@ -3119,7 +3124,7 @@ mod tests {
         }));
 
         let srv_b = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "close-decision-attacker".into(),
             max_peers: 8,
             no_dial: true,
@@ -3170,7 +3175,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_handshake_skips_close_while_dial_in_flight() {
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "dial-in-flight-target".into(),
             max_peers: 8,
             no_dial: true,
@@ -3178,7 +3183,7 @@ mod tests {
             ..Default::default()
         });
         let srv_b = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "dial-in-flight-dialer".into(),
             max_peers: 8,
             no_dial: true,
@@ -3262,7 +3267,7 @@ mod tests {
         // 1. TestInboundCannotTakeReservedSlotOverLoopback
         {
             let srv_a = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "reservation-target".into(),
                 max_peers: 2,
                 min_connected_peers: 1,
@@ -3278,7 +3283,7 @@ mod tests {
 
             let make_peer = |name: &str| {
                 Libp2pServer::new(Libp2pServerConfig {
-                    private_key: Some(SigningKey::random(&mut OsRng)),
+                    private_key: Some(generate_key()),
                     name: name.into(),
                     max_peers: 8,
                     no_dial: true,
@@ -3336,7 +3341,7 @@ mod tests {
 
         // 2. TestBootstrapRedialCountsOutboundOnly
         {
-            let key_c = SigningKey::random(&mut OsRng);
+            let key_c = generate_key();
             let listener_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port_c = listener_probe.local_addr().unwrap().port();
             drop(listener_probe);
@@ -3360,7 +3365,7 @@ mod tests {
             srv_c1.start_server().await.unwrap();
 
             let srv_a = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "redial-node".into(),
                 max_peers: 8,
                 min_connected_peers: 1,
@@ -3372,7 +3377,7 @@ mod tests {
             dial_until_connected(&srv_a, info_c.clone(), Duration::from_secs(10)).await;
 
             let srv_b = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "inbound-peer".into(),
                 max_peers: 8,
                 no_dial: true,
@@ -3419,7 +3424,7 @@ mod tests {
         // 3. TestDHTDialCountsOutboundOnly
         {
             let srv_a = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "discovery-node".into(),
                 max_peers: 8,
                 min_connected_peers: 1,
@@ -3430,7 +3435,7 @@ mod tests {
             srv_a.start_server().await.unwrap();
 
             let srv_b = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "inbound-peer".into(),
                 max_peers: 8,
                 no_dial: true,
@@ -3446,7 +3451,7 @@ mod tests {
             wait_for_peers(&srv_a, 1, Duration::from_secs(10)).await;
 
             let srv_c = Libp2pServer::new(Libp2pServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 name: "candidate".into(),
                 max_peers: 8,
                 discovery: true,
@@ -3487,9 +3492,9 @@ mod tests {
     /// verifies Identify `/znn/kad/1.0.0` isolation (#113.5).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dht_discovery_connects_indirect_peer() {
-        let key_a = SigningKey::random(&mut OsRng);
-        let key_b = SigningKey::random(&mut OsRng);
-        let key_c = SigningKey::random(&mut OsRng);
+        let key_a = generate_key();
+        let key_b = generate_key();
+        let key_c = generate_key();
 
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
             private_key: Some(key_a),
@@ -3567,7 +3572,7 @@ mod tests {
 
         // Also verify Identify gating (#113.5): a discovery-disabled peer D must NOT enter A's Kad table.
         let srv_d = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "no-kad-d".into(),
             max_peers: 8,
             discovery: false,
@@ -3608,7 +3613,7 @@ mod tests {
     #[tokio::test]
     async fn do_proto_handshake_fails_fast_on_bad_frame_with_stalled_write() {
         struct PendingWriter;
-        impl futures::AsyncWrite for PendingWriter {
+        impl libp2p::futures::AsyncWrite for PendingWriter {
             fn poll_write(
                 self: std::pin::Pin<&mut Self>,
                 _cx: &mut std::task::Context<'_>,
@@ -3644,7 +3649,7 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
         raw_tx.write_all(&frame).await.unwrap();
 
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let srv = Libp2pServer::new(Libp2pServerConfig {
             private_key: Some(key.clone()),
             max_peers: 8,
@@ -3755,8 +3760,8 @@ mod tests {
         }
 
         // Part B: Live loopback verification of (low=1, high=2, 1p + 2u -> closes 1 oldest).
-        let srv_key = SigningKey::random(&mut OsRng);
-        let adopted_key = SigningKey::random(&mut OsRng);
+        let srv_key = generate_key();
+        let adopted_key = generate_key();
         let srv = Libp2pServer::new(Libp2pServerConfig {
             private_key: Some(srv_key),
             max_peers: 1,
@@ -4014,7 +4019,7 @@ mod tests {
     /// the live database directory, leaving stored peers intact once unlocked.
     #[tokio::test]
     async fn locked_peerstore_dir_fails_start_without_quarantine() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("libp2p-test").unwrap();
         let pdb_path = dir.path().join("libp2p-peerstore");
         let held = PeerDb::open(&pdb_path).unwrap();
         let pid = PeerId::random();
@@ -4022,7 +4027,7 @@ mod tests {
         held.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
 
         let srv = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 4,
             listen_addr: "127.0.0.1:0".into(),
             peerstore_dir: pdb_path.to_string_lossy().into_owned(),
@@ -4058,13 +4063,13 @@ mod tests {
     /// never failing or hanging startup.
     #[tokio::test]
     async fn corrupt_peerstore_dir_recovers_on_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("libp2p-test").unwrap();
         let pdb_path = dir.path().join("libp2p-peerstore");
         std::fs::create_dir_all(&pdb_path).unwrap();
         std::fs::write(pdb_path.join("version"), b"corrupt-peerstore").unwrap();
 
         let srv = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 4,
             listen_addr: "127.0.0.1:0".into(),
             peerstore_dir: pdb_path.to_string_lossy().into_owned(),
@@ -4097,14 +4102,14 @@ mod tests {
     #[tokio::test]
     async fn outbound_origin_strips_p2p_and_clears_identified_on_close() {
         let srv_a = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 4,
             listen_addr: "127.0.0.1:0".into(),
             no_dial: true,
             ..Default::default()
         });
         let srv_b = Libp2pServer::new(Libp2pServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             max_peers: 4,
             listen_addr: "127.0.0.1:0".into(),
             no_dial: true,

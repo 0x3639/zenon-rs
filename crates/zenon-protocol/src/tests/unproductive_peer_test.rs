@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{encode_detailed_momentum, AccountBlock, DetailedMomentum, Momentum};
 use zenon_p2p::{msg_pipe, Msg, MsgWriter};
 
 use crate::clock::SteppedClock;
 use crate::downloader::{
-    AbsoluteHashFetcherFn, BlockFetcherFn, RelativeHashFetcherFn, ERR_BATCH_INCONCLUSIVE,
-    MAX_HASH_FETCH,
+    AbsoluteHashFetcherFn, BlockFetcherFn, RelativeHashFetcherFn, MAX_HASH_FETCH,
 };
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::{Peer, PeerSet};
@@ -37,13 +37,9 @@ fn send_new_block(
     tokio::spawn(async move {
         let raw = encode_detailed_momentum(&dm).expect("encode");
         let size = raw.len() as u32;
-        app.write_msg(Msg::with_declared_size(
-            NEW_BLOCK_MSG,
-            size,
-            bytes::Bytes::from(raw),
-        ))
-        .await
-        .expect("send NewBlockMsg");
+        app.write_msg(Msg::with_declared_size(NEW_BLOCK_MSG, size, raw))
+            .await
+            .expect("send NewBlockMsg");
     })
 }
 
@@ -663,8 +659,8 @@ struct BlockingInsertBridge {
     height: u64,
     entered: Notify,
     entered_flag: AtomicBool,
-    release_tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    release_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    release_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     err: Option<Error>,
 }
 
@@ -675,8 +671,8 @@ impl BlockingInsertBridge {
             height,
             entered: Notify::new(),
             entered_flag: AtomicBool::new(false),
-            release_tx: parking_lot::Mutex::new(Some(tx)),
-            release_rx: parking_lot::Mutex::new(Some(rx)),
+            release_tx: Mutex::with_rank(Some(tx), lock_rank::L6),
+            release_rx: Mutex::with_rank(Some(rx), lock_rank::L6),
             err,
         })
     }
@@ -1080,10 +1076,7 @@ async fn import_failure_after_complete_session_keeps_origin() {
     let clock = SteppedClock::new();
     let bridge = BlockingInsertBridge::new(
         10,
-        Some(Error::wrap(
-            Error::sentinel(&ERR_BATCH_INCONCLUSIVE),
-            "refused",
-        )),
+        Some(ProtocolError::batch_inconclusive(Error::msg("refused"))),
     );
     let pm = ProtocolManager::new_with_clock(
         1,

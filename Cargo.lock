@@ -87,15 +87,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3644,7 +3635,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -4672,31 +4662,20 @@ name = "zenon-p2p"
 version = "0.1.0"
 dependencies = [
  "aes",
- "alloy-rlp",
- "arc-swap",
- "bytes",
  "ctr",
- "fjall",
- "futures",
- "hex",
+ "curve25519-dalek",
  "hmac",
  "k256",
  "libp2p",
  "libp2p-stream",
- "num-bigint",
- "parking_lot",
- "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2",
  "sha3",
- "socket2 0.5.10",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "tracing",
  "zenon-common",
+ "zenon-store",
+ "zenon-testkit",
 ]
 
 [[package]]
@@ -4740,19 +4719,8 @@ dependencies = [
 name = "zenon-protocol"
 version = "0.1.0"
 dependencies = [
- "alloy-rlp",
- "bytes",
- "futures",
- "hex",
- "lru",
- "num-bigint",
- "parking_lot",
- "rand 0.8.8",
- "tempfile",
- "thiserror 2.0.21",
+ "ed25519-dalek",
  "tokio",
- "tokio-util",
- "tracing",
  "zenon-abi",
  "zenon-chain",
  "zenon-common",
@@ -4760,6 +4728,9 @@ dependencies = [
  "zenon-genesis",
  "zenon-nom",
  "zenon-p2p",
+ "zenon-pow",
+ "zenon-store",
+ "zenon-testkit",
  "zenon-vm",
 ]
 

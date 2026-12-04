@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use super::{noop_blocks, noop_rel, test_hash};
 use crate::downloader::peer::Peer;
-use crate::downloader::{Downloader, HashPack, ERR_BAD_PEER, ERR_EMPTY_HASH_SET, MAX_HASH_FETCH};
+use crate::downloader::{Downloader, HashPack, MAX_HASH_FETCH};
+use crate::error::ProtocolError;
 
 /// Answers a `getAbsHashes` request the way the protocol handler does:
 /// the count is capped at `MAX_HASH_FETCH`, a request above the remote head
@@ -100,7 +100,7 @@ fn mock_ancestor_chains(head: u64, remote_head: u64, fork_at: u64) -> (Arc<Downl
     let get_abs_hashes = Arc::new(move |from: u64, count: usize| {
         let hashes = peer_reply(remote_head, peer_hash, from, count);
         let tx = hash_tx.clone();
-        async move {
+        Box::pin(async move {
             let _ = tx
                 .send(HashPack {
                     peer_id: "test-peer".to_string(),
@@ -108,8 +108,7 @@ fn mock_ancestor_chains(head: u64, remote_head: u64, fork_at: u64) -> (Arc<Downl
                 })
                 .await;
             Ok(())
-        }
-        .boxed()
+        }) as crate::downloader::FetchFuture
     });
 
     let p = Peer::new(
@@ -171,7 +170,7 @@ async fn find_ancestor_oversized_reply() {
         let mut hashes = vec![Hash::ZERO; MAX_HASH_FETCH + 1];
         hashes[0] = test_hash(b's', 1);
         let tx = hash_tx.clone();
-        async move {
+        Box::pin(async move {
             let _ = tx
                 .send(HashPack {
                     peer_id: "test-peer".to_string(),
@@ -179,12 +178,15 @@ async fn find_ancestor_oversized_reply() {
                 })
                 .await;
             Ok(())
-        }
-        .boxed()
+        })
     });
 
     let err = d.inner.find_ancestor(&p).await.unwrap_err();
-    assert!(err.is(&ERR_BAD_PEER), "got {}, want ERR_BAD_PEER", err);
+    assert!(
+        matches!(err, ProtocolError::BadPeer),
+        "got {}, want BadPeer",
+        err
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -233,8 +235,8 @@ async fn find_ancestor_peer_below_window() {
 
     let err = d.inner.find_ancestor(&p).await.unwrap_err();
     assert!(
-        err.is(&ERR_EMPTY_HASH_SET),
-        "got {}, want ERR_EMPTY_HASH_SET",
+        matches!(err, ProtocolError::EmptyHashSet),
+        "got {}, want EmptyHashSet",
         err
     );
 }
@@ -294,7 +296,7 @@ async fn find_ancestor_reply_outside_window() {
                 .collect();
             hashes[c.match_index] = test_hash(b's', c.match_height);
             let tx = hash_tx.clone();
-            async move {
+            Box::pin(async move {
                 let _ = tx
                     .send(HashPack {
                         peer_id: "test-peer".to_string(),
@@ -302,14 +304,13 @@ async fn find_ancestor_reply_outside_window() {
                     })
                     .await;
                 Ok(())
-            }
-            .boxed()
+            })
         });
 
         let err = d.inner.find_ancestor(&p).await.unwrap_err();
         assert!(
-            err.is(&ERR_BAD_PEER),
-            "{}: got {}, want ERR_BAD_PEER",
+            matches!(err, ProtocolError::BadPeer),
+            "{}: got {}, want BadPeer",
             c.name,
             err
         );

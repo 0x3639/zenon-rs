@@ -1,17 +1,17 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use super::{noop_abs, noop_blocks, noop_rel};
 use crate::downloader::peer::Peer;
-use crate::downloader::{Block, Downloader, ImportDeferredError, Session};
-use crate::error::Error;
+use crate::downloader::{Block, Downloader, Session};
+use crate::error::{Error, ProtocolError};
 
 /// Port of `TestImportDeferred_PreservesPeerAndRetriesAfterExpiry`.
 #[tokio::test(start_paused = true)]
@@ -34,7 +34,7 @@ async fn import_deferred_preserves_peer_and_retries_after_expiry() {
     let rejected = Arc::new(AtomicI32::new(0));
     let retry_at = Instant::now() + Duration::from_millis(40);
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let entered_tx = Arc::new(Mutex::with_rank(Some(entered_tx), lock_rank::L6));
     let retried_early = Arc::new(AtomicI32::new(0));
 
     let attempts_c = Arc::clone(&attempts);
@@ -58,10 +58,10 @@ async fn import_deferred_preserves_peer_and_retries_after_expiry() {
                 }
                 return (
                     0,
-                    Some(Error::new(ImportDeferredError {
-                        retry_after: retry_at,
-                        cause: Some(Error::msg("cooldown active")),
-                    })),
+                    Some(ProtocolError::import_deferred(
+                        retry_at,
+                        Some(Error::msg("cooldown active")),
+                    )),
                 );
             }
             if Instant::now() < retry_at {
@@ -85,10 +85,7 @@ async fn import_deferred_preserves_peer_and_retries_after_expiry() {
             origin_peer: PEER_ID.to_string(),
             session: None,
         },
-        &Error::new(ImportDeferredError {
-            retry_after: retry_at,
-            cause: None,
-        }),
+        &ProtocolError::import_deferred(retry_at, None),
     );
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     assert_eq!(rejected.load(Ordering::SeqCst), 0);
@@ -159,7 +156,7 @@ async fn import_deferred_aborts_on_cancel_and_terminate() {
         });
 
         let (entered_tx, entered_rx) = oneshot::channel::<()>();
-        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let entered_tx = Arc::new(Mutex::with_rank(Some(entered_tx), lock_rank::L6));
         let attempts = Arc::new(AtomicI32::new(0));
 
         let attempts_c = Arc::clone(&attempts);
@@ -178,10 +175,10 @@ async fn import_deferred_aborts_on_cancel_and_terminate() {
                     }
                     return (
                         0,
-                        Some(Error::new(ImportDeferredError {
-                            retry_after: Instant::now() + Duration::from_secs(10),
-                            cause: Some(Error::msg("long cooldown")),
-                        })),
+                        Some(ProtocolError::import_deferred(
+                            Instant::now() + Duration::from_secs(10),
+                            Some(Error::msg("long cooldown")),
+                        )),
                     );
                 }
                 (0, None)
@@ -289,10 +286,10 @@ async fn import_deferred_retries_unsliced_batch_on_non_zero_index() {
             if n == 1 {
                 return (
                     1,
-                    Some(Error::new(ImportDeferredError {
-                        retry_after: Instant::now() + Duration::from_millis(20),
-                        cause: Some(Error::msg("side-chain deferred at index 1")),
-                    })),
+                    Some(ProtocolError::import_deferred(
+                        Instant::now() + Duration::from_millis(20),
+                        Some(Error::msg("side-chain deferred at index 1")),
+                    )),
                 );
             }
             second_len_c.store(batch.len() as i32, Ordering::SeqCst);

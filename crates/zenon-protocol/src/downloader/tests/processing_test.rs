@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use futures::FutureExt;
-use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::Duration;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
@@ -16,7 +15,7 @@ async fn processing_covers_the_import_handoff() {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let (imported_tx, imported_rx) = oneshot::channel::<()>();
 
-    let imported_tx = Arc::new(Mutex::new(Some(imported_tx)));
+    let imported_tx = Arc::new(Mutex::with_rank(Some(imported_tx), lock_rank::L6));
     let d = Downloader::new(
         Arc::new(|_| false),
         Arc::new(|_| None),
@@ -31,16 +30,18 @@ async fn processing_covers_the_import_handoff() {
         None,
     );
 
-    let hook_state = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let hook_state = Arc::new(Mutex::with_rank(
+        Some((entered_tx, release_rx)),
+        lock_rank::L6,
+    ));
     *d.inner.process_hook.lock() = Some(Arc::new(move |_| {
         let pair = hook_state.lock().take();
-        async move {
+        Box::pin(async move {
             if let Some((entered_tx, release_rx)) = pair {
                 let _ = entered_tx.send(());
                 let _ = release_rx.await;
             }
-        }
-        .boxed()
+        })
     }));
 
     // One delivered block at the head of the cache, as a finished session

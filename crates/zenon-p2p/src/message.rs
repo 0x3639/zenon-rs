@@ -1,22 +1,186 @@
 //! P2P message framing primitives, in-memory `MsgPipe`, and deadline wrapper (`p2p/message.go`).
 
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Read};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use alloy_rlp::{Decodable, Encodable, Header};
-use bytes::Bytes;
-use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::rlp::{self, RlpError};
 
-use crate::peer_error::{P2pError, PeerError, PeerErrorCode};
+use crate::peer_error::{DiscReason, P2pError, PeerError, PeerErrorCode};
+
+/// Standard boxed `Send` future alias (replaces `futures::future::BoxFuture`).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Canonical RLP encoder trait backed by `zenon_common::rlp` (zero `alloy-rlp`).
+pub trait RlpEncode {
+    fn rlp_encode(&self, out: &mut Vec<u8>);
+
+    fn rlp_to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.rlp_encode(&mut out);
+        out
+    }
+
+    fn rlp_length(&self) -> usize {
+        self.rlp_to_vec().len()
+    }
+}
+
+/// Canonical RLP decoder trait backed by `zenon_common::rlp` (zero `alloy-rlp`).
+pub trait RlpDecode: Sized {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError>;
+}
+
+impl RlpEncode for u64 {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_u64(*self, out);
+    }
+}
+
+impl RlpDecode for u64 {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        rlp::decode_u64(src)
+    }
+}
+
+impl RlpEncode for u32 {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_u64(u64::from(*self), out);
+    }
+}
+
+impl RlpDecode for u32 {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        let v = rlp::decode_u64(src)?;
+        Self::try_from(v).map_err(|_| RlpError::IntegerOverflow)
+    }
+}
+
+impl RlpEncode for u16 {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_u64(u64::from(*self), out);
+    }
+}
+
+impl RlpDecode for u16 {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        let v = rlp::decode_u64(src)?;
+        Self::try_from(v).map_err(|_| RlpError::IntegerOverflow)
+    }
+}
+
+impl RlpEncode for u8 {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_u64(u64::from(*self), out);
+    }
+}
+
+impl RlpDecode for u8 {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        let v = rlp::decode_u64(src)?;
+        Self::try_from(v).map_err(|_| RlpError::IntegerOverflow)
+    }
+}
+
+impl RlpEncode for DiscReason {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_u64(self.0, out);
+    }
+}
+
+impl RlpDecode for DiscReason {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(Self(rlp::decode_u64(src)?))
+    }
+}
+
+impl RlpEncode for [u8] {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(self, out);
+    }
+}
+
+impl<const N: usize> RlpEncode for [u8; N] {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(self, out);
+    }
+}
+
+impl<const N: usize> RlpDecode for [u8; N] {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        rlp::decode_fixed_bytes::<N>(src)
+    }
+}
+
+impl RlpEncode for Vec<u8> {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(self, out);
+    }
+}
+
+impl RlpDecode for Vec<u8> {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(rlp::decode_bytes(src)?.to_vec())
+    }
+}
+
+impl RlpEncode for str {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(self.as_bytes(), out);
+    }
+}
+
+impl RlpEncode for String {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(self.as_bytes(), out);
+    }
+}
+
+impl RlpDecode for String {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        let raw = rlp::decode_bytes(src)?;
+        Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+impl RlpEncode for Vec<String> {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::new();
+        for item in self {
+            item.rlp_encode(&mut body);
+        }
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
+    }
+}
+
+impl RlpDecode for Vec<String> {
+    fn rlp_decode(src: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(src)?;
+        let mut out = Vec::new();
+        while !payload.is_empty() {
+            out.push(String::rlp_decode(&mut payload)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: RlpEncode + ?Sized> RlpEncode for &T {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        (**self).rlp_encode(out);
+    }
+}
 
 /// Message payload buffer carrying an optional consumption notification for [`MsgPipeRw`].
 pub struct MsgPayload {
-    data: Bytes,
+    data: Vec<u8>,
     pos: usize,
     consumed: Option<oneshot::Sender<()>>,
 }
@@ -31,7 +195,7 @@ impl fmt::Debug for MsgPayload {
 }
 
 impl MsgPayload {
-    pub fn from_bytes(data: impl Into<Bytes>) -> Self {
+    pub fn from_bytes(data: impl Into<Vec<u8>>) -> Self {
         Self {
             data: data.into(),
             pos: 0,
@@ -40,7 +204,7 @@ impl MsgPayload {
     }
 
     pub fn empty() -> Self {
-        Self::from_bytes(Bytes::new())
+        Self::from_bytes(Vec::new())
     }
 
     pub(crate) fn attach_consumed(&mut self, tx: oneshot::Sender<()>) {
@@ -70,9 +234,15 @@ impl MsgPayload {
     }
 
     /// Consumes all remaining bytes and notifies any waiting [`MsgPipeRw`] sender.
-    pub fn read_all(&mut self) -> Bytes {
-        let out = self.data.slice(self.pos..);
-        self.pos = self.data.len();
+    pub fn read_all(&mut self) -> Vec<u8> {
+        let out = if self.pos == 0 {
+            std::mem::take(&mut self.data)
+        } else {
+            let rem = self.data[self.pos..].to_vec();
+            self.data.clear();
+            rem
+        };
+        self.pos = 0;
         self.signal_consumed();
         out
     }
@@ -112,8 +282,8 @@ pub struct Msg {
 
 impl Msg {
     /// Creates a message whose declared `size` matches `payload.len()`.
-    pub fn from_bytes(code: u64, payload: impl Into<Bytes>) -> Self {
-        let data: Bytes = payload.into();
+    pub fn from_bytes(code: u64, payload: impl Into<Vec<u8>>) -> Self {
+        let data: Vec<u8> = payload.into();
         let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
         Self {
             code,
@@ -124,7 +294,7 @@ impl Msg {
     }
 
     /// Creates a message with an explicit declared `size` (used to test mismatch/overflow guards).
-    pub fn with_declared_size(code: u64, size: u32, payload: impl Into<Bytes>) -> Self {
+    pub fn with_declared_size(code: u64, size: u32, payload: impl Into<Vec<u8>>) -> Self {
         Self {
             code,
             size,
@@ -135,17 +305,17 @@ impl Msg {
 
     /// Creates a message with an empty payload (`size = 0`).
     pub fn empty(code: u64) -> Self {
-        Self::from_bytes(code, Bytes::new())
+        Self::from_bytes(code, Vec::new())
     }
 
     /// Parses the RLP content of the message into `T`, matching Go `Msg.Decode`.
     ///
     /// Consumes the payload (notifying any waiting `MsgPipe` writer) and wraps RLP errors in
     /// [`PeerErrorCode::InvalidMsg`].
-    pub fn decode<T: Decodable>(&mut self) -> Result<T, P2pError> {
+    pub fn decode<T: RlpDecode>(&mut self) -> Result<T, P2pError> {
         let bytes = self.payload.read_all();
-        let mut slice = bytes.as_ref();
-        match T::decode(&mut slice) {
+        let mut slice = bytes.as_slice();
+        match T::rlp_decode(&mut slice) {
             Ok(val) => Ok(val),
             Err(err) => Err(P2pError::Peer(PeerError::new(
                 PeerErrorCode::InvalidMsg,
@@ -161,7 +331,7 @@ impl Msg {
     }
 
     /// Reads and returns all remaining payload bytes.
-    pub fn read_all(&mut self) -> Bytes {
+    pub fn read_all(&mut self) -> Vec<u8> {
         self.payload.read_all()
     }
 }
@@ -200,56 +370,65 @@ pub trait MsgReadWriter: MsgReader + MsgWriter {
 ///
 /// Encoding happens eagerly before the returned future suspends so callers do not hold
 /// references to `data` across `.await`.
-pub fn send<'a, W: MsgWriter + ?Sized, T: Encodable>(
+pub fn send<'a, W: MsgWriter + ?Sized, T: RlpEncode + ?Sized>(
     w: &'a W,
     msgcode: u64,
     data: &T,
 ) -> BoxFuture<'a, Result<(), P2pError>> {
-    let mut buf = Vec::with_capacity(data.length());
-    data.encode(&mut buf);
+    let buf = data.rlp_to_vec();
     Box::pin(async move {
         let size = u32::try_from(buf.len())
             .map_err(|_| P2pError::other("encoded message exceeds u32::MAX"))?;
-        w.write_msg(Msg::with_declared_size(msgcode, size, Bytes::from(buf)))
+        w.write_msg(Msg::with_declared_size(msgcode, size, buf))
+            .await
+    })
+}
+
+/// Writes pre-encoded RLP payload bytes with `msgcode`.
+pub fn send_raw<'a, W: MsgWriter + ?Sized>(
+    w: &'a W,
+    msgcode: u64,
+    payload: Vec<u8>,
+) -> BoxFuture<'a, Result<(), P2pError>> {
+    Box::pin(async move {
+        let size = u32::try_from(payload.len())
+            .map_err(|_| P2pError::other("encoded message exceeds u32::MAX"))?;
+        w.write_msg(Msg::with_declared_size(msgcode, size, payload))
             .await
     })
 }
 
 /// Encodes an empty RLP list `[]` (`0xc0`) and writes it with `msgcode` (Go `SendItems(w, code)`).
 pub async fn send_empty_list<W: MsgWriter + ?Sized>(w: &W, msgcode: u64) -> Result<(), P2pError> {
-    w.write_msg(Msg::from_bytes(msgcode, Bytes::from_static(&[0xc0])))
-        .await
+    w.write_msg(Msg::from_bytes(msgcode, vec![0xc0])).await
 }
 
 /// Encodes `elems` as an RLP list `[e1, e2, ...]` and writes a message with `msgcode` (`p2p.SendItems`).
 ///
-/// Encoding happens eagerly before returning the future so `&[&dyn Encodable]` is never
+/// Encoding happens eagerly before returning the future so `&[&dyn RlpEncode]` is never
 /// held across an `.await` point (preserving `Send` for spawned Tokio tasks).
 pub fn send_items<'a, W: MsgWriter + ?Sized>(
     w: &'a W,
     msgcode: u64,
-    elems: &[&(dyn Encodable + Sync)],
+    elems: &[&(dyn RlpEncode + Sync)],
 ) -> BoxFuture<'a, Result<(), P2pError>> {
-    let payload_len: usize = elems.iter().map(|e| e.length()).sum();
-    let header = Header {
-        list: true,
-        payload_length: payload_len,
-    };
-    let mut buf = Vec::with_capacity(header.length() + payload_len);
-    header.encode(&mut buf);
+    let mut body = Vec::new();
     for elem in elems {
-        elem.encode(&mut buf);
+        elem.rlp_encode(&mut body);
     }
+    let mut buf = Vec::with_capacity(rlp::list_header_len(body.len()) + body.len());
+    rlp::encode_list_header(body.len(), &mut buf);
+    buf.extend_from_slice(&body);
     Box::pin(async move {
         let size = u32::try_from(buf.len())
             .map_err(|_| P2pError::other("encoded message exceeds u32::MAX"))?;
-        w.write_msg(Msg::with_declared_size(msgcode, size, Bytes::from(buf)))
+        w.write_msg(Msg::with_declared_size(msgcode, size, buf))
             .await
     })
 }
 
 /// Reads a message from `r` and verifies its code and optionally its RLP-encoded content (`p2p.ExpectMsg`).
-pub async fn expect_msg<R: MsgReader + ?Sized, T: Encodable>(
+pub async fn expect_msg<R: MsgReader + ?Sized, T: RlpEncode + ?Sized>(
     r: &R,
     code: u64,
     content: Option<&T>,
@@ -264,8 +443,7 @@ pub async fn expect_msg<R: MsgReader + ?Sized, T: Encodable>(
     match content {
         None => msg.discard(),
         Some(expected) => {
-            let mut expected_enc = Vec::with_capacity(expected.length());
-            expected.encode(&mut expected_enc);
+            let expected_enc = expected.rlp_to_vec();
             if msg.size as usize != expected_enc.len() {
                 return Err(P2pError::other(format!(
                     "message size mismatch: got {}, want {}",
@@ -274,11 +452,11 @@ pub async fn expect_msg<R: MsgReader + ?Sized, T: Encodable>(
                 )));
             }
             let actual = msg.read_all();
-            if actual.as_ref() != expected_enc.as_slice() {
+            if actual.as_slice() != expected_enc.as_slice() {
                 return Err(P2pError::other(format!(
                     "message payload mismatch:\ngot:  {}\nwant: {}",
-                    hex::encode(&actual),
-                    hex::encode(&expected_enc)
+                    encode_hex(&actual),
+                    encode_hex(&expected_enc)
                 )));
             }
             Ok(())

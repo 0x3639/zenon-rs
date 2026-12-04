@@ -2,6 +2,8 @@
 
 use libp2p::multiaddr::Protocol as MaProtocol;
 use libp2p::{Multiaddr, PeerId};
+use zenon_common::logs::targets;
+use zenon_common::zwarn;
 
 use crate::peer_error::P2pError;
 
@@ -49,7 +51,8 @@ pub fn parse_bootstrap_peers(maddrs: &[String]) -> Result<Vec<AddrInfo>, P2pErro
             continue;
         }
         if s.starts_with("enode://") {
-            tracing::warn!(
+            zwarn!(
+                target: targets::P2P,
                 entry = s,
                 "ignoring legacy enode:// entry in BootstrapPeers; this field expects libp2p multiaddr format"
             );

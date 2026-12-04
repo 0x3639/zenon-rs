@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, ZERO_HASH};
 use zenon_nom::{DetailedMomentum, Momentum};
 
@@ -183,9 +183,16 @@ pub(crate) async fn expect_discarded(h: &mut TestHarness, inserted: &AtomicI32) 
 
 /// Lets a test flip `get_block` from "unknown" to "known" for chosen hashes
 /// while the loop is running.
-#[derive(Default)]
 pub(crate) struct ImportedSet {
     blocks: Mutex<HashMap<Hash, Arc<DetailedMomentum>>>,
+}
+
+impl Default for ImportedSet {
+    fn default() -> Self {
+        Self {
+            blocks: Mutex::with_rank(HashMap::new(), lock_rank::L6),
+        }
+    }
 }
 
 impl ImportedSet {
@@ -197,7 +204,7 @@ impl ImportedSet {
             map.insert(b.momentum.hash, b);
         }
         Arc::new(Self {
-            blocks: Mutex::new(map),
+            blocks: Mutex::with_rank(map, lock_rank::L6),
         })
     }
 

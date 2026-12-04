@@ -7,12 +7,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use bytes::Bytes;
-use futures::future::BoxFuture;
 use libp2p::{Multiaddr, PeerId};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::logs::targets;
+use zenon_common::zdebug;
 
 use super::stream_rw::StreamRw;
 use crate::discover::NodeId;
@@ -26,7 +28,9 @@ use crate::peer_error::{
     decode_disc_reason_lenient, disc_reason_for_error, encode_disc_reason, DiscReason, P2pError,
     PeerError, PeerErrorCode,
 };
-use crate::protocol::{sort_caps_by_name_and_version, Cap, Protocol};
+pub(crate) use crate::protocol::count_matching_protocols;
+pub use crate::protocol::ProtoRw;
+use crate::protocol::{compute_matched_protocols, sort_caps_by_name_and_version, Cap, Protocol};
 
 pub const LIBP2P_BASE_PROTOCOL_VERSION: u64 = BASE_PROTOCOL_VERSION;
 pub const LIBP2P_BASE_PROTOCOL_LENGTH: u64 = BASE_PROTOCOL_LENGTH;
@@ -57,132 +61,12 @@ impl PeerConn {
         if reason != DiscReason::NETWORK_ERROR {
             rw.limit_write_deadline(Instant::now() + DISC_WRITE_TIMEOUT);
             let payload = encode_disc_reason(reason);
-            let _ = rw
-                .write_msg(Msg::from_bytes(DISC_MSG, Bytes::from(payload)))
-                .await;
+            let _ = rw.write_msg(Msg::from_bytes(DISC_MSG, payload)).await;
             rw.close_graceful().await;
             return;
         }
         rw.reset_and_drop().await;
     }
-}
-
-/// Multiplexed subprotocol message stream (`libp2p.protoRW`).
-pub struct ProtoRw {
-    protocol: Protocol,
-    in_tx: mpsc::Sender<Msg>,
-    in_rx: Mutex<mpsc::Receiver<Msg>>,
-    closed: CancellationToken,
-    wstart_rx: Arc<Mutex<mpsc::Receiver<()>>>,
-    werr_tx: mpsc::Sender<Result<(), P2pError>>,
-    offset: u64,
-    w: Arc<dyn MsgWriter>,
-}
-
-impl MsgWriter for ProtoRw {
-    fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
-        Box::pin(async move {
-            if msg.code >= self.protocol.length {
-                return Err(P2pError::Peer(PeerError::new(
-                    PeerErrorCode::InvalidMsgCode,
-                    "not handled",
-                )));
-            }
-            msg.code += self.offset;
-            let got_token = {
-                let mut rx = self.wstart_rx.lock().await;
-                tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => false,
-                    tok = rx.recv() => tok.is_some(),
-                }
-            };
-            if !got_token {
-                return Err(P2pError::other("shutting down"));
-            }
-            let res = self.w.write_msg(msg).await;
-            let report = match &res {
-                Ok(()) => Ok(()),
-                Err(e) => Err(P2pError::other(e.to_string())),
-            };
-            let _ = self.werr_tx.send(report).await;
-            res
-        })
-    }
-}
-
-impl MsgReader for ProtoRw {
-    fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
-        Box::pin(async move {
-            let mut rx = self.in_rx.lock().await;
-            tokio::select! {
-                biased;
-                _ = self.closed.cancelled() => {
-                    Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
-                }
-                maybe = rx.recv() => match maybe {
-                    Some(mut msg) => {
-                        msg.code -= self.offset;
-                        Ok(msg)
-                    }
-                    None => Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))),
-                }
-            }
-        })
-    }
-}
-
-impl MsgReadWriter for ProtoRw {
-    fn closed(&self) -> Option<CancellationToken> {
-        Some(self.closed.clone())
-    }
-}
-
-pub(crate) fn count_matching_protocols(protocols: &[Protocol], caps: &[Cap]) -> usize {
-    let mut n = 0;
-    for cap in caps {
-        for proto in protocols {
-            if proto.name == cap.name && proto.version == cap.version {
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-struct MatchedProto {
-    protocol: Protocol,
-    offset: u64,
-}
-
-fn compute_matched_protocols(
-    protocols: &[Protocol],
-    caps: &[Cap],
-) -> HashMap<String, MatchedProto> {
-    let mut sorted = caps.to_vec();
-    sort_caps_by_name_and_version(&mut sorted);
-    let mut offset = LIBP2P_BASE_PROTOCOL_LENGTH;
-    let mut result: HashMap<String, MatchedProto> = HashMap::new();
-
-    'outer: for cap in &sorted {
-        for proto in protocols {
-            if proto.name == cap.name && proto.version == cap.version {
-                if let Some(old) = result.get(&cap.name) {
-                    offset -= old.protocol.length;
-                }
-                result.insert(
-                    cap.name.clone(),
-                    MatchedProto {
-                        protocol: proto.clone(),
-                        offset,
-                    },
-                );
-                offset += proto.length;
-                continue 'outer;
-            }
-        }
-    }
-    result
 }
 
 /// Connected remote peer over libp2p `/znn/eth/1` (`OWNERSHIP.tsv` row 39, `libp2p.Peer`).
@@ -194,8 +78,7 @@ pub struct Libp2pPeer {
     disc_rx: Mutex<Option<mpsc::Receiver<DiscReason>>>,
     proto_err_tx: mpsc::Sender<P2pError>,
     proto_err_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
-    wstart_tx: mpsc::Sender<()>,
-    werr_rx: Mutex<Option<mpsc::Receiver<Result<(), P2pError>>>>,
+    werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
     ping_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -220,7 +103,7 @@ impl fmt::Display for Libp2pPeer {
         write!(
             f,
             "Peer {} {}",
-            hex::encode(&self.rw.id.0[..8]),
+            encode_hex(&self.rw.id.0[..8]),
             self.rw.remote_addr
         )
     }
@@ -234,7 +117,6 @@ impl Libp2pPeer {
         closed.cancel();
         let (disc_tx, disc_rx) = mpsc::channel(1);
         let (proto_err_tx, proto_err_rx) = mpsc::channel(1);
-        let (wstart_tx, _) = mpsc::channel(1);
         let (_, werr_rx) = mpsc::channel(1);
         let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
         Arc::new(Self {
@@ -259,7 +141,6 @@ impl Libp2pPeer {
             disc_rx: Mutex::new(Some(disc_rx)),
             proto_err_tx,
             proto_err_rx: Mutex::new(Some(proto_err_rx)),
-            wstart_tx,
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -299,30 +180,24 @@ impl Libp2pPeer {
         };
 
         let closed = CancellationToken::new();
-        let (wstart_tx, wstart_rx) = mpsc::channel(1);
-        let wstart_rx = Arc::new(Mutex::new(wstart_rx));
         let (werr_tx, werr_rx) = mpsc::channel(1);
         let (disc_tx, disc_rx) = mpsc::channel(1);
         let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
 
-        let matched = compute_matched_protocols(protocols, &caps);
+        let matched = compute_matched_protocols(protocols, &caps, LIBP2P_BASE_PROTOCOL_LENGTH);
         let (proto_err_tx, proto_err_rx) = mpsc::channel(matched.len() + 2);
         let writer: Arc<dyn MsgWriter> = Arc::clone(&rw) as Arc<dyn MsgWriter>;
         let mut running = HashMap::with_capacity(matched.len());
         for (pname, mp) in matched {
-            let (in_tx, in_rx) = mpsc::channel(1);
             running.insert(
                 pname,
-                Arc::new(ProtoRw {
-                    protocol: mp.protocol,
-                    in_tx,
-                    in_rx: Mutex::new(in_rx),
-                    closed: closed.clone(),
-                    wstart_rx: Arc::clone(&wstart_rx),
-                    werr_tx: werr_tx.clone(),
-                    offset: mp.offset,
-                    w: Arc::clone(&writer),
-                }),
+                ProtoRw::new(
+                    mp.protocol,
+                    mp.offset,
+                    closed.clone(),
+                    werr_tx.clone(),
+                    Arc::clone(&writer),
+                ),
             );
         }
 
@@ -342,7 +217,6 @@ impl Libp2pPeer {
             disc_rx: Mutex::new(Some(disc_rx)),
             proto_err_tx,
             proto_err_rx: Mutex::new(Some(proto_err_rx)),
-            wstart_tx,
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -430,7 +304,6 @@ impl Libp2pPeer {
             });
         }
 
-        let _ = self.wstart_tx.send(()).await;
         for proto in self.running.values() {
             let me = Arc::clone(self);
             let proto_rw = Arc::clone(proto);
@@ -453,44 +326,31 @@ impl Libp2pPeer {
         let mut requested = false;
         let mut reason;
 
-        loop {
-            tokio::select! {
-                Some(wres) = werr_rx.recv() => {
-                    match wres {
-                        Ok(()) => {
-                            let _ = self.wstart_tx.send(()).await;
-                        }
-                        Err(err) => {
-                            tracing::debug!(peer = %self, error = %err, "write error");
-                            reason = DiscReason::NETWORK_ERROR;
-                            break;
-                        }
+        tokio::select! {
+            Some(err) = werr_rx.recv() => {
+                zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
+                reason = DiscReason::NETWORK_ERROR;
+            }
+            Some(err) = read_err_rx.recv() => {
+                match err {
+                    P2pError::Disc(r) => {
+                        zdebug!(target: targets::P2P, peer = %self, reason = %r, "remote requested disconnect");
+                        requested = true;
+                        reason = r;
+                    }
+                    other => {
+                        zdebug!(target: targets::P2P, peer = %self, error = %other, "read error");
+                        reason = DiscReason::NETWORK_ERROR;
                     }
                 }
-                Some(err) = read_err_rx.recv() => {
-                    match err {
-                        P2pError::Disc(r) => {
-                            tracing::debug!(peer = %self, reason = %r, "remote requested disconnect");
-                            requested = true;
-                            reason = r;
-                        }
-                        other => {
-                            tracing::debug!(peer = %self, error = %other, "read error");
-                            reason = DiscReason::NETWORK_ERROR;
-                        }
-                    }
-                    break;
-                }
-                Some(err) = proto_err_rx.recv() => {
-                    reason = disc_reason_for_error(&err);
-                    tracing::debug!(peer = %self, error = %err, %reason, "protocol error");
-                    break;
-                }
-                Some(r) = disc_rx.recv() => {
-                    tracing::debug!(peer = %self, reason = %r, "locally requested disconnect");
-                    reason = r;
-                    break;
-                }
+            }
+            Some(err) = proto_err_rx.recv() => {
+                reason = disc_reason_for_error(&err);
+                zdebug!(target: targets::P2P, peer = %self, error = %err, reason = %reason, "protocol error");
+            }
+            Some(r) = disc_rx.recv() => {
+                zdebug!(target: targets::P2P, peer = %self, reason = %r, "locally requested disconnect");
+                reason = r;
             }
         }
 
@@ -809,7 +669,7 @@ mod tests {
         }
     }
 
-    impl futures::AsyncRead for DropFlagReader {
+    impl libp2p::futures::AsyncRead for DropFlagReader {
         fn poll_read(
             mut self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
@@ -849,7 +709,7 @@ mod tests {
         }
     }
 
-    impl futures::AsyncWrite for StalledWriter {
+    impl libp2p::futures::AsyncWrite for StalledWriter {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,

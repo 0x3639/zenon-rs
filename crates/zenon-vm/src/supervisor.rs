@@ -302,19 +302,7 @@ impl Supervisor {
         block: &mut AccountBlock,
         momentum_height: u64,
     ) -> VmResult<(AccountBlockTransaction, bool)> {
-        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-            return Err(VmExecError::Other(
-                "can't apply BlockTypeContractSend".into(),
-            ));
-        }
-        let v = Arc::clone(self.verifier_ref());
-        let v_tx = Arc::clone(&v);
-        self.apply_block_with_status(
-            block,
-            None,
-            move |b| v.account_block_in_momentum(b),
-            move |tx, _| v_tx.account_block_transaction_in_momentum(tx, momentum_height),
-        )
+        self.apply_block_in_momentum_status_with_preverified(block, momentum_height, None)
     }
 
     /// Applies an account block in momentum context while consulting optional Stage-2

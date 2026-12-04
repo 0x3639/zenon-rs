@@ -66,15 +66,14 @@ pub fn node_id_from_peer_id(pid: &PeerId) -> Result<NodeId, P2pError> {
 
 #[cfg(test)]
 mod tests {
-    use rand::rngs::OsRng;
-
     use super::*;
+    use crate::config::generate_key;
 
     /// Ports of Go `identity_test.go`.
     #[test]
     fn identity_conversions_and_roundtrips() {
-        let key1 = SigningKey::random(&mut OsRng);
-        let key2 = SigningKey::random(&mut OsRng);
+        let key1 = generate_key();
+        let key2 = generate_key();
 
         let lp2p_kp = ecdsa_to_libp2p_keypair(&key1).unwrap();
         let secp_kp = lp2p_kp.clone().try_into_secp256k1().unwrap();

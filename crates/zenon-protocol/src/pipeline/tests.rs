@@ -1,0 +1,673 @@
+//! Comprehensive unit & integration tests for the v2 multi-core sync pipeline
+//! (Stages 1–5 + Stage 4b, C1 MVCC prefetch coherence, C3 anti-poisoning, PR #350 length guard,
+//! non-blocking `DeferSync`, `8x` miss budget, and `VmRunPanic` non-quarantine).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use zenon_chain::{Chain, Genesis};
+use zenon_common::math::WireInt;
+use zenon_common::params::ProtocolParams;
+use zenon_common::time::MockClock;
+use zenon_common::types::{AccountHeader, Hash, ZNN_TOKEN_STANDARD};
+use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
+use zenon_genesis::new_genesis_with_params;
+use zenon_nom::{
+    AccountBlock, DetailedMomentum, Momentum, MomentumContent, MomentumTransaction,
+    BLOCK_TYPE_USER_SEND,
+};
+use zenon_store::{MomentumCommitInput, Patch, StoreConfig, VersionedStore};
+use zenon_vm::verifier::VerifierError;
+use zenon_vm::VmError;
+
+use crate::clock::SteppedClock;
+use crate::error::ProtocolError;
+use crate::pipeline::{
+    classify_stage4b_mismatch, collect_prefetch_keys, prefetch_into_hot_cache,
+    preverify_momentum_cached, BodyAssemblyRing, ChangesHashKind, ChangesHashTask,
+    ChangesHashVerdict, DeferSyncSchedule, FetchedMomentum, PeerScoreTable, PipelineConfig,
+    PipelineControl, PrefetchPool, PreverifyPool, Stage4ItemOutcome, Stage4bBatchTracker,
+    VerifyingKeyCache, WindowedFetcherCoordinator, BODY_RING_SLOTS, HEADER_WINDOW_COUNT,
+    HEADER_WINDOW_SIZE,
+};
+use crate::request_budget::{
+    RequestBudget, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
+    REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_RATE,
+};
+use crate::sidechain_rejection::{
+    candidate_key, is_uncommitted_body_error, rememberable, RejectedCandidates,
+};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zenon-proto-pipe-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_signed_momentum(height: u64, prev: Hash) -> Momentum {
+    let mut m = Momentum {
+        version: 1,
+        chain_identifier: 1,
+        height,
+        previous_hash: prev,
+        timestamp_unix: 1_700_000_000 + height * 10,
+        ..Default::default()
+    };
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    m.public_key = USER1.public.to_vec();
+    m
+}
+
+fn make_signed_user_block(height: u64) -> AccountBlock {
+    let mut ab = AccountBlock {
+        version: 1,
+        chain_identifier: 1,
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: USER1.address,
+        to_address: USER2.address,
+        height,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from_u64(10),
+        ..Default::default()
+    };
+    ab.hash = ab.compute_hash();
+    ab.signature = USER1.sign(ab.hash.bytes()).to_vec();
+    ab.public_key = USER1.public.to_vec();
+    ab
+}
+
+fn test_chain_with_momentums(target_height: u64) -> (TempDirGuard, Arc<Chain>) {
+    let dir = TempDirGuard::new("chain");
+    let genesis_cfg = embedded_genesis();
+    let clock = Arc::new(MockClock::from_unix(
+        (genesis_cfg.genesis_timestamp_sec + 10_000) as i64,
+    ));
+    let params = Arc::new(
+        ProtocolParams::default()
+            .with_clock(clock)
+            .with_spork_address(genesis_cfg.spork_address),
+    );
+    let genesis = new_genesis_with_params(genesis_cfg, Arc::clone(&params));
+    let chain = Chain::with_params(
+        VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem"),
+        "mem",
+        false,
+        Some(genesis),
+        Arc::clone(&params),
+    );
+    chain.init().expect("chain init");
+    chain.start().expect("chain start");
+
+    for h in 2..=target_height {
+        let frontier = chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .get_frontier_momentum()
+            .unwrap()
+            .unwrap();
+        let mut m = Momentum {
+            version: 1,
+            chain_identifier: chain.chain_identifier(),
+            previous_hash: frontier.hash,
+            height: h,
+            timestamp_unix: frontier.timestamp_unix + 10,
+            ..Default::default()
+        };
+        m.hash = m.compute_hash();
+        m.signature = USER1.sign(m.hash.bytes()).to_vec();
+        m.public_key = USER1.public.to_vec();
+        let insert = chain.acquire_insert("pipeline test seed");
+        chain
+            .add_momentum_transaction(&insert, MomentumTransaction::new(m, Patch::new()))
+            .expect("add_momentum_transaction");
+        drop(insert);
+    }
+    (dir, chain)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Windowed fetcher (4 x 512), 4,096-slot body ring, Notify, DeferSync
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn stage1_windowed_fetcher_and_4096_body_ring_out_of_order_assembly() {
+    assert_eq!(HEADER_WINDOW_COUNT, 4);
+    assert_eq!(HEADER_WINDOW_SIZE, 512);
+    assert_eq!(BODY_RING_SLOTS, 4096);
+
+    let coord = WindowedFetcherCoordinator::new(2);
+    for i in 0..HEADER_WINDOW_COUNT {
+        coord.scores.register(format!("peer-{i}"));
+    }
+    assert_eq!(coord.active_window_count(), 0);
+
+    // Schedule all 4 concurrent windows of 512 headers each (2..=2049).
+    let windows = coord.schedule_header_windows(5_000, |_| true);
+    assert_eq!(windows.len(), HEADER_WINDOW_COUNT);
+    for (i, w) in windows.iter().enumerate() {
+        assert_eq!(w.start_height, 2 + (i as u64) * (HEADER_WINDOW_SIZE as u64));
+        assert_eq!(w.count, HEADER_WINDOW_SIZE);
+    }
+    assert_eq!(coord.active_window_count(), HEADER_WINDOW_COUNT);
+    assert!(coord.schedule_header_windows(5_000, |_| true).is_empty());
+
+    // Deliver bodies out-of-order into the 4,096-slot ring: 4, 3, then 2.
+    let m2 = make_signed_momentum(2, Hash::ZERO);
+    let m3 = make_signed_momentum(3, m2.hash);
+    let m4 = make_signed_momentum(4, m3.hash);
+
+    assert!(coord.ring.insert(FetchedMomentum {
+        source_peer: "peer-0".into(),
+        detailed: DetailedMomentum::new(m4.clone(), Vec::new()),
+    }));
+    assert!(
+        coord.ring.drain_contiguous(16).is_empty(),
+        "gap at height 2 blocks drain"
+    );
+
+    assert!(coord.ring.insert(FetchedMomentum {
+        source_peer: "peer-1".into(),
+        detailed: DetailedMomentum::new(m3.clone(), Vec::new()),
+    }));
+    assert!(
+        coord.ring.drain_contiguous(16).is_empty(),
+        "gap at height 2 still blocks drain"
+    );
+
+    // Wake a waiting consumer via Notify when height 2 arrives.
+    let ring = Arc::new(BodyAssemblyRing::new(2, 64));
+    assert!(ring.insert(FetchedMomentum {
+        source_peer: "p".into(),
+        detailed: DetailedMomentum::new(m3.clone(), Vec::new()),
+    }));
+    let ring_c = Arc::clone(&ring);
+    let waiter = tokio::spawn(async move { ring_c.wait_ready().await });
+    tokio::task::yield_now().await;
+    assert!(ring.insert(FetchedMomentum {
+        source_peer: "p".into(),
+        detailed: DetailedMomentum::new(m2.clone(), Vec::new()),
+    }));
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("Notify did not wake consumer")
+        .unwrap();
+    let drained = ring.drain_contiguous(8);
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].detailed.momentum.height, 2);
+    assert_eq!(drained[1].detailed.momentum.height, 3);
+
+    // Complete height 2 on coordinator and verify contiguous drain 2, 3, 4.
+    assert!(coord.ring.insert(FetchedMomentum {
+        source_peer: "peer-0".into(),
+        detailed: DetailedMomentum::new(m2, Vec::new()),
+    }));
+    let batch = coord.ring.drain_contiguous(16);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(
+        batch
+            .iter()
+            .map(|b| b.detailed.momentum.height)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+
+    // Peer scoring favors low-RTT, high-throughput peers.
+    let scores = PeerScoreTable::new();
+    scores.register("fast");
+    scores.register("slow");
+    scores.record_sample("fast", Duration::from_millis(5), 512);
+    scores.record_sample("slow", Duration::from_millis(250), 64);
+    let top = scores.top_peers(2, |_| true);
+    assert_eq!(top, vec!["fast".to_string(), "slow".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage1_non_blocking_defer_sync_parks_only_deferred_peer() {
+    let clock = SteppedClock::new();
+    let schedule = DeferSyncSchedule::new(clock.now_fn());
+    let resume_at = clock.now() + Duration::from_secs(30);
+    let ctrl = PipelineControl::DeferSync {
+        peer: "peer-a".into(),
+        resume_at,
+        from_height: 42,
+    };
+    if let PipelineControl::DeferSync {
+        peer,
+        resume_at: at,
+        from_height,
+    } = ctrl
+    {
+        schedule.defer(&peer, at, from_height);
+    }
+
+    assert!(schedule.is_deferred("peer-a"));
+    assert!(!schedule.is_deferred("peer-b"));
+    assert_eq!(schedule.get("peer-a"), Some((resume_at, 42)));
+
+    clock.advance(Duration::from_secs(30));
+    assert!(!schedule.is_deferred("peer-a"));
+    assert_eq!(schedule.get("peer-a"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Parallel pre-verify + VerifyingKeyCache + PR #350 length guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
+    let mut cache = VerifyingKeyCache::new(64);
+
+    // Valid momentum signature: first call is a cache miss, account block hits cache.
+    let m1 = make_signed_momentum(2, Hash::ZERO);
+    let dm1 = DetailedMomentum::new(m1.clone(), vec![make_signed_user_block(1)]);
+    let pv1 = preverify_momentum_cached(dm1, &mut cache);
+    assert!(pv1.mom_hash_checked && pv1.mom_hash_valid);
+    assert!(pv1.mom_sig_checked && pv1.mom_sig_valid);
+    assert_eq!(pv1.block_flags[0].hash_result(), Some(true));
+    assert_eq!(pv1.block_flags[0].ed25519_sig_result(), Some(true));
+    assert_eq!(cache.misses(), 1);
+    assert_eq!(cache.hits(), 1); // account block reused USER1's cached VerifyingKey!
+
+    // PR #350: malformed pubkey lengths (0, 31, 33) and sig lengths (0, 63, 65) NEVER panic
+    // and NEVER reject early — they record `mom_sig_valid == false` cleanly.
+    for (pk_len, sig_len) in [(0, 64), (31, 64), (33, 64), (32, 0), (32, 63), (32, 65)] {
+        let mut bad = m1.clone();
+        bad.public_key = vec![0xab; pk_len];
+        bad.signature = vec![0xcd; sig_len];
+        let dm = DetailedMomentum::new(bad, Vec::new());
+        let pv = preverify_momentum_cached(dm, &mut cache);
+        assert!(
+            !pv.mom_sig_valid,
+            "pk_len={pk_len}, sig_len={sig_len} must record mom_sig_valid=false"
+        );
+    }
+
+    // Invalid 32-byte curve point caches a negative entry so repeat lookups hit the LRU.
+    let invalid_point = {
+        let mut b = [0xffu8; 32];
+        b[0] = 0x02;
+        b
+    };
+    let before_neg = cache.negative_hits();
+    assert!(!cache.verify(&invalid_point, &[0u8; 32], &[0u8; 64]));
+    assert!(!cache.verify(&invalid_point, &[0u8; 32], &[0u8; 64]));
+    assert!(
+        cache.negative_hits() > before_neg,
+        "invalid curve point must cache negative entry"
+    );
+
+    // Parallel PreverifyPool produces bit-identical flags to serial preverify_momentum_cached.
+    let batch: Vec<(String, DetailedMomentum)> = (2..18u64)
+        .map(|h| {
+            let m = make_signed_momentum(h, Hash::ZERO);
+            let ab = make_signed_user_block(h);
+            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+        })
+        .collect();
+    let mut pool = PreverifyPool::spawn(4, 256, 64);
+    let par = pool.preverify_batch(batch.clone());
+    assert_eq!(par.len(), batch.len());
+    let mut serial_cache = VerifyingKeyCache::new(256);
+    for ((_, dm), out) in batch.into_iter().zip(par) {
+        let s = preverify_momentum_cached(dm, &mut serial_cache);
+        assert_eq!(out.preverified.mom_hash_valid, s.mom_hash_valid);
+        assert_eq!(out.preverified.mom_sig_valid, s.mom_sig_valid);
+        assert_eq!(out.preverified.block_flags, s.block_flags);
+    }
+    pool.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: MVCC snapshot prefetch + C1 HotStateCache snap_tx_id coherence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage3_prefetch_pool_and_c1_mvcc_tx_id_coherence() {
+    let dir = TempDirGuard::new("stage3");
+    let mut store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
+    let m1 = make_signed_momentum(1, Hash::ZERO);
+    let ab = make_signed_user_block(1);
+    let dm = DetailedMomentum::new(m1.clone(), vec![ab]);
+
+    let keys = collect_prefetch_keys(&dm);
+    assert!(!keys.is_empty(), "expected non-empty prefetch key set");
+
+    // Stage + drain height 1 so `frontier_view` advances to commit_tx_id = 1.
+    let mut p1 = Patch::new();
+    p1.put(&keys[0], b"v1");
+    store
+        .stage_momentum(MomentumCommitInput {
+            identifier: m1.identifier(),
+            momentum_proto: Vec::new(),
+            nom_patch: p1,
+            chain_cache_patch: Patch::new(),
+            consensus_ops: Vec::new(),
+            meta_ops: Vec::new(),
+        })
+        .expect("stage 1");
+    store.drain().expect("drain 1");
+
+    let fv = store.shared_frontier_view();
+    let hc = store.hot_cache();
+    let snap1 = fv.load();
+    let stale_tx_id = snap1.commit_tx_id();
+    let filled = prefetch_into_hot_cache(&snap1, &hc, &keys);
+    assert!(filled >= 1, "expected fresh snapshot prefetch fill");
+
+    // Advance store commit_tx_id to 2 and verify C1: stale `snap1` tx_id is REJECTED by
+    // `HotStateCache::try_prefetch_fill`!
+    let m2 = make_signed_momentum(2, m1.hash);
+    let mut p2 = Patch::new();
+    p2.put(&keys[0], b"v2");
+    store
+        .stage_momentum(MomentumCommitInput {
+            identifier: m2.identifier(),
+            momentum_proto: Vec::new(),
+            nom_patch: p2,
+            chain_cache_patch: Patch::new(),
+            consensus_ops: Vec::new(),
+            meta_ops: Vec::new(),
+        })
+        .expect("stage 2");
+    store.drain().expect("drain 2");
+    assert!(fv.load().commit_tx_id() > stale_tx_id);
+    assert!(
+        !hc.try_prefetch_fill(stale_tx_id, &keys[0], Some(b"v1")),
+        "C1: stale snap_tx_id prefetch MUST be rejected"
+    );
+
+    // PrefetchPool executes cleanly across a batch and shuts down deterministically.
+    let pool = PrefetchPool::spawn(2, fv, hc, 32);
+    pool.hint_momentum(&dm);
+    pool.shutdown();
+    let _ = store.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4b + C3: Strict < j ordering, wait-before-post-changesHash, >= i rewind,
+// anti-poisoning UncommittedBody vs poisoning SideChainRejected, VmRunPanic exclusion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage4b_strict_ordering_rewind_and_c3_split_disposition() {
+    let (_dir, chain) = test_chain_with_momentums(5);
+    let base_before_batch = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(1)
+        .unwrap()
+        .unwrap()
+        .identifier();
+
+    let m2 = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(2)
+        .unwrap()
+        .unwrap();
+    let m3 = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(3)
+        .unwrap()
+        .unwrap();
+    let m4 = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(4)
+        .unwrap()
+        .unwrap();
+    let m5 = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(5)
+        .unwrap()
+        .unwrap();
+
+    // Build valid patch at index 0 (height 2), mismatched empty-content patch at index 1
+    // (height 3), and post-changesHash error at index 2 (height 4).
+    let mut p2 = Patch::new();
+    p2.put(b"k2", b"v2");
+    let h2 = p2.hash();
+
+    let mut p3 = Patch::new();
+    p3.put(b"k3", b"v3");
+    let bad_h3 = Hash::new(&[0xba, 0xd3]);
+
+    let mut p4 = Patch::new();
+    p4.put(b"k4", b"v4");
+    let bad_h4 = Hash::new(&[0xba, 0xd4]);
+
+    let mut tracker = Stage4bBatchTracker::new(2);
+    tracker
+        .submit_hash_check(ChangesHashTask {
+            batch_index: 0,
+            momentum_id: m2.identifier(),
+            kind: ChangesHashKind::Momentum { has_content: false },
+            expected_hash: h2,
+            patch: p2,
+        })
+        .unwrap();
+    tracker
+        .submit_hash_check(ChangesHashTask {
+            batch_index: 1,
+            momentum_id: m3.identifier(),
+            kind: ChangesHashKind::Momentum { has_content: false },
+            expected_hash: bad_h3,
+            patch: p3,
+        })
+        .unwrap();
+    tracker
+        .submit_hash_check(ChangesHashTask {
+            batch_index: 2,
+            momentum_id: m4.identifier(),
+            kind: ChangesHashKind::Momentum { has_content: true },
+            expected_hash: bad_h4,
+            patch: p4,
+        })
+        .unwrap();
+
+    let items = vec![
+        (
+            "peer-a".to_string(),
+            DetailedMomentum::new(m2.clone(), Vec::new()),
+            Stage4ItemOutcome::Staged,
+        ),
+        (
+            "peer-a".to_string(),
+            DetailedMomentum::new(m3.clone(), Vec::new()),
+            Stage4ItemOutcome::PostChangesHashErr(ProtocolError::msg("later error at h3")),
+        ),
+        (
+            "peer-a".to_string(),
+            DetailedMomentum::new(m4.clone(), Vec::new()),
+            Stage4ItemOutcome::PreChangesHashErr(ProtocolError::msg("pre-hash error at h4")),
+        ),
+        (
+            "peer-a".to_string(),
+            DetailedMomentum::new(m5.clone(), Vec::new()),
+            Stage4ItemOutcome::Staged,
+        ),
+    ];
+
+    let rejected =
+        RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+    let insert = chain.acquire_insert("stage4b reconcile");
+    let outcome = tracker
+        .reconcile_and_commit(
+            &chain,
+            &insert,
+            &rejected,
+            base_before_batch,
+            &items,
+            4,
+            true,
+        )
+        .expect("reconcile_and_commit");
+    drop(insert);
+
+    // Strict `< j` + wait-before-post-changesHash law: index 1 (h=3) Stage-4b mismatch beats
+    // BOTH h=3's PostChangesHashErr AND h=4's PreChangesHashErr, AND rewinds chain to h=2!
+    assert_eq!(outcome.committed_prefix, 1);
+    assert_eq!(outcome.failed_index, Some(1));
+    let err = outcome.error.expect("expected mismatch error");
+    assert!(err.is_side_chain_rejected());
+    assert!(err.poisons_candidate_hash());
+    assert!(err.quarantines_peer());
+    assert_eq!(
+        err.verifier_error(),
+        Some(&VerifierError::MChangesHashInvalid)
+    );
+    assert_eq!(
+        chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .identifier()
+            .unwrap(),
+        m2.identifier(),
+        "chain MUST rewind >= i leaving exact verified prefix 1..=2"
+    );
+    assert!(chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_momentum_by_height(3)
+        .unwrap()
+        .is_none());
+
+    // Direct C3 split-disposition verification for non-empty Momentum & AccountBlock mismatches.
+    let non_empty_verdict = ChangesHashVerdict {
+        batch_index: 2,
+        momentum_id: m4.identifier(),
+        kind: ChangesHashKind::Momentum { has_content: true },
+        expected_hash: Hash::new(&[1]),
+        computed_hash: Hash::new(&[2]),
+    };
+    let err_non_empty = classify_stage4b_mismatch(&non_empty_verdict);
+    assert!(err_non_empty.is_uncommitted_body());
+    assert!(!err_non_empty.poisons_candidate_hash());
+    assert!(err_non_empty.quarantines_peer());
+
+    let ab_verdict = ChangesHashVerdict {
+        batch_index: 0,
+        momentum_id: m2.identifier(),
+        kind: ChangesHashKind::AccountBlock { block_index: 0 },
+        expected_hash: Hash::new(&[1]),
+        computed_hash: Hash::new(&[2]),
+    };
+    let err_ab = classify_stage4b_mismatch(&ab_verdict);
+    assert!(err_ab.is_uncommitted_body());
+    assert!(!err_ab.poisons_candidate_hash());
+    assert!(err_ab.quarantines_peer());
+
+    tracker.shutdown();
+}
+
+#[test]
+fn c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines() {
+    let ab = make_signed_user_block(1);
+    let mut m = Momentum {
+        version: 1,
+        chain_identifier: 1,
+        height: 2,
+        content: MomentumContent(vec![AccountHeader::new(ab.address, ab.identifier())]),
+        ..Default::default()
+    };
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    m.public_key = USER1.public.to_vec();
+    let detailed = DetailedMomentum::new(m.clone(), vec![ab]);
+
+    // 1. Non-empty momentum `MChangesHashInvalid` -> non-poisoning `UncommittedBody`.
+    let ch_err = ProtocolError::from(VerifierError::MChangesHashInvalid);
+    assert!(is_uncommitted_body_error(&detailed, &ch_err));
+
+    let rejected =
+        RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+    let verdict = crate::chain_bridge::reject_with(&rejected, &detailed, ch_err);
+    assert!(verdict.is_uncommitted_body());
+    assert!(!verdict.poisons_candidate_hash());
+    assert!(verdict.quarantines_peer());
+    let key = candidate_key(&detailed).unwrap();
+    assert!(
+        !rejected.has(key),
+        "C3: UncommittedBody MUST NOT poison rejected_candidates!"
+    );
+
+    // 2. Empty momentum `MChangesHashInvalid` -> poisoning `SideChainRejected`.
+    let empty_dm = DetailedMomentum::new(
+        Momentum {
+            content: MomentumContent::default(),
+            ..m
+        },
+        Vec::new(),
+    );
+    let empty_err = ProtocolError::from(VerifierError::MChangesHashInvalid);
+    assert!(!is_uncommitted_body_error(&empty_dm, &empty_err));
+    let empty_verdict = crate::chain_bridge::reject_with(&rejected, &empty_dm, empty_err);
+    assert!(empty_verdict.is_side_chain_rejected());
+    assert!(empty_verdict.poisons_candidate_hash());
+    assert!(empty_verdict.quarantines_peer());
+    assert!(rejected.has(candidate_key(&empty_dm).unwrap()));
+
+    // 3. `VmError::VmRunPanic` is NEVER rememberable, NEVER poisons, and NEVER quarantines!
+    let vm_panic = ProtocolError::from(VmError::VmRunPanic);
+    assert!(!rememberable(&vm_panic));
+    assert!(!vm_panic.poisons_candidate_hash());
+    assert!(!vm_panic.quarantines_peer());
+    let panic_verdict = crate::chain_bridge::reject_with(&rejected, &detailed, vm_panic);
+    assert!(panic_verdict.is_vm_run_panic());
+    assert!(!panic_verdict.poisons_candidate_hash());
+    assert!(!panic_verdict.quarantines_peer());
+    assert!(!rejected.has(key));
+}
+
+#[test]
+fn request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults() {
+    assert_eq!(REQUEST_LOOKUP_RATE, 8_192.0);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32_768.0);
+    assert_eq!(REQUEST_MISS_COST, 8.0);
+    assert_eq!(REQUEST_REPLY_BYTE_RATE, 16.0 * 1024.0 * 1024.0);
+    assert_eq!(REQUEST_REPLY_BYTE_BURST, 64.0 * 1024.0 * 1024.0);
+
+    let budget = RequestBudget::new(
+        "peer-miss",
+        REQUEST_LOOKUP_RATE,
+        REQUEST_LOOKUP_BURST,
+        REQUEST_REPLY_BYTE_RATE,
+        REQUEST_REPLY_BYTE_BURST,
+        None,
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+    );
+    let before = budget.lookup_tokens();
+    assert_eq!(
+        budget.reserve_lookups(REQUEST_MISS_COST),
+        Some(Duration::ZERO)
+    );
+    assert!((before - budget.lookup_tokens() - 8.0).abs() < 1e-6);
+
+    let cfg = PipelineConfig::default();
+    assert_eq!(cfg.header_windows, 4);
+    assert_eq!(cfg.header_window_size, 512);
+    assert_eq!(cfg.body_ring_slots, 4096);
+    assert_eq!(cfg.prefetch_threads, 8);
+    assert_eq!(cfg.changes_hash_threads, 2);
+}

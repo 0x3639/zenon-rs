@@ -5,13 +5,15 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 use k256::ecdsa::{SigningKey, VerifyingKey};
 use k256::EncodedPoint;
-use rand::Rng;
 
 use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::rand::WyRand;
+use zenon_common::rlp::{self, RlpError};
 
+use crate::message::{RlpDecode, RlpEncode};
 use crate::peer_error::P2pError;
 
 pub const NODE_ID_BITS: usize = 512;
@@ -62,13 +64,13 @@ impl NodeId {
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&hex::encode(self.0))
+        f.write_str(&encode_hex(&self.0))
     }
 }
 
 impl fmt::Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({})", hex::encode(&self.0[..8]))
+        write!(f, "NodeId({})", encode_hex(&self.0[..8]))
     }
 }
 
@@ -78,19 +80,15 @@ impl AsRef<[u8]> for NodeId {
     }
 }
 
-impl Encodable for NodeId {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.0.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        self.0.length()
+impl RlpEncode for NodeId {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(&self.0, out);
     }
 }
 
-impl Decodable for NodeId {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        Ok(Self(<[u8; 64]>::decode(buf)?))
+impl RlpDecode for NodeId {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(Self(rlp::decode_fixed_bytes::<64>(buf)?))
     }
 }
 
@@ -98,7 +96,7 @@ impl Decodable for NodeId {
 pub fn hex_id(input: &str) -> Result<NodeId, P2pError> {
     let trimmed = input.strip_prefix("0x").unwrap_or(input);
     let decoded =
-        hex::decode(trimmed).map_err(|e| P2pError::other(format!("invalid hex NodeID: {e}")))?;
+        decode_hex(trimmed).map_err(|e| P2pError::other(format!("invalid hex NodeID: {e}")))?;
     if decoded.len() != 64 {
         return Err(P2pError::other(format!(
             "wrong length, need 64 hex bytes, got {}",
@@ -178,7 +176,7 @@ pub(crate) fn ip_to_bytes(ip: IpAddr) -> Vec<u8> {
 }
 
 /// Parses raw RLP IP bytes into an `IpAddr` (accepting 4-byte IPv4, 16-byte IPv6, or empty -> 0.0.0.0).
-pub(crate) fn ip_from_bytes(bytes: &[u8]) -> Result<IpAddr, alloy_rlp::Error> {
+pub(crate) fn ip_from_bytes(bytes: &[u8]) -> Result<IpAddr, RlpError> {
     match bytes.len() {
         0 => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         4 => Ok(IpAddr::V4(Ipv4Addr::new(
@@ -189,7 +187,7 @@ pub(crate) fn ip_from_bytes(bytes: &[u8]) -> Result<IpAddr, alloy_rlp::Error> {
             arr.copy_from_slice(bytes);
             Ok(normalize_ip(IpAddr::V6(Ipv6Addr::from(arr))))
         }
-        _ => Err(alloy_rlp::Error::Custom("invalid IP byte length")),
+        got => Err(RlpError::InvalidLength { expected: 4, got }),
     }
 }
 
@@ -239,54 +237,29 @@ impl fmt::Display for Node {
     }
 }
 
-impl Encodable for Node {
-    fn encode(&self, out: &mut dyn BufMut) {
+impl RlpEncode for Node {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
         let ip_bytes = ip_to_bytes(self.ip);
-        let payload_len =
-            ip_bytes.as_slice().length() + self.udp.length() + self.tcp.length() + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        ip_bytes.as_slice().encode(out);
-        self.udp.encode(out);
-        self.tcp.encode(out);
-        self.id.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let ip_bytes = ip_to_bytes(self.ip);
-        let payload_len =
-            ip_bytes.as_slice().length() + self.udp.length() + self.tcp.length() + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+        let mut body = Vec::with_capacity(rlp::bytes_encoded_len(&ip_bytes) + 6 + 66);
+        rlp::encode_bytes(&ip_bytes, &mut body);
+        rlp::encode_u64(u64::from(self.udp), &mut body);
+        rlp::encode_u64(u64::from(self.tcp), &mut body);
+        self.id.rlp_encode(&mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Node {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let ip_bytes = alloy_rlp::Bytes::decode(&mut payload)?;
-        let ip = ip_from_bytes(&ip_bytes)?;
-        let udp = u16::decode(&mut payload)?;
-        let tcp = u16::decode(&mut payload)?;
-        let id = NodeId::decode(&mut payload)?;
+impl RlpDecode for Node {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let ip_bytes = rlp::decode_bytes(&mut payload)?;
+        let ip = ip_from_bytes(ip_bytes)?;
+        let udp = u16::rlp_decode(&mut payload)?;
+        let tcp = u16::rlp_decode(&mut payload)?;
+        let id = NodeId::rlp_decode(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Node::new(id, ip, udp, tcp))
     }
@@ -415,37 +388,31 @@ pub fn hash_at_distance(a: &[u8; 32], n: usize) -> [u8; 32] {
         (32 - n / 8 - 1, 1u8 << ((n % 8) - 1))
     };
     b[pos] ^= bit;
-    let mut rng = rand::thread_rng();
-    for slot in &mut b[pos + 1..] {
-        *slot = rng.gen();
-    }
+    let mut rng = WyRand::from_entropy();
+    rng.fill_bytes(&mut b[pos + 1..]);
     b
 }
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigUint;
-    use rand::rngs::OsRng;
+    use zenon_common::math::U256;
 
     use super::*;
+    use crate::config::generate_key;
 
-    fn secp256k1_p() -> BigUint {
-        BigUint::parse_bytes(
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F",
-            16,
-        )
-        .unwrap()
+    fn secp256k1_p() -> U256 {
+        let bytes =
+            decode_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F").unwrap();
+        U256::from_be_slice(&bytes).unwrap()
     }
 
-    fn fill_32(v: &BigUint) -> [u8; 32] {
-        let bytes = v.to_bytes_be();
-        assert!(bytes.len() <= 32);
+    fn fill_32(v: &U256) -> [u8; 32] {
         let mut out = [0u8; 32];
-        out[32 - bytes.len()..].copy_from_slice(&bytes);
+        v.to_be_bytes_into(&mut out);
         out
     }
 
-    fn make_id(x: &BigUint, y: &BigUint) -> NodeId {
+    fn make_id(x: &U256, y: &U256) -> NodeId {
         let mut raw = [0u8; 64];
         raw[..32].copy_from_slice(&fill_32(x));
         raw[32..].copy_from_slice(&fill_32(y));
@@ -470,40 +437,43 @@ mod tests {
         small_x_id.pubkey().expect("small-x valid");
         small_y_id.pubkey().expect("small-y valid");
 
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let gen_id = privkey_id(&key);
         let got_pub = gen_id.pubkey().expect("generated key valid");
         assert_eq!(got_pub, *key.verifying_key());
 
         let mut non_canonical_x = small_x_id;
-        let x_plus_p = BigUint::from_bytes_be(&small_x_id.0[..32]) + &p;
+        let x_plus_p = U256::from_be_slice(&small_x_id.0[..32])
+            .unwrap()
+            .checked_add(p)
+            .unwrap();
         non_canonical_x.0[..32].copy_from_slice(&fill_32(&x_plus_p));
 
         let mut non_canonical_y = small_y_id;
-        let y_plus_p = BigUint::from_bytes_be(&small_y_id.0[32..]) + &p;
+        let y_plus_p = U256::from_be_slice(&small_y_id.0[32..])
+            .unwrap()
+            .checked_add(p)
+            .unwrap();
         non_canonical_y.0[32..].copy_from_slice(&fill_32(&y_plus_p));
 
-        let max_u256 = (BigUint::from(1u32) << 256) - BigUint::from(1u32);
+        let max_u256 = U256::MAX;
 
         let invalid = [
             ("x = canonicalX + P", non_canonical_x),
             ("y = canonicalY + P", non_canonical_y),
             (
                 "x == P",
-                make_id(&p, &BigUint::from_bytes_be(&small_x_id.0[32..])),
+                make_id(&p, &U256::from_be_slice(&small_x_id.0[32..]).unwrap()),
             ),
             (
                 "y == P",
-                make_id(&BigUint::from_bytes_be(&small_y_id.0[..32]), &p),
+                make_id(&U256::from_be_slice(&small_y_id.0[..32]).unwrap(), &p),
             ),
             ("x == P and y == P", make_id(&p, &p)),
-            ("x == 2^256-1", make_id(&max_u256, &BigUint::from(1u32))),
-            ("y == 2^256-1", make_id(&BigUint::from(1u32), &max_u256)),
+            ("x == 2^256-1", make_id(&max_u256, &U256::ONE)),
+            ("y == 2^256-1", make_id(&U256::ONE, &max_u256)),
             ("zero point (0, 0)", NodeId::ZERO),
-            (
-                "off-curve (1, 2)",
-                make_id(&BigUint::from(1u32), &BigUint::from(2u32)),
-            ),
+            ("off-curve (1, 2)", make_id(&U256::ONE, &U256::from_u64(2))),
         ];
 
         for (name, id) in invalid {
@@ -516,7 +486,7 @@ mod tests {
 
     #[test]
     fn parse_node_and_distance_helpers() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let id = privkey_id(&key);
 
         let raw = format!("enode://{id}@10.3.58.6:30303?discport=30301");
@@ -556,8 +526,8 @@ mod tests {
 
         // RLP roundtrip
         let mut buf = Vec::new();
-        n.encode(&mut buf);
-        let dec = Node::decode(&mut buf.as_slice()).unwrap();
+        n.rlp_encode(&mut buf);
+        let dec = Node::rlp_decode(&mut buf.as_slice()).unwrap();
         assert_eq!(dec, n);
 
         // Distance helpers

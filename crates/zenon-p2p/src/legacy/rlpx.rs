@@ -1,6 +1,7 @@
 //! RLPx v4 encryption handshake (`ECIES_AES128_SHA256`), AES-256-CTR + FIPS-202 `Sha3_256`
 //! authenticated framing, and protocol handshake (`p2p/legacy/rlpx.go`).
 
+use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -8,28 +9,25 @@ use std::time::{Duration, Instant, SystemTime};
 
 use aes::cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use aes::{Aes128, Aes256};
-use alloy_rlp::{Decodable, Encodable};
-use bytes::Bytes;
 use ctr::Ctr128BE;
-use futures::future::BoxFuture;
 use hmac::{Hmac, Mac};
 use k256::ecdh::diffie_hellman;
 use k256::ecdsa::{SigningKey, VerifyingKey};
 use k256::EncodedPoint;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Sha3_256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 
-use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::crypto::{fill_random_bytes, keccak256, secp256k1_recover_pubkey};
+use zenon_common::sync::Mutex as SyncMutex;
 
 use super::peer::{ProtoHandshake, BASE_PROTOCOL_MAX_MSG_SIZE, DISC_MSG, HANDSHAKE_MSG};
 use super::server::{Transport, FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
+use crate::config::generate_key;
 use crate::discover::{privkey_id, sign_hash, Node, NodeId};
-use crate::message::{Msg, MsgReadWriter, MsgReader, MsgWriter};
+use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer_error::{decode_disc_reason_lenient, DiscReason, P2pError};
 
 pub const MAX_UINT24: u32 = 0x00ff_ffff;
@@ -60,9 +58,16 @@ const ZERO_HEADER: [u8; 3] = [0xC2, 0x80, 0x80];
 const ZERO16: [u8; 16] = [0u8; 16];
 
 /// Error returned when an ECIES public key is invalid, off-curve, identity, or non-canonical.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("ecies: invalid public key")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrInvalidPublicKey;
+
+impl fmt::Display for ErrInvalidPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ecies: invalid public key")
+    }
+}
+
+impl std::error::Error for ErrInvalidPublicKey {}
 
 // ---------------------------------------------------------------------------
 // ECIES_AES128_SHA256 (go-ethereum/crypto/ecies)
@@ -124,14 +129,14 @@ pub fn ecies_encrypt(
     s1: &[u8],
     s2: &[u8],
 ) -> Result<Vec<u8>, P2pError> {
-    let eph = SigningKey::random(&mut OsRng);
+    let eph = generate_key();
     let z = ecdh_shared(&eph, pub_key);
     let k = concat_kdf_sha256_32(&z, s1);
     let ke = &k[..16];
     let km = Sha256::digest(&k[16..32]);
 
     let mut iv = [0u8; 16];
-    OsRng.fill_bytes(&mut iv);
+    fill_random_bytes(&mut iv).map_err(|e| P2pError::other(format!("os rng failed: {e}")))?;
 
     let mut em = Vec::with_capacity(16 + plaintext.len());
     em.extend_from_slice(&iv);
@@ -253,8 +258,9 @@ pub(crate) struct EncHandshake {
 impl EncHandshake {
     fn new_initiator(remote_id: NodeId) -> Result<Self, P2pError> {
         let mut init_nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut init_nonce);
-        let random_priv_key = SigningKey::random(&mut OsRng);
+        fill_random_bytes(&mut init_nonce)
+            .map_err(|e| P2pError::other(format!("os rng failed: {e}")))?;
+        let random_priv_key = generate_key();
         let remote_pub = remote_id
             .pubkey()
             .map_err(|e| P2pError::other(format!("bad remoteID: {e}")))?;
@@ -356,9 +362,10 @@ pub(crate) fn decode_auth_msg(
     token: Option<&[u8; 32]>,
     auth: &[u8],
 ) -> Result<EncHandshake, P2pError> {
-    let random_priv_key = SigningKey::random(&mut OsRng);
+    let random_priv_key = generate_key();
     let mut resp_nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut resp_nonce);
+    fill_random_bytes(&mut resp_nonce)
+        .map_err(|e| P2pError::other(format!("os rng failed: {e}")))?;
 
     let msg = decrypt(prv, auth)
         .map_err(|e| P2pError::other(format!("could not decrypt auth message ({e})")))?;
@@ -545,8 +552,8 @@ pub struct RlpxFrameReader<R> {
 
 impl<W: AsyncWrite + Unpin> RlpxFrameWriter<W> {
     pub async fn write_msg(&mut self, mut msg: Msg) -> Result<(), P2pError> {
-        let mut ptype = Vec::with_capacity(msg.code.length());
-        msg.code.encode(&mut ptype);
+        let mut ptype = Vec::with_capacity(msg.code.rlp_length());
+        msg.code.rlp_encode(&mut ptype);
 
         // Compute frame size in u64 to prevent overflow (issue #108).
         let fsize64 = (ptype.len() as u64) + u64::from(msg.size);
@@ -671,8 +678,8 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
         self.dec.apply_keystream(&mut framebuf);
 
         let mut content = &framebuf[..fsize as usize];
-        let code = u64::decode(&mut content)?;
-        let payload = Bytes::copy_from_slice(content);
+        let code = u64::rlp_decode(&mut content)?;
+        let payload = content.to_vec();
         Ok(Msg {
             code,
             size: payload.len() as u32,
@@ -733,7 +740,7 @@ enum WriteState<W> {
 pub struct Rlpx<R, W> {
     reader: Mutex<ReadState<R>>,
     writer: Mutex<WriteState<W>>,
-    max_frame_size: parking_lot::Mutex<Option<Arc<AtomicU32>>>,
+    max_frame_size: SyncMutex<Option<Arc<AtomicU32>>>,
     /// Shared deadline covering both encryption and protocol handshakes, matching Go
     /// `newRLPX`'s single `fd.SetDeadline(time.Now().Add(handshakeTimeout))`.
     handshake_deadline: Instant,
@@ -753,7 +760,7 @@ where
         Arc::new(Self {
             reader: Mutex::new(ReadState::Raw(reader)),
             writer: Mutex::new(WriteState::Raw(writer)),
-            max_frame_size: parking_lot::Mutex::new(None),
+            max_frame_size: SyncMutex::new(None),
             handshake_deadline: Instant::now() + timeout,
             closed: CancellationToken::new(),
         })
@@ -938,10 +945,9 @@ where
                     let mut wg = self.writer.lock().await;
                     match &mut *wg {
                         WriteState::Framed(fw) => {
-                            let mut buf = Vec::with_capacity(our.length());
-                            our.encode(&mut buf);
-                            fw.write_msg(Msg::from_bytes(HANDSHAKE_MSG, Bytes::from(buf)))
-                                .await
+                            let mut buf = Vec::with_capacity(our.rlp_length());
+                            our.rlp_encode(&mut buf);
+                            fw.write_msg(Msg::from_bytes(HANDSHAKE_MSG, buf)).await
                         }
                         _ => Err(P2pError::other("transport not framed")),
                     }
@@ -993,7 +999,7 @@ where
                         if !rem.is_zero() {
                             let _ = tokio::time::timeout(
                                 rem,
-                                fw.write_msg(Msg::from_bytes(DISC_MSG, Bytes::from(disc_payload))),
+                                fw.write_msg(Msg::from_bytes(DISC_MSG, disc_payload)),
                             )
                             .await;
                         }
@@ -1049,9 +1055,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Poll};
 
-    use num_bigint::BigUint;
-    use parking_lot::Mutex as SyncMutex;
     use tokio::io::ReadBuf;
+    use zenon_common::encoding::hex::decode_hex;
+    use zenon_common::math::U256;
 
     use super::*;
     use crate::legacy::peer::BASE_PROTOCOL_VERSION;
@@ -1172,7 +1178,7 @@ mod tests {
     }
 
     fn handshake_of_size(n: usize) -> ProtoHandshake {
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let mut hs = ProtoHandshake {
             version: BASE_PROTOCOL_VERSION,
             name: String::new(),
@@ -1182,7 +1188,7 @@ mod tests {
         };
         for pad in (0..=n).rev() {
             hs.name = "a".repeat(pad);
-            let len = hs.length();
+            let len = hs.rlp_length();
             if len == n {
                 return hs;
             }
@@ -1195,9 +1201,9 @@ mod tests {
 
     #[test]
     fn frame_bound_leaves_room_for_longest_code() {
-        assert_eq!(SHORT_CODE.length(), 1);
-        assert_eq!(LONG_CODE.length(), 9);
-        assert_eq!(u64::MAX.length(), 9);
+        assert_eq!(SHORT_CODE.rlp_length(), 1);
+        assert_eq!(LONG_CODE.rlp_length(), 9);
+        assert_eq!(u64::MAX.rlp_length(), 9);
         assert_eq!(MAX_FRAME_SIZE, MAX_MESSAGE_SIZE + 9);
     }
 
@@ -1221,7 +1227,7 @@ mod tests {
             (LONG_CODE, MAX_MESSAGE_SIZE + 1, false),
         ];
         for (code, size, accepted) in cases {
-            let frame = code.length() as u32 + size;
+            let frame = code.rlp_length() as u32 + size;
             assert_eq!(frame <= MAX_FRAME_SIZE, accepted);
             let (mut w, mut r, wire) = new_frame_pair(true);
             if accepted {
@@ -1230,7 +1236,7 @@ mod tests {
                 let mut got = r.read_msg().await.unwrap();
                 assert_eq!(got.code, code);
                 assert_eq!(got.size, size);
-                assert_eq!(got.read_all().as_ref(), p.as_slice());
+                assert_eq!(got.read_all().as_slice(), p.as_slice());
             } else {
                 w.write_raw_header(frame).await.unwrap();
                 let err = r.read_msg().await.unwrap_err();
@@ -1283,14 +1289,14 @@ mod tests {
 
         // Overflowing uint32 sizes rejected without corrupting cipher state.
         for size in [u32::MAX, u32::MAX - 1] {
-            let msg = Msg::with_declared_size(SHORT_CODE, size, Bytes::new());
+            let msg = Msg::with_declared_size(SHORT_CODE, size, Vec::new());
             assert!(w.write_msg(msg).await.is_err());
         }
         assert!(w
             .write_msg(Msg::with_declared_size(
                 SHORT_CODE,
                 MAX_FRAME_SIZE + 1,
-                Bytes::new()
+                Vec::new()
             ))
             .await
             .is_err());
@@ -1309,7 +1315,7 @@ mod tests {
         for (code, p) in &frames {
             let mut got = r.read_msg().await.unwrap();
             assert_eq!(got.code, *code);
-            assert_eq!(got.read_all().as_ref(), p.as_slice());
+            assert_eq!(got.read_all().as_slice(), p.as_slice());
         }
         w.write_raw_header(MAX_FRAME_SIZE + 1).await.unwrap();
         wire.next_frame();
@@ -1331,7 +1337,7 @@ mod tests {
             w.max_frame_size = Arc::new(AtomicU32::new(MAX_FRAME_SIZE));
             let hs = handshake_of_size(BASE_PROTOCOL_MAX_MSG_SIZE as usize);
             let mut enc = Vec::new();
-            hs.encode(&mut enc);
+            hs.rlp_encode(&mut enc);
             assert_eq!(enc.len(), BASE_PROTOCOL_MAX_MSG_SIZE as usize);
             w.write_msg(Msg::from_bytes(HANDSHAKE_MSG, enc))
                 .await
@@ -1360,7 +1366,7 @@ mod tests {
             w.max_frame_size = Arc::new(AtomicU32::new(MAX_FRAME_SIZE));
             let hs = handshake_of_size(BASE_PROTOCOL_MAX_MSG_SIZE as usize + 1);
             let mut enc = Vec::new();
-            hs.encode(&mut enc);
+            hs.rlp_encode(&mut enc);
             w.write_msg(Msg::from_bytes(HANDSHAKE_MSG, enc))
                 .await
                 .unwrap();
@@ -1402,8 +1408,8 @@ mod tests {
         let (c1, c2) = tokio::io::duplex(64 * 1024);
         let (r1, w1) = tokio::io::split(c1);
         let (r2, w2) = tokio::io::split(c2);
-        let prv1 = SigningKey::random(&mut OsRng);
-        let prv2 = SigningKey::random(&mut OsRng);
+        let prv1 = generate_key();
+        let prv2 = generate_key();
 
         let init = Rlpx::new(r1, w1);
         let resp = Rlpx::new(r2, w2);
@@ -1438,7 +1444,7 @@ mod tests {
         wr.unwrap();
         let mut got = rd.unwrap();
         assert_eq!(got.code, 0x10);
-        assert_eq!(got.read_all().as_ref(), big.as_slice());
+        assert_eq!(got.read_all().as_slice(), big.as_slice());
 
         // Prevent unused warning on AtomicUsize import if not used elsewhere in test module
         let _ = AtomicUsize::new(0);
@@ -1451,7 +1457,7 @@ mod tests {
         for len in [64usize, 65] {
             assert!(import_public_key(&vec![0u8; len]).is_err());
         }
-        let prv = SigningKey::random(&mut OsRng);
+        let prv = generate_key();
         let full = prv.verifying_key().to_encoded_point(false);
         assert_eq!(
             import_public_key(full.as_bytes()).unwrap(),
@@ -1462,49 +1468,39 @@ mod tests {
             *prv.verifying_key()
         );
 
-        let p = BigUint::parse_bytes(
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F",
-            16,
-        )
-        .unwrap();
-        let fill32 = |v: &BigUint| -> [u8; 32] {
-            let b = v.to_bytes_be();
-            let mut out = [0u8; 32];
-            out[32 - b.len()..].copy_from_slice(&b);
-            out
+        let parse_u256 = |hex_str: &str| -> U256 {
+            let b: [u8; 32] = decode_hex(hex_str).unwrap().try_into().unwrap();
+            U256::from_be_bytes_32(b)
         };
-        let small_x = BigUint::from(1u32);
-        let small_xy = BigUint::parse_bytes(
-            b"4218f20ae6c646b363db68605822fb14264ca8d2587fdd6fbc750d587e76a7ee",
-            16,
-        )
-        .unwrap();
-        let small_yx = BigUint::parse_bytes(
-            b"1fe1e5ef3fceb5c135ab7741333ce5a6e80d68167653f6b2b24bcbcfaaaff507",
-            16,
-        )
-        .unwrap();
-        let small_y = BigUint::from(1u32);
-        let max_u256: BigUint = (BigUint::from(1u32) << 256) - BigUint::from(1u32);
+        let p = parse_u256("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F");
+        let small_x = U256::ONE;
+        let small_xy =
+            parse_u256("4218f20ae6c646b363db68605822fb14264ca8d2587fdd6fbc750d587e76a7ee");
+        let small_yx =
+            parse_u256("1fe1e5ef3fceb5c135ab7741333ce5a6e80d68167653f6b2b24bcbcfaaaff507");
+        let small_y = U256::ONE;
+        let max_u256 = U256::MAX;
+        let small_x_plus_p = small_x.checked_add(p).unwrap();
+        let small_y_plus_p = small_y.checked_add(p).unwrap();
 
         // Control: valid ECIES roundtrip
         let ct = ecies_encrypt(prv.verifying_key(), b"valid-ecies-payload", &[], &[]).unwrap();
         assert_eq!(decrypt(&prv, &ct).unwrap(), b"valid-ecies-payload");
 
         let invalid = [
-            (BigUint::from(0u32), BigUint::from(0u32)),
-            (BigUint::from(1u32), BigUint::from(2u32)),
-            (&small_x + &p, small_xy.clone()),
-            (small_yx.clone(), &small_y + &p),
-            (p.clone(), small_xy.clone()),
-            (small_yx.clone(), p.clone()),
-            (max_u256.clone(), max_u256),
+            (U256::ZERO, U256::ZERO),
+            (U256::ONE, U256::from_u64(2)),
+            (small_x_plus_p, small_xy),
+            (small_yx, small_y_plus_p),
+            (p, small_xy),
+            (small_yx, p),
+            (max_u256, max_u256),
         ];
 
         for (x, y) in &invalid {
             let mut raw = [0u8; 64];
-            raw[..32].copy_from_slice(&fill32(x));
-            raw[32..].copy_from_slice(&fill32(y));
+            raw[..32].copy_from_slice(&x.to_be_bytes_32());
+            raw[32..].copy_from_slice(&y.to_be_bytes_32());
             assert_eq!(
                 ecies_generate_shared_raw(&prv, &raw),
                 Err(ErrInvalidPublicKey)
@@ -1512,8 +1508,8 @@ mod tests {
 
             let mut bad_ct = vec![0u8; ENC_AUTH_MSG_LEN];
             bad_ct[0] = 0x04;
-            bad_ct[1..33].copy_from_slice(&fill32(x));
-            bad_ct[33..65].copy_from_slice(&fill32(y));
+            bad_ct[1..33].copy_from_slice(&x.to_be_bytes_32());
+            bad_ct[33..65].copy_from_slice(&y.to_be_bytes_32());
             assert!(decrypt(&prv, &bad_ct).is_err());
             assert!(decode_auth_msg(&prv, None, &bad_ct).is_err());
         }
@@ -1525,19 +1521,20 @@ mod tests {
         }
 
         // End-to-end valid ECIES wrapping non-canonical remoteID
-        for (x, y) in [(&small_x + &p, small_xy), (small_yx, &small_y + &p)] {
+        for (x, y) in [(small_x_plus_p, small_xy), (small_yx, small_y_plus_p)] {
             let mut plain_auth = vec![0u8; AUTH_MSG_LEN];
-            plain_auth[SIG_LEN + SHA_LEN..SIG_LEN + SHA_LEN + 32].copy_from_slice(&fill32(&x));
+            plain_auth[SIG_LEN + SHA_LEN..SIG_LEN + SHA_LEN + 32]
+                .copy_from_slice(&x.to_be_bytes_32());
             plain_auth[SIG_LEN + SHA_LEN + 32..SIG_LEN + SHA_LEN + PUB_LEN]
-                .copy_from_slice(&fill32(&y));
+                .copy_from_slice(&y.to_be_bytes_32());
             let enc = ecies_encrypt(prv.verifying_key(), &plain_auth, &[], &[]).unwrap();
             let err = decode_auth_msg(&prv, None, &enc).err().unwrap();
             assert!(err.to_string().contains("bad remoteID"), "err={err}");
         }
 
         // Initiator handshake rejects invalid responder ephemeral key
-        let init_key = SigningKey::random(&mut OsRng);
-        let resp_key = SigningKey::random(&mut OsRng);
+        let init_key = generate_key();
+        let resp_key = generate_key();
         let (c1, c2) = tokio::io::duplex(4096);
         let (mut r1, mut w1) = tokio::io::split(c1);
         let (mut r2, mut w2) = tokio::io::split(c2);
@@ -1546,7 +1543,7 @@ mod tests {
             let mut buf = vec![0u8; ENC_AUTH_MSG_LEN];
             r2.read_exact(&mut buf).await.unwrap();
             let mut resp = vec![0u8; AUTH_RESP_LEN];
-            OsRng.fill_bytes(&mut resp[PUB_LEN..PUB_LEN + SHA_LEN]);
+            fill_random_bytes(&mut resp[PUB_LEN..PUB_LEN + SHA_LEN]).expect("os rng");
             let enc = ecies_encrypt(&init_pub, &resp, &[], &[]).unwrap();
             w2.write_all(&enc).await.unwrap();
         });
@@ -1592,8 +1589,8 @@ mod tests {
             }
         }
 
-        let init_key = SigningKey::random(&mut OsRng);
-        let resp_key = SigningKey::random(&mut OsRng);
+        let init_key = generate_key();
+        let resp_key = generate_key();
         let (c1, c2) = tokio::io::duplex(4096);
         let (mut r1, mut w1) = tokio::io::split(c1);
         let (mut r2, mut w2) = tokio::io::split(c2);
@@ -1610,7 +1607,7 @@ mod tests {
             writes: Arc::clone(&writes),
         };
         let (_, mut fw, _) = split_rlpx_frame_rw(tokio::io::empty(), cw, sec1);
-        fw.write_msg(Msg::from_bytes(0x10, Bytes::from_static(b"hello-coalesce")))
+        fw.write_msg(Msg::from_bytes(0x10, b"hello-coalesce".to_vec()))
             .await
             .unwrap();
         assert_eq!(
@@ -1623,13 +1620,13 @@ mod tests {
         let (mut fr, _, _) = split_rlpx_frame_rw(wire.as_slice(), tokio::io::sink(), sec2);
         let mut msg = fr.read_msg().await.unwrap();
         assert_eq!(msg.code, 0x10);
-        assert_eq!(msg.read_all().as_ref(), b"hello-coalesce");
+        assert_eq!(msg.read_all().as_slice(), b"hello-coalesce");
     }
 
     #[tokio::test]
     async fn rlpx_shared_handshake_deadline_bounds_enc_and_proto() {
-        let init_key = SigningKey::random(&mut OsRng);
-        let resp_key = SigningKey::random(&mut OsRng);
+        let init_key = generate_key();
+        let resp_key = generate_key();
         let resp_node = Node::new(
             privkey_id(&resp_key),
             "127.0.0.1".parse().unwrap(),
@@ -1678,7 +1675,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_protocol_handshake_lenient_disc_reason() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let our = make_proto_handshake(&key, 4, "local", vec![]);
         for (raw, want) in [
             (&[0xc2u8, 0x03, 0x04][..], DiscReason::USELESS_PEER),
@@ -1686,7 +1683,7 @@ mod tests {
             (&[0xc0u8][..], DiscReason::REQUESTED),
         ] {
             let (a, b) = crate::message::msg_pipe();
-            let raw_bytes = Bytes::copy_from_slice(raw);
+            let raw_bytes = raw.to_vec();
             let writer = tokio::spawn(async move {
                 a.write_msg(Msg::from_bytes(DISC_MSG, raw_bytes))
                     .await

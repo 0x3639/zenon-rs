@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use crate::message::BoxFuture;
 use tokio::net::UdpSocket;
 
 use super::Nat;

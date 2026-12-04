@@ -9,24 +9,22 @@
 //!   the tightened deadline via `watch::Sender` so an active stalled write holding `wmu`
 //!   aborts by `wlimit` at the latest.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use bytes::Bytes;
-use futures::future::BoxFuture;
-use futures::io::{
-    AsyncRead as FutAsyncRead, AsyncReadExt, AsyncWrite as FutAsyncWrite, AsyncWriteExt,
-};
+use libp2p::futures::io::{AsyncRead as FutAsyncRead, AsyncWrite as FutAsyncWrite};
 use libp2p::{Multiaddr, PeerId};
-use parking_lot::Mutex as SyncMutex;
-use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex as SyncMutex;
 
 use super::server::{FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
-use crate::message::{Msg, MsgPayload, MsgReadWriter, MsgReader, MsgWriter};
+use crate::message::{BoxFuture, Msg, MsgPayload, MsgReadWriter, MsgReader, MsgWriter};
 use crate::peer_error::P2pError;
 
 /// Maximum payload size accepted in a single `/znn/eth/1` frame (10 MiB).
@@ -46,6 +44,418 @@ pub struct StreamMeta {
 type BoxReader = Box<dyn FutAsyncRead + Unpin + Send + 'static>;
 type BoxWriter = Box<dyn FutAsyncWrite + Unpin + Send + 'static>;
 
+struct SplitCompatStream {
+    reader: BoxReader,
+    writer: BoxWriter,
+}
+
+impl FutAsyncRead for SplitCompatStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.reader).poll_read(cx, buf)
+    }
+}
+
+impl FutAsyncWrite for SplitCompatStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.writer).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.writer).poll_close(cx)
+    }
+}
+
+struct ReadReq {
+    max_size: u32,
+    reply: oneshot::Sender<Result<Msg, P2pError>>,
+}
+
+struct WriteReq {
+    frame: Vec<u8>,
+    reply: oneshot::Sender<Result<(), P2pError>>,
+}
+
+struct CloseReq {
+    reply: oneshot::Sender<()>,
+}
+
+enum ReadPhase {
+    Header {
+        buf: [u8; 8],
+        pos: usize,
+    },
+    Payload {
+        code: u64,
+        size: usize,
+        buf: Vec<u8>,
+        pos: usize,
+    },
+}
+
+struct ActiveRead {
+    max_size: u32,
+    phase: ReadPhase,
+    reply: oneshot::Sender<Result<Msg, P2pError>>,
+}
+
+struct ActiveWrite {
+    frame: Vec<u8>,
+    pos: usize,
+    flushing: bool,
+    reply: oneshot::Sender<Result<(), P2pError>>,
+}
+
+/// Single-task full-duplex driver owning the underlying `libp2p::Stream` without `split()`.
+///
+/// Driving both `poll_read` and `poll_write` from ONE task waker eliminates the lost wake-up
+/// in `rust-yamux 0.13.10` where `poll_read` and `poll_write` contend on the same 10-slot
+/// internal channel waker slot.
+struct StreamDriver<S> {
+    stream: Option<S>,
+    read_rx: mpsc::Receiver<ReadReq>,
+    write_rx: mpsc::Receiver<WriteReq>,
+    close_rx: mpsc::Receiver<CloseReq>,
+    read_rx_closed: bool,
+    write_rx_closed: bool,
+    active_read: Option<ActiveRead>,
+    active_write: Option<ActiveWrite>,
+    closing: Option<oneshot::Sender<()>>,
+    reset_token: CancellationToken,
+    reset_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> StreamDriver<S> {
+    fn new(
+        stream: S,
+        read_rx: mpsc::Receiver<ReadReq>,
+        write_rx: mpsc::Receiver<WriteReq>,
+        close_rx: mpsc::Receiver<CloseReq>,
+        reset_token: CancellationToken,
+        done_tx: watch::Sender<bool>,
+    ) -> Self {
+        let rt = reset_token.clone();
+        let reset_fut = Box::pin(async move {
+            rt.cancelled().await;
+        });
+        Self {
+            stream: Some(stream),
+            read_rx,
+            write_rx,
+            close_rx,
+            read_rx_closed: false,
+            write_rx_closed: false,
+            active_read: None,
+            active_write: None,
+            closing: None,
+            reset_token,
+            reset_fut,
+            done_tx,
+        }
+    }
+
+    fn finish_with_reset(&mut self) {
+        self.stream = None;
+        if let Some(ar) = self.active_read.take() {
+            let _ = ar.reply.send(Err(P2pError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "stream reset",
+            ))));
+        }
+        if let Some(aw) = self.active_write.take() {
+            let _ = aw.reply.send(Err(P2pError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "stream reset",
+            ))));
+        }
+        if let Some(reply) = self.closing.take() {
+            let _ = reply.send(());
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> Future for StreamDriver<S> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+
+        if this.reset_token.is_cancelled() || this.reset_fut.as_mut().poll(cx).is_ready() {
+            this.finish_with_reset();
+            return Poll::Ready(());
+        }
+
+        // Check graceful close requests.
+        if this.closing.is_none() {
+            if let Poll::Ready(Some(req)) = this.close_rx.poll_recv(cx) {
+                this.closing = Some(req.reply);
+                if let Some(aw) = this.active_write.take() {
+                    let _ = aw.reply.send(Err(P2pError::Io(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stream closed",
+                    ))));
+                }
+            }
+        }
+
+        if this.closing.is_some() {
+            if let Some(ref mut s) = this.stream {
+                match Pin::new(s).poll_close(cx) {
+                    Poll::Ready(_) => {
+                        this.stream = None;
+                        if let Some(reply) = this.closing.take() {
+                            let _ = reply.send(());
+                        }
+                        if let Some(ar) = this.active_read.take() {
+                            let _ = ar.reply.send(Err(P2pError::Io(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "stream closed",
+                            ))));
+                        }
+                        let _ = this.done_tx.send(true);
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                if let Some(reply) = this.closing.take() {
+                    let _ = reply.send(());
+                }
+                let _ = this.done_tx.send(true);
+                return Poll::Ready(());
+            }
+        }
+
+        loop {
+            let mut made_progress = false;
+
+            if this.active_write.is_none() && !this.write_rx_closed {
+                match this.write_rx.poll_recv(cx) {
+                    Poll::Ready(Some(req)) => {
+                        this.active_write = Some(ActiveWrite {
+                            frame: req.frame,
+                            pos: 0,
+                            flushing: false,
+                            reply: req.reply,
+                        });
+                        made_progress = true;
+                    }
+                    Poll::Ready(None) => this.write_rx_closed = true,
+                    Poll::Pending => {}
+                }
+            }
+
+            if this.active_read.is_none() && !this.read_rx_closed {
+                match this.read_rx.poll_recv(cx) {
+                    Poll::Ready(Some(req)) => {
+                        this.active_read = Some(ActiveRead {
+                            max_size: req.max_size,
+                            phase: ReadPhase::Header {
+                                buf: [0u8; 8],
+                                pos: 0,
+                            },
+                            reply: req.reply,
+                        });
+                        made_progress = true;
+                    }
+                    Poll::Ready(None) => this.read_rx_closed = true,
+                    Poll::Pending => {}
+                }
+            }
+
+            // Drive active write (write_all + flush) in this task context.
+            if let (Some(ref mut s), Some(ref mut aw)) = (&mut this.stream, &mut this.active_write)
+            {
+                let mut done: Option<Result<(), P2pError>> = None;
+                loop {
+                    if !aw.flushing {
+                        if aw.pos >= aw.frame.len() {
+                            aw.flushing = true;
+                            continue;
+                        }
+                        match Pin::new(&mut *s).poll_write(cx, &aw.frame[aw.pos..]) {
+                            Poll::Ready(Ok(0)) => {
+                                done = Some(Err(P2pError::Io(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "failed to write whole buffer",
+                                ))));
+                                break;
+                            }
+                            Poll::Ready(Ok(n)) => {
+                                aw.pos += n;
+                                made_progress = true;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                done = Some(Err(P2pError::Io(e)));
+                                break;
+                            }
+                            Poll::Pending => break,
+                        }
+                    } else {
+                        match Pin::new(&mut *s).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                done = Some(Ok(()));
+                                break;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                done = Some(Err(P2pError::Io(e)));
+                                break;
+                            }
+                            Poll::Pending => break,
+                        }
+                    }
+                }
+                if let Some(res) = done {
+                    let aw = this.active_write.take().expect("active_write");
+                    let _ = aw.reply.send(res);
+                    made_progress = true;
+                }
+            }
+
+            // Drive active read (8B header + progressive payload) in the SAME task context.
+            if let (Some(ref mut s), Some(ref mut ar)) = (&mut this.stream, &mut this.active_read) {
+                let mut done: Option<Result<Msg, P2pError>> = None;
+                loop {
+                    match &mut ar.phase {
+                        ReadPhase::Header { buf, pos } => {
+                            if *pos < 8 {
+                                match Pin::new(&mut *s).poll_read(cx, &mut buf[*pos..]) {
+                                    Poll::Ready(Ok(0)) => {
+                                        done = Some(Err(if *pos == 0 {
+                                            P2pError::Other("EOF".into())
+                                        } else {
+                                            P2pError::Io(io::Error::new(
+                                                io::ErrorKind::UnexpectedEof,
+                                                "unexpected EOF",
+                                            ))
+                                        }));
+                                        break;
+                                    }
+                                    Poll::Ready(Ok(n)) => {
+                                        *pos += n;
+                                        made_progress = true;
+                                    }
+                                    Poll::Ready(Err(e)) => {
+                                        done = Some(Err(P2pError::Io(e)));
+                                        break;
+                                    }
+                                    Poll::Pending => break,
+                                }
+                            }
+                            if *pos == 8 {
+                                let code =
+                                    u64::from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
+                                let size = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                                if size > ar.max_size {
+                                    done = Some(Err(P2pError::other(format!(
+                                        "message too large: {size} bytes (max {})",
+                                        ar.max_size
+                                    ))));
+                                    break;
+                                }
+                                if size == 0 {
+                                    done = Some(Ok(Msg {
+                                        code,
+                                        size: 0,
+                                        payload: MsgPayload::from_bytes(Vec::new()),
+                                        received_at: SystemTime::now(),
+                                    }));
+                                    break;
+                                }
+                                let init_cap = (size as usize).min(INITIAL_PAYLOAD_BUFFER);
+                                ar.phase = ReadPhase::Payload {
+                                    code,
+                                    size: size as usize,
+                                    buf: vec![0u8; init_cap],
+                                    pos: 0,
+                                };
+                                made_progress = true;
+                            }
+                        }
+                        ReadPhase::Payload {
+                            code,
+                            size,
+                            buf,
+                            pos,
+                        } => {
+                            if *pos == buf.len() && *pos < *size {
+                                let next_cap = (buf.len() * 2).min(*size);
+                                buf.resize(next_cap, 0);
+                            }
+                            if *pos < *size {
+                                match Pin::new(&mut *s).poll_read(cx, &mut buf[*pos..]) {
+                                    Poll::Ready(Ok(0)) => {
+                                        done = Some(Err(if *pos == 0 {
+                                            P2pError::Other("EOF".into())
+                                        } else {
+                                            P2pError::Io(io::Error::new(
+                                                io::ErrorKind::UnexpectedEof,
+                                                "unexpected EOF",
+                                            ))
+                                        }));
+                                        break;
+                                    }
+                                    Poll::Ready(Ok(n)) => {
+                                        *pos += n;
+                                        made_progress = true;
+                                    }
+                                    Poll::Ready(Err(e)) => {
+                                        done = Some(Err(P2pError::Io(e)));
+                                        break;
+                                    }
+                                    Poll::Pending => break,
+                                }
+                            }
+                            if *pos == *size {
+                                let payload = std::mem::take(buf);
+                                done = Some(Ok(Msg {
+                                    code: *code,
+                                    size: *size as u32,
+                                    payload: MsgPayload::from_bytes(payload),
+                                    received_at: SystemTime::now(),
+                                }));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(res) = done {
+                    let ar = this.active_read.take().expect("active_read");
+                    let _ = ar.reply.send(res);
+                    made_progress = true;
+                }
+            }
+
+            if this.read_rx_closed
+                && this.write_rx_closed
+                && this.active_read.is_none()
+                && this.active_write.is_none()
+            {
+                this.stream = None;
+                let _ = this.done_tx.send(true);
+                return Poll::Ready(());
+            }
+
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
 struct DeadlineState {
     wlimit: Option<Instant>,
     tx: watch::Sender<Option<Instant>>,
@@ -53,8 +463,12 @@ struct DeadlineState {
 
 /// Framed `/znn/eth/1` message stream (`OWNERSHIP.tsv` row 39, `libp2p.StreamRW`).
 pub struct StreamRw {
-    rmu: AsyncMutex<Option<BoxReader>>,
-    wmu: AsyncMutex<Option<BoxWriter>>,
+    rmu: AsyncMutex<()>,
+    wmu: AsyncMutex<()>,
+    read_tx: mpsc::Sender<ReadReq>,
+    write_tx: mpsc::Sender<WriteReq>,
+    close_tx: mpsc::Sender<CloseReq>,
+    done_rx: watch::Receiver<bool>,
     dmu: SyncMutex<DeadlineState>,
     reset_token: CancellationToken,
     meta: StreamMeta,
@@ -62,25 +476,48 @@ pub struct StreamRw {
 
 impl StreamRw {
     /// Creates a [`StreamRw`] from any `futures::AsyncRead + futures::AsyncWrite + Unpin + Send`
-    /// stream (including `libp2p::Stream`).
+    /// stream (including `libp2p::Stream`), driven in a single task so read & write share one
+    /// waker (eliminating `rust-yamux 0.13.10` split-stream lost wake-ups).
     pub fn new<S>(stream: S, meta: StreamMeta) -> Arc<Self>
     where
         S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static,
     {
-        let (r, w) = stream.split();
-        Self::from_parts(Box::new(r), Box::new(w), meta)
+        let (read_tx, read_rx) = mpsc::channel(4);
+        let (write_tx, write_rx) = mpsc::channel(4);
+        let (close_tx, close_rx) = mpsc::channel(2);
+        let (done_tx, done_rx) = watch::channel(false);
+        let (dl_tx, _dl_rx) = watch::channel(None);
+        let reset_token = CancellationToken::new();
+
+        let driver = StreamDriver::new(
+            stream,
+            read_rx,
+            write_rx,
+            close_rx,
+            reset_token.clone(),
+            done_tx,
+        );
+        tokio::spawn(driver);
+
+        Arc::new(Self {
+            rmu: AsyncMutex::new(()),
+            wmu: AsyncMutex::new(()),
+            read_tx,
+            write_tx,
+            close_tx,
+            done_rx,
+            dmu: SyncMutex::new(DeadlineState {
+                wlimit: None,
+                tx: dl_tx,
+            }),
+            reset_token,
+            meta,
+        })
     }
 
     /// Creates a [`StreamRw`] from already-split reader and writer halves.
     pub fn from_parts(reader: BoxReader, writer: BoxWriter, meta: StreamMeta) -> Arc<Self> {
-        let (tx, _rx) = watch::channel(None);
-        Arc::new(Self {
-            rmu: AsyncMutex::new(Some(reader)),
-            wmu: AsyncMutex::new(Some(writer)),
-            dmu: SyncMutex::new(DeadlineState { wlimit: None, tx }),
-            reset_token: CancellationToken::new(),
-            meta,
-        })
+        Self::new(SplitCompatStream { reader, writer }, meta)
     }
 
     pub fn meta(&self) -> &StreamMeta {
@@ -94,60 +531,49 @@ impl StreamRw {
         max_size: u32,
         timeout: Duration,
     ) -> Result<Msg, P2pError> {
-        let mut rg = self.rmu.lock().await;
-        if rg.is_none() {
+        let _rg = self.rmu.lock().await;
+        if self.reset_token.is_cancelled() || *self.done_rx.borrow() {
             return Err(P2pError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "EOF",
             )));
         }
 
-        let res = {
-            let reader = rg.as_mut().expect("checked Some above");
-            let read_op = async {
-                let mut header = [0u8; 8];
-                read_exact_eof(&mut *reader, &mut header).await?;
-                let code = u64::from(u32::from_be_bytes([
-                    header[0], header[1], header[2], header[3],
-                ]));
-                let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .read_tx
+            .send(ReadReq {
+                max_size,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err(P2pError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF",
+            )));
+        }
 
-                if size > max_size {
-                    return Err(P2pError::other(format!(
-                        "message too large: {size} bytes (max {max_size})"
-                    )));
-                }
-
-                let payload = read_payload_progressive(&mut *reader, size as usize).await?;
-                Ok(Msg {
-                    code,
-                    size,
-                    payload: MsgPayload::from_bytes(Bytes::from(payload)),
-                    received_at: SystemTime::now(),
-                })
-            };
-
-            tokio::select! {
-                biased;
-                _ = self.reset_token.cancelled() => {
-                    Err(P2pError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stream reset")))
-                }
-                res = tokio::time::timeout(timeout, read_op) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => Err(P2pError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "stream read timeout",
-                        ))),
-                    }
+        tokio::select! {
+            biased;
+            _ = self.reset_token.cancelled() => {
+                Err(P2pError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stream reset")))
+            }
+            res = tokio::time::timeout(timeout, reply_rx) => {
+                match res {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(_)) => Err(P2pError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF",
+                    ))),
+                    Err(_) => Err(P2pError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stream read timeout",
+                    ))),
                 }
             }
-        };
-
-        if self.reset_token.is_cancelled() {
-            *rg = None;
         }
-        res
     }
 
     /// Tightens the latest write deadline to `deadline`, immediately waking any stalled
@@ -167,50 +593,58 @@ impl StreamRw {
     }
 
     /// Gracefully closes the stream (`stream.Close()`): bounds `w.close()` by remaining
-    /// `wlimit` / `DISC_WRITE_TIMEOUT`, always cancels `reset_token`, and drops both
-    /// underlying stream halves so stalled streams never hang teardown.
+    /// `wlimit` / `DISC_WRITE_TIMEOUT`, always cancels `reset_token`, and ensures the
+    /// underlying stream is dropped so stalled streams never hang teardown.
     pub async fn close_graceful(&self) {
-        let (writer, close_budget) = {
-            let mut wg = self.wmu.lock().await;
-            // Strict lock order: wmu -> dmu (dropped before any .await).
-            let budget = {
-                let d = self.dmu.lock();
-                match d.wlimit {
-                    Some(lim) => lim.saturating_duration_since(Instant::now()),
-                    None => super::peer::DISC_WRITE_TIMEOUT,
-                }
-            };
-            (wg.take(), budget)
-        };
-        if let Some(mut w) = writer {
-            if !close_budget.is_zero() {
-                let _ = tokio::time::timeout(close_budget, w.close()).await;
+        let _wg = self.wmu.lock().await;
+        let close_budget = {
+            let d = self.dmu.lock();
+            match d.wlimit {
+                Some(lim) => lim.saturating_duration_since(Instant::now()),
+                None => super::peer::DISC_WRITE_TIMEOUT,
             }
-            drop(w);
+        };
+        if !close_budget.is_zero() && !self.reset_token.is_cancelled() && !*self.done_rx.borrow() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if self
+                .close_tx
+                .send(CloseReq { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(close_budget, reply_rx).await;
+            }
         }
         self.reset_token.cancel();
-        let _ = self.rmu.lock().await.take();
+        let mut rx = self.done_rx.clone();
+        if !*rx.borrow() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+        }
     }
 
     /// Immediately resets the stream, unblocking any in-flight read/write (`stream.Reset()`)
-    /// and dropping any uncontended underlying stream halves immediately.
+    /// and causing the driver task to drop the underlying stream immediately.
     pub fn reset(&self) {
         self.reset_token.cancel();
         self.limit_write_deadline(Instant::now());
-        if let Ok(mut wg) = self.wmu.try_lock() {
-            wg.take();
-        }
-        if let Ok(mut rg) = self.rmu.try_lock() {
-            rg.take();
-        }
     }
 
-    /// Resets the stream and awaits release of both underlying halves so the wire stream
+    /// Resets the stream and awaits release of the underlying stream so the wire stream
     /// is guaranteed dropped before returning (matching Go `c.stream.Reset()`).
     pub async fn reset_and_drop(&self) {
         self.reset();
-        let _ = self.wmu.lock().await.take();
-        let _ = self.rmu.lock().await.take();
+        let mut rx = self.done_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for StreamRw {
+    fn drop(&mut self) {
+        self.reset_token.cancel();
     }
 }
 
@@ -226,7 +660,7 @@ impl MsgReader for StreamRw {
 impl MsgWriter for StreamRw {
     fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
         Box::pin(async move {
-            let mut wg = self.wmu.lock().await;
+            let _wg = self.wmu.lock().await;
 
             // Validate payload BEFORE writing anything to the stream (matching Go stream_rw.go:143-152).
             let payload = msg.read_all();
@@ -243,7 +677,7 @@ impl MsgWriter for StreamRw {
                 )));
             }
 
-            if wg.is_none() {
+            if self.reset_token.is_cancelled() || *self.done_rx.borrow() {
                 return Err(P2pError::Io(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "stream closed",
@@ -261,127 +695,74 @@ impl MsgWriter for StreamRw {
                 (eff, d.tx.subscribe())
             };
 
-            let mut header = [0u8; 8];
-            header[0..4].copy_from_slice(&(msg.code as u32).to_be_bytes());
-            header[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let mut frame = Vec::with_capacity(8 + payload.len());
+            frame.extend_from_slice(&(msg.code as u32).to_be_bytes());
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
 
-            let res = {
-                let writer = wg.as_mut().expect("checked Some above");
-                let write_fut = async {
-                    writer.write_all(&header).await?;
-                    if !payload.is_empty() {
-                        writer.write_all(&payload).await?;
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            if self
+                .write_tx
+                .send(WriteReq {
+                    frame,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                return Err(P2pError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "stream closed",
+                )));
+            }
+
+            loop {
+                let rem = effective_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break Err(P2pError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write deadline exceeded",
+                    )));
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.reset_token.cancelled() => {
+                        break Err(P2pError::Io(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "stream reset",
+                        )));
                     }
-                    writer.flush().await?;
-                    Ok::<(), io::Error>(())
-                };
-                tokio::pin!(write_fut);
-
-                loop {
-                    let rem = effective_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
+                    res = &mut reply_rx => {
+                        break match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err(P2pError::Io(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "stream closed",
+                            ))),
+                        };
+                    }
+                    _ = tokio::time::sleep(rem) => {
                         break Err(P2pError::Io(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "write deadline exceeded",
                         )));
                     }
-                    tokio::select! {
-                        biased;
-                        _ = self.reset_token.cancelled() => {
-                            break Err(P2pError::Io(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                "stream reset",
-                            )));
-                        }
-                        res = &mut write_fut => {
-                            break res.map_err(P2pError::Io);
-                        }
-                        _ = tokio::time::sleep(rem) => {
-                            break Err(P2pError::Io(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "write deadline exceeded",
-                            )));
-                        }
-                        changed = watch_rx.changed() => {
-                            if changed.is_ok() {
-                                if let Some(new_lim) = *watch_rx.borrow() {
-                                    if new_lim < effective_deadline {
-                                        effective_deadline = new_lim;
-                                    }
+                    changed = watch_rx.changed() => {
+                        if changed.is_ok() {
+                            if let Some(new_lim) = *watch_rx.borrow() {
+                                if new_lim < effective_deadline {
+                                    effective_deadline = new_lim;
                                 }
                             }
                         }
                     }
                 }
-            };
-
-            if self.reset_token.is_cancelled() {
-                *wg = None;
             }
-            res
         })
     }
 }
 
 impl MsgReadWriter for StreamRw {}
-
-async fn read_exact_eof<R: FutAsyncRead + Unpin + ?Sized>(
-    r: &mut R,
-    buf: &mut [u8],
-) -> Result<(), P2pError> {
-    let mut read = 0usize;
-    while read < buf.len() {
-        let n = r.read(&mut buf[read..]).await?;
-        if n == 0 {
-            if read == 0 {
-                return Err(P2pError::Other("EOF".into()));
-            }
-            return Err(P2pError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF",
-            )));
-        }
-        read += n;
-    }
-    Ok(())
-}
-
-/// Progressive payload reader (`readPayload` in `p2p/libp2p/stream_rw.go`).
-///
-/// Allocates at most `min(size, INITIAL_PAYLOAD_BUFFER)` initially and doubles as bytes arrive,
-/// ending with an exact-sized `Vec<u8>`.
-async fn read_payload_progressive<R: FutAsyncRead + Unpin + ?Sized>(
-    r: &mut R,
-    size: usize,
-) -> Result<Vec<u8>, P2pError> {
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buf = vec![0u8; size.min(INITIAL_PAYLOAD_BUFFER)];
-    let mut read = 0usize;
-    loop {
-        while read < buf.len() {
-            let n = r.read(&mut buf[read..]).await?;
-            if n == 0 {
-                if read == 0 {
-                    return Err(P2pError::Other("EOF".into()));
-                }
-                return Err(P2pError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF",
-                )));
-            }
-            read += n;
-        }
-        if read == size {
-            return Ok(buf);
-        }
-        let next_cap = (buf.len() * 2).min(size);
-        let mut grown = vec![0u8; next_cap];
-        grown[..read].copy_from_slice(&buf[..read]);
-        buf = grown;
-    }
-}
 
 /// Adapter converting a `tokio::io::{AsyncRead, AsyncWrite}` stream (like `DuplexStream` or
 /// `TcpStream`) into `futures::io::{AsyncRead, AsyncWrite}` for tests and in-memory pipes.
@@ -422,10 +803,8 @@ impl<S: tokio::io::AsyncWrite + Unpin> FutAsyncWrite for TokioCompatStream<S> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_rlp::{Decodable, Encodable};
-    use parking_lot::Mutex as SyncMutex;
-
     use super::*;
+    use crate::message::{RlpDecode, RlpEncode};
 
     struct MemBufReader {
         data: Arc<SyncMutex<Vec<u8>>>,
@@ -496,7 +875,7 @@ mod tests {
         // 1. ReadMsg & WriteMsg exact wire format
         let items: Vec<String> = vec!["hello".into(), "world".into()];
         let mut rlp_payload = Vec::new();
-        items.encode(&mut rlp_payload);
+        items.rlp_encode(&mut rlp_payload);
         let mut raw = Vec::new();
         raw.extend_from_slice(&42u32.to_be_bytes());
         raw.extend_from_slice(&(rlp_payload.len() as u32).to_be_bytes());
@@ -574,7 +953,7 @@ mod tests {
             let mut got = rw_s.read_msg().await.unwrap();
             assert_eq!(got.code, 7);
             assert_eq!(got.size as usize, size);
-            assert_eq!(got.read_all().as_ref(), payload.as_slice());
+            assert_eq!(got.read_all().as_slice(), payload.as_slice());
         }
 
         // 6. Truncated payload past first buffer -> UnexpectedEof
@@ -594,12 +973,12 @@ mod tests {
         let rw1 = StreamRw::new(TokioCompatStream(c1), StreamMeta::default());
         let rw2 = StreamRw::new(TokioCompatStream(c2), StreamMeta::default());
         let mut enc = Vec::new();
-        99u64.encode(&mut enc);
+        99u64.rlp_encode(&mut enc);
         let (wres, rres) = tokio::join!(rw1.write_msg(Msg::from_bytes(7, enc)), rw2.read_msg());
         wres.unwrap();
         let mut got = rres.unwrap();
         assert_eq!(got.code, 7);
-        assert_eq!(u64::decode(&mut got.read_all().as_ref()).unwrap(), 99);
+        assert_eq!(u64::rlp_decode(&mut got.read_all().as_slice()).unwrap(), 99);
     }
 
     /// Verifies `limit_write_deadline` immediately cuts short an active stalled write holding `wmu`.
@@ -652,5 +1031,67 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(matches!(err, P2pError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    /// Regression for F1 (`rust-yamux 0.13.10` lost wake-up when read & write halves ran on
+    /// separate tasks): verifies back-to-back burst writes while a concurrent reader is active on
+    /// the same `StreamRw` never stall or lose wake-ups.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn burst_write_while_reading_does_not_lose_wakeup() {
+        // Small duplex buffer forces repeated Poll::Pending backpressure on both directions.
+        let (a, b) = tokio::io::duplex(256);
+        let rw_a = StreamRw::new(TokioCompatStream(a), StreamMeta::default());
+        let rw_b = StreamRw::new(TokioCompatStream(b), StreamMeta::default());
+
+        const COUNT: usize = 24;
+        let payload = vec![0x5au8; 512];
+
+        let ra = Arc::clone(&rw_a);
+        let rb = Arc::clone(&rw_b);
+        let wa = Arc::clone(&rw_a);
+        let wb = Arc::clone(&rw_b);
+        let p_a = payload.clone();
+        let p_b = payload.clone();
+
+        let fut = async move {
+            let t_read_a = tokio::spawn(async move {
+                for i in 0..COUNT {
+                    let mut msg = ra.read_msg().await.expect("rw_a read_msg");
+                    assert_eq!(msg.code, (100 + i) as u64);
+                    assert_eq!(msg.read_all().len(), 512);
+                }
+            });
+            let t_read_b = tokio::spawn(async move {
+                for i in 0..COUNT {
+                    let mut msg = rb.read_msg().await.expect("rw_b read_msg");
+                    assert_eq!(msg.code, i as u64);
+                    assert_eq!(msg.read_all().len(), 512);
+                }
+            });
+            let t_write_a = tokio::spawn(async move {
+                for i in 0..COUNT {
+                    wa.write_msg(Msg::from_bytes(i as u64, p_a.clone()))
+                        .await
+                        .expect("rw_a write_msg");
+                }
+            });
+            let t_write_b = tokio::spawn(async move {
+                for i in 0..COUNT {
+                    wb.write_msg(Msg::from_bytes((100 + i) as u64, p_b.clone()))
+                        .await
+                        .expect("rw_b write_msg");
+                }
+            });
+
+            let (r1, r2, w1, w2) = tokio::join!(t_read_a, t_read_b, t_write_a, t_write_b);
+            r1.unwrap();
+            r2.unwrap();
+            w1.unwrap();
+            w2.unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("concurrent burst write while reading stalled (lost wake-up)");
     }
 }

@@ -223,6 +223,12 @@ impl MomentumPool {
         self.frontier_view.load()
     }
 
+    /// Returns the shared 256-shard [`zenon_store::HotStateCache`] used by Stage-3 prefetchers.
+    #[must_use]
+    pub fn hot_cache(&self) -> Arc<zenon_store::HotStateCache> {
+        Arc::clone(&self.store.lock().hot_cache())
+    }
+
     /// Returns the lock-free shared [`AtomicView<PinnedStagedView>`] (linearizable over staged +
     /// frozen + committed momentums, immutably pinned at capture).
     #[inline]

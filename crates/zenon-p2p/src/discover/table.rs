@@ -13,17 +13,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::future::BoxFuture;
-use parking_lot::{Mutex, RwLock};
-use rand::Rng;
 use tokio::sync::{Notify, Semaphore};
-use tokio_util::sync::CancellationToken;
-
+use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
+use zenon_common::logs::targets;
+use zenon_common::rand::WyRand;
+use zenon_common::sync::{Mutex, RwLock};
+use zenon_common::zwarn;
 
 use super::database::NodeDb;
 use super::node::{distcmp, logdist, Node, NodeId};
 use super::udp::{DiscoverError, VERSION};
+use crate::message::BoxFuture;
 use crate::peer_error::P2pError;
 
 pub const ALPHA: usize = 3;
@@ -218,7 +219,7 @@ impl Table {
         let db = match NodeDb::open(node_db_path, VERSION as i64, our_id) {
             Ok(db) => db,
             Err(err) => {
-                tracing::warn!(reason = %err, "Failed to open node database; falling back to memory");
+                zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
                 NodeDb::open("", VERSION as i64, our_id).expect("in-memory nodeDB must open")
             }
         };
@@ -268,9 +269,9 @@ impl Table {
         }
 
         // Fisher-Yates shuffle of non-empty buckets.
-        let mut rng = rand::thread_rng();
+        let mut rng = WyRand::from_entropy();
         for i in (1..buckets.len()).rev() {
-            let j = rng.gen_range(0..i);
+            let j = rng.next_usize(i);
             buckets.swap(i, j);
         }
 
@@ -394,7 +395,7 @@ impl Table {
 
             if !seed && !force_seed {
                 let mut target = [0u8; 64];
-                rand::thread_rng().fill(&mut target);
+                WyRand::from_entropy().fill_bytes(&mut target);
                 let result = Arc::clone(&this).lookup(NodeId(target), !force_seed).await;
                 if result.is_empty() {
                     seed = true;
@@ -410,9 +411,9 @@ impl Table {
                 nodes.extend(seeds);
 
                 if nodes.len() > 1 {
-                    let mut rng = rand::thread_rng();
+                    let mut rng = WyRand::from_entropy();
                     for i in (1..nodes.len()).rev() {
-                        let j = rng.gen_range(0..i);
+                        let j = rng.next_usize(i);
                         nodes.swap(i, j);
                     }
                 }
@@ -660,16 +661,15 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, SystemTime};
 
-    use k256::ecdsa::SigningKey;
-    use rand::rngs::OsRng;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::discover::database::NODE_DB_NODE_EXPIRATION;
     use crate::discover::node::privkey_id;
 
     fn test_node_id() -> NodeId {
-        privkey_id(&SigningKey::random(&mut OsRng))
+        privkey_id(&generate_key())
     }
 
     struct HeldPingTransport {

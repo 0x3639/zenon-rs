@@ -199,6 +199,23 @@ impl Chain {
         self.momentum_pool.drain()
     }
 
+    /// Returns the lock-free shared [`zenon_common::atomic_view::AtomicView`] of the durably
+    /// flushed [`zenon_store::FrontierView`] (consumed by Stage-3 MVCC prefetchers).
+    #[inline]
+    #[must_use]
+    pub fn shared_frontier_view(
+        &self,
+    ) -> Arc<zenon_common::atomic_view::AtomicView<zenon_store::FrontierView>> {
+        self.momentum_pool.shared_frontier_view()
+    }
+
+    /// Returns the shared 256-shard [`zenon_store::HotStateCache`] (warmed by Stage-3 MVCC
+    /// prefetchers via `try_prefetch_fill`).
+    #[must_use]
+    pub fn hot_cache(&self) -> Arc<zenon_store::HotStateCache> {
+        self.momentum_pool.hot_cache()
+    }
+
     /// Returns a lock-free [`MomentumStore`] anchored at `identifier`.
     #[must_use]
     pub fn get_momentum_store(

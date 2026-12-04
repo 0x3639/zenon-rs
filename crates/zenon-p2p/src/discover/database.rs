@@ -16,16 +16,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_rlp::{Decodable, Encodable};
-use parking_lot::{Condvar, Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
-
-use zenon_common::db::{DbError, FjallDb, StorageIterator};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::fs_lock::DirLock;
+use zenon_common::logs::targets;
+use zenon_common::sync::{Condvar, Mutex, RwLock};
+use zenon_common::{zdebug, zerror, zwarn};
+use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::node::{Node, NodeId};
+use crate::message::{RlpDecode, RlpEncode};
 use crate::peer_error::P2pError;
+
+const NODEDB_SNAP_FILE: &str = "nodedb.snap";
+const NODEDB_LOCK_FILE: &str = "ZENON.LOCK";
+const NODEDB_SNAP_VERSION: u32 = 1;
 
 pub const NODE_DB_NODE_EXPIRATION: Duration = Duration::from_secs(24 * 60 * 60);
 pub const NODE_DB_CLEANUP_CYCLE: Duration = Duration::from_secs(60 * 60);
@@ -102,128 +108,212 @@ pub fn split_key(key: &[u8]) -> (NodeId, String) {
     (NodeId(id), field)
 }
 
-struct MemStoreInner {
+fn encode_kv_map(map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Vec<u8>, StoreError> {
+    let count = u32::try_from(map.len())
+        .map_err(|_| StoreError::InvalidArgument("nodedb entry count exceeds u32::MAX".into()))?;
+    let mut out = Vec::with_capacity(4 + map.len() * 64);
+    out.extend_from_slice(&count.to_le_bytes());
+    for (k, v) in map {
+        let klen = u32::try_from(k.len())
+            .map_err(|_| StoreError::InvalidArgument("nodedb key exceeds u32::MAX".into()))?;
+        let vlen = u32::try_from(v.len())
+            .map_err(|_| StoreError::InvalidArgument("nodedb value exceeds u32::MAX".into()))?;
+        out.extend_from_slice(&klen.to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(&vlen.to_le_bytes());
+        out.extend_from_slice(v);
+    }
+    Ok(out)
+}
+
+fn decode_kv_map(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
+    if bytes.len() < 4 {
+        return Err(StoreError::Corrupt(
+            "nodedb snapshot truncated header".into(),
+        ));
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as usize;
+    let mut pos = 4usize;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        if pos + 4 > bytes.len() {
+            return Err(StoreError::Corrupt(
+                "nodedb snapshot truncated key len".into(),
+            ));
+        }
+        let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        pos += 4;
+        if pos + klen > bytes.len() {
+            return Err(StoreError::Corrupt("nodedb snapshot truncated key".into()));
+        }
+        let key = bytes[pos..pos + klen].to_vec();
+        pos += klen;
+        if pos + 4 > bytes.len() {
+            return Err(StoreError::Corrupt(
+                "nodedb snapshot truncated val len".into(),
+            ));
+        }
+        let vlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        pos += 4;
+        if pos + vlen > bytes.len() {
+            return Err(StoreError::Corrupt("nodedb snapshot truncated val".into()));
+        }
+        let val = bytes[pos..pos + vlen].to_vec();
+        pos += vlen;
+        map.insert(key, val);
+    }
+    if pos != bytes.len() {
+        return Err(StoreError::Corrupt("nodedb snapshot trailing bytes".into()));
+    }
+    Ok(map)
+}
+
+/// Coalesced flush interval for persistent `NodeDb` snapshots (avoids per-ping/pong fsync).
+const NODEDB_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+struct KvStoreInner {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
+    snap_path: Option<PathBuf>,
+    _lock: Option<DirLock>,
+    dirty: bool,
+    last_flush: Instant,
     closed: bool,
 }
 
-enum KvBackend {
-    Fjall(Arc<FjallDb>),
-    Memory(RwLock<MemStoreInner>),
+impl KvStoreInner {
+    fn flush(&mut self) -> Result<(), StoreError> {
+        if let Some(ref path) = self.snap_path {
+            let encoded = encode_kv_map(&self.map)?;
+            AtomicSnapFile::save(path, NODEDB_SNAP_VERSION, &encoded)?;
+        }
+        self.dirty = false;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    fn flush_if_due(&mut self) -> Result<(), StoreError> {
+        if self.dirty && self.last_flush.elapsed() >= NODEDB_FLUSH_INTERVAL {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush_if_dirty(&mut self) -> Result<(), StoreError> {
+        if self.dirty {
+            self.flush()?;
+        }
+        Ok(())
+    }
 }
 
 struct NodeKv {
-    backend: KvBackend,
+    inner: RwLock<KvStoreInner>,
     alive_iters: AtomicI32,
+}
+
+impl Drop for NodeKv {
+    fn drop(&mut self) {
+        let mut g = self.inner.write();
+        if !g.closed {
+            let _ = g.flush_if_dirty();
+        }
+    }
 }
 
 impl NodeKv {
     fn memory() -> Arc<Self> {
         Arc::new(Self {
-            backend: KvBackend::Memory(RwLock::new(MemStoreInner {
+            inner: RwLock::new(KvStoreInner {
                 map: BTreeMap::new(),
+                snap_path: None,
+                _lock: None,
+                dirty: false,
+                last_flush: Instant::now(),
                 closed: false,
-            })),
+            }),
             alive_iters: AtomicI32::new(0),
         })
     }
 
-    fn fjall(db: Arc<FjallDb>) -> Arc<Self> {
+    fn persistent(map: BTreeMap<Vec<u8>, Vec<u8>>, snap_path: PathBuf, lock: DirLock) -> Arc<Self> {
         Arc::new(Self {
-            backend: KvBackend::Fjall(db),
+            inner: RwLock::new(KvStoreInner {
+                map,
+                snap_path: Some(snap_path),
+                _lock: Some(lock),
+                dirty: false,
+                last_flush: Instant::now(),
+                closed: false,
+            }),
             alive_iters: AtomicI32::new(0),
         })
     }
 
-    fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
-        match &self.backend {
-            KvBackend::Fjall(db) => db.get(key),
-            KvBackend::Memory(mem) => {
-                let g = mem.read();
-                if g.closed {
-                    return Err(DbError::Closed);
-                }
-                g.map.get(key).cloned().ok_or(DbError::NotFound)
-            }
+    fn get(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let g = self.inner.read();
+        if g.closed {
+            return Err(StoreError::Closed);
         }
+        g.map.get(key).cloned().ok_or(StoreError::NotFound)
     }
 
-    fn has(&self, key: &[u8]) -> Result<bool, DbError> {
-        match &self.backend {
-            KvBackend::Fjall(db) => db.has(key),
-            KvBackend::Memory(mem) => {
-                let g = mem.read();
-                if g.closed {
-                    return Err(DbError::Closed);
-                }
-                Ok(g.map.contains_key(key))
-            }
+    fn has(&self, key: &[u8]) -> Result<bool, StoreError> {
+        let g = self.inner.read();
+        if g.closed {
+            return Err(StoreError::Closed);
         }
+        Ok(g.map.contains_key(key))
     }
 
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-        match &self.backend {
-            KvBackend::Fjall(db) => db.put(key, value),
-            KvBackend::Memory(mem) => {
-                let mut g = mem.write();
-                if g.closed {
-                    return Err(DbError::Closed);
-                }
-                g.map.insert(key.to_vec(), value.to_vec());
-                Ok(())
-            }
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        let mut g = self.inner.write();
+        if g.closed {
+            return Err(StoreError::Closed);
         }
+        g.map.insert(key.to_vec(), value.to_vec());
+        g.dirty = true;
+        g.flush_if_due()
     }
 
-    fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-        match &self.backend {
-            KvBackend::Fjall(db) => db.delete(key),
-            KvBackend::Memory(mem) => {
-                let mut g = mem.write();
-                if g.closed {
-                    return Err(DbError::Closed);
-                }
-                g.map.remove(key);
-                Ok(())
-            }
+    fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
+        let mut g = self.inner.write();
+        if g.closed {
+            return Err(StoreError::Closed);
         }
+        if g.map.remove(key).is_some() {
+            g.dirty = true;
+            g.flush_if_due()?;
+        }
+        Ok(())
     }
 
-    fn close(&self) -> Result<(), DbError> {
-        match &self.backend {
-            KvBackend::Fjall(db) => db.close(),
-            KvBackend::Memory(mem) => {
-                let mut g = mem.write();
-                if g.closed {
-                    return Err(DbError::Closed);
-                }
-                g.closed = true;
-                Ok(())
-            }
+    fn close(&self) -> Result<(), StoreError> {
+        let mut g = self.inner.write();
+        if g.closed {
+            return Err(StoreError::Closed);
         }
+        let _ = g.flush_if_dirty();
+        g.closed = true;
+        g._lock = None;
+        Ok(())
     }
 
     fn new_iterator(self: &Arc<Self>, prefix: &[u8]) -> TrackedIter {
         self.alive_iters.fetch_add(1, Ordering::AcqRel);
-        let inner = match &self.backend {
-            KvBackend::Fjall(db) => IterInner::Fjall(db.new_raw_iterator(prefix)),
-            KvBackend::Memory(mem) => {
-                let g = mem.read();
-                if g.closed {
-                    IterInner::MemErr(Some(DbError::Closed))
-                } else {
-                    let entries: Vec<(Vec<u8>, Vec<u8>)> = g
-                        .map
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(prefix))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    IterInner::Mem {
-                        entries,
-                        idx: 0,
-                        current: None,
-                    }
-                }
+        let g = self.inner.read();
+        let inner = if g.closed {
+            IterInner::Err(Some(StoreError::Closed))
+        } else {
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = g
+                .map
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            IterInner::Mem {
+                entries,
+                idx: 0,
+                current: None,
             }
         };
         TrackedIter {
@@ -239,13 +329,12 @@ impl NodeKv {
 }
 
 enum IterInner {
-    Fjall(Box<dyn StorageIterator>),
     Mem {
         entries: Vec<(Vec<u8>, Vec<u8>)>,
         idx: usize,
         current: Option<usize>,
     },
-    MemErr(Option<DbError>),
+    Err(Option<StoreError>),
 }
 
 struct TrackedIter {
@@ -256,7 +345,6 @@ struct TrackedIter {
 impl TrackedIter {
     fn next(&mut self) -> bool {
         match &mut self.inner {
-            IterInner::Fjall(it) => it.next(),
             IterInner::Mem {
                 entries,
                 idx,
@@ -271,44 +359,38 @@ impl TrackedIter {
                     false
                 }
             }
-            IterInner::MemErr(_) => false,
+            IterInner::Err(_) => false,
         }
     }
 
     fn key(&self) -> Option<&[u8]> {
         match &self.inner {
-            IterInner::Fjall(it) => it.key(),
             IterInner::Mem {
                 entries, current, ..
             } => current.map(|i| entries[i].0.as_slice()),
-            IterInner::MemErr(_) => None,
+            IterInner::Err(_) => None,
         }
     }
 
-    fn error(&self) -> Option<DbError> {
+    fn error(&self) -> Option<StoreError> {
         match &self.inner {
-            IterInner::Fjall(it) => it.error().map(clone_db_error),
             IterInner::Mem { .. } => None,
-            IterInner::MemErr(e) => e.as_ref().map(clone_db_error),
+            IterInner::Err(e) => e.as_ref().map(clone_store_error),
         }
     }
 }
 
 impl Drop for TrackedIter {
     fn drop(&mut self) {
-        if let IterInner::Fjall(ref mut it) = self.inner {
-            it.release();
-        }
         self.kv.alive_iters.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn clone_db_error(e: &DbError) -> DbError {
+fn clone_store_error(e: &StoreError) -> StoreError {
     match e {
-        DbError::Closed => DbError::Closed,
-        DbError::NotFound => DbError::NotFound,
-        DbError::Unsupported(s) => DbError::Unsupported(s.clone()),
-        other => DbError::Other(other.to_string()),
+        StoreError::Closed => StoreError::Closed,
+        StoreError::NotFound => StoreError::NotFound,
+        other => StoreError::Corrupt(other.to_string()),
     }
 }
 
@@ -405,7 +487,7 @@ impl NodeDb {
                     };
                     if let Err(err) = db_ref.expire_nodes() {
                         if !db_ref.quit.is_cancelled() {
-                            tracing::error!(reason = %err, "Failed to expire nodedb items");
+                            zerror!(target: targets::P2P, reason = %err, "Failed to expire nodedb items");
                         }
                     }
                 }
@@ -435,14 +517,14 @@ impl NodeDb {
         let blob = match self.kv.get(&make_key(id, NODE_DB_DISCOVER_ROOT)) {
             Ok(b) => b,
             Err(err) => {
-                tracing::debug!(%id, reason = %err, "failed to retrieve node");
+                zdebug!(target: targets::P2P, id = %id, reason = %err, "failed to retrieve node");
                 return None;
             }
         };
-        match Node::decode(&mut blob.as_slice()) {
+        match Node::rlp_decode(&mut blob.as_slice()) {
             Ok(node) => Some(node),
             Err(err) => {
-                tracing::warn!(reason = %err, "failed to decode node RLP");
+                zwarn!(target: targets::P2P, reason = %err, "failed to decode node RLP");
                 None
             }
         }
@@ -450,8 +532,7 @@ impl NodeDb {
 
     /// Inserts or updates a node record in the database (`nodeDB.updateNode`).
     pub fn update_node(&self, node: &Node) -> Result<(), P2pError> {
-        let mut blob = Vec::with_capacity(node.length());
-        node.encode(&mut blob);
+        let blob = node.rlp_to_vec();
         let _r = self.mu.read();
         self.kv
             .put(&make_key(node.id, NODE_DB_DISCOVER_ROOT), &blob)?;
@@ -475,7 +556,7 @@ impl NodeDb {
                 }
             }
             if let Some(err) = it.error() {
-                return Err(P2pError::Db(err));
+                return Err(P2pError::Store(err));
             }
         }
         for key in keys_to_delete {
@@ -520,8 +601,8 @@ impl NodeDb {
             }
             if let Err(err) = self.expire_node(id, threshold_secs) {
                 return Err(match err {
-                    P2pError::Db(DbError::Closed) => {
-                        P2pError::other(format!("expire node {id}: {}", DbError::Closed))
+                    P2pError::Store(StoreError::Closed) => {
+                        P2pError::other(format!("expire node {id}: {}", StoreError::Closed))
                     }
                     other => P2pError::other(format!("expire node {id}: {other}")),
                 });
@@ -529,7 +610,7 @@ impl NodeDb {
         }
 
         if let Some(err) = it.error() {
-            return Err(P2pError::Db(err));
+            return Err(P2pError::Store(err));
         }
         Ok(())
     }
@@ -680,12 +761,12 @@ impl NodeDb {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_raw_key(&self, key: &[u8]) -> Result<bool, DbError> {
+    pub(crate) fn has_raw_key(&self, key: &[u8]) -> Result<bool, StoreError> {
         self.kv.has(key)
     }
 
     #[cfg(test)]
-    pub(crate) fn get_raw_key(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+    pub(crate) fn get_raw_key(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
         self.kv.get(key)
     }
 
@@ -695,7 +776,7 @@ impl NodeDb {
     }
 
     #[cfg(test)]
-    pub(crate) fn close_raw_store(&self) -> Result<(), DbError> {
+    pub(crate) fn close_raw_store(&self) -> Result<(), StoreError> {
         self.kv.close()
     }
 }
@@ -734,102 +815,135 @@ pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
     Ok(backup)
 }
 
-/// Returns `true` ONLY when `err` reflects genuine on-disk database corruption (bad format
-/// version, corrupt journal/trailer/tag/checksum/SST/header, truncated/invalid-data file),
-/// and `false` for lock contention (`ZENON.LOCK` / `fjall::Error::Locked`), permission errors,
-/// or generic I/O errors that must NEVER trigger quarantining or renaming a live DB directory.
-pub(crate) fn is_db_corruption(err: &DbError) -> bool {
+/// Returns `true` ONLY when `err` reflects genuine on-disk snapshot corruption (bad magic,
+/// checksum mismatch, truncated/corrupt payload), and `false` for lock contention (`ZENON.LOCK`),
+/// permission errors, or generic I/O errors that must NEVER quarantine a live DB directory.
+pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     match err {
-        DbError::Fjall(fe) => match fe {
-            fjall::Error::JournalRecovery(_)
-            | fjall::Error::InvalidVersion(_)
-            | fjall::Error::Decompress(_)
-            | fjall::Error::InvalidTrailer
-            | fjall::Error::InvalidTag(_)
-            | fjall::Error::Unrecoverable => true,
-            fjall::Error::Io(io_err) => matches!(
-                io_err.kind(),
-                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-            ),
-            fjall::Error::Storage(lsm_err) => match std::error::Error::source(lsm_err) {
-                // `lsm_tree::Error::source` returns `Some(io_err)` exclusively for `Io`, and
-                // `None` for corruption variants (ChecksumMismatch, InvalidHeader, InvalidTrailer,
-                // InvalidTag, InvalidVersion, Decompress, Unrecoverable, Utf8).
-                Some(src) => src.downcast_ref::<io::Error>().is_some_and(|io_err| {
-                    matches!(
-                        io_err.kind(),
-                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                    )
-                }),
-                None => true,
-            },
-            fjall::Error::Locked | fjall::Error::Poisoned | fjall::Error::KeyspaceDeleted => false,
-            _ => false,
-        },
-        DbError::NotFound
-        | DbError::Closed
-        | DbError::InvalidPatchDump(_)
-        | DbError::ReverseIterationNotSupported
-        | DbError::Unsupported(_)
-        | DbError::Other(_) => false,
+        StoreError::Corrupt(_) => true,
+        StoreError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
     }
+}
+
+fn dir_has_unexpected_files(path: &Path, snap_name: &str) -> bool {
+    let Ok(rd) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s != NODEDB_LOCK_FILE && s != snap_name && s != format!("{snap_name}.tmp") {
+            return true;
+        }
+    }
+    false
 }
 
 fn open_persistent_kv(path: &Path, version: i64) -> Result<Arc<NodeKv>, P2pError> {
     let current_ver = encode_signed_varint(version);
     let mut recovered = false;
-    for attempt in 0..2 {
-        let db = match FjallDb::open_with_max_open_files(path, 5) {
-            Ok(db) => db,
-            Err(err) if !recovered && is_db_corruption(&err) && path.exists() => {
+
+    for _attempt in 0..2 {
+        // If `path` is a stray regular file rather than a directory, treat as corruption.
+        if path.exists() && !path.is_dir() {
+            if !recovered {
                 recovered = true;
+                let backup = quarantine_corrupt_path(path)?;
+                zwarn!(
+                    target: targets::P2P,
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "corrupt node database file detected; moved aside and recreating fresh"
+                );
+            } else {
+                return Err(P2pError::other(format!(
+                    "node database path is not a directory: {}",
+                    path.display()
+                )));
+            }
+        }
+
+        // Acquire exclusive directory lock FIRST so lock contention NEVER quarantines a live DB.
+        let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
+            .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
+        let snap_path = path.join(NODEDB_SNAP_FILE);
+
+        type LoadedMap = Option<BTreeMap<Vec<u8>, Vec<u8>>>;
+        let load_res: Result<LoadedMap, StoreError> = match AtomicSnapFile::load(&snap_path) {
+            Ok((ver, payload)) => {
+                if ver != NODEDB_SNAP_VERSION {
+                    Err(StoreError::Corrupt(format!(
+                        "unsupported nodedb snapshot version {ver}"
+                    )))
+                } else {
+                    decode_kv_map(&payload).map(Some)
+                }
+            }
+            Err(StoreError::NotFound) => {
+                if dir_has_unexpected_files(path, NODEDB_SNAP_FILE) {
+                    Err(StoreError::Corrupt(
+                        "legacy or corrupt non-snapshot files present in nodedb dir".into(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        let mut map = match load_res {
+            Ok(Some(m)) => m,
+            Ok(None) => BTreeMap::new(),
+            Err(err) if !recovered && is_store_corruption(&err) => {
+                recovered = true;
+                drop(lock);
                 match quarantine_corrupt_path(path) {
                     Ok(backup) => {
-                        tracing::warn!(
+                        zwarn!(
+                            target: targets::P2P,
                             path = %path.display(),
                             backup = %backup.display(),
                             err = %err,
                             "corrupt node database detected; moved aside and recreating fresh"
                         );
-                        FjallDb::open_with_max_open_files(path, 5)?
+                        continue;
                     }
                     Err(qerr) => {
-                        tracing::warn!(
+                        zwarn!(
+                            target: targets::P2P,
                             path = %path.display(),
                             err = %err,
                             quarantine_err = %qerr,
                             "failed to quarantine corrupt node database"
                         );
-                        return Err(P2pError::Db(err));
+                        return Err(P2pError::Store(err));
                     }
                 }
             }
-            Err(err) => return Err(P2pError::Db(err)),
+            Err(err) => return Err(P2pError::Store(err)),
         };
-        match db.get(NODE_DB_VERSION_KEY) {
-            Err(DbError::NotFound) => {
-                if let Err(err) = db.put(NODE_DB_VERSION_KEY, &current_ver) {
-                    let _ = db.close();
-                    return Err(P2pError::Db(err));
-                }
-                return Ok(NodeKv::fjall(db));
+
+        match map.get(NODE_DB_VERSION_KEY) {
+            None => {
+                map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
+                let kv = NodeKv::persistent(map, snap_path, lock);
+                kv.inner.write().flush()?;
+                return Ok(kv);
             }
-            Ok(blob) => {
-                if blob == current_ver {
-                    return Ok(NodeKv::fjall(db));
-                }
-                let _ = db.close();
-                if attempt == 0 {
-                    fs::remove_dir_all(path)?;
-                    continue;
-                }
-                return Err(P2pError::other(
-                    "node database version mismatch persisted after flush",
-                ));
+            Some(blob) if *blob == current_ver => {
+                return Ok(NodeKv::persistent(map, snap_path, lock));
             }
-            Err(err) => {
-                let _ = db.close();
-                return Err(P2pError::Db(err));
+            Some(_) => {
+                // Version mismatch: flush all old entries and persist fresh version marker.
+                map.clear();
+                map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
+                let kv = NodeKv::persistent(map, snap_path, lock);
+                kv.inner.write().flush()?;
+                return Ok(kv);
             }
         }
     }
@@ -859,15 +973,15 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::mpsc;
 
-    use k256::ecdsa::SigningKey;
-    use rand::rngs::OsRng;
+    use zenon_common::fs_lock::ScratchDir;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::discover::node::privkey_id;
     use crate::discover::udp::VERSION;
 
     fn test_node_id() -> NodeId {
-        privkey_id(&SigningKey::random(&mut OsRng))
+        privkey_id(&generate_key())
     }
 
     fn test_node_db() -> Arc<NodeDb> {
@@ -974,11 +1088,11 @@ mod tests {
         db.close();
         assert!(matches!(
             db.delete_node(test_node_id()),
-            Err(P2pError::Db(DbError::Closed))
+            Err(P2pError::Store(StoreError::Closed))
         ));
         assert!(matches!(
             db.expire_nodes(),
-            Err(P2pError::Db(DbError::Closed))
+            Err(P2pError::Store(StoreError::Closed))
         ));
     }
 
@@ -1063,7 +1177,7 @@ mod tests {
     /// Port of Go `TestExpireNodesLeavesGlobalKeysAlone` (including persistent FjallDb).
     #[test]
     fn expire_nodes_leaves_global_keys_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("p2p_nodedb_global").unwrap();
         let db =
             NodeDb::open(dir.path().to_str().unwrap(), VERSION as i64, test_node_id()).unwrap();
         let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
@@ -1350,7 +1464,7 @@ mod tests {
 
     #[test]
     fn persistent_version_mismatch_flushes_db() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("p2p_nodedb_ver").unwrap();
         let path = dir.path().to_str().unwrap();
         let id = test_node_id();
         {
@@ -1390,11 +1504,11 @@ mod tests {
 
     #[test]
     fn persistent_corrupt_nodedb_is_quarantined_and_recreated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("p2p_nodedb_corrupt").unwrap();
         let db_path = dir.path().join("nodedb");
         fs::create_dir_all(&db_path).unwrap();
-        // Write invalid fjall format version file to force open failure.
-        fs::write(db_path.join("version"), b"corrupt-garbage-not-fjall").unwrap();
+        // Write invalid snapshot/legacy file to force open corruption recovery.
+        fs::write(db_path.join("version"), b"corrupt-garbage-not-snap").unwrap();
 
         let id = test_node_id();
         let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id())
@@ -1424,7 +1538,7 @@ mod tests {
 
     #[test]
     fn locked_nodedb_returns_error_without_quarantine_and_preserves_data() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("p2p_nodedb_locked").unwrap();
         let db_path = dir.path().join("nodedb");
         let id = test_node_id();
         let n = Node::new(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77)), 30303, 30303);
@@ -1455,5 +1569,37 @@ mod tests {
         let db2 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
         assert_eq!(db2.node(id).unwrap(), n);
         db2.close();
+    }
+
+    #[test]
+    fn persistent_rapid_writes_coalesce_and_persist_on_close() {
+        let dir = ScratchDir::new("p2p_nodedb_coalesce").unwrap();
+        let db_path = dir.path().join("nodedb");
+        let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
+
+        let id = test_node_id();
+        let node = Node::new(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 30303, 30303);
+        db.update_node(&node).unwrap();
+
+        // 100 rapid pong updates must coalesce in RAM rather than fsyncing AtomicSnapFile 100x.
+        let start = Instant::now();
+        let last_ts = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        for i in 0..100u64 {
+            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_001 + i);
+            db.update_last_pong(id, ts).unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "100 rapid update_last_pong writes took {elapsed:?} (expected coalesced RAM writes, not per-write fsync)"
+        );
+
+        db.close();
+        drop(db);
+
+        let reopened = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
+        assert_eq!(reopened.node(id).unwrap(), node);
+        assert_eq!(reopened.last_pong(id), last_ts);
+        reopened.close();
     }
 }

@@ -3,23 +3,22 @@
 //! `GetBlocksMsg`, `GetBlockHashesMsg` and `GetBlockHashesFromNumberMsg` are
 //! each bounded per message, but nothing bounded how much work one peer could
 //! have the receiver do over time. Every connection carries two token buckets,
-//! shared by the three request codes. A charge the buckets cannot cover right
-//! away is served after the peer's handler has waited for the refill, so the
-//! work one peer causes is bounded by the refill rate; a charge that could
-//! never be covered (more than a bucket holds) is refused and disconnects the
-//! peer.
+//! shared by the three request codes:
+//! - Lookup bucket: `8,192 lookups/s`, `32,768` burst, **`8x` DB-miss penalty**.
+//! - Reply-byte bucket: `16 MiB/s`, `64 MiB` burst.
 
-use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
 use tokio::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
+use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::zdebug;
 
 use crate::clock::{tokio_now, NowFn};
-use crate::error::{Error, GoError};
+use crate::error::ProtocolError;
 use crate::protocol::ErrCode;
 
 /// Sustained lookup units one peer may spend per second (`RequestLookupRate`).
@@ -34,32 +33,10 @@ pub const REQUEST_REPLY_BYTE_RATE: f64 = 16.0 * 1024.0 * 1024.0;
 /// Reply bytes a peer holds when idle; caps one reply (`RequestReplyByteBurst`).
 pub const REQUEST_REPLY_BYTE_BURST: f64 = 64.0 * 1024.0 * 1024.0;
 
-/// A protocol violation reported when disconnecting a peer (Go `errResp`):
-/// displays as `"<code text> - <detail>"`.
-#[derive(Debug, Clone)]
-pub struct ProtocolError {
-    pub code: ErrCode,
-    pub detail: String,
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} - {}", self.code, self.detail)
-    }
-}
-
-impl GoError for ProtocolError {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 /// Go `errResp(code, format, v...)`.
-pub fn err_resp(code: ErrCode, detail: impl Into<String>) -> Error {
-    Error::new(ProtocolError {
-        code,
-        detail: detail.into(),
-    })
+#[inline]
+pub fn err_resp(code: ErrCode, detail: impl Into<String>) -> ProtocolError {
+    ProtocolError::wire(code, detail)
 }
 
 /// A lazily refilled token bucket whose balance may go negative: `reserve`
@@ -140,12 +117,15 @@ impl TokenBucket {
     }
 }
 
+/// Boxed future alias (zero `futures` crate dependency).
+pub type WaitFuture = Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'static>>;
+
 /// Waits for a pacing delay, or fails when the peer goes away.
-pub type WaitFn = Arc<dyn Fn(Duration) -> BoxFuture<'static, Result<(), Error>> + Send + Sync>;
+pub type WaitFn = Arc<dyn Fn(Duration) -> WaitFuture + Send + Sync>;
 
 /// One peer's budget for the three request codes (`requestBudget`).
 ///
-/// The bucket locks are leaf locks held only for `reserve`; the wait runs
+/// The bucket locks are leaf `L6` locks held only for `reserve`; the wait runs
 /// with no lock held.
 pub struct RequestBudget {
     id: String,
@@ -168,8 +148,14 @@ impl RequestBudget {
     ) -> Self {
         Self {
             id: id.into(),
-            lookups: Mutex::new(TokenBucket::new(lookup_rate, lookup_burst, now.clone())),
-            reply_bytes: Mutex::new(TokenBucket::new(byte_rate, byte_burst, now)),
+            lookups: Mutex::with_rank(
+                TokenBucket::new(lookup_rate, lookup_burst, now.clone()),
+                lock_rank::L6,
+            ),
+            reply_bytes: Mutex::with_rank(
+                TokenBucket::new(byte_rate, byte_burst, now),
+                lock_rank::L6,
+            ),
             wait,
         }
     }
@@ -188,7 +174,7 @@ impl RequestBudget {
         )
     }
 
-    async fn admit(&self, which: Which, n: f64) -> Result<(), Error> {
+    async fn admit(&self, which: Which, n: f64) -> Result<(), ProtocolError> {
         let (what, reserved, burst) = {
             let mut bucket = match which {
                 Which::Lookups => self.lookups.lock(),
@@ -209,23 +195,29 @@ impl RequestBudget {
         if d.is_zero() {
             return Ok(());
         }
-        tracing::debug!(target: targets::PROTOCOL, peer_id = %self.id, budget = what, wait = ?d, "pacing peer request");
+        zdebug!(
+            target: targets::PROTOCOL,
+            peer_id = %self.id,
+            budget = what,
+            wait = ?d,
+            "pacing peer request"
+        );
         (self.wait)(d).await
     }
 
     /// Charges `n` lookup units, waiting for the refill when short.
-    pub async fn admit_lookups(&self, n: f64) -> Result<(), Error> {
+    pub async fn admit_lookups(&self, n: f64) -> Result<(), ProtocolError> {
         self.admit(Which::Lookups, n).await
     }
 
     /// Charges the remainder of [`REQUEST_MISS_COST`] after the unit the lookup
     /// itself cost.
-    pub async fn charge_miss(&self) -> Result<(), Error> {
+    pub async fn charge_miss(&self) -> Result<(), ProtocolError> {
         self.admit_lookups(REQUEST_MISS_COST - 1.0).await
     }
 
     /// Charges `n` reply bytes under the same rules.
-    pub async fn admit_reply_bytes(&self, n: usize) -> Result<(), Error> {
+    pub async fn admit_reply_bytes(&self, n: usize) -> Result<(), ProtocolError> {
         self.admit(Which::ReplyBytes, n as f64).await
     }
 
@@ -298,7 +290,7 @@ pub fn sleep_unless_closed(closed: Option<CancellationToken>) -> WaitFn {
                 }
                 Some(token) => tokio::select! {
                     _ = tokio::time::sleep(d) => Ok(()),
-                    _ = token.cancelled() => Err(Error::msg("request budget: peer closed while paced")),
+                    _ = token.cancelled() => Err(ProtocolError::msg("request budget: peer closed while paced")),
                 },
             }
         })
@@ -313,7 +305,10 @@ mod tests {
 
     impl FakeClock {
         fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(Instant::now() + Duration::from_secs(7200))))
+            Arc::new(Self(Mutex::with_rank(
+                Instant::now() + Duration::from_secs(7200),
+                lock_rank::L6,
+            )))
         }
         fn now_fn(self: &Arc<Self>) -> NowFn {
             let c = Arc::clone(self);

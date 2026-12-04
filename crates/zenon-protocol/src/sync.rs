@@ -1,15 +1,17 @@
 //! Periodic synchronisation loop, transaction sync loop, session judging, and
 //! gossip child admission (`protocol/sync.go`).
+//!
+//! All peer-keyed maps and sets use `std::collections::hash_map::RandomState` (C6).
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::time::Duration;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{AccountBlock, Momentum};
 
-use crate::error::Sentinel;
 use crate::peer::Peer;
 
 /// Time interval to force syncs, even if few peers are available (`forceSyncCycle`).
@@ -23,10 +25,6 @@ pub const UNPRODUCTIVE_PEER_BACKOFF: Duration = Duration::from_secs(60);
 /// How often the sync worker checks whether the blocks a finished session
 /// fetched have been imported (`importDrainPoll`).
 pub const IMPORT_DRAIN_POLL: Duration = Duration::from_millis(10);
-
-/// Outcome of a session whose retrieval completed and whose blocks then failed
-/// to import (`errSessionImportFailed`).
-pub static ERR_SESSION_IMPORT_FAILED: Sentinel = Sentinel::new("session blocks failed to import");
 
 /// Bound on the nodes [`ChildAdmission`] remembers for one head
 /// (`childAdmissionCap`).
@@ -45,7 +43,7 @@ struct SyncSessionInner {
 }
 
 /// Records, while the sync worker runs a session, which peer it is against and
-/// which peers the downloader removed meanwhile (`syncSession`). Leaf lock.
+/// which peers the downloader removed meanwhile (`syncSession`). Leaf `L6` lock.
 pub struct SyncSession {
     inner: Mutex<SyncSessionInner>,
 }
@@ -59,11 +57,14 @@ impl Default for SyncSession {
 impl SyncSession {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(SyncSessionInner {
-                origin: String::new(),
-                origin_dropped: false,
-                other_dropped: false,
-            }),
+            inner: Mutex::with_rank(
+                SyncSessionInner {
+                    origin: String::new(),
+                    origin_dropped: false,
+                    other_dropped: false,
+                },
+                lock_rank::L6,
+            ),
         }
     }
 
@@ -101,11 +102,11 @@ impl SyncSession {
 
 struct ChildAdmissionInner {
     parent: Hash,
-    nodes: Option<HashSet<String>>,
+    nodes: Option<HashSet<String, RandomState>>,
 }
 
 /// Remembers which nodes have had a child of the local head handed to the
-/// fetcher while the node was not in sync (`childAdmission`). Leaf lock.
+/// fetcher while the node was not in sync (`childAdmission`). Leaf `L6` lock.
 pub struct ChildAdmission {
     inner: Mutex<ChildAdmissionInner>,
 }
@@ -119,10 +120,13 @@ impl Default for ChildAdmission {
 impl ChildAdmission {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(ChildAdmissionInner {
-                parent: Hash::ZERO,
-                nodes: None,
-            }),
+            inner: Mutex::with_rank(
+                ChildAdmissionInner {
+                    parent: Hash::ZERO,
+                    nodes: None,
+                },
+                lock_rank::L6,
+            ),
         }
     }
 
@@ -138,7 +142,7 @@ impl ChildAdmission {
         }
         if inner.nodes.is_none() || inner.parent != parent {
             inner.parent = parent;
-            inner.nodes = Some(HashSet::new());
+            inner.nodes = Some(HashSet::with_hasher(RandomState::new()));
         }
         let nodes = inner.nodes.as_mut().expect("initialized above");
         if nodes.contains(id) {
@@ -153,24 +157,23 @@ impl ChildAdmission {
 }
 
 mod integrated {
+    use std::collections::hash_map::RandomState;
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    use rand::Rng;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
     use zenon_common::logs::targets;
+    use zenon_common::rand::WyRand;
+    use zenon_common::{zdebug, zinfo};
 
-    use crate::error::Error;
+    use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
     use crate::interfaces::{SyncInfo, SyncState};
     use crate::peer::Peer;
 
-    use super::{
-        TxSync, ERR_SESSION_IMPORT_FAILED, FORCE_SYNC_CYCLE, IMPORT_DRAIN_POLL,
-        UNPRODUCTIVE_PEER_BACKOFF,
-    };
+    use super::{TxSync, FORCE_SYNC_CYCLE, IMPORT_DRAIN_POLL, UNPRODUCTIVE_PEER_BACKOFF};
 
     /// RAII guard ensuring `session.end()` runs on every return path of
     /// `synchronise` (Go `defer pm.session.end()`).
@@ -183,8 +186,7 @@ mod integrated {
     }
 
     impl ProtocolManager {
-        /// Starts sending all currently pending transactions to `p`
-        /// (`syncTransactions`).
+        /// Starts sending all currently pending transactions to `p` (`syncTransactions`).
         pub(crate) async fn sync_transactions(&self, p: Arc<Peer>) {
             let txs = self.txpool.get_transactions();
             if txs.is_empty() {
@@ -198,23 +200,25 @@ mod integrated {
 
         /// Initial transaction sync loop for new connections (`txsyncLoop`).
         pub(crate) async fn txsync_loop(self: Arc<Self>, mut txsync_rx: mpsc::Receiver<TxSync>) {
-            let mut pending: HashMap<String, TxSync> = HashMap::new();
+            let mut pending: HashMap<String, TxSync, RandomState> =
+                HashMap::with_hasher(RandomState::new());
+            let mut rng = WyRand::from_entropy();
             let mut sending = false;
             let mut active_peer: Option<Arc<Peer>> = None;
             let mut send_task: Option<JoinHandle<()>> = None;
-            let (done_tx, mut done_rx) = mpsc::channel::<Result<(), Error>>(1);
+            let (done_tx, mut done_rx) = mpsc::channel::<Result<(), ProtocolError>>(1);
 
             let start_send =
                 |s: TxSync,
-                 pending: &mut HashMap<String, TxSync>,
+                 pending: &mut HashMap<String, TxSync, RandomState>,
                  sending: &mut bool,
                  active_peer: &mut Option<Arc<Peer>>,
                  send_task: &mut Option<JoinHandle<()>>,
-                 done_tx: &mpsc::Sender<Result<(), Error>>| {
+                 done_tx: &mpsc::Sender<Result<(), ProtocolError>>| {
                     let peer = Arc::clone(&s.peer);
                     let pack_txs = s.txs;
                     pending.remove(&peer.id);
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PROTOCOL,
                         peer_id = %peer.p2p.id(),
                         num_blocks = pack_txs.len(),
@@ -229,11 +233,13 @@ mod integrated {
                     }));
                 };
 
-            let pick = |pending: &mut HashMap<String, TxSync>| -> Option<TxSync> {
+            let pick = |pending: &mut HashMap<String, TxSync, RandomState>,
+                        rng: &mut WyRand|
+             -> Option<TxSync> {
                 if pending.is_empty() {
                     return None;
                 }
-                let idx = rand::thread_rng().gen_range(0..pending.len());
+                let idx = rng.next_usize(pending.len());
                 let key = pending.keys().nth(idx)?.clone();
                 pending.remove(&key)
             };
@@ -272,7 +278,7 @@ mod integrated {
                         }
                         if let Some(Err(err)) = maybe_err {
                             if let Some(p) = active_peer.as_ref() {
-                                tracing::info!(
+                                zinfo!(
                                     target: targets::PROTOCOL,
                                     peer_id = %p.p2p.id(),
                                     reason = %err,
@@ -282,7 +288,7 @@ mod integrated {
                             }
                         }
                         active_peer = None;
-                        if let Some(next) = pick(&mut pending) {
+                        if let Some(next) = pick(&mut pending, &mut rng) {
                             start_send(
                                 next,
                                 &mut pending,
@@ -328,13 +334,21 @@ mod integrated {
                         self.request_sync();
                     }
                     _ = force_sync.tick() => {
+                        if !self.downloader.synchronising() && !self.downloader.import_pending() {
+                            let cm = Arc::clone(&self.chainman);
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {
+                                zenon_common::zwarn!(
+                                    target: targets::PROTOCOL,
+                                    reason = %err,
+                                    "failed to drain storage on idle sync tick"
+                                );
+                            }
+                        }
                         self.request_sync();
                     }
                 }
             }
 
-            // Terminate downloader first so any active `synchronise()` in
-            // `sync_worker` unblocks promptly, then stop fetcher, then join worker.
             self.downloader.terminate().await;
             self.fetcher.stop().await;
             let _ = worker_handle.await;
@@ -400,8 +414,7 @@ mod integrated {
             self.peers.best_peer_where(eligible)
         }
 
-        /// Runs one download session against `peer` and judges the outcome
-        /// (`synchronise`).
+        /// Runs one download session against `peer` and judges the outcome (`synchronise`).
         pub(crate) async fn synchronise(&self, peer: Option<Arc<Peer>>) {
             let Some(peer) = peer else {
                 return;
@@ -418,7 +431,7 @@ mod integrated {
                 return;
             }
 
-            tracing::debug!(
+            zdebug!(
                 target: targets::PROTOCOL,
                 peer_id = %peer.p2p.id(),
                 peer_height = td,
@@ -437,8 +450,6 @@ mod integrated {
             }
             self.peers.mark_turn(&peer);
 
-            // Retrieval has ended; wait until the blocks the session fetched
-            // have been imported or discarded before judging it.
             while self.downloader.import_pending() {
                 tokio::select! {
                     biased;
@@ -446,14 +457,28 @@ mod integrated {
                     _ = tokio::time::sleep(IMPORT_DRAIN_POLL) => {}
                 }
             }
+            let cm = Arc::clone(&self.chainman);
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {
+                zenon_common::zwarn!(
+                    target: targets::PROTOCOL,
+                    reason = %err,
+                    "failed to drain storage at end of sync session"
+                );
+            }
             if err.is_none() && self.progress.failure_count() != failures {
-                err = Some(Error::sentinel(&ERR_SESSION_IMPORT_FAILED));
+                err = Some(ProtocolError::SessionImportFailed);
             }
             self.judge_session(&peer.id, td, imports, err.as_ref());
         }
 
         /// Judges a completed session against `id` (`judgeSession`).
-        pub(crate) fn judge_session(&self, id: &str, td: u64, imports: u64, ended: Option<&Error>) {
+        pub(crate) fn judge_session(
+            &self,
+            id: &str,
+            td: u64,
+            imports: u64,
+            ended: Option<&ProtocolError>,
+        ) {
             if self.progress.import_count() != imports {
                 self.prefer_waiting.store(false, Ordering::SeqCst);
                 return;
@@ -464,7 +489,7 @@ mod integrated {
             self.prefer_waiting.store(true, Ordering::SeqCst);
             let (origin, other) = self.session.drops();
             if other || (ended.is_some() && !origin) {
-                tracing::info!(
+                zinfo!(
                     target: targets::PROTOCOL,
                     peer_id = id,
                     peer_height = td,
@@ -475,7 +500,7 @@ mod integrated {
                 return;
             }
             self.unproductive.add(id);
-            tracing::info!(
+            zinfo!(
                 target: targets::PROTOCOL,
                 peer_id = id,
                 peer_height = td,

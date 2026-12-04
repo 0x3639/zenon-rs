@@ -7,21 +7,26 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use futures::future::BoxFuture;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::logs::targets;
+use zenon_common::rlp::{self, RlpError};
+use zenon_common::zdebug;
 
 use super::server::{Conn, ConnFlag};
 use crate::discover::NodeId;
-use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgReader, MsgWriter};
+use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{
     decode_disc_reason_lenient, disc_reason_for_error, DiscReason, P2pError, PeerError,
     PeerErrorCode,
 };
-use crate::protocol::{sort_caps_by_name_and_version, Cap, Protocol};
+pub(crate) use crate::protocol::count_matching_protocols;
+pub use crate::protocol::ProtoRw;
+use crate::protocol::{compute_matched_protocols, Cap, Protocol};
 
 pub const BASE_PROTOCOL_VERSION: u64 = 4;
 pub const BASE_PROTOCOL_LENGTH: u64 = 16;
@@ -46,88 +51,41 @@ pub struct ProtoHandshake {
     pub id: NodeId,
 }
 
-impl Encodable for ProtoHandshake {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let caps_payload: usize = self.caps.iter().map(Encodable::length).sum();
-        let caps_hdr = Header {
-            list: true,
-            payload_length: caps_payload,
-        };
-        let payload_len = self.version.length()
-            + self.name.as_str().length()
-            + caps_hdr.length()
-            + caps_payload
-            + self.listen_port.length()
-            + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.version.encode(out);
-        self.name.as_str().encode(out);
-        caps_hdr.encode(out);
+impl RlpEncode for ProtoHandshake {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut caps_body = Vec::new();
         for cap in &self.caps {
-            cap.encode(out);
+            cap.rlp_encode(&mut caps_body);
         }
-        self.listen_port.encode(out);
-        self.id.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let caps_payload: usize = self.caps.iter().map(Encodable::length).sum();
-        let caps_hdr = Header {
-            list: true,
-            payload_length: caps_payload,
-        };
-        let payload_len = self.version.length()
-            + self.name.as_str().length()
-            + caps_hdr.length()
-            + caps_payload
-            + self.listen_port.length()
-            + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+        let mut body = Vec::new();
+        rlp::encode_u64(self.version, &mut body);
+        rlp::encode_bytes(self.name.as_bytes(), &mut body);
+        rlp::encode_list_header(caps_body.len(), &mut body);
+        body.extend_from_slice(&caps_body);
+        rlp::encode_u64(self.listen_port, &mut body);
+        self.id.rlp_encode(&mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for ProtoHandshake {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
+impl RlpDecode for ProtoHandshake {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
 
-        let version = u64::decode(&mut payload)?;
+        let version = rlp::decode_u64(&mut payload)?;
         // Decode raw RLP bytes lossily rather than rejecting non-UTF-8 Go strings.
-        let name_bytes = alloy_rlp::Bytes::decode(&mut payload)?;
-        let name = String::from_utf8_lossy(&name_bytes).into_owned();
-        let caps_hdr = Header::decode(&mut payload)?;
-        if !caps_hdr.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if payload.len() < caps_hdr.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut caps_buf = &payload[..caps_hdr.payload_length];
-        payload = &payload[caps_hdr.payload_length..];
+        let name_bytes = rlp::decode_bytes(&mut payload)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let mut caps_buf = rlp::decode_list_payload(&mut payload)?;
         let mut caps = Vec::new();
         while !caps_buf.is_empty() {
-            caps.push(Cap::decode(&mut caps_buf)?);
+            caps.push(Cap::rlp_decode(&mut caps_buf)?);
         }
-        let listen_port = u64::decode(&mut payload)?;
-        let id = NodeId::decode(&mut payload)?;
+        let listen_port = rlp::decode_u64(&mut payload)?;
+        let id = NodeId::rlp_decode(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self {
             version,
@@ -139,125 +97,6 @@ impl Decodable for ProtoHandshake {
     }
 }
 
-/// Multiplexed subprotocol message stream (`legacy.protoRW`).
-pub struct ProtoRw {
-    protocol: Protocol,
-    in_tx: mpsc::Sender<Msg>,
-    in_rx: Mutex<mpsc::Receiver<Msg>>,
-    closed: CancellationToken,
-    wstart_rx: Arc<Mutex<mpsc::Receiver<()>>>,
-    werr_tx: mpsc::Sender<Result<(), P2pError>>,
-    offset: u64,
-    w: Arc<dyn MsgWriter>,
-}
-
-impl MsgWriter for ProtoRw {
-    fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
-        Box::pin(async move {
-            if msg.code >= self.protocol.length {
-                return Err(P2pError::Peer(PeerError::new(
-                    PeerErrorCode::InvalidMsgCode,
-                    "not handled",
-                )));
-            }
-            msg.code += self.offset;
-            let got_token = {
-                let mut rx = self.wstart_rx.lock().await;
-                tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => false,
-                    tok = rx.recv() => tok.is_some(),
-                }
-            };
-            if !got_token {
-                return Err(P2pError::other("shutting down"));
-            }
-            let res = self.w.write_msg(msg).await;
-            let report = match &res {
-                Ok(()) => Ok(()),
-                Err(e) => Err(P2pError::other(e.to_string())),
-            };
-            let _ = self.werr_tx.send(report).await;
-            res
-        })
-    }
-}
-
-impl MsgReader for ProtoRw {
-    fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
-        Box::pin(async move {
-            let mut rx = self.in_rx.lock().await;
-            tokio::select! {
-                biased;
-                _ = self.closed.cancelled() => {
-                    Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
-                }
-                maybe = rx.recv() => match maybe {
-                    Some(mut msg) => {
-                        msg.code -= self.offset;
-                        Ok(msg)
-                    }
-                    None => Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))),
-                }
-            }
-        })
-    }
-}
-
-impl MsgReadWriter for ProtoRw {
-    fn closed(&self) -> Option<CancellationToken> {
-        Some(self.closed.clone())
-    }
-}
-
-/// Counts how many local `protocols` match remote `caps` (`legacy.countMatchingProtocols`).
-pub(crate) fn count_matching_protocols(protocols: &[Protocol], caps: &[Cap]) -> usize {
-    let mut n = 0;
-    for cap in caps {
-        for proto in protocols {
-            if proto.name == cap.name && proto.version == cap.version {
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-struct MatchedProto {
-    protocol: Protocol,
-    offset: u64,
-}
-
-fn compute_matched_protocols(
-    protocols: &[Protocol],
-    caps: &[Cap],
-) -> HashMap<String, MatchedProto> {
-    let mut sorted = caps.to_vec();
-    sort_caps_by_name_and_version(&mut sorted);
-    let mut offset = BASE_PROTOCOL_LENGTH;
-    let mut result: HashMap<String, MatchedProto> = HashMap::new();
-
-    'outer: for cap in &sorted {
-        for proto in protocols {
-            if proto.name == cap.name && proto.version == cap.version {
-                if let Some(old) = result.get(&cap.name) {
-                    offset -= old.protocol.length;
-                }
-                result.insert(
-                    cap.name.clone(),
-                    MatchedProto {
-                        protocol: proto.clone(),
-                        offset,
-                    },
-                );
-                offset += proto.length;
-                continue 'outer;
-            }
-        }
-    }
-    result
-}
-
 /// Connected remote peer over legacy devp2p/RLPx (`OWNERSHIP.tsv` row 37, `legacy.Peer`).
 pub struct LegacyPeer {
     rw: Arc<Conn>,
@@ -267,8 +106,7 @@ pub struct LegacyPeer {
     disc_rx: Mutex<Option<mpsc::Receiver<DiscReason>>>,
     proto_err_tx: mpsc::Sender<P2pError>,
     proto_err_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
-    wstart_tx: mpsc::Sender<()>,
-    werr_rx: Mutex<Option<mpsc::Receiver<Result<(), P2pError>>>>,
+    werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     /// Coalesces multiple incoming pings into at most one pending pong reply (`cap = 1`).
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -291,7 +129,7 @@ impl fmt::Display for LegacyPeer {
         write!(
             f,
             "Peer {} {}",
-            hex::encode(&self.rw.id.0[..8]),
+            encode_hex(&self.rw.id.0[..8]),
             self.rw.remote_addr
         )
     }
@@ -300,32 +138,26 @@ impl fmt::Display for LegacyPeer {
 impl LegacyPeer {
     pub(crate) fn new(conn: Arc<Conn>, protocols: &[Protocol]) -> Arc<Self> {
         let closed = CancellationToken::new();
-        let (wstart_tx, wstart_rx) = mpsc::channel(1);
-        let wstart_rx = Arc::new(Mutex::new(wstart_rx));
         let (werr_tx, werr_rx) = mpsc::channel(1);
         let (disc_tx, disc_rx) = mpsc::channel(1);
         let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
 
-        let matched = compute_matched_protocols(protocols, &conn.caps);
+        let matched = compute_matched_protocols(protocols, &conn.caps, BASE_PROTOCOL_LENGTH);
         let proto_err_cap = matched.len() + 2;
         let (proto_err_tx, proto_err_rx) = mpsc::channel(proto_err_cap);
 
         let mut running = HashMap::with_capacity(matched.len());
         let writer: Arc<dyn MsgWriter> = Arc::clone(&conn.transport) as Arc<dyn MsgWriter>;
         for (name, mp) in matched {
-            let (in_tx, in_rx) = mpsc::channel(1);
             running.insert(
                 name,
-                Arc::new(ProtoRw {
-                    protocol: mp.protocol,
-                    in_tx,
-                    in_rx: Mutex::new(in_rx),
-                    closed: closed.clone(),
-                    wstart_rx: Arc::clone(&wstart_rx),
-                    werr_tx: werr_tx.clone(),
-                    offset: mp.offset,
-                    w: Arc::clone(&writer),
-                }),
+                ProtoRw::new(
+                    mp.protocol,
+                    mp.offset,
+                    closed.clone(),
+                    werr_tx.clone(),
+                    Arc::clone(&writer),
+                ),
             );
         }
 
@@ -337,7 +169,6 @@ impl LegacyPeer {
             disc_rx: Mutex::new(Some(disc_rx)),
             proto_err_tx,
             proto_err_rx: Mutex::new(Some(proto_err_rx)),
-            wstart_tx,
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -423,8 +254,7 @@ impl LegacyPeer {
             });
         }
 
-        // Prime first protocol write token and spawn matched protocol handlers
-        let _ = self.wstart_tx.send(()).await;
+        // Spawn matched protocol handlers
         for proto in self.running.values() {
             let me = Arc::clone(self);
             let proto_rw = Arc::clone(proto);
@@ -447,44 +277,31 @@ impl LegacyPeer {
         let mut requested = false;
         let mut reason;
 
-        loop {
-            tokio::select! {
-                Some(wres) = werr_rx.recv() => {
-                    match wres {
-                        Ok(()) => {
-                            let _ = self.wstart_tx.send(()).await;
-                        }
-                        Err(err) => {
-                            tracing::debug!(peer = %self, error = %err, "write error");
-                            reason = DiscReason::NETWORK_ERROR;
-                            break;
-                        }
+        tokio::select! {
+            Some(err) = werr_rx.recv() => {
+                zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
+                reason = DiscReason::NETWORK_ERROR;
+            }
+            Some(err) = read_err_rx.recv() => {
+                match err {
+                    P2pError::Disc(r) => {
+                        zdebug!(target: targets::P2P, peer = %self, reason = %r, "remote requested disconnect");
+                        requested = true;
+                        reason = r;
+                    }
+                    other => {
+                        zdebug!(target: targets::P2P, peer = %self, error = %other, "read error");
+                        reason = DiscReason::NETWORK_ERROR;
                     }
                 }
-                Some(err) = read_err_rx.recv() => {
-                    match err {
-                        P2pError::Disc(r) => {
-                            tracing::debug!(peer = %self, reason = %r, "remote requested disconnect");
-                            requested = true;
-                            reason = r;
-                        }
-                        other => {
-                            tracing::debug!(peer = %self, error = %other, "read error");
-                            reason = DiscReason::NETWORK_ERROR;
-                        }
-                    }
-                    break;
-                }
-                Some(err) = proto_err_rx.recv() => {
-                    reason = disc_reason_for_error(&err);
-                    tracing::debug!(peer = %self, error = %err, %reason, "protocol error");
-                    break;
-                }
-                Some(r) = disc_rx.recv() => {
-                    tracing::debug!(peer = %self, reason = %r, "locally requested disconnect");
-                    reason = r;
-                    break;
-                }
+            }
+            Some(err) = proto_err_rx.recv() => {
+                reason = disc_reason_for_error(&err);
+                zdebug!(target: targets::P2P, peer = %self, error = %err, reason = %reason, "protocol error");
+            }
+            Some(r) = disc_rx.recv() => {
+                zdebug!(target: targets::P2P, peer = %self, reason = %r, "locally requested disconnect");
+                reason = r;
             }
         }
 
@@ -640,11 +457,12 @@ mod tests {
 
     use k256::ecdsa::SigningKey;
     use tokio::sync::oneshot;
+    use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
     use crate::discover::Node;
     use crate::legacy::server::Transport;
-    use crate::message::send;
+    use crate::message::{send, BoxFuture, MsgReader};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -656,7 +474,7 @@ mod tests {
         allow_tx: mpsc::Sender<()>,
         allow_rx: Mutex<mpsc::Receiver<()>>,
         closed: CancellationToken,
-        write_err: parking_lot::Mutex<Option<String>>,
+        write_err: SyncMutex<Option<String>>,
         inside: AtomicI32,
         max_in: AtomicI32,
     }
@@ -674,7 +492,7 @@ mod tests {
                 allow_tx,
                 allow_rx: Mutex::new(allow_rx),
                 closed: CancellationToken::new(),
-                write_err: parking_lot::Mutex::new(None),
+                write_err: SyncMutex::new(None),
                 inside: AtomicI32::new(0),
                 max_in: AtomicI32::new(0),
             })
@@ -1237,30 +1055,18 @@ mod tests {
         let id = NodeId([0x11u8; 64]);
         let bad_name: &[u8] = b"znn\xff\xfe";
         let cap_raw = [0xc4u8, 0x82, 0xff, 0xfe, 0x3d]; // [b"\xff\xfe", 61]
-        let caps_hdr = Header {
-            list: true,
-            payload_length: cap_raw.len(),
-        };
-        let payload_len = 4u64.length()
-            + bad_name.length()
-            + caps_hdr.length()
-            + cap_raw.len()
-            + 35995u64.length()
-            + id.length();
+        let mut body = Vec::new();
+        rlp::encode_u64(4, &mut body);
+        rlp::encode_bytes(bad_name, &mut body);
+        rlp::encode_list_header(cap_raw.len(), &mut body);
+        body.extend_from_slice(&cap_raw);
+        rlp::encode_u64(35995, &mut body);
+        id.rlp_encode(&mut body);
         let mut rlp = Vec::new();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(&mut rlp);
-        4u64.encode(&mut rlp);
-        bad_name.encode(&mut rlp);
-        caps_hdr.encode(&mut rlp);
-        rlp.extend_from_slice(&cap_raw);
-        35995u64.encode(&mut rlp);
-        id.encode(&mut rlp);
+        rlp::encode_list_header(body.len(), &mut rlp);
+        rlp.extend_from_slice(&body);
 
-        let hs = ProtoHandshake::decode(&mut rlp.as_slice())
+        let hs = ProtoHandshake::rlp_decode(&mut rlp.as_slice())
             .expect("non-UTF-8 Go strings in ProtoHandshake must decode cleanly");
         assert_eq!(hs.version, 4);
         assert_eq!(hs.name, "znn\u{FFFD}\u{FFFD}");

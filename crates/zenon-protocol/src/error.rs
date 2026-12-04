@@ -1,322 +1,533 @@
-//! Go-style `error` values for the protocol layer.
+//! Typed protocol errors built with [`zenon_common::define_error!`] (zero `GoError` / `Sentinel`
+//! / `thiserror`).
 //!
-//! The protocol, downloader and fetcher pass errors through callbacks
-//! (`insertChain`, `rejectPeer`, ...) and classify them with Go's
-//! `errors.Is` / `errors.As` across `Unwrap` chains: a chain-insert error may be
-//! a `*BatchRejected` whose `Is` matches `downloader.ErrBatchRejected`, an
-//! `*ImportDeferredError` that `Is` `downloader.ErrImportDeferred`, a wrapped
-//! `chain.ErrCanonicalStateUncertain`, and so on. [`Error`] reproduces that model
-//! mechanically:
-//!
-//! - [`Sentinel`] is `errors.New(...)`: compared by identity (`err == target`).
-//! - [`GoError`] is the `error` interface, with optional `Unwrap()` and `Is(target)`.
-//! - [`Error::is`] is `errors.Is`, [`Error::find`] is `errors.As`.
-//! - [`Error::foreign`] adopts any `std::error::Error` (e.g. `ChainError`,
-//!   `VerifierError`) so it can be found again with [`Error::find`].
+//! Preserves exact error classification semantics for:
+//! - Wire peer disconnects ([`ProtocolError::Wire`] carrying [`ErrCode`]).
+//! - Downloader batch shape verdicts ([`ProtocolError::BatchRejected`],
+//!   [`ProtocolError::BatchMisplaced`], [`ProtocolError::BatchInconclusive`]).
+//! - Local import deferrals ([`ProtocolError::ImportDeferred`] carrying `retry_after: Instant`).
+//! - Consensus rejections ([`ProtocolError::SideChainRejected`], `poisons_candidate_hash() == true`,
+//!   `quarantines_peer() == true`) vs anti-poisoning uncommitted-body rejections
+//!   ([`ProtocolError::UncommittedBody`], `poisons_candidate_hash() == false`,
+//!   `quarantines_peer() == true`) per `ARCHITECTURE_UPGRADE_PLAN.md` §6.1 / C3.
+//! - `VmError::VmRunPanic` exclusion from BOTH `rejected_candidates` AND peer quarantine.
 
-use std::any::Any;
-use std::fmt;
 use std::sync::Arc;
 
-/// A sentinel error value (`errors.New`). Compared by address, like Go
-/// pointer-identity of `*errorString`.
-#[derive(Debug)]
-pub struct Sentinel {
-    msg: &'static str,
+use tokio::time::Instant;
+use zenon_chain::ChainError;
+use zenon_common::define_error;
+use zenon_common::rlp::RlpError;
+use zenon_common::types::HashHeight;
+use zenon_p2p::peer_error::P2pError;
+use zenon_store::StoreError;
+use zenon_vm::verifier::VerifierError;
+use zenon_vm::{AutoReceiveMismatchError, VmError, VmExecError};
+
+use crate::protocol::ErrCode;
+
+/// Formats a [`HashHeight`] identically to Go's `fmt.Sprintf("%v", hh)`.
+#[inline]
+pub(crate) fn fmt_hash_height(hh: HashHeight) -> String {
+    format!("{{{} {}}}", hh.hash, hh.height)
 }
 
-impl Sentinel {
-    /// Declares a sentinel with message `msg`.
-    pub const fn new(msg: &'static str) -> Self {
-        Self { msg }
-    }
+define_error! {
+    /// Typed error enum for the Zenon P2P sync/gossip protocol, downloader, fetcher, chain bridge,
+    /// and multi-core sync pipeline.
+    #[derive(Debug, Clone)]
+    pub enum ProtocolError {
+        /// Wire protocol violation disconnecting the peer (Go `errResp`).
+        Wire { code: ErrCode, detail: String } => "{code} - {detail}",
 
-    /// The sentinel message.
-    pub fn message(&self) -> &'static str {
-        self.msg
-    }
-}
+        /// Batch shape verdict: two consecutive momentums do not chain.
+        BatchRejected { cause: Box<ProtocolError> } => "{cause}",
 
-impl fmt::Display for Sentinel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.msg)
-    }
-}
+        /// Batch shape verdict: batch does not attach to local chain or exceeds rollback depth.
+        BatchMisplaced { cause: Box<ProtocolError> } => "{cause}",
 
-/// Go's `error` interface.
-pub trait GoError: fmt::Display + fmt::Debug + Send + Sync + 'static {
-    /// Downcasting hook for `errors.As`.
-    fn as_any(&self) -> &dyn Any;
+        /// Batch shape verdict: side-chain is not strictly longer than local frontier.
+        BatchInconclusive { cause: Box<ProtocolError> } => "{cause}",
 
-    /// Go `Unwrap() error`.
-    fn unwrap_err(&self) -> Option<&Error> {
-        None
-    }
+        /// Local import deferral (e.g. far embedded-receive reconstruction cooldown).
+        /// Never drops or quarantines the peer; Stage 1 parks the session asynchronously until
+        /// `retry_after`.
+        ImportDeferred {
+            retry_after: Instant,
+            cause: Option<Box<ProtocolError>>,
+        } => "import deferred",
 
-    /// Go `Is(target error) bool` for sentinel targets.
-    fn is_sentinel(&self, _target: &'static Sentinel) -> bool {
-        false
-    }
-}
+        /// Consensus rejection on a candidate's committed bytes: quarantines the delivering peer
+        /// AND inserts the candidate key into `rejected_candidates` (`poisons_candidate_hash() == true`).
+        SideChainRejected {
+            momentum: HashHeight,
+            cause: Box<ProtocolError>,
+        } => "side-chain momentum {momentum:?} rejected: {cause}",
 
-/// A Go `error` value (cheaply cloneable, shareable across tasks).
-#[derive(Clone)]
-pub struct Error(Arc<dyn GoError>);
+        /// Anti-poisoning rejection strictly on wire bytes NOT committed under `Momentum.Hash`
+        /// (mismatched block list/order, block body hash mismatch, V1 non-zero DP prices, oversized
+        /// post-DP wire encoding, failures in the 5 unhashed `AccountBlock` fields, or
+        /// `Momentum.ChangesHash` mismatch with `!Content.is_empty()`).
+        ///
+        /// Quarantines the delivering peer (`quarantines_peer() == true`) while NEVER poisoning
+        /// `rejected_candidates` (`poisons_candidate_hash() == false`)!
+        UncommittedBody {
+            momentum: HashHeight,
+            cause: Box<ProtocolError>,
+        } => "uncommitted body error at {momentum:?}: {cause}",
 
-#[derive(Debug)]
-struct SentinelRef(&'static Sentinel);
+        /// Internal marker wrapping a reproducible validation error on a momentum's bytes.
+        Validation { cause: Box<ProtocolError> } => "{cause}",
 
-impl fmt::Display for SentinelRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.msg)
-    }
-}
+        // --- Protocol / downloader / fetcher / peer typed variants ---
+        ShuttingDown => "protocol manager shutting down",
+        PeerQuarantined => "peer is quarantined after serving a rejected side-chain",
+        SideChainKnownInvalid => "side-chain momentum was already rejected",
+        SessionImportFailed => "session blocks failed to import",
+        AlreadyRegistered => "peer is already registered",
+        NotRegistered => "peer is not registered",
+        AlreadyFetching => "already fetching blocks from peer",
+        NoFetchesPending => "no fetches pending",
+        StaleDelivery => "stale delivery",
+        Terminated => "terminated",
+        DownloaderTerminated => "downloader terminated",
+        Busy => "busy",
+        UnknownPeer => "peer is unknown or unhealthy",
+        BadPeer => "action from bad peer ignored",
+        StallingPeer => "peer is stalling",
+        BannedHead => "peer head hash already banned",
+        NoPeers => "no peers to keep download active",
+        PendingQueue => "pending items in queue",
+        Timeout => "timeout",
+        EmptyHashSet => "empty hash set by peer",
+        PeersUnavailable => "no peers available or all peers tried for block download process",
+        AlreadyInPool => "hash already in pool",
+        InvalidChain => "retrieved hash chain is invalid",
+        CrossCheckFailed => "block cross-check failed",
+        CancelHashFetch => "hash fetching canceled (requested)",
+        CancelBlockFetch => "block downloading canceled (requested)",
+        NoSyncActive => "no sync active",
+        StallNoProgress { in_flight: usize } => "block download stalled: no progress",
+        StallCacheFull => "block download stalled: cache full behind a missing head",
+        PeerClosed => "peer closed",
 
-impl GoError for SentinelRef {
-    fn as_any(&self) -> &dyn Any {
-        self.0
-    }
-}
-
-#[derive(Debug)]
-struct Message(String);
-
-impl fmt::Display for Message {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl GoError for Message {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// `errors.Wrap(cause, msg)` / `fmt.Errorf("msg: %w", cause)`.
-#[derive(Debug)]
-struct Wrapped {
-    msg: String,
-    cause: Error,
-}
-
-impl fmt::Display for Wrapped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.msg, self.cause)
-    }
-}
-
-impl GoError for Wrapped {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn unwrap_err(&self) -> Option<&Error> {
-        Some(&self.cause)
-    }
-}
-
-/// A foreign Rust error adopted as a Go `error`.
-#[derive(Debug)]
-struct Foreign<E>(E);
-
-impl<E: std::error::Error + Send + Sync + 'static> fmt::Display for Foreign<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> GoError for Foreign<E> {
-    fn as_any(&self) -> &dyn Any {
-        &self.0
+        // --- Wrapped domain errors (Arc-wrapped to remain Clone + Send + Sync) ---
+        Chain(err: Arc<ChainError>) => "{err}",
+        Store(err: Arc<StoreError>) => "{err}",
+        Verifier(err: Arc<VerifierError>) => "{err}",
+        Vm(err: Arc<VmExecError>) => "{err}",
+        VmCode(err: VmError) => "{err}",
+        AutoReceiveMismatch(err: Arc<AutoReceiveMismatchError>) => "{err}",
+        P2p(err: Arc<P2pError>) => "{err}",
+        Rlp(err: RlpError) => "{err}",
+        Wrap { msg: String, cause: Box<ProtocolError> } => "{msg}: {cause}",
+        Msg(msg: String) => "{msg}",
     }
 }
 
-impl Error {
-    /// Wraps a custom [`GoError`] implementation.
-    pub fn new<E: GoError>(err: E) -> Self {
-        Self(Arc::new(err))
-    }
+/// Alias preserving crate-wide `Error` name.
+pub type Error = ProtocolError;
 
-    /// `return ErrX` for a sentinel.
-    pub fn sentinel(s: &'static Sentinel) -> Self {
-        Self(Arc::new(SentinelRef(s)))
-    }
+/// `Result` alias using [`ProtocolError`].
+pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
-    /// `errors.New(msg)` / `fmt.Errorf(...)` without `%w`.
+impl ProtocolError {
+    /// Creates a plain message error.
+    #[inline]
     pub fn msg(msg: impl Into<String>) -> Self {
-        Self(Arc::new(Message(msg.into())))
+        Self::Msg(msg.into())
     }
 
-    /// `errors.Wrap(cause, msg)`: displays `"msg: cause"` and unwraps to `cause`.
-    pub fn wrap(cause: Error, msg: impl Into<String>) -> Self {
-        Self(Arc::new(Wrapped {
+    /// Wraps `cause` with contextual `msg` (`"msg: cause"`).
+    #[inline]
+    pub fn wrap(cause: ProtocolError, msg: impl Into<String>) -> Self {
+        Self::Wrap {
             msg: msg.into(),
-            cause,
-        }))
+            cause: Box::new(cause),
+        }
     }
 
-    /// Adopts a foreign Rust error, retrievable with [`Error::find`].
-    pub fn foreign<E: std::error::Error + Send + Sync + 'static>(err: E) -> Self {
-        Self(Arc::new(Foreign(err)))
+    /// Creates a wire protocol error (`errResp`).
+    #[inline]
+    pub fn wire(code: ErrCode, detail: impl Into<String>) -> Self {
+        Self::Wire {
+            code,
+            detail: detail.into(),
+        }
     }
 
-    /// The outermost error node.
-    pub fn inner(&self) -> &dyn GoError {
-        &*self.0
+    /// Creates a `BatchRejected` verdict.
+    #[inline]
+    pub fn batch_rejected(cause: ProtocolError) -> Self {
+        Self::BatchRejected {
+            cause: Box::new(cause),
+        }
     }
 
-    /// Go `errors.Unwrap(err)`.
-    pub fn unwrap_err(&self) -> Option<&Error> {
-        self.0.unwrap_err()
+    /// Creates a `BatchMisplaced` verdict.
+    #[inline]
+    pub fn batch_misplaced(cause: ProtocolError) -> Self {
+        Self::BatchMisplaced {
+            cause: Box::new(cause),
+        }
     }
 
-    /// Go `errors.Is(err, target)` for a sentinel target.
-    pub fn is(&self, target: &'static Sentinel) -> bool {
+    /// Creates a `BatchInconclusive` verdict.
+    #[inline]
+    pub fn batch_inconclusive(cause: ProtocolError) -> Self {
+        Self::BatchInconclusive {
+            cause: Box::new(cause),
+        }
+    }
+
+    /// Returns `true` if this error is any downloader batch shape verdict.
+    #[inline]
+    pub fn is_batch_verdict(&self) -> bool {
+        self.is_batch_rejected() || self.is_batch_misplaced() || self.is_batch_inconclusive()
+    }
+
+    /// Creates a local import deferral (`ImportDeferred`).
+    #[inline]
+    pub fn import_deferred(retry_after: Instant, cause: Option<ProtocolError>) -> Self {
+        Self::ImportDeferred {
+            retry_after,
+            cause: cause.map(Box::new),
+        }
+    }
+
+    /// Creates a `SideChainRejected` error.
+    #[inline]
+    pub fn side_chain_rejected(momentum: HashHeight, cause: ProtocolError) -> Self {
+        Self::SideChainRejected {
+            momentum,
+            cause: Box::new(cause),
+        }
+    }
+
+    /// Creates an anti-poisoning `UncommittedBody` error (`poisons_candidate_hash() == false`).
+    #[inline]
+    pub fn uncommitted_body(momentum: HashHeight, cause: ProtocolError) -> Self {
+        Self::UncommittedBody {
+            momentum,
+            cause: Box::new(cause),
+        }
+    }
+
+    /// Returns the immediate inner [`ProtocolError`] if this variant wraps one.
+    #[inline]
+    pub fn inner_proto(&self) -> Option<&ProtocolError> {
+        match self {
+            Self::BatchRejected { cause }
+            | Self::BatchMisplaced { cause }
+            | Self::BatchInconclusive { cause }
+            | Self::SideChainRejected { cause, .. }
+            | Self::UncommittedBody { cause, .. }
+            | Self::Validation { cause }
+            | Self::Wrap { cause, .. } => Some(cause),
+            Self::ImportDeferred { cause, .. } => cause.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Walks this error chain, returning `true` if `pred` matches any node.
+    pub fn any_in_chain(&self, mut pred: impl FnMut(&ProtocolError) -> bool) -> bool {
         let mut cur = Some(self);
         while let Some(e) = cur {
-            if let Some(s) = e.0.as_any().downcast_ref::<Sentinel>() {
-                if std::ptr::eq(s, target) {
-                    return true;
-                }
-            }
-            if e.0.is_sentinel(target) {
+            if pred(e) {
                 return true;
             }
-            cur = e.0.unwrap_err();
+            cur = e.inner_proto();
         }
         false
     }
 
-    /// Go `errors.As(err, &target)`: the first node in the chain of type `T`.
-    pub fn find<T: 'static>(&self) -> Option<&T> {
+    /// Reports whether this error may poison `rejected_candidates` for the candidate's hash.
+    ///
+    /// Strictly **`false`** for:
+    /// - [`ProtocolError::UncommittedBody`] (C3 anti-poisoning rule!)
+    /// - [`VmError::VmRunPanic`] (`sidechain_rejection.go:128`)
+    /// - [`ProtocolError::ImportDeferred`]
+    /// - Batch shape verdicts (`BatchRejected`/`BatchMisplaced`/`BatchInconclusive`)
+    /// - `VerifierError::Internal` / `MTimestampInTheFuture` / context verdicts (`MPreviousMissing`,
+    ///   `AbPreviousMissing`, `AbMaMissing`, `AbFromBlockMissing`)
+    /// - Store/chain/transport errors
+    pub fn poisons_candidate_hash(&self) -> bool {
+        if self.is_uncommitted_body()
+            || self.is_vm_run_panic()
+            || self.is_import_deferred()
+            || self.is_batch_rejected()
+            || self.is_batch_misplaced()
+            || self.is_batch_inconclusive()
+        {
+            return false;
+        }
+        self.is_side_chain_rejected()
+            || (self.is_validation_tagged() && crate::sidechain_rejection::rememberable(self))
+    }
+
+    /// Reports whether the delivering peer should be quarantined (1h) for this error.
+    ///
+    /// Strictly **`true`** for BOTH [`ProtocolError::SideChainRejected`] AND
+    /// [`ProtocolError::UncommittedBody`], and **`false`** for `VmRunPanic`, `ImportDeferred`,
+    /// batch shape verdicts, and local store errors.
+    pub fn quarantines_peer(&self) -> bool {
+        if self.is_vm_run_panic() {
+            return false;
+        }
+        self.is_side_chain_rejected() || self.is_uncommitted_body()
+    }
+
+    /// Returns `(momentum, cause)` if this error chain contains [`ProtocolError::SideChainRejected`]
+    /// or [`ProtocolError::UncommittedBody`] (for peer-quarantine logging).
+    pub fn quarantine_reason(&self) -> Option<(HashHeight, &ProtocolError)> {
         let mut cur = Some(self);
         while let Some(e) = cur {
-            if let Some(t) = e.0.as_any().downcast_ref::<T>() {
-                return Some(t);
+            match e {
+                Self::SideChainRejected { momentum, cause }
+                | Self::UncommittedBody { momentum, cause } => return Some((*momentum, cause)),
+                _ => cur = e.inner_proto(),
             }
-            cur = e.0.unwrap_err();
         }
         None
     }
 
-    /// Reports whether two values are the same error instance (Go `err == other`
-    /// for pointer-typed errors) or the same sentinel.
-    pub fn same(&self, other: &Error) -> bool {
-        if Arc::ptr_eq(&self.0, &other.0) {
-            return true;
+    #[inline]
+    pub fn is_uncommitted_body(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::UncommittedBody { .. }))
+    }
+
+    #[inline]
+    pub fn is_side_chain_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SideChainRejected { .. }))
+    }
+
+    #[inline]
+    pub fn is_validation_tagged(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::Validation { .. }))
+    }
+
+    #[inline]
+    pub fn is_batch_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::BatchRejected { .. }))
+    }
+
+    #[inline]
+    pub fn is_batch_misplaced(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::BatchMisplaced { .. }))
+    }
+
+    #[inline]
+    pub fn is_batch_inconclusive(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::BatchInconclusive { .. }))
+    }
+
+    #[inline]
+    pub fn is_import_deferred(&self) -> bool {
+        self.import_deferred_until().is_some()
+    }
+
+    pub fn import_deferred_until(&self) -> Option<Instant> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            if let Self::ImportDeferred { retry_after, .. } = e {
+                return Some(*retry_after);
+            }
+            cur = e.inner_proto();
         }
-        match (
-            self.0.as_any().downcast_ref::<Sentinel>(),
-            other.0.as_any().downcast_ref::<Sentinel>(),
-        ) {
-            (Some(a), Some(b)) => std::ptr::eq(a, b),
+        None
+    }
+
+    #[inline]
+    pub fn is_side_chain_known_invalid(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SideChainKnownInvalid))
+    }
+
+    #[inline]
+    pub fn is_peer_quarantined(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::PeerQuarantined))
+    }
+
+    #[inline]
+    pub fn is_shutting_down(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::ShuttingDown))
+    }
+
+    #[inline]
+    pub fn is_terminated(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::Terminated | Self::DownloaderTerminated))
+    }
+
+    #[inline]
+    pub fn is_session_import_failed(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SessionImportFailed))
+    }
+
+    #[inline]
+    pub fn is_peer_closed(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::PeerClosed))
+    }
+
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::Busy))
+    }
+
+    #[inline]
+    pub fn is_timeout(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::Timeout))
+    }
+
+    #[inline]
+    pub fn is_cancel(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::CancelHashFetch | Self::CancelBlockFetch))
+    }
+
+    #[inline]
+    pub fn is_stall_no_progress(&self) -> bool {
+        self.stall_no_progress_in_flight().is_some()
+    }
+
+    pub fn stall_no_progress_in_flight(&self) -> Option<usize> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            if let Self::StallNoProgress { in_flight } = e {
+                return Some(*in_flight);
+            }
+            cur = e.inner_proto();
+        }
+        None
+    }
+
+    #[inline]
+    pub fn is_stall_cache_full(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::StallCacheFull))
+    }
+
+    pub fn wire_code(&self) -> Option<ErrCode> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            if let Self::Wire { code, .. } = e {
+                return Some(*code);
+            }
+            cur = e.inner_proto();
+        }
+        None
+    }
+
+    pub fn chain_error(&self) -> Option<&ChainError> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            match e {
+                Self::Chain(c) => return Some(c),
+                Self::Vm(vm) => {
+                    if let VmExecError::Chain(c) = vm.as_ref() {
+                        return Some(c);
+                    }
+                }
+                _ => {}
+            }
+            cur = e.inner_proto();
+        }
+        None
+    }
+
+    #[inline]
+    pub fn is_canonical_state_uncertain(&self) -> bool {
+        self.chain_error()
+            .is_some_and(ChainError::is_canonical_state_uncertain)
+    }
+
+    pub fn verifier_error(&self) -> Option<&VerifierError> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            match e {
+                Self::Verifier(v) => return Some(v),
+                Self::Vm(vm) => {
+                    if let Some(v) = vm.as_verifier_error() {
+                        return Some(v);
+                    }
+                }
+                _ => {}
+            }
+            cur = e.inner_proto();
+        }
+        None
+    }
+
+    pub fn is_vm_error(&self, target: VmError) -> bool {
+        self.any_in_chain(|e| match e {
+            Self::VmCode(v) => *v == target,
+            Self::Vm(vm) => vm.is_vm_error(target),
+            Self::AutoReceiveMismatch(m) => m.cause == target,
             _ => false,
+        })
+    }
+
+    #[inline]
+    pub fn is_vm_run_panic(&self) -> bool {
+        self.is_vm_error(VmError::VmRunPanic)
+    }
+
+    /// Formats `SideChainRejected` identically to Go (`"side-chain momentum {<hash> <h>} rejected: <cause>"`).
+    pub fn format_side_chain_rejected(momentum: HashHeight, cause: &ProtocolError) -> String {
+        format!(
+            "side-chain momentum {} rejected: {cause}",
+            fmt_hash_height(momentum)
+        )
+    }
+}
+
+impl From<ChainError> for ProtocolError {
+    fn from(e: ChainError) -> Self {
+        Self::Chain(Arc::new(e))
+    }
+}
+
+impl From<StoreError> for ProtocolError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(Arc::new(e))
+    }
+}
+
+impl From<VerifierError> for ProtocolError {
+    fn from(e: VerifierError) -> Self {
+        Self::Verifier(Arc::new(e))
+    }
+}
+
+impl From<VmError> for ProtocolError {
+    fn from(e: VmError) -> Self {
+        Self::VmCode(e)
+    }
+}
+
+impl From<VmExecError> for ProtocolError {
+    fn from(e: VmExecError) -> Self {
+        match e {
+            VmExecError::Verifier(v) => Self::Verifier(Arc::new(v)),
+            VmExecError::Exec(zenon_vm::ExecError::Revert(v)) => Self::VmCode(v),
+            VmExecError::AutoReceiveMismatch(a) => Self::AutoReceiveMismatch(Arc::new(*a)),
+            VmExecError::Chain(c) => Self::Chain(Arc::new(c)),
+            other => Self::Vm(Arc::new(other)),
         }
     }
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, f)
+impl From<AutoReceiveMismatchError> for ProtocolError {
+    fn from(e: AutoReceiveMismatchError) -> Self {
+        Self::AutoReceiveMismatch(Arc::new(e))
     }
 }
 
-impl fmt::Debug for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+impl From<P2pError> for ProtocolError {
+    fn from(e: P2pError) -> Self {
+        Self::P2p(Arc::new(e))
     }
 }
 
-impl std::error::Error for Error {}
-
-impl From<&'static Sentinel> for Error {
-    fn from(s: &'static Sentinel) -> Self {
-        Error::sentinel(s)
-    }
-}
-
-impl From<zenon_chain::ChainError> for Error {
-    fn from(e: zenon_chain::ChainError) -> Self {
-        Error::foreign(e)
-    }
-}
-
-impl From<zenon_vm::verifier::VerifierError> for Error {
-    fn from(e: zenon_vm::verifier::VerifierError) -> Self {
-        Error::foreign(e)
-    }
-}
-
-impl From<zenon_vm::VmExecError> for Error {
-    fn from(e: zenon_vm::VmExecError) -> Self {
-        Error::foreign(e)
-    }
-}
-
-impl From<zenon_p2p::peer_error::P2pError> for Error {
-    fn from(e: zenon_p2p::peer_error::P2pError) -> Self {
-        Error::foreign(e)
-    }
-}
-
-/// `Result` alias using the protocol [`Error`].
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-// ---------------------------------------------------------------------------
-// Chain-insert batch verdicts and import deferral (Go `protocol/downloader`
-// `ErrBatchRejected`, `ErrBatchMisplaced`, `ErrBatchInconclusive`,
-// `ErrImportDeferred`, `ImportDeferredError`). Declared here because the chain
-// bridge, downloader and fetcher all share them; `crate::downloader` re-exports
-// them under their Go package path.
-// ---------------------------------------------------------------------------
-
-/// The batch fails for a reason its hashes alone decide: two of them at
-/// consecutive heights do not chain. The session peer is dropped.
-pub static ERR_BATCH_REJECTED: Sentinel = Sentinel::new("batch rejected");
-
-/// The batch is sound in itself and does not fit the local chain. The session
-/// peer is dropped only if the local chain has not moved since the session
-/// looked for the common ancestor.
-pub static ERR_BATCH_MISPLACED: Sentinel = Sentinel::new("batch misplaced");
-
-/// The batch fails for a reason its hashes do not decide (too short to act on).
-/// Nobody is dropped.
-pub static ERR_BATCH_INCONCLUSIVE: Sentinel = Sentinel::new("batch inconclusive");
-
-/// Chain import deferred a momentum locally (e.g. a per-receive historical
-/// reconstruction cooldown) rather than rejecting the peer's bytes. The peer is
-/// not dropped or quarantined, and the downloader retries after `retry_after`.
-pub static ERR_IMPORT_DEFERRED: Sentinel = Sentinel::new("import deferred");
-
-/// A local import deferral with the time at which the caller may retry
-/// (`downloader.ImportDeferredError`). `errors.Is` matches [`ERR_IMPORT_DEFERRED`].
-#[derive(Debug, Clone)]
-pub struct ImportDeferredError {
-    pub retry_after: tokio::time::Instant,
-    pub cause: Option<Error>,
-}
-
-impl fmt::Display for ImportDeferredError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.cause {
-            Some(c) => fmt::Display::fmt(c, f),
-            None => f.write_str(ERR_IMPORT_DEFERRED.message()),
-        }
-    }
-}
-
-impl GoError for ImportDeferredError {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn unwrap_err(&self) -> Option<&Error> {
-        self.cause.as_ref()
-    }
-
-    fn is_sentinel(&self, target: &'static Sentinel) -> bool {
-        std::ptr::eq(target, &ERR_IMPORT_DEFERRED)
+impl From<RlpError> for ProtocolError {
+    fn from(e: RlpError) -> Self {
+        Self::Rlp(e)
     }
 }
 
@@ -324,60 +535,49 @@ impl GoError for ImportDeferredError {
 mod tests {
     use super::*;
 
-    static ERR_A: Sentinel = Sentinel::new("a");
-    static ERR_B: Sentinel = Sentinel::new("a");
-
-    #[derive(Debug)]
-    struct Verdict {
-        verdict: &'static Sentinel,
-        cause: Error,
-    }
-
-    impl fmt::Display for Verdict {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}", self.cause)
-        }
-    }
-
-    impl GoError for Verdict {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn unwrap_err(&self) -> Option<&Error> {
-            Some(&self.cause)
-        }
-        fn is_sentinel(&self, target: &'static Sentinel) -> bool {
-            std::ptr::eq(self.verdict, target)
-        }
-    }
-
     #[test]
-    fn sentinel_identity_not_message() {
-        let e = Error::sentinel(&ERR_A);
-        assert!(e.is(&ERR_A));
-        assert!(!e.is(&ERR_B));
-        assert_eq!(e.to_string(), "a");
-    }
+    fn error_predicates_and_anti_poisoning_contract() {
+        let hh = HashHeight::new(zenon_common::types::Hash::new(b"m1"), 10);
 
-    #[test]
-    fn wrap_and_custom_is() {
-        let base = Error::msg("boom");
-        let v = Error::new(Verdict {
-            verdict: &ERR_B,
-            cause: base,
-        });
-        let w = Error::wrap(v, "outer");
-        assert_eq!(w.to_string(), "outer: boom");
-        assert!(w.is(&ERR_B));
-        assert!(!w.is(&ERR_A));
-        assert!(w.find::<Verdict>().is_some());
-        let wrapped_sentinel = Error::wrap(Error::sentinel(&ERR_A), "x");
-        assert!(wrapped_sentinel.is(&ERR_A));
-    }
+        let scr = ProtocolError::side_chain_rejected(
+            hh,
+            ProtocolError::from(VerifierError::MChangesHashInvalid),
+        );
+        assert!(scr.is_side_chain_rejected());
+        assert!(scr.poisons_candidate_hash());
+        assert!(scr.quarantines_peer());
 
-    #[test]
-    fn foreign_find() {
-        let e = Error::wrap(Error::foreign(std::fmt::Error), "ctx");
-        assert!(e.find::<std::fmt::Error>().is_some());
+        // C3 anti-poisoning: UncommittedBody quarantines peer, NEVER poisons candidate hash!
+        let ub = ProtocolError::uncommitted_body(
+            hh,
+            ProtocolError::from(VerifierError::AbSignatureInvalid),
+        );
+        assert!(ub.is_uncommitted_body());
+        assert!(!ub.poisons_candidate_hash());
+        assert!(ub.quarantines_peer());
+
+        // VmRunPanic: NEVER poisons candidate hash AND NEVER quarantines peer!
+        let panic_err = ProtocolError::from(VmExecError::vm_panic("boom"));
+        assert!(panic_err.is_vm_run_panic());
+        assert!(!panic_err.poisons_candidate_hash());
+        assert!(!panic_err.quarantines_peer());
+
+        let wrapped_panic = ProtocolError::side_chain_rejected(hh, panic_err);
+        assert!(!wrapped_panic.poisons_candidate_hash());
+        assert!(!wrapped_panic.quarantines_peer());
+
+        // ImportDeferred: NEVER poisons AND NEVER quarantines!
+        let until = Instant::now();
+        let def = ProtocolError::import_deferred(until, Some(ProtocolError::msg("cooldown")));
+        assert_eq!(def.import_deferred_until(), Some(until));
+        assert!(!def.poisons_candidate_hash());
+        assert!(!def.quarantines_peer());
+
+        // Wire error preserves ErrCode across Wrap.
+        let wire = ProtocolError::wrap(
+            ProtocolError::wire(ErrCode::RequestBudgetExceeded, "over burst"),
+            "peer",
+        );
+        assert_eq!(wire.wire_code(), Some(ErrCode::RequestBudgetExceeded));
     }
 }

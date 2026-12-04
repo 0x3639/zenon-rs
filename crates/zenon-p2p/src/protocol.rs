@@ -1,15 +1,18 @@
 //! P2P subprotocol and capability types (`p2p/protocol.go`).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use futures::future::BoxFuture;
+use tokio::sync::{mpsc, Mutex};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::rlp::{self, RlpError};
 
-use crate::message::MsgReadWriter;
+use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::Peer;
-use crate::peer_error::P2pError;
+use crate::peer_error::{P2pError, PeerError, PeerErrorCode};
 
 /// Async handler function invoked when a subprotocol is negotiated with a peer.
 pub type ProtocolRunFn = Arc<
@@ -89,47 +92,25 @@ impl PartialOrd for Cap {
     }
 }
 
-impl Encodable for Cap {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.name.as_str().length() + self.version.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.name.as_str().encode(out);
-        self.version.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len = self.name.as_str().length() + self.version.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for Cap {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(rlp::bytes_encoded_len(self.name.as_bytes()) + 9);
+        rlp::encode_bytes(self.name.as_bytes(), &mut body);
+        rlp::encode_u64(self.version, &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Cap {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
+impl RlpDecode for Cap {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
         // Decode raw RLP bytes lossily rather than rejecting non-UTF-8 Go strings.
-        let name_bytes = alloy_rlp::Bytes::decode(&mut payload)?;
-        let name = String::from_utf8_lossy(&name_bytes).into_owned();
-        let version = u64::decode(&mut payload)?;
+        let name_bytes = rlp::decode_bytes(&mut payload)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let version = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { name, version })
     }
@@ -138,6 +119,140 @@ impl Decodable for Cap {
 /// Sorts capabilities by name then version (`p2p.CapsByNameAndVersion`).
 pub fn sort_caps_by_name_and_version(caps: &mut [Cap]) {
     caps.sort();
+}
+
+/// Multiplexed subprotocol message stream shared by both legacy RLPx and libp2p peers.
+///
+/// Writes go directly to the underlying transport's serialized `MsgWriter` (eliminating Go's
+/// `wstart`/`werr` channel dance) while reporting transport write errors non-blockingly to the
+/// owning peer's run loop.
+pub struct ProtoRw {
+    pub(crate) protocol: Protocol,
+    pub(crate) in_tx: mpsc::Sender<Msg>,
+    in_rx: Mutex<mpsc::Receiver<Msg>>,
+    closed: CancellationToken,
+    werr_tx: mpsc::Sender<P2pError>,
+    pub(crate) offset: u64,
+    w: Arc<dyn MsgWriter>,
+}
+
+impl ProtoRw {
+    pub(crate) fn new(
+        protocol: Protocol,
+        offset: u64,
+        closed: CancellationToken,
+        werr_tx: mpsc::Sender<P2pError>,
+        w: Arc<dyn MsgWriter>,
+    ) -> Arc<Self> {
+        let (in_tx, in_rx) = mpsc::channel(1);
+        Arc::new(Self {
+            protocol,
+            in_tx,
+            in_rx: Mutex::new(in_rx),
+            closed,
+            werr_tx,
+            offset,
+            w,
+        })
+    }
+}
+
+impl MsgWriter for ProtoRw {
+    fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async move {
+            if msg.code >= self.protocol.length {
+                return Err(P2pError::Peer(PeerError::new(
+                    PeerErrorCode::InvalidMsgCode,
+                    "not handled",
+                )));
+            }
+            if self.closed.is_cancelled() {
+                return Err(P2pError::other("shutting down"));
+            }
+            msg.code += self.offset;
+            let res = self.w.write_msg(msg).await;
+            if let Err(ref err) = res {
+                let _ = self.werr_tx.try_send(P2pError::other(err.to_string()));
+            }
+            res
+        })
+    }
+}
+
+impl MsgReader for ProtoRw {
+    fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
+        Box::pin(async move {
+            let mut rx = self.in_rx.lock().await;
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => {
+                    Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
+                }
+                maybe = rx.recv() => match maybe {
+                    Some(mut msg) => {
+                        msg.code -= self.offset;
+                        Ok(msg)
+                    }
+                    None => Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))),
+                }
+            }
+        })
+    }
+}
+
+impl MsgReadWriter for ProtoRw {
+    fn closed(&self) -> Option<CancellationToken> {
+        Some(self.closed.clone())
+    }
+}
+
+/// Counts how many local `protocols` match remote `caps`.
+pub(crate) fn count_matching_protocols(protocols: &[Protocol], caps: &[Cap]) -> usize {
+    let mut n = 0;
+    for cap in caps {
+        for proto in protocols {
+            if proto.name == cap.name && proto.version == cap.version {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+pub(crate) struct MatchedProto {
+    pub(crate) protocol: Protocol,
+    pub(crate) offset: u64,
+}
+
+pub(crate) fn compute_matched_protocols(
+    protocols: &[Protocol],
+    caps: &[Cap],
+    base_offset: u64,
+) -> HashMap<String, MatchedProto> {
+    let mut sorted = caps.to_vec();
+    sort_caps_by_name_and_version(&mut sorted);
+    let mut offset = base_offset;
+    let mut result: HashMap<String, MatchedProto> = HashMap::new();
+
+    'outer: for cap in &sorted {
+        for proto in protocols {
+            if proto.name == cap.name && proto.version == cap.version {
+                if let Some(old) = result.get(&cap.name) {
+                    offset -= old.protocol.length;
+                }
+                result.insert(
+                    cap.name.clone(),
+                    MatchedProto {
+                        protocol: proto.clone(),
+                        offset,
+                    },
+                );
+                offset += proto.length;
+                continue 'outer;
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -149,8 +264,8 @@ mod tests {
         let cap = Cap::new("eth", 61);
         assert_eq!(cap.to_string(), "eth/61");
         let mut enc = Vec::new();
-        cap.encode(&mut enc);
-        let dec = Cap::decode(&mut enc.as_slice()).unwrap();
+        cap.rlp_encode(&mut enc);
+        let dec = Cap::rlp_decode(&mut enc.as_slice()).unwrap();
         assert_eq!(dec, cap);
 
         let mut caps = vec![Cap::new("znn", 2), Cap::new("eth", 62), Cap::new("eth", 61)];
@@ -163,13 +278,13 @@ mod tests {
         // 64-bit capability versions roundtrip cleanly without u32 truncation.
         let wide = Cap::new("eth", u64::from(u32::MAX) + 7);
         let mut wide_enc = Vec::new();
-        wide.encode(&mut wide_enc);
-        let wide_dec = Cap::decode(&mut wide_enc.as_slice()).unwrap();
+        wide.rlp_encode(&mut wide_enc);
+        let wide_dec = Cap::rlp_decode(&mut wide_enc.as_slice()).unwrap();
         assert_eq!(wide_dec, wide);
 
         // Non-UTF-8 Go string bytes in Cap.name decode without error.
         let non_utf8_rlp = [0xc4u8, 0x82, 0xff, 0xfe, 0x3d]; // [b"\xff\xfe", 61]
-        let non_utf8_cap = Cap::decode(&mut non_utf8_rlp.as_slice()).unwrap();
+        let non_utf8_cap = Cap::rlp_decode(&mut non_utf8_rlp.as_slice()).unwrap();
         assert_eq!(non_utf8_cap.version, 61);
         assert_eq!(non_utf8_cap.name, "\u{FFFD}\u{FFFD}");
     }

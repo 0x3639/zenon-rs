@@ -1,10 +1,10 @@
 name: Bend laws
 
-# Checks all nine formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
+# Checks all ten formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
 # escrow, plasma, rewards, arith_abi, storage_overlay, pool_recency,
-# elections_index, bridge_swap — 267 laws, 184 witnessed mutants, layer-local
-# Rust trace parity & law property tests, 21 Rust fault hooks, and exhaustive
-# trace equivalence; see docs/BEND_LAWS.md).
+# elections_index, bridge_swap, sync_reorg — 286 laws, 198 witnessed mutants,
+# layer-local Rust trace parity & law property tests, 21 Rust fault hooks, and
+# exhaustive trace equivalence; see docs/BEND_LAWS.md).
 #
 # Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
 # `develop` or `dev` intentionally do NOT trigger this workflow.
@@ -48,7 +48,7 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full test/bend/run.sh (always enforced on main/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** mirror PHASE_CRATES from test.yml.
-  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet zenon-pow zenon-chain zenon-consensus zenon-vm zenon-genesis"
+  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet zenon-pow zenon-chain zenon-consensus zenon-vm zenon-genesis zenon-p2p zenon-protocol"
 
 jobs:
   harden_security:
@@ -63,7 +63,7 @@ jobs:
         uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
 
   bend:
-    name: Bend laws (267 proofs, 184 mutants, 21 faults)
+    name: Bend laws (286 proofs, 198 mutants, 21 faults)
     needs: harden_security
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 90 }}
@@ -139,7 +139,7 @@ jobs:
             exit 1
           fi
           DEPTH="$DEPTH" SHARDS="$SHARDS" test/bend/run.sh
-      - name: Layer-local Bend tests (zenon-common, zenon-abi, zenon-store, zenon-pow, zenon-chain, zenon-consensus & zenon-vm)
+      - name: Layer-local Bend tests (zenon-common, zenon-abi, zenon-store, zenon-pow, zenon-chain, zenon-consensus, zenon-vm & zenon-protocol)
         run: |
           set -euo pipefail
           BEND_VERSION="${BEND_VERSION:-2.0.40}"
@@ -166,6 +166,8 @@ jobs:
             cargo test --locked -p zenon-vm --test bend_rewards -- --nocapture
           BEND_MODE="${BEND_MODE:-auto}" BEND_IMAGE="$BEND_IMG" \
             cargo test --locked -p zenon-vm --test bend_bridge_swap -- --nocapture
+          BEND_MODE="${BEND_MODE:-auto}" BEND_IMAGE="$BEND_IMG" \
+            cargo test --locked -p zenon-protocol --test bend_sync_reorg -- --nocapture
       - name: Dump failure logs
         if: failure()
         env:

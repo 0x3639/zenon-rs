@@ -1,0 +1,757 @@
+import Base
+
+# Formal Bend 2.0.40 model of Zenon Phase 6 multi-core sync pipeline,
+# Stage-2 parallel pre-verification, Stage-4b off-thread ChangesHash verification
+# (C3 strict ordering, >= i rewind/index unwind, split poisoning disposition),
+# UncommittedBodyError anti-poisoning, VmRunPanic non-quarantine,
+# strict > 30-block reorg cap, side-chain restore vs longer-prefix retention,
+# non-blocking ImportDeferred, and 8x DB-miss peer request budget.
+#
+# Reference:
+#   - go-zenon/protocol/{chain_bridge,sidechain_rejection,quarantine,request_budget}.go
+#   - go-zenon-v1/internal/vm/supervisor/momentum_vm.go:238-242
+#   - docs/ARCHITECTURE_UPGRADE_PLAN.md §6.1 & §8.2 (Suite #10: sync_reorg)
+
+# =============================================================================
+# S1: Stage-2 Parallel Pre-Verification vs Serial Sentinel Error Precedence
+# =============================================================================
+
+type MomStaticRes is Data:
+  MomStaticOk{}
+  ErrMHashInvalid{}
+  ErrMSigMissing{}
+  ErrMPkMissing{}
+  ErrMSigInvalid{}
+
+type MomPreverify is Data:
+  MomPreverify{
+    hash_checked: Bool,
+    hash_valid: Bool,
+    sig_checked: Bool,
+    sig_valid: Bool
+  }
+
+def MomentumStatic.serial(
+  +hash_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sig_valid: Bool
+) -> MomStaticRes:
+  match hash_ok:
+    case False{}:
+      ErrMHashInvalid{}
+    case True{}:
+      match sig_empty:
+        case True{}:
+          ErrMSigMissing{}
+        case False{}:
+          match pk_empty:
+            case True{}:
+              ErrMPkMissing{}
+            case False{}:
+              match sig_valid:
+                case False{}:
+                  ErrMSigInvalid{}
+                case True{}:
+                  MomStaticOk{}
+
+# Stage 2 computes stateless hash & Ed25519 signature bits without rejecting early.
+# PR #350: wrong-length pubkey/sig yields sig_valid = False{} (never panic).
+def Preverify.compute_mom(+hash_ok: Bool, +sig_valid: Bool) -> MomPreverify:
+  MomPreverify{True{}, hash_ok, True{}, sig_valid}
+
+def MomentumStatic.consult_bit(+checked: Bool, +bit_val: Bool, +fallback: Bool) -> Bool:
+  match checked:
+    case True{}:
+      bit_val
+    case False{}:
+      fallback
+
+def MomentumStatic.parallel.sig(+sig_ok: Bool) -> MomStaticRes:
+  match sig_ok:
+    case False{}:
+      ErrMSigInvalid{}
+    case True{}:
+      MomStaticOk{}
+
+def MomentumStatic.parallel.after_hash(
+  +h_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sig_checked: Bool,
+  +sig_bit: Bool,
+  +sig_valid: Bool
+) -> MomStaticRes:
+  match h_ok:
+    case False{}:
+      ErrMHashInvalid{}
+    case True{}:
+      match sig_empty:
+        case True{}:
+          ErrMSigMissing{}
+        case False{}:
+          match pk_empty:
+            case True{}:
+              ErrMPkMissing{}
+            case False{}:
+              MomentumStatic.parallel.sig(MomentumStatic.consult_bit(sig_checked, sig_bit, sig_valid))
+
+# Consults preverify bits ONLY at the exact Go sentinel check sites:
+# hash -> sig_empty -> pk_empty -> sig_valid.
+def MomentumStatic.parallel(
+  +pre: MomPreverify,
+  +hash_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sig_valid: Bool
+) -> MomStaticRes:
+  match pre:
+    case MomPreverify{hc, hv, sc, sv}:
+      MomentumStatic.parallel.after_hash(
+        MomentumStatic.consult_bit(hc, hv, hash_ok),
+        sig_empty, pk_empty, sc, sv, sig_valid
+      )
+
+type AbVerifyRes is Data:
+  AbOk{}
+  ErrAbHashMissing{}
+  ErrAbHashInvalid{}
+  ErrAbSigMissing{}
+  ErrAbPkMissing{}
+  ErrAbSigInvalid{}
+  ErrAbPowInvalid{}
+  ErrAbTrailingBytes{}
+
+type AbPreverify is Data:
+  AbPreverify{
+    hash_checked: Bool,
+    hash_valid: Bool,
+    sig_checked: Bool,
+    sig_valid: Bool,
+    pow_checked: Bool,
+    pow_valid: Bool,
+    abi_trailing_checked: Bool,
+    abi_no_trailing: Bool,
+    abi_canon_checked: Bool,
+    abi_canon_eq: Bool
+  }
+
+def AccountVerify.abi_check(+abi_trailing: Bool, +abi_noncanon: Bool, +dp_active: Bool) -> AbVerifyRes:
+  match abi_trailing:
+    case True{}:
+      match dp_active:
+        case True{}:
+          ErrAbTrailingBytes{}
+        case False{}:
+          ErrAbHashInvalid{}
+    case False{}:
+      match abi_noncanon:
+        case True{}:
+          ErrAbHashInvalid{}
+        case False{}:
+          AbOk{}
+
+def AccountVerify.serial(
+  +hash_zero: Bool,
+  +hash_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sig_valid: Bool,
+  +diff_ge_2_63: Bool,
+  +pow_ok: Bool,
+  +abi_trailing: Bool,
+  +abi_noncanon: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  match hash_zero:
+    case True{}:
+      ErrAbHashMissing{}
+    case False{}:
+      match hash_ok:
+        case False{}:
+          ErrAbHashInvalid{}
+        case True{}:
+          match sig_empty:
+            case True{}:
+              ErrAbSigMissing{}
+            case False{}:
+              match pk_empty:
+                case True{}:
+                  ErrAbPkMissing{}
+                case False{}:
+                  match sig_valid:
+                    case False{}:
+                      ErrAbSigInvalid{}
+                    case True{}:
+                      match diff_ge_2_63:
+                        case True{}:
+                          ErrAbPowInvalid{}
+                        case False{}:
+                          match pow_ok:
+                            case False{}:
+                              ErrAbPowInvalid{}
+                            case True{}:
+                              AccountVerify.abi_check(abi_trailing, abi_noncanon, dp_active)
+
+# Stage 2 computes stateless AccountBlock PreverifiedFlags.
+# Note: POW_UNSIGNED_CHECKED is only set when diff_ge_2_63 == False{}.
+def Preverify.compute_ab(
+  +hash_ok: Bool,
+  +sig_valid: Bool,
+  +diff_ge_2_63: Bool,
+  +pow_ok: Bool,
+  +abi_trailing: Bool,
+  +abi_noncanon: Bool
+) -> AbPreverify:
+  AbPreverify{
+    True{}, hash_ok,
+    True{}, sig_valid,
+    Bool.not(diff_ge_2_63), pow_ok,
+    True{}, Bool.not(abi_trailing),
+    True{}, Bool.not(abi_noncanon)
+  }
+
+def AccountVerify.parallel.abi(
+  +no_trailing: Bool,
+  +canon_eq: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  AccountVerify.abi_check(Bool.not(no_trailing), Bool.not(canon_eq), dp_active)
+
+def AccountVerify.parallel.pow(
+  +p_ok: Bool,
+  +no_trailing: Bool,
+  +canon_eq: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  match p_ok:
+    case False{}:
+      ErrAbPowInvalid{}
+    case True{}:
+      AccountVerify.parallel.abi(no_trailing, canon_eq, dp_active)
+
+def AccountVerify.parallel.sig(
+  +s_ok: Bool,
+  +diff_ge_2_63: Bool,
+  +pc: Bool,
+  +pv: Bool,
+  +pow_ok: Bool,
+  +no_trailing: Bool,
+  +canon_eq: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  match s_ok:
+    case False{}:
+      ErrAbSigInvalid{}
+    case True{}:
+      match diff_ge_2_63:
+        case True{}:
+          ErrAbPowInvalid{}
+        case False{}:
+          AccountVerify.parallel.pow(
+            MomentumStatic.consult_bit(pc, pv, pow_ok),
+            no_trailing, canon_eq, dp_active
+          )
+
+def AccountVerify.parallel.hash(
+  +h_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sc: Bool,
+  +sv: Bool,
+  +sig_valid: Bool,
+  +diff_ge_2_63: Bool,
+  +pc: Bool,
+  +pv: Bool,
+  +pow_ok: Bool,
+  +no_trailing: Bool,
+  +canon_eq: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  match h_ok:
+    case False{}:
+      ErrAbHashInvalid{}
+    case True{}:
+      match sig_empty:
+        case True{}:
+          ErrAbSigMissing{}
+        case False{}:
+          match pk_empty:
+            case True{}:
+              ErrAbPkMissing{}
+            case False{}:
+              AccountVerify.parallel.sig(
+                MomentumStatic.consult_bit(sc, sv, sig_valid),
+                diff_ge_2_63, pc, pv, pow_ok, no_trailing, canon_eq, dp_active
+              )
+
+def AccountVerify.parallel(
+  +pre: AbPreverify,
+  +hash_zero: Bool,
+  +hash_ok: Bool,
+  +sig_empty: Bool,
+  +pk_empty: Bool,
+  +sig_valid: Bool,
+  +diff_ge_2_63: Bool,
+  +pow_ok: Bool,
+  +abi_trailing: Bool,
+  +abi_noncanon: Bool,
+  +dp_active: Bool
+) -> AbVerifyRes:
+  match pre hash_zero:
+    case AbPreverify{_, _, _, _, _, _, _, _, _, _} True{}:
+      ErrAbHashMissing{}
+    case AbPreverify{hc, hv, sc, sv, pc, pv, tc, tv, cc, cv} False{}:
+      AccountVerify.parallel.hash(
+        MomentumStatic.consult_bit(hc, hv, hash_ok),
+        sig_empty, pk_empty,
+        sc, sv, sig_valid,
+        diff_ge_2_63, pc, pv, pow_ok,
+        MomentumStatic.consult_bit(tc, tv, Bool.not(abi_trailing)),
+        MomentumStatic.consult_bit(cc, cv, Bool.not(abi_noncanon)),
+        dp_active
+      )
+
+# =============================================================================
+# S2: Stage-4b Off-Thread ChangesHash Ordering, Rewind & Split C3 Disposition
+# =============================================================================
+
+type PreChErr is Data:
+  PreNone{}
+  PreStaticInvalid{}
+  PreVmRunPanic{}
+  PreImportDeferred{until: Nat}
+
+type PostChErr is Data:
+  PostNone{}
+  PostProducerInvalid{}
+
+type BatchItem is Data:
+  BatchItem{
+    height: Nat,
+    mom_hash: Nat,
+    content_len: Nat,
+    pre_err: PreChErr,
+    ab_ch_ok: Bool,
+    mom_ch_ok: Bool,
+    post_err: PostChErr
+  }
+
+type Disposition is Data:
+  DispOk{}
+  DispPoisoning{}
+  DispUncommittedBody{}
+  DispNoPenalty{}
+  DispDeferred{until: Nat}
+
+def Disposition.poisons(+d: Disposition) -> Bool:
+  match d:
+    case DispPoisoning{}:
+      True{}
+    case _:
+      False{}
+
+def Disposition.quarantines(+d: Disposition) -> Bool:
+  match d:
+    case DispPoisoning{}:
+      True{}
+    case DispUncommittedBody{}:
+      True{}
+    case _:
+      False{}
+
+# C3 split disposition for Momentum.ChangesHash mismatch:
+#   - content_len == 0 -> DispPoisoning (MChangesHashInvalid)
+#   - content_len > 0  -> DispUncommittedBody (NEVER poisons rejected_candidates;
+#     defends against alternate-valid-signature poisoning per momentum_vm.go:238-242).
+def Stage4b.classify_mom_ch(+content_len: Nat) -> Disposition:
+  match content_len:
+    case 0n:
+      DispPoisoning{}
+    case 1n+_:
+      DispUncommittedBody{}
+
+def Stage4b.check_ch(+content_len: Nat, +ab_ch_ok: Bool, +mom_ch_ok: Bool) -> Disposition:
+  match ab_ch_ok:
+    case False{}:
+      DispUncommittedBody{}
+    case True{}:
+      match mom_ch_ok:
+        case False{}:
+          Stage4b.classify_mom_ch(content_len)
+        case True{}:
+          DispOk{}
+
+type BatchOutcome is Data:
+  BatchOutcome{
+    committed: Nat,
+    indexes_len: Nat,
+    failed: Bool,
+    failed_idx: Nat,
+    disp: Disposition
+  }
+
+# Reference serial execution: checks each momentum in strict height order:
+#   1. pre_err  -> stop at i
+#   2. ab_ch_ok -> stop at i (DispUncommittedBody)
+#   3. mom_ch_ok -> stop at i (Stage4b.classify_mom_ch(content_len))
+#   4. post_err -> stop at i (DispPoisoning)
+#   5. commit i and continue to i + 1.
+def Stage4.serial_item(+item: BatchItem) -> Disposition:
+  match item:
+    case BatchItem{_, _, content_len, pre_err, ab_ch_ok, mom_ch_ok, post_err}:
+      match pre_err:
+        case PreStaticInvalid{}:
+          DispPoisoning{}
+        case PreVmRunPanic{}:
+          DispNoPenalty{}
+        case PreImportDeferred{u}:
+          DispDeferred{u}
+        case PreNone{}:
+          match ab_ch_ok:
+            case False{}:
+              DispUncommittedBody{}
+            case True{}:
+              match mom_ch_ok:
+                case False{}:
+                  Stage4b.classify_mom_ch(content_len)
+                case True{}:
+                  match post_err:
+                    case PostProducerInvalid{}:
+                      DispPoisoning{}
+                    case PostNone{}:
+                      DispOk{}
+
+def Stage4.serial_go.step(+d: Disposition, +idx: Nat, +rest_out: BatchOutcome) -> BatchOutcome:
+  match d:
+    case DispOk{}:
+      rest_out
+    case other:
+      BatchOutcome{idx, idx, True{}, idx, other}
+
+def Stage4.serial_go(+xs: +List<BatchItem>, +idx: Nat) -> BatchOutcome:
+  match xs:
+    case Nil{}:
+      BatchOutcome{idx, idx, False{}, 0n, DispOk{}}
+    case Con{h, t}:
+      Stage4.serial_go.step(Stage4.serial_item(h), idx, Stage4.serial_go(t, 1n+idx))
+
+def Stage4.serial_batch(+xs: +List<BatchItem>) -> BatchOutcome:
+  Stage4.serial_go(xs, 0n)
+
+# Speculative Stage 4 + async Stage 4b representation:
+# Stage 4 stages items synchronously (advancing speculative B_staging & in-RAM indexes)
+# until the first pre_err or post_err, recording each staged item's off-thread ChangesHash job.
+type ChJob is Data:
+  ChJob{idx: Nat, content_len: Nat, ab_ch_ok: Bool, mom_ch_ok: Bool}
+
+type StagedRun is Data:
+  StagedRun{
+    spec_indexes: Nat,
+    jobs: +List<ChJob>,
+    sync_failed: Bool,
+    sync_idx: Nat,
+    sync_is_post: Bool,
+    sync_disp: Disposition
+  }
+
+def Stage4b.prepend_job(+job: ChJob, +run: StagedRun) -> StagedRun:
+  match run:
+    case StagedRun{spec_i, jobs_t, sf, si, sp, sd}:
+      StagedRun{spec_i, Con{job, jobs_t}, sf, si, sp, sd}
+
+def Stage4b.stage_post(
+  +post_err: PostChErr,
+  +idx: Nat,
+  +clen: Nat,
+  +ab_ok: Bool,
+  +mom_ok: Bool,
+  +rest_run: StagedRun
+) -> StagedRun:
+  match post_err:
+    case PostProducerInvalid{}:
+      # Post-changesHash failure: job for idx MUST still be checked before reporting!
+      StagedRun{
+        1n+idx,
+        Con{ChJob{idx, clen, ab_ok, mom_ok}, Nil{}},
+        True{}, idx, True{}, DispPoisoning{}
+      }
+    case PostNone{}:
+      Stage4b.prepend_job(
+        ChJob{idx, clen, ab_ok, mom_ok},
+        rest_run
+      )
+
+def Stage4b.stage_sync_go(+xs: +List<BatchItem>, +idx: Nat) -> StagedRun:
+  match xs:
+    case Nil{}:
+      StagedRun{idx, Nil{}, False{}, 0n, False{}, DispOk{}}
+    case Con{BatchItem{_, _, clen, pre_err, ab_ok, mom_ok, post_err}, t}:
+      match pre_err:
+        case PreStaticInvalid{}:
+          StagedRun{idx, Nil{}, True{}, idx, False{}, DispPoisoning{}}
+        case PreVmRunPanic{}:
+          StagedRun{idx, Nil{}, True{}, idx, False{}, DispNoPenalty{}}
+        case PreImportDeferred{u}:
+          StagedRun{idx, Nil{}, True{}, idx, False{}, DispDeferred{u}}
+        case PreNone{}:
+          Stage4b.stage_post(post_err, idx, clen, ab_ok, mom_ok, Stage4b.stage_sync_go(t, 1n+idx))
+
+# Stage-4b ordered barrier: scans off-thread jobs strictly in ascending order 0..=j.
+# On FIRST ChangesHash mismatch at job.idx:
+#   - discards B_staging[>= job.idx]
+#   - unwinds in-RAM indexes back to job.idx (NOT spec_indexes!)
+#   - reports job.idx's C3 disposition (beating both higher-height errors AND same-height post_err).
+def Stage4b.drain_jobs.step(
+  +d: Disposition,
+  +job_idx: Nat,
+  +rest_out: BatchOutcome
+) -> BatchOutcome:
+  match d:
+    case DispOk{}:
+      rest_out
+    case err_disp:
+      # Unwind B_staging and all in-RAM materialized indexes strictly to job_idx.
+      BatchOutcome{job_idx, job_idx, True{}, job_idx, err_disp}
+
+def Stage4b.drain_jobs(
+  +jobs: +List<ChJob>,
+  +spec_indexes: Nat,
+  +sync_failed: Bool,
+  +sync_idx: Nat,
+  +sync_disp: Disposition
+) -> BatchOutcome:
+  match jobs:
+    case Nil{}:
+      match sync_failed:
+        case False{}:
+          BatchOutcome{spec_indexes, spec_indexes, False{}, 0n, DispOk{}}
+        case True{}:
+          # All lower-height (< sync_idx) and same-height (if post-CH) jobs passed;
+          # unwind speculative index entry at sync_idx (if post-CH) back to sync_idx.
+          BatchOutcome{sync_idx, sync_idx, True{}, sync_idx, sync_disp}
+    case Con{ChJob{jidx, clen, ab_ok, mom_ok}, t}:
+      Stage4b.drain_jobs.step(
+        Stage4b.check_ch(clen, ab_ok, mom_ok),
+        jidx,
+        Stage4b.drain_jobs(t, spec_indexes, sync_failed, sync_idx, sync_disp)
+      )
+
+def Stage4b.resolve(+run: StagedRun) -> BatchOutcome:
+  match run:
+    case StagedRun{spec_i, jobs, sf, si, _, sd}:
+      Stage4b.drain_jobs(jobs, spec_i, sf, si, sd)
+
+def Stage4b.pipeline_batch(+xs: +List<BatchItem>) -> BatchOutcome:
+  Stage4b.resolve(Stage4b.stage_sync_go(xs, 0n))
+
+# =============================================================================
+# S3: Failure Classification, RejectedCandidates Anti-Poisoning & Quarantine
+# =============================================================================
+
+type FailureKind is Data:
+  FailCommittedConsensus{}
+  FailUncommittedBody{}
+  FailVmRunPanic{}
+  FailInternalOrStore{}
+  FailClockDependent{}
+  FailContextVerdict{}
+  FailBatchShape{}
+  FailImportDeferred{until: Nat}
+
+def Failure.poisons(+f: FailureKind) -> Bool:
+  match f:
+    case FailCommittedConsensus{}:
+      True{}
+    case _:
+      False{}
+
+def Failure.quarantines(+f: FailureKind) -> Bool:
+  match f:
+    case FailCommittedConsensus{}:
+      True{}
+    case FailUncommittedBody{}:
+      True{}
+    case _:
+      False{}
+
+type TtlEntry is Data:
+  TtlEntry{key: Nat, until: Nat}
+
+# Go !now.Before(until) -> expired when now >= until, active iff now < until.
+def TtlSet.has(+xs: +List<TtlEntry>, +key: Nat, +now: Nat) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case Con{TtlEntry{k, u}, t}:
+      Bool.or(
+        Bool.and(Nat.is_eq(k, key), Nat.is_lt(now, u)),
+        TtlSet.has(t, key, now)
+      )
+
+def TtlSet.add(+xs: +List<TtlEntry>, +key: Nat, +now: Nat, +ttl: Nat) -> +List<TtlEntry>:
+  Con{TtlEntry{key, Nat.add(now, ttl)}, xs}
+
+type GuardState is Data:
+  GuardState{
+    rejected: +List<TtlEntry>,
+    quarantine: +List<TtlEntry>
+  }
+
+def Guard.apply_add(+flag: Bool, +xs: +List<TtlEntry>, +key: Nat, +now: Nat, +ttl: Nat) -> +List<TtlEntry>:
+  match flag:
+    case True{}:
+      TtlSet.add(xs, key, now, ttl)
+    case False{}:
+      xs
+
+def Guard.record(
+  +st: GuardState,
+  +f: FailureKind,
+  +mom_hash: Nat,
+  +peer: Nat,
+  +now: Nat,
+  +ttl: Nat
+) -> GuardState:
+  match st:
+    case GuardState{rej, quar}:
+      GuardState{
+        Guard.apply_add(Failure.poisons(f), rej, mom_hash, now, ttl),
+        Guard.apply_add(Failure.quarantines(f), quar, peer, now, ttl)
+      }
+
+# =============================================================================
+# S4: Strict > 30-Block Reorg Cap, Restore vs Prefix Keep & ImportDeferred
+# =============================================================================
+
+type ReorgCheckOut is Data:
+  ReorgAllowed{removed_len: Nat}
+  ReorgMisplaced{}
+  ReorgInconclusive{}
+
+def Reorg.check_len(+too_deep: Bool, +longer: Bool, +depth: Nat) -> ReorgCheckOut:
+  match too_deep:
+    case True{}:
+      ReorgMisplaced{}
+    case False{}:
+      match longer:
+        case False{}:
+          ReorgInconclusive{}
+        case True{}:
+          ReorgAllowed{depth}
+
+# chain_bridge.go:474-496:
+#   - target missing or hash mismatch -> BatchMisplaced
+#   - frontier_h - target_h > 30      -> BatchMisplaced (strict > 30!)
+#   - tail_h <= frontier_h            -> BatchInconclusive (strictly longer required!)
+def Reorg.check(
+  +target_exists: Bool,
+  +target_hash_eq: Bool,
+  +frontier_h: Nat,
+  +target_h: Nat,
+  +tail_h: Nat
+) -> ReorgCheckOut:
+  match target_exists target_hash_eq:
+    case False{} _:
+      ReorgMisplaced{}
+    case True{} False{}:
+      ReorgMisplaced{}
+    case True{} True{}:
+      Reorg.check_len(
+        Nat.is_gt(Nat.sub(frontier_h, target_h), 30n),
+        Nat.is_gt(tail_h, frontier_h),
+        Nat.sub(frontier_h, target_h)
+      )
+
+type ReorgFailOut is Data:
+  ReorgKeptPrefix{final_height: Nat}
+  ReorgRestored{final_height: Nat}
+
+def Reorg.after_failure.go(+keep: Bool, +target_h: Nat, +removed_len: Nat, +committed: Nat) -> ReorgFailOut:
+  match keep:
+    case True{}:
+      ReorgKeptPrefix{Nat.add(target_h, committed)}
+    case False{}:
+      ReorgRestored{Nat.add(target_h, removed_len)}
+
+# chain_bridge.go:565: keep applied prefix iff committed > len(removed), else restore original branch.
+def Reorg.after_failure(+target_h: Nat, +removed_len: Nat, +committed: Nat) -> ReorgFailOut:
+  Reorg.after_failure.go(Nat.is_gt(committed, removed_len), target_h, removed_len, committed)
+
+type DeferOut is Data:
+  DeferOut{
+    new_frontier: Nat,
+    blocked_stage4: Bool,
+    poisons: Bool,
+    quarantines: Bool,
+    resume_peer: Nat,
+    resume_at: Nat,
+    from_height: Nat
+  }
+
+# Non-blocking ImportDeferred at index `prefix_len`:
+# commits 0..prefix_len, never blocks Stage 4, never penalizes peer/hash,
+# emits DeferSync resuming at base_h + prefix_len + 1 at `until`.
+def Defer.handle(+base_h: Nat, +prefix_len: Nat, +peer: Nat, +until: Nat) -> DeferOut:
+  DeferOut{Nat.add(base_h, prefix_len), False{}, False{}, False{}, peer, until, 1n+Nat.add(base_h, prefix_len)}
+
+# =============================================================================
+# S5: Inbound Per-Peer Dual Token Bucket (8x DB-Miss Penalty & Negative-Debt Pacing)
+# =============================================================================
+# Exact match with Go `protocol/request_budget.go::tokenBucket.reserve`:
+#   - If cost > cap             -> ResRefused{tokens} (deducts nothing)
+#   - Else if tokens >= cost    -> ResImmediate{tokens - cost} (wait = 0)
+#   - Else if rate == 0         -> ResRefused{tokens} (deducts nothing)
+#   - Else                      -> ResPaced{cost - tokens} (deducts into negative debt -(cost - tokens))
+
+type ReserveOut is Data:
+  ResImmediate{rem: Nat}
+  ResPaced{debt: Nat}
+  ResRefused{rem: Nat}
+
+def Budget.lookup_cost(+is_miss: Bool) -> Nat:
+  match is_miss:
+    case True{}:
+      8n
+    case False{}:
+      1n
+
+def Budget.reserve.short(+rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
+  match rate:
+    case 0n:
+      ResRefused{tokens}
+    case 1n+_:
+      ResPaced{Nat.sub(cost, tokens)}
+
+def Budget.reserve.in_burst(+ok_now: Bool, +rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
+  match ok_now:
+    case True{}:
+      ResImmediate{Nat.sub(tokens, cost)}
+    case False{}:
+      Budget.reserve.short(rate, tokens, cost)
+
+def Budget.reserve.go(+over_burst: Bool, +rate: Nat, +tokens: Nat, +cost: Nat) -> ReserveOut:
+  match over_burst:
+    case True{}:
+      ResRefused{tokens}
+    case False{}:
+      Budget.reserve.in_burst(Nat.is_ge(tokens, cost), rate, tokens, cost)
+
+def Budget.reserve(+tokens: Nat, +cost: Nat, +rate: Nat, +cap: Nat) -> ReserveOut:
+  Budget.reserve.go(Nat.is_gt(cost, cap), rate, tokens, cost)
+
+def Budget.reserve_lookup(+tokens: Nat, +rate: Nat, +cap: Nat, +is_miss: Bool) -> ReserveOut:
+  Budget.reserve(tokens, Budget.lookup_cost(is_miss), rate, cap)
+
+def Budget.min.go(+le: Bool, +a: Nat, +b: Nat) -> Nat:
+  match le:
+    case True{}:
+      a
+    case False{}:
+      b
+
+def Budget.min(+a: Nat, +b: Nat) -> Nat:
+  Budget.min.go(Nat.is_le(a, b), a, b)
+
+def Budget.refill(+tokens: Nat, +elapsed: Nat, +rate: Nat, +cap: Nat) -> Nat:
+  Budget.min(Nat.add(tokens, Nat.mul(elapsed, rate)), cap)
