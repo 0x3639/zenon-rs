@@ -1,0 +1,245 @@
+[
+  {
+    "name": "overlay_rollback_untouched_becomes_deleted",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "prev_val: None,",
+    "replace": "prev_val: Some(ValueSpan::Deleted),",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "overlay::tests::overlay_save_reset_done_untouched_vs_tombstone_exactness"
+  },
+  {
+    "name": "overlay_reset_without_save_clears_overlay",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "let Some(cp) = self.saved_cp.take() else {\n            return;\n        };",
+    "replace": "let Some(cp) = self.saved_cp.take() else {\n            self.clear();\n            return;\n        };",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "overlay::tests::overlay_save_reset_done_untouched_vs_tombstone_exactness"
+  },
+  {
+    "name": "hot_cache_c1_stale_prefetch_accepted",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "if shard.committed_tx_id != snap_tx_id {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::c1_all_256_shards_bumped_on_commit_and_rollback"
+  },
+  {
+    "name": "hot_cache_c1_reader_tx_check_disabled",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "if shard.committed_tx_id != view_tx_id {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::c1_all_256_shards_bumped_on_commit_and_rollback"
+  },
+  {
+    "name": "hot_cache_c1_untouched_shards_not_bumped",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "for (idx, shard_muts) in per_shard.into_iter().enumerate() {\n            let mut shard = self.shards[idx].0.lock();",
+    "replace": "for (idx, shard_muts) in per_shard.into_iter().enumerate() {\n            if shard_muts.is_empty() {\n                continue;\n            }\n            let mut shard = self.shards[idx].0.lock();",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "hot_cache::tests::c1_all_256_shards_bumped_on_commit_and_rollback"
+  },
+  {
+    "name": "chain_cache_empty_value_tag_dropped",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "pub fn encode_cache_value(val: &[u8]) -> Vec<u8> {\n    let mut out = Vec::with_capacity(1 + val.len());\n    out.push(CACHE_PRESENT_TAG);\n    out.extend_from_slice(val);\n    out\n}",
+    "replace": "pub fn encode_cache_value(val: &[u8]) -> Vec<u8> {\n    val.to_vec()\n}",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::staged_frozen_durable_visibility_chain_cache_zero_shadow_and_historical"
+  },
+  {
+    "name": "finality_watermark_guard_disabled",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "if target_height < finalized {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::pop_to_finality_guard_c1_tx_monotonicity_and_rollback_cache_purge"
+  },
+  {
+    "name": "pop_to_truncates_height_log_before_redb_commit",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        // CRITICAL ORDER: Commit `redb` rollback durably BEFORE truncating `HeightLog`!\n        let new_tx_id = self.backend.commit_batch(wb)?;\n\n        // Step 4: Truncate HeightLog ONLY AFTER `redb` rollback is durable.\n        // Any error AFTER `backend.commit_batch(wb)` latches fatal_error immediately (B1)!\n        self.height_log\n            .pop_above(target_height)\n            .map_err(|e| self.latch_fatal(\"post-commit pop_to HeightLog::pop_above failed\", e))?;",
+    "replace": "        self.height_log.pop_above(target_height)?;\n        let new_tx_id = self.backend.commit_batch(wb)?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::pop_to_backend_commit_failure_leaves_height_log_intact"
+  },
+  {
+    "name": "patch_dump_put_delete_tags_swapped",
+    "file": "crates/zenon-store/src/patch.rs",
+    "find": "pub const TAG_DELETE: u8 = 0x00;",
+    "replace": "pub const TAG_DELETE: u8 = 0x02;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "patch::tests::empty_patch_and_golden_bytes"
+  },
+  {
+    "name": "height_log_crc_check_disabled",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "if crc32c(&rec) != e.crc32c {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::rollover_reopen_bitflip_pop_and_reconcile"
+  },
+  {
+    "name": "height_log_pop_keeps_trailing_segments",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            segs.truncate(seg_id as usize + 1);\n            extra",
+    "replace": "            0",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::rollover_reopen_bitflip_pop_and_reconcile"
+  },
+  {
+    "name": "engine_commit_tx_id_not_bumped",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "            meta.insert(COMMIT_TX_ID_KEY, next.to_be_bytes().as_slice())?;",
+    "replace": "",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::tests::redb_engine_contract_reopen_and_dir_lock"
+  },
+  {
+    "name": "prefix_upper_bound_ff_overflow",
+    "file": "crates/zenon-store/src/engine/mod.rs",
+    "find": "    let last = prefix.iter().rposition(|&b| b != 0xFF)?;",
+    "replace": "    let last = prefix.len().checked_sub(1)?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::tests::engines_are_send_sync_and_prefix_bounds"
+  },
+  {
+    "name": "bend_overlay_rollback_untouched_becomes_deleted",
+    "file": "crates/zenon-store/src/overlay.rs",
+    "find": "prev_val: None,",
+    "replace": "prev_val: Some(ValueSpan::Deleted),",
+    "package": "zenon-store",
+    "test_target": "bend_storage_overlay",
+    "test": "bend_storage_overlay_flat_overlay_parity"
+  },
+  {
+    "name": "bend_hot_cache_c1_stale_prefetch_accepted",
+    "file": "crates/zenon-store/src/hot_cache.rs",
+    "find": "if shard.committed_tx_id != snap_tx_id {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "test_target": "bend_storage_overlay",
+    "test": "bend_storage_overlay_hot_cache_c1_parity"
+  },
+  {
+    "name": "height_log_seqlock_epoch_pin_disabled",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "if (e1 & 1) == 1 || expected_epoch.is_some_and(|exp| exp != e1) {",
+    "replace": "if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
+  },
+  {
+    "name": "height_log_pop_skips_reorg_epoch_bump",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "let _reorg = ReorgGuard::enter(&self.reorg_epoch);",
+    "replace": "let _ = &self.reorg_epoch;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::reorg_epoch_pins_prevent_cross_fork_bleed"
+  },
+  {
+    "name": "height_log_reconcile_skips_frontier_crc",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        // B4: CRC-verify the frontier record BEFORE truncating anything so a rotted frontier\n        // entry never destroys committed segment files.\n        self.read_record(btree_frontier_height)?;\n        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height)?;",
+    "replace": "        if tip > btree_frontier_height {\n            self.pop_above(btree_frontier_height)?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::b4_rotted_committed_tip_index_seg_id_preserves_all_segments"
+  },
+  {
+    "name": "batch_committer_fatal_latch_disabled",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "    fn check_healthy(&self) -> Result<(), StoreError> {\n        if let Some(ref msg) = self.fatal_error {\n            return Err(StoreError::Corrupt(format!(\"store fatally halted: {msg}\")));\n        }",
+    "replace": "    fn check_healthy(&self) -> Result<(), StoreError> {\n        let _ = &self.fatal_error;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b1_fatal_stage5_latch_blocks_writes_and_stop_never_flushes_over_hole"
+  },
+  {
+    "name": "batch_committer_pop_skips_missing_chain_cache_rb",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            let Some(cache_rb_bytes) = snap.get(TableId::ChainCacheRb, &rb_key)? else {\n                return Err(StoreError::InvalidArgument(format!(\n                    \"height {h} is outside the {CHAIN_CACHE_ROLLBACK_WINDOW}-height chain cache rollback window\"\n                )));\n            };",
+    "replace": "            let Some(cache_rb_bytes) = snap.get(TableId::ChainCacheRb, &rb_key)? else {\n                continue;\n            };",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b2_pop_to_beyond_100_height_chain_cache_window_fails_closed"
+  },
+  {
+    "name": "frontier_view_read_momentum_drops_reorg_epoch",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            .read_momentum_at_epoch(height, Some(self.reorg_epoch))",
+    "replace": "            .read_momentum_at_epoch(height, None)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg"
+  },
+  {
+    "name": "historical_view_skips_reorg_epoch_check",
+    "file": "crates/zenon-store/src/historical.rs",
+    "find": "        // B3: Reject stale pre-reorg FrontierViews BEFORE consulting L1/L2 RollbackCache so\n        // post-reorg fork-B cache entries can NEVER bleed into a pinned fork-A snapshot!\n        let expected_epoch = base_frontier.reorg_epoch();\n        if base_frontier.height_log().reorg_epoch() != expected_epoch {\n            return Err(StoreError::StaleSnapshot);\n        }",
+    "replace": "        let expected_epoch = base_frontier.height_log().reorg_epoch();",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b3_pinned_frontier_view_and_historical_reject_cross_fork_bleed_after_reorg"
+  },
+  {
+    "name": "stage5_commits_backend_before_height_log",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "    // Step A: Append all height records to HeightLog and fdatasync segments + heights.idx.\n    height_log.append_batch(&refs)?;\n\n    // Step B: Single atomic WriteBatch across all 5 tables (Durability::Immediate fdatasync),\n    // bumping `NomMeta[b\"commit-tx-id\"] = prev + 1` inside the same transaction!\n    let new_tx_id = backend.commit_batch(wb)?;",
+    "replace": "    let new_tx_id = backend.commit_batch(wb)?;\n    height_log.append_batch(&refs)?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::stage5_flushes_height_log_before_backend_commit_and_checked_prev_hash"
+  },
+  {
+    "name": "height_log_open_skips_crc_before_trim",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "                    Ok(e) => match log.read_record_unchecked(complete) {\n                        // Only trim unindexed segment tail AFTER tip passes full CRC-32C check.\n                        Ok(_) => log.trim_segment_tail(&mut w, e.seg_id, e.end())?,",
+    "replace": "                    Ok(e) => match Ok::<(), StoreError>(()) {\n                        Ok(_) => log.trim_segment_tail(&mut w, e.seg_id, e.end())?,",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::b4_uncommitted_garbage_index_entry_preserves_committed_segments"
+  },
+  {
+    "name": "height_log_trim_segment_extends_short",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            let current_len = active.metadata()?.len();\n            if current_len < seg_len {\n                return Err(StoreError::corrupt(format!(\n                    \"height log: segment {seg_id} truncated ({current_len} < expected {seg_len})\"\n                )));\n            }\n            if current_len > seg_len {",
+    "replace": "            let current_len = active.metadata()?.len();\n            if current_len != seg_len {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::b4_trim_segment_tail_rejects_short_segment_without_extending"
+  },
+  {
+    "name": "height_log_open_wipes_segments_on_empty_idx",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            if complete == 0 {\n                // Leave any existing segment files untouched until `reconcile_to` decides.\n                log.set_writer_to_last_segment(&mut w)?;",
+    "replace": "            if complete == 0 {\n                log.trim_segment_tail(&mut w, 0, 0)?;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::b4_empty_idx_with_segments_preserves_segments_until_reconcile"
+  },
+  {
+    "name": "batch_committer_latch_fatal_returns_nonfatal_closed",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if err.is_fatal_io_or_corrupt() {\n            err\n        } else {\n            StoreError::Corrupt(format!(\"store fatally halted ({context}): {err}\"))\n        }",
+    "replace": "        err",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b1_fatal_stage5_latch_blocks_writes_and_stop_never_flushes_over_hole"
+  }
+]

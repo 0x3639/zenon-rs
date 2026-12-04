@@ -83,6 +83,46 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     hash_bytes(data)
 }
 
+/// Zero-allocation streaming FIPS-202 SHA3-256 hasher backed by hardware-accelerated `sha3`.
+#[derive(Clone)]
+pub struct Sha3Stream(Sha3_256);
+
+impl Default for Sha3Stream {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha3Stream {
+    /// Creates a fresh streaming FIPS-202 SHA3-256 state.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Sha3_256::new())
+    }
+
+    /// Absorbs `data` into the sponge state.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// Finalizes the stream and returns the 32-byte FIPS-202 SHA3-256 digest.
+    #[inline]
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
+    /// Finalizes the stream and returns a [`crate::types::Hash`].
+    #[inline]
+    #[must_use]
+    pub fn finalize_hash(self) -> crate::types::Hash {
+        crate::types::Hash(self.finalize())
+    }
+}
+
 /// Returns the **SHA-256** digest of the plain concatenation of `data` (`common/crypto.HashSHA256`).
 pub fn hash_sha256(data: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -559,5 +599,39 @@ mod tests {
         assert!(decode_base64_go_std("QUI=A").is_err());
         assert!(decode_base64_go_std("QQ==!").is_err());
         assert!(decode_base64_go_std("QUI= ").is_err());
+    }
+
+    #[test]
+    fn test_sha3_stream_matches_one_shot_across_chunk_boundaries() {
+        assert_eq!(Sha3Stream::default().finalize(), sha3_256(b""));
+        assert_eq!(
+            Sha3Stream::new().finalize_hash(),
+            crate::types::Hash(sha3_256(b""))
+        );
+
+        // Cross the 136-byte SHA3-256 rate boundary multiple times with irregular chunk sizes.
+        let payload: Vec<u8> = (0u32..512)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        let expected = sha3_256(&payload);
+
+        for chunk_len in [1usize, 7, 135, 136, 137, 272, 512] {
+            let mut s = Sha3Stream::new();
+            for chunk in payload.chunks(chunk_len) {
+                s.update(chunk);
+            }
+            assert_eq!(s.clone().finalize(), expected);
+            assert_eq!(s.finalize_hash(), crate::types::Hash(expected));
+        }
+
+        // Cloned streams branch independently without cross-talk.
+        let mut base = Sha3Stream::new();
+        base.update(b"zenon-");
+        let mut a = base.clone();
+        let mut b = base;
+        a.update(b"alpha");
+        b.update(b"beta");
+        assert_eq!(a.finalize(), sha3_256(b"zenon-alpha"));
+        assert_eq!(b.finalize(), sha3_256(b"zenon-beta"));
     }
 }

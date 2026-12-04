@@ -37,10 +37,10 @@ env:
   CARGO_TERM_COLOR: always
   # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
-  PHASE_CRATES: "zenon-testkit zenon-common zenon-abi zenon-nom zenon-wallet"
+  PHASE_CRATES: "zenon-testkit zenon-common zenon-store zenon-abi zenon-nom zenon-wallet"
   # Dependency budget phase enforced unconditionally by scripts/check_dag.py:
   # "pre0" at Commit 0 (53), "0a" at Commit P0a (48), "0".."8" across Phases 0-8 ("8" = 15 direct / <=60 lock / 0 dups).
-  PHASE_NUM: "0"
+  PHASE_NUM: "1"
 
 jobs:
   harden_security:
@@ -181,6 +181,9 @@ jobs:
                 zenon-common)
                   run_pkg_without_bend_tests zenon-common bend_arith_abi
                   ;;
+                zenon-store)
+                  run_pkg_without_bend_tests zenon-store bend_storage_overlay
+                  ;;
                 zenon-abi)
                   run_pkg_without_bend_tests zenon-abi bend_arith_abi
                   ;;
@@ -193,8 +196,9 @@ jobs:
               esac
             done
           else
-            cargo test --locked --workspace --exclude zenon-common --exclude zenon-abi --exclude zenon-node
+            cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-node
             run_pkg_without_bend_tests zenon-common bend_arith_abi
+            run_pkg_without_bend_tests zenon-store bend_storage_overlay
             run_pkg_without_bend_tests zenon-abi bend_arith_abi
             run_pkg_without_bend_tests zenon-node bend_laws
           fi

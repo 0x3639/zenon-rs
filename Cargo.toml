@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zenon-testkit",
     "crates/zenon-common",
+    "crates/zenon-store",
     "crates/zenon-abi",
     "crates/zenon-nom",
     "crates/zenon-wallet",
@@ -29,6 +30,7 @@ repository = "https://github.com/zenon-network/go-zenon"
 # Internal workspace crates (strictly acyclic DAG; see PORTING.md)
 zenon-testkit = { path = "crates/zenon-testkit" }
 zenon-common = { path = "crates/zenon-common" }
+zenon-store = { path = "crates/zenon-store" }
 zenon-abi = { path = "crates/zenon-abi" }
 zenon-nom = { path = "crates/zenon-nom" }
 zenon-wallet = { path = "crates/zenon-wallet" }
@@ -71,6 +73,7 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 fjall = "3"
+redb = "5"
 
 # Async runtime, concurrency, networking, RPC, CLI & observability
 tokio = { version = "1", features = ["full"] }
