@@ -2,7 +2,7 @@
 
 `test/bend/` contains formal Bend 2.0.40 models, machine-checked laws (`LAWS.bend`), proofs (`PROOF.bend`), mutant witnesses (`witness.bend`), trace printers (`trace.bend`), and the differential verification runner (`run.sh`) for `zenon-rs` (porting `go-zenon/dev` commit `175f30560fa7347880f0c98cabb1ad27ba849f06`).
 
-Ten protocol rule suites are currently verified (expanding to 11 suites / 302 laws / 208 mutants across v2 Phases 0–8; see [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](ARCHITECTURE_UPGRADE_PLAN.md) §8.2) — the two original `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstream), two `go-zenon/dev` suites (`plasma`, `rewards`), v2 Phase-0 suite `arith_abi`, v2 Phase-1 suite `storage_overlay`, v2 Phase-2 suite `pool_recency`, v2 Phase-3 suite `elections_index`, v2 Phase-5 suite `bridge_swap`, and v2 Phase-6 suite `sync_reorg`:
+All eleven protocol rule suites of the v2 plan are verified (11 suites / 302 laws / 208 mutants; see [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](ARCHITECTURE_UPGRADE_PLAN.md) §8.2) — the two original `go-zenon` suites (`ledger`, `escrow`, byte-identical to upstream), two `go-zenon/dev` suites (`plasma`, `rewards`), v2 Phase-0 suite `arith_abi`, v2 Phase-1 suite `storage_overlay`, v2 Phase-2 suite `pool_recency`, v2 Phase-3 suite `elections_index`, v2 Phase-5 suite `bridge_swap`, v2 Phase-6 suite `sync_reorg`, and v2 Phase-7 suite `selector_rpc`:
 
 | Rule | Directory | Laws | Witnessed Mutants | Kernel (`--verdict`) | Core Protocol Invariants |
 |---|---|---|---|---|---|
@@ -16,7 +16,8 @@ Ten protocol rule suites are currently verified (expanding to 11 suites / 302 la
 | 8. Elections & Index | `test/bend/elections_index/` | 22 | 17 | `ALL PROOFS CHECK` | Master equivalence theorem `delegation_index_matches_full_scan` (register/revoke, delegate/re-delegate/undelegate, delegating vs non-delegating ZNN changes, same-momentum multi-ops & bounded reorg unwind), `ElectionAlgorithm` deterministic weight sort & tie-breaking + top-30/reserve split + small-group `group_a` sort & per-round re-seed (`election_algorithm.go:105,113`) + `GoRandV1` `Perm(n)` `i=0` tap & producer uniqueness, `Points` strict B11 `#6` `EndHash` continuity + `RS-26` `PointsImpl::delete_momentum` invalidation + 0-loop `ElectionManager::epoch_proof_cache` canonical-branch gating, `FinalityWatermark` clamping (`finalized_height == 0` preserves exact Go `30`-deep cap, nonzero clamps strictly & advances monotonically) |
 | 9. Bridge & Swap | `test/bend/bridge_swap/` | 22 | 15 | `ALL PROOFS CHECK` | Guardian nomination (`5..=30` & uniqueness post-DP), `ProposeAdministrator` strict majority (`uint8(len/2)` pre-DP wraparound vs exact post-DP `votes > len/2`), `TimeChallenge` (`now > start + delay`), `Halt` (admin vs TSS-signed `tss_nonce += 1`), `Unhalt` cooldown, `Emergency` reset, `CanPerformAction` 4-gate readiness, PR #347 `ChangeTssECDSAPubKey` off-curve & `LeftPad32` spork gating + 88B signature-string cap, `WrapToken` fee/burn/lock conservation, `UnwrapToken` unique `(tx_hash, log_index)`, permanent `RevokeUnwrapRequest`, `Redeem` claim-once & balance conservation, `Swap` `apply_decay` `(epoch - 90 + 1) / 30` schedule & `RetrieveAssets` single-claim zeroing |
 | 10. Sync & Reorg | `test/bend/sync_reorg/` | 19 | 14 | `ALL PROOFS CHECK` | Stage-2 `PreverifiedFlags` exact Go sentinel error precedence (`MomentumStatic` PR #350 + `AccountBlock` PR #339), Stage-4b `ChangesHash` strict `< j` lower-height barrier & within-height wait-before-post-hash precedence + exact `>= i` rewind/index unwind + C3 split anti-poisoning (`AccountBlock` & non-empty `Momentum.ChangesHash` -> non-poisoning `UncommittedBody` incl. alternate-valid-signature law; empty `Momentum.ChangesHash` -> poisoning `MChangesHashInvalid`), `VmRunPanic` non-poisoning & non-quarantine, `!now.Before(until)` TTL expiry, strict `>` 30-block reorg cap & `ImportDeferred` non-blocking prefix `0..i` commit, and `8x` DB-miss negative-debt pacing `RequestBudget` |
-| **Total** | **10 suites** | **286** | **198** | **10 / 10 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
+| 11. Selector & RPC | `test/bend/selector_rpc/` | 16 | 10 | `ALL PROOFS CHECK` | `ContentSelector` ordering (contract groups first, whole, first-seen; user groups k-way merged by Dynamic Plasma price with the cross-address exact-price tie broken by the LARGER hash vs `AccountPool` same-height replacement by the strictly SMALLER hash), all 5 consensus budgets (RLP wire bytes from the worst-case header, protobuf content bytes, `MaxBasePlasmaInMomentum`, `MaxContractBlocksInMomentum`, `ValidPrice`), atomic contract-receive + descendant batches (dangling `ContractSend` never committed; over-cap batch dropped whole and poisoned), `skippedAddresses` per-address contiguity, JSON-RPC 2.0 `1000`-element batch cap (whole batch `-32600`, nothing executed) and `25_000_000`-byte response budget (strict `>`; crossing answer delivered; later calls `-32003` unexecuted; later notifications dropped; every non-notification answered once) |
+| **Total** | **11 suites** | **302** | **208** | **11 / 11 verified** | Zero `@unsafe`, zero `?TODO`, 100% witnessed mutant catch rate |
 
 Nothing in `test/bend/` or behind `--features bend-faults` is compiled into production `znnd` binaries. This is enforced, not just a convention: Cargo unifies features across a build, so a workspace-wide `cargo build --workspace --all-features` would otherwise link the hooks into `znnd` and `libznn`. An optimized (release) build with `bend-faults` therefore fails to compile, and `znnd`/`libznn` refuse to start a node whenever the hooks are linked (`zenon_node::BEND_FAULTS_COMPILED_IN`).
 
@@ -36,7 +37,7 @@ Nothing in `test/bend/` or behind `--features bend-faults` is compiled into prod
 ## Running `test/bend/run.sh`
 
 ```sh
-# Steps 1–3 only (formal proofs, Lean 4.34.0 --verdict, all 198 witnessed mutants) using native Bend when present:
+# Steps 1–3 only (formal proofs, Lean 4.34.0 --verdict, all 208 witnessed mutants) using native Bend when present:
 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
 # Force containerized Bend 2.0.40 for steps 1–3:
@@ -45,7 +46,7 @@ BEND_MODE=docker NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 # Single rule check:
 RULES=storage_overlay NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
-# Layer-local Rust differential trace parity & law tests (Suites 1–10):
+# Layer-local Rust differential trace parity & law tests (Suites 1–11):
 cargo test --locked -p zenon-common --test bend_arith_abi
 cargo test --locked -p zenon-abi --test bend_arith_abi
 cargo test --locked -p zenon-store --test bend_storage_overlay
@@ -57,11 +58,13 @@ cargo test --locked -p zenon-vm --test bend_escrow
 cargo test --locked -p zenon-vm --test bend_rewards
 cargo test --locked -p zenon-vm --test bend_bridge_swap
 cargo test --locked -p zenon-protocol --test bend_sync_reorg
+cargo test --locked -p zenon-pillar --test bend_selector_rpc
+cargo test --locked -p zenon-node --test bend_selector_rpc
 
 # Fast check skipping Lean kernel re-verification:
 VERDICT=0 NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
 
-# Full 6-step pipeline (once crates/zenon-node/tests/bend_laws.rs is implemented):
+# Full 6-step pipeline (Steps 1–6, incl. crates/zenon-node/tests/bend_laws.rs and all 21 fault hooks):
 test/bend/run.sh
 DEPTH=4 SHARDS=6 test/bend/run.sh
 ```
@@ -76,7 +79,7 @@ DEPTH=4 SHARDS=6 test/bend/run.sh
 | `BEND_IMAGE` | `go-zenon-bend:2.0.40` (if cached) or `zenon-rs-bend:2.0.40` | Docker image containing Bend 2.0.40 |
 | `BEND_VERDICT_IMAGE` | `$BEND_IMAGE-verdict` | Docker image adding pinned Lean 4.34.0 for `bend --verdict` |
 | `BEND_VERDICT_ALLOW_HOST_LEAN` | `0` | Set to `1` to permit native `lean` in Step 2 only when host `lean --version` matches `4.34.0`; otherwise Step 2 always uses `$BEND_VERDICT_IMAGE` |
-| `RULES` | `ledger escrow plasma rewards arith_abi storage_overlay pool_recency elections_index bridge_swap sync_reorg` | Rule directories run in Steps 1–3 |
+| `RULES` | `ledger escrow plasma rewards arith_abi storage_overlay pool_recency elections_index bridge_swap sync_reorg selector_rpc` | Rule directories run in Steps 1–3 |
 | `VERDICT` | `1` | `0` skips Step 2 (Lean BendTT kernel recheck) |
 | `NODE` | `1` | `0` skips Step 4 (`zenon-node` differential comparison) |
 | `FAULTS` | `1` | `0` skips Step 5 (`node_faults.py` fault injection) |
@@ -93,7 +96,7 @@ DEPTH=4 SHARDS=6 test/bend/run.sh
 | **0. version** | `bend version` (native or Docker) | Exact match to `bend $BEND_VERSION` (`bend 2.0.40`), otherwise immediate exit 1 |
 | **1. proofs** | `bend <rule>/PROOF.bend --check-only` | Exit 0 and prints `ALL PROOFS CHECK` |
 | **2. verdict** | `bend version` check + `bend <rule>/PROOF.bend --verdict` (in pinned Lean 4.34.0 container `$VIMAGE`) | Version matches `bend $BEND_VERSION`; exit 0 and prints `ALL PROOFS CHECK` through the Lean-proven BendTT kernel (rejects `@unsafe`, `?TODO`, foreign code) |
-| **3. mutants** | `mutants.py --apply` + `--check-only` + `witness.bend` + `mutants.py --judge` | Every listed mutant across all 10 suites (198 total) is `caught`: proofs fail (`SOME PROOFS FAIL`) AND its witness evaluates to `True` on the unchanged model and `False` on the mutant |
+| **3. mutants** | `mutants.py --apply` + `--check-only` + `witness.bend` + `mutants.py --judge` | Every listed mutant across all 11 suites (208 total) is `caught`: proofs fail (`SOME PROOFS FAIL`) AND its witness evaluates to `True` on the unchanged model and `False` on the mutant |
 | **4. node** | Build `bend_laws` test binary once (`--no-run --message-format=json`), then execute `"$bin" --exact $NODE_TESTS --show-output --test-threads=1` | Every expected top-level test in `NODE_TESTS` is listed by `--list`, runs, passes (`test <name> ... ok`), and agrees trace-for-trace with the Bend models |
 | **5. node faults** | `node_faults.py --run`: first verifies default-build isolation across **every selected fault (all 21)** (no `--features bend-faults`, `ZENON_BEND_FAULT=<name>` -> test passes, zero `bend-fault-armed:`), then runs each fault against the compiled `--features bend-faults` binary with `--exact --show-output --test-threads=1` and `BEND_RANDOM=0` | Default build ignores every `ZENON_BEND_FAULT`; every fault hook runs `running 1 test`, arms (`bend-fault-armed: <name>` printed on main test thread inside `---- <test> stdout ----`), fails `test <test> ... FAILED`, and matches its exact expected `(scenario, node_line, model_line)` diff tuple plus any required exact `bend-check:` regex |
 | **6. exhaustive** | Sharded direct execution of compiled `"$bin" --exact $EXHAUSTIVE_NAMES --show-output --test-threads=1` with `BEND_DEPTH=D BEND_SHARD=i/N` | Zero Cargo lock contention across shards; every sequence of length `1..depth` in every alphabet agrees between node and model, every `exhaustive:` report appears inside its own `---- <name> stdout ----` block, and each shard's SHA-256 sequence-name digest matches `summary.py` |
@@ -310,6 +313,31 @@ Invokes `test/bend/elections_index/trace.bend` (`Trace.run(qs)`) directly agains
 
 ---
 
+## Rule 11: Momentum Content Selection & JSON-RPC Batch Caps (`test/bend/selector_rpc/`)
+
+Models Zenon v2's `L8`/`L9` pillar content selector and JSON-RPC 2.0 batch limits (`go-zenon@175f3056` `pillar/content_selector.go` (`sortBlocksByPriority`, `groupHeap`, `filterBlocksToCommit`, `compareBlockPriority`), `dp/dp.go:234-249` (`HigherPrice`), `chain/account_pool.go` (`higherPricedBlock`), `rpc/server/{json.go,handler.go,errors.go}` (`maxBatchRequests`, `maxBatchResponseBytes`, `handleBatch`); `crates/zenon-pillar/src/content_selector.rs`, `crates/zenon-chain/src/account_pool.rs` (`higher_priced_block`), `crates/zenon-node/src/rpc/server/{json,handler,server,client}.rs`), verified directly by Lean 4.34.0 `--verdict` (`ALL PROOFS CHECK`) and checked trace-for-trace against Rust by two layer-local runners (run by `.github/workflows/bend.yml`).
+
+### Laws (16)
+
+| Domain | Law(s) | Statement |
+|---|---|---|
+| **Ordering & Tie-Break Polarity** | `selector_price_tie_larger_hash_first_vs_pool_smaller_hash`, `selector_contract_groups_first_then_price_merge_by_height` | Contract groups are emitted first, whole and height-ordered in first-seen order; user groups are k-way merged by `HigherPrice` with an exact price tie broken by the larger hash (`bytes.Compare > 0`), while the `AccountPool` same-height replacement prefers the strictly smaller hash |
+| **Five Consensus Budgets** | `selector_wire_budget_never_exceeded`, `selector_proto_budget_never_exceeded`, `selector_base_plasma_budget_never_exceeded`, `selector_contract_block_budget_never_exceeded`, `selector_commits_only_valid_price_blocks` | The committed content never exceeds `MaxDetailedMomentumWireSize` (from the worst-case header + list-prefix allowance), `MaxMomentumContentBytes`, `MaxBasePlasmaInMomentum`, or `MaxContractBlocksInMomentum`, and every committed user block meets the Dynamic Plasma price floor |
+| **Atomic Contract Batches** | `selector_never_commits_dangling_contract_send`, `selector_contract_batch_over_count_cap_dropped_whole_and_poisoned`, `selector_contract_batch_over_byte_budget_dropped_whole_and_poisoned` | A `ContractSend` is committed only with the `ContractReceive` that closes its batch; a batch over a cap is dropped whole and every address it holds is poisoned |
+| **`skippedAddresses` Contiguity** | `selector_skipped_address_never_commits_again`, `selector_any_skip_poisons_only_its_address` | Once a block is skipped (plasma, price, lower bound, encoding, wire, protobuf), no later block of that address commits, while other addresses keep committing |
+| **JSON-RPC Batch Caps** | `rpc_batch_over_1000_items_rejected_whole`, `rpc_batch_answers_every_non_notification_once`, `rpc_batch_within_response_cap_executes_every_element`, `rpc_batch_over_response_cap_answers_rest_32003_unexecuted` | More than `1000` elements are answered with one `-32600` and nothing executes; every non-notification is answered exactly once; within the `25_000_000`-byte budget every element executes; past it (strict `>`) the crossing answer is delivered, later calls are answered `-32003` without executing, later notifications are dropped and later invalid elements are still answered `-32600` |
+
+### Mutants (10 — all witnessed)
+`selector-tiebreak-smaller-hash`, `selector-user-skip-forgets-poison`, `selector-commits-dangling-contract-send`, `selector-contract-partial-commit`, `selector-drops-wire-cap`, `selector-drops-proto-cap`, `selector-drops-contract-count-cap`, `selector-drops-base-plasma-cap`, `rpc-response-cap-uses-ge`, `rpc-omits-batch-item-cap`.
+
+### Layer-Local Differential Runners
+- **`crates/zenon-pillar/tests/bend_selector_rpc.rs`** (`cargo test --locked -p zenon-pillar --test bend_selector_rpc`): drives `QContent`, `QSort`, `QFilter` and `QCmp` against the real `MomentumContentSelector` through all three production entry points (`content`, `content_owned`, `content_arcs`, which must agree block for block, the last returning the caller's own `Arc`s) and the real `zenon_chain::account_pool::higher_priced_block` (the comparator `AccountPool` applies for same-height replacement once Dynamic Plasma is active). Every size the model consumes is measured from the real block (`account_block_rlp_length`, `AccountHeader::rlp_encoded_len`, `AccountBlock::proto_encoded_len`, the raw-field lower bound) and the budgets are the real constants (`worst_case_momentum_header_size() + LIST_PREFIX_ALLOWANCE`, `MAX_DETAILED_MOMENTUM_WIRE_SIZE`, `MAX_MOMENTUM_CONTENT_BYTES`, `DynamicPlasma` caps and `valid_price`). Scripted scenarios hit each budget at its exact boundary (an exact-fit block vs one byte over; a contract batch filling the protobuf budget exactly vs one byte over; the contract-count cap filled exactly), atomic batch drops spanning two embedded addresses, encode failures (negative amounts, also in a descendant), and `skippedAddresses` contiguity for every skip reason; 48 seeded random rounds add unsanitized `QContent`, sanitized `QSort`, and `QFilter` over distinct-hash priority orders (re-sorting a priority order is not idempotent under exact (price, hash) ties across addresses, because the emitted order changes first-seen order — Go's behaviour too). User blocks always carry non-zero base plasma so the model's head scan pops exactly what `container/heap` pops.
+- **`crates/zenon-node/tests/bend_selector_rpc.rs`** (`cargo test --locked -p zenon-node --test bend_selector_rpc`): drives `QRpc` against the real `Server` with the real `MAX_BATCH_REQUESTS = 1000` and `MAX_BATCH_RESPONSE_BYTES = 25_000_000` (no test seam lowers the budget) on both server-side batch paths — the HTTP request-body handler (`Server::serve_single_request_bytes`) and the persistent-connection `StreamCodec` path behind WebSocket/IPC (`Server::serve_codec`) — through a registered `bend.blob` method that returns a result of exactly the requested payload size and counts every execution, so answers AND executed calls are compared. Covers the `1000`/`1001` item boundary for calls, notifications and mixed batches, the empty batch, the exact-budget boundary (all execute), strict crossing by a call or an invalid element, post-overflow `-32003` unexecuted calls, dropped notifications and still-`-32600` invalid elements, and 36 seeded random batches straddling both caps.
+
+Both runners respect `BEND_MODE=auto|native|docker` (`BEND_BIN`, `BEND_IMAGE`) and write their per-run Bend programs under `BEND_SCRATCH` (default: the gitignored `test/bend/.scratch`, so a Docker daemon that only shares the workspace — e.g. Colima on macOS — can mount them), and fail — never skip — when Bend 2.0.40 is unavailable. They are excluded from `.github/workflows/test.yml` and executed unconditionally in `.github/workflows/bend.yml`.
+
+---
+
 ## Rust Verification Harness Contract (`crates/zenon-node/tests/bend_laws.rs`)
 
 Steps 4, 5, and 6 of `test/bend/run.sh` drive the integration test target `bend_laws` in crate `zenon-node`. Implementers of `zenon-node` must match this exact CLI, naming, trace, and fault-injection contract so `test/bend/run.sh` passes end-to-end.
@@ -356,6 +384,7 @@ Each rule's `trace.bend` defines `Trace.run(...) -> String`, which the Go oracle
 | `elections_index` | `" \| "`-joined per-query outputs (`deleg eq <True\|False> fh <fh> sorted ... ws ... uw_fh <h> uw_sorted ...`, `elect ga <n> gb <n> err\|ok draws <d> uniq <True\|False> prods ...`, `points la err\|ok:... res hit <True\|False> end <h> del lp <none\|k> le <none\|k> kept <k> ep <nc_hit>:<hit1>:<hit2>:<fk_hit> ...`, `watermark fin <f> go <ok\|fin\|above\|deep> zero <...> v2 <...>`) |
 | `bridge_swap` | `" \| "`-joined per-query outputs covering D1 guardians & majority (`d1 ...`), D2 `TimeChallenge`/`Halt`/`Unhalt`/`Emergency`/`CanPerformAction` (`d2 ...`), D3 PR #347 `ChangeTssECDSAPubKey` & 88B sig cap (`d3 ...`), D4 `WrapToken`/`UnwrapToken`/`Revoke`/`Redeem` (`d4 ...`), and D5 `Swap` `apply_decay`/`RetrieveAssets` (`d5 ...`) — verified line-for-line by `crates/zenon-vm/tests/bend_bridge_swap.rs` |
 | `sync_reorg` | `" \| "`-joined per-query outputs covering S1 Stage-2 `PreverifiedFlags` precedence (`s1 ...`), S2 Stage-4b `< j` ordering / rewind / C3 alt-sig anti-poisoning (`s2 ...`), S3 `UncommittedBody` / `VmRunPanic` / TTL expiry (`s3 ...`), S4 30-block reorg cap & `ImportDeferred` (`s4 ...`), and S5 `8x` miss `RequestBudget` (`s5 ...`) — verified line-for-line by `crates/zenon-protocol/tests/bend_sync_reorg.rs` |
+| `selector_rpc` | `" \| "`-joined per-query outputs (`content <hashes> wire <n> proto <n> plasma <n> contracts <n>`, `filter <hashes> wire ... contracts <n>`, `sort <hashes>`, `cmp sel <gt\|eq\|lt> pool <true\|false>`, `rpc reject_too_large`, `rpc reject_empty`, `rpc answers <ok:id\|err:id:code\|err:null:code>,... exec <n>`) — verified line-for-line by `crates/zenon-pillar/tests/bend_selector_rpc.rs` (`QContent`/`QSort`/`QFilter`/`QCmp`) and `crates/zenon-node/tests/bend_selector_rpc.rs` (`QRpc`) |
 
 ### 3. Structured Stdout Protocol (Steps 4, 5, 6 — `--show-output`)
 
@@ -423,7 +452,7 @@ All 21 fault hooks live in **`crates/zenon-vm`** (`zenon_vm::{verifier,vm,embedd
 
 ## What a Pass Means (and Does Not Mean)
 
-- **Steps 1–3 passing** proves mathematically (double-checked by the Lean 4.34.0-proven BendTT kernel) that all 286 laws hold universally over all natural-number inputs for all ten Bend models, and that every one of the 198 deliberate protocol faults both breaks the proofs and falsifies a concrete law witness.
+- **Steps 1–3 passing** proves mathematically (double-checked by the Lean 4.34.0-proven BendTT kernel) that all 302 laws hold universally over all natural-number inputs for all eleven Bend models, and that every one of the 208 deliberate protocol faults both breaks the proofs and falsifies a concrete law witness.
 - **Steps 4–6 passing** provides strong empirical evidence (written scenarios, seeded random scenarios, 21 injected node faults with verified default-build isolation across all 21 faults, and exhaustive bounded sequences) that `zenon-rs` conforms to the proven Bend models, but does not constitute a direct formal proof over the Rust compiler or network layer.
 - Bend executable traces (`trace.bend` / `witness.bend`) operate on numbers below `2^48`; the universal proofs in `PROOF.bend` hold over unbounded Peano `Nat`.
 

@@ -8,24 +8,37 @@
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
 use zenon_common::logs::targets;
+use zenon_common::{zerror, zinfo, zwarn};
 use zenon_node::node::{Config, Node};
+use zenon_node::zenon::NodeFatalPolicy;
 
+use crate::app_err;
 use crate::config::{init_process_logging, make_config};
+use crate::error::Result;
 use crate::goflag::ParsedFlags;
+
+/// Exit status of `znnd` when the node cannot continue safely (Go `log.Crit` + `os.Exit(2)`).
+pub const ZNND_FATAL_EXIT_CODE: i32 = 2;
+
+/// The fatal policy of the standalone `znnd` binary: log and exit the process with
+/// [`ZNND_FATAL_EXIT_CODE`]. Embedded hosts (`libznn`) and tests use
+/// [`NodeFatalPolicy::ReturnError`] instead and never exit the host process.
+pub const ZNND_FATAL_POLICY: NodeFatalPolicy = NodeFatalPolicy::ExitProcess(ZNND_FATAL_EXIT_CODE);
 
 /// Owns the [`Node`] for the lifetime of the process: builds the node from CLI
 /// matches or an explicit [`Config`], starts it, handles graceful shutdown
 /// signals, and stops it cleanly (`app.Manager`).
 pub struct Manager {
     node: Option<Arc<Node>>,
+    fatal_policy: NodeFatalPolicy,
 }
 
 impl fmt::Debug for Manager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Manager")
             .field("has_node", &self.node.is_some())
+            .field("fatal_policy", &self.fatal_policy)
             .finish()
     }
 }
@@ -35,21 +48,41 @@ impl Manager {
     ///
     /// Mirrors Go's bare `&Manager{}` sentinel used in lifecycle guard tests.
     pub fn empty() -> Self {
-        Self { node: None }
+        Self {
+            node: None,
+            fatal_policy: NodeFatalPolicy::ReturnError,
+        }
     }
 
     /// Builds the node configuration from parsed CLI `flags` ([`make_config`]) and
     /// constructs the [`Node`] (locking the data directory and opening the wallet,
     /// without starting networking or RPC yet) (`app.NewNodeManager`).
+    ///
+    /// The node never exits the process on a fatal failure
+    /// ([`NodeFatalPolicy::ReturnError`]); `znnd` uses [`Manager::new_with_fatal_policy`].
     pub fn new(flags: &ParsedFlags) -> Result<Self> {
+        Self::new_with_fatal_policy(flags, NodeFatalPolicy::ReturnError)
+    }
+
+    /// [`Manager::new`] with an explicit [`NodeFatalPolicy`] (`znnd` passes
+    /// [`ZNND_FATAL_POLICY`]).
+    pub fn new_with_fatal_policy(
+        flags: &ParsedFlags,
+        fatal_policy: NodeFatalPolicy,
+    ) -> Result<Self> {
         ensure_no_fault_injection_hooks(zenon_node::BEND_FAULTS_COMPILED_IN)?;
         let node_config = make_config(flags)?;
-        let new_node = Node::new(node_config).map_err(|err| {
-            tracing::error!(target: targets::ZENON, reason = %err, "failed to create the node");
+        Self::with_node(node_config, fatal_policy)
+    }
+
+    fn with_node(node_config: Config, fatal_policy: NodeFatalPolicy) -> Result<Self> {
+        let new_node = Node::new_with_fatal_policy(node_config, fatal_policy).map_err(|err| {
+            zerror!(target: targets::ZENON, reason = %err, "failed to create the node");
             err
         })?;
         Ok(Self {
             node: Some(new_node),
+            fatal_policy,
         })
     }
 
@@ -60,18 +93,21 @@ impl Manager {
     /// `node_config` in place via `make_paths_absolute` and configuring file
     /// logging) so that a bare `default_node_config()` with an empty `wallet_path`
     /// works cleanly.
+    ///
+    /// The node never exits the process on a fatal failure ([`NodeFatalPolicy::ReturnError`]).
     pub fn from_config(node_config: &mut Config) -> Result<Self> {
+        Self::from_config_with_fatal_policy(node_config, NodeFatalPolicy::ReturnError)
+    }
+
+    /// [`Manager::from_config`] with an explicit [`NodeFatalPolicy`].
+    pub fn from_config_with_fatal_policy(
+        node_config: &mut Config,
+        fatal_policy: NodeFatalPolicy,
+    ) -> Result<Self> {
         ensure_no_fault_injection_hooks(zenon_node::BEND_FAULTS_COMPILED_IN)?;
         node_config.make_paths_absolute()?;
         init_process_logging(&node_config.data_path, &node_config.log_level);
-
-        let new_node = Node::new(node_config.clone()).map_err(|err| {
-            tracing::error!(target: targets::ZENON, reason = %err, "failed to create the node");
-            err
-        })?;
-        Ok(Self {
-            node: Some(new_node),
-        })
+        Self::with_node(node_config.clone(), fatal_policy)
     }
 
     /// Returns a reference to the underlying [`Node`], if present.
@@ -79,9 +115,17 @@ impl Manager {
         self.node.as_ref()
     }
 
+    /// The [`NodeFatalPolicy`] the node was built with.
+    pub fn fatal_policy(&self) -> NodeFatalPolicy {
+        self.fatal_policy
+    }
+
     /// Brings the node online, prints status (producer coinbase and any RPC
     /// exposure warnings), installs SIGINT/SIGTERM handlers, and awaits node
     /// shutdown (`Manager.Start` in CLI mode).
+    ///
+    /// Under [`NodeFatalPolicy::ReturnError`] a node that halted itself on a fatal
+    /// canonical-state failure is reported as an error once it has stopped.
     pub async fn start(&self) -> Result<()> {
         self.start_node().await?;
 
@@ -95,7 +139,10 @@ impl Manager {
         node.wait().await;
         signal_task.abort();
 
-        Ok(())
+        match node.fatal_error() {
+            Some(fatal) => Err(app_err!("node halted on a fatal failure: {fatal}")),
+            None => Ok(()),
+        }
     }
 
     /// Performs the non-blocking startup sequence — `node.start()`, status
@@ -106,11 +153,11 @@ impl Manager {
             return Ok(());
         };
 
-        tracing::info!(target: targets::ZENON, "starting znnd");
+        zinfo!(target: targets::ZENON, "starting znnd");
         if let Err(err) = node.start().await {
             println!("failed to start node; reason:{err}");
-            tracing::error!(target: targets::ZENON, reason = %err, "failed to start node");
-            return Err(anyhow!("failed to start node: {err}"));
+            zerror!(target: targets::ZENON, reason = %err, "failed to start node");
+            return Err(app_err!("failed to start node: {err}"));
         }
 
         println!("znnd successfully started");
@@ -135,12 +182,12 @@ impl Manager {
     ///
     /// A failure to stop is logged and not returned; an empty manager is a no-op.
     pub async fn stop(&self) -> Result<()> {
-        tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+        zwarn!(target: targets::ZENON, "Stopping znnd ...");
         let Some(node) = self.node.as_ref() else {
             return Ok(());
         };
         if let Err(err) = node.stop().await {
-            tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+            zerror!(target: targets::ZENON, reason = %err, "Failed to stop node");
         }
         Ok(())
     }
@@ -162,7 +209,7 @@ impl Manager {
 /// Runs before any configuration, data-directory, or logging side effect.
 fn ensure_no_fault_injection_hooks(compiled_in: bool) -> Result<()> {
     if compiled_in {
-        return Err(anyhow!(
+        return Err(app_err!(
             "refusing to start: this binary was built with the test-only `bend-faults` feature \
              (for example by `cargo build --workspace --all-features`), which lets \
              ZENON_BEND_FAULT disable consensus checks; rebuild without it"
@@ -182,14 +229,14 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
             let mut sigint = match signal(SignalKind::interrupt()) {
                 Ok(s) => s,
                 Err(err) => {
-                    tracing::error!(target: targets::ZENON, error = %err, "failed to install SIGINT handler");
+                    zerror!(target: targets::ZENON, error = %err, "failed to install SIGINT handler");
                     return;
                 }
             };
             let mut sigterm = match signal(SignalKind::terminate()) {
                 Ok(s) => s,
                 Err(err) => {
-                    tracing::error!(target: targets::ZENON, error = %err, "failed to install SIGTERM handler");
+                    zerror!(target: targets::ZENON, error = %err, "failed to install SIGTERM handler");
                     return;
                 }
             };
@@ -210,9 +257,9 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
 
             let stop_node = Arc::clone(&node);
             tokio::spawn(async move {
-                tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+                zwarn!(target: targets::ZENON, "Stopping znnd ...");
                 if let Err(err) = stop_node.stop().await {
-                    tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+                    zerror!(target: targets::ZENON, reason = %err, "Failed to stop node");
                 }
             });
 
@@ -221,7 +268,7 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
                     break;
                 }
                 if i > 1 {
-                    tracing::warn!(
+                    zwarn!(
                         target: targets::ZENON,
                         times = i - 1,
                         "Please DO NOT interrupt the shutdown process, panic may occur."
@@ -239,9 +286,9 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
 
             let stop_node = Arc::clone(&node);
             tokio::spawn(async move {
-                tracing::warn!(target: targets::ZENON, "Stopping znnd ...");
+                zwarn!(target: targets::ZENON, "Stopping znnd ...");
                 if let Err(err) = stop_node.stop().await {
-                    tracing::error!(target: targets::ZENON, reason = %err, "Failed to stop node");
+                    zerror!(target: targets::ZENON, reason = %err, "Failed to stop node");
                 }
             });
 
@@ -250,7 +297,7 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
                     break;
                 }
                 if i > 1 {
-                    tracing::warn!(
+                    zwarn!(
                         target: targets::ZENON,
                         times = i - 1,
                         "Please DO NOT interrupt the shutdown process, panic may occur."
@@ -264,6 +311,15 @@ fn spawn_shutdown_signal_handler(node: Arc<Node>) -> tokio::task::JoinHandle<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn znnd_exits_with_status_2_and_every_other_constructor_returns_errors() {
+        assert_eq!(ZNND_FATAL_POLICY, NodeFatalPolicy::ExitProcess(2));
+        assert_eq!(
+            Manager::empty().fatal_policy(),
+            NodeFatalPolicy::ReturnError
+        );
+    }
 
     #[test]
     fn fault_injection_hooks_refuse_to_build_a_node() {

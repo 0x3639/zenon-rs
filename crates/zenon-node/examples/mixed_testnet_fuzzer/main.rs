@@ -20,6 +20,22 @@
 //!     --work-dir /tmp/zenon-mixed-fuzz \
 //!     --seed 1337
 
+/// `anyhow!`-style formatted [`shim::Error`].
+macro_rules! anyhow {
+    ($($arg:tt)*) => {
+        $crate::shim::msg(format!($($arg)*))
+    };
+}
+
+/// `bail!`-style early return with a formatted [`shim::Error`].
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err(anyhow!($($arg)*))
+    };
+}
+
+mod shim;
+
 mod cluster;
 mod phases_contracts;
 mod phases_faults;
@@ -30,7 +46,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use crate::shim::Result;
 use serde_json::json;
 
 use crate::cluster::MixedCluster;
@@ -60,51 +76,42 @@ fn parse_args() -> Result<CliArgs> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--go-znnd" => {
-                go_znnd = PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("missing --go-znnd"))?,
-                );
+                go_znnd = PathBuf::from(it.next().ok_or_else(|| anyhow!("missing --go-znnd"))?);
             }
             "--rs-znnd" => {
-                rs_znnd = PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("missing --rs-znnd"))?,
-                );
+                rs_znnd = PathBuf::from(it.next().ok_or_else(|| anyhow!("missing --rs-znnd"))?);
             }
             "--work-dir" => {
-                work_dir = PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("missing --work-dir"))?,
-                );
+                work_dir = PathBuf::from(it.next().ok_or_else(|| anyhow!("missing --work-dir"))?);
             }
             "--seed" => {
                 seed = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --seed"))?
+                    .ok_or_else(|| anyhow!("missing --seed"))?
                     .parse()?;
             }
             "--abi-fuzz-rounds" => {
                 abi_fuzz_rounds = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --abi-fuzz-rounds"))?
+                    .ok_or_else(|| anyhow!("missing --abi-fuzz-rounds"))?
                     .parse()?;
             }
             "--base-port" => {
                 base_port = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --base-port"))?
+                    .ok_or_else(|| anyhow!("missing --base-port"))?
                     .parse()?;
             }
             "--start-phase" => {
                 start_phase = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --start-phase"))?
+                    .ok_or_else(|| anyhow!("missing --start-phase"))?
                     .parse()?;
             }
             "--max-phase" => {
                 max_phase = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("missing --max-phase"))?
+                    .ok_or_else(|| anyhow!("missing --max-phase"))?
                     .parse()?;
             }
             "--help" | "-h" => {

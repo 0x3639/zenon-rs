@@ -6,6 +6,7 @@ pub mod zenon;
 
 pub use interfaces::MockZenon;
 pub use zenon::{
-    new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, new_mock_zenon_with_genesis,
-    new_mock_zenon_with_params, ChainFrontierClock, MockZenonImpl, NO_VM_CHANGES, SKIP_VM_CHANGES,
+    debug_patch, new_mock_zenon, new_mock_zenon_with_custom_epoch_duration,
+    new_mock_zenon_with_genesis, new_mock_zenon_with_params, vm_err_str, ChainFrontierClock,
+    ContractCallResult, MockEvent, MockNode, MockZenonImpl, NO_VM_CHANGES, SKIP_VM_CHANGES,
 };

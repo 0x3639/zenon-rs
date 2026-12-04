@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Chain};
+use zenon_chain::{AcknowledgementRequirement, CacheStoreAt, Genesis};
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_consensus::ProducerEvent;
 use zenon_nom::{
@@ -11,9 +11,7 @@ use zenon_nom::{
 };
 use zenon_pow::DynamicPlasma;
 
-use crate::content_selector::{
-    new_momentum_content_selector_with_acknowledgement, ContentSelector,
-};
+use crate::content_selector::new_momentum_content_selector_with_acknowledgement;
 use crate::errors::PillarError;
 use crate::worker::{as_sign_func, coinbase_signer, Worker};
 
@@ -47,16 +45,15 @@ impl Worker {
             // The acknowledgement recency rule at this parent, read once for the whole
             // selection. It is gated on DynamicPlasmaSpork, so the pre-dynamic-plasma selection
             // below never has one to apply.
-            let chain_for_cache: Arc<dyn Chain> = Arc::clone(&self.chain);
+            let chain_for_cache = Arc::clone(&self.chain);
             let cache_at: CacheStoreAt =
                 Arc::new(move |identifier| chain_for_cache.get_cache_store(identifier));
-            let acknowledgement = AcknowledgementRequirement::new(
-                Some(Arc::clone(&store)),
-                Some(cache_at),
-                &self.params,
-            )?;
+            let acknowledgement =
+                AcknowledgementRequirement::new(Some(store), Some(cache_at), &self.params)?;
+            // The pool hands over owned candidates; the selector moves the chosen blocks out
+            // instead of cloning them.
             blocks = new_momentum_content_selector_with_acknowledgement(plasma, acknowledgement)
-                .content(&self.chain.get_all_uncommitted_account_blocks());
+                .content_owned(self.chain.get_all_uncommitted_account_blocks());
             let base_plasma = plasma.compute_total_base_plasma(blocks.iter());
             m = Momentum {
                 chain_identifier: self.chain.chain_identifier(),

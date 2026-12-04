@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{
@@ -25,6 +25,7 @@ use crate::rpc::server::subscription::{
     ERR_TOO_MANY_SUBSCRIPTIONS,
 };
 use crate::rpc::server::types::JsonWriter;
+use zenon_common::{zdebug, zwarn};
 
 /// Maximum concurrently executing calls per persistent connection (TCP/WebSocket/InProc).
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
@@ -155,7 +156,7 @@ impl Handler {
             return;
         };
         let Ok(result) = serde_json::from_str::<SubscriptionResult>(params.get()) else {
-            tracing::debug!("Dropping invalid subscription message");
+            zdebug!("Dropping invalid subscription message");
             return;
         };
         let mut subs = self.client_subs.lock();
@@ -180,7 +181,7 @@ impl Handler {
             wait.remove(&id_key)
         };
         let Some(op) = op else {
-            tracing::debug!(reqid = %id_key, "Unsolicited RPC response");
+            zdebug!(target: zenon_common::logs::targets::RPC, reqid = %id_key, "Unsolicited RPC response");
             return;
         };
         let mut op_guard = op.lock();
@@ -340,11 +341,13 @@ impl Handler {
         let mut response_bytes = 0usize;
 
         for (i, msg) in calls.iter().enumerate() {
+            if i > 0 {
+                // Inline (non-blocking-pool) calls complete without suspending: yield between
+                // items so a 1,000-call batch cannot monopolize this worker thread.
+                tokio::task::yield_now().await;
+            }
             if cp.ctx.is_cancelled() {
-                tracing::debug!(
-                    skipped = calls.len() - i,
-                    "Batch stopped, its context ended"
-                );
+                zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i, "Batch stopped, its context ended");
                 break;
             }
             if let Some(answer) = self.handle_call_msg(cp, msg).await {
@@ -353,26 +356,16 @@ impl Handler {
             }
             if cp.ctx.is_cancelled() {
                 if i + 1 < calls.len() {
-                    tracing::debug!(
-                        skipped = calls.len() - i - 1,
-                        "Batch stopped, its context ended"
-                    );
+                    zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i - 1, "Batch stopped, its context ended");
                 }
                 break;
             }
             if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {
                 if cp.ctx.is_cancelled() {
-                    tracing::debug!(
-                        skipped = calls.len() - i - 1,
-                        "Batch stopped, its context ended"
-                    );
+                    zdebug!(target: zenon_common::logs::targets::RPC, skipped = calls.len() - i - 1, "Batch stopped, its context ended");
                     break;
                 }
-                tracing::warn!(
-                    response_bytes = response_bytes,
-                    skipped = calls.len() - i - 1,
-                    "Batch response too large"
-                );
+                zwarn!(target: zenon_common::logs::targets::RPC, response_bytes = response_bytes, skipped = calls.len() - i - 1, "Batch response too large");
                 let budget_err = RpcCallError::batch_response_too_large();
                 let invalid_err = RpcCallError::invalid_request("invalid request");
                 for rest in &calls[i + 1..] {

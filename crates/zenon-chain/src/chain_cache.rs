@@ -584,21 +584,31 @@ impl ChainCache {
             to_identifier = ?identifier,
             "rollbacking cache"
         );
-        let frontier = store.staged_frontier();
-        if identifier.height > frontier.height {
-            return Err(ChainError::Other(format!(
-                "can't rollback cache. Expected identifier height {identifier:?} is greater than frontier {frontier:?}"
-            )));
-        }
-        if frontier.height - identifier.height > get_rollback_cache_size() as u64 {
-            return Err(ChainError::Other(format!(
-                "can't rollback cache. Target identifier {identifier:?} is outside the rollback cache"
-            )));
-        }
+        check_cache_rollback_window(store.staged_frontier(), identifier)?;
         store.pop_to(identifier.height)?;
         self.on_rollback(identifier.height);
         Ok(())
     }
+}
+
+/// Go `chainCache.rollbackTo`'s pre-mutation checks: refuses a target above `frontier` or more
+/// than `ROLLBACK_CACHE_SIZE` heights below it (the chain cache keeps the inverse patches of
+/// only the last `ROLLBACK_CACHE_SIZE` momentums).
+pub(crate) fn check_cache_rollback_window(
+    frontier: HashHeight,
+    identifier: HashHeight,
+) -> Result<(), ChainError> {
+    if identifier.height > frontier.height {
+        return Err(ChainError::Other(format!(
+            "can't rollback cache. Expected identifier height {identifier:?} is greater than frontier {frontier:?}"
+        )));
+    }
+    if frontier.height - identifier.height > get_rollback_cache_size() as u64 {
+        return Err(ChainError::Other(format!(
+            "can't rollback cache. Target identifier {identifier:?} is outside the rollback cache"
+        )));
+    }
+    Ok(())
 }
 
 /// Convenience constructor mirroring Go's `chain.NewChainCache`.

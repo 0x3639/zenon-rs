@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{get_token_info, get_token_info_list, DefinitionError};
-use zenon_chain::store::Account;
+
 use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, ZenonTokenStandard, TOKEN_CONTRACT};
@@ -25,7 +25,7 @@ pub struct TokenList {
 /// Implements the `"embedded.token"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct TokenApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
 }
 
@@ -88,7 +88,7 @@ impl TokenApi {
 impl RpcService for TokenApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getAll", move |_ctx, args| {
+        builder.method_inline("getAll", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -96,7 +96,7 @@ impl RpcService for TokenApi {
         });
 
         let api = self.clone();
-        builder.method("getByOwner", move |_ctx, args| {
+        builder.method_inline("getByOwner", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let owner: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -107,7 +107,7 @@ impl RpcService for TokenApi {
         });
 
         let api = self.clone();
-        builder.method("getByZts", move |_ctx, args| {
+        builder.method_inline("getByZts", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_by_zts(zts)?)?)

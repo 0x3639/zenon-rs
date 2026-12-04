@@ -25,7 +25,7 @@ use zenon_store::{Patch, PinnedStagedView, StoreConfig, TableWrite, VersionedSto
 use crate::account_pool::{
     new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
 };
-use crate::chain_cache::ChainCache;
+use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
@@ -48,6 +48,8 @@ pub struct Chain {
     params: Arc<ProtocolParams>,
     insert: Mutex<()>,
     bind_spork_metadata: bool,
+    #[cfg(feature = "test-hooks")]
+    test_hooks: crate::test_hooks::HookSlot,
 }
 
 /// Compatibility alias for downstream callers referring to `ChainImpl`.
@@ -110,7 +112,22 @@ impl Chain {
             params,
             insert: Mutex::with_rank((), lock_rank::L1),
             bind_spork_metadata,
+            #[cfg(feature = "test-hooks")]
+            test_hooks: crate::test_hooks::HookSlot::default(),
         })
+    }
+
+    /// Attaches dev-only call counters and fault injectors (feature `test-hooks`), replacing any
+    /// hooks attached before.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_hooks(&self, hooks: Arc<crate::test_hooks::ChainTestHooks>) {
+        self.test_hooks.set(Some(hooks));
+    }
+
+    /// Detaches the dev-only hooks attached by [`Self::set_test_hooks`].
+    #[cfg(feature = "test-hooks")]
+    pub fn clear_test_hooks(&self) {
+        self.test_hooks.set(None);
     }
 
     /// Returns the underlying [`AccountPool`].
@@ -222,6 +239,10 @@ impl Chain {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_momentum_store(identifier);
+        }
         self.momentum_pool.get_momentum_store(identifier)
     }
 
@@ -278,8 +299,19 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         transaction: MomentumTransaction,
     ) -> Result<(), ChainError> {
+        #[cfg(feature = "test-hooks")]
+        let (hooks, momentum) = (self.test_hooks.get(), transaction.momentum.identifier());
+        #[cfg(feature = "test-hooks")]
+        if let Some(ref hooks) = hooks {
+            hooks.before_commit(momentum)?;
+        }
         self.momentum_pool
-            .add_momentum_transaction(insert_guard, transaction)
+            .add_momentum_transaction(insert_guard, transaction)?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(ref hooks) = hooks {
+            hooks.after_commit(momentum)?;
+        }
+        Ok(())
     }
 
     pub fn capture_branch_above(
@@ -296,6 +328,10 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         identifier: HashHeight,
     ) -> Result<(), ChainError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_rollback_to();
+        }
         self.momentum_pool.rollback_to(insert_guard, identifier)
     }
 
@@ -315,6 +351,10 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         transaction: AccountBlockTransaction,
     ) -> Result<(), ChainError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_force_add(transaction.block.identifier());
+        }
         self.account_pool
             .force_add_account_block_transaction(insert_guard, transaction)
     }
@@ -330,6 +370,10 @@ impl Chain {
         address: Address,
         identifier: HashHeight,
     ) -> Option<PoolAccountStore> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_get_account_store(identifier);
+        }
         self.account_pool.get_account_store(address, identifier)
     }
 
@@ -359,6 +403,10 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         addresses: &[Address],
     ) -> UncommittedSnapshot {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_snapshot_uncommitted();
+        }
         self.account_pool
             .snapshot_uncommitted(insert_guard, addresses)
     }
@@ -368,6 +416,10 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         snapshot: Option<UncommittedSnapshot>,
     ) -> Result<(), ChainError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hooks) = self.test_hooks.get() {
+            hooks.on_restore_uncommitted();
+        }
         self.account_pool
             .restore_uncommitted(insert_guard, snapshot)
     }
@@ -412,6 +464,9 @@ impl Chain {
 
     /// Verifies that the coalesced `ChainCache` frontier is already rolled back to `identifier`
     /// (since [`Self::rollback_to`] rolls back `NomState` + `ChainCache` atomically).
+    ///
+    /// Refuses a target above the cache frontier or outside the `ROLLBACK_CACHE_SIZE` window
+    /// with Go's `chainCache.rollbackTo` errors, in Go's order, before the alignment check.
     pub fn rollback_cache_to(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -423,12 +478,13 @@ impl Chain {
         let Some(cs) = self.chain_cache.try_get_frontier_cache_store()? else {
             return Err(ChainError::cache_stopped());
         };
-        if cs.identifier() == identifier {
+        let frontier = cs.identifier();
+        check_cache_rollback_window(frontier, identifier)?;
+        if frontier == identifier {
             return Ok(());
         }
         Err(ChainError::Other(format!(
-            "coalesced chain cache frontier {:?} does not match rollback target {identifier:?}",
-            cs.identifier()
+            "coalesced chain cache frontier {frontier:?} does not match rollback target {identifier:?}"
         )))
     }
 

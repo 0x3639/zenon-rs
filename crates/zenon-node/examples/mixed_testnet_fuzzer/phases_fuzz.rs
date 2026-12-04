@@ -14,13 +14,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy_rlp::Encodable as _;
-use anyhow::{anyhow, bail, Result};
-use futures::future::BoxFuture;
+use crate::shim::{join_all, Result, StdRng};
 use k256::ecdsa::SigningKey as SecpSigningKey;
-use num_bigint::BigInt;
-use rand::rngs::StdRng;
-use rand::{Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -31,11 +26,14 @@ use zenon_abi::definition::{
     CREATE_PTLC_METHOD_NAME, DELEGATE_METHOD_NAME, FUSE_METHOD_NAME, ISSUE_METHOD_NAME,
     POINT_TYPE_ED25519, STAKE_METHOD_NAME,
 };
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::math::{WireInt, I512};
 use zenon_common::types::{
     Address, Hash, HashHeight, ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
     HTLC_CONTRACT, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
     SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT,
 };
+use zenon_node::BoxFuture;
 use zenon_nom::{
     encode_detailed_momentum, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
     MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
@@ -44,7 +42,7 @@ use zenon_nom::{
 use zenon_p2p::libp2p::{parse_bootstrap_peers, Libp2pServer, Libp2pServerConfig};
 use zenon_p2p::{Msg, MsgReadWriter, Peer, Protocol, Server as _};
 use zenon_protocol::{
-    GetBlockHashesData, StatusData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
+    encode_hash_list, GetBlockHashesData, StatusData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
     GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG,
     PROTOCOL_LENGTHS, PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
 };
@@ -147,7 +145,7 @@ pub async fn run_phase_4(
             BLOCK_TYPE_USER_SEND,
             b.address,
             znn(),
-            -coins(1),
+            coins(1).negate(),
             Vec::new(),
             Hash::ZERO,
             None,
@@ -215,7 +213,7 @@ pub async fn run_phase_4(
             BLOCK_TYPE_USER_RECEIVE,
             Address::ZERO,
             ZenonTokenStandard::ZERO,
-            BigInt::ZERO,
+            I512::ZERO,
             Vec::new(),
             seed_send.hash,
             None,
@@ -230,7 +228,7 @@ pub async fn run_phase_4(
             BLOCK_TYPE_USER_RECEIVE,
             Address::ZERO,
             ZenonTokenStandard::ZERO,
-            BigInt::ZERO,
+            I512::ZERO,
             Vec::new(),
             Hash::from_bytes_panic(&[0x99; 32]),
             None,
@@ -246,7 +244,7 @@ pub async fn run_phase_4(
                 BLOCK_TYPE_USER_RECEIVE,
                 Address::ZERO,
                 ZenonTokenStandard::ZERO,
-                BigInt::ZERO,
+                I512::ZERO,
                 Vec::new(),
                 send_for_b.hash,
                 None,
@@ -577,7 +575,7 @@ pub async fn run_phase_4(
     );
 
     // --- 4B. Deterministic ABI & Re-pack Mutation Fuzzer (PRs #185, #205, #255, #273, #336, #338, #339) ---
-    let seed_payloads: Vec<(Address, ZenonTokenStandard, BigInt, Vec<u8>)> = vec![
+    let seed_payloads: Vec<(Address, ZenonTokenStandard, I512, Vec<u8>)> = vec![
         (
             PLASMA_CONTRACT,
             qsr(),
@@ -610,7 +608,7 @@ pub async fn run_phase_4(
         (
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_PILLARS
                 .pack_method(DELEGATE_METHOD_NAME, &[AbiValue::from("go1-pillar")])
                 .unwrap(),
@@ -659,7 +657,7 @@ pub async fn run_phase_4(
         (
             SENTINEL_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_SENTINEL.pack_method("Register", &[]).unwrap(),
         ),
         (
@@ -671,7 +669,7 @@ pub async fn run_phase_4(
         (
             SPORK_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_SPORK
                 .pack_method("CreateSpork", &[AbiValue::from("x"), AbiValue::from("y")])
                 .unwrap(),
@@ -679,7 +677,7 @@ pub async fn run_phase_4(
         (
             SWAP_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_SWAP
                 .pack_method(
                     "RetrieveAssets",
@@ -690,13 +688,13 @@ pub async fn run_phase_4(
         (
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_BRIDGE.pack_method("Unhalt", &[]).unwrap(),
         ),
         (
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             ABI_LIQUIDITY
                 .pack_method("SetIsHalted", &[AbiValue::Bool(true)])
                 .unwrap(),
@@ -778,7 +776,7 @@ pub async fn run_phase_4(
                 BLOCK_TYPE_USER_SEND,
                 *target,
                 *tok,
-                amt.clone(),
+                *amt,
                 mutated.clone(),
                 Hash::ZERO,
                 None,
@@ -792,7 +790,7 @@ pub async fn run_phase_4(
                 format!("ABI FUZZ DIVERGENCE at round {round} (target={target})"),
                 format!(
                     "data_hex={} go={:?} vs rs={:?}",
-                    hex::encode(&mutated),
+                    encode_hex(&mutated),
                     res.go_res,
                     res.rs_res
                 ),
@@ -927,7 +925,7 @@ pub async fn run_phase_4(
                 }
             })
             .collect();
-        futures::future::join_all(futs).await;
+        join_all(futs).await;
     }
     let rss_after_kib = cluster.node_rss_kib(3).unwrap_or(0);
     let delta_mb = (rss_after_kib.saturating_sub(rss_before_kib)) as f64 / 1024.0;
@@ -1165,7 +1163,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
     let racer1_str = racer1.address.to_string();
     let racer2_str = racer2.address.to_string();
     let token_checks: Vec<(bool, bool, Vec<Value>)> =
-        futures::future::try_join_all(all_rpcs.iter().map(|rpc| {
+        crate::shim::try_join_all(all_rpcs.iter().map(|rpc| {
             let r1 = racer1_str.clone();
             let r2 = racer2_str.clone();
             let h1 = dup_tok_1.hash;
@@ -1196,7 +1194,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok::<_, anyhow::Error>((has_t1, has_t2, race_entries))
+                Ok::<_, crate::shim::Error>((has_t1, has_t2, race_entries))
             }
         }))
         .await?;
@@ -1279,7 +1277,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
                     block_type: BLOCK_TYPE_USER_SEND,
                     address: acct.address,
                     to_address: target_addr,
-                    amount: BigInt::from(1000 + k),
+                    amount: WireInt::from(1000 + k),
                     token_standard: znn(),
                     height,
                     previous_hash: prev_hash,
@@ -1300,7 +1298,7 @@ pub async fn run_phase_5(cluster: &mut MixedCluster, seed: u64) -> Result<()> {
                     break;
                 }
             }
-            Ok::<Vec<Hash>, anyhow::Error>(hashes)
+            Ok::<Vec<Hash>, crate::shim::Error>(hashes)
         }));
     }
     for t in burst_tasks {
@@ -1634,7 +1632,7 @@ async fn run_rogue_libp2p_session(
                         genesis_block: genesis_hash,
                     };
                     let mut status_buf = Vec::new();
-                    status.encode(&mut status_buf);
+                    status_buf.extend_from_slice(&status.rlp_encode());
                     if rw
                         .write_msg(Msg::from_bytes(STATUS_MSG, status_buf))
                         .await
@@ -1664,7 +1662,9 @@ async fn run_rogue_libp2p_session(
                             Ok(Ok(in_msg)) => match in_msg.code {
                                 GET_BLOCK_HASHES_MSG | GET_BLOCK_HASHES_FROM_NUMBER_MSG => {
                                     let mut bh_buf = Vec::new();
-                                    vec![bad_head, head_hash].encode(&mut bh_buf);
+                                    bh_buf.extend_from_slice(&encode_hash_list(&[
+                                        bad_head, head_hash,
+                                    ]));
                                     if rw
                                         .write_msg(Msg::from_bytes(BLOCK_HASHES_MSG, bh_buf))
                                         .await
@@ -1752,7 +1752,7 @@ async fn run_rogue_libp2p_session(
                     // 4. Attack 3 (PR #84/#129): Oversized GetBlocksMsg with 1,024 duplicate hashes!
                     let mut dup_hashes = Vec::new();
                     let list: Vec<Hash> = vec![head_hash; 1024];
-                    list.encode(&mut dup_hashes);
+                    dup_hashes.extend_from_slice(&encode_hash_list(&list));
                     if rw
                         .write_msg(Msg::from_bytes(GET_BLOCKS_MSG, dup_hashes))
                         .await
@@ -1767,7 +1767,7 @@ async fn run_rogue_libp2p_session(
                     let side_hashes: Vec<Hash> =
                         side_chain.iter().map(|d| d.momentum.hash).collect();
                     let mut sh_buf = Vec::new();
-                    side_hashes.encode(&mut sh_buf);
+                    sh_buf.extend_from_slice(&encode_hash_list(&side_hashes));
                     if rw
                         .write_msg(Msg::from_bytes(NEW_BLOCK_HASHES_MSG, sh_buf))
                         .await
@@ -1804,11 +1804,13 @@ async fn run_rogue_libp2p_session(
                     sleep(Duration::from_millis(500)).await;
                     if served_bad_block && !dropped_c.load(std::sync::atomic::Ordering::SeqCst) {
                         let mut probe_req = Vec::new();
-                        GetBlockHashesData {
-                            hash: head_hash,
-                            amount: 1,
-                        }
-                        .encode(&mut probe_req);
+                        probe_req.extend_from_slice(
+                            &GetBlockHashesData {
+                                hash: head_hash,
+                                amount: 1,
+                            }
+                            .rlp_encode(),
+                        );
                         if rw
                             .write_msg(Msg::from_bytes(GET_BLOCK_HASHES_MSG, probe_req))
                             .await
@@ -1847,7 +1849,16 @@ async fn run_rogue_libp2p_session(
         ),
     };
 
-    let rogue_sk = SecpSigningKey::random(&mut rand::rngs::OsRng);
+    let rogue_sk = {
+        let mut seed = [0u8; 32];
+        loop {
+            zenon_common::crypto::fill_random_bytes(&mut seed)
+                .map_err(|e| anyhow!("rogue key entropy: {e}"))?;
+            if let Ok(sk) = SecpSigningKey::from_slice(&seed) {
+                break sk;
+            }
+        }
+    };
     let bootstrap = parse_bootstrap_peers(&[target_multiaddr.to_owned()])
         .map_err(|e| anyhow!("parse rogue target multiaddr: {e}"))?;
     let cfg = Libp2pServerConfig {

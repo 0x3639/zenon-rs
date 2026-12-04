@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use crate::shim::{Context, Result};
 use k256::ecdsa::SigningKey as SecpSigningKey;
-use num_bigint::BigInt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::sleep;
 use zenon_common::crypto::encode_base64_std;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::math::I512;
 use zenon_common::types::{
     Address, Hash, ACCELERATOR_CONTRACT, ACCELERATOR_SPORK, BRIDGE_AND_LIQUIDITY_SPORK,
     DYNAMIC_PLASMA_SPORK, EMBEDDED_REFUND_SPORK, EPOCH_REWARD_TERMS_SPORK, HTLC_SPORK,
@@ -25,7 +26,7 @@ use zenon_p2p::libp2p::peer_id_from_ecdsa;
 use zenon_vm::embedded::implementation::group_a::swap::pub_key_to_key_id_hash;
 use zenon_wallet::KeyStore;
 
-use crate::rpc_client::{coins, RpcClient, RpcMomentum, TestAccount, ONE_COIN};
+use crate::rpc_client::{add_amounts, coins, RpcClient, RpcMomentum, TestAccount, ONE_COIN};
 
 /// Devnet-only mnemonic (never used on mainnet).
 pub const TESTNET_MNEMONIC: &str = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million";
@@ -61,8 +62,8 @@ pub struct SwapKeyEntry {
     pub secp_priv: [u8; 32],
     pub pub_key_b64: String,
     pub key_id_hash: Hash,
-    pub znn: BigInt,
-    pub qsr: BigInt,
+    pub znn: I512,
+    pub qsr: I512,
 }
 
 #[allow(dead_code)]
@@ -272,7 +273,7 @@ fn enode_pubkey_hex(sk: &SecpSigningKey) -> String {
     let encoded = sk.verifying_key().to_encoded_point(false);
     let bytes = encoded.as_bytes();
     assert_eq!(bytes.len(), 65);
-    hex::encode(&bytes[1..65])
+    encode_hex(&bytes[1..65])
 }
 
 /// Writes an encrypted Zenon keystore JSON file whose index-0 key is derived from `mnemonic_for_node`.
@@ -354,20 +355,18 @@ impl MixedCluster {
         // and owner/funder/spork/user accounts from master_ks.
         let mut nodes = Vec::with_capacity(6);
         let mut genesis_pillars = Vec::with_capacity(6);
-        let mut genesis_balances: BTreeMap<Address, (BigInt, BigInt)> = BTreeMap::new();
+        let mut genesis_balances: BTreeMap<Address, (I512, I512)> = BTreeMap::new();
         let mut genesis_fusions: Vec<Value> = Vec::new();
         let mut genesis_fusion_ids: Vec<(Address, Hash)> = Vec::new();
 
         // Add helper to accumulate balances cleanly.
-        let add_bal = |map: &mut BTreeMap<Address, (BigInt, BigInt)>,
+        let add_bal = |map: &mut BTreeMap<Address, (I512, I512)>,
                        addr: Address,
-                       znn_amt: BigInt,
-                       qsr_amt: BigInt| {
-            let entry = map
-                .entry(addr)
-                .or_insert_with(|| (BigInt::ZERO, BigInt::ZERO));
-            entry.0 += znn_amt;
-            entry.1 += qsr_amt;
+                       znn_amt: I512,
+                       qsr_amt: I512| {
+            let entry = map.entry(addr).or_insert_with(|| (I512::ZERO, I512::ZERO));
+            entry.0 = add_amounts(entry.0, znn_amt);
+            entry.1 = add_amounts(entry.1, qsr_amt);
         };
 
         // Pre-fund Accelerator contract for proposal payouts.
@@ -378,7 +377,7 @@ impl MixedCluster {
             coins(10_000_000),
         );
 
-        let mut total_fused_qsr = BigInt::ZERO;
+        let mut total_fused_qsr = I512::ZERO;
         let mut add_genesis_fusion =
             |owner: Address, beneficiary: Address, qsr_coins: u64, tag: &str| {
                 use sha3::{Digest, Sha3_256};
@@ -387,7 +386,7 @@ impl MixedCluster {
                 h.update(b"genesis-fusion:");
                 h.update(tag.as_bytes());
                 let id = Hash::from_bytes_panic(&h.finalize());
-                total_fused_qsr += &amt;
+                total_fused_qsr = add_amounts(total_fused_qsr, amt);
                 genesis_fusion_ids.push((owner, id));
                 genesis_fusions.push(json!({
                     "owner": owner.to_string(),
@@ -450,7 +449,7 @@ impl MixedCluster {
 
             // Deterministic secp256k1 network key for BOTH legacy devp2p enode AND libp2p PeerID.
             let net_sk = deterministic_secp_key(&short, i as u8);
-            let net_priv_hex = hex::encode(net_sk.to_bytes());
+            let net_priv_hex = encode_hex(&net_sk.to_bytes());
             if !reuse_existing {
                 fs::write(data_dir.join("network-private-key"), &net_priv_hex)?;
             }
@@ -516,7 +515,7 @@ impl MixedCluster {
             &mut genesis_balances,
             PILLAR_CONTRACT,
             coins(6 * 15_000),
-            BigInt::ZERO,
+            I512::ZERO,
         );
 
         // Dedicated SporkAddress (index 20) + Funder (index 21) + 20 User/Fuzzer accounts (indices 30..50).
@@ -584,7 +583,7 @@ impl MixedCluster {
         add_bal(
             &mut genesis_balances,
             PLASMA_CONTRACT,
-            BigInt::ZERO,
+            I512::ZERO,
             total_fused_qsr,
         );
 
@@ -605,8 +604,8 @@ impl MixedCluster {
                 secp_priv: priv_arr,
                 pub_key_b64,
                 key_id_hash,
-                znn: znn_amt.clone(),
-                qsr: qsr_amt.clone(),
+                znn: znn_amt,
+                qsr: qsr_amt,
             });
             swap_json_entries.push(json!({
                 "keyIdHash": key_id_hash.to_string(),
@@ -616,20 +615,20 @@ impl MixedCluster {
         }
 
         // Compute exact ZNN and QSR totalSupply = sum of all GenesisBlocks balances.
-        let mut total_znn = BigInt::ZERO;
-        let mut total_qsr = BigInt::ZERO;
+        let mut total_znn = I512::ZERO;
+        let mut total_qsr = I512::ZERO;
         let mut genesis_blocks_json = Vec::new();
         for (addr, (z, q)) in &genesis_balances {
             let mut bl = serde_json::Map::new();
-            if *z > BigInt::ZERO {
-                total_znn += z;
+            if *z > I512::ZERO {
+                total_znn = add_amounts(total_znn, *z);
                 bl.insert(
                     ZNN_TOKEN_STANDARD.to_string(),
                     json!(z.to_string().parse::<u64>().unwrap()),
                 );
             }
-            if *q > BigInt::ZERO {
-                total_qsr += q;
+            if *q > I512::ZERO {
+                total_qsr = add_amounts(total_qsr, *q);
                 bl.insert(
                     QSR_TOKEN_STANDARD.to_string(),
                     json!(q.to_string().parse::<u64>().unwrap()),

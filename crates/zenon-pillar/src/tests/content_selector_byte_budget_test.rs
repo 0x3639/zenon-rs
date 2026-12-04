@@ -1,6 +1,5 @@
 //! Port of Go `pillar/content_selector_byte_budget_test.go`.
 
-use alloy_rlp::Encodable;
 use zenon_abi::definition::PlasmaVariables;
 use zenon_common::types::{Address, Hash, PILLAR_CONTRACT, STAKE_CONTRACT};
 use zenon_nom::{
@@ -736,7 +735,7 @@ fn test_content_byte_budget_list_prefix_allowance_crossing() {
     }
 
     // Verify the Content list payload crosses the 65,536-byte boundary.
-    let content_payload: usize = blocks.iter().map(|b| b.header().length()).sum();
+    let content_payload: usize = blocks.iter().map(|b| b.header().rlp_encoded_len()).sum();
     assert!(
         content_payload > 65536,
         "test setup: Content payload {content_payload} does not cross 65,536"

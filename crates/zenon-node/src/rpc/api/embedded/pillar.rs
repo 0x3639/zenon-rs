@@ -3,22 +3,23 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::abi::GoString;
-use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
+use zenon_abi::constants::{
+    ERR_DATA_NON_EXISTENT, PILLAR_QSR_STAKE_BASE_AMOUNT, PILLAR_QSR_STAKE_INCREASE_AMOUNT,
+};
 use zenon_abi::definition::{
     get_delegation_info, get_last_epoch_update, get_pillar_epoch_history_list, get_pillar_info,
     get_pillars_list, DefinitionError, PillarEpochHistory, RewardDeposit, ANY_PILLAR_TYPE,
+    NORMAL_PILLAR_TYPE,
 };
-use zenon_chain::store::Account;
+use zenon_common::math::{WireInt, I512};
+
 use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
+use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
-use zenon_vm::embedded::implementation::group_b::pillars::{
-    get_qsr_cost_for_next_pillar, pillar_get_revoke_status,
-};
+use zenon_vm::embedded::implementation::group_b::pillars::pillar_get_revoke_status;
 
 use crate::rpc::api::embedded::consensus_cache::{new_consensus_cache, ConsensusCache};
 use crate::rpc::api::embedded::shared::{
@@ -26,7 +27,7 @@ use crate::rpc::api::embedded::shared::{
     RewardHistoryList,
 };
 use crate::rpc::api::errors::err_page_size_param_too_big;
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -55,7 +56,7 @@ pub struct PillarInfo {
     pub give_momentum_reward_percentage: u8,
     pub give_delegate_reward_percentage: u8,
     pub current_stats: PillarStats,
-    pub weight: BigInt,
+    pub weight: WireInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ impl<'de> Deserialize<'de> for PillarInfo {
             give_momentum_reward_percentage: aux.give_momentum_reward_percentage,
             give_delegate_reward_percentage: aux.give_delegate_reward_percentage,
             current_stats: aux.current_stats,
-            weight: string_to_big_int(&aux.weight),
+            weight: string_to_wire_int(&aux.weight),
         })
     }
 }
@@ -145,7 +146,7 @@ pub struct PillarInfoList {
 pub struct GetDelegatedPillarResponse {
     pub name: String,
     pub node_status: u8,
-    pub balance: BigInt,
+    pub balance: WireInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -175,7 +176,7 @@ impl<'de> Deserialize<'de> for GetDelegatedPillarResponse {
         Ok(Self {
             name: aux.name,
             node_status: aux.node_status,
-            balance: string_to_big_int(&aux.balance),
+            balance: string_to_wire_int(&aux.balance),
         })
     }
 }
@@ -189,8 +190,9 @@ pub struct PillarEpochHistoryList {
 /// Implements the `"embedded.pillar"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct PillarApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
+    source: Arc<dyn FrontierSource>,
     consensus_cache: Arc<dyn ConsensusCache>,
 }
 
@@ -199,37 +201,41 @@ impl PillarApi {
         Self {
             chain: z.chain(),
             params: z.params(),
+            source: ChainFrontier::new(z.chain(), z.params()),
             consensus_cache: new_consensus_cache(z, testing),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn from_chain(chain: Arc<dyn Chain>, params: Arc<ProtocolParams>) -> Self {
+    pub(super) fn from_source(
+        chain: Arc<Chain>,
+        params: Arc<ProtocolParams>,
+        source: Arc<dyn FrontierSource>,
+    ) -> Self {
         struct EmptyCache;
         impl ConsensusCache for EmptyCache {
             fn get(
                 &self,
-            ) -> (
-                Option<std::collections::HashMap<String, BigInt>>,
-                Option<zenon_consensus::EpochStats>,
-            ) {
-                (None, None)
+            ) -> Option<Arc<crate::rpc::api::embedded::consensus_cache::ConsensusCacheSnapshot>>
+            {
+                None
             }
         }
         Self {
             chain,
             params,
+            source,
             consensus_cache: Arc::new(EmptyCache),
         }
     }
 
     pub fn get_deposited_qsr(&self, address: Address) -> Result<String, RpcCallError> {
-        let amt = get_deposited_qsr(&self.chain, &self.params, PILLAR_CONTRACT, address)?;
+        let amt = get_deposited_qsr(&*self.source, PILLAR_CONTRACT, address)?;
         Ok(amt.to_string())
     }
 
     pub fn get_uncollected_reward(&self, address: Address) -> Result<RewardDeposit, RpcCallError> {
-        get_uncollected_reward(&self.chain, &self.params, PILLAR_CONTRACT, address)
+        get_uncollected_reward(&*self.source, PILLAR_CONTRACT, address)
     }
 
     pub fn get_frontier_reward_by_page(
@@ -242,8 +248,7 @@ impl PillarApi {
             return Err(err_page_size_param_too_big().into());
         }
         get_frontier_reward_by_page(
-            &self.chain,
-            &self.params,
+            &*self.source,
             PILLAR_CONTRACT,
             address,
             page_index,
@@ -252,8 +257,14 @@ impl PillarApi {
     }
 
     pub fn get_qsr_registration_cost(&self) -> Result<String, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
-        let cost = get_qsr_cost_for_next_pillar(&ctx).map_err(RpcCallError::from_display)?;
+        let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
+        // `implementation.GetQsrCostForNextPillar`: base + increase * active normal pillars.
+        let pillars = get_pillars_list(&*ctx.storage(), true, NORMAL_PILLAR_TYPE)
+            .map_err(RpcCallError::from_display)?;
+        let cost = PILLAR_QSR_STAKE_INCREASE_AMOUNT
+            .checked_mul_u64(pillars.len() as u64)
+            .and_then(|increase| PILLAR_QSR_STAKE_BASE_AMOUNT.checked_add(increase))
+            .ok_or_else(|| RpcCallError::default_code("pillar qsr cost overflow"))?;
         Ok(cost.to_string())
     }
 
@@ -262,7 +273,7 @@ impl PillarApi {
             return Err(err_page_size_param_too_big().into());
         }
 
-        let (m, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
+        let (m, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let candidate_list = get_pillars_list(&*ctx.storage(), true, ANY_PILLAR_TYPE)
             .map_err(RpcCallError::from_display)?;
 
@@ -284,18 +295,21 @@ impl PillarApi {
                     can_be_revoked,
                     revoke_cooldown,
                     current_stats: PillarStats::default(),
-                    weight: BigInt::ZERO,
+                    weight: WireInt::ZERO,
                 }
             })
             .collect();
 
-        let (weights, stats) = self.consensus_cache.get();
-        if let Some(weights) = weights {
+        let snapshot = self.consensus_cache.get();
+        if let Some(ref snap) = snapshot {
             for pillar in &mut target_list {
-                pillar.weight = weights.get(&pillar.name).cloned().unwrap_or(BigInt::ZERO);
+                pillar.weight = snap
+                    .weights
+                    .get(&pillar.name)
+                    .map_or(WireInt::ZERO, ToWire::to_wire);
             }
         }
-        if let Some(stats) = stats {
+        if let Some(stats) = snapshot.as_ref().and_then(|s| s.current_stats.as_ref()) {
             for pillar in &mut target_list {
                 if let Some(ps) = stats.pillars.get(&pillar.name) {
                     pillar.current_stats.produced_momentums = ps.block_num;
@@ -336,7 +350,7 @@ impl PillarApi {
     }
 
     pub fn check_name_availability(&self, name: &str) -> Result<bool, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let pillars = get_pillars_list(&*ctx.storage(), false, ANY_PILLAR_TYPE)
             .map_err(RpcCallError::from_display)?;
         Ok(!pillars.iter().any(|p| p.name == name))
@@ -346,7 +360,7 @@ impl PillarApi {
         &self,
         addr: Address,
     ) -> Result<Option<GetDelegatedPillarResponse>, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let delegation_info = match get_delegation_info(&*ctx.storage(), addr) {
             Ok(info) => info,
             Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => return Ok(None),
@@ -358,7 +372,7 @@ impl PillarApi {
             .get_frontier_momentum_store()
             .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
         let balance = store
-            .get_account_store(addr)
+            .account_store(addr)
             .get_balance(ZNN_TOKEN_STANDARD)
             .map_err(RpcCallError::from_display)?;
 
@@ -377,7 +391,7 @@ impl PillarApi {
         Ok(Some(GetDelegatedPillarResponse {
             name: delegation_info.name.to_string_lossy().into_owned(),
             node_status: status,
-            balance,
+            balance: balance.to_wire(),
         }))
     }
 
@@ -392,7 +406,7 @@ impl PillarApi {
         }
         check_pillar_name(pillar_name)?;
 
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let last_epoch =
             get_last_epoch_update(&*ctx.storage()).map_err(RpcCallError::from_display)?;
 
@@ -418,7 +432,7 @@ impl PillarApi {
                     give_block_reward_percentage: 0,
                     produced_block_num: 0,
                     expected_block_num: 0,
-                    weight: BigInt::ZERO,
+                    weight: I512::ZERO,
                 });
             }
             epoch -= 1;
@@ -440,7 +454,7 @@ impl PillarApi {
             return Err(err_page_size_param_too_big().into());
         }
 
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch)
             .map_err(RpcCallError::from_display)?;
         let count = pillars.len() as i64;
@@ -455,21 +469,21 @@ impl PillarApi {
 impl RpcService for PillarApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getDepositedQsr", move |_ctx, args| {
+        builder.method_inline("getDepositedQsr", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_deposited_qsr(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getUncollectedReward", move |_ctx, args| {
+        builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getFrontierRewardByPage", move |_ctx, args| {
+        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -480,13 +494,13 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getQsrRegistrationCost", move |_ctx, args| {
+        builder.method_inline("getQsrRegistrationCost", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_qsr_registration_cost()?)?)
         });
 
         let api = self.clone();
-        builder.method("getAll", move |_ctx, args| {
+        builder.method_inline("getAll", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -494,35 +508,35 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getByOwner", move |_ctx, args| {
+        builder.method_inline("getByOwner", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_by_owner(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getByName", move |_ctx, args| {
+        builder.method_inline("getByName", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let name: String = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_by_name(&name)?)?)
         });
 
         let api = self.clone();
-        builder.method("checkNameAvailability", move |_ctx, args| {
+        builder.method_inline("checkNameAvailability", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let name: String = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.check_name_availability(&name)?)?)
         });
 
         let api = self.clone();
-        builder.method("getDelegatedPillar", move |_ctx, args| {
+        builder.method_inline("getDelegatedPillar", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_delegated_pillar(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getPillarEpochHistory", move |_ctx, args| {
+        builder.method_inline("getPillarEpochHistory", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let name: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -533,7 +547,7 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getPillarsHistoryByEpoch", move |_ctx, args| {
+        builder.method_inline("getPillarsHistoryByEpoch", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let epoch: u64 = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;

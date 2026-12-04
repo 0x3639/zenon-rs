@@ -7,13 +7,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
-use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{
@@ -51,7 +50,8 @@ pub struct SubscriptionId(pub String);
 impl SubscriptionId {
     pub fn new_random() -> Self {
         let mut bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        zenon_common::crypto::fill_random_bytes(&mut bytes)
+            .expect("OS CSPRNG unavailable for subscription ID");
         encode_id(&bytes)
     }
 
@@ -80,7 +80,7 @@ impl From<&str> for SubscriptionId {
 
 /// Encodes raw bytes into an RPC quantity ID (`"0x"` with leading zeros stripped; all-zero -> `"0x0"`).
 pub fn encode_id(bytes: &[u8]) -> SubscriptionId {
-    let encoded = hex::encode(bytes);
+    let encoded = zenon_common::encoding::hex::encode_hex(bytes);
     let trimmed = encoded.trim_start_matches('0');
     if trimmed.is_empty() {
         SubscriptionId("0x0".to_owned())
@@ -431,10 +431,9 @@ impl ClientSubEntry {
 }
 
 /// Callback invoked by `ClientSubscription` when it needs to send `<ns>.unsubscribe`.
-pub type UnsubscribeFn =
-    Arc<dyn Fn(String, String) -> BoxFuture<'static, Result<bool, RpcCallError>> + Send + Sync>;
-
-use futures::future::BoxFuture;
+pub type UnsubscribeFn = Arc<
+    dyn Fn(String, String) -> crate::BoxFuture<'static, Result<bool, RpcCallError>> + Send + Sync,
+>;
 
 /// Pre-allocated channels for a `ClientSubscription` so `Handler::handle_response` can
 /// register the subscription synchronously before any subsequent notification frames are read.

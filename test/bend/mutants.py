@@ -649,6 +649,42 @@ MUTANTS = {
          "def Budget.lookup_cost(+is_miss: Bool) -> Nat:\n  match is_miss:\n    case True{}:\n      8n\n    case False{}:\n      1n",
          "def Budget.lookup_cost(+is_miss: Bool) -> Nat:\n  match is_miss:\n    case True{}:\n      1n\n    case False{}:\n      1n"),
     ],
+    "selector_rpc": [
+        # S1: ContentSelector cross-address ordering (1)
+        ("selector-tiebreak-smaller-hash", "Sel.compare breaks an exact price tie by the smaller hash, the AccountPool polarity, instead of bytes.Compare larger-hash-first", "selector_rpc.bend",
+         "    case EQ{}:\n      Nat.cmp(ha, hb)",
+         "    case EQ{}:\n      Nat.cmp(hb, ha)"),
+        # S2: skippedAddresses contiguity & atomic contract batches (3)
+        ("selector-user-skip-forgets-poison", "Sel.user skips a user block without adding its address to skippedAddresses, so a later descendant commits over a gap", "selector_rpc.bend",
+         "    case False{}:\n      St{out, batch, Con{Blk.addr(b), skipped}}",
+         "    case False{}:\n      St{out, batch, skipped}"),
+        ("selector-commits-dangling-contract-send", "Sel.contract flushes the batch on a ContractSend, committing embedded sends without their ContractReceive", "selector_rpc.bend",
+         "    case True{}:\n      St{out, Blks.app(batch, Con{b, Nil{}}), skipped}",
+         "    case True{}:\n      Sel.flush(Contract.admit(cfg, out, Blks.app(batch, Con{b, Nil{}})), out, batch, b, skipped)"),
+        ("selector-contract-partial-commit", "Sel.flush commits the pending ContractSend prefix of a dropped contract batch instead of dropping the whole batch", "selector_rpc.bend",
+         "    case False{}:\n      St{out, Nil{}, Addrs.mark(Blks.app(batch, Con{b, Nil{}}), skipped)}",
+         "    case False{}:\n      St{Blks.app(out, batch), Nil{}, Addrs.mark(Blks.app(batch, Con{b, Nil{}}), skipped)}"),
+        # S3: the consensus budgets (4)
+        ("selector-drops-wire-cap", "User.admit omits the exact RLP sizeEstimate + wireSize + entrySize > MaxDetailedMomentumWireSize check", "selector_rpc.bend",
+         "        Nat.is_gt(Nat.add(Wire.fold(out, start), Nat.add(w, e)), mw),",
+         "        False{},"),
+        ("selector-drops-proto-cap", "User.admit omits the protoSizeEstimate + protoSize > MaxMomentumContentBytes check", "selector_rpc.bend",
+         "        Nat.is_gt(Nat.add(Proto.fold(out, 0n), p), mp)\n      )",
+         "        False{}\n      )"),
+        ("selector-drops-contract-count-cap", "Contract.admit omits the len(contractBatch) + contractBlockCount > MaxContractBlocksInMomentum check", "selector_rpc.bend",
+         "        Nat.is_gt(Nat.add(Blks.len(nb), CCount.fold(out, 0n)), mc),",
+         "        False{},"),
+        ("selector-drops-base-plasma-cap", "User.admit omits the basePlasma + block.BasePlasma > MaxBasePlasmaInMomentum check", "selector_rpc.bend",
+         "        Nat.is_gt(Nat.add(Plasma.fold(out, 0n), bp), mpl),",
+         "        False{},"),
+        # S4: JSON-RPC batch caps (2)
+        ("rpc-response-cap-uses-ge", "Rpc.exec trips the 25 MB response budget at bytes >= max instead of handler.go:200 strict bytes > max", "selector_rpc.bend",
+         "      Rpc.exec.step(Nat.is_gt(nb, max), it, t, Rpc.exec(t, nb, max))",
+         "      Rpc.exec.step(Nat.is_ge(nb, max), it, t, Rpc.exec(t, nb, max))"),
+        ("rpc-omits-batch-item-cap", "Rpc.serve executes a batch of more than maxBatchRequests (1000) elements instead of rejecting it whole with -32600", "selector_rpc.bend",
+         "    case False{}:\n      RpcRejectTooLarge{}",
+         "    case False{}:\n      Rpc.batch(xs, max)"),
+    ],
 }
 
 

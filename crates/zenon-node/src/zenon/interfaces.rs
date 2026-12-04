@@ -1,55 +1,68 @@
 //! Core Zenon orchestrator interface (`zenon/interfaces.go`).
 
 use std::any::Any;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
-use zenon_chain::cache::storage::CacheStorageError;
 use zenon_chain::{Chain, ChainError};
-use zenon_common::db::DbError;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::define_error;
 use zenon_common::params::ProtocolParams;
+use zenon_common::sync::RwLock;
+use zenon_common::task::TaskGroup;
 use zenon_consensus::{Consensus, ConsensusError};
 use zenon_p2p::Server as P2pServer;
 use zenon_pillar::{Manager as PillarManager, PillarError};
 use zenon_protocol::{Broadcaster, ProtocolManager};
+use zenon_store::StoreError;
 use zenon_vm::verifier::Verifier;
 use zenon_vm::Supervisor;
 use zenon_wallet::Manager as WalletManager;
 
 use crate::zenon::config::ZenonConfig;
 
-/// Boxed `Send` future returned by asynchronous [`Zenon`] and [`SubscribeHook`] lifecycle methods.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use crate::BoxFuture;
 
-/// Errors returned by [`Zenon`] construction, initialization, start, or shutdown.
-#[derive(Debug, thiserror::Error)]
-pub enum ZenonError {
-    #[error("open chain database: {0}")]
-    OpenChainDb(#[source] DbError),
-    #[error("open cache database: {0}")]
-    OpenCacheDb(#[source] CacheStorageError),
-    #[error("open consensus database: {0}")]
-    OpenConsensusDb(#[source] DbError),
-    #[error(transparent)]
-    Chain(#[from] ChainError),
-    #[error(transparent)]
-    Consensus(#[from] ConsensusError),
-    #[error(transparent)]
-    Pillar(#[from] PillarError),
-    #[error(transparent)]
-    Db(#[from] DbError),
-    #[error("subscribe server error: {0}")]
-    Subscribe(String),
-    /// The data directory holds a go-zenon LevelDB database that the `fjall`-backed
-    /// `zenon-rs` storage cannot read (see [`crate::zenon::legacy_db`]).
-    #[error("{0}")]
-    LegacyLevelDbDataDir(String),
-    #[error("{0}")]
-    Other(String),
-    #[error("multiple errors: {}", .0.join("; "))]
-    Multiple(Vec<String>),
+define_error! {
+    /// Errors returned by [`Zenon`] construction, initialization, start, or shutdown.
+    #[derive(Debug)]
+    pub enum ZenonError {
+        /// The unified `zenon-store` (`<DataDir>/nom`) could not be opened.
+        OpenStore(err: StoreError) => "open chain database: {err}",
+        #[from]
+        Chain(err: ChainError) => "{err}",
+        #[from]
+        Consensus(err: ConsensusError) => "{err}",
+        #[from]
+        Pillar(err: PillarError) => "{err}",
+        Subscribe(msg: String) => "subscribe server error: {msg}",
+        /// The data directory holds a go-zenon LevelDB or a zenon-rs v1 `fjall` database that
+        /// the v2 `zenon-store` cannot read (see [`crate::zenon::legacy_db`]).
+        LegacyDataDir(msg: String) => "{msg}",
+        Other(msg: String) => "{msg}",
+        Multiple(errs: ErrorList) => "multiple errors: {errs}",
+    }
+}
+
+/// Several error messages rendered as `"a; b"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorList(pub Vec<String>);
+
+impl std::fmt::Display for ErrorList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("; "))
+    }
+}
+
+impl ZenonError {
+    /// Joins several shutdown errors (`None` when empty).
+    #[must_use]
+    pub fn join(mut errs: Vec<String>) -> Option<Self> {
+        match errs.len() {
+            0 => None,
+            1 => Some(Self::Other(errs.remove(0))),
+            _ => Some(Self::Multiple(ErrorList(errs))),
+        }
+    }
 }
 
 /// Per-instance lifecycle and downcast hook for the RPC subscription server
@@ -68,15 +81,22 @@ pub trait SubscribeHook: Send + Sync {
 
 /// Core Zenon node orchestrator (`zenon.Zenon`).
 ///
-/// Owns the chain, consensus, verifier, protocol manager, pillar producer, broadcaster,
-/// VM supervisor, and per-instance `ProtocolParams` + `SubscribeHook`, running their shared
-/// `init` / `start` / `stop` lifecycle in strict dependency order (`PORTING.md` §5.2).
+/// Owns the chain, consensus, verifier, protocol manager, pillar producer, broadcaster, the
+/// single shared VM [`Supervisor`], and per-instance `ProtocolParams` + `SubscribeHook`,
+/// running their shared `init` / `start` / `stop` lifecycle in strict dependency order
+/// (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1).
 pub trait Zenon: Send + Sync {
     fn init(&self) -> Result<(), ZenonError>;
     fn start(&self) -> Result<(), ZenonError>;
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>>;
 
-    fn chain(&self) -> Arc<dyn Chain>;
+    /// Stops only the block producer (the first shutdown step, before the RPC drain);
+    /// [`Zenon::stop`] skips an already stopped producer.
+    fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn chain(&self) -> Arc<Chain>;
     fn consensus(&self) -> Arc<dyn Consensus>;
     fn verifier(&self) -> Option<Arc<dyn Verifier>>;
     fn protocol(&self) -> Option<Arc<ProtocolManager>>;
@@ -89,6 +109,8 @@ pub trait Zenon: Send + Sync {
 
     fn config(&self) -> Option<&ZenonConfig>;
     fn broadcaster(&self) -> Arc<dyn Broadcaster>;
+    /// The node's single shared VM supervisor (also used by the chain bridge, the pillar
+    /// producer and `ledger.publishRawTransaction`).
     fn supervisor(&self) -> Arc<Supervisor>;
     fn params(&self) -> Arc<ProtocolParams>;
 
@@ -101,6 +123,22 @@ pub trait Zenon: Send + Sync {
     }
 
     fn subscribe_server(&self) -> Option<Arc<dyn SubscribeHook>> {
+        None
+    }
+
+    /// Group tracking the node's background RPC work (e.g. consensus-cache refreshes), joined
+    /// by [`Zenon::stop`] before storage closes.
+    fn background_tasks(&self) -> Option<Arc<TaskGroup>> {
+        None
+    }
+
+    /// The fatal canonical-state failure recorded under `NodeFatalPolicy::ReturnError`, if any.
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Token cancelled when a fatal failure halts the node (`NodeFatalPolicy::ReturnError`).
+    fn halted(&self) -> Option<CancellationToken> {
         None
     }
 }

@@ -1,0 +1,541 @@
+[
+  {
+    "name": "chain_rollback_past_window_precheck",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            check_cache_rollback_window(frontier, identifier)?;\n            for below in identifier.height..frontier_height {",
+    "replace": "            let _ = check_cache_rollback_window(frontier, identifier);\n            for below in identifier.height..frontier_height {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::rollback_past_cache_window_fails_before_popping"
+  },
+  {
+    "name": "chain_rollback_window_boundary_strict_gt",
+    "file": "crates/zenon-chain/src/chain_cache.rs",
+    "find": "    if frontier.height - identifier.height > get_rollback_cache_size() as u64 {",
+    "replace": "    if frontier.height - identifier.height >= get_rollback_cache_size() as u64 {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::rollback_past_cache_window_fails_before_popping"
+  },
+  {
+    "name": "chain_rollback_cache_inverse_precheck",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "                if rollback.is_none() {\n                    return Err(ChainError::Other(format!(\n                        \"can't rollback momentums to {identifier:?}. Height {height} is outside the chain cache rollback window\"",
+    "replace": "                if false && rollback.is_none() {\n                    return Err(ChainError::Other(format!(\n                        \"can't rollback momentums to {identifier:?}. Height {height} is outside the chain cache rollback window\"",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::rollback_into_pruned_cache_inverses_fails_before_popping"
+  },
+  {
+    "name": "chain_rollback_cache_to_frontier_alignment",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        check_cache_rollback_window(frontier, identifier)?;\n        if frontier == identifier {\n            return Ok(());\n        }",
+    "replace": "        check_cache_rollback_window(frontier, identifier)?;\n        if frontier != identifier {\n            return Ok(());\n        }",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::chain_end_to_end_insert_cache_capture_and_rollback"
+  },
+  {
+    "name": "pillar_selector_tiebreak_larger_hash_polarity",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "            Err(DpError::BlockPriceSame) => a.hash.as_bytes()[..].cmp(&b.hash.as_bytes()[..]),",
+    "replace": "            Err(DpError::BlockPriceSame) => b.hash.as_bytes()[..].cmp(&a.hash.as_bytes()[..]),",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s1_sort_merge_and_tiebreak_polarity"
+  },
+  {
+    "name": "pillar_selector_plasma_skip_poisons_address",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                    > self.plasma.config().max_base_plasma_in_momentum\n                {\n                    skipped_addresses.insert(block.address);\n                    continue;",
+    "replace": "                    > self.plasma.config().max_base_plasma_in_momentum\n                {\n                    continue;",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s2_plasma_price_and_skipped_address_contiguity"
+  },
+  {
+    "name": "pillar_selector_price_skip_poisons_address",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if !self.plasma.valid_price(block) {\n                    skipped_addresses.insert(block.address);\n                    continue;",
+    "replace": "                if !self.plasma.valid_price(block) {\n                    continue;",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s2_plasma_price_and_skipped_address_contiguity"
+  },
+  {
+    "name": "pillar_selector_wire_skip_poisons_address",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                        \"content selector: skipping block over byte budget\"\n                    );\n                    skipped_addresses.insert(block.address);",
+    "replace": "                        \"content selector: skipping block over byte budget\"\n                    );",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s4_wire_and_protobuf_budgets"
+  },
+  {
+    "name": "pillar_selector_user_wire_cap_strict_gt",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if size_estimate.saturating_add(block_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {",
+    "replace": "                if size_estimate.saturating_add(block_size) >= MAX_DETAILED_MOMENTUM_WIRE_SIZE {",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s4_wire_and_protobuf_budgets"
+  },
+  {
+    "name": "pillar_selector_proto_skip_poisons_address",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                        \"content selector: skipping block over protobuf budget\"\n                    );\n                    skipped_addresses.insert(block.address);",
+    "replace": "                        \"content selector: skipping block over protobuf budget\"\n                    );",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s4_wire_and_protobuf_budgets"
+  },
+  {
+    "name": "pillar_selector_contract_send_batch_boundary",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if block.block_type == BLOCK_TYPE_CONTRACT_SEND {\n                    continue;\n                }",
+    "replace": "                if false && block.block_type == BLOCK_TYPE_CONTRACT_SEND {\n                    continue;\n                }",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s3_atomic_contract_batches_and_poisoning"
+  },
+  {
+    "name": "pillar_selector_contract_count_cap_strict_gt",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if contract_batch.len().saturating_add(contract_block_count) > max_contract_blocks {",
+    "replace": "                if contract_batch.len().saturating_add(contract_block_count) >= max_contract_blocks {",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s3_atomic_contract_batches_and_poisoning"
+  },
+  {
+    "name": "pillar_selector_contract_drop_poisons_batch",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if contract_batch.len().saturating_add(contract_block_count) > max_contract_blocks {\n                    for dropped in contract_batch.drain(..) {\n                        skipped_addresses.insert(dropped.block().address);\n                    }",
+    "replace": "                if contract_batch.len().saturating_add(contract_block_count) > max_contract_blocks {\n                    contract_batch.clear();",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s3_atomic_contract_batches_and_poisoning"
+  },
+  {
+    "name": "pillar_selector_contract_wire_cap",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if size_estimate.saturating_add(batch_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {",
+    "replace": "                if false && size_estimate.saturating_add(batch_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s4_wire_and_protobuf_budgets"
+  },
+  {
+    "name": "pillar_selector_contract_proto_cap_strict_gt",
+    "file": "crates/zenon-pillar/src/content_selector.rs",
+    "find": "                if proto_size_estimate.saturating_add(batch_proto_size) > MAX_MOMENTUM_CONTENT_BYTES",
+    "replace": "                if proto_size_estimate.saturating_add(batch_proto_size) >= MAX_MOMENTUM_CONTENT_BYTES",
+    "package": "zenon-pillar",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_s4_wire_and_protobuf_budgets"
+  },
+  {
+    "name": "pillar_receipt_listener_reports_returned_error",
+    "file": "crates/zenon-pillar/src/worker_contract_generator.rs",
+    "find": "            listener(&receipt, execution.returned_error.as_ref());",
+    "replace": "            listener(&receipt, None);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::mock::zenon::tests::call_contract_records_the_producers_execution_receipt"
+  },
+  {
+    "name": "pillar_manager_not_our_event_gate",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "    if coinbase.address != e.producer {",
+    "replace": "    if false && coinbase.address != e.producer {",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_should_process_all_gates"
+  },
+  {
+    "name": "pillar_manager_ready_to_produce_gate",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "    if !broadcaster.ready_to_produce() {",
+    "replace": "    if false && !broadcaster.ready_to_produce() {",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_should_process_follows_ready_to_produce"
+  },
+  {
+    "name": "pillar_manager_slot_end_margin",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "const SLOT_END_MARGIN: Duration = Duration::from_millis(250);",
+    "replace": "const SLOT_END_MARGIN: Duration = Duration::from_millis(200);",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_slot_deadline_follows_protocol_clock"
+  },
+  {
+    "name": "node_rpc_batch_item_cap_1000",
+    "file": "crates/zenon-node/src/rpc/server/json.rs",
+    "find": "array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;",
+    "replace": "array_elements(value, MAX_BATCH_REQUESTS + 1).map_err(|()| CodecReadError::BatchTooLarge)?;",
+    "package": "zenon-node",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_r1_batch_item_cap_and_empty_batch"
+  },
+  {
+    "name": "node_rpc_response_cap_strict_gt",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {",
+    "replace": "            if response_bytes >= self.max_batch_response_bytes.load(Ordering::Relaxed) {",
+    "package": "zenon-node",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
+  },
+  {
+    "name": "node_rpc_post_overflow_calls_unexecuted",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "                        answers.push(error_message(&invalid_err));\n                    }\n                }\n                break;",
+    "replace": "                        answers.push(error_message(&invalid_err));\n                    }\n                }",
+    "package": "zenon-node",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
+  },
+  {
+    "name": "node_rpc_post_overflow_invalid_keeps_32600",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&invalid_err));",
+    "replace": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&budget_err));",
+    "package": "zenon-node",
+    "test_target": "bend_selector_rpc",
+    "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
+  },
+  {
+    "name": "node_consensus_cache_cold_start_sync_refresh",
+    "file": "crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs",
+    "find": "                self.state.lock().updating = true;\n                self.update();\n            }\n            return self.current();",
+    "replace": "                self.state.lock().updating = true;\n            }\n            return self.current();",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::api::embedded::consensus_cache::tests::cold_start_refreshes_synchronously_once_for_concurrent_callers"
+  },
+  {
+    "name": "node_legacy_db_current_names_manifest",
+    "file": "crates/zenon-node/src/zenon/legacy_db.rs",
+    "find": "            if content.starts_with(b\"MANIFEST-\") {",
+    "replace": "            if !content.is_empty() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::legacy_db::tests::test_inspect_detects_leveldb_and_fjall_markers"
+  },
+  {
+    "name": "node_legacy_db_rejects_v1_fjall",
+    "file": "crates/zenon-node/src/zenon/legacy_db.rs",
+    "find": "        self.leveldb || self.fjall",
+    "replace": "        self.leveldb",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::legacy_db::tests::test_v1_fjall_data_dir_rejected_before_any_store_file_is_written"
+  },
+  {
+    "name": "node_spork_listener_waits_for_active_spork",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        if !chain.is_spork_active(&self.spork) {\n            return;\n        }",
+    "replace": "        if false && !chain.is_spork_active(&self.spork) {\n            return;\n        }",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active"
+  },
+  {
+    "name": "node_spork_listener_notifies_switcher",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "            switcher.notify_activation();",
+    "replace": "            let _ = &switcher;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::mock::zenon::tests::spork_activation_listener_notifies_switcher_once_active"
+  },
+  {
+    "name": "node_fatal_return_error_halts_node",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.halted.cancel();\n    }",
+    "replace": "    }",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::return_error_fatal_policy_records_first_failure_and_halts"
+  },
+  {
+    "name": "node_mocknode_receipt_keeps_typed_error",
+    "file": "crates/zenon-node/src/zenon/mock/zenon.rs",
+    "find": "                error: returned.map(ToString::to_string),",
+    "replace": "                error: None,",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::mock::zenon::tests::call_contract_records_the_producers_execution_receipt"
+  },
+  {
+    "name": "app_znnd_fatal_policy_exit_2",
+    "file": "crates/zenon-app/src/manager.rs",
+    "find": "pub const ZNND_FATAL_POLICY: NodeFatalPolicy = NodeFatalPolicy::ExitProcess(ZNND_FATAL_EXIT_CODE);",
+    "replace": "pub const ZNND_FATAL_POLICY: NodeFatalPolicy = NodeFatalPolicy::ReturnError;",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "manager::tests::znnd_exits_with_status_2_and_every_other_constructor_returns_errors"
+  },
+  {
+    "name": "app_libznn_controller_never_exits",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "        Self::with_fatal_policy(NodeFatalPolicy::ReturnError)",
+    "replace": "        Self::with_fatal_policy(NodeFatalPolicy::ExitProcess(2))",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::test_libznn_nodes_never_exit_the_host_process"
+  },
+  {
+    "name": "app_run_with_config_already_running_guard",
+    "file": "crates/zenon-app/src/cli.rs",
+    "find": "    pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {\n        let mut guard = self.manager.lock().await;\n        if guard.is_some() {",
+    "replace": "    pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {\n        let mut guard = self.manager.lock().await;\n        if false && guard.is_some() {",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "cli::tests::test_run_with_config_already_running_returns_error"
+  },
+  {
+    "name": "app_explicit_missing_config_is_error",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {",
+    "replace": "    if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() && std::path::Path::new(&file).is_file() {",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::test_config_explicit_missing_config_is_an_error"
+  },
+  {
+    "name": "app_genesishash_exact_arg_count",
+    "file": "crates/zenon-app/src/bin/genesishash.rs",
+    "find": "    if args.len() != 2 {",
+    "replace": "    if args.len() < 2 {",
+    "package": "zenon-app",
+    "test": "wrong_arg_count_returns_exit_2"
+  },
+  {
+    "name": "node_rpc_uri_absolute_form_requires_scheme_prefix",
+    "file": "crates/zenon-node/src/rpc/transport/http.rs",
+    "find": "        is_uri_scheme(&self.raw.as_bytes()[..idx]).then_some(idx + 3)",
+    "replace": "        Some(idx + 3)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_origin_form_query_scheme_separator_cannot_bypass_vhosts_over_tcp"
+  },
+  {
+    "name": "node_gzip_match_within_window",
+    "file": "crates/zenon-node/src/rpc/transport/gzip.rs",
+    "find": "            if pos >= i || i - pos > WINDOW_SIZE {",
+    "replace": "            if pos >= i {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::gzip::tests::roundtrip_inputs_larger_than_the_window"
+  },
+  {
+    "name": "node_gzip_prev_table_window_sized",
+    "file": "crates/zenon-node/src/rpc/transport/gzip.rs",
+    "find": "            prev: vec![NIL; WINDOW_SIZE],",
+    "replace": "            prev: vec![NIL; WINDOW_SIZE * 64],",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::gzip::tests::hash_chain_tables_are_bounded_by_the_window"
+  },
+  {
+    "name": "node_http_te_single_field_only",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "    if fields != 1 || !chunked {",
+    "replace": "    if !chunked {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_unsupported_transfer_encodings_are_501_over_tcp"
+  },
+  {
+    "name": "node_http_te_exact_chunked_value",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b\"chunked\"));",
+    "replace": "        .is_some_and(|v| v.as_bytes().ends_with(b\"chunked\"));",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_unsupported_transfer_encodings_are_501_over_tcp"
+  },
+  {
+    "name": "node_http_te_ignored_on_http10",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "    head.headers.remove(header::TRANSFER_ENCODING);\n    if head.version != Version::HTTP_11 {\n        return Ok(false);\n    }",
+    "replace": "    head.headers.remove(header::TRANSFER_ENCODING);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_http10_transfer_encoding_is_ignored_for_content_length_over_tcp"
+  },
+  {
+    "name": "node_http_chunk_size_ascii_hex_only",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "    if size.is_empty() || size.len() > 16 || !size.iter().all(u8::is_ascii_hexdigit) {",
+    "replace": "    if size.is_empty() || size.len() > 16 {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_signed_or_space_prefixed_chunk_sizes_are_400_over_tcp"
+  },
+  {
+    "name": "node_http_chunk_size_no_leading_whitespace",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "    let mut line = line;\n    while let [rest @ .., b' ' | b'\\t'] = line {",
+    "replace": "    let mut line = trim_ows(line);\n    while let [rest @ .., b' ' | b'\\t'] = line {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_signed_or_space_prefixed_chunk_sizes_are_400_over_tcp"
+  },
+  {
+    "name": "node_ws_server_message_limit_wired",
+    "file": "crates/zenon-node/src/node/rpcstack.rs",
+    "find": "        ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)",
+    "replace": "        ws.max_message_size(usize::MAX)",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_ws_server_enforces_15_mib_message_limit_with_1009"
+  },
+  {
+    "name": "node_ws_message_limit_is_15_mib",
+    "file": "crates/zenon-node/src/rpc/server/websocket.rs",
+    "find": "pub const WS_MESSAGE_SIZE_LIMIT: usize = 15 * 1024 * 1024;",
+    "replace": "pub const WS_MESSAGE_SIZE_LIMIT: usize = 16 * 1024 * 1024;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_ws_server_enforces_15_mib_message_limit_with_1009"
+  },
+  {
+    "name": "node_ws_fragments_cumulative_budget",
+    "file": "crates/zenon-node/src/rpc/transport/ws.rs",
+    "find": "            let budget = self.max_message_size.saturating_sub(used);",
+    "replace": "            let budget = self.max_message_size;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_ws_server_counts_fragments_cumulatively_with_1009"
+  },
+  {
+    "name": "node_ws_rsv_bits_rejected",
+    "file": "crates/zenon-node/src/rpc/transport/ws.rs",
+    "find": "        if hdr[0] & 0x70 != 0 {",
+    "replace": "        if hdr[0] & 0x70 == 0x70 {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"
+  },
+  {
+    "name": "node_ws_new_data_frame_mid_fragment_rejected",
+    "file": "crates/zenon-node/src/rpc/transport/ws.rs",
+    "find": "                    if self.assembling.is_some() {\n                        return Some(Err(WsError::protocol(",
+    "replace": "                    if false {\n                        return Some(Err(WsError::protocol(",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"
+  },
+  {
+    "name": "node_http_conflicting_content_length_400",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        if declared.is_some_and(|d| d != n) {",
+    "replace": "        if declared.is_some_and(|d| d > n) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_conflicting_content_lengths_are_400_over_tcp"
+  },
+  {
+    "name": "node_http_chunked_overflow_413",
+    "file": "crates/zenon-node/src/rpc/server/http.rs",
+    "find": "        Ok(b) if !body_overflowed => b,",
+    "replace": "        Ok(b) => b,",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_chunked_body_over_5_mib_is_413_over_tcp"
+  },
+  {
+    "name": "node_fatal_watcher_stops_return_error_node",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "                        if let Err(err) = node.stop().await {",
+    "replace": "                        if let Err(err) = Ok::<(), NodeError>(()) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_fatal_watcher_stops_return_error_node"
+  },
+  {
+    "name": "node_stop_producer_before_rpc",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        if let Some(ref z) = state.zenon {\n            if let Err(err) = z.stop_producer().await {\n                zerror!(target: targets::NODE, reason = %err, \"failed to stop producer\");\n                errs.push(NodeError::Zenon(err));\n            }\n        }\n\n        self.stop_rpc().await;\n",
+    "replace": "        self.stop_rpc().await;\n\n        if let Some(ref z) = state.zenon {\n            if let Err(err) = z.stop_producer().await {\n                zerror!(target: targets::NODE, reason = %err, \"failed to stop producer\");\n                errs.push(NodeError::Zenon(err));\n            }\n        }\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_stop_order_producer_then_rpc_then_storage"
+  },
+  {
+    "name": "node_stop_rpc_before_storage_close",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "        self.stop_rpc().await;\n\n        zinfo!(target: targets::NODE, \"stopping p2p server ...\");\n        if let Some(ref server) = state.server {\n            server.stop().await;\n        }\n\n        if let Some(ref z) = state.zenon {\n            if let Err(err) = z.stop().await {\n                zerror!(target: targets::NODE, reason = %err, \"failed to stop zenon\");\n                errs.push(NodeError::Zenon(err));\n            }\n",
+    "replace": "        zinfo!(target: targets::NODE, \"stopping p2p server ...\");\n        if let Some(ref server) = state.server {\n            server.stop().await;\n        }\n\n        if let Some(ref z) = state.zenon {\n            if let Err(err) = z.stop().await {\n                zerror!(target: targets::NODE, reason = %err, \"failed to stop zenon\");\n                errs.push(NodeError::Zenon(err));\n            }\n            self.stop_rpc().await;\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p7_stop_order_producer_then_rpc_then_storage"
+  },
+  {
+    "name": "pillar_slot_deadline_force_stops_producer",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "                    \"force-stopping producer task\"\n                );\n                task.force_stop();",
+    "replace": "                    \"force-stopping producer task\"\n                );",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_slot_deadline_and_loop_cancel_force_stop_the_producer_task"
+  },
+  {
+    "name": "pillar_loop_cancel_force_stops_producer",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "                \"stopping producer task\"\n            );\n            task.force_stop();",
+    "replace": "                \"stopping producer task\"\n            );",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_slot_deadline_and_loop_cancel_force_stop_the_producer_task"
+  },
+  {
+    "name": "node_zenon_init_fails_closed_on_unimplemented_spork",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "        self.chain.init()?;\n        self.consensus.init()?;",
+    "replace": "        let _ = self.chain.init();\n        self.consensus.init()?;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
+  },
+  {
+    "name": "node_spork_listener_checked_at_start",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);\n    listener.check();\n}",
+    "replace": "    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);\n}",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::mock::zenon::tests::spork_listener_attached_at_start_fires_for_an_already_active_spork"
+  },
+  {
+    "name": "node_os_info_memory_free_ttl_single_flight",
+    "file": "crates/zenon-node/src/os_info.rs",
+    "find": "            if sampled_at.elapsed() < self.ttl {",
+    "replace": "            if sampled_at.elapsed() > self.ttl {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "os_info::tests::sample_cache_is_single_flight_and_ttl_bounded"
+  },
+  {
+    "name": "node_os_info_absolute_sysctl_path",
+    "file": "crates/zenon-node/src/os_info.rs",
+    "find": "const SYSCTL: &str = \"/usr/sbin/sysctl\";",
+    "replace": "const SYSCTL: &str = \"sysctl\";",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "os_info::tests::system_binaries_are_absolute_paths"
+  },
+  {
+    "name": "node_rpc_batch_yields_between_items",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "            if i > 0 {\n                // Inline (non-blocking-pool) calls complete without suspending: yield between\n                // items so a 1,000-call batch cannot monopolize this worker thread.\n                tokio::task::yield_now().await;\n            }\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests::test_batch_yields_to_other_tasks_between_inline_items"
+  }
+]

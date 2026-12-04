@@ -26,13 +26,13 @@ use zenon_common::{zerror, zinfo};
 use zenon_nom::{DetailedMomentum, Momentum, MomentumTransaction};
 use zenon_store::patch::remove_keys;
 use zenon_store::{
-    entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView, MomentumCommitInput, Patch,
-    PinnedStagedView, RollbackCache, StateView, TableId, TableWrite, VersionedStore,
-    FRONTIER_IDENTIFIER_KEY,
+    chain_cache_rb_key, entry_by_height_key, height_by_hash_key, FlatOverlay, FrontierView,
+    MomentumCommitInput, Patch, PinnedStagedView, RollbackCache, StateView, TableId, TableWrite,
+    VersionedStore, FRONTIER_IDENTIFIER_KEY,
 };
 
 use crate::account_pool::Stable;
-use crate::chain_cache::ChainCache;
+use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
 use crate::interface::{InsertGuard, MomentumEventListener};
@@ -697,9 +697,13 @@ impl MomentumPool {
             if view.is_closed() {
                 return Err(ChainError::Store(zenon_store::StoreError::Closed));
             }
-            let ms =
-                MomentumStore::with_params(self.genesis.clone(), view, Arc::clone(&self.params));
-            let frontier_height = ms.identifier()?.height;
+            let ms = MomentumStore::with_params(
+                self.genesis.clone(),
+                Arc::clone(&view),
+                Arc::clone(&self.params),
+            );
+            let frontier = ms.identifier()?;
+            let frontier_height = frontier.height;
             if identifier.height > frontier_height {
                 return Err(ChainError::Other(format!(
                     "can't rollback momentums. Target height {} exceeds frontier height {frontier_height}",
@@ -717,6 +721,25 @@ impl MomentumPool {
                     "can't rollback momentums. Expected {:?} but got {identifier:?} instead",
                     momentum.identifier()
                 )));
+            }
+
+            // `NomState` and the coalesced `ChainCache` roll back together, one height at a
+            // time, so every popped height needs its `ChainCacheRb` inverse. Refuse the whole
+            // rollback up front (Go `chainCache.rollbackTo` checks the window before its first
+            // `Pop`) instead of failing at the window edge after popping part of the range.
+            check_cache_rollback_window(frontier, identifier)?;
+            for below in identifier.height..frontier_height {
+                let height = below + 1;
+                let rollback = PinnedStagedView::get(
+                    &view,
+                    TableId::ChainCacheRb,
+                    &chain_cache_rb_key(height),
+                )?;
+                if rollback.is_none() {
+                    return Err(ChainError::Other(format!(
+                        "can't rollback momentums to {identifier:?}. Height {height} is outside the chain cache rollback window"
+                    )));
+                }
             }
         }
 
@@ -1374,6 +1397,75 @@ mod tests {
             .is_err());
         assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
         assert_eq!(pool.staged_view().frontier(), test_hash_height(2));
+    }
+
+    // Go `chain/tests/cache_test.go::TestCacheRollback`: a rollback past the 100-height cache
+    // window fails before anything is popped, so the frontier stays at 200.
+    #[test]
+    fn rollback_past_cache_window_fails_before_popping() {
+        let (_dir, pool) = open_pool("rb_past_window");
+        commit_chain(&pool, 200);
+        let listener = FakeMomentumListener::new();
+        pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+        let guard = InsertGuard::standalone("test");
+
+        let err = pool.rollback_to(&guard, test_hash_height(99)).unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert!(
+            err.to_string().contains("outside the rollback cache"),
+            "got {err}"
+        );
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(200));
+        assert_eq!(pool.timestamp_index().len(), 200);
+        assert_eq!(
+            pool.chain_cache()
+                .get_frontier_cache_store()
+                .unwrap()
+                .identifier(),
+            test_hash_height(200)
+        );
+
+        // Exactly the window (100 heights) still rolls back.
+        pool.rollback_to(&guard, test_hash_height(100)).unwrap();
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 100);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(100));
+        assert_eq!(
+            pool.chain_cache()
+                .get_frontier_cache_store()
+                .unwrap()
+                .identifier(),
+            test_hash_height(100)
+        );
+    }
+
+    // After a rollback the cache inverses of the popped heights are gone and the ones pruned
+    // below the old window are not restored, so a target inside the 100-height distance can
+    // still lack inverses; that rollback must also fail before popping.
+    #[test]
+    fn rollback_into_pruned_cache_inverses_fails_before_popping() {
+        let (_dir, pool) = open_pool("rb_pruned_inverses");
+        commit_chain(&pool, 200);
+        let guard = InsertGuard::standalone("test");
+        pool.rollback_to(&guard, test_hash_height(150)).unwrap();
+
+        let listener = FakeMomentumListener::new();
+        pool.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+        let err = pool.rollback_to(&guard, test_hash_height(60)).unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert!(
+            err.to_string()
+                .contains("outside the chain cache rollback window"),
+            "got {err}"
+        );
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(150));
+        assert_eq!(pool.timestamp_index().len(), 150);
+
+        // Heights 101..=150 still have their inverses.
+        pool.rollback_to(&guard, test_hash_height(100)).unwrap();
+        assert_eq!(listener.deletes.load(Ordering::SeqCst), 50);
+        assert_eq!(pool.staged_view().frontier(), test_hash_height(100));
     }
 
     #[test]

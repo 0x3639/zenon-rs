@@ -1,44 +1,75 @@
 //! Node lifecycle and file-lock error types (`node/errors.go`).
 
+use std::fmt;
 use std::io;
 
+use zenon_common::fs_lock::FileLockError;
+
 /// Errors returned by [`crate::node`] lifecycle and configuration operations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum NodeError {
     /// Returned when the data directory is already locked by another running node instance
     /// (`node.ErrDataDirUsed`).
-    #[error("dataDir already used by another process")]
     DataDirUsed,
 
     /// Returned when an operation requires the wallet or Zenon core while the node is stopped
     /// (`node.ErrNodeStopped`).
-    #[error("node not started")]
     NodeStopped,
 
     /// Returned when starting a node that is already running.
-    #[error("node already running")]
     NodeRunning,
 
-    #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
+    Io(io::Error),
 
-    #[error(transparent)]
-    Zenon(#[from] crate::zenon::ZenonError),
+    Zenon(crate::zenon::ZenonError),
 
-    #[error("{0}")]
     Other(String),
 
     /// Joined error from multiple subsystems failing during [`crate::node::Node::stop`]
     /// (matching Go `errors.Join`).
-    #[error("{}", format_multiple(.0))]
     Multiple(Vec<NodeError>),
 }
 
-fn format_multiple(errs: &[NodeError]) -> String {
-    errs.iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataDirUsed => f.write_str("dataDir already used by another process"),
+            Self::NodeStopped => f.write_str("node not started"),
+            Self::NodeRunning => f.write_str("node already running"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Zenon(err) => write!(f, "{err}"),
+            Self::Other(msg) => f.write_str(msg),
+            Self::Multiple(errs) => f.write_str(
+                &errs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Zenon(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for NodeError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<crate::zenon::ZenonError> for NodeError {
+    fn from(err: crate::zenon::ZenonError) -> Self {
+        Self::Zenon(err)
+    }
 }
 
 impl NodeError {
@@ -73,4 +104,13 @@ pub fn convert_file_lock_error(err: io::Error) -> NodeError {
         }
     }
     NodeError::Io(err)
+}
+
+/// Maps a [`zenon_common::fs_lock::DirLock`] acquisition failure onto [`NodeError`]
+/// (`Contended` -> [`NodeError::DataDirUsed`]).
+pub fn convert_dir_lock_error(err: FileLockError) -> NodeError {
+    match err {
+        FileLockError::Contended(_) => NodeError::DataDirUsed,
+        FileLockError::Io(err) => convert_file_lock_error(err),
+    }
 }

@@ -8,6 +8,7 @@ use crate::node::errors::NodeError;
 use crate::node::node::Node;
 use crate::node::rpcstack::{HttpConfig, HttpServer, WsConfig};
 use crate::rpc::server::Api;
+use zenon_common::zinfo;
 
 impl Node {
     /// Configures and starts the HTTP and WebSocket JSON-RPC endpoints (`Node.startRPC`).
@@ -17,18 +18,10 @@ impl Node {
         let ws_enabled = rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty();
 
         if !rpc_cfg.enable_http && !rpc_cfg.http_host.is_empty() {
-            tracing::info!(
-                target: targets::NODE,
-                ignored_host = %rpc_cfg.http_host,
-                "HTTP-RPC server disabled by configuration"
-            );
+            zinfo!(target: targets::NODE, ignored_host = %rpc_cfg.http_host, "HTTP-RPC server disabled by configuration");
         }
         if !rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty() {
-            tracing::info!(
-                target: targets::NODE,
-                ignored_host = %rpc_cfg.ws_host,
-                "WS-RPC server disabled by configuration"
-            );
+            zinfo!(target: targets::NODE, ignored_host = %rpc_cfg.ws_host, "WS-RPC server disabled by configuration");
         }
 
         // Configure HTTP.

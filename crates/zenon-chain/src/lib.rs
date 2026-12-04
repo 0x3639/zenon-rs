@@ -17,6 +17,8 @@ pub mod momentum;
 pub mod momentum_events;
 pub mod momentum_pool;
 pub mod store;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 
 pub use account_pool::{
     new_account_pool, new_account_pool_with_params, AccountPool, AccountPoolImpl, PoolAccountStore,
@@ -34,3 +36,5 @@ pub use momentum_pool::{
     MomentumPool, MomentumPoolImpl, RemovedMomentum,
 };
 pub use store::{CacheReader, CacheStoreAt, Genesis};
+#[cfg(feature = "test-hooks")]
+pub use test_hooks::ChainTestHooks;

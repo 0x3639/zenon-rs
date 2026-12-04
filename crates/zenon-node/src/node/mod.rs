@@ -23,7 +23,7 @@ pub use defaults::{
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_WALLET_DIR,
     DEFAULT_WS_HOST,
 };
-pub use errors::{convert_file_lock_error, NodeError};
+pub use errors::{convert_dir_lock_error, convert_file_lock_error, NodeError};
 pub use node::Node;
 pub use rpc_exposure::{
     compute_rpc_exposure_warnings, cors_pattern_wildcards_host, ListenerExposure,

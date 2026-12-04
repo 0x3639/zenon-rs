@@ -1,5 +1,10 @@
 //! C-ABI shared library (`libznn`) entrypoints mirroring Go `cmd/libznn/main_libznn.go`.
 //!
+//! The embedded node is built with `NodeFatalPolicy::ReturnError` ([`AppController::new`]):
+//! a fatal failure at startup (for example an unimplemented active spork) makes
+//! `RunNodeWithConfig` return `1`, and one while running halts the node and is reported by
+//! `Node::fatal_error`; nothing here ever calls `std::process::exit` in the host process.
+//!
 //! `unsafe` in this crate is strictly confined to the C FFI boundary in this file:
 //! `#[unsafe(no_mangle)]`, `CStr::from_ptr` (guarded by a null-pointer check and
 //! UTF-8 validation), and `catch_unwind` so Rust panics never unwind across `extern "C"`.
@@ -158,5 +163,16 @@ mod tests {
     #[test]
     fn test_stop_node_before_start_is_noop() {
         StopNode();
+    }
+
+    /// The embedded node never exits the host process (v2 §7.3 #5): every node the FFI
+    /// controller builds reports fatal failures through `Node::fatal_error` instead.
+    #[test]
+    fn test_libznn_nodes_never_exit_the_host_process() {
+        let state = libznn_state().expect("libznn runtime");
+        assert_eq!(
+            state.controller.fatal_policy(),
+            zenon_node::zenon::NodeFatalPolicy::ReturnError
+        );
     }
 }

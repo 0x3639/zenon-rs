@@ -1,25 +1,37 @@
 //! Core Zenon orchestrator implementation (`zenon/zenon.go`).
 //!
-//! Strict startup order (`PORTING.md` §5.2):
-//! `chain -> consensus -> evPrinter -> subscribe -> pillar -> protocol` (`protocol` LAST).
+//! One unified `zenon-store` (`<DataDir>/nom`) backs the chain, chain cache and consensus
+//! tables. A single shared `Arc<Supervisor>` serves the chain bridge, the pillar producer and
+//! `ledger.publishRawTransaction`.
 //!
-//! Strict shutdown order (`PORTING.md` §5.2):
-//! `protocol` (FIRST) `-> pillar -> subscribe -> evPrinter -> consensus -> chain -> db.close()`.
+//! Startup (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1): `chain -> consensus -> evPrinter ->
+//! subscribe -> pillar -> protocol` (`protocol` LAST; the node starts the P2P switcher after).
+//!
+//! Shutdown (reverse, with the Stage-5 drain last): `pillar -> subscribe -> protocol ->
+//! evPrinter -> background tasks -> consensus -> chain` (`Chain::stop` drains the Stage-5
+//! flusher, `fdatasync`s and closes the store).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
-use parking_lot::RwLock;
-use zenon_chain::cache::storage::{new_cache_db_manager, CacheManager};
-use zenon_chain::{new_chain_with_params, Chain, ChainDb};
-use zenon_common::db::{FjallDb, Manager as DbManager};
+use zenon_chain::{Chain, MomentumEventListener};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
-use zenon_consensus::{new_consensus_with_params, Consensus, ConsensusVerifier};
+use zenon_common::sync::{Mutex, RwLock};
+use zenon_common::task::TaskGroup;
+use zenon_common::types::ImplementedSpork;
+use zenon_common::{zerror, zinfo};
+use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
+use zenon_nom::DetailedMomentum;
+use zenon_p2p::switcher::SwitcherServer;
 use zenon_p2p::Server as P2pServer;
-use zenon_pillar::{new_pillar_with_params, Manager as PillarManager};
+use zenon_pillar::{new_pillar_with_supervisor, Manager as PillarManager, PillarManager as Pillar};
 use zenon_protocol::{
-    new_broadcaster_with_fatal, new_chain_bridge_with_clock, process_exit_fatal_handler, tokio_now,
-    Broadcaster, ChainBridge, ProtocolManager,
+    new_broadcaster_with_fatal, new_chain_bridge_with_clock, tokio_now, Broadcaster, ChainBridge,
+    FatalHandler, ProtocolError, ProtocolManager,
 };
+use zenon_store::VersionedStore;
 use zenon_vm::verifier::{
     new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
 };
@@ -29,9 +41,141 @@ use zenon_vm::{
 use zenon_wallet::Manager as WalletManager;
 
 use crate::rpc::api::subscribe::SubscribeServer;
-use crate::zenon::config::ZenonConfig;
+use crate::zenon::config::{NodeFatalPolicy, ZenonConfig};
 use crate::zenon::interfaces::{BoxFuture, SubscribeHook, Zenon, ZenonError};
 use crate::zenon::printer::EventPrinter;
+
+/// Records the first fatal canonical-state failure under [`NodeFatalPolicy::ReturnError`] and
+/// signals that the node must halt.
+#[derive(Debug, Default)]
+pub struct FatalState {
+    error: Mutex<Option<String>>,
+    halted: CancellationToken,
+}
+
+impl FatalState {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Records `msg: err` (first failure wins) and cancels [`FatalState::halted`].
+    pub fn record(&self, msg: &str, err: &dyn std::fmt::Display) {
+        {
+            let mut slot = self.error.lock();
+            if slot.is_none() {
+                *slot = Some(format!("{msg}: {err}"));
+            }
+        }
+        self.halted.cancel();
+    }
+
+    /// The recorded failure, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().clone()
+    }
+
+    /// Token cancelled once a fatal failure has been recorded.
+    #[must_use]
+    pub fn halted(&self) -> CancellationToken {
+        self.halted.clone()
+    }
+}
+
+/// Builds the protocol [`FatalHandler`] for `policy` (`ExitProcess` logs and exits; `ReturnError`
+/// records into `state` and never exits the process).
+pub fn fatal_handler_for(policy: NodeFatalPolicy, state: &Arc<FatalState>) -> FatalHandler {
+    match policy {
+        NodeFatalPolicy::ExitProcess(code) => Arc::new(move |msg: &str, err: &ProtocolError| {
+            zerror!(target: targets::PROTOCOL, fatal = msg, reason = %err, "fatal protocol error");
+            eprintln!("fatal protocol error: {msg}: {err}");
+            std::process::exit(code);
+        }),
+        NodeFatalPolicy::ReturnError => {
+            let state = Arc::clone(state);
+            Arc::new(move |msg: &str, err: &ProtocolError| {
+                zerror!(
+                    target: targets::PROTOCOL,
+                    fatal = msg,
+                    reason = %err,
+                    "fatal protocol error; halting node"
+                );
+                state.record(msg, err);
+            })
+        }
+    }
+}
+
+/// Chain listener that wakes the P2P switcher as soon as the `Libp2pSpork` becomes active
+/// (event-driven cutover; the switcher's poll interval stays as a fallback).
+pub struct SporkActivationListener {
+    chain: Weak<Chain>,
+    spork: ImplementedSpork,
+    switcher: Weak<SwitcherServer>,
+    fired: AtomicBool,
+}
+
+impl SporkActivationListener {
+    #[must_use]
+    pub fn new(
+        chain: &Arc<Chain>,
+        spork: ImplementedSpork,
+        switcher: &Arc<SwitcherServer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            chain: Arc::downgrade(chain),
+            spork,
+            switcher: Arc::downgrade(switcher),
+            fired: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether the activation has been signalled.
+    #[must_use]
+    pub fn fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+
+    fn check(&self) {
+        if self.fired() {
+            return;
+        }
+        let Some(chain) = self.chain.upgrade() else {
+            return;
+        };
+        if !chain.is_spork_active(&self.spork) {
+            return;
+        }
+        if self.fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(switcher) = self.switcher.upgrade() {
+            zinfo!(
+                target: targets::ZENON,
+                spork = %self.spork.spork_id,
+                "libp2p spork active; notifying P2P switcher"
+            );
+            switcher.notify_activation();
+        }
+    }
+}
+
+impl MomentumEventListener for SporkActivationListener {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
+        self.check();
+    }
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+}
+
+/// Registers `listener` for momentum events and checks it once against the stored frontier
+/// (run by [`Zenon::start`]): a spork that is already active when the node starts wakes the
+/// switcher at once instead of waiting for the next momentum.
+pub(crate) fn attach_spork_listener(chain: &Arc<Chain>, listener: &Arc<SporkActivationListener>) {
+    chain.register(Arc::clone(listener) as Arc<dyn MomentumEventListener>);
+    listener.check();
+}
 
 /// Concrete [`Zenon`] node orchestrator (`zenon.zenon`).
 pub struct ZenonImpl {
@@ -42,36 +186,38 @@ pub struct ZenonImpl {
     subscribe: RwLock<Option<Arc<dyn SubscribeHook>>>,
     verifier: Arc<dyn Verifier>,
     supervisor: Arc<Supervisor>,
-    chain: Arc<dyn Chain>,
-    pillar: Arc<dyn PillarManager>,
-    consensus: Arc<dyn Consensus>,
+    chain: Arc<Chain>,
+    pillar: Arc<Pillar>,
+    consensus: Arc<ConsensusImpl>,
     ev_printer: Arc<EventPrinter>,
     broadcaster: Arc<dyn Broadcaster>,
-    level_db: Arc<FjallDb>,
+    fatal: Arc<FatalState>,
+    tasks: Arc<TaskGroup>,
 
     p2p_server: RwLock<Option<Arc<dyn P2pServer>>>,
     wallet_manager: RwLock<Option<Arc<RwLock<WalletManager>>>>,
+    spork_listener: Mutex<Option<Arc<SporkActivationListener>>>,
+    pillar_stopped: AtomicBool,
 }
 
 /// Factory closure creating a per-instance [`SubscribeHook`] bound to the node's chain.
-pub type SubscribeFactory<'a> = &'a dyn Fn(Arc<dyn Chain>) -> Arc<dyn SubscribeHook>;
+pub type SubscribeFactory<'a> = &'a dyn Fn(Arc<Chain>) -> Arc<dyn SubscribeHook>;
 
 impl ZenonImpl {
     /// Constructs a [`ZenonImpl`] from `cfg` without starting any subsystem (`zenon.NewZenon`),
     /// wiring a per-instance [`SubscribeServer`] configured with `cfg.max_subscriptions`
     /// (eliminating Go's global subscribe singleton, `PORTING.md` §5.3).
     ///
-    /// Opens the chain (`nom`), cache (`cache`), and consensus (`consensus`) databases in order;
-    /// if a later open fails, every earlier database is closed before returning the error.
+    /// Rejects go-zenon LevelDB and zenon-rs v1 `fjall` data directories before any store file
+    /// is created, then opens the unified `zenon-store` under `<DataDir>/nom`.
     pub fn new(cfg: ZenonConfig) -> Result<Arc<Self>, ZenonError> {
-        let factory = |chain: Arc<dyn Chain>| -> Arc<dyn SubscribeHook> {
+        let factory = |chain: Arc<Chain>| -> Arc<dyn SubscribeHook> {
             SubscribeServer::new(chain) as Arc<dyn SubscribeHook>
         };
         Self::new_with_subscribe(cfg, Some(&factory))
     }
 
-    /// Constructs a [`ZenonImpl`] with an optional per-instance [`SubscribeHook`]
-    /// (eliminating Go's global subscribe singleton, `PORTING.md` §5.3).
+    /// Constructs a [`ZenonImpl`] with an optional per-instance [`SubscribeHook`].
     pub fn new_with_subscribe(
         cfg: ZenonConfig,
         subscribe_factory: Option<SubscribeFactory<'_>>,
@@ -85,42 +231,34 @@ impl ZenonImpl {
         }
         let params = Arc::new(params);
 
-        // Fail closed on go-zenon LevelDB stores BEFORE any fjall file is created.
+        // Fail closed on go-zenon LevelDB / v1 fjall stores BEFORE any store file is created.
         crate::zenon::legacy_db::check_data_dir(&cfg.data_dir)?;
 
-        // Open the chain ledger database.
-        let chain_manager = cfg.new_db_manager("nom").map_err(ZenonError::OpenChainDb)?;
-
-        // Open the cache database.
-        let cache_manager = match new_cache_db_manager(&cfg.data_dir) {
-            Ok(cm) => cm,
-            Err(err) => {
-                let _ = chain_manager.stop();
-                return Err(ZenonError::OpenCacheDb(err));
-            }
-        };
-
-        let chain: Arc<dyn Chain> = new_chain_with_params(
-            ChainDb::from_ldb(Arc::clone(&chain_manager)),
-            Arc::clone(&cache_manager) as Arc<dyn CacheManager>,
+        let store_dir = cfg.store_dir();
+        let store = VersionedStore::open_redb(&store_dir, cfg.store_config)
+            .map_err(ZenonError::OpenStore)?;
+        let chain = Chain::with_params(
+            store,
+            store_dir.display().to_string(),
+            true,
             cfg.genesis_config.clone(),
             Arc::clone(&params),
         );
+        Ok(Self::assemble(cfg, params, chain, subscribe_factory))
+    }
 
-        // Open the consensus election database.
-        let (cons_db, level_db) = match cfg.new_level_db("consensus") {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = chain_manager.stop();
-                let _ = cache_manager.stop();
-                return Err(ZenonError::OpenConsensusDb(err));
-            }
-        };
-
-        let consensus_impl =
-            new_consensus_with_params(cons_db, Arc::clone(&chain), Arc::clone(&params), false);
-        let consensus: Arc<dyn Consensus> = Arc::clone(&consensus_impl) as Arc<dyn Consensus>;
-        let consensus_verifier: Arc<dyn ConsensusVerifier> = consensus_impl;
+    /// Wires every subsystem over an already-open `chain`.
+    fn assemble(
+        cfg: ZenonConfig,
+        params: Arc<ProtocolParams>,
+        chain: Arc<Chain>,
+        subscribe_factory: Option<SubscribeFactory<'_>>,
+    ) -> Arc<Self> {
+        let consensus =
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), false);
+        let consensus_dyn: Arc<dyn Consensus> = Arc::clone(&consensus) as Arc<dyn Consensus>;
+        let consensus_verifier: Arc<dyn ConsensusVerifier> =
+            Arc::clone(&consensus) as Arc<dyn ConsensusVerifier>;
 
         let params_for_plasma = Arc::clone(&params);
         let canonical_fn: CanonicalBasePlasmaFunc = Arc::new(move |chain_opt, block| {
@@ -134,23 +272,25 @@ impl ZenonImpl {
                 },
             )
         });
-
         let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
             Arc::clone(&chain),
-            Some(Arc::clone(&consensus)),
+            Some(Arc::clone(&consensus_dyn)),
             canonical_fn,
             Arc::clone(&params),
         ));
+
+        // The node's single shared VM supervisor.
         let supervisor = Arc::new(new_supervisor_with_params(
             Some(Arc::clone(&chain)),
-            Some(Arc::clone(&consensus)),
+            Some(Arc::clone(&consensus_dyn)),
             Arc::clone(&params),
         ));
 
+        let fatal_state = FatalState::new();
         let fatal = cfg
             .fatal_handler
             .clone()
-            .unwrap_or_else(process_exit_fatal_handler);
+            .unwrap_or_else(|| fatal_handler_for(cfg.fatal_policy, &fatal_state));
 
         let chain_bridge: Arc<dyn ChainBridge> = Arc::new(new_chain_bridge_with_clock(
             Arc::clone(&chain),
@@ -162,7 +302,7 @@ impl ZenonImpl {
         ));
         let protocol = ProtocolManager::new_with_clock_and_fatal(
             cfg.min_peers,
-            chain.chain_identifier(),
+            zenon_chain::Genesis::chain_identifier(&*chain),
             chain_bridge,
             tokio_now(),
             Arc::clone(&fatal),
@@ -183,17 +323,18 @@ impl ZenonImpl {
             s
         });
 
-        let pillar: Arc<dyn PillarManager> = new_pillar_with_params(
+        let pillar = new_pillar_with_supervisor(
             Arc::clone(&chain),
-            Arc::clone(&consensus),
+            Arc::clone(&consensus_dyn),
             Arc::clone(&broadcaster),
+            Arc::clone(&supervisor),
             Arc::clone(&params),
         );
         if let Some(ref kp) = cfg.producing_key_pair {
             pillar.set_coin_base(Some(Arc::clone(kp)));
         }
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             config: cfg,
             params,
             protocol,
@@ -205,10 +346,13 @@ impl ZenonImpl {
             consensus,
             ev_printer,
             broadcaster,
-            level_db,
+            fatal: fatal_state,
+            tasks: Arc::new(TaskGroup::new()),
             p2p_server: RwLock::new(None),
             wallet_manager: RwLock::new(None),
-        }))
+            spork_listener: Mutex::new(None),
+            pillar_stopped: AtomicBool::new(false),
+        })
     }
 
     /// Attaches a per-instance [`SubscribeHook`] before [`Zenon::init`], configuring its
@@ -223,13 +367,28 @@ impl ZenonImpl {
         *self.p2p_server.write() = server;
     }
 
+    /// Wires the P2P switcher's event-driven `Libp2pSpork` activation hook: the switcher is
+    /// notified from the chain's momentum events as soon as the spork becomes active.
+    /// Registration happens on [`Zenon::start`] (or immediately when already started).
+    pub fn set_libp2p_switcher(&self, switcher: &Arc<SwitcherServer>) {
+        let listener =
+            SporkActivationListener::new(&self.chain, self.params.spork_ids.libp2p, switcher);
+        *self.spork_listener.lock() = Some(listener);
+    }
+
+    /// The registered spork activation listener, if a switcher was attached.
+    #[must_use]
+    pub fn spork_activation_listener(&self) -> Option<Arc<SporkActivationListener>> {
+        self.spork_listener.lock().clone()
+    }
+
     /// Attaches the owning node's wallet manager for accessor queries.
     pub fn set_wallet_manager(&self, wallet_manager: Option<Arc<RwLock<WalletManager>>>) {
         *self.wallet_manager.write() = wallet_manager;
     }
 
-    /// Synchronously closes databases opened during [`ZenonImpl::new`] when construction of the
-    /// enclosing [`crate::node::Node`] fails before `start()` is ever called.
+    /// Synchronously stops subsystems and closes the store opened during [`ZenonImpl::new`]
+    /// when construction of the enclosing [`crate::node::Node`] fails before `start()`.
     pub fn close_unstarted(&self) -> Result<(), ZenonError> {
         let mut errs: Vec<String> = Vec::new();
         if let Err(err) = self.ev_printer.stop() {
@@ -241,14 +400,25 @@ impl ZenonImpl {
         if let Err(err) = self.chain.stop() {
             errs.push(err.to_string());
         }
-        if let Err(err) = self.level_db.close() {
-            errs.push(err.to_string());
+        match ZenonError::join(errs) {
+            None => Ok(()),
+            Some(err) => Err(err),
         }
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(ZenonError::Other(errs.join("; ")))
+    }
+
+    fn unregister_spork_listener(&self) {
+        let listener = self.spork_listener.lock().clone();
+        if let Some(listener) = listener {
+            let dyn_listener: Arc<dyn MomentumEventListener> = listener;
+            self.chain.unregister(&dyn_listener);
         }
+    }
+
+    async fn stop_pillar_once(&self) -> Result<(), ZenonError> {
+        if self.pillar_stopped.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.pillar.stop().await.map_err(ZenonError::from)
     }
 }
 
@@ -271,13 +441,15 @@ impl Zenon for ZenonImpl {
     }
 
     fn start(&self) -> Result<(), ZenonError> {
-        // Strict startup order (PORTING.md §5.2):
-        // chain -> consensus -> evPrinter -> subscribe -> pillar -> protocol (LAST)
         self.chain.start()?;
         self.consensus.start()?;
         self.ev_printer.start()?;
         if let Some(sub) = self.subscribe.read().clone() {
             sub.start()?;
+        }
+        let listener = self.spork_listener.lock().clone();
+        if let Some(listener) = listener {
+            attach_spork_listener(&self.chain, &listener);
         }
         self.pillar.start()?;
         self.protocol.start();
@@ -286,12 +458,8 @@ impl Zenon for ZenonImpl {
 
     fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
         Box::pin(async move {
-            // Strict reverse stop order (PORTING.md §5.2):
-            // protocol (FIRST) -> pillar -> subscribe -> evPrinter -> consensus -> chain -> db.close()
-            self.protocol.stop().await;
-
             let mut errs: Vec<String> = Vec::new();
-            if let Err(err) = self.pillar.stop().await {
+            if let Err(err) = self.stop_pillar_once().await {
                 errs.push(err.to_string());
             }
             let sub = self.subscribe.read().clone();
@@ -300,33 +468,36 @@ impl Zenon for ZenonImpl {
                     errs.push(err.to_string());
                 }
             }
+            self.protocol.stop().await;
+            self.unregister_spork_listener();
             if let Err(err) = self.ev_printer.stop() {
                 errs.push(err.to_string());
             }
-            if let Err(err) = self.consensus.stop() {
+            self.tasks.cancel_and_join_all().await;
+            if let Err(err) = self.consensus.stop_async().await {
                 errs.push(err.to_string());
             }
+            // Stage-5 drain barrier + store close.
             if let Err(err) = self.chain.stop() {
                 errs.push(err.to_string());
             }
-            if let Err(err) = self.level_db.close() {
-                errs.push(err.to_string());
-            }
-
-            match errs.len() {
-                0 => Ok(()),
-                1 => Err(ZenonError::Other(errs.remove(0))),
-                _ => Err(ZenonError::Multiple(errs)),
+            match ZenonError::join(errs) {
+                None => Ok(()),
+                Some(err) => Err(err),
             }
         })
     }
 
-    fn chain(&self) -> Arc<dyn Chain> {
+    fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        Box::pin(self.stop_pillar_once())
+    }
+
+    fn chain(&self) -> Arc<Chain> {
         Arc::clone(&self.chain)
     }
 
     fn consensus(&self) -> Arc<dyn Consensus> {
-        Arc::clone(&self.consensus)
+        Arc::clone(&self.consensus) as Arc<dyn Consensus>
     }
 
     fn verifier(&self) -> Option<Arc<dyn Verifier>> {
@@ -338,7 +509,7 @@ impl Zenon for ZenonImpl {
     }
 
     fn producer(&self) -> Option<Arc<dyn PillarManager>> {
-        Some(Arc::clone(&self.pillar))
+        Some(Arc::clone(&self.pillar) as Arc<dyn PillarManager>)
     }
 
     fn config(&self) -> Option<&ZenonConfig> {
@@ -368,85 +539,205 @@ impl Zenon for ZenonImpl {
     fn subscribe_server(&self) -> Option<Arc<dyn SubscribeHook>> {
         self.subscribe.read().clone()
     }
+
+    fn background_tasks(&self) -> Option<Arc<TaskGroup>> {
+        Some(Arc::clone(&self.tasks))
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal.error()
+    }
+
+    fn halted(&self) -> Option<CancellationToken> {
+        Some(self.fatal.halted())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use tempfile::TempDir;
+    use zenon_common::fs_lock::ScratchDir;
+
+    fn genesis() -> Option<Arc<dyn zenon_chain::Genesis>> {
+        Some(zenon_genesis::make_embedded_genesis_config().expect("embedded genesis"))
+    }
 
     /// Port of Go `TestNewZenonCacheOpenFailureStopsNom` (`zenon/zenon_test.go:15-48`).
+    ///
+    /// v2 keeps chain, cache and consensus in one store, so the failure point is the store
+    /// directory itself: a blocked `<DataDir>/nom` must fail construction with an error naming
+    /// the chain database, leave the blocker untouched, and hold no lock — a second engine opens
+    /// the same data directory cleanly once the blocker is removed, and the reopened store can
+    /// be closed again.
     #[test]
     fn test_new_zenon_cache_open_failure_stops_nom() {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = ScratchDir::new("zenon-node-zenon-open-fail").expect("tempdir");
 
-        // Block the cache DB by placing a regular file where the DB expects a directory.
-        fs::write(dir.path().join("cache"), b"blocker").expect("write blocker");
+        // Block the store by placing a regular file where the DB expects a directory.
+        fs::write(dir.path().join("nom"), b"blocker").expect("write blocker");
 
         let cfg = ZenonConfig {
             data_dir: dir.path().to_path_buf(),
-            genesis_config: None,
+            genesis_config: genesis(),
             ..ZenonConfig::default()
         };
 
         let err = match new_zenon(cfg.clone()) {
-            Ok(_) => panic!("expected new_zenon to fail when cache DB cannot be opened"),
+            Ok(_) => panic!("expected new_zenon to fail when the store cannot be opened"),
             Err(e) => e,
         };
         assert!(
-            err.to_string().contains("cache"),
-            "expected error to mention cache, got: {err}"
+            err.to_string().contains("open chain database"),
+            "expected error to mention the chain database, got: {err}"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("nom")).expect("blocker kept"),
+            b"blocker"
         );
 
-        // The nom directory must exist AND its lock must have been released by the cleanup path,
-        // verified directly by reopening nom cleanly.
+        fs::remove_file(dir.path().join("nom")).expect("remove blocker");
+        let reopened = new_zenon(cfg).expect("store must open after the blocker is removed");
+        reopened.close_unstarted().expect("close reopened store");
+    }
+
+    /// Port of Go `TestNewZenonConsensusOpenFailureStopsNomAndCache`
+    /// (`zenon/zenon_test.go:54-82`).
+    ///
+    /// The consensus tables live in the same store as nom and cache: a store that is already
+    /// open (locked) by a first engine must make a second construction fail with an error
+    /// naming the chain database, without disturbing the first engine, and closing the first
+    /// engine must release the store so it reopens cleanly.
+    #[test]
+    fn test_new_zenon_consensus_open_failure_stops_nom_and_cache() {
+        let dir = ScratchDir::new("zenon-node-zenon-locked").expect("tempdir");
+        let cfg = ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            genesis_config: genesis(),
+            ..ZenonConfig::default()
+        };
+
+        let first = new_zenon(cfg.clone()).expect("first engine opens the store");
+        let err = match new_zenon(cfg.clone()) {
+            Ok(_) => panic!("expected new_zenon to fail while the store is held open"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("open chain database"),
+            "expected error to mention the chain database, got: {err}"
+        );
         assert!(
             dir.path().join("nom").exists(),
             "nom directory missing after failed new_zenon"
         );
-        let reopened = cfg
-            .new_db_manager("nom")
-            .expect("nom DB lock must be released after failed new_zenon");
-        reopened.stop().expect("stop reopened nom DB");
+
+        first.close_unstarted().expect("close first engine");
+        drop(first);
+        let reopened = new_zenon(cfg).expect("store lock must be released after close");
+        reopened.close_unstarted().expect("close reopened store");
     }
 
-    /// Port of Go `TestNewZenonConsensusOpenFailureStopsNomAndCache` (`zenon/zenon_test.go:54-82`).
-    #[test]
-    fn test_new_zenon_consensus_open_failure_stops_nom_and_cache() {
-        let dir = TempDir::new().expect("tempdir");
+    /// Embedded genesis plus one spork stored in the spork contract at height 1.
+    fn genesis_with_spork(
+        spork: zenon_abi::definition::Spork,
+    ) -> Option<Arc<dyn zenon_chain::Genesis>> {
+        let mut cfg = zenon_genesis::embedded_genesis().clone();
+        cfg.spork_config
+            .get_or_insert_with(zenon_genesis::config::SporkConfig::default)
+            .sporks
+            .push(Some(spork));
+        Some(zenon_genesis::new_genesis(&cfg))
+    }
 
-        // Block the consensus DB by placing a regular file where the DB expects a directory.
-        fs::write(dir.path().join("consensus"), b"blocker").expect("write blocker");
-
-        let cfg = ZenonConfig {
-            data_dir: dir.path().to_path_buf(),
-            genesis_config: None,
-            ..ZenonConfig::default()
-        };
-
-        let err = match new_zenon(cfg.clone()) {
-            Ok(_) => panic!("expected new_zenon to fail when consensus DB cannot be opened"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("consensus"),
-            "expected error to mention consensus, got: {err}"
-        );
-
-        // Both nom and cache directories exist AND both DB locks were released cleanly.
-        for sub in ["nom", "cache"] {
-            assert!(
-                dir.path().join(sub).exists(),
-                "{sub} directory missing after failed new_zenon"
-            );
+    fn spork(id: zenon_common::types::Hash, activated: bool) -> zenon_abi::definition::Spork {
+        zenon_abi::definition::Spork {
+            id,
+            name: "future-spork".into(),
+            description: "not implemented by this binary".into(),
+            activated,
+            enforcement_height: 1,
         }
-        let reopened_nom = cfg
-            .new_db_manager("nom")
-            .expect("nom DB lock must be released after consensus open failure");
-        reopened_nom.stop().expect("stop reopened nom DB");
-        let reopened_cache = new_cache_db_manager(dir.path())
-            .expect("cache DB lock must be released after consensus open failure");
-        reopened_cache.stop().expect("stop reopened cache DB");
+    }
+
+    /// Fail-closed start-up spork check (plan §7.1 step 4, Go `chain.Init`): a data directory
+    /// whose stored frontier has an ACTIVE spork that this binary does not implement refuses to
+    /// start — `Zenon::init`, the first step of `Node::start`, returns the "can't start node"
+    /// error. The store is first written by a binary that implements the spork (a spork can
+    /// never be inserted while unimplemented), then reopened by one that does not; the same
+    /// spork merely created (not activated) starts normally.
+    #[test]
+    fn start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier() {
+        let unknown = zenon_common::types::Hash([0xfe; 32]);
+        assert!(!ProtocolParams::default().is_spork_implemented(&unknown));
+        let mut upgraded = ProtocolParams::default();
+        upgraded.implemented_sporks.insert(unknown);
+        let upgraded = Arc::new(upgraded);
+        for activated in [true, false] {
+            let dir = ScratchDir::new("zenon-node-unimplemented-spork").expect("tempdir");
+            let cfg = ZenonConfig {
+                data_dir: dir.path().to_path_buf(),
+                genesis_config: genesis_with_spork(spork(unknown, activated)),
+                ..ZenonConfig::default()
+            };
+            let writer = new_zenon(ZenonConfig {
+                params: Arc::clone(&upgraded),
+                ..cfg.clone()
+            })
+            .expect("a binary implementing the spork writes the store");
+            Zenon::init(&*writer).expect("the implementing binary starts");
+            writer.close_unstarted().expect("close store");
+            drop(writer);
+
+            let z = new_zenon(cfg).expect("store reopens");
+            let res = Zenon::init(&*z);
+            if activated {
+                let err = res.expect_err("an active unimplemented spork must refuse the start");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("can't start node: unimplemented spork(s) active at height 1"),
+                    "{msg}"
+                );
+                assert!(msg.contains("future-spork"), "{msg}");
+            } else {
+                res.expect("an inactive unknown spork does not block the start");
+            }
+            z.close_unstarted().expect("close store");
+        }
+    }
+
+    // `NodeFatalPolicy::ReturnError` (libznn, tests): a fatal canonical-state failure is
+    // recorded (first failure wins) and halts the node through `FatalState::halted`; the
+    // handler returns instead of exiting the process.
+    #[test]
+    fn return_error_fatal_policy_records_first_failure_and_halts() {
+        let state = FatalState::new();
+        let handler = fatal_handler_for(NodeFatalPolicy::ReturnError, &state);
+        let halted = state.halted();
+        assert!(!halted.is_cancelled());
+        assert_eq!(state.error(), None);
+
+        let first = ProtocolError::Wire {
+            code: zenon_protocol::protocol::ErrCode::Decode,
+            detail: "first".into(),
+        };
+        handler("canonical state uncertain", &first);
+        assert!(halted.is_cancelled(), "a fatal failure halts the node");
+        let recorded = state.error().expect("the failure is recorded");
+        assert!(
+            recorded.starts_with("canonical state uncertain: "),
+            "{recorded}"
+        );
+        assert!(recorded.contains("first"), "{recorded}");
+
+        let second = ProtocolError::Wire {
+            code: zenon_protocol::protocol::ErrCode::Decode,
+            detail: "second".into(),
+        };
+        handler("later failure", &second);
+        assert_eq!(
+            state.error().as_deref(),
+            Some(recorded.as_str()),
+            "first failure wins"
+        );
     }
 }

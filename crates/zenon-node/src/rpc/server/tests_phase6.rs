@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, Method, Request, StatusCode};
-use axum::routing::{any, post};
-use axum::Router;
-use futures::SinkExt;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::{header, Method, Request, StatusCode};
+use crate::rpc::transport::http::{to_bytes, Body};
+use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -115,7 +118,7 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let srv_http = Arc::clone(&srv);
     let app = Router::new().route(
         "/",
-        post(move |req: Request<Body>| {
+        any(move |req: Request| {
             let s = Arc::clone(&srv_http);
             async move { serve_http(&s, req).await }
         }),
@@ -123,24 +126,17 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let url = format!("http://{addr}/");
-    let http = reqwest::Client::new();
 
     // Launch a 5-call batch whose 1st call blocks until server-side ctx cancels.
     let batch_body = step_batch_body(5);
     let req_task = {
-        let http = http.clone();
         let url = url.clone();
         tokio::spawn(async move {
-            let _ = http
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(batch_body)
-                .send()
-                .await;
+            let _ = http_post(&url, &[], batch_body.as_bytes(), None).await;
         })
     };
 
@@ -150,14 +146,15 @@ async fn test_http_batch_stops_when_client_is_gone() {
         .expect("first batch call started");
 
     // Verify slot is saturated (503).
-    let overloaded = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":99,"method":"batch.ping","params":[]}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let overloaded = http_post(
+        &url,
+        &[],
+        br#"{"jsonrpc":"2.0","id":99,"method":"batch.ping","params":[]}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(overloaded.status, StatusCode::SERVICE_UNAVAILABLE);
 
     // Abort the client HTTP request (closes TCP connection).
     req_task.abort();
@@ -174,15 +171,16 @@ async fn test_http_batch_stops_when_client_is_gone() {
     }
 
     // Next request is served cleanly and only call #1 ever ran.
-    let ok_resp = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":100,"method":"batch.ping","params":[]}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let body: Value = ok_resp.json().await.unwrap();
+    let ok_resp = http_post(
+        &url,
+        &[],
+        br#"{"jsonrpc":"2.0","id":100,"method":"batch.ping","params":[]}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&ok_resp.body).unwrap();
     assert_eq!(body["result"], json!("pong"));
     assert_eq!(
         svc.started.load(Ordering::Acquire),
@@ -207,23 +205,21 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
 
     let app = Router::new().route(
         "/ws",
-        any(
-            move |ws: WebSocketUpgrade, headers: axum::http::HeaderMap| {
+        ws_handler(
+            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
                 let s = Arc::clone(&srv_ws);
                 let v = validator.clone();
                 let done = Arc::clone(&served_done_ws);
                 async move {
                     if !v.check_headers(&headers) {
-                        return axum::response::Response::builder()
+                        return crate::rpc::transport::http::Response::builder()
                             .status(StatusCode::FORBIDDEN)
                             .body(Body::empty())
                             .unwrap();
                     }
                     ws.on_upgrade(move |socket| async move {
-                        let codec = crate::rpc::server::AxumWebsocketCodec::new(
-                            socket,
-                            "test-ws".to_owned(),
-                        );
+                        let codec =
+                            crate::rpc::server::WebsocketCodec::new(socket, "test-ws".to_owned());
                         s.serve_codec(codec, crate::rpc::server::CodecOption(0))
                             .await;
                         done.notify_waiters();
@@ -236,15 +232,13 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let ws_url = format!("ws://{addr}/ws");
-    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut ws_stream = ws_connect(&ws_url).await;
     ws_stream
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            step_batch_body(5).into(),
-        ))
+        .send(crate::rpc::transport::ws::Message::Text(step_batch_body(5)))
         .await
         .unwrap();
 

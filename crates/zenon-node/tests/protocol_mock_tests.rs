@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{ACCOUNT_BLOCK_BASE_PLASMA, PILLAR_QSR_STAKE_BASE_AMOUNT};
 use zenon_abi::definition::{
@@ -26,23 +24,19 @@ use zenon_abi::definition::{
     DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT,
     SET_VARIABLES_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
 };
-use zenon_chain::cache::storage::ROLLBACK_CACHE_SIZE;
-use zenon_chain::store::{
-    Account as AccountStore, Cache as CacheStore, Genesis, Momentum as MomentumStore,
-};
-use zenon_chain::{
-    AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-    MomentumEventManager, MomentumPool, RemovedMomentum, UncommittedSnapshot,
-};
-use zenon_common::db::{new_mem_db, Patch};
+use zenon_chain::cache::ROLLBACK_CACHE_SIZE;
+use zenon_chain::{Chain, ChainTestHooks, Genesis as _, MomentumEventListener};
 use zenon_common::errors::fail_if_err;
+use zenon_common::math::{WireInt, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::sync::Mutex;
 use zenon_common::types::{
     Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
 };
-use zenon_consensus::{new_consensus_with_params, Consensus, ConsensusVerifier};
+use zenon_consensus::{Consensus, ConsensusVerifier};
 use zenon_genesis::mock as g;
+use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{
     new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
 };
@@ -57,15 +51,11 @@ use zenon_protocol::downloader::{
     AbsoluteHashFetcherFn, BlockFetcherFn, Config as DownloaderConfig, Downloader,
     RelativeHashFetcherFn,
 };
-use zenon_protocol::sidechain_rejection::{
-    BatchRejected, SideChainRejected, ERR_SIDE_CHAIN_KNOWN_INVALID,
-};
 use zenon_protocol::{
     new_chain_bridge_with_clock, tokio_now, ChainBridge, ChainBridgeImpl, ChainManager,
-    Error as ProtoError, FatalHandler, ImportDeferredError, ProtocolManager, SteppedClock, TxPool,
-    ERR_BATCH_INCONCLUSIVE, ERR_BATCH_MISPLACED, ERR_BATCH_REJECTED, ERR_IMPORT_DEFERRED,
-    PROTOCOL_VERSIONS,
+    Error as ProtoError, FatalHandler, ProtocolManager, SteppedClock, TxPool, PROTOCOL_VERSIONS,
 };
+use zenon_store::Patch;
 use zenon_vm::verifier::{
     max_momentum_content_with_params, new_verifier_with_params, AccountBlockVerifier,
     CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError,
@@ -74,7 +64,6 @@ use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor,
     VmExecError,
 };
-use zenon_wallet::KeyPair;
 
 // =============================================================================
 // Shared test fixtures & wrappers
@@ -104,259 +93,59 @@ fn make_canonical_plasma_fn(params: Arc<ProtocolParams>) -> CanonicalBasePlasmaF
     })
 }
 
-/// Instrumented `Chain` decorator counting rollbacks, snapshots, force-adds, restores,
-/// `get_momentum_store` calls, and supporting injected commit failures.
-struct InstrumentedChain {
-    inner: Arc<dyn Chain>,
-    rollbacks: AtomicUsize,
-    snapshots: AtomicUsize,
-    restores: AtomicUsize,
-    get_momentum_store_calls: AtomicUsize,
-    get_momentum_store_by_id: Mutex<HashMap<HashHeight, usize>>,
-    panic_account_store_at: Mutex<Option<HashHeight>>,
-    force_added: Mutex<Vec<HashHeight>>,
-    fail_commit_of: Mutex<Option<Hash>>,
-    fail_after_commit_of: Mutex<Option<Hash>>,
+/// Attaches fresh [`ChainTestHooks`] to `chain`: the call counters and fault injectors of Go's
+/// `rollbackCountingChain` / `snapshotCountingChain` / `extensionGuardChain` decorators.
+fn chain_hooks(chain: &Arc<Chain>) -> Arc<ChainTestHooks> {
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    hooks
 }
 
-impl InstrumentedChain {
-    fn new(inner: Arc<dyn Chain>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            rollbacks: AtomicUsize::new(0),
-            snapshots: AtomicUsize::new(0),
-            restores: AtomicUsize::new(0),
-            get_momentum_store_calls: AtomicUsize::new(0),
-            get_momentum_store_by_id: Mutex::new(HashMap::new()),
-            panic_account_store_at: Mutex::new(None),
-            force_added: Mutex::new(Vec::new()),
-            fail_commit_of: Mutex::new(None),
-            fail_after_commit_of: Mutex::new(None),
-        })
-    }
-
-    fn rollbacks(&self) -> usize {
-        self.rollbacks.load(Ordering::SeqCst)
-    }
-
-    fn snapshots(&self) -> usize {
-        self.snapshots.load(Ordering::SeqCst)
-    }
-
-    fn restores(&self) -> usize {
-        self.restores.load(Ordering::SeqCst)
-    }
-
-    fn force_added(&self) -> Vec<HashHeight> {
-        self.force_added.lock().clone()
-    }
-
-    fn get_momentum_store_calls(&self) -> usize {
-        self.get_momentum_store_calls.load(Ordering::SeqCst)
-    }
-
-    fn get_momentum_store_count(&self, id: HashHeight) -> usize {
-        *self.get_momentum_store_by_id.lock().get(&id).unwrap_or(&0)
-    }
-
-    fn set_panic_account_store_at(&self, id: Option<HashHeight>) {
-        *self.panic_account_store_at.lock() = id;
-    }
-
-    fn reset_counts(&self) {
-        self.rollbacks.store(0, Ordering::SeqCst);
-        self.snapshots.store(0, Ordering::SeqCst);
-        self.restores.store(0, Ordering::SeqCst);
-        self.get_momentum_store_calls.store(0, Ordering::SeqCst);
-        self.get_momentum_store_by_id.lock().clear();
-        self.force_added.lock().clear();
-    }
-
-    fn set_fail_commit_of(&self, h: Option<Hash>) {
-        *self.fail_commit_of.lock() = h;
-    }
-
-    fn set_fail_after_commit_of(&self, h: Option<Hash>) {
-        *self.fail_after_commit_of.lock() = h;
-    }
+/// `SideChainRejected` view (v1 `side_chain_rejected(&err)`).
+struct SideChainRejectedRef<'a> {
+    momentum: HashHeight,
+    #[allow(dead_code)]
+    cause: &'a ProtoError,
 }
 
-impl Genesis for InstrumentedChain {
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_momentum(&self) -> Momentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-}
-
-impl MomentumEventManager for InstrumentedChain {
-    fn register(&self, listener: Arc<dyn MomentumEventListener>) {
-        self.inner.register(listener)
-    }
-    fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
-        self.inner.unregister(listener)
-    }
-}
-
-impl MomentumPool for InstrumentedChain {
-    fn capture_branch_above(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.inner.capture_branch_above(insert_guard, identifier)
-    }
-    fn add_momentum_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        let ident = transaction.momentum.identifier();
-        if *self.fail_commit_of.lock() == Some(ident.hash) {
-            return Err(ChainError::Other(format!(
-                "injected commit failure for {ident:?}"
-            )));
+fn side_chain_rejected(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let ProtoError::SideChainRejected { momentum, cause } = e {
+            return Some(SideChainRejectedRef {
+                momentum: *momentum,
+                cause,
+            });
         }
-        self.inner
-            .add_momentum_transaction(insert_guard, transaction)?;
-        if *self.fail_after_commit_of.lock() == Some(ident.hash) {
-            return Err(ChainError::Other(format!(
-                "injected failure after commit of {ident:?}"
-            )));
+        cur = e.inner_proto();
+    }
+    None
+}
+
+/// v2 C3 anti-poisoning view of `err` (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §6.1, Bend
+/// `sync_reorg` law `stage4b_changes_hash_matches_serial`, Phase 6
+/// `chain_bridge::tests` precedent): a candidate whose served body the signed momentum does not
+/// commit to (an account block's hash, signature or public-key fields, an auto-receive
+/// `ChangesHash`, or the `ChangesHash` of a momentum with content) is refused as
+/// `UncommittedBody`: the serving peer is quarantined, but the candidate is not remembered, so
+/// its bytes are verified again on the next delivery. go-zenon `dev` refused the same candidates
+/// as `SideChainRejected` remembered by the served bytes (`ErrSideChainKnownInvalid` on retry).
+fn uncommitted_body(err: &ProtoError) -> Option<SideChainRejectedRef<'_>> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let ProtoError::UncommittedBody { momentum, cause } = e {
+            assert!(
+                !err.poisons_candidate_hash() && !err.is_side_chain_known_invalid(),
+                "UncommittedBody must never be remembered: {err:?}"
+            );
+            return Some(SideChainRejectedRef {
+                momentum: *momentum,
+                cause,
+            });
         }
-        Ok(())
+        cur = e.inner_proto();
     }
-    fn rollback_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        self.rollbacks.fetch_add(1, Ordering::SeqCst);
-        self.inner.rollback_to(insert_guard, identifier)
-    }
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_frontier_momentum_store()
-    }
-    fn get_momentum_store(&self, identifier: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        self.get_momentum_store_calls.fetch_add(1, Ordering::SeqCst);
-        *self
-            .get_momentum_store_by_id
-            .lock()
-            .entry(identifier)
-            .or_insert(0) += 1;
-        self.inner.get_momentum_store(identifier)
-    }
-}
-
-impl AccountPool for InstrumentedChain {
-    fn add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner
-            .add_account_block_transaction(insert_guard, transaction)
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.force_added.lock().push(transaction.block.identifier());
-        self.inner
-            .force_add_account_block_transaction(insert_guard, transaction)
-    }
-    fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
-        self.inner.get_patch(address, identifier)
-    }
-    fn get_account_store(
-        &self,
-        address: Address,
-        identifier: HashHeight,
-    ) -> Option<Arc<dyn AccountStore>> {
-        if *self.panic_account_store_at.lock() == Some(identifier) {
-            panic!("injected storage read failure");
-        }
-        self.inner.get_account_store(address, identifier)
-    }
-    fn get_frontier_account_store(&self, address: Address) -> Arc<dyn AccountStore> {
-        self.inner.get_frontier_account_store(address)
-    }
-    fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.inner.get_new_momentum_content()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        self.inner.get_all_uncommitted_account_blocks()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        self.inner
-            .get_uncommitted_account_blocks_by_address(address)
-    }
-    fn snapshot_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        addresses: &[Address],
-    ) -> UncommittedSnapshot {
-        self.snapshots.fetch_add(1, Ordering::SeqCst);
-        self.inner.snapshot_uncommitted(insert_guard, addresses)
-    }
-    fn restore_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        snapshot: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.restores.fetch_add(1, Ordering::SeqCst);
-        self.inner.restore_uncommitted(insert_guard, snapshot)
-    }
-}
-
-impl ChainCache for InstrumentedChain {
-    fn update_cache(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        detailed: &DetailedMomentum,
-        changes: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.update_cache(insert_guard, detailed, changes)
-    }
-    fn rollback_cache_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        self.inner.rollback_cache_to(insert_guard, identifier)
-    }
-    fn get_cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheStore>> {
-        self.inner.get_cache_store(identifier)
-    }
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn CacheStore>> {
-        self.inner.get_frontier_cache_store()
-    }
-}
-
-impl Chain for InstrumentedChain {
-    fn init(&self) -> Result<(), ChainError> {
-        self.inner.init()
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        self.inner.start()
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        self.inner.stop()
-    }
-    fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(reason)
-    }
+    None
 }
 
 struct CountingVerifier {
@@ -429,24 +218,23 @@ impl ConsensusVerifier for ConsensusVerifierAdapter {
 
 fn bridge_on_with_plasma(
     z: &Arc<MockZenonImpl>,
-    counting: Arc<InstrumentedChain>,
     plasma_fn: CanonicalBasePlasmaFunc,
 ) -> (Arc<CountingVerifier>, Arc<ChainBridgeImpl>) {
     let params = z.params();
     let supervisor = Arc::new(new_supervisor_with_params(
-        Some(Arc::clone(&counting) as Arc<dyn Chain>),
+        Some(z.chain()),
         Some(z.consensus()),
         Arc::clone(&params),
     ));
     let raw_verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-        Arc::clone(&counting) as Arc<dyn Chain>,
+        z.chain(),
         Some(z.consensus()),
         plasma_fn,
         params,
     ));
     let counting_verifier = CountingVerifier::new(raw_verifier);
     let bridge = Arc::new(new_chain_bridge_with_clock(
-        counting as Arc<dyn Chain>,
+        z.chain(),
         Arc::new(ConsensusVerifierAdapter(z.consensus())),
         Arc::clone(&counting_verifier) as Arc<dyn Verifier>,
         supervisor,
@@ -459,16 +247,12 @@ fn bridge_on_with_plasma(
 fn new_side_chain_bridge(
     z: &Arc<MockZenonImpl>,
 ) -> (
-    Arc<InstrumentedChain>,
+    Arc<ChainTestHooks>,
     Arc<CountingVerifier>,
     Arc<ChainBridgeImpl>,
 ) {
-    let counting = InstrumentedChain::new(z.chain());
-    let (v, b) = bridge_on_with_plasma(
-        z,
-        Arc::clone(&counting),
-        make_canonical_plasma_fn(z.params()),
-    );
+    let counting = chain_hooks(&z.chain());
+    let (v, b) = bridge_on_with_plasma(z, make_canonical_plasma_fn(z.params()));
     (counting, v, b)
 }
 
@@ -480,7 +264,7 @@ struct ChainSnapshot {
     balances: BTreeMap<Address, String>,
 }
 
-fn snapshot_chain(c: &Arc<dyn Chain>) -> ChainSnapshot {
+fn snapshot_chain(c: &Arc<Chain>) -> ChainSnapshot {
     let store = c.get_frontier_momentum_store().unwrap();
     let frontier = store.get_frontier_momentum().unwrap().unwrap();
     let cache_frontier = c.get_frontier_cache_store().unwrap().identifier();
@@ -499,7 +283,7 @@ fn snapshot_chain(c: &Arc<dyn Chain>) -> ChainSnapshot {
         PILLAR_CONTRACT,
     ] {
         let bal = store
-            .get_account_store(addr)
+            .account_store(addr)
             .get_balance(ZNN_TOKEN_STANDARD)
             .unwrap();
         balances.insert(addr, bal.to_string());
@@ -512,13 +296,16 @@ fn snapshot_chain(c: &Arc<dyn Chain>) -> ChainSnapshot {
     }
 }
 
-fn expect_chain_equals(c: &Arc<dyn Chain>, expected: &ChainSnapshot) {
+fn expect_chain_equals(c: &Arc<Chain>, expected: &ChainSnapshot) {
     assert_eq!(snapshot_chain(c), *expected);
 }
 
-fn expect_frontier_at(c: &Arc<dyn Chain>, m: &Momentum) {
+fn expect_frontier_at(c: &Arc<Chain>, m: &Momentum) {
     assert_eq!(
-        c.get_frontier_momentum_store().unwrap().identifier(),
+        c.get_frontier_momentum_store()
+            .unwrap()
+            .identifier()
+            .unwrap(),
         m.identifier()
     );
     assert_eq!(
@@ -527,7 +314,7 @@ fn expect_frontier_at(c: &Arc<dyn Chain>, m: &Momentum) {
     );
 }
 
-fn momentum_at(c: &Arc<dyn Chain>, height: u64) -> Momentum {
+fn momentum_at(c: &Arc<Chain>, height: u64) -> Momentum {
     c.get_frontier_momentum_store()
         .unwrap()
         .get_momentum_by_height(height)
@@ -633,7 +420,7 @@ fn build_fork(
             address: g::USER1.address,
             to_address: g::USER2.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(amount),
+            amount: WireInt::from(amount),
             ..AccountBlock::default()
         },
         None,
@@ -684,7 +471,7 @@ fn byte_different_copy(block: &AccountBlock) -> AccountBlock {
 struct RestoreFixture {
     z: Arc<MockZenonImpl>,
     supervisor: Arc<Supervisor>,
-    counting: Arc<InstrumentedChain>,
+    counting: Arc<ChainTestHooks>,
     bridge: Arc<ChainBridgeImpl>,
     sends: [AccountBlock; 2],
     receive: AccountBlockTransaction,
@@ -703,7 +490,7 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -716,7 +503,7 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -743,7 +530,7 @@ fn new_restore_fixture(two_blocks: bool) -> RestoreFixture {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -799,7 +586,7 @@ impl RestoreFixture {
             address: g::USER1.address,
             to_address: g::USER2.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: WireInt::from(1_i64),
             ..AccountBlock::default()
         };
         let signer = kp_signer(&g::USER1);
@@ -826,7 +613,10 @@ impl RestoreFixture {
 
     fn expect_pool_chain_for(&self, addr: Address, blocks: &[&AccountBlock]) {
         let frontier = self.z.chain().get_frontier_account_store(addr);
-        assert_eq!(frontier.identifier(), blocks.last().unwrap().identifier());
+        assert_eq!(
+            frontier.identifier().unwrap(),
+            blocks.last().unwrap().identifier()
+        );
         for expected in blocks {
             let stored = frontier.by_height(expected.height).unwrap().unwrap();
             assert!(stored.equal_bytes(expected));
@@ -893,7 +683,10 @@ fn test_insert_chain_momentum_bytes_replace_pool_copy_of_same_block() {
     assert!(err.is_none(), "insert_chain failed: {err:?}");
 
     let frontier = f.z.chain().get_frontier_momentum_store().unwrap();
-    assert_eq!(frontier.identifier(), f.detailed.momentum.identifier());
+    assert_eq!(
+        frontier.identifier().unwrap(),
+        f.detailed.momentum.identifier()
+    );
     let committed = frontier
         .get_account_block(f.receive.block.header())
         .unwrap()
@@ -911,7 +704,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     // Empty slice rejected before indexing.
     let (_, err) = bridge.insert_chain(&[]);
@@ -921,7 +715,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         frontier
     );
 
@@ -936,7 +731,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         frontier
     );
 
@@ -961,7 +757,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         frontier
     );
 
@@ -971,7 +768,7 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
             address: g::USER1.address,
             to_address: g::USER2.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: WireInt::from(1_i64),
             ..AccountBlock::default()
         },
         None,
@@ -1002,7 +799,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     let missing_block = Arc::new(DetailedMomentum {
         momentum: detailed.momentum.clone(),
@@ -1014,7 +812,8 @@ fn test_insert_chain_rejects_empty_and_nil_input() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         before
     );
     z.stop_panic();
@@ -1043,7 +842,8 @@ fn test_insert_chain_failed_momentum_keeps_pool_copy_and_descendant() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
     f.expect_pool_chain_for(g::USER2.address, &[&f.receive.block, &descendant.block]);
@@ -1055,7 +855,8 @@ fn test_insert_chain_failed_momentum_keeps_pool_copy_and_descendant() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.detailed.momentum.identifier()
     );
     f.z.stop_panic();
@@ -1080,7 +881,8 @@ fn test_insert_chain_failed_momentum_keeps_competing_pool_chain() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
     f.expect_pool_chain_for(g::USER2.address, &[&first.block, &second.block]);
@@ -1108,7 +910,8 @@ fn test_insert_chain_failure_after_commit_does_not_restore_stale_pool() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.detailed.momentum.identifier()
     );
     let stored =
@@ -1139,7 +942,8 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
     let user2_before =
         f.z.chain()
             .get_frontier_account_store(g::USER2.address)
-            .identifier();
+            .identifier()
+            .unwrap();
 
     let mut broken = second.clone();
     broken.signature[0] ^= 0xff;
@@ -1163,14 +967,16 @@ fn test_insert_chain_second_block_failure_restores_first_block_replacement() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
     f.expect_pool_chain_for(g::USER1.address, &[&pool_copy, &descendant.block]);
     assert_eq!(
         f.z.chain()
             .get_frontier_account_store(g::USER2.address)
-            .identifier(),
+            .identifier()
+            .unwrap(),
         user2_before
     );
 
@@ -1212,7 +1018,8 @@ fn test_insert_chain_rejects_malformed_prefetched_blocks_before_touching_pool() 
             f.z.chain()
                 .get_frontier_momentum_store()
                 .unwrap()
-                .identifier(),
+                .identifier()
+                .unwrap(),
             f.previous,
             "{name}: frontier"
         );
@@ -1243,7 +1050,8 @@ fn test_insert_chain_rejects_prefetched_blocks_out_of_content_order() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
 
@@ -1254,7 +1062,8 @@ fn test_insert_chain_rejects_prefetched_blocks_out_of_content_order() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.detailed.momentum.identifier()
     );
     f.z.stop_panic();
@@ -1278,7 +1087,8 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
 
@@ -1298,7 +1108,8 @@ fn test_insert_chain_rejects_duplicate_prefetched_blocks() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         f.previous
     );
     f.z.stop_panic();
@@ -1465,7 +1276,7 @@ fn test_insert_chain_restore_boundary_at_removed_branch_length() {
         let (_, err) = bridge.insert_chain(&candidates);
         assert!(
             err.as_ref()
-                .is_some_and(|e| e.is(&ERR_SIDE_CHAIN_KNOWN_INVALID)),
+                .is_some_and(|e| e.is_side_chain_known_invalid()),
             "{name}: retry should be known invalid, got {err:?}"
         );
         assert_eq!(counting.rollbacks(), rollbacks_before);
@@ -1635,23 +1446,23 @@ fn test_insert_chain_fork_head_is_judged_by_its_own_election() {
         "frontier election should disagree with fork head"
     );
 
-    let counting = InstrumentedChain::new(z.chain());
+    let counting = chain_hooks(&z.chain());
     let mut z_params = (*z.params()).clone();
     z_params.clock = Arc::new(zenon_common::time::RealClock);
     let z_params = Arc::new(z_params);
     let z_sup = Arc::new(new_supervisor_with_params(
-        Some(Arc::clone(&counting) as Arc<dyn Chain>),
+        Some(z.chain()),
         Some(z.consensus()),
         Arc::clone(&z_params),
     ));
     let z_ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-        Arc::clone(&counting) as Arc<dyn Chain>,
+        z.chain(),
         Some(z.consensus()),
         make_canonical_plasma_fn(Arc::clone(&z_params)),
         z_params,
     ));
     let bridge = Arc::new(new_chain_bridge_with_clock(
-        Arc::clone(&counting) as Arc<dyn Chain>,
+        z.chain(),
         Arc::new(ConsensusVerifierAdapter(z.consensus())),
         z_ver,
         z_sup,
@@ -1687,7 +1498,7 @@ fn test_insert_chain_rejected_side_chain_is_refused_before_rollback_on_retry() {
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
-    let rejected = err.find::<SideChainRejected>().expect("SideChainRejected");
+    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
     assert!(err
         .to_string()
         .contains(&VerifierError::MChangesHashInvalid.to_string()));
@@ -1697,13 +1508,13 @@ fn test_insert_chain_rejected_side_chain_is_refused_before_rollback_on_retry() {
     expect_chain_equals(&z.chain(), &before);
 
     let (_, err2) = bridge.insert_chain(&batch);
-    assert!(err2.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err2.unwrap().is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), rollbacks);
     expect_chain_equals(&z.chain(), &before);
 
     let descendant = detailed_of(&[head, tail.clone(), attacker_momentum(&tail, 8)]);
     let (_, err3) = bridge.insert_chain(&descendant);
-    assert!(err3.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err3.unwrap().is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), rollbacks);
     expect_chain_equals(&z.chain(), &before);
     z.stop_panic();
@@ -1719,7 +1530,7 @@ fn test_insert_chain_rejection_memory_does_not_refuse_another_fork() {
     let target = momentum_at(&z.chain(), 5);
     let head = producer_momentum(&z, &target, 6);
     let (_, err) = bridge.insert_chain(&detailed_of(&[head.clone(), attacker_momentum(&head, 7)]));
-    assert!(err.unwrap().find::<SideChainRejected>().is_some());
+    assert!(side_chain_rejected(&err.unwrap()).is_some());
     let rollbacks = counting.rollbacks();
 
     assert!(bridge.insert_chain(&fork).1.is_none());
@@ -1741,12 +1552,12 @@ fn test_insert_chain_pre_rollback_rejection_is_remembered_too() {
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
-    assert!(err.find::<SideChainRejected>().is_some());
-    assert!(!err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(side_chain_rejected(&err).is_some());
+    assert!(!err.is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
 
     let (_, err2) = bridge.insert_chain(&batch);
-    assert!(err2.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err2.unwrap().is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
     z.stop_panic();
@@ -1779,16 +1590,42 @@ async fn test_insert_chain_tampered_copy_does_not_poison_the_genuine_branch() {
         }
         assert_eq!(tampered[0].momentum.hash, fork[0].momentum.hash);
 
+        // The momentum signature is covered by the momentum hash, so that copy is remembered
+        // (go-zenon `dev`); the block signature is a body field the header does not commit to,
+        // so v2 refuses that copy as a non-remembered `UncommittedBody` (C3).
+        let remembered = mode == "momentum signature";
         let (_, err) = bridge.insert_chain(&tampered);
         let err = err.expect("tampered must reject");
-        assert!(err.find::<SideChainRejected>().is_some(), "mode={mode}");
+        let rejected = if remembered {
+            side_chain_rejected(&err)
+        } else {
+            uncommitted_body(&err)
+        }
+        .unwrap_or_else(|| panic!("mode={mode}: {err:?}"));
+        assert_eq!(
+            rejected.momentum,
+            fork[0].momentum.identifier(),
+            "mode={mode}"
+        );
+        if !remembered {
+            assert!(
+                matches!(
+                    rejected.cause.verifier_error(),
+                    Some(VerifierError::AbSignatureInvalid)
+                ),
+                "mode={mode}: {err:?}"
+            );
+        }
         expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
 
         let (_, err2) = bridge.insert_chain(&tampered);
-        assert!(
-            err2.as_ref().unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID),
-            "mode={mode}"
-        );
+        let err2 = err2.expect("tampered copy must be refused again");
+        if remembered {
+            assert!(err2.is_side_chain_known_invalid(), "mode={mode}: {err2:?}");
+        } else {
+            let again = uncommitted_body(&err2).unwrap_or_else(|| panic!("mode={mode}: {err2:?}"));
+            assert_eq!(again.momentum, fork[0].momentum.identifier(), "mode={mode}");
+        }
 
         let rollbacks = counting.rollbacks();
         assert!(bridge.insert_chain(&fork).1.is_none(), "mode={mode}");
@@ -1809,8 +1646,8 @@ fn test_insert_chain_mixed_batch_is_refused_before_rollback_and_does_not_poison_
 
     let (_, err) = bridge.insert_chain(&[competing[0].clone(), extension[0].clone()]);
     let err = err.expect("mixed batch must be refused");
-    assert!(err.find::<SideChainRejected>().is_none());
-    assert!(!err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(side_chain_rejected(&err).is_none());
+    assert!(!err.is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
 
@@ -1832,7 +1669,7 @@ fn test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_ext
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
-    let rejected = err.find::<SideChainRejected>().expect("SideChainRejected");
+    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
     assert_eq!(rejected.momentum, bad.identifier());
     assert_eq!(counting.rollbacks(), 1);
     expect_frontier_at(&z.chain(), &fork[1].momentum);
@@ -1840,8 +1677,8 @@ fn test_insert_chain_rejected_candidate_after_committed_prefix_is_refused_as_ext
 
     let (_, err2) = bridge.insert_chain(&batch);
     let err2 = err2.expect("retry refused as known invalid");
-    assert!(err2.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
-    assert!(err2.find::<SideChainRejected>().is_some());
+    assert!(err2.is_side_chain_known_invalid());
+    assert!(side_chain_rejected(&err2).is_some());
     assert_eq!(counting.rollbacks(), 1);
     expect_chain_equals(&z.chain(), &with_prefix);
     z.stop_panic();
@@ -1859,7 +1696,7 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
 
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
-    let rejected = err.find::<SideChainRejected>().expect("SideChainRejected");
+    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
     assert!(err
         .to_string()
         .contains(&VerifierError::MProducerInvalid.to_string()));
@@ -1869,14 +1706,14 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
 
     let (_, err2) = bridge.insert_chain(&batch);
     let err2 = err2.expect("retry known invalid");
-    assert!(err2.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
-    assert!(err2.find::<SideChainRejected>().is_some());
+    assert!(err2.is_side_chain_known_invalid());
+    assert!(side_chain_rejected(&err2).is_some());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
 
     let desc = detailed_of(&[bad.clone(), attacker_momentum(&bad, 8)]);
     let (_, err3) = bridge.insert_chain(&desc);
-    assert!(err3.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err3.unwrap().is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
     z.stop_panic();
@@ -1920,12 +1757,15 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
         let pool_before =
             f.z.chain()
                 .get_frontier_account_store(g::USER2.address)
-                .identifier();
+                .identifier()
+                .unwrap();
         let tampered = f.tampered_momentum();
 
+        // A non-empty momentum's ChangesHash mismatch is a C3 `UncommittedBody` (not
+        // remembered), whatever the pool holds.
         let (_, err) = f.bridge.insert_chain(&[Arc::clone(&tampered)]);
         let err = err.expect("tampered must reject");
-        let rejected = err.find::<SideChainRejected>().expect("SideChainRejected");
+        let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{mode}: {err:?}"));
         assert!(err
             .to_string()
             .contains(&VerifierError::MChangesHashInvalid.to_string()));
@@ -1934,13 +1774,15 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
             f.z.chain()
                 .get_frontier_momentum_store()
                 .unwrap()
-                .identifier(),
+                .identifier()
+                .unwrap(),
             f.previous
         );
         assert_eq!(
             f.z.chain()
                 .get_frontier_account_store(g::USER2.address)
-                .identifier(),
+                .identifier()
+                .unwrap(),
             pool_before
         );
         if let Some(ref expected) = pool_blocks {
@@ -1948,12 +1790,19 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
             f.expect_pool_chain_for(g::USER2.address, &refs);
         }
 
+        // Re-verified on retry (never remembered) and refused with the same verdict.
         let (_, err2) = f.bridge.insert_chain(&[tampered]);
-        assert!(err2.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+        let err2 = err2.expect("tampered must be refused again");
+        let again = uncommitted_body(&err2).unwrap_or_else(|| panic!("{mode}: {err2:?}"));
+        assert_eq!(again.momentum, f.detailed.momentum.identifier());
+        assert!(err2
+            .to_string()
+            .contains(&VerifierError::MChangesHashInvalid.to_string()));
         assert_eq!(
             f.z.chain()
                 .get_frontier_account_store(g::USER2.address)
-                .identifier(),
+                .identifier()
+                .unwrap(),
             pool_before
         );
 
@@ -1966,7 +1815,8 @@ fn test_insert_chain_pool_state_does_not_colour_a_remembered_verdict() {
             f.z.chain()
                 .get_frontier_momentum_store()
                 .unwrap()
-                .identifier(),
+                .identifier()
+                .unwrap(),
             f.detailed.momentum.identifier()
         );
         f.z.stop_panic();
@@ -1983,10 +1833,10 @@ async fn test_insert_chain_extension_rejection_is_remembered_and_quarantines_the
     let ext_batch = detailed_of(&[bad_ext.clone(), attacker_momentum(&bad_ext, 8)]);
     let (_, err) = bridge.insert_chain(&ext_batch);
     let err = err.expect("bad extension rejected");
-    assert!(err.find::<SideChainRejected>().is_some());
+    assert!(side_chain_rejected(&err).is_some());
     expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
     let (_, err2) = bridge.insert_chain(&ext_batch);
-    assert!(err2.as_ref().unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err2.as_ref().unwrap().is_side_chain_known_invalid());
     z.stop_panic();
 }
 
@@ -2005,7 +1855,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
                     .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
                     .unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: PILLAR_QSR_STAKE_BASE_AMOUNT.clone(),
+                amount: WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT),
                 ..AccountBlock::default()
             },
             None,
@@ -2024,41 +1874,31 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
 
     z.insert_momentums_to(confirm_height + 360);
     let pillar_store = z.chain().get_frontier_account_store(PILLAR_CONTRACT);
-    let mailbox = z
-        .chain()
-        .get_frontier_momentum_store()
-        .unwrap()
-        .get_account_mailbox(PILLAR_CONTRACT);
-    let head = pillar_store.sequencer_front(&*mailbox).unwrap();
+    let mailbox = z.chain().get_frontier_momentum_store().unwrap();
+    let mailbox = mailbox.account_mailbox(PILLAR_CONTRACT);
+    let head = pillar_store.sequencer_front(&mailbox).unwrap();
     assert_eq!(
         head.as_ref().map(|b| b.hash_height.hash),
         Some(send.hash),
         "expected PillarContract queue head to be send"
     );
 
-    let guarded = InstrumentedChain::new(z.chain());
-    let cs: Arc<dyn Consensus> = new_consensus_with_params(
-        new_mem_db(),
-        Arc::clone(&guarded) as Arc<dyn Chain>,
-        z.params(),
-        true,
-    );
-    cs.init().unwrap();
-    cs.start().unwrap();
+    let guarded = chain_hooks(&z.chain());
+    let cs: Arc<dyn Consensus> = z.consensus();
 
     let supervisor = Arc::new(new_supervisor_with_params(
-        Some(Arc::clone(&guarded) as Arc<dyn Chain>),
+        Some(z.chain()),
         Some(Arc::clone(&cs)),
         z.params(),
     ));
     let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-        Arc::clone(&guarded) as Arc<dyn Chain>,
+        z.chain(),
         Some(Arc::clone(&cs)),
         make_canonical_plasma_fn(z.params()),
         z.params(),
     ));
     let bridge = Arc::new(new_chain_bridge_with_clock(
-        Arc::clone(&guarded) as Arc<dyn Chain>,
+        z.chain(),
         Arc::new(ConsensusVerifierAdapter(Arc::clone(&cs))),
         verifier,
         Arc::clone(&supervisor),
@@ -2068,7 +1908,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
     guarded.reset_counts();
 
     let frontier = momentum_at(&z.chain(), confirm_height + 360);
-    let pillar_prev = pillar_store.identifier();
+    let pillar_prev = pillar_store.identifier().unwrap();
     let mut crafted = AccountBlock {
         version: 1,
         chain_identifier: frontier.chain_identifier,
@@ -2121,7 +1961,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         address: g::USER1.address,
         to_address: g::USER2.address,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(1),
+        amount: WireInt::from(1_i64),
         ..AccountBlock::default()
     };
     let sign_user1 = kp_signer(&g::USER1);
@@ -2164,7 +2004,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
     // deliveries followed by the genuine delivery via InsertChain.
     let genuine = build_signed_extension_momentum(&z, vec![exec.transaction.clone()]);
 
-    // 1. Tampered body under signed header -> SideChainRejected(ErrABHashInvalid), 0 lookups.
+    // 1. Tampered body under signed header -> C3 UncommittedBody(ErrABHashInvalid), 0 lookups.
     let mut tampered_body = exec.transaction.block.clone();
     tampered_body.data = b"tampered-body".to_vec();
     guarded.reset_counts();
@@ -2173,7 +2013,8 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         account_blocks: vec![tampered_body],
     })]);
     let err = err.expect("tampered body must reject");
-    assert!(err.find::<SideChainRejected>().is_some());
+    let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(rejected.momentum, genuine.momentum.identifier());
     assert!(
         err.to_string()
             .contains(&VerifierError::AbHashInvalid.to_string()),
@@ -2184,7 +2025,7 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         0
     );
 
-    // 2. Tampered unhashed signature field -> SideChainRejected(ErrABSignatureMustBeZero), 0 lookups.
+    // 2. Tampered unhashed signature field -> C3 UncommittedBody(ErrABSignatureMustBeZero), 0 lookups.
     let mut tampered_sig = exec.transaction.block.clone();
     tampered_sig.signature = b"invalid-embedded-signature".to_vec();
     guarded.reset_counts();
@@ -2193,7 +2034,8 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         account_blocks: vec![tampered_sig],
     })]);
     let err = err.expect("tampered sig must reject");
-    assert!(err.find::<SideChainRejected>().is_some());
+    let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(rejected.momentum, genuine.momentum.identifier());
     assert!(
         err.to_string()
             .contains(&VerifierError::AbSignatureMustBeZero.to_string()),
@@ -2204,7 +2046,8 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         0
     );
 
-    // 3. Repeated distinct deliveries with tampered ChangesHash -> reconstruct at most once.
+    // 3. Repeated distinct deliveries with tampered ChangesHash -> C3 UncommittedBody,
+    //    reconstruct at most once.
     for i in 0..4u8 {
         let mut tampered_ch = exec.transaction.block.clone();
         tampered_ch.changes_hash = Hash::new(&[b'a' + i, b'b', b'a', b'd']);
@@ -2214,7 +2057,12 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
             account_blocks: vec![tampered_ch],
         })]);
         let err = err.expect("tampered changes hash must reject");
-        assert!(err.find::<SideChainRejected>().is_some());
+        let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("attempt {i}: {err:?}"));
+        assert_eq!(
+            rejected.momentum,
+            genuine.momentum.identifier(),
+            "attempt {i}"
+        );
         assert!(
             err.to_string().contains("auto-receive")
                 || err.to_string().contains("changes-hash")
@@ -2252,8 +2100,6 @@ fn test_add_account_blocks_refuses_stale_embedded_head_while_preserving_local_an
         recv.as_ref().map(|b| b.hash),
         Some(exec.transaction.block.hash)
     );
-
-    cs.stop().unwrap();
     z.hold_inserts_for(None);
     z.stop_panic();
 }
@@ -2302,7 +2148,7 @@ fn test_insert_chain_moved_reports_only_retained_progress() {
         let side = detailed_of(&[head.clone(), attacker_momentum(&head, 7)]);
 
         let (_, moved, err) = bridge.insert_chain_moved(&side);
-        assert!(err.as_ref().unwrap().find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(err.as_ref().unwrap()).is_some());
         assert!(!moved);
         let rollbacks = counting.rollbacks();
         assert!(rollbacks > 0);
@@ -2310,7 +2156,7 @@ fn test_insert_chain_moved_reports_only_retained_progress() {
 
         for _ in 0..3 {
             let (_, moved, err) = bridge.insert_chain_moved(&side);
-            assert!(err.as_ref().unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+            assert!(err.as_ref().unwrap().is_side_chain_known_invalid());
             assert!(!moved);
             assert_eq!(counting.rollbacks(), rollbacks);
         }
@@ -2374,7 +2220,7 @@ fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
     assert!(err
         .to_string()
         .contains(&VerifierError::MHashInvalid.to_string()));
-    assert!(err.find::<BatchRejected>().is_none());
+    assert!(!err.is_batch_rejected());
     assert_eq!(counting.rollbacks(), 0);
 
     // Case B: two valid hashes that don't link -> index 1, BatchRejected(ERR_BATCH_REJECTED)
@@ -2382,8 +2228,8 @@ fn test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault() {
     let (idx, err) = bridge.insert_chain(&[detailed_of(&[own])[0].clone(), genuine[1].clone()]);
     let err = err.expect("must refuse");
     assert_eq!(idx, 1);
-    assert!(err.find::<BatchRejected>().is_some());
-    assert!(err.is(&ERR_BATCH_REJECTED));
+    assert!(err.is_batch_rejected());
+    assert!(err.is_batch_rejected());
     assert!(err.to_string().contains("do not chain"));
 
     // Genuine still inserts
@@ -2402,13 +2248,13 @@ fn test_insert_chain_shape_refusal_is_a_verdict_on_the_batch() {
     let (idx, err) = bridge.insert_chain(&not_longer);
     let err = err.expect("not longer refused");
     assert_eq!(idx, 1);
-    assert!(err.is(&ERR_BATCH_INCONCLUSIVE));
+    assert!(err.is_batch_inconclusive());
 
     let fork = build_fork(&z, 4, 6, 2);
     let (idx, err) = bridge.insert_chain(&fork[1..]);
     let err = err.expect("unlinkable refused");
     assert_eq!(idx, 0);
-    assert!(err.is(&ERR_BATCH_MISPLACED));
+    assert!(err.is_batch_misplaced());
     z.stop_panic();
 }
 
@@ -2429,7 +2275,7 @@ fn test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash
     let (idx, err) = bridge.insert_chain(&bad_known);
     let err = err.expect("altered refused");
     assert_eq!(idx, 0);
-    assert!(err.find::<BatchRejected>().is_none());
+    assert!(!err.is_batch_rejected());
     assert!(err
         .to_string()
         .contains(&VerifierError::MHashInvalid.to_string()));
@@ -2451,7 +2297,7 @@ fn content_blocks(n: usize) -> (MomentumContent, Vec<AccountBlock>) {
             to_address: g::USER2.address,
             height: (i + 1) as u64,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1),
+            amount: WireInt::from(1_i64),
             base_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
             ..AccountBlock::default()
         };
@@ -2569,7 +2415,7 @@ fn test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma() 
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -2709,7 +2555,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         address: g::SPORK.address,
         to_address: PLASMA_CONTRACT,
         token_standard: ZERO_TOKEN_STANDARD,
-        amount: BigInt::from(0),
+        amount: WireInt::from(0_i64),
         data: ABI_PLASMA
             .pack_method(
                 SET_VARIABLES_METHOD_NAME,
@@ -2729,6 +2575,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         .get_frontier_momentum_store()
         .unwrap()
         .identifier()
+        .unwrap()
         .height;
     z.insert_momentums_to(h + 2);
     call.expect_error(None);
@@ -2746,7 +2593,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         ceiling < legacy_limit && paid_blocks + 1 < ceiling,
         "ceiling {ceiling} and paid_blocks {paid_blocks} do not isolate plasma rules"
     );
-    let max_content = max_momentum_content_with_params(&*mstore, &z.params()).unwrap() as usize;
+    let max_content = max_momentum_content_with_params(&mstore, &z.params()).unwrap() as usize;
     assert_eq!(max_content, ceiling);
 
     // Advance two momentums so side-chain target carries the lowered budget.
@@ -2755,6 +2602,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         .get_frontier_momentum_store()
         .unwrap()
         .identifier()
+        .unwrap()
         .height;
     z.insert_momentums_to(frontier_h + 2);
     let original = snapshot_chain(&z.chain());
@@ -2792,7 +2640,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         let (counting, verifier, bridge) = new_side_chain_bridge(&z);
         let (_, err) = bridge.insert_chain(&make_side_listing(ceiling));
         let err = err.expect("expected block price refusal");
-        assert!(err.find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(&err).is_some());
         assert!(
             err.to_string()
                 .contains(&VerifierError::MBlockPriceTooSmall.to_string()),
@@ -2810,7 +2658,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
         let (counting, verifier, bridge) = new_side_chain_bridge(&z);
         let (_, err) = bridge.insert_chain(&make_side_listing(ceiling + 1));
         let err = err.expect("expected count refusal");
-        assert!(err.find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(&err).is_some());
         assert!(
             err.to_string()
                 .contains(&VerifierError::MContentTooBig.to_string()),
@@ -2847,7 +2695,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
             account_blocks: blocks,
         })]);
         let err = err.expect("expected count refusal on extension");
-        assert!(err.find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(&err).is_some());
         assert!(
             err.to_string()
                 .contains(&VerifierError::MContentTooBig.to_string()),
@@ -2869,7 +2717,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
                     address: g::USER1.address,
                     to_address: g::USER2.address,
                     token_standard: ZNN_TOKEN_STANDARD,
-                    amount: BigInt::from(1),
+                    amount: WireInt::from(1_i64),
                     ..AccountBlock::default()
                 },
                 None,
@@ -2915,7 +2763,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
             account_blocks: ordered,
         })]);
         let err = err.expect("over-budget paid sends must be refused");
-        assert!(err.find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(&err).is_some());
         assert!(
             err.to_string()
                 .contains(&VerifierError::MContentTooBig.to_string()),
@@ -3065,7 +2913,7 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
     let (counting, verifier, bridge) = new_side_chain_bridge(&z);
     let (_, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected dynamic-plasma verdict");
-    assert!(err.find::<SideChainRejected>().is_some());
+    assert!(side_chain_rejected(&err).is_some());
     assert!(err
         .to_string()
         .contains(&VerifierError::MBlockPriceTooSmall.to_string()));
@@ -3075,7 +2923,7 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
 
     let snapshots = counting.snapshots();
     let (_, err2) = bridge.insert_chain(&batch);
-    assert!(err2.unwrap().is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err2.unwrap().is_side_chain_known_invalid());
     assert_eq!(verifier.momentums(), 1);
     assert_eq!(counting.snapshots(), snapshots);
     assert_eq!(counting.rollbacks(), 0);
@@ -3113,12 +2961,11 @@ fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
         canonical_base_plasma_with_params(chain_opt.unwrap(), block, Arc::clone(&params_for_plasma))
             .map_err(|e| VerifierError::Other(e.to_string()))
     });
-    let counting = InstrumentedChain::new(z.chain());
-    let (verifier, bridge) = bridge_on_with_plasma(&z, Arc::clone(&counting), flaky_plasma);
+    let (verifier, bridge) = bridge_on_with_plasma(&z, flaky_plasma);
     let (_, err) = bridge.insert_chain(&post_side);
     let err = err.expect("store error");
     assert!(err.to_string().contains("test: momentum store read failed"));
-    assert!(err.find::<SideChainRejected>().is_none());
+    assert!(side_chain_rejected(&err).is_none());
     assert_eq!(verifier.momentums(), 1);
 
     // Healthy read -> re-verifies and hits ErrMBlockPriceTooSmall
@@ -3142,6 +2989,7 @@ fn local_hashes(z: &Arc<MockZenonImpl>) -> Vec<Hash> {
         .get_frontier_momentum_store()
         .unwrap()
         .identifier()
+        .unwrap()
         .height;
     (1..=h).map(|i| momentum_at(&z.chain(), i).hash).collect()
 }
@@ -3206,7 +3054,7 @@ async fn make_download_harness(
         Arc::new(move |ms| b4.insert_chain(ms)),
         Arc::new(move |id| d_drop.lock().push(id.to_string())),
         Some(Arc::new(move |id, err| {
-            if err.find::<SideChainRejected>().is_some() {
+            if side_chain_rejected(&err).is_some() {
                 d_quar.lock().push(id.to_string());
             }
         })),
@@ -3394,7 +3242,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     let supervisor = z.supervisor();
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
 
-    let fuse_amount = BigInt::from(100 * g::ZEXP);
+    let fuse_amount = WireInt::from(100 * g::ZEXP);
     let fuse_send = z
         .insert_send_block(
             AccountBlock {
@@ -3453,7 +3301,12 @@ fn test_sec_contract_receive_rules_across_rule_height() {
 
     // Tampered copy doubles refund while preserving parent hash.
     let mut tampered = honest.clone();
-    tampered.descendant_blocks[0].amount *= 2;
+    let doubled = tampered.descendant_blocks[0]
+        .amount
+        .as_u256()
+        .and_then(|a| a.checked_mul_u64(2))
+        .expect("refund amount doubles within u256");
+    tampered.descendant_blocks[0].amount = WireInt::from_u256(doubled);
     assert_eq!(tampered.hash, honest.hash);
 
     let rollback_to = |id: HashHeight| {
@@ -3501,7 +3354,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         tampered_momentum.identifier()
     );
     rollback_to(tampered_momentum.previous());
@@ -3539,7 +3393,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         tampered_momentum.previous()
     );
 
@@ -3555,7 +3410,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         tampered_momentum.previous()
     );
 
@@ -3566,7 +3422,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
         z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         tampered_momentum.identifier()
     );
 
@@ -3604,7 +3461,7 @@ fn build_signed_extension_momentum(
                     changes: tx
                         .changes
                         .as_ref()
-                        .map(|p| Patch::from_dump(p.dump()).unwrap()),
+                        .map(|p| Patch::from_dump(&p.dump()).unwrap()),
                 },
             ),
         );
@@ -3646,11 +3503,8 @@ fn build_signed_extension_momentum(
     })
 }
 
-fn bridge_on(
-    z: &Arc<MockZenonImpl>,
-    counting: Arc<InstrumentedChain>,
-) -> (Arc<CountingVerifier>, Arc<ChainBridgeImpl>) {
-    bridge_on_with_plasma(z, counting, make_canonical_plasma_fn(z.params()))
+fn bridge_on(z: &Arc<MockZenonImpl>) -> (Arc<CountingVerifier>, Arc<ChainBridgeImpl>) {
+    bridge_on_with_plasma(z, make_canonical_plasma_fn(z.params()))
 }
 
 fn clone_detailed_with(
@@ -3675,7 +3529,7 @@ async fn test_insert_chain_extension_rejection_after_valid_prefix_keeps_the_pref
 
     let (idx, err) = bridge.insert_chain(&batch);
     let err = err.expect("expected SideChainRejected");
-    let rejected = err.find::<SideChainRejected>().expect("SideChainRejected");
+    let rejected = side_chain_rejected(&err).expect("SideChainRejected");
     assert_eq!(idx, 1);
     assert_eq!(rejected.momentum, invalid.identifier());
     expect_frontier_at(&z.chain(), &extension[0].momentum);
@@ -3695,7 +3549,7 @@ async fn test_insert_chain_extension_transient_failure_is_not_classified() {
         counting.set_fail_commit_of(Some(extension[0].momentum.hash));
         let (_, err) = bridge.insert_chain(&extension);
         let err = err.expect("injected commit failure");
-        assert!(err.find::<SideChainRejected>().is_none());
+        assert!(side_chain_rejected(&err).is_none());
         expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, false).await;
         expect_chain_equals(&z.chain(), &before);
 
@@ -3713,7 +3567,7 @@ async fn test_insert_chain_extension_transient_failure_is_not_classified() {
 
         let (_, err) = bridge.insert_chain(&extension[1..]);
         let err = err.expect("unknown parent refused");
-        assert!(err.find::<SideChainRejected>().is_none());
+        assert!(side_chain_rejected(&err).is_none());
         expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, false).await;
         assert_eq!(counting.rollbacks(), 0);
         expect_chain_equals(&z.chain(), &before);
@@ -3733,7 +3587,7 @@ async fn test_insert_chain_extension_rejected_branch_is_refused_on_reconnect_wit
     let frontier = momentum_at(&z.chain(), 6);
     let head = producer_momentum(&z, &frontier, 7);
     let (_, err) = bridge.insert_chain(&detailed_of(std::slice::from_ref(&head)));
-    assert!(err.unwrap().find::<SideChainRejected>().is_some());
+    assert!(side_chain_rejected(&err.unwrap()).is_some());
 
     z.insert_momentums_to(7);
     assert_ne!(momentum_at(&z.chain(), 7).hash, head.hash);
@@ -3744,14 +3598,14 @@ async fn test_insert_chain_extension_rejected_branch_is_refused_on_reconnect_wit
     let longer = detailed_of(&[head.clone(), second, third]);
     let (_, err) = bridge.insert_chain(&longer);
     let err = err.expect("known invalid side-chain");
-    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err.is_side_chain_known_invalid());
     expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
 
     let (_, err) = bridge.insert_chain(&detailed_of(std::slice::from_ref(&head)));
     let err = err.expect("known invalid not-longer batch");
-    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err.is_side_chain_known_invalid());
     expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
@@ -3798,7 +3652,7 @@ fn test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_
             account_blocks: vec![crafted],
         })]);
         let err = err.expect("must reject unsigned/non-producer extension");
-        assert!(err.find::<SideChainRejected>().is_some());
+        assert!(side_chain_rejected(&err).is_some());
         assert!(err.to_string().contains(&want_cause), "got {err}");
         assert_eq!(guarded.get_momentum_store_calls(), 0);
         assert!(guarded.force_added().is_empty());
@@ -3869,7 +3723,7 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
                     .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
                     .unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: BigInt::from(10) * BigInt::from(g::ZEXP),
+                amount: WireInt::from(10 * g::ZEXP),
                 ..AccountBlock::default()
             },
             None,
@@ -3885,7 +3739,7 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
                     .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
                     .unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: BigInt::from(10) * BigInt::from(g::ZEXP),
+                amount: WireInt::from(10 * g::ZEXP),
                 ..AccountBlock::default()
             },
             None,
@@ -3923,7 +3777,7 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         address: g::USER1.address,
         to_address: g::USER2.address,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(7),
+        amount: WireInt::from(7_i64),
         ..AccountBlock::default()
     };
     let u1_signer = kp_signer(&g::USER1);
@@ -3951,28 +3805,21 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         .position(|b| b.address == g::USER1.address)
         .expect("user send in extension");
 
-    let guarded = InstrumentedChain::new(z.chain());
-    let cs = new_consensus_with_params(
-        new_mem_db(),
-        Arc::clone(&guarded) as Arc<dyn Chain>,
-        z.params(),
-        true,
-    );
-    cs.init().unwrap();
-    cs.start().unwrap();
+    let guarded = chain_hooks(&z.chain());
+    let cs: Arc<dyn Consensus> = z.consensus();
     let sup = Arc::new(new_supervisor_with_params(
-        Some(Arc::clone(&guarded) as Arc<dyn Chain>),
+        Some(z.chain()),
         Some(Arc::clone(&cs) as Arc<dyn Consensus>),
         z.params(),
     ));
     let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-        Arc::clone(&guarded) as Arc<dyn Chain>,
+        z.chain(),
         Some(Arc::clone(&cs) as Arc<dyn Consensus>),
         make_canonical_plasma_fn(z.params()),
         z.params(),
     ));
     let bridge = Arc::new(new_chain_bridge_with_clock(
-        Arc::clone(&guarded) as Arc<dyn Chain>,
+        z.chain(),
         cs.clone() as Arc<dyn ConsensusVerifier>,
         ver,
         sup,
@@ -3980,14 +3827,16 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         tokio_now(),
     ));
 
-    // 1. Mislabeled ContractSend sibling -> ErrABHashInvalid with 0 historical reconstructions.
+    // 1. Mislabeled ContractSend sibling -> C3 UncommittedBody(ErrABHashInvalid) with 0
+    //    historical reconstructions (tampered siblings below are C3 UncommittedBody too).
     let mislabeled = clone_detailed_with(&genuine, |d| {
         d.account_blocks[user_idx].block_type = BLOCK_TYPE_CONTRACT_SEND;
     });
     guarded.reset_counts();
     let (_, err) = bridge.insert_chain(&[mislabeled]);
     let err = err.expect("mislabeled rejected");
-    assert!(err.find::<SideChainRejected>().is_some());
+    let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(rejected.momentum, genuine.momentum.identifier());
     assert!(err
         .to_string()
         .contains(&VerifierError::AbHashInvalid.to_string()));
@@ -4000,7 +3849,8 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
     guarded.reset_counts();
     let (_, err) = bridge.insert_chain(&[bad1]);
     let err = err.expect("bad sibling 1");
-    assert!(err.find::<SideChainRejected>().is_some());
+    let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(rejected.momentum, genuine.momentum.identifier());
     assert!(err
         .to_string()
         .contains(&VerifierError::MChangesHashInvalid.to_string()));
@@ -4012,7 +3862,8 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
     guarded.reset_counts();
     let (_, err) = bridge.insert_chain(&[bad2]);
     let err = err.expect("bad sibling 2");
-    assert!(err.find::<SideChainRejected>().is_some());
+    let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(rejected.momentum, genuine.momentum.identifier());
     assert!(err
         .to_string()
         .contains(&VerifierError::MChangesHashInvalid.to_string()));
@@ -4024,12 +3875,9 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
     let (_, err) = bridge.insert_chain(&[Arc::clone(&genuine)]);
     guarded.set_panic_account_store_at(None);
     let err = err.expect("panic recovered as error");
-    assert!(
-        err.to_string()
-            .contains(&zenon_abi::constants::ERR_VM_RUN_PANIC.to_string()),
-        "got {err}"
-    );
-    assert!(err.find::<SideChainRejected>().is_none());
+    // Go `errors.Is(err, constants.ErrVmRunPanic)`.
+    assert!(err.is_vm_run_panic(), "got {err:?}");
+    assert!(side_chain_rejected(&err).is_none());
     assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
     assert!(z
         .chain()
@@ -4044,7 +3892,7 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .get_account_store(g::USER1.address)
+        .account_store(g::USER1.address)
         .get_balance(ZNN_TOKEN_STANDARD)
         .unwrap();
     guarded.reset_counts();
@@ -4055,10 +3903,10 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .get_account_store(g::USER1.address)
+        .account_store(g::USER1.address)
         .get_balance(ZNN_TOKEN_STANDARD)
         .unwrap();
-    assert_eq!(before_bal - after_bal, BigInt::from(7));
+    assert_eq!(before_bal.checked_sub(after_bal), Some(U256::from(7u64)));
     for s in [&send1, &send2] {
         assert!(z
             .chain()
@@ -4068,8 +3916,6 @@ fn test_insert_chain_far_embedded_patch_reuse_mislabeled_sibling_and_panic_recov
             .unwrap()
             .is_some());
     }
-
-    cs.stop().unwrap();
     z.stop_panic();
 }
 
@@ -4088,7 +3934,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
                         .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
                         .unwrap(),
                     token_standard: QSR_TOKEN_STANDARD,
-                    amount: PILLAR_QSR_STAKE_BASE_AMOUNT.clone(),
+                    amount: WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT),
                     ..AccountBlock::default()
                 },
                 None,
@@ -4112,7 +3958,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             address: g::USER1.address,
             to_address: g::USER2.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(3),
+            amount: WireInt::from(3_i64),
             ..AccountBlock::default()
         };
         let u1_signer = kp_signer(&g::USER1);
@@ -4126,29 +3972,22 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             .position(|b| b.address == g::USER1.address)
             .unwrap();
 
-        let guarded = InstrumentedChain::new(z.chain());
-        let cs = new_consensus_with_params(
-            new_mem_db(),
-            Arc::clone(&guarded) as Arc<dyn Chain>,
-            z.params(),
-            true,
-        );
-        cs.init().unwrap();
-        cs.start().unwrap();
+        let guarded = chain_hooks(&z.chain());
+        let cs: Arc<dyn Consensus> = z.consensus();
         let sup = Arc::new(new_supervisor_with_params(
-            Some(Arc::clone(&guarded) as Arc<dyn Chain>),
+            Some(z.chain()),
             Some(Arc::clone(&cs) as Arc<dyn Consensus>),
             z.params(),
         ));
         let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-            Arc::clone(&guarded) as Arc<dyn Chain>,
+            z.chain(),
             Some(Arc::clone(&cs) as Arc<dyn Consensus>),
             make_canonical_plasma_fn(z.params()),
             z.params(),
         ));
         let clock = SteppedClock::new();
         let bridge = new_chain_bridge_with_clock(
-            Arc::clone(&guarded) as Arc<dyn Chain>,
+            z.chain(),
             cs.clone() as Arc<dyn ConsensusVerifier>,
             ver,
             sup,
@@ -4167,7 +4006,8 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         guarded.reset_counts();
         let (_, err) = bridge.insert_chain(&[bad1]);
         let err = err.expect("bad1 rejected");
-        assert!(err.find::<SideChainRejected>().is_some());
+        let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+        assert_eq!(rejected.momentum, genuine.momentum.identifier());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 1);
 
         for i in 2..=4u8 {
@@ -4177,9 +4017,9 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             guarded.reset_counts();
             let (_, err) = bridge.insert_chain(&[bad]);
             let err = err.expect("deferred during cooldown");
-            assert!(err.find::<ImportDeferredError>().is_some());
-            assert!(err.is(&ERR_IMPORT_DEFERRED));
-            assert!(err.find::<SideChainRejected>().is_none());
+            assert!(err.is_import_deferred());
+            assert!(err.is_import_deferred());
+            assert!(side_chain_rejected(&err).is_none());
             assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
         }
 
@@ -4187,7 +4027,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         guarded.reset_counts();
         let (_, err) = bridge.insert_chain(&[Arc::clone(&genuine)]);
         let err = err.expect("genuine deferred during cooldown");
-        assert!(err.is(&ERR_IMPORT_DEFERRED));
+        assert!(err.is_import_deferred());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
 
         // After cooldown elapses -> genuine commits with 1 lookup.
@@ -4196,7 +4036,6 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         assert!(bridge.insert_chain(&[Arc::clone(&genuine)]).1.is_none());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 1);
         expect_frontier_at(&z.chain(), &genuine.momentum);
-        cs.stop().unwrap();
         z.stop_panic();
     }
 
@@ -4233,29 +4072,22 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         assert!(exec.returned_error.is_some());
         let genuine = build_signed_extension_momentum(&z, vec![exec.transaction]);
 
-        let guarded = InstrumentedChain::new(z.chain());
-        let cs = new_consensus_with_params(
-            new_mem_db(),
-            Arc::clone(&guarded) as Arc<dyn Chain>,
-            z.params(),
-            true,
-        );
-        cs.init().unwrap();
-        cs.start().unwrap();
+        let guarded = chain_hooks(&z.chain());
+        let cs: Arc<dyn Consensus> = z.consensus();
         let sup = Arc::new(new_supervisor_with_params(
-            Some(Arc::clone(&guarded) as Arc<dyn Chain>),
+            Some(z.chain()),
             Some(Arc::clone(&cs) as Arc<dyn Consensus>),
             z.params(),
         ));
         let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-            Arc::clone(&guarded) as Arc<dyn Chain>,
+            z.chain(),
             Some(Arc::clone(&cs) as Arc<dyn Consensus>),
             make_canonical_plasma_fn(z.params()),
             z.params(),
         ));
         let clock = SteppedClock::new();
         let bridge = new_chain_bridge_with_clock(
-            Arc::clone(&guarded) as Arc<dyn Chain>,
+            z.chain(),
             cs.clone() as Arc<dyn ConsensusVerifier>,
             ver,
             sup,
@@ -4274,7 +4106,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         guarded.reset_counts();
         let (_, err) = bridge.insert_chain(&[bad1]);
         let err = err.expect("unclassified error on failed receipt mismatch");
-        assert!(err.find::<SideChainRejected>().is_none());
+        assert!(side_chain_rejected(&err).is_none());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 1);
 
         for i in 2..=4u8 {
@@ -4284,7 +4116,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
             guarded.reset_counts();
             let (_, err) = bridge.insert_chain(&[bad]);
             let err = err.expect("deferred during cooldown");
-            assert!(err.find::<SideChainRejected>().is_none());
+            assert!(side_chain_rejected(&err).is_none());
             assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
         }
 
@@ -4295,7 +4127,7 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         });
         guarded.reset_counts();
         let (_, err) = bridge.insert_chain(&[bad5]);
-        assert!(err.unwrap().find::<SideChainRejected>().is_none());
+        assert!(side_chain_rejected(&err.unwrap()).is_none());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 1);
 
         // Even while cooldown is active, genuine matching failure receipt bypasses cooldown & commits!
@@ -4303,7 +4135,6 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
         assert!(bridge.insert_chain(&[Arc::clone(&genuine)]).1.is_none());
         assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 1);
         expect_frontier_at(&z.chain(), &genuine.momentum);
-        cs.stop().unwrap();
         z.stop_panic();
     }
 }
@@ -4604,7 +4435,8 @@ fn test_insert_chain_malformed_side_chain_does_not_roll_back() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier();
+            .identifier()
+            .unwrap();
     assert_eq!(frontier, f.detailed.momentum.identifier());
 
     let max_blocks = f.z.params().max_account_blocks_in_momentum;
@@ -4640,7 +4472,8 @@ fn test_insert_chain_malformed_side_chain_does_not_roll_back() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier(),
+            .identifier()
+            .unwrap(),
         frontier
     );
     f.z.stop_panic();
@@ -4740,7 +4573,7 @@ fn test_insert_chain_repeated_restores_keep_stored_patches_identical() {
     let (counting, _v, _) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
     let target = momentum_at(&z.chain(), 4).identifier();
-    let capture_dumps = |c: &Arc<dyn Chain>| -> Vec<Vec<u8>> {
+    let capture_dumps = |c: &Arc<Chain>| -> Vec<Vec<u8>> {
         let insert = c.acquire_insert("capture patches");
         let removed = c.capture_branch_above(&insert, target).unwrap();
         insert.unlock();
@@ -4752,7 +4585,7 @@ fn test_insert_chain_repeated_restores_keep_stored_patches_identical() {
     let patches_before = capture_dumps(&z.chain());
 
     for attempt in 0..3 {
-        let (_v, bridge) = bridge_on(&z, Arc::clone(&counting));
+        let (_v, bridge) = bridge_on(&z);
         let head = producer_momentum(&z, &momentum_at(&z.chain(), 4), 5);
         let mut batch = detailed_of(std::slice::from_ref(&head));
         batch.extend(invalid_tail(head, 7));
@@ -4844,7 +4677,7 @@ fn test_insert_chain_pending_pool_after_restore() {
                         address: g::USER1.address,
                         to_address: g::USER2.address,
                         token_standard: ZNN_TOKEN_STANDARD,
-                        amount: BigInt::from(2),
+                        amount: WireInt::from(2_i64),
                         ..AccountBlock::default()
                     },
                     None,
@@ -4872,6 +4705,7 @@ fn test_insert_chain_pending_pool_after_restore() {
                     .get_frontier_momentum_store()
                     .unwrap()
                     .identifier()
+                    .unwrap()
             };
 
             let mut pending: HashMap<Hash, AccountBlock> = HashMap::new();
@@ -4884,7 +4718,7 @@ fn test_insert_chain_pending_pool_after_restore() {
                             to_address: recipient,
                             momentum_acknowledged: ma,
                             token_standard: ZNN_TOKEN_STANDARD,
-                            amount: BigInt::from(amount),
+                            amount: WireInt::from(amount),
                             ..AccountBlock::default()
                         },
                         None,
@@ -4900,7 +4734,11 @@ fn test_insert_chain_pending_pool_after_restore() {
                 z.chain().get_all_uncommitted_account_blocks().len(),
                 pending.len()
             );
-            let pool_frontier = z.chain().get_frontier_account_store(address).identifier();
+            let pool_frontier = z
+                .chain()
+                .get_frontier_account_store(address)
+                .identifier()
+                .unwrap();
             let bal_before = z
                 .chain()
                 .get_frontier_account_store(address)
@@ -4935,7 +4773,7 @@ fn test_insert_chain_pending_pool_after_restore() {
             };
 
             for attempt in 0..2 {
-                let (_v, bridge) = bridge_on(&z, Arc::clone(&counting));
+                let (_v, bridge) = bridge_on(&z);
                 let (failed, err) = bridge.insert_chain(&candidates);
                 assert!(err.is_some());
                 assert_eq!(failed, want_failed);
@@ -4954,7 +4792,10 @@ fn test_insert_chain_pending_pool_after_restore() {
                     }
                 }
                 assert_eq!(
-                    z.chain().get_frontier_account_store(address).identifier(),
+                    z.chain()
+                        .get_frontier_account_store(address)
+                        .identifier()
+                        .unwrap(),
                     pool_frontier
                 );
                 assert_eq!(
@@ -4977,7 +4818,8 @@ fn test_insert_chain_kept_prefix_does_not_resurrect_pending() {
         f.z.chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier();
+            .identifier()
+            .unwrap();
     let pending =
         f.z.insert_send_block(
             AccountBlock {
@@ -4985,7 +4827,7 @@ fn test_insert_chain_kept_prefix_does_not_resurrect_pending() {
                 to_address: g::USER1.address,
                 momentum_acknowledged: ma,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,

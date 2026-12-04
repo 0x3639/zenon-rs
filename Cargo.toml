@@ -44,7 +44,8 @@ zenon-protocol = { path = "crates/zenon-protocol" }
 zenon-pillar = { path = "crates/zenon-pillar" }
 zenon-node = { path = "crates/zenon-node" }
 
-# Cryptography & encodings
+# External crates (Phase 7 budget: 17; `libp2p` + `libp2p-stream` leave in Phase 8)
+# Cryptography
 sha3 = { version = "0.10", features = ["asm"] }
 sha2 = "0.10"
 hmac = "0.12"
@@ -54,41 +55,15 @@ k256 = { version = "0.13", features = ["ecdsa", "schnorr", "ecdh", "arithmetic"]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 aes = "0.8"
 ctr = "0.9"
-bip39 = { version = "2", features = ["zeroize"] }
 getrandom = "0.3"
-rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
-hex = "0.4"
-base64 = "0.22"
-alloy-rlp = { version = "0.3", features = ["derive"] }
 
-# Numerics, serialization & pure-Rust Send+Sync LSM storage
-num-bigint = { version = "0.4", features = ["serde"] }
-num-traits = "0.2"
-num-integer = "0.1"
-bytes = "1"
+# Serialization & storage
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-fjall = "3"
 redb = "5"
 
-# Async runtime, concurrency, networking, RPC, CLI & observability
+# Async runtime & networking
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] }
-tokio-util = { version = "0.7", features = ["rt", "codec"] }
-futures = "0.3"
-parking_lot = "0.12"
-lru = "0.12"
 libp2p = { version = "0.54", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "autonat", "upnp", "secp256k1", "dns", "macros"] }
 libp2p-stream = "0.2.0-alpha"
-axum = { version = "0.8", features = ["ws"] }
-tokio-tungstenite = "0.26"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-thiserror = "2"
-anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-fs2 = "0.4"
-flate2 = "1"
-sysinfo = "0.33"
-url = "2"
-tempfile = "3"

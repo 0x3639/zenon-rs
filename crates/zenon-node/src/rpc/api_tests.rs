@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use num_bigint::BigInt;
 use serde_json::{json, Value};
 use zenon_abi::abi::GoString;
 use zenon_abi::constants::PILLAR_NAME_LENGTH_MAX;
 use zenon_abi::definition::WrapTokenRequest as DefWrapTokenRequest;
+use zenon_common::math::{WireInt, I512};
 use zenon_common::types::{Address, Hash, ZNN_TOKEN_STANDARD};
 use zenon_nom::{
     AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
@@ -58,14 +58,14 @@ fn test_get_range_overflow_and_clamping() {
 fn test_ledger_types_json_wire_parity() {
     // AccountBlock empty data serializes as "" and amount as base-10 string
     let mut ab = AccountBlock::default();
-    ab.block.amount = BigInt::from(123_456_789_012_345_678_u64);
+    ab.block.amount = WireInt::from(123_456_789_012_345_678_u64);
     let encoded = serde_json::to_value(&ab).unwrap();
     assert_eq!(encoded["data"], json!(""));
     assert_eq!(encoded["amount"], json!("123456789012345678"));
     let decoded: AccountBlock = serde_json::from_value(encoded).unwrap();
     assert_eq!(
         decoded.block.amount,
-        BigInt::from(123_456_789_012_345_678_u64)
+        WireInt::from(123_456_789_012_345_678_u64)
     );
 
     // Oversized amount (> MAX_AMOUNT_DIGITS) rejected before BigInt parse
@@ -112,7 +112,7 @@ fn test_ledger_types_json_wire_parity() {
     });
     let list: AccountBlockList = serde_json::from_value(list_json).unwrap();
     assert_eq!(list.list.len(), 1);
-    assert_eq!(list.list[0].block.amount, BigInt::from(42));
+    assert_eq!(list.list[0].block.amount, WireInt::from(42_i64));
 
     // DetailedMomentumList omits "more" when false, includes when true
     let dm_false = DetailedMomentumList {
@@ -136,18 +136,18 @@ fn test_ledger_types_json_wire_parity() {
         token_name: "Zenon".to_owned(),
         token_symbol: "ZNN".to_owned(),
         token_domain: "zenon.network".to_owned(),
-        total_supply: BigInt::from(1_000_000_000_u64),
+        total_supply: WireInt::from(1_000_000_000_u64),
         decimals: 8,
         owner: Address::ZERO,
         zenon_token_standard: ZNN_TOKEN_STANDARD,
-        max_supply: BigInt::from(9_000_000_000_u64),
+        max_supply: WireInt::from(9_000_000_000_u64),
         is_burnable: true,
         is_mintable: true,
         is_utility: true,
     };
     let bal = BalanceInfo {
         token_info: Some(tok),
-        balance: BigInt::from(500_000_000_u64),
+        balance: WireInt::from(500_000_000_u64),
     };
     let bal_json = serde_json::to_value(&bal).unwrap();
     assert_eq!(bal_json["balance"], json!("500000000"));
@@ -173,8 +173,8 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
         to_address: GoString::from("0xabc"),
         token_standard: ZNN_TOKEN_STANDARD,
         token_address: GoString::from("0x111"),
-        amount: BigInt::from(100),
-        fee: BigInt::from(1),
+        amount: I512::from(100_i64),
+        fee: I512::from(1_i64),
         signature: GoString::from(sig),
         creation_momentum_height: height,
     };
@@ -202,8 +202,8 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     // Stringified BigInt JSON round-trips across embedded structs
     let rh = RewardHistoryEntry {
         epoch: 7,
-        znn: BigInt::from(1000),
-        qsr: BigInt::from(2000),
+        znn: WireInt::from(1000_i64),
+        qsr: WireInt::from(2000_i64),
     };
     let v = serde_json::to_value(&rh).unwrap();
     assert_eq!(v["znnAmount"], json!("1000"));
@@ -226,7 +226,7 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
             produced_momentums: 10,
             expected_momentums: 10,
         },
-        weight: BigInt::from(999_999),
+        weight: WireInt::from(999_999_i64),
     };
     let v = serde_json::to_value(&pi).unwrap();
     assert_eq!(v["weight"], json!("999999"));
@@ -235,17 +235,17 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     let plasma = PlasmaInfo {
         current_plasma: 21000,
         max_plasma: 42000,
-        qsr_amount: BigInt::from(10_000_000_000_u64),
+        qsr_amount: WireInt::from(10_000_000_000_u64),
     };
     let v = serde_json::to_value(&plasma).unwrap();
     assert_eq!(v["qsrAmount"], json!("10000000000"));
     assert_eq!(serde_json::from_value::<PlasmaInfo>(v).unwrap(), plasma);
 
     let fl = FusionEntryList {
-        qsr_amount: BigInt::from(100),
+        qsr_amount: WireInt::from(100_i64),
         count: 1,
         fusions: vec![FusionEntry {
-            qsr_amount: BigInt::from(100),
+            qsr_amount: WireInt::from(100_i64),
             beneficiary: Address::ZERO,
             expiration_height: 50,
             id: Hash::ZERO,
@@ -258,12 +258,12 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     assert_eq!(serde_json::from_value::<FusionEntryList>(v).unwrap(), fl);
 
     let sl = StakeList {
-        total_amount: BigInt::from(500),
-        total_weighted_amount: BigInt::from(600),
+        total_amount: WireInt::from(500_i64),
+        total_weighted_amount: WireInt::from(600_i64),
         count: 1,
         entries: vec![StakeEntry {
-            amount: BigInt::from(500),
-            weighted_amount: BigInt::from(600),
+            amount: WireInt::from(500_i64),
+            weighted_amount: WireInt::from(600_i64),
             start_timestamp: 10,
             expiration_timestamp: 20,
             address: Address::ZERO,
@@ -277,16 +277,16 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
 
     let swap = SwapAssetEntry {
         key_id_hash: "aa".repeat(32),
-        znn: BigInt::from(11),
-        qsr: BigInt::from(22),
+        znn: WireInt::from(11_i64),
+        qsr: WireInt::from(22_i64),
     };
     let v = serde_json::to_value(&swap).unwrap();
     assert_eq!(v["znn"], json!("11"));
     assert_eq!(serde_json::from_value::<SwapAssetEntry>(v).unwrap(), swap);
 
     let liq = LiquidityStakeList {
-        total_amount: BigInt::from(33),
-        total_weighted_amount: BigInt::from(44),
+        total_amount: WireInt::from(33_i64),
+        total_weighted_amount: WireInt::from(44_i64),
         count: 0,
         entries: Vec::new(),
     };
@@ -322,8 +322,8 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
         "phases": []
     }))
     .unwrap();
-    assert_eq!(proj.znn_funds_needed, BigInt::from(100));
-    assert_eq!(proj.qsr_funds_needed, BigInt::from(200));
+    assert_eq!(proj.znn_funds_needed, WireInt::from(100_i64));
+    assert_eq!(proj.qsr_funds_needed, WireInt::from(200_i64));
 }
 
 #[test]
@@ -488,6 +488,59 @@ async fn test_subscribe_server_end_to_end_and_limits() {
 
     client.close().await;
     rpc_srv.stop();
+    mock.stop_panic();
+}
+
+/// A 200-call `stats.osInfo` batch is served from the cached host facts and at most one
+/// `memoryFree` sample per started 1 s TTL window (no per-call subprocess or file read), and
+/// every answer is populated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stats_os_info_batch_shares_cached_samples() {
+    use crate::os_info::{go_os, MEMORY_FREE};
+    use crate::rpc::server::RpcContext;
+    use zenon_common::cancel::CancellationToken;
+
+    let mock = new_mock_zenon();
+    let z: Arc<dyn Zenon> = mock.clone();
+    let srv = Server::new();
+    for api in get_apis(&z, None, &["stats"]) {
+        srv.register_name(&api.namespace, api.service.as_ref())
+            .unwrap();
+    }
+    let batch: Vec<Value> = (0..200)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "stats.osInfo", "params": []}))
+        .collect();
+    let body = serde_json::to_vec(&batch).unwrap();
+
+    let before = MEMORY_FREE.refreshes();
+    let started = std::time::Instant::now();
+    let reply = srv
+        .serve_single_request_bytes(RpcContext::new(CancellationToken::new()), &body)
+        .await
+        .expect("batch reply");
+    let elapsed = started.elapsed();
+    let refreshes = MEMORY_FREE.refreshes() - before;
+
+    let answers: Vec<Value> = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(answers.len(), 200);
+    for a in &answers {
+        assert!(a["error"].is_null(), "{a}");
+        let r = &a["result"];
+        assert_eq!(r["os"], go_os());
+        assert!(r["numCPU"].as_u64().unwrap() >= 1, "{r}");
+        assert!(r["numGoroutine"].as_u64().unwrap() >= 1, "{r}");
+        if matches!(go_os(), "linux" | "darwin") {
+            assert!(r["memoryTotal"].as_u64().unwrap() > 0, "{r}");
+            assert!(r["memoryFree"].as_u64().unwrap() > 0, "{r}");
+            assert!(!r["kernelVersion"].as_str().unwrap().is_empty(), "{r}");
+        }
+    }
+    // One sample per started TTL window that the batch overlapped (shared with any concurrent
+    // test), never one per call.
+    assert!(
+        refreshes as u64 <= elapsed.as_secs() + 2,
+        "{refreshes} memoryFree samples for 200 calls in {elapsed:?}"
+    );
     mock.stop_panic();
 }
 
@@ -982,15 +1035,18 @@ async fn test_phase6_l7_publish_raw_transaction_deep_descendants_over_rpc() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"ledger.publishRawTransaction","params":[{nested}]}}"#
     );
 
-    let req = axum::http::Request::builder()
-        .method(axum::http::Method::POST)
+    let req = crate::rpc::transport::http::Request::builder()
+        .method(crate::rpc::transport::http::Method::POST)
         .uri("/")
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(rpc_body))
+        .header(
+            crate::rpc::transport::http::header::CONTENT_TYPE,
+            "application/json",
+        )
+        .body(crate::rpc::transport::http::Body::from(rpc_body))
         .unwrap();
     let resp = crate::rpc::server::serve_http(&srv, req).await;
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+    assert_eq!(resp.status(), crate::rpc::transport::http::StatusCode::OK);
+    let body = crate::rpc::transport::http::to_bytes(resp.into_body(), 1024 * 1024)
         .await
         .unwrap();
     let parsed: Value = serde_json::from_slice(&body).unwrap();
