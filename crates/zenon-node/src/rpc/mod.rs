@@ -5,6 +5,7 @@
 pub mod api;
 pub mod apis;
 pub mod server;
+pub mod transport;
 
 #[cfg(test)]
 mod api_tests;

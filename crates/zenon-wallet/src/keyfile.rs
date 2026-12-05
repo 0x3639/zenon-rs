@@ -1,19 +1,21 @@
 //! On-disk password-protected [`KeyFile`] JSON format, atomic 0600 writing, and decryption.
 //!
-//! 1:1 port of Go `wallet/keyfile.go`.
+//! 1:1 port of Go `wallet/keyfile.go` (including PR #258 atomic temp-file write + dir sync and
+//! Review #83 `hexutil.Bytes` & Go `encoding/json` case-folding / HTML escaping parity).
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::ser::{CharEscape, Formatter, PrettyFormatter};
+use zenon_common::encoding::hex::{decode_hex, encode_hex, encode_hex_prefixed};
+use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
 
-use crate::crypto::{aes_gcm_decrypt, GCM_NONCE_SIZE};
+use crate::crypto::{aes_gcm_decrypt, get_entropy_csprng, GCM_NONCE_SIZE};
 use crate::errors::WalletError;
 use crate::keystore::KeyStore;
 use crate::password::PasswordHash;
@@ -25,28 +27,6 @@ pub const AES_MODE: &str = "aes-256-gcm";
 /// Supported `KeyFile` KDF identifier (`argonName = "argon2.IDKey"`).
 pub const ARGON_NAME: &str = "argon2.IDKey";
 
-/// Matches Go `encoding/json`'s `strings.EqualFold` against pure-ASCII struct field tags
-/// (ASCII case-insensitivity plus Unicode simple case-folding of U+212A `K` -> `k` and
-/// U+017F `ſ` -> `s`).
-fn go_equal_fold_ascii(input: &str, ascii_tag: &str) -> bool {
-    let mut input_chars = input.chars();
-    for tag_byte in ascii_tag.bytes() {
-        let Some(ch) = input_chars.next() else {
-            return false;
-        };
-        let folded = match ch {
-            '\u{212A}' => b'k',
-            '\u{017F}' => b's',
-            c if c.is_ascii() => (c as u8).to_ascii_lowercase(),
-            _ => return false,
-        };
-        if folded != tag_byte.to_ascii_lowercase() {
-            return false;
-        }
-    }
-    input_chars.next().is_none()
-}
-
 /// Serde codec matching `github.com/ethereum/go-ethereum/common/hexutil.Bytes`:
 /// - Serializes as `"0x"` followed by lowercase hex (empty slice -> `"0x"`).
 /// - Deserializes a JSON string (rejecting `null` and non-strings, matching `Bytes.UnmarshalJSON`),
@@ -55,10 +35,7 @@ mod hex_bytes {
     use super::*;
 
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = String::with_capacity(2 + bytes.len() * 2);
-        s.push_str("0x");
-        s.push_str(&hex::encode(bytes));
-        serializer.serialize_str(&s)
+        serializer.serialize_str(&encode_hex_prefixed(bytes))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
@@ -70,11 +47,10 @@ mod hex_bytes {
             .strip_prefix("0x")
             .or_else(|| s.strip_prefix("0X"))
             .ok_or_else(|| serde::de::Error::custom("hex string without 0x prefix"))?;
-        hex::decode(rest).map_err(serde::de::Error::custom)
+        decode_hex(rest).map_err(serde::de::Error::custom)
     }
 }
 
-/// Wrapper implementing `Deserialize` via `hex_bytes::deserialize` for use inside `MapAccess`.
 struct HexBytesValue(Vec<u8>);
 
 impl<'de> Deserialize<'de> for HexBytesValue {
@@ -83,145 +59,22 @@ impl<'de> Deserialize<'de> for HexBytesValue {
     }
 }
 
-/// `serde_json` formatter matching Go's `encoding/json.MarshalIndent(kf, "", "    ")`,
-/// including Go's default HTML-safe string escaping (`<` -> `\u003c`, `>` -> `\u003e`,
-/// `&` -> `\u0026`, U+2028 -> `\u2028`, U+2029 -> `\u2029`).
-struct GoHtmlPrettyFormatter<'a>(PrettyFormatter<'a>);
-
-impl Formatter for GoHtmlPrettyFormatter<'_> {
-    fn write_null<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.write_null(writer)
-    }
-    fn write_bool<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: bool) -> io::Result<()> {
-        self.0.write_bool(writer, value)
-    }
-    fn write_i8<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i8) -> io::Result<()> {
-        self.0.write_i8(writer, value)
-    }
-    fn write_i16<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i16) -> io::Result<()> {
-        self.0.write_i16(writer, value)
-    }
-    fn write_i32<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i32) -> io::Result<()> {
-        self.0.write_i32(writer, value)
-    }
-    fn write_i64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i64) -> io::Result<()> {
-        self.0.write_i64(writer, value)
-    }
-    fn write_i128<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i128) -> io::Result<()> {
-        self.0.write_i128(writer, value)
-    }
-    fn write_u8<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u8) -> io::Result<()> {
-        self.0.write_u8(writer, value)
-    }
-    fn write_u16<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u16) -> io::Result<()> {
-        self.0.write_u16(writer, value)
-    }
-    fn write_u32<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u32) -> io::Result<()> {
-        self.0.write_u32(writer, value)
-    }
-    fn write_u64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
-        self.0.write_u64(writer, value)
-    }
-    fn write_u128<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u128) -> io::Result<()> {
-        self.0.write_u128(writer, value)
-    }
-    fn write_f32<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
-        self.0.write_f32(writer, value)
-    }
-    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        self.0.write_f64(writer, value)
-    }
-    fn write_number_str<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        value: &str,
-    ) -> io::Result<()> {
-        self.0.write_number_str(writer, value)
-    }
-    fn begin_string<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_string(writer)
-    }
-    fn end_string<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_string(writer)
-    }
-    fn write_string_fragment<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        let mut start = 0;
-        for (idx, ch) in fragment.char_indices() {
-            let escaped = match ch {
-                '<' => "\\u003c",
-                '>' => "\\u003e",
-                '&' => "\\u0026",
-                '\u{2028}' => "\\u2028",
-                '\u{2029}' => "\\u2029",
-                _ => continue,
-            };
-            if idx > start {
-                writer.write_all(&fragment.as_bytes()[start..idx])?;
-            }
-            writer.write_all(escaped.as_bytes())?;
-            start = idx + ch.len_utf8();
+/// Encodes a JSON string with Go `encoding/json`'s default HTML-safe escaping
+/// (`<` -> `\u003c`, `>` -> `\u003e`, `&` -> `\u0026`, U+2028 -> `\u2028`, U+2029 -> `\u2029`).
+fn encode_go_json_string(s: &str) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_string(s)?;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
         }
-        if start < fragment.len() {
-            writer.write_all(&fragment.as_bytes()[start..])?;
-        }
-        Ok(())
     }
-    fn write_char_escape<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        char_escape: CharEscape,
-    ) -> io::Result<()> {
-        self.0.write_char_escape(writer, char_escape)
-    }
-    fn begin_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_array(writer)
-    }
-    fn end_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_array(writer)
-    }
-    fn begin_array_value<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.0.begin_array_value(writer, first)
-    }
-    fn end_array_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_array_value(writer)
-    }
-    fn begin_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_object(writer)
-    }
-    fn end_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_object(writer)
-    }
-    fn begin_object_key<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.0.begin_object_key(writer, first)
-    }
-    fn end_object_key<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_object_key(writer)
-    }
-    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_object_value(writer)
-    }
-    fn end_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_object_value(writer)
-    }
-    fn write_raw_fragment<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        self.0.write_raw_fragment(writer, fragment)
-    }
+    Ok(out)
 }
 
 /// On-disk, password-protected form of a [`KeyStore`].
@@ -286,152 +139,149 @@ pub struct Argon2Params {
     pub salt: Vec<u8>,
 }
 
-struct Argon2ParamsMergeSeed<'a>(&'a mut Argon2Params);
+trait GoMergeMap: Default {
+    const EXPECTING: &'static str;
 
-impl<'de> DeserializeSeed<'de> for Argon2ParamsMergeSeed<'_> {
+    fn merge_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error>;
+}
+
+struct GoMergeSeed<'a, T>(&'a mut T);
+
+impl<'de, T: GoMergeMap> DeserializeSeed<'de> for GoMergeSeed<'_, T> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct Argon2ParamsVisitor<'a>(&'a mut Argon2Params);
+        struct MergeVisitor<'a, T>(&'a mut T);
 
-        impl<'de> Visitor<'de> for Argon2ParamsVisitor<'_> {
+        impl<'de, T: GoMergeMap> Visitor<'de> for MergeVisitor<'_, T> {
             type Value = ();
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("argon2Params object or null")
+                f.write_str(T::EXPECTING)
             }
 
             fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                // Go encoding/json treats `null` for a struct as a no-op.
                 Ok(())
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
                 while let Some(key) = map.next_key::<String>()? {
-                    if go_equal_fold_ascii(&key, "salt") {
-                        self.0.salt = map.next_value::<HexBytesValue>()?.0;
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
+                    self.0.merge_field(&key, &mut map)?;
                 }
                 Ok(())
             }
         }
 
-        deserializer.deserialize_any(Argon2ParamsVisitor(self.0))
+        deserializer.deserialize_any(MergeVisitor(self.0))
+    }
+}
+
+fn deserialize_go_map<'de, D: Deserializer<'de>, T: GoMergeMap>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let mut out = T::default();
+    GoMergeSeed(&mut out).deserialize(deserializer)?;
+    Ok(out)
+}
+
+impl GoMergeMap for Argon2Params {
+    const EXPECTING: &'static str = "argon2Params object or null";
+
+    fn merge_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        if go_json_key_eq(key, "salt") {
+            self.salt = map.next_value::<HexBytesValue>()?.0;
+        } else {
+            let _ = map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
     }
 }
 
 impl<'de> Deserialize<'de> for Argon2Params {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut out = Self::default();
-        Argon2ParamsMergeSeed(&mut out).deserialize(deserializer)?;
-        Ok(out)
+        deserialize_go_map(deserializer)
     }
 }
 
-struct CryptoParamsMergeSeed<'a>(&'a mut CryptoParams);
+impl GoMergeMap for CryptoParams {
+    const EXPECTING: &'static str = "crypto object or null";
 
-impl<'de> DeserializeSeed<'de> for CryptoParamsMergeSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct CryptoParamsVisitor<'a>(&'a mut CryptoParams);
-
-        impl<'de> Visitor<'de> for CryptoParamsVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("crypto object or null")
+    fn merge_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        if go_json_key_eq(key, "cipherName") {
+            if let Some(v) = map.next_value::<Option<String>>()? {
+                self.cipher_name = v;
             }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                // Go encoding/json treats `null` for a struct as a no-op.
-                Ok(())
+        } else if go_json_key_eq(key, "kdf") {
+            if let Some(v) = map.next_value::<Option<String>>()? {
+                self.kdf = v;
             }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_equal_fold_ascii(&key, "cipherName") {
-                        if let Some(v) = map.next_value::<Option<String>>()? {
-                            self.0.cipher_name = v;
-                        }
-                    } else if go_equal_fold_ascii(&key, "kdf") {
-                        if let Some(v) = map.next_value::<Option<String>>()? {
-                            self.0.kdf = v;
-                        }
-                    } else if go_equal_fold_ascii(&key, "cipherData") {
-                        self.0.cipher_data = map.next_value::<HexBytesValue>()?.0;
-                    } else if go_equal_fold_ascii(&key, "nonce") {
-                        self.0.aes_nonce = map.next_value::<HexBytesValue>()?.0;
-                    } else if go_equal_fold_ascii(&key, "argon2Params") {
-                        map.next_value_seed(Argon2ParamsMergeSeed(&mut self.0.argon2_params))?;
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(())
-            }
+        } else if go_json_key_eq(key, "cipherData") {
+            self.cipher_data = map.next_value::<HexBytesValue>()?.0;
+        } else if go_json_key_eq(key, "nonce") {
+            self.aes_nonce = map.next_value::<HexBytesValue>()?.0;
+        } else if go_json_key_eq(key, "argon2Params") {
+            map.next_value_seed(GoMergeSeed(&mut self.argon2_params))?;
+        } else {
+            let _ = map.next_value::<IgnoredAny>()?;
         }
-
-        deserializer.deserialize_any(CryptoParamsVisitor(self.0))
+        Ok(())
     }
 }
 
 impl<'de> Deserialize<'de> for CryptoParams {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut out = Self::default();
-        CryptoParamsMergeSeed(&mut out).deserialize(deserializer)?;
-        Ok(out)
+        deserialize_go_map(deserializer)
+    }
+}
+
+impl GoMergeMap for KeyFile {
+    const EXPECTING: &'static str = "KeyFile object or null";
+
+    fn merge_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        if go_json_key_eq(key, "Path") {
+            if let Some(v) = map.next_value::<Option<String>>()? {
+                self.path = v;
+            }
+        } else if go_json_key_eq(key, "baseAddress") {
+            if let Some(v) = map.next_value::<Option<Address>>()? {
+                self.base_address = v;
+            }
+        } else if go_json_key_eq(key, "crypto") {
+            map.next_value_seed(GoMergeSeed(&mut self.crypto))?;
+        } else if go_json_key_eq(key, "version") {
+            if let Some(v) = map.next_value::<Option<i64>>()? {
+                self.version = v;
+            }
+        } else if go_json_key_eq(key, "timestamp") {
+            if let Some(v) = map.next_value::<Option<i64>>()? {
+                self.timestamp = v;
+            }
+        } else {
+            let _ = map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
     }
 }
 
 impl<'de> Deserialize<'de> for KeyFile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyFileVisitor;
-
-        impl<'de> Visitor<'de> for KeyFileVisitor {
-            type Value = KeyFile;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("KeyFile object or null")
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<KeyFile, E> {
-                // Go encoding/json treats top-level `null` as a no-op, leaving KeyFile{}.
-                Ok(KeyFile::default())
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<KeyFile, A::Error> {
-                let mut kf = KeyFile::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_equal_fold_ascii(&key, "Path") {
-                        if let Some(v) = map.next_value::<Option<String>>()? {
-                            kf.path = v;
-                        }
-                    } else if go_equal_fold_ascii(&key, "baseAddress") {
-                        if let Some(v) = map.next_value::<Option<Address>>()? {
-                            kf.base_address = v;
-                        }
-                    } else if go_equal_fold_ascii(&key, "crypto") {
-                        map.next_value_seed(CryptoParamsMergeSeed(&mut kf.crypto))?;
-                    } else if go_equal_fold_ascii(&key, "version") {
-                        if let Some(v) = map.next_value::<Option<i64>>()? {
-                            kf.version = v;
-                        }
-                    } else if go_equal_fold_ascii(&key, "timestamp") {
-                        if let Some(v) = map.next_value::<Option<i64>>()? {
-                            kf.timestamp = v;
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(kf)
-            }
-        }
-
-        deserializer.deserialize_any(KeyFileVisitor)
+        deserialize_go_map(deserializer)
     }
 }
 
@@ -439,7 +289,6 @@ impl<'de> Deserialize<'de> for KeyFile {
 /// authoritative scanned/caller path (ignoring any `"Path"` embedded in the JSON).
 pub fn parse_key_file(json_bytes: &[u8], path: impl Into<String>) -> Result<KeyFile, WalletError> {
     let mut kf: KeyFile = serde_json::from_slice(json_bytes)?;
-    // The scanned/caller path always wins over any serialized value.
     kf.path = path.into();
 
     if kf.version != CRYPTO_STORE_VERSION {
@@ -468,21 +317,74 @@ pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
     parse_key_file(&bytes, path_str)
 }
 
+/// RAII cleanup guard removing a staged temporary keyfile if writing or renaming fails.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Creates a new `0600` temporary `.keyfile-<rand>.tmp` file in `dir` without following symlinks.
+fn create_temp_key_file(dir: &str) -> io::Result<(File, TempFileGuard)> {
+    let dir_path = Path::new(dir);
+    for _ in 0..64 {
+        let suffix = encode_hex(&get_entropy_csprng(6));
+        let candidate = dir_path.join(format!(".keyfile-{suffix}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempFileGuard {
+                        path: candidate,
+                        active: true,
+                    },
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary key file",
+    ))
+}
+
 impl KeyFile {
     /// Serializes the key file as 4-space-indented HTML-escaped JSON matching Go's
     /// `json.MarshalIndent(kf, "", "    ")`.
     pub fn to_json_pretty(&self) -> Result<String, WalletError> {
-        let mut buf = Vec::new();
-        let formatter = GoHtmlPrettyFormatter(PrettyFormatter::with_indent(b"    "));
-        let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-        self.serialize(&mut ser)?;
-        Ok(String::from_utf8(buf).expect("serde_json always emits valid UTF-8"))
+        let path_json = encode_go_json_string(&self.path)?;
+        let cipher_json = encode_go_json_string(&self.crypto.cipher_name)?;
+        let kdf_json = encode_go_json_string(&self.crypto.kdf)?;
+        let cipher_data = encode_hex_prefixed(&self.crypto.cipher_data);
+        let nonce = encode_hex_prefixed(&self.crypto.aes_nonce);
+        let salt = encode_hex_prefixed(&self.crypto.argon2_params.salt);
+
+        Ok(format!(
+            "{{\n    \"Path\": {path_json},\n    \"baseAddress\": \"{}\",\n    \"crypto\": {{\n        \"cipherName\": {cipher_json},\n        \"kdf\": {kdf_json},\n        \"cipherData\": \"{cipher_data}\",\n        \"nonce\": \"{nonce}\",\n        \"argon2Params\": {{\n            \"salt\": \"{salt}\"\n        }}\n    }},\n    \"version\": {},\n    \"timestamp\": {}\n}}",
+            self.base_address, self.version, self.timestamp
+        ))
     }
 
     /// Atomically writes the key file as 4-space-indented JSON to `self.path` with mode `0600`.
     ///
-    /// Mirrors Go `KeyFile.Write`:
-    /// 1. Creates a temporary `.keyfile-*.tmp` file (mode `0600`) in `key_file_dir(&self.path)`
+    /// Mirrors Go `KeyFile.Write` (PR #258):
+    /// 1. Creates a temporary `.keyfile-<rand>.tmp` file (mode `0600`) in `key_file_dir(&self.path)`
     ///    without lexically cleaning `..` across symlinks.
     /// 2. Writes JSON, calls `sync_all()`, closes the handle, and atomically renames over
     ///    `self.path` (replacing any symlink or broadly-readable existing file).
@@ -493,16 +395,13 @@ impl KeyFile {
         let json_str = self.to_json_pretty()?;
         let dir = key_file_dir(&self.path);
 
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".keyfile-")
-            .suffix(".tmp")
-            .tempfile_in(&dir)?;
+        let (mut file, mut guard) = create_temp_key_file(&dir)?;
+        file.write_all(json_str.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
 
-        tmp.as_file_mut().write_all(json_str.as_bytes())?;
-        tmp.as_file().sync_all()?;
-
-        let temp_path = tmp.into_temp_path();
-        temp_path.persist(&self.path).map_err(|e| e.error)?;
+        fs::rename(&guard.path, &self.path)?;
+        guard.active = false;
 
         if let Err(err) = sync_dir(&dir) {
             return Err(WalletError::KeyFileNotDurable {

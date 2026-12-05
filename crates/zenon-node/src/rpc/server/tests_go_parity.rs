@@ -14,18 +14,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, Method, Request, StatusCode};
-use axum::routing::{any, post};
-use axum::Router;
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::{header, Method, Request, StatusCode};
+use crate::rpc::transport::http::{to_bytes, Body};
+use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS;
 use crate::rpc::server::client::{BatchElem, Client};
@@ -635,8 +639,8 @@ async fn test_http_admission_leaves_websocket_unchanged() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(
-            move |ws: WebSocketUpgrade, headers: axum::http::HeaderMap| {
+        ws_handler(
+            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
                 let s = Arc::clone(&srv_ws);
                 let v = validator.clone();
                 async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -646,7 +650,7 @@ async fn test_http_admission_leaves_websocket_unchanged() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
@@ -668,7 +672,7 @@ async fn test_http_admission_error_through_client() {
     let s = Arc::clone(&srv);
     let app = Router::new().route(
         "/",
-        post(move |req: Request<Body>| {
+        any(move |req: Request| {
             let s = Arc::clone(&s);
             async move { serve_http(&s, req).await }
         }),
@@ -676,7 +680,7 @@ async fn test_http_admission_error_through_client() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
@@ -694,7 +698,7 @@ async fn test_http_admission_error_through_client() {
 #[tokio::test]
 async fn test_http_admission_held_through_reply_write() {
     // 1:1 port of Go `TestHTTPAdmissionHeldThroughReplyWrite` (admission_test.go:529):
-    // drives the REAL `HttpRpcHandler::serve` (returning `Response<Body>` with
+    // drives the REAL `HttpRpcHandler::serve` (returning `Response` with
     // `PermittedChunksStream` holding the real `AdmissionPermit`) across all 8 Go cases.
     // Verifies a concurrent request gets HTTP 503 (`-32005`) while the response `Body`
     // is unpolled/mid-stream, and releases the slot ONLY when the body completes or drops.
@@ -765,7 +769,7 @@ async fn test_http_admission_held_through_reply_write() {
             .body(Body::from(body))
             .unwrap();
 
-        // `serve` returns Response<Body> whose `PermittedChunksStream` still holds the slot!
+        // `serve` returns Response whose `PermittedChunksStream` still holds the slot!
         let resp = handler.serve(req).await;
         assert_eq!(resp.status(), StatusCode::OK, "{name}");
         assert_eq!(signaled.load(Ordering::Acquire), want_calls, "{name}");
@@ -832,61 +836,64 @@ async fn test_http_admission_held_through_reply_write() {
 
 #[tokio::test]
 async fn test_http_admission_held_while_body_drains() {
+    use tokio::io::AsyncWriteExt as _;
+
     let srv = Server::new();
     srv.set_max_concurrent_http_requests(1);
     srv.register_name("test", &GateSvc::new()).unwrap();
+    let (addr, task) = spawn_handler(crate::rpc::server::RpcHttpHandler(Arc::clone(&srv))).await;
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    let body = Body::from_stream(stream);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .unwrap();
-
-    let s1 = Arc::clone(&srv);
-    let h1 = tokio::spawn(async move { serve_http(&s1, req).await });
+    // Send the head and only part of the body: the slot is taken before the body is read.
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"test.signal","params":[]}"#;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body[..10]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(srv.http_requests_in_flight(), 1);
 
-    tx.send(Ok(axum::body::Bytes::from_static(
-        br#"{"jsonrpc":"2.0","id":1,"method":"test.signal","params":[]}"#,
-    )))
-    .await
-    .unwrap();
-    drop(tx);
-
-    let resp = h1.await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    stream.write_all(&body[10..]).await.unwrap();
+    let (status, _, _) = read_raw_response(&mut stream, Duration::from_secs(3)).await;
+    assert_eq!(status, 200);
+    for _ in 0..100 {
+        if srv.http_requests_in_flight() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(srv.http_requests_in_flight(), 0);
+    task.abort();
 }
 
 #[tokio::test]
 async fn test_http_admission_refusal_closes_incomplete_body() {
+    use tokio::io::AsyncWriteExt as _;
+
     let srv = Server::new();
     srv.set_max_concurrent_http_requests(1);
     let _permit = srv.try_acquire_http_slot().unwrap();
+    let (addr, task) = spawn_handler(crate::rpc::server::RpcHttpHandler(Arc::clone(&srv))).await;
 
-    let (_tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from_stream(stream))
+    // The body never completes.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"json",
+        )
+        .await
         .unwrap();
 
     // Must return 503 immediately without waiting for the incomplete body to finish!
-    let resp = tokio::time::timeout(Duration::from_millis(200), serve_http(&srv, req))
-        .await
-        .expect("503 refusal must not block reading incomplete body");
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let (status, head, _) = read_raw_response(&mut stream, Duration::from_millis(200)).await;
+    assert_eq!(status, 503, "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("connection: close"),
+        "{head}"
+    );
+    task.abort();
 }
 
 #[tokio::test]

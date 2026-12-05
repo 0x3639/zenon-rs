@@ -28,6 +28,8 @@ GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --verify-faults
 GO_ZENON_DIR=/path/to/go-zenon-dev ./run.sh --check-repro
 ```
 
+`--check-repro` compares every generated file with `testdata/vectors/` but skips the vendored `testdata/vectors/wycheproof_*.json` suites (for example the 325-case ChaCha20-Poly1305 set used by `zenon-p2p`'s Noise tests): they are upstream Wycheproof data, not go-zenon outputs, so no fresh generation contains them. The check fails if go-oracle ever generates a file with that reserved name.
+
 You can also pass `--go-zenon-dir /path/to/go-zenon-dev` instead of the `GO_ZENON_DIR` environment variable, or forward `-out /tmp/custom-dir` to `go run .`. `run.sh` defaults `GOTOOLCHAIN=local` so Go does not attempt a remote download of `go1.27.4`.
 
 ## Generated Vector Files (`testdata/vectors/`)

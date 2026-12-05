@@ -4,10 +4,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use zenon_chain::store::Genesis;
-use zenon_common::db::{new_leveldb, new_leveldb_manager, Db, DbError, FjallDb, LdbManager};
 use zenon_common::params::ProtocolParams;
 use zenon_protocol::FatalHandler;
+use zenon_store::StoreConfig;
 use zenon_wallet::KeyPair;
+
+/// Name of the unified `zenon-store` directory under `<DataDir>` (chain, cache and consensus
+/// tables live in one `VersionedStore`).
+pub const STORE_DIR_NAME: &str = "nom";
+
+/// What the node does when canonical chain state becomes uncertain (a failed momentum insert,
+/// branch restore or cache rollback; Go `log.Crit` + `os.Exit(2)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeFatalPolicy {
+    /// Log and terminate the process with this exit code (`znnd`: `ExitProcess(2)`).
+    ExitProcess(i32),
+    /// Record the failure, halt the node (`Node::wait` returns) and surface it through
+    /// `Zenon::fatal_error` / `Node::fatal_error`, never calling `std::process::exit`
+    /// (`libznn` FFI hosts and tests).
+    #[default]
+    ReturnError,
+}
 
 /// Parameters required to construct a Zenon core node (`zenon.Config`).
 #[derive(Clone)]
@@ -22,8 +39,12 @@ pub struct ZenonConfig {
     pub max_subscriptions: usize,
     /// Per-instance overridable protocol parameters (zero global mutables).
     pub params: Arc<ProtocolParams>,
-    /// Optional fail-closed fatal handler (defaults to `process_exit_fatal_handler()`).
+    /// How fatal canonical-state failures are handled.
+    pub fatal_policy: NodeFatalPolicy,
+    /// Optional explicit fatal handler, overriding [`ZenonConfig::fatal_policy`].
     pub fatal_handler: Option<FatalHandler>,
+    /// `zenon-store` tuning (hot cache, `redb` cache, flush policy).
+    pub store_config: StoreConfig,
 }
 
 /// Go-parity alias for [`ZenonConfig`].
@@ -38,6 +59,9 @@ impl std::fmt::Debug for ZenonConfig {
             .field("producing_key_pair", &self.producing_key_pair.is_some())
             .field("genesis_config", &self.genesis_config.is_some())
             .field("max_subscriptions", &self.max_subscriptions)
+            .field("fatal_policy", &self.fatal_policy)
+            .field("fatal_handler", &self.fatal_handler.is_some())
+            .field("store_config", &self.store_config)
             .finish()
     }
 }
@@ -52,23 +76,17 @@ impl Default for ZenonConfig {
             genesis_config: None,
             max_subscriptions: 0,
             params: Arc::new(ProtocolParams::default()),
+            fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
+            store_config: StoreConfig::default(),
         }
     }
 }
 
 impl ZenonConfig {
-    /// Opens a versioned [`LdbManager`] rooted at `<data_dir>/<inside>` (e.g. `"nom"`).
-    pub fn new_db_manager(&self, inside: &str) -> Result<Arc<LdbManager>, DbError> {
-        let dir = self.data_dir.join(inside);
-        new_leveldb_manager(&dir)
-    }
-
-    /// Opens a plain [`FjallDb`] at `<data_dir>/<inside>` (e.g. `"consensus"`), returning
-    /// both the [`Db`] trait object and the underlying [`FjallDb`] handle so the caller
-    /// can close it cleanly on shutdown.
-    pub fn new_level_db(&self, inside: &str) -> Result<(Arc<dyn Db>, Arc<FjallDb>), DbError> {
-        let dir = self.data_dir.join(inside);
-        new_leveldb(&dir)
+    /// `<data_dir>/nom`: the unified `zenon-store` directory.
+    #[must_use]
+    pub fn store_dir(&self) -> PathBuf {
+        self.data_dir.join(STORE_DIR_NAME)
     }
 }

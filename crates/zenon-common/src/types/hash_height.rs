@@ -4,10 +4,10 @@
 
 use std::fmt;
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use prost::Message;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::rlp::{self, RlpError};
 
 use super::hash::{Hash, HASH_SIZE};
 use super::proto::HashHeightProto;
@@ -124,46 +124,38 @@ impl HashHeight {
     }
 }
 
-impl Encodable for HashHeight {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.hash.length() + self.height.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.hash.encode(out);
-        Encodable::encode(&self.height, out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len = self.hash.length() + self.height.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+#[inline]
+const fn u64_rlp_len(v: u64) -> usize {
+    if v < 0x80 {
+        1
+    } else {
+        1 + ((u64::BITS - v.leading_zeros()).div_ceil(8) as usize)
     }
 }
 
-impl Decodable for HashHeight {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        let mut payload = buf
-            .get(..header.payload_length)
-            .ok_or(alloy_rlp::Error::InputTooShort)?;
-        *buf = &buf[header.payload_length..];
-        let hash = Hash::decode(&mut payload)?;
-        let height = <u64 as Decodable>::decode(&mut payload)?;
+impl HashHeight {
+    /// Encodes `[Hash[32], Height]` as a canonical RLP list.
+    pub fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let payload_len = self.hash.rlp_encoded_len() + u64_rlp_len(self.height);
+        rlp::encode_list_header(payload_len, out);
+        self.hash.rlp_encode(out);
+        rlp::encode_u64(self.height, out);
+    }
+
+    /// Returns the exact RLP-encoded byte length.
+    #[must_use]
+    pub const fn rlp_encoded_len(&self) -> usize {
+        let payload_len = self.hash.rlp_encoded_len() + u64_rlp_len(self.height);
+        rlp::list_header_len(payload_len) + payload_len
+    }
+
+    /// Decodes `[Hash[32], Height]` from a canonical RLP list.
+    pub fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let hash = Hash::rlp_decode(&mut payload)?;
+        let height = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::ListLengthMismatch {
-                expected: header.payload_length - payload.len(),
-                got: header.payload_length,
-            });
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { hash, height })
     }
@@ -199,8 +191,13 @@ mod tests {
     #[test]
     fn test_hash_height_rlp_roundtrip() {
         let hh = HashHeight::new(Hash::new(b"momentum"), 42);
-        let encoded = alloy_rlp::encode(hh);
-        let decoded: HashHeight = alloy_rlp::decode_exact(&encoded).unwrap();
+        let mut encoded = Vec::new();
+        hh.rlp_encode(&mut encoded);
+        assert_eq!(encoded.len(), hh.rlp_encoded_len());
+        rlp::validate_rlp_frame(&encoded).unwrap();
+        let mut slice = encoded.as_slice();
+        let decoded = HashHeight::rlp_decode(&mut slice).unwrap();
+        assert!(slice.is_empty());
         assert_eq!(decoded, hh);
     }
 }

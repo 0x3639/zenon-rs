@@ -6,12 +6,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use zenon_common::types::ZERO_HASH;
 
-use crate::error::{Error, Sentinel};
+use crate::error::{Error, ProtocolError};
 
 use super::test_util::{detailed, knows_only, new_test_momentum};
 use super::Fetcher;
-
-static ERR_REJECTED_ON_CONSENSUS: Sentinel = Sentinel::new("rejected on consensus");
 
 /// An import failure reaches the reject hook with the originating peer and the
 /// error before `insert` gives up, so the protocol layer can classify it.
@@ -19,7 +17,7 @@ static ERR_REJECTED_ON_CONSENSUS: Sentinel = Sentinel::new("rejected on consensu
 async fn insert_reject_hook_receives_import_error() {
     let parent = new_test_momentum(1, ZERO_HASH);
     let block = new_test_momentum(2, parent.hash);
-    let import_err = Error::sentinel(&ERR_REJECTED_ON_CONSENSUS);
+    let import_err = ProtocolError::msg("rejected on consensus");
 
     let (rejections_tx, mut rejections_rx) = mpsc::unbounded_channel::<(String, Error)>();
     let f = Fetcher::new(
@@ -41,7 +39,7 @@ async fn insert_reject_hook_receives_import_error() {
         .expect("reject hook not called within 5s")
         .expect("rejections channel closed");
     assert!(
-        peer == "peer-a" && err.is(&ERR_REJECTED_ON_CONSENSUS),
+        peer == "peer-a" && err.to_string().contains("rejected on consensus"),
         "hook got peer={peer:?} err={err}"
     );
 

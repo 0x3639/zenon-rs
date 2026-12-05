@@ -10,7 +10,8 @@ use zenon_common::types::ZERO_HASH;
 use zenon_nom::DetailedMomentum;
 
 use super::test_util::{detailed, new_test_momentum, noop_requester};
-use super::{Fetcher, ERR_TERMINATED};
+use super::Fetcher;
+use crate::error::ProtocolError;
 
 /// A blocking gate for synchronous callbacks: records entry (notifying async
 /// waiters) and blocks the callback thread until `release` is called.
@@ -294,8 +295,8 @@ async fn stop_releases_an_import_that_aborts_after_stop() {
             .await
             .expect_err("Enqueue after Stop should fail");
     assert!(
-        err.is(&ERR_TERMINATED),
-        "Enqueue after Stop: {err}, want ERR_TERMINATED"
+        matches!(err, ProtocolError::Terminated),
+        "Enqueue after Stop: {err}, want Terminated"
     );
     let err =
         h.f.notify(
@@ -307,8 +308,8 @@ async fn stop_releases_an_import_that_aborts_after_stop() {
         .await
         .expect_err("Notify after Stop should fail");
     assert!(
-        err.is(&ERR_TERMINATED),
-        "Notify after Stop: {err}, want ERR_TERMINATED"
+        matches!(err, ProtocolError::Terminated),
+        "Notify after Stop: {err}, want Terminated"
     );
     let got = h.f.filter("peer", vec![Arc::clone(&h.child)]).await;
     assert!(

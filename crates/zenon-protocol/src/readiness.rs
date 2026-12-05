@@ -1,8 +1,8 @@
 //! Producer readiness gate and download import progress tracking
 //! (`protocol/readiness.go`).
 
-use parking_lot::Mutex;
 use tokio::time::{Duration, Instant};
+use zenon_common::sync::{lock_rank, Mutex};
 
 use crate::clock::NowFn;
 
@@ -17,7 +17,7 @@ struct ProgressInner {
 }
 
 /// Records the last time a download session imported a batch
-/// (`producerProgress`). Leaf lock.
+/// (`producerProgress`). Leaf `L6` lock.
 pub struct ProducerProgress {
     now: NowFn,
     inner: Mutex<ProgressInner>,
@@ -29,11 +29,14 @@ impl ProducerProgress {
         let last_import = (now)();
         Self {
             now,
-            inner: Mutex::new(ProgressInner {
-                last_import,
-                imports: 0,
-                failures: 0,
-            }),
+            inner: Mutex::with_rank(
+                ProgressInner {
+                    last_import,
+                    imports: 0,
+                    failures: 0,
+                },
+                lock_rank::L6,
+            ),
         }
     }
 
@@ -105,11 +108,25 @@ mod integrated {
 
     impl ProtocolManager {
         /// Chain insert callback given to the downloader (`insertFromDownload`).
+        ///
+        /// Drives the live multi-core sync pipeline:
+        /// 1. Stage 3: non-blocking MVCC snapshot prefetch hints into `HotStateCache`.
+        /// 2. Stage 2: dedicated OS-thread parallel stateless pre-verification (`PreverifyPool`,
+        ///    preserving exact Go sentinel precedence).
+        /// 3. Stage 4: single-writer `ChainManager::insert_preverified_chain`.
         pub(crate) fn insert_from_download(
             &self,
             momentums: &[Arc<DetailedMomentum>],
         ) -> InsertChainResult {
-            let (index, moved, err) = self.chainman.insert_chain_moved(momentums);
+            let (index, moved, err) = if momentums.is_empty() {
+                self.chainman.insert_chain_moved(momentums)
+            } else {
+                for dm in momentums {
+                    self.chainman.prefetch_hint(dm);
+                }
+                let preverified = self.preverify_batch_sync(momentums);
+                self.chainman.insert_preverified_chain(&preverified)
+            };
             if moved {
                 self.progress.mark_import();
             }

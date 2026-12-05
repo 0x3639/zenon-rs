@@ -7,23 +7,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, Request, Response, StatusCode};
-use base64::Engine as _;
-use futures::future::BoxFuture;
-use futures::{SinkExt, StreamExt};
-use parking_lot::Mutex as SyncMutex;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::Message as TungMessage;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::base64::encode_base64;
+use zenon_common::sync::Mutex as SyncMutex;
+use zenon_common::zwarn;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{parse_message, JsonRpcMessage, DEFAULT_WRITE_TIMEOUT};
 use crate::rpc::server::server::Server;
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
+use crate::rpc::transport::http::{header, HeaderMap, Request, Response, StatusCode};
+use crate::rpc::transport::url::parse_url;
+use crate::rpc::transport::ws::{
+    connect as ws_connect, CloseFrame, Message, WebSocket, WebSocketUpgrade, WsReader, WsWriter,
+    CLOSE_NORMAL,
+};
+use crate::BoxFuture;
 
 /// Maximum incoming WebSocket message size (15 MiB).
 pub const WS_MESSAGE_SIZE_LIMIT: usize = 15 * 1024 * 1024;
@@ -121,14 +122,14 @@ pub fn rule_allows_origin(allowed_origin: &str, browser_origin: &str) -> bool {
     let (allowed_scheme, allowed_hostname, allowed_port) = match parse_origin_url(allowed_origin) {
         Ok(parts) => parts,
         Err(err) => {
-            tracing::warn!(spec = allowed_origin, error = %err, "Error parsing allowed origin specification");
+            zwarn!(target: zenon_common::logs::targets::RPC, spec = allowed_origin, error = %err, "Error parsing allowed origin specification");
             return false;
         }
     };
     let (browser_scheme, browser_hostname, browser_port) = match parse_origin_url(browser_origin) {
         Ok(parts) => parts,
         Err(err) => {
-            tracing::warn!(origin = browser_origin, error = %err, "Error parsing browser Origin field");
+            zwarn!(target: zenon_common::logs::targets::RPC, origin = browser_origin, error = %err, "Error parsing browser Origin field");
             return false;
         }
     };
@@ -172,7 +173,7 @@ impl WsOriginValidator {
         }
         if origins.is_empty() {
             origins.insert("http://localhost".to_owned());
-            if let Some(host) = sysinfo::System::host_name() {
+            if let Some(host) = crate::os_info::host_name() {
                 if !host.is_empty() {
                     origins.insert(format!("http://{host}"));
                 }
@@ -191,30 +192,28 @@ impl WsOriginValidator {
         if self.allow_all || origin_is_allowed(&self.origins, &origin) {
             return true;
         }
-        tracing::warn!(origin = %origin, "Rejected WebSocket connection");
+        zwarn!(target: zenon_common::logs::targets::RPC, origin = %origin, "Rejected WebSocket connection");
         false
     }
 }
 
-/// Handles a WebSocket JSON-RPC upgrade request in Axum, checking `allowed_origins`
-/// before upgrading.
+/// Handles a WebSocket JSON-RPC upgrade request, checking `allowed_origins` before upgrading.
 pub async fn handle_websocket_upgrade(
     server: Arc<Server>,
     validator: &WsOriginValidator,
     ws: WebSocketUpgrade,
     headers: &HeaderMap,
     remote_addr: String,
-) -> Response<Body> {
+) -> Response {
     if !validator.check_headers(headers) {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
-            .body(Body::from("websocket: request origin not allowed\n"))
+            .body("websocket: request origin not allowed\n")
             .expect("valid 403 response");
     }
     ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)
-        .max_frame_size(WS_MESSAGE_SIZE_LIMIT)
         .on_upgrade(move |socket| async move {
-            let codec = AxumWebsocketCodec::new(socket, remote_addr);
+            let codec = WebsocketCodec::new(socket, remote_addr);
             server.serve_codec(codec, CodecOption(0)).await;
         })
 }
@@ -224,38 +223,37 @@ pub fn ws_client_headers(
     endpoint: &str,
     origin: &str,
 ) -> Result<(String, Vec<(String, String)>), RpcCallError> {
-    let mut parsed =
-        url::Url::parse(endpoint).map_err(|e| RpcCallError::Transport(e.to_string()))?;
+    let parsed = parse_url(endpoint).map_err(|e| RpcCallError::Transport(e.to_string()))?;
     let mut headers = Vec::new();
     if !origin.is_empty() {
         headers.push(("origin".to_owned(), origin.to_owned()));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let userinfo = match parsed.password() {
-            Some(pass) => format!("{}:{pass}", parsed.username()),
-            None => parsed.username().to_owned(),
+    if parsed.has_userinfo() {
+        let userinfo = match parsed.password {
+            Some(ref pass) => format!("{}:{pass}", parsed.username),
+            None => parsed.username.clone(),
         };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(userinfo.as_bytes());
+        let b64 = encode_base64(userinfo.as_bytes());
         headers.push(("authorization".to_owned(), format!("Basic {b64}")));
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
     }
-    Ok((parsed.to_string(), headers))
+    Ok((parsed.without_userinfo(), headers))
 }
 
-/// Server-side `ServerCodec` over an Axum `WebSocket` with idle ping loop.
-pub struct AxumWebsocketCodec {
+/// `ServerCodec` over an RFC 6455 WebSocket (server- or client-side) with an idle ping loop.
+pub struct WebsocketCodec {
     remote: String,
-    rx: AsyncMutex<futures::stream::SplitStream<WebSocket>>,
-    tx: Arc<AsyncMutex<futures::stream::SplitSink<WebSocket, AxumWsMessage>>>,
+    rx: AsyncMutex<WsReader>,
+    tx: Arc<AsyncMutex<WsWriter>>,
     close_token: CancellationToken,
     conn_closed: AtomicBool,
     fail_err: SyncMutex<Option<RpcCallError>>,
+    close_code: SyncMutex<u16>,
     ping_reset: mpsc::Sender<()>,
     ping_handle: SyncMutex<Option<JoinHandle<()>>>,
 }
 
-impl AxumWebsocketCodec {
+impl WebsocketCodec {
+    /// Wraps an established WebSocket and starts its idle ping loop.
     pub fn new(ws: WebSocket, remote: String) -> Arc<Self> {
         let (sink, stream) = ws.split();
         let tx = Arc::new(AsyncMutex::new(sink));
@@ -269,6 +267,7 @@ impl AxumWebsocketCodec {
             close_token: close_token.clone(),
             conn_closed: AtomicBool::new(false),
             fail_err: SyncMutex::new(None),
+            close_code: SyncMutex::new(CLOSE_NORMAL),
             ping_reset,
             ping_handle: SyncMutex::new(None),
         });
@@ -279,17 +278,17 @@ impl AxumWebsocketCodec {
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
-                    _ = close_token.cancelled() => return,
+                    () = close_token.cancelled() => return,
                     res = ping_rx.recv() => {
                         if res.is_none() {
                             return;
                         }
                         sleep.as_mut().reset(tokio::time::Instant::now() + WS_PING_INTERVAL);
                     }
-                    _ = &mut sleep => {
+                    () = &mut sleep => {
                         let write_res = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
                             let mut sink = tx.lock().await;
-                            sink.send(AxumWsMessage::Ping(Vec::new().into())).await
+                            sink.send(Message::Ping(Vec::new())).await
                         }).await;
                         let failed = match write_res {
                             Ok(Ok(())) => None,
@@ -311,12 +310,34 @@ impl AxumWebsocketCodec {
         codec
     }
 
+    /// Dials `endpoint` (`ws://`), sending `origin` and URL userinfo as Basic auth.
+    pub async fn connect(endpoint: &str, origin: &str) -> Result<Arc<Self>, RpcCallError> {
+        let (clean_url, extra_headers) = ws_client_headers(endpoint, origin)?;
+        let ws = ws_connect(&clean_url, &extra_headers, WS_MESSAGE_SIZE_LIMIT)
+            .await
+            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+        Ok(Self::new(ws, clean_url))
+    }
+
     fn failed(&self) -> Option<RpcCallError> {
         self.fail_err.lock().clone()
     }
+
+    async fn send_with_timeout(&self, msg: Message, dur: Duration) -> Result<(), RpcCallError> {
+        match tokio::time::timeout(dur, async {
+            let mut sink = self.tx.lock().await;
+            sink.send(msg).await
+        })
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(RpcCallError::Transport(e.to_string())),
+            Err(_) => Err(RpcCallError::Transport("i/o timeout".to_owned())),
+        }
+    }
 }
 
-impl JsonWriter for AxumWebsocketCodec {
+impl JsonWriter for WebsocketCodec {
     fn write_json(
         &self,
         cancel: CancellationToken,
@@ -327,20 +348,11 @@ impl JsonWriter for AxumWebsocketCodec {
             if let Some(err) = self.failed() {
                 return Err(err);
             }
-            let text = encoded;
             let dur = timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
-
             let res = tokio::select! {
-                _ = cancel.cancelled() => Err(RpcCallError::Transport("context canceled".to_owned())),
-                _ = self.close_token.cancelled() => Err(RpcCallError::Transport("connection closed".to_owned())),
-                r = tokio::time::timeout(dur, async {
-                    let mut sink = self.tx.lock().await;
-                    sink.send(AxumWsMessage::Text(text.into())).await
-                }) => match r {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(RpcCallError::Transport(e.to_string())),
-                    Err(_) => Err(RpcCallError::Transport("i/o timeout".to_owned())),
-                }
+                () = cancel.cancelled() => Err(RpcCallError::Transport("context canceled".to_owned())),
+                () = self.close_token.cancelled() => Err(RpcCallError::Transport("connection closed".to_owned())),
+                r = self.send_with_timeout(Message::Text(encoded), dur) => r,
             };
             match res {
                 Ok(()) => {
@@ -375,50 +387,45 @@ impl JsonWriter for AxumWebsocketCodec {
     }
 }
 
-impl ServerCodec for AxumWebsocketCodec {
+impl ServerCodec for WebsocketCodec {
     fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
         Box::pin(async move {
             loop {
                 let next_msg = tokio::select! {
-                    _ = self.close_token.cancelled() => return Err(CodecReadError::Eof),
+                    () = self.close_token.cancelled() => return Err(CodecReadError::Eof),
                     msg = async {
                         let mut rx = self.rx.lock().await;
-                        rx.next().await
+                        rx.recv().await
                     } => msg,
                 };
                 match next_msg {
                     None => return Err(CodecReadError::Eof),
-                    Some(Err(e)) => return Err(CodecReadError::Io(e.to_string())),
-                    Some(Ok(AxumWsMessage::Text(txt))) => {
-                        return parse_message(txt.as_bytes());
+                    Some(Err(e)) => {
+                        if let Some(code) = e.close_code() {
+                            *self.close_code.lock() = code;
+                        }
+                        return Err(CodecReadError::Io(e.to_string()));
                     }
-                    Some(Ok(AxumWsMessage::Binary(bin))) => {
-                        return parse_message(&bin);
-                    }
-                    Some(Ok(AxumWsMessage::Ping(payload))) => {
+                    Some(Ok(Message::Text(txt))) => return parse_message(txt.as_bytes()),
+                    Some(Ok(Message::Binary(bin))) => return parse_message(&bin),
+                    Some(Ok(Message::Ping(payload))) => {
                         let pong_res = tokio::select! {
-                            _ = self.close_token.cancelled() => return Err(CodecReadError::Eof),
-                            r = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
-                                let mut sink = self.tx.lock().await;
-                                sink.send(AxumWsMessage::Pong(payload)).await
-                            }) => r,
+                            () = self.close_token.cancelled() => return Err(CodecReadError::Eof),
+                            r = self.send_with_timeout(Message::Pong(payload), WS_PING_WRITE_TIMEOUT) => r,
                         };
-                        match pong_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                let msg = e.to_string();
-                                self.abort(RpcCallError::Transport(msg.clone()));
-                                return Err(CodecReadError::Io(msg));
-                            }
-                            Err(_) => {
-                                let msg = "i/o timeout".to_owned();
-                                self.abort(RpcCallError::Transport(msg.clone()));
-                                return Err(CodecReadError::Io(msg));
-                            }
+                        if let Err(err) = pong_res {
+                            let msg = err.to_string();
+                            self.abort(err);
+                            return Err(CodecReadError::Io(msg));
                         }
                     }
-                    Some(Ok(AxumWsMessage::Pong(_))) => {}
-                    Some(Ok(AxumWsMessage::Close(_))) => return Err(CodecReadError::Eof),
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(CloseFrame { code, .. }) = frame {
+                            *self.close_code.lock() = code;
+                        }
+                        return Err(CodecReadError::Eof);
+                    }
                 }
             }
         })
@@ -430,10 +437,17 @@ impl ServerCodec for AxumWebsocketCodec {
             return;
         }
         let tx = Arc::clone(&self.tx);
+        let code = *self.close_code.lock();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
                 let mut sink = tx.lock().await;
-                let _ = sink.close().await;
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: String::new(),
+                    })))
+                    .await;
+                sink.shutdown().await;
             })
             .await;
         });
@@ -443,186 +457,11 @@ impl ServerCodec for AxumWebsocketCodec {
     }
 }
 
-/// Client-side `ServerCodec` over `tokio-tungstenite`.
-type TungStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-pub struct TungsteniteWebsocketCodec {
-    remote: String,
-    rx: AsyncMutex<futures::stream::SplitStream<TungStream>>,
-    tx: Arc<AsyncMutex<futures::stream::SplitSink<TungStream, TungMessage>>>,
-    close_token: CancellationToken,
-    conn_closed: AtomicBool,
-    fail_err: SyncMutex<Option<RpcCallError>>,
-}
-
-impl TungsteniteWebsocketCodec {
-    pub async fn connect(endpoint: &str, origin: &str) -> Result<Arc<Self>, RpcCallError> {
-        let (clean_url, extra_headers) = ws_client_headers(endpoint, origin)?;
-        let mut req = clean_url
-            .clone()
-            .into_client_request()
-            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-        for (k, v) in extra_headers {
-            if let (Ok(name), Ok(val)) = (
-                tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(k.as_bytes()),
-                tokio_tungstenite::tungstenite::http::header::HeaderValue::from_str(&v),
-            ) {
-                req.headers_mut().insert(name, val);
-            }
-        }
-        let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-        config.max_message_size = Some(WS_MESSAGE_SIZE_LIMIT);
-        config.max_frame_size = Some(WS_MESSAGE_SIZE_LIMIT);
-
-        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(config), false)
-            .await
-            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-
-        let (sink, stream) = ws_stream.split();
-        Ok(Arc::new(Self {
-            remote: clean_url,
-            rx: AsyncMutex::new(stream),
-            tx: Arc::new(AsyncMutex::new(sink)),
-            close_token: CancellationToken::new(),
-            conn_closed: AtomicBool::new(false),
-            fail_err: SyncMutex::new(None),
-        }))
-    }
-
-    fn failed(&self) -> Option<RpcCallError> {
-        self.fail_err.lock().clone()
-    }
-}
-
-impl JsonWriter for TungsteniteWebsocketCodec {
-    fn write_json(
-        &self,
-        cancel: CancellationToken,
-        timeout: Option<Duration>,
-        encoded: String,
-    ) -> BoxFuture<'_, Result<(), RpcCallError>> {
-        Box::pin(async move {
-            if let Some(err) = self.failed() {
-                return Err(err);
-            }
-            let text = encoded;
-            let dur = timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
-
-            let res = tokio::select! {
-                _ = cancel.cancelled() => Err(RpcCallError::Transport("context canceled".to_owned())),
-                _ = self.close_token.cancelled() => Err(RpcCallError::Transport("connection closed".to_owned())),
-                r = tokio::time::timeout(dur, async {
-                    let mut sink = self.tx.lock().await;
-                    sink.send(TungMessage::Text(text.into())).await
-                }) => match r {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(RpcCallError::Transport(e.to_string())),
-                    Err(_) => Err(RpcCallError::Transport("i/o timeout".to_owned())),
-                }
-            };
-            if let Err(ref err) = res {
-                self.abort(err.clone());
-            }
-            res
-        })
-    }
-
-    fn closed(&self) -> CancellationToken {
-        self.close_token.clone()
-    }
-
-    fn remote_addr(&self) -> String {
-        self.remote.clone()
-    }
-
-    fn abort(&self, err: RpcCallError) {
-        {
-            let mut guard = self.fail_err.lock();
-            if guard.is_some() {
-                return;
-            }
-            *guard = Some(err);
-        }
-        self.close();
-    }
-}
-
-impl ServerCodec for TungsteniteWebsocketCodec {
-    fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
-        Box::pin(async move {
-            loop {
-                let next_msg = tokio::select! {
-                    _ = self.close_token.cancelled() => return Err(CodecReadError::Eof),
-                    msg = async {
-                        let mut rx = self.rx.lock().await;
-                        rx.next().await
-                    } => msg,
-                };
-                match next_msg {
-                    None => return Err(CodecReadError::Eof),
-                    Some(Err(e)) => return Err(CodecReadError::Io(e.to_string())),
-                    Some(Ok(TungMessage::Text(txt))) => return parse_message(txt.as_bytes()),
-                    Some(Ok(TungMessage::Binary(bin))) => return parse_message(&bin),
-                    Some(Ok(TungMessage::Ping(p))) => {
-                        let pong_res = tokio::select! {
-                            _ = self.close_token.cancelled() => return Err(CodecReadError::Eof),
-                            r = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
-                                let mut sink = self.tx.lock().await;
-                                sink.send(TungMessage::Pong(p)).await
-                            }) => r,
-                        };
-                        match pong_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                let msg = e.to_string();
-                                self.abort(RpcCallError::Transport(msg.clone()));
-                                return Err(CodecReadError::Io(msg));
-                            }
-                            Err(_) => {
-                                let msg = "i/o timeout".to_owned();
-                                self.abort(RpcCallError::Transport(msg.clone()));
-                                return Err(CodecReadError::Io(msg));
-                            }
-                        }
-                    }
-                    Some(Ok(TungMessage::Pong(_))) | Some(Ok(TungMessage::Frame(_))) => {}
-                    Some(Ok(TungMessage::Close(_))) => return Err(CodecReadError::Eof),
-                }
-            }
-        })
-    }
-
-    fn close(&self) {
-        self.close_token.cancel();
-        if self.conn_closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let tx = Arc::clone(&self.tx);
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(WS_PING_WRITE_TIMEOUT, async {
-                let mut sink = tx.lock().await;
-                let _ = sink.close().await;
-            })
-            .await;
-        });
-    }
-}
-
 /// Helper to check whether an HTTP request asks for a WebSocket upgrade.
-pub fn is_websocket_request(req: &Request<Body>) -> bool {
-    let connection_upgrade = req
-        .headers()
-        .get(header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
-            s.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-        });
-    let upgrade_ws = req
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("websocket"));
-    connection_upgrade && upgrade_ws
+pub fn is_websocket_request(req: &Request) -> bool {
+    req.headers().has_token(header::CONNECTION, "upgrade")
+        && req
+            .headers()
+            .get_str(header::UPGRADE)
+            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
 }

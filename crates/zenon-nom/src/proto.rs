@@ -1,32 +1,403 @@
-//! Protobuf wire definitions matching `chain/nom/protobuf.proto` tag-for-tag.
+//! Iterative, zero-`prost` Protobuf v3 wire definitions matching `chain/nom/protobuf.proto`.
 //!
 //! Tag 16 in [`AccountBlockProto`] is intentionally skipped to match Go's wire schema.
-//!
-//! [`AccountBlockProto`] implements iterative (O(1) Rust call stack) [`Drop`], [`Clone`],
-//! [`PartialEq`], [`fmt::Debug`], and [`prost::Message`] (`encoded_len`, `encode_raw`,
-//! `merge`, `merge_field`, `clear`) so descendant trees up to [`MAX_DESCENDANT_DEPTH`]
-//! (`10_000`) encode, decode, clone, compare, format, and drop safely on a 2 MiB stack.
+//! All wire primitives and iterative unknown-group skipping delegate to `zenon_common::protowire`.
 
 use std::fmt;
 use std::ops::Range;
 
-use bytes::{Buf, BufMut};
-use prost::encoding::{
-    bytes as prost_bytes, decode_key, decode_varint, encode_varint, encoded_len_varint,
-    message as prost_message, uint64 as prost_uint64, DecodeContext, WireType,
+use zenon_common::math::WireInt;
+use zenon_common::protowire::{
+    decode_bytes, decode_tag, decode_varint, encode_bytes_field, encode_tag, encode_u64_field,
+    encode_varint, skip_field_iterative, varint_len, ProtoError, WireType,
 };
-use prost::{DecodeError, Message};
-use zenon_common::types::{AccountHeaderProto, AddressProto, HashHeightProto, HashProto};
+use zenon_common::types::{
+    AccountHeader, AccountHeaderProto, AddressProto, HashHeight, HashHeightProto, HashProto,
+};
 
-use crate::account_block::MAX_DESCENDANT_DEPTH;
+use crate::account_block::{
+    eq_ab_fields, eq_tree_iter, fmt_ab_head, fmt_ab_tail, fmt_tree_debug, map_tree_iter,
+    AccountBlock, MAX_DESCENDANT_DEPTH,
+};
 use crate::error::NomError;
+use crate::momentum::Momentum;
 
 /// Tag 13, wire type 2 (length-delimited): `(13 << 3) | 2 = 0x6a`.
 const DESCENDANT_BLOCKS_TAG_BYTE: u8 = (13 << 3) | 2;
 
-/// Mirrors `message AccountBlockProto` from `chain/nom/protobuf.proto`.
-///
-/// Field tags are identical to Go (`1..=15`, skipping `16`, `17..=23`).
+#[inline]
+const fn tag_len(field_num: u32) -> usize {
+    varint_len((field_num as u64) << 3)
+}
+#[inline]
+const fn u64_len(field: u32, v: u64) -> usize {
+    if v == 0 {
+        0
+    } else {
+        tag_len(field) + varint_len(v)
+    }
+}
+#[inline]
+const fn bytes_len(field: u32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        tag_len(field) + varint_len(len as u64) + len
+    }
+}
+#[inline]
+const fn msg_len(field: u32, inner: usize) -> usize {
+    tag_len(field) + varint_len(inner as u64) + inner
+}
+
+#[inline]
+fn opt_bytes_submsg_len(field: u32, bytes: Option<&[u8]>) -> usize {
+    bytes.map_or(0, |b| msg_len(field, bytes_len(1, b.len())))
+}
+#[inline]
+fn encode_bytes_submsg(field: u32, bytes: &[u8], out: &mut Vec<u8>) {
+    encode_tag(field, WireType::Bytes, out);
+    encode_varint(bytes_len(1, bytes.len()) as u64, out);
+    encode_bytes_field(1, bytes, out);
+}
+#[inline]
+fn encode_opt_bytes_submsg(field: u32, bytes: Option<&[u8]>, out: &mut Vec<u8>) {
+    if let Some(b) = bytes {
+        encode_bytes_submsg(field, b, out);
+    }
+}
+
+trait ProtoSubMsg {
+    fn inner_len(&self) -> usize;
+    fn encode_inner(&self, out: &mut Vec<u8>);
+}
+
+#[inline]
+fn opt_submsg_len<M: ProtoSubMsg>(field: u32, msg: Option<&M>) -> usize {
+    msg.map_or(0, |m| msg_len(field, m.inner_len()))
+}
+#[inline]
+fn encode_submsg<M: ProtoSubMsg>(field: u32, msg: &M, out: &mut Vec<u8>) {
+    encode_tag(field, WireType::Bytes, out);
+    encode_varint(msg.inner_len() as u64, out);
+    msg.encode_inner(out);
+}
+#[inline]
+fn encode_opt_submsg<M: ProtoSubMsg>(field: u32, msg: Option<&M>, out: &mut Vec<u8>) {
+    if let Some(m) = msg {
+        encode_submsg(field, m, out);
+    }
+}
+
+impl ProtoSubMsg for HashHeight {
+    #[inline]
+    fn inner_len(&self) -> usize {
+        msg_len(1, bytes_len(1, 32)) + u64_len(2, self.height)
+    }
+    #[inline]
+    fn encode_inner(&self, out: &mut Vec<u8>) {
+        encode_bytes_submsg(1, self.hash.as_bytes(), out);
+        encode_u64_field(2, self.height, out);
+    }
+}
+
+impl ProtoSubMsg for HashHeightProto {
+    #[inline]
+    fn inner_len(&self) -> usize {
+        opt_bytes_submsg_len(1, self.hash.as_ref().map(|h| h.hash.as_slice()))
+            + u64_len(2, self.height)
+    }
+    #[inline]
+    fn encode_inner(&self, out: &mut Vec<u8>) {
+        encode_opt_bytes_submsg(1, self.hash.as_ref().map(|h| h.hash.as_slice()), out);
+        encode_u64_field(2, self.height, out);
+    }
+}
+
+impl ProtoSubMsg for AccountHeader {
+    #[inline]
+    fn inner_len(&self) -> usize {
+        msg_len(1, bytes_len(1, 20)) + msg_len(2, self.hash_height.inner_len())
+    }
+    #[inline]
+    fn encode_inner(&self, out: &mut Vec<u8>) {
+        encode_bytes_submsg(1, self.address.as_bytes(), out);
+        encode_submsg(2, &self.hash_height, out);
+    }
+}
+
+impl ProtoSubMsg for AccountHeaderProto {
+    #[inline]
+    fn inner_len(&self) -> usize {
+        opt_bytes_submsg_len(1, self.address.as_ref().map(|a| a.address.as_slice()))
+            + opt_submsg_len(2, self.hash_height.as_ref())
+    }
+    #[inline]
+    fn encode_inner(&self, out: &mut Vec<u8>) {
+        encode_opt_bytes_submsg(1, self.address.as_ref().map(|a| a.address.as_slice()), out);
+        encode_opt_submsg(2, self.hash_height.as_ref(), out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified iterative Protobuf tree encoder (`AccountBlock` & `AccountBlockProto`)
+// ---------------------------------------------------------------------------
+
+trait ProtoBlockNode: Sized {
+    fn own_len(&self) -> usize;
+    fn encode_prefix(&self, out: &mut Vec<u8>);
+    fn encode_suffix(&self, out: &mut Vec<u8>);
+    fn children(&self) -> &[Self];
+}
+
+fn flatten_proto_sizes<T: ProtoBlockNode>(root: &T) -> (Vec<&T>, Vec<Range<usize>>, Vec<usize>) {
+    let mut nodes: Vec<&T> = vec![root];
+    let mut child_ranges: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        let start = nodes.len();
+        for child in nodes[i].children() {
+            nodes.push(child);
+        }
+        child_ranges.push(start..nodes.len());
+        i += 1;
+    }
+    let mut total_lens = vec![0usize; nodes.len()];
+    for idx in (0..nodes.len()).rev() {
+        let mut len = nodes[idx].own_len();
+        for c in child_ranges[idx].clone() {
+            let child_len = total_lens[c];
+            len += 1 + varint_len(child_len as u64) + child_len;
+        }
+        total_lens[idx] = len;
+    }
+    (nodes, child_ranges, total_lens)
+}
+
+fn tree_proto_len<T: ProtoBlockNode>(root: &T) -> usize {
+    if root.children().is_empty() {
+        return root.own_len();
+    }
+    flatten_proto_sizes(root).2[0]
+}
+
+fn encode_tree_proto<T: ProtoBlockNode>(root: &T) -> Vec<u8> {
+    if root.children().is_empty() {
+        let mut out = Vec::with_capacity(root.own_len());
+        root.encode_prefix(&mut out);
+        root.encode_suffix(&mut out);
+        return out;
+    }
+
+    enum Step {
+        Node(usize),
+        ChildHeader(usize),
+        Suffix(usize),
+    }
+
+    let (nodes, child_ranges, total_lens) = flatten_proto_sizes(root);
+    let mut out = Vec::with_capacity(total_lens[0]);
+    let mut stack = vec![Step::Node(0)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Node(idx) => {
+                nodes[idx].encode_prefix(&mut out);
+                stack.push(Step::Suffix(idx));
+                for c in child_ranges[idx].clone().rev() {
+                    stack.push(Step::Node(c));
+                    stack.push(Step::ChildHeader(c));
+                }
+            }
+            Step::ChildHeader(c) => {
+                out.push(DESCENDANT_BLOCKS_TAG_BYTE);
+                encode_varint(total_lens[c] as u64, &mut out);
+            }
+            Step::Suffix(idx) => nodes[idx].encode_suffix(&mut out),
+        }
+    }
+    out
+}
+
+/// Single source of truth for `AccountBlock` & `AccountBlockProto` wire tags (1..=23, tag 16 skipped).
+macro_rules! impl_ab_proto_node {
+    (
+        $ty:ty,
+        $s:ident =>
+        hash: $hash:expr,
+        prev: $prev:expr,
+        ma: $ma:expr,
+        addr: $addr:expr,
+        to_addr: $to_addr:expr,
+        amt_len: $amt_len:expr,
+        encode_amt: |$out:ident| $encode_amt:expr,
+        zts: $zts:expr,
+        from_hash: $from_hash:expr,
+        nonce: $nonce:expr,
+        changes: $changes:expr
+    ) => {
+        impl ProtoBlockNode for $ty {
+            fn own_len(&self) -> usize {
+                let $s = self;
+                u64_len(1, $s.version)
+                    + u64_len(2, $s.chain_identifier)
+                    + u64_len(3, $s.block_type)
+                    + opt_bytes_submsg_len(4, $hash)
+                    + opt_bytes_submsg_len(5, $prev)
+                    + u64_len(6, $s.height)
+                    + opt_submsg_len(7, $ma)
+                    + opt_bytes_submsg_len(8, $addr)
+                    + opt_bytes_submsg_len(9, $to_addr)
+                    + bytes_len(10, $amt_len)
+                    + bytes_len(11, $zts.len())
+                    + opt_bytes_submsg_len(12, $from_hash)
+                    + bytes_len(14, $s.data.len())
+                    + u64_len(15, $s.fused_plasma)
+                    // Tag 16 intentionally skipped.
+                    + u64_len(17, $s.difficulty)
+                    + bytes_len(18, $nonce.len())
+                    + u64_len(19, $s.base_plasma)
+                    + u64_len(20, $s.total_plasma)
+                    + opt_bytes_submsg_len(21, $changes)
+                    + bytes_len(22, $s.public_key.len())
+                    + bytes_len(23, $s.signature.len())
+            }
+
+            fn encode_prefix(&self, $out: &mut Vec<u8>) {
+                let $s = self;
+                encode_u64_field(1, $s.version, $out);
+                encode_u64_field(2, $s.chain_identifier, $out);
+                encode_u64_field(3, $s.block_type, $out);
+                encode_opt_bytes_submsg(4, $hash, $out);
+                encode_opt_bytes_submsg(5, $prev, $out);
+                encode_u64_field(6, $s.height, $out);
+                encode_opt_submsg(7, $ma, $out);
+                encode_opt_bytes_submsg(8, $addr, $out);
+                encode_opt_bytes_submsg(9, $to_addr, $out);
+                $encode_amt;
+                encode_bytes_field(11, $zts, $out);
+                encode_opt_bytes_submsg(12, $from_hash, $out);
+            }
+
+            fn encode_suffix(&self, out: &mut Vec<u8>) {
+                let $s = self;
+                encode_bytes_field(14, &$s.data, out);
+                encode_u64_field(15, $s.fused_plasma, out);
+                encode_u64_field(17, $s.difficulty, out);
+                encode_bytes_field(18, $nonce, out);
+                encode_u64_field(19, $s.base_plasma, out);
+                encode_u64_field(20, $s.total_plasma, out);
+                encode_opt_bytes_submsg(21, $changes, out);
+                encode_bytes_field(22, &$s.public_key, out);
+                encode_bytes_field(23, &$s.signature, out);
+            }
+
+            fn children(&self) -> &[Self] {
+                &self.descendant_blocks
+            }
+        }
+    };
+}
+
+impl_ab_proto_node!(
+    AccountBlock,
+    s =>
+    hash: Some(s.hash.as_bytes().as_slice()),
+    prev: Some(s.previous_hash.as_bytes().as_slice()),
+    ma: Some(&s.momentum_acknowledged),
+    addr: Some(s.address.as_bytes().as_slice()),
+    to_addr: Some(s.to_address.as_bytes().as_slice()),
+    amt_len: match &s.amount {
+        WireInt::Inline { .. } => 32,
+        WireInt::Oversized { mag_be, .. } => mag_be.len(),
+    },
+    encode_amt: |out| match &s.amount {
+        WireInt::Inline { mag, .. } => encode_bytes_field(10, &mag.to_be_bytes_32(), out),
+        WireInt::Oversized { mag_be, .. } => encode_bytes_field(10, mag_be, out),
+    },
+    zts: s.token_standard.bytes(),
+    from_hash: Some(s.from_block_hash.as_bytes().as_slice()),
+    nonce: s.nonce.serialize(),
+    changes: Some(s.changes_hash.as_bytes().as_slice())
+);
+
+pub(crate) fn account_block_proto_encoded_len(root: &AccountBlock) -> usize {
+    tree_proto_len(root)
+}
+
+pub(crate) fn encode_account_block_proto_direct(root: &AccountBlock) -> Vec<u8> {
+    encode_tree_proto(root)
+}
+
+/// Single source of truth for `Momentum` & `MomentumProto` wire tags (1..=13).
+macro_rules! mom_proto_len {
+    ($m:expr, ts: $ts:expr, hash: $h:expr, prev: $p:expr, content: $c:expr, changes: $ch:expr) => {{
+        let content_len: usize = $c.iter().map(|ah| msg_len(8, ah.inner_len())).sum();
+        u64_len(1, $m.version)
+            + u64_len(2, $m.chain_identifier)
+            + opt_bytes_submsg_len(3, $h)
+            + opt_bytes_submsg_len(4, $p)
+            + u64_len(5, $m.height)
+            + u64_len(6, $ts)
+            + bytes_len(7, $m.data.len())
+            + content_len
+            + opt_bytes_submsg_len(9, $ch)
+            + bytes_len(10, $m.public_key.len())
+            + bytes_len(11, $m.signature.len())
+            + u64_len(12, $m.next_fusion_price)
+            + u64_len(13, $m.next_work_price)
+    }};
+}
+
+macro_rules! mom_proto_encode {
+    ($m:expr, $cap:expr, ts: $ts:expr, hash: $h:expr, prev: $p:expr, content: $c:expr, changes: $ch:expr) => {{
+        let mut out = Vec::with_capacity($cap);
+        encode_u64_field(1, $m.version, &mut out);
+        encode_u64_field(2, $m.chain_identifier, &mut out);
+        encode_opt_bytes_submsg(3, $h, &mut out);
+        encode_opt_bytes_submsg(4, $p, &mut out);
+        encode_u64_field(5, $m.height, &mut out);
+        encode_u64_field(6, $ts, &mut out);
+        encode_bytes_field(7, &$m.data, &mut out);
+        for ah in $c {
+            encode_submsg(8, ah, &mut out);
+        }
+        encode_opt_bytes_submsg(9, $ch, &mut out);
+        encode_bytes_field(10, &$m.public_key, &mut out);
+        encode_bytes_field(11, &$m.signature, &mut out);
+        encode_u64_field(12, $m.next_fusion_price, &mut out);
+        encode_u64_field(13, $m.next_work_price, &mut out);
+        out
+    }};
+}
+
+pub(crate) fn momentum_proto_encoded_len(m: &Momentum) -> usize {
+    mom_proto_len!(
+        m,
+        ts: m.timestamp_unix,
+        hash: Some(m.hash.as_bytes().as_slice()),
+        prev: Some(m.previous_hash.as_bytes().as_slice()),
+        content: &m.content,
+        changes: Some(m.changes_hash.as_bytes().as_slice())
+    )
+}
+
+pub(crate) fn encode_momentum_proto_direct(m: &Momentum) -> Vec<u8> {
+    mom_proto_encode!(
+        m,
+        momentum_proto_encoded_len(m),
+        ts: m.timestamp_unix,
+        hash: Some(m.hash.as_bytes().as_slice()),
+        prev: Some(m.previous_hash.as_bytes().as_slice()),
+        content: &m.content,
+        changes: Some(m.changes_hash.as_bytes().as_slice())
+    )
+}
+
+// ---------------------------------------------------------------------------
+// AccountBlockProto
+// ---------------------------------------------------------------------------
+
+/// Mirrors `message AccountBlockProto` from `chain/nom/protobuf.proto` (tag 16 skipped).
 #[derive(Default)]
 pub struct AccountBlockProto {
     pub version: u64,
@@ -54,24 +425,88 @@ pub struct AccountBlockProto {
     pub signature: Vec<u8>,
 }
 
+impl_ab_proto_node!(
+    AccountBlockProto,
+    s =>
+    hash: s.hash.as_ref().map(|m| m.hash.as_slice()),
+    prev: s.previous_hash.as_ref().map(|m| m.hash.as_slice()),
+    ma: s.momentum_acknowledged.as_ref(),
+    addr: s.address.as_ref().map(|m| m.address.as_slice()),
+    to_addr: s.to_address.as_ref().map(|m| m.address.as_slice()),
+    amt_len: s.amount.len(),
+    encode_amt: |out| encode_bytes_field(10, &s.amount, out),
+    zts: s.token_standard.as_slice(),
+    from_hash: s.from_block_hash.as_ref().map(|m| m.hash.as_slice()),
+    nonce: s.nonce.as_slice(),
+    changes: s.changes_hash.as_ref().map(|m| m.hash.as_slice())
+);
+
 impl AccountBlockProto {
-    /// Decodes Protobuf wire bytes iteratively into an [`AccountBlockProto`], enforcing
-    /// `max_depth` on nested `descendant_blocks` (and unknown Protobuf groups) without
-    /// recursion.
-    ///
-    /// Maps nesting overflow to [`NomError::ProtobufRecursionDepth`] and wire syntax errors
-    /// to [`NomError::ProtobufDecode`].
-    pub fn decode_iterative(mut data: &[u8], max_depth: usize) -> Result<Self, NomError> {
-        let mut pb = Self::default();
-        merge_account_block_proto(&mut pb, &mut data, max_depth).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("recursion") {
-                NomError::ProtobufRecursionDepth(msg)
-            } else {
-                NomError::ProtobufDecode(msg)
+    pub fn decode(data: &[u8]) -> Result<Self, NomError> {
+        Self::decode_iterative(data, MAX_DESCENDANT_DEPTH)
+    }
+
+    pub fn decode_iterative(data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        if max_depth == 0 {
+            return Err(NomError::ProtobufRecursionDepth(
+                "exceeded maximum recursion depth".into(),
+            ));
+        }
+
+        struct Frame<'a> {
+            proto: AccountBlockProto,
+            slice: &'a [u8],
+            budget: usize,
+        }
+
+        let mut stack = vec![Frame {
+            proto: AccountBlockProto::default(),
+            slice: data,
+            budget: max_depth - 1,
+        }];
+
+        loop {
+            let top = stack.last_mut().expect("stack non-empty");
+            if top.slice.is_empty() {
+                let done = stack.pop().expect("stack non-empty").proto;
+                if let Some(parent) = stack.last_mut() {
+                    parent.proto.descendant_blocks.push(done);
+                    continue;
+                }
+                return Ok(done);
             }
-        })?;
-        Ok(pb)
+            let (tag, wt) = decode_tag(&mut top.slice).map_err(map_proto_err)?;
+            if tag == 13 && wt == WireType::Bytes {
+                let child_slice = take_submsg(&mut top.slice, top.budget)?;
+                let next_budget = top.budget - 1;
+                stack.push(Frame {
+                    proto: AccountBlockProto::default(),
+                    slice: child_slice,
+                    budget: next_budget,
+                });
+            } else {
+                let budget = top.budget;
+                merge_account_block_field(&mut top.proto, tag, wt, &mut top.slice, budget)?;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        tree_proto_len(self)
+    }
+
+    #[must_use]
+    pub fn encode_to_vec(&self) -> Vec<u8> {
+        encode_tree_proto(self)
+    }
+
+    pub fn clear(&mut self) {
+        let mut stack = std::mem::take(&mut self.descendant_blocks);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.descendant_blocks);
+        }
+        *self = Self::default();
     }
 }
 
@@ -86,745 +521,70 @@ impl Drop for AccountBlockProto {
 
 impl Clone for AccountBlockProto {
     fn clone(&self) -> Self {
-        fn shallow_clone(src: &AccountBlockProto) -> AccountBlockProto {
-            AccountBlockProto {
-                version: src.version,
-                chain_identifier: src.chain_identifier,
-                block_type: src.block_type,
-                hash: src.hash.clone(),
-                previous_hash: src.previous_hash.clone(),
-                height: src.height,
-                momentum_acknowledged: src.momentum_acknowledged.clone(),
-                address: src.address.clone(),
-                to_address: src.to_address.clone(),
-                amount: src.amount.clone(),
-                token_standard: src.token_standard.clone(),
-                from_block_hash: src.from_block_hash.clone(),
-                descendant_blocks: Vec::with_capacity(src.descendant_blocks.len()),
-                data: src.data.clone(),
-                fused_plasma: src.fused_plasma,
-                difficulty: src.difficulty,
-                nonce: src.nonce.clone(),
-                base_plasma: src.base_plasma,
-                total_plasma: src.total_plasma,
-                changes_hash: src.changes_hash.clone(),
-                public_key: src.public_key.clone(),
-                signature: src.signature.clone(),
-            }
-        }
-
-        struct CloneFrame<'a> {
-            src: &'a AccountBlockProto,
-            dst: AccountBlockProto,
-            next_child: usize,
-        }
-
-        let mut stack = vec![CloneFrame {
-            src: self,
-            dst: shallow_clone(self),
-            next_child: 0,
-        }];
-
-        loop {
-            let top = stack.last_mut().unwrap();
-            if top.next_child < top.src.descendant_blocks.len() {
-                let child = &top.src.descendant_blocks[top.next_child];
-                top.next_child += 1;
-                stack.push(CloneFrame {
-                    src: child,
-                    dst: shallow_clone(child),
-                    next_child: 0,
-                });
-            } else {
-                let finished = stack.pop().unwrap().dst;
-                if let Some(parent) = stack.last_mut() {
-                    parent.dst.descendant_blocks.push(finished);
-                } else {
-                    return finished;
-                }
-            }
-        }
+        map_tree_iter(
+            self,
+            |s| AccountBlockProto {
+                version: s.version,
+                chain_identifier: s.chain_identifier,
+                block_type: s.block_type,
+                hash: s.hash.clone(),
+                previous_hash: s.previous_hash.clone(),
+                height: s.height,
+                momentum_acknowledged: s.momentum_acknowledged.clone(),
+                address: s.address.clone(),
+                to_address: s.to_address.clone(),
+                amount: s.amount.clone(),
+                token_standard: s.token_standard.clone(),
+                from_block_hash: s.from_block_hash.clone(),
+                descendant_blocks: Vec::with_capacity(s.descendant_blocks.len()),
+                data: s.data.clone(),
+                fused_plasma: s.fused_plasma,
+                difficulty: s.difficulty,
+                nonce: s.nonce.clone(),
+                base_plasma: s.base_plasma,
+                total_plasma: s.total_plasma,
+                changes_hash: s.changes_hash.clone(),
+                public_key: s.public_key.clone(),
+                signature: s.signature.clone(),
+            },
+            |s| &s.descendant_blocks,
+            |p, c| p.descendant_blocks.push(c),
+        )
     }
 }
 
 impl PartialEq for AccountBlockProto {
     fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((a, b)) = stack.pop() {
-            let scalars_eq = a.version == b.version
-                && a.chain_identifier == b.chain_identifier
-                && a.block_type == b.block_type
-                && a.hash == b.hash
-                && a.previous_hash == b.previous_hash
-                && a.height == b.height
-                && a.momentum_acknowledged == b.momentum_acknowledged
-                && a.address == b.address
-                && a.to_address == b.to_address
-                && a.amount == b.amount
-                && a.token_standard == b.token_standard
-                && a.from_block_hash == b.from_block_hash
-                && a.data == b.data
-                && a.fused_plasma == b.fused_plasma
-                && a.difficulty == b.difficulty
-                && a.nonce == b.nonce
-                && a.base_plasma == b.base_plasma
-                && a.total_plasma == b.total_plasma
-                && a.changes_hash == b.changes_hash
-                && a.public_key == b.public_key
-                && a.signature == b.signature
-                && a.descendant_blocks.len() == b.descendant_blocks.len();
-            if !scalars_eq {
-                return false;
-            }
-            for (ca, cb) in a.descendant_blocks.iter().zip(b.descendant_blocks.iter()) {
-                stack.push((ca, cb));
-            }
-        }
-        true
+        eq_tree_iter(
+            self,
+            other,
+            |a, b| eq_ab_fields!(a, b),
+            |n| &n.descendant_blocks,
+        )
     }
 }
-
 impl Eq for AccountBlockProto {}
 
 impl fmt::Debug for AccountBlockProto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        enum Step<'a> {
-            Proto(&'a AccountBlockProto),
-            Comma,
-            Tail(&'a AccountBlockProto),
-        }
-
-        let mut stack = vec![Step::Proto(self)];
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Comma => f.write_str(", ")?,
-                Step::Proto(pb) => {
-                    write!(
-                        f,
-                        "AccountBlockProto {{ version: {:?}, chain_identifier: {:?}, block_type: {:?}, hash: {:?}, previous_hash: {:?}, height: {:?}, momentum_acknowledged: {:?}, address: {:?}, to_address: {:?}, amount: {:?}, token_standard: {:?}, from_block_hash: {:?}, descendant_blocks: [",
-                        pb.version,
-                        pb.chain_identifier,
-                        pb.block_type,
-                        pb.hash,
-                        pb.previous_hash,
-                        pb.height,
-                        pb.momentum_acknowledged,
-                        pb.address,
-                        pb.to_address,
-                        pb.amount,
-                        pb.token_standard,
-                        pb.from_block_hash,
-                    )?;
-                    stack.push(Step::Tail(pb));
-                    for (i, child) in pb.descendant_blocks.iter().enumerate().rev() {
-                        stack.push(Step::Proto(child));
-                        if i > 0 {
-                            stack.push(Step::Comma);
-                        }
-                    }
-                }
-                Step::Tail(pb) => {
-                    write!(
-                        f,
-                        "], data: {:?}, fused_plasma: {:?}, difficulty: {:?}, nonce: {:?}, base_plasma: {:?}, total_plasma: {:?}, changes_hash: {:?}, public_key: {:?}, signature: {:?} }}",
-                        pb.data,
-                        pb.fused_plasma,
-                        pb.difficulty,
-                        pb.nonce,
-                        pb.base_plasma,
-                        pb.total_plasma,
-                        pb.changes_hash,
-                        pb.public_key,
-                        pb.signature,
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        fmt_tree_debug(
+            std::slice::from_ref(self),
+            |pb, f| {
+                fmt_ab_head!(f, "AccountBlockProto", pb)?;
+                f.write_str("[")
+            },
+            |pb| &pb.descendant_blocks,
+            |pb, f| fmt_ab_tail!(f, "]", pb),
+            f,
+        )
     }
 }
 
-fn encoded_len_prefix(pb: &AccountBlockProto) -> usize {
-    let mut len = 0;
-    if pb.version != 0 {
-        len += prost_uint64::encoded_len(1, &pb.version);
-    }
-    if pb.chain_identifier != 0 {
-        len += prost_uint64::encoded_len(2, &pb.chain_identifier);
-    }
-    if pb.block_type != 0 {
-        len += prost_uint64::encoded_len(3, &pb.block_type);
-    }
-    if let Some(ref m) = pb.hash {
-        len += prost_message::encoded_len(4, m);
-    }
-    if let Some(ref m) = pb.previous_hash {
-        len += prost_message::encoded_len(5, m);
-    }
-    if pb.height != 0 {
-        len += prost_uint64::encoded_len(6, &pb.height);
-    }
-    if let Some(ref m) = pb.momentum_acknowledged {
-        len += prost_message::encoded_len(7, m);
-    }
-    if let Some(ref m) = pb.address {
-        len += prost_message::encoded_len(8, m);
-    }
-    if let Some(ref m) = pb.to_address {
-        len += prost_message::encoded_len(9, m);
-    }
-    if !pb.amount.is_empty() {
-        len += prost_bytes::encoded_len(10, &pb.amount);
-    }
-    if !pb.token_standard.is_empty() {
-        len += prost_bytes::encoded_len(11, &pb.token_standard);
-    }
-    if let Some(ref m) = pb.from_block_hash {
-        len += prost_message::encoded_len(12, m);
-    }
-    len
-}
-
-fn encoded_len_suffix(pb: &AccountBlockProto) -> usize {
-    let mut len = 0;
-    if !pb.data.is_empty() {
-        len += prost_bytes::encoded_len(14, &pb.data);
-    }
-    if pb.fused_plasma != 0 {
-        len += prost_uint64::encoded_len(15, &pb.fused_plasma);
-    }
-    // Tag 16 intentionally skipped.
-    if pb.difficulty != 0 {
-        len += prost_uint64::encoded_len(17, &pb.difficulty);
-    }
-    if !pb.nonce.is_empty() {
-        len += prost_bytes::encoded_len(18, &pb.nonce);
-    }
-    if pb.base_plasma != 0 {
-        len += prost_uint64::encoded_len(19, &pb.base_plasma);
-    }
-    if pb.total_plasma != 0 {
-        len += prost_uint64::encoded_len(20, &pb.total_plasma);
-    }
-    if let Some(ref m) = pb.changes_hash {
-        len += prost_message::encoded_len(21, m);
-    }
-    if !pb.public_key.is_empty() {
-        len += prost_bytes::encoded_len(22, &pb.public_key);
-    }
-    if !pb.signature.is_empty() {
-        len += prost_bytes::encoded_len(23, &pb.signature);
-    }
-    len
-}
-
-fn encode_prefix(pb: &AccountBlockProto, buf: &mut impl BufMut) {
-    if pb.version != 0 {
-        prost_uint64::encode(1, &pb.version, buf);
-    }
-    if pb.chain_identifier != 0 {
-        prost_uint64::encode(2, &pb.chain_identifier, buf);
-    }
-    if pb.block_type != 0 {
-        prost_uint64::encode(3, &pb.block_type, buf);
-    }
-    if let Some(ref m) = pb.hash {
-        prost_message::encode(4, m, buf);
-    }
-    if let Some(ref m) = pb.previous_hash {
-        prost_message::encode(5, m, buf);
-    }
-    if pb.height != 0 {
-        prost_uint64::encode(6, &pb.height, buf);
-    }
-    if let Some(ref m) = pb.momentum_acknowledged {
-        prost_message::encode(7, m, buf);
-    }
-    if let Some(ref m) = pb.address {
-        prost_message::encode(8, m, buf);
-    }
-    if let Some(ref m) = pb.to_address {
-        prost_message::encode(9, m, buf);
-    }
-    if !pb.amount.is_empty() {
-        prost_bytes::encode(10, &pb.amount, buf);
-    }
-    if !pb.token_standard.is_empty() {
-        prost_bytes::encode(11, &pb.token_standard, buf);
-    }
-    if let Some(ref m) = pb.from_block_hash {
-        prost_message::encode(12, m, buf);
-    }
-}
-
-fn encode_suffix(pb: &AccountBlockProto, buf: &mut impl BufMut) {
-    if !pb.data.is_empty() {
-        prost_bytes::encode(14, &pb.data, buf);
-    }
-    if pb.fused_plasma != 0 {
-        prost_uint64::encode(15, &pb.fused_plasma, buf);
-    }
-    // Tag 16 intentionally skipped.
-    if pb.difficulty != 0 {
-        prost_uint64::encode(17, &pb.difficulty, buf);
-    }
-    if !pb.nonce.is_empty() {
-        prost_bytes::encode(18, &pb.nonce, buf);
-    }
-    if pb.base_plasma != 0 {
-        prost_uint64::encode(19, &pb.base_plasma, buf);
-    }
-    if pb.total_plasma != 0 {
-        prost_uint64::encode(20, &pb.total_plasma, buf);
-    }
-    if let Some(ref m) = pb.changes_hash {
-        prost_message::encode(21, m, buf);
-    }
-    if !pb.public_key.is_empty() {
-        prost_bytes::encode(22, &pb.public_key, buf);
-    }
-    if !pb.signature.is_empty() {
-        prost_bytes::encode(23, &pb.signature, buf);
-    }
-}
-
-fn flatten_proto_tree_and_sizes(
-    root: &AccountBlockProto,
-) -> (Vec<&AccountBlockProto>, Vec<Range<usize>>, Vec<usize>) {
-    let mut nodes: Vec<&AccountBlockProto> = vec![root];
-    let mut child_ranges: Vec<Range<usize>> = Vec::new();
-    let mut i = 0;
-    while i < nodes.len() {
-        let node = nodes[i];
-        let start = nodes.len();
-        for child in &node.descendant_blocks {
-            nodes.push(child);
-        }
-        child_ranges.push(start..nodes.len());
-        i += 1;
-    }
-
-    let mut total_lens = vec![0usize; nodes.len()];
-    for idx in (0..nodes.len()).rev() {
-        let mut len = encoded_len_prefix(nodes[idx]) + encoded_len_suffix(nodes[idx]);
-        for c in child_ranges[idx].clone() {
-            let child_len = total_lens[c];
-            len += 1 + encoded_len_varint(child_len as u64) + child_len;
-        }
-        total_lens[idx] = len;
-    }
-
-    (nodes, child_ranges, total_lens)
-}
-
-/// Decodes a Protobuf tag inside a skipped unknown group, matching Go `protowire.ConsumeTag`
-/// which accepts field numbers `1..=i32::MAX` (`2^31 - 1`), wider than top-level message
-/// decoding (`1..=2^29 - 1`).
-#[inline]
-fn decode_group_key(buf: &mut impl Buf) -> Result<(u32, WireType), DecodeError> {
-    let key = decode_varint(buf)?;
-    let field_number = key >> 3;
-    if field_number == 0 || field_number > i32::MAX as u64 {
-        return Err(DecodeError::new(format!("invalid key value: {key}")));
-    }
-    let wire_type = WireType::try_from(key & 0x07)?;
-    Ok((field_number as u32, wire_type))
-}
-
-/// Skips an unknown (or mismatched-wire-type) Protobuf field iteratively, matching Go
-/// `protowire.ConsumeFieldValue` (`consumeFieldValueD` starts with a fresh
-/// `protowire.DefaultRecursionLimit = 10_000` group-nesting countdown independent of the
-/// outer message-frame budget, accepts up to `10_001` nested `StartGroup`s, and surfaces
-/// `10_002+` as a generic wire decode error rather than `ProtobufRecursionDepth`).
-fn skip_field_iterative(
-    mut wire_type: WireType,
-    mut tag: u32,
-    buf: &mut impl Buf,
-) -> Result<(), DecodeError> {
-    let mut group_stack: Vec<u32> = Vec::new();
-    loop {
-        match wire_type {
-            WireType::Varint => {
-                let _ = decode_varint(buf)?;
-            }
-            WireType::ThirtyTwoBit => {
-                if buf.remaining() < 4 {
-                    return Err(DecodeError::new("buffer underflow"));
-                }
-                buf.advance(4);
-            }
-            WireType::SixtyFourBit => {
-                if buf.remaining() < 8 {
-                    return Err(DecodeError::new("buffer underflow"));
-                }
-                buf.advance(8);
-            }
-            WireType::LengthDelimited => {
-                let len = decode_varint(buf)?;
-                if len > buf.remaining() as u64 {
-                    return Err(DecodeError::new("buffer underflow"));
-                }
-                buf.advance(len as usize);
-            }
-            WireType::StartGroup => {
-                if group_stack.len() > MAX_DESCENDANT_DEPTH {
-                    return Err(DecodeError::new("cannot parse invalid wire-format data"));
-                }
-                group_stack.push(tag);
-            }
-            WireType::EndGroup => {
-                if group_stack.pop() != Some(tag) {
-                    return Err(DecodeError::new("unexpected end group tag"));
-                }
-            }
-        }
-        if group_stack.is_empty() {
-            return Ok(());
-        }
-        let (next_tag, next_wire_type) = decode_group_key(buf)?;
-        tag = next_tag;
-        wire_type = next_wire_type;
-    }
-}
-
-fn merge_hash_proto_field(
-    slot: &mut Option<HashProto>,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let len = decode_varint(buf)?;
-    if len > buf.remaining() as u64 {
-        return Err(DecodeError::new("buffer underflow"));
-    }
-    if remaining_budget == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
-    }
-    let target = slot.get_or_insert_with(Default::default);
-    let mut limited = buf.take(len as usize);
-    let ctx = DecodeContext::default();
-    while limited.has_remaining() {
-        let (tag, wire_type) = decode_key(&mut limited)?;
-        if tag == 1 && wire_type == WireType::LengthDelimited {
-            prost_bytes::merge(wire_type, &mut target.hash, &mut limited, ctx.clone())?;
-        } else {
-            skip_field_iterative(wire_type, tag, &mut limited)?;
-        }
-    }
-    Ok(())
-}
-
-fn merge_address_proto_field(
-    slot: &mut Option<AddressProto>,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let len = decode_varint(buf)?;
-    if len > buf.remaining() as u64 {
-        return Err(DecodeError::new("buffer underflow"));
-    }
-    if remaining_budget == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
-    }
-    let target = slot.get_or_insert_with(Default::default);
-    let mut limited = buf.take(len as usize);
-    let ctx = DecodeContext::default();
-    while limited.has_remaining() {
-        let (tag, wire_type) = decode_key(&mut limited)?;
-        if tag == 1 && wire_type == WireType::LengthDelimited {
-            prost_bytes::merge(wire_type, &mut target.address, &mut limited, ctx.clone())?;
-        } else {
-            skip_field_iterative(wire_type, tag, &mut limited)?;
-        }
-    }
-    Ok(())
-}
-
-fn merge_hash_height_proto_field(
-    slot: &mut Option<HashHeightProto>,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let len = decode_varint(buf)?;
-    if len > buf.remaining() as u64 {
-        return Err(DecodeError::new("buffer underflow"));
-    }
-    if remaining_budget == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
-    }
-    let sub_budget = remaining_budget - 1;
-    let target = slot.get_or_insert_with(Default::default);
-    let mut limited = buf.take(len as usize);
-    let ctx = DecodeContext::default();
-    while limited.has_remaining() {
-        let (tag, wire_type) = decode_key(&mut limited)?;
-        match (tag, wire_type) {
-            (1, WireType::LengthDelimited) => {
-                merge_hash_proto_field(&mut target.hash, &mut limited, sub_budget)?;
-            }
-            (2, WireType::Varint) => {
-                prost_uint64::merge(wire_type, &mut target.height, &mut limited, ctx.clone())?;
-            }
-            _ => {
-                skip_field_iterative(wire_type, tag, &mut limited)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn merge_account_header_proto_field(
-    out: &mut Vec<AccountHeaderProto>,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let len = decode_varint(buf)?;
-    if len > buf.remaining() as u64 {
-        return Err(DecodeError::new("buffer underflow"));
-    }
-    if remaining_budget == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
-    }
-    let sub_budget = remaining_budget - 1;
-    let mut header = AccountHeaderProto::default();
-    let mut limited = buf.take(len as usize);
-    while limited.has_remaining() {
-        let (tag, wire_type) = decode_key(&mut limited)?;
-        match (tag, wire_type) {
-            (1, WireType::LengthDelimited) => {
-                merge_address_proto_field(&mut header.address, &mut limited, sub_budget)?;
-            }
-            (2, WireType::LengthDelimited) => {
-                merge_hash_height_proto_field(&mut header.hash_height, &mut limited, sub_budget)?;
-            }
-            _ => {
-                skip_field_iterative(wire_type, tag, &mut limited)?;
-            }
-        }
-    }
-    out.push(header);
-    Ok(())
-}
-
-fn merge_non_descendant_field(
-    pb: &mut AccountBlockProto,
-    tag: u32,
-    wire_type: WireType,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let ctx = DecodeContext::default();
-    // Match Go `google.golang.org/protobuf`: a known tag with a mismatched wire type is
-    // skipped as an unknown field rather than returning a decode error.
-    match (tag, wire_type) {
-        (1, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.version, buf, ctx),
-        (2, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.chain_identifier, buf, ctx),
-        (3, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.block_type, buf, ctx),
-        (4, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.hash, buf, remaining_budget)
-        }
-        (5, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.previous_hash, buf, remaining_budget)
-        }
-        (6, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.height, buf, ctx),
-        (7, WireType::LengthDelimited) => {
-            merge_hash_height_proto_field(&mut pb.momentum_acknowledged, buf, remaining_budget)
-        }
-        (8, WireType::LengthDelimited) => {
-            merge_address_proto_field(&mut pb.address, buf, remaining_budget)
-        }
-        (9, WireType::LengthDelimited) => {
-            merge_address_proto_field(&mut pb.to_address, buf, remaining_budget)
-        }
-        (10, WireType::LengthDelimited) => prost_bytes::merge(wire_type, &mut pb.amount, buf, ctx),
-        (11, WireType::LengthDelimited) => {
-            prost_bytes::merge(wire_type, &mut pb.token_standard, buf, ctx)
-        }
-        (12, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.from_block_hash, buf, remaining_budget)
-        }
-        (14, WireType::LengthDelimited) => prost_bytes::merge(wire_type, &mut pb.data, buf, ctx),
-        (15, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.fused_plasma, buf, ctx),
-        // Tag 16 intentionally skipped; handled as unknown field below.
-        (17, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.difficulty, buf, ctx),
-        (18, WireType::LengthDelimited) => prost_bytes::merge(wire_type, &mut pb.nonce, buf, ctx),
-        (19, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.base_plasma, buf, ctx),
-        (20, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.total_plasma, buf, ctx),
-        (21, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.changes_hash, buf, remaining_budget)
-        }
-        (22, WireType::LengthDelimited) => {
-            prost_bytes::merge(wire_type, &mut pb.public_key, buf, ctx)
-        }
-        (23, WireType::LengthDelimited) => {
-            prost_bytes::merge(wire_type, &mut pb.signature, buf, ctx)
-        }
-        _ => skip_field_iterative(wire_type, tag, buf),
-    }
-}
-
-/// Iteratively merges Protobuf wire bytes from `buf` into `target` in O(1) Rust call stack,
-/// matching Go's `protowire.DefaultRecursionLimit` message-frame budget (counting every
-/// nested message frame including `AccountBlockProto`, `HashHeightProto`, `HashProto`, and
-/// `AddressProto`).
-///
-/// With `max_depth = 10_000`, populated `AccountBlock` trees decode up to descendant depth
-/// `9_997` (root + `9_997` descendants + `HashHeightProto` + `HashProto` = `10_000` frames)
-/// and reject depth `>= 9_998` with `"exceeded maximum recursion depth"`.
-fn merge_account_block_proto(
-    target: &mut AccountBlockProto,
-    buf: &mut impl Buf,
-    max_depth: usize,
-) -> Result<(), DecodeError> {
-    if max_depth == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
-    }
-
-    struct DecodeFrame {
-        proto: AccountBlockProto,
-        /// Value of `buf.remaining()` at which this submessage ends.
-        end_remaining: usize,
-        /// Remaining submessage frame budget below this message (Go `opts.depth` after decrement).
-        remaining_budget: usize,
-    }
-
-    let mut stack = vec![DecodeFrame {
-        proto: std::mem::take(target),
-        end_remaining: 0,
-        remaining_budget: max_depth - 1,
-    }];
-
-    loop {
-        let remaining = buf.remaining();
-        let (end_remaining, remaining_budget) = {
-            let top = stack.last().unwrap();
-            (top.end_remaining, top.remaining_budget)
-        };
-        if remaining == end_remaining {
-            let finished = stack.pop().unwrap().proto;
-            if let Some(parent) = stack.last_mut() {
-                parent.proto.descendant_blocks.push(finished);
-                continue;
-            }
-            *target = finished;
-            return Ok(());
-        }
-        if remaining < end_remaining {
-            return Err(DecodeError::new("delimited length exceeded"));
-        }
-
-        let avail = remaining - end_remaining;
-        let mut limited = (&mut *buf).take(avail);
-        let (tag, wire_type) = decode_key(&mut limited)?;
-
-        if tag == 13 && wire_type == WireType::LengthDelimited {
-            let len = decode_varint(&mut limited)?;
-            if len > limited.remaining() as u64 {
-                return Err(DecodeError::new("buffer underflow"));
-            }
-            let len = len as usize;
-            if remaining_budget == 0 {
-                return Err(DecodeError::new("exceeded maximum recursion depth"));
-            }
-            let child_end = buf.remaining() - len;
-            stack.push(DecodeFrame {
-                proto: AccountBlockProto::default(),
-                end_remaining: child_end,
-                remaining_budget: remaining_budget - 1,
-            });
-        } else {
-            let proto = &mut stack.last_mut().unwrap().proto;
-            merge_non_descendant_field(proto, tag, wire_type, &mut limited, remaining_budget)?;
-        }
-    }
-}
-
-impl Message for AccountBlockProto {
-    fn encode_raw(&self, buf: &mut impl BufMut) {
-        enum WriteStep {
-            Node(usize),
-            ChildHeader(usize),
-            Suffix(usize),
-        }
-
-        let (nodes, child_ranges, total_lens) = flatten_proto_tree_and_sizes(self);
-        let mut stack = vec![WriteStep::Node(0)];
-        while let Some(step) = stack.pop() {
-            match step {
-                WriteStep::Node(idx) => {
-                    encode_prefix(nodes[idx], buf);
-                    stack.push(WriteStep::Suffix(idx));
-                    for c in child_ranges[idx].clone().rev() {
-                        stack.push(WriteStep::Node(c));
-                        stack.push(WriteStep::ChildHeader(c));
-                    }
-                }
-                WriteStep::ChildHeader(c) => {
-                    buf.put_u8(DESCENDANT_BLOCKS_TAG_BYTE);
-                    encode_varint(total_lens[c] as u64, buf);
-                }
-                WriteStep::Suffix(idx) => {
-                    encode_suffix(nodes[idx], buf);
-                }
-            }
-        }
-    }
-
-    fn merge(&mut self, mut buf: impl Buf) -> Result<(), DecodeError> {
-        merge_account_block_proto(self, &mut buf, MAX_DESCENDANT_DEPTH)
-    }
-
-    fn merge_field(
-        &mut self,
-        tag: u32,
-        wire_type: WireType,
-        buf: &mut impl Buf,
-        _ctx: DecodeContext,
-    ) -> Result<(), DecodeError> {
-        if tag == 13 && wire_type == WireType::LengthDelimited {
-            let len = decode_varint(buf)?;
-            if len > buf.remaining() as u64 {
-                return Err(DecodeError::new("buffer underflow"));
-            }
-            let mut child = AccountBlockProto::default();
-            let mut limited = buf.take(len as usize);
-            merge_account_block_proto(
-                &mut child,
-                &mut limited,
-                MAX_DESCENDANT_DEPTH.saturating_sub(1),
-            )?;
-            self.descendant_blocks.push(child);
-            Ok(())
-        } else {
-            merge_non_descendant_field(
-                self,
-                tag,
-                wire_type,
-                buf,
-                MAX_DESCENDANT_DEPTH.saturating_sub(1),
-            )
-        }
-    }
-
-    fn encoded_len(&self) -> usize {
-        let (_, _, total_lens) = flatten_proto_tree_and_sizes(self);
-        total_lens[0]
-    }
-
-    fn clear(&mut self) {
-        let mut stack = std::mem::take(&mut self.descendant_blocks);
-        while let Some(mut node) = stack.pop() {
-            stack.append(&mut node.descendant_blocks);
-        }
-        *self = Self::default();
-    }
-}
+// ---------------------------------------------------------------------------
+// MomentumProto
+// ---------------------------------------------------------------------------
 
 /// Mirrors `message MomentumProto` from `chain/nom/protobuf.proto`.
-///
-/// Implements [`prost::Message`] with the same Go-parity iterative wire decoder as
-/// [`AccountBlockProto`]: skips known tags arriving with mismatched wire types as unknown
-/// fields and skips nested unknown groups iteratively up to Go's `protowire.ConsumeFieldValue`
-/// limit (`10_001`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MomentumProto {
     pub version: u64,
@@ -843,182 +603,212 @@ pub struct MomentumProto {
 }
 
 impl MomentumProto {
-    /// Decodes Protobuf wire bytes into a [`MomentumProto`] using the Go-parity iterative
-    /// wire decoder (skipping mismatched wire types and nested unknown groups iteratively).
+    pub fn decode(data: &[u8]) -> Result<Self, NomError> {
+        Self::decode_iterative(data, MAX_DESCENDANT_DEPTH)
+    }
+
     pub fn decode_iterative(mut data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        if max_depth == 0 {
+            return Err(NomError::ProtobufRecursionDepth(
+                "exceeded maximum recursion depth".into(),
+            ));
+        }
+        let budget = max_depth - 1;
         let mut pb = Self::default();
-        merge_momentum_proto(&mut pb, &mut data, max_depth).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("recursion") {
-                NomError::ProtobufRecursionDepth(msg)
-            } else {
-                NomError::ProtobufDecode(msg)
+        while !data.is_empty() {
+            let (tag, wt) = decode_tag(&mut data).map_err(map_proto_err)?;
+            match (tag, wt) {
+                (1, WireType::Varint) => pb.version = read_u64(&mut data)?,
+                (2, WireType::Varint) => pb.chain_identifier = read_u64(&mut data)?,
+                (3, WireType::Bytes) => merge_hash_field(&mut pb.hash, &mut data, budget)?,
+                (4, WireType::Bytes) => merge_hash_field(&mut pb.previous_hash, &mut data, budget)?,
+                (5, WireType::Varint) => pb.height = read_u64(&mut data)?,
+                (6, WireType::Varint) => pb.timestamp = read_u64(&mut data)?,
+                (7, WireType::Bytes) => pb.data = read_vec(&mut data)?,
+                (8, WireType::Bytes) => {
+                    merge_account_header_field(&mut pb.content, &mut data, budget)?;
+                }
+                (9, WireType::Bytes) => merge_hash_field(&mut pb.changes_hash, &mut data, budget)?,
+                (10, WireType::Bytes) => pb.public_key = read_vec(&mut data)?,
+                (11, WireType::Bytes) => pb.signature = read_vec(&mut data)?,
+                (12, WireType::Varint) => pb.next_fusion_price = read_u64(&mut data)?,
+                (13, WireType::Varint) => pb.next_work_price = read_u64(&mut data)?,
+                _ => skip_field_iterative(wt, tag, &mut data).map_err(map_proto_err)?,
             }
-        })?;
+        }
         Ok(pb)
     }
-}
 
-fn merge_momentum_field(
-    pb: &mut MomentumProto,
-    tag: u32,
-    wire_type: WireType,
-    buf: &mut impl Buf,
-    remaining_budget: usize,
-) -> Result<(), DecodeError> {
-    let ctx = DecodeContext::default();
-    match (tag, wire_type) {
-        (1, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.version, buf, ctx),
-        (2, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.chain_identifier, buf, ctx),
-        (3, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.hash, buf, remaining_budget)
-        }
-        (4, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.previous_hash, buf, remaining_budget)
-        }
-        (5, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.height, buf, ctx),
-        (6, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.timestamp, buf, ctx),
-        (7, WireType::LengthDelimited) => prost_bytes::merge(wire_type, &mut pb.data, buf, ctx),
-        (8, WireType::LengthDelimited) => {
-            merge_account_header_proto_field(&mut pb.content, buf, remaining_budget)
-        }
-        (9, WireType::LengthDelimited) => {
-            merge_hash_proto_field(&mut pb.changes_hash, buf, remaining_budget)
-        }
-        (10, WireType::LengthDelimited) => {
-            prost_bytes::merge(wire_type, &mut pb.public_key, buf, ctx)
-        }
-        (11, WireType::LengthDelimited) => {
-            prost_bytes::merge(wire_type, &mut pb.signature, buf, ctx)
-        }
-        (12, WireType::Varint) => {
-            prost_uint64::merge(wire_type, &mut pb.next_fusion_price, buf, ctx)
-        }
-        (13, WireType::Varint) => prost_uint64::merge(wire_type, &mut pb.next_work_price, buf, ctx),
-        _ => skip_field_iterative(wire_type, tag, buf),
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        mom_proto_len!(
+            self,
+            ts: self.timestamp,
+            hash: self.hash.as_ref().map(|m| m.hash.as_slice()),
+            prev: self.previous_hash.as_ref().map(|m| m.hash.as_slice()),
+            content: &self.content,
+            changes: self.changes_hash.as_ref().map(|m| m.hash.as_slice())
+        )
+    }
+
+    #[must_use]
+    pub fn encode_to_vec(&self) -> Vec<u8> {
+        mom_proto_encode!(
+            self,
+            self.encoded_len(),
+            ts: self.timestamp,
+            hash: self.hash.as_ref().map(|m| m.hash.as_slice()),
+            prev: self.previous_hash.as_ref().map(|m| m.hash.as_slice()),
+            content: &self.content,
+            changes: self.changes_hash.as_ref().map(|m| m.hash.as_slice())
+        )
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
-fn merge_momentum_proto(
-    target: &mut MomentumProto,
-    buf: &mut impl Buf,
-    max_depth: usize,
-) -> Result<(), DecodeError> {
-    if max_depth == 0 {
-        return Err(DecodeError::new("exceeded maximum recursion depth"));
+// ---------------------------------------------------------------------------
+// Submessage decode helpers (Go-parity depth budget + group skip)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn map_proto_err(err: ProtoError) -> NomError {
+    NomError::ProtobufDecode(err.to_string())
+}
+#[inline]
+fn read_u64(src: &mut &[u8]) -> Result<u64, NomError> {
+    decode_varint(src).map_err(map_proto_err)
+}
+#[inline]
+fn read_vec(src: &mut &[u8]) -> Result<Vec<u8>, NomError> {
+    Ok(decode_bytes(src).map_err(map_proto_err)?.to_vec())
+}
+
+#[inline]
+fn take_submsg<'a>(src: &mut &'a [u8], budget: usize) -> Result<&'a [u8], NomError> {
+    let sub = decode_bytes(src).map_err(map_proto_err)?;
+    if budget == 0 {
+        return Err(NomError::ProtobufRecursionDepth(
+            "exceeded maximum recursion depth".into(),
+        ));
     }
-    let remaining_budget = max_depth - 1;
-    while buf.has_remaining() {
-        let (tag, wire_type) = decode_key(buf)?;
-        merge_momentum_field(target, tag, wire_type, buf, remaining_budget)?;
+    Ok(sub)
+}
+
+fn merge_single_bytes_submsg(
+    src: &mut &[u8],
+    budget: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), NomError> {
+    let mut sub = take_submsg(src, budget)?;
+    while !sub.is_empty() {
+        let (tag, wt) = decode_tag(&mut sub).map_err(map_proto_err)?;
+        if tag == 1 && wt == WireType::Bytes {
+            *dst = read_vec(&mut sub)?;
+        } else {
+            skip_field_iterative(wt, tag, &mut sub).map_err(map_proto_err)?;
+        }
     }
     Ok(())
 }
 
-impl Message for MomentumProto {
-    fn encode_raw(&self, buf: &mut impl BufMut) {
-        if self.version != 0 {
-            prost_uint64::encode(1, &self.version, buf);
-        }
-        if self.chain_identifier != 0 {
-            prost_uint64::encode(2, &self.chain_identifier, buf);
-        }
-        if let Some(ref m) = self.hash {
-            prost_message::encode(3, m, buf);
-        }
-        if let Some(ref m) = self.previous_hash {
-            prost_message::encode(4, m, buf);
-        }
-        if self.height != 0 {
-            prost_uint64::encode(5, &self.height, buf);
-        }
-        if self.timestamp != 0 {
-            prost_uint64::encode(6, &self.timestamp, buf);
-        }
-        if !self.data.is_empty() {
-            prost_bytes::encode(7, &self.data, buf);
-        }
-        prost_message::encode_repeated(8, &self.content, buf);
-        if let Some(ref m) = self.changes_hash {
-            prost_message::encode(9, m, buf);
-        }
-        if !self.public_key.is_empty() {
-            prost_bytes::encode(10, &self.public_key, buf);
-        }
-        if !self.signature.is_empty() {
-            prost_bytes::encode(11, &self.signature, buf);
-        }
-        if self.next_fusion_price != 0 {
-            prost_uint64::encode(12, &self.next_fusion_price, buf);
-        }
-        if self.next_work_price != 0 {
-            prost_uint64::encode(13, &self.next_work_price, buf);
-        }
-    }
+fn merge_hash_field(
+    slot: &mut Option<HashProto>,
+    src: &mut &[u8],
+    budget: usize,
+) -> Result<(), NomError> {
+    merge_single_bytes_submsg(
+        src,
+        budget,
+        &mut slot.get_or_insert_with(HashProto::default).hash,
+    )
+}
 
-    fn merge(&mut self, mut buf: impl Buf) -> Result<(), DecodeError> {
-        merge_momentum_proto(self, &mut buf, MAX_DESCENDANT_DEPTH)
-    }
+fn merge_address_field(
+    slot: &mut Option<AddressProto>,
+    src: &mut &[u8],
+    budget: usize,
+) -> Result<(), NomError> {
+    merge_single_bytes_submsg(
+        src,
+        budget,
+        &mut slot.get_or_insert_with(AddressProto::default).address,
+    )
+}
 
-    fn merge_field(
-        &mut self,
-        tag: u32,
-        wire_type: WireType,
-        buf: &mut impl Buf,
-        _ctx: DecodeContext,
-    ) -> Result<(), DecodeError> {
-        merge_momentum_field(
-            self,
-            tag,
-            wire_type,
-            buf,
-            MAX_DESCENDANT_DEPTH.saturating_sub(1),
-        )
+fn merge_hash_height_field(
+    slot: &mut Option<HashHeightProto>,
+    src: &mut &[u8],
+    budget: usize,
+) -> Result<(), NomError> {
+    let mut sub = take_submsg(src, budget)?;
+    let target = slot.get_or_insert_with(HashHeightProto::default);
+    while !sub.is_empty() {
+        let (tag, wt) = decode_tag(&mut sub).map_err(map_proto_err)?;
+        match (tag, wt) {
+            (1, WireType::Bytes) => merge_hash_field(&mut target.hash, &mut sub, budget - 1)?,
+            (2, WireType::Varint) => target.height = read_u64(&mut sub)?,
+            _ => skip_field_iterative(wt, tag, &mut sub).map_err(map_proto_err)?,
+        }
     }
+    Ok(())
+}
 
-    fn encoded_len(&self) -> usize {
-        let mut len = 0;
-        if self.version != 0 {
-            len += prost_uint64::encoded_len(1, &self.version);
+fn merge_account_header_field(
+    out: &mut Vec<AccountHeaderProto>,
+    src: &mut &[u8],
+    budget: usize,
+) -> Result<(), NomError> {
+    let mut sub = take_submsg(src, budget)?;
+    let mut header = AccountHeaderProto::default();
+    while !sub.is_empty() {
+        let (tag, wt) = decode_tag(&mut sub).map_err(map_proto_err)?;
+        match (tag, wt) {
+            (1, WireType::Bytes) => merge_address_field(&mut header.address, &mut sub, budget - 1)?,
+            (2, WireType::Bytes) => {
+                merge_hash_height_field(&mut header.hash_height, &mut sub, budget - 1)?;
+            }
+            _ => skip_field_iterative(wt, tag, &mut sub).map_err(map_proto_err)?,
         }
-        if self.chain_identifier != 0 {
-            len += prost_uint64::encoded_len(2, &self.chain_identifier);
-        }
-        if let Some(ref m) = self.hash {
-            len += prost_message::encoded_len(3, m);
-        }
-        if let Some(ref m) = self.previous_hash {
-            len += prost_message::encoded_len(4, m);
-        }
-        if self.height != 0 {
-            len += prost_uint64::encoded_len(5, &self.height);
-        }
-        if self.timestamp != 0 {
-            len += prost_uint64::encoded_len(6, &self.timestamp);
-        }
-        if !self.data.is_empty() {
-            len += prost_bytes::encoded_len(7, &self.data);
-        }
-        len += prost_message::encoded_len_repeated(8, &self.content);
-        if let Some(ref m) = self.changes_hash {
-            len += prost_message::encoded_len(9, m);
-        }
-        if !self.public_key.is_empty() {
-            len += prost_bytes::encoded_len(10, &self.public_key);
-        }
-        if !self.signature.is_empty() {
-            len += prost_bytes::encoded_len(11, &self.signature);
-        }
-        if self.next_fusion_price != 0 {
-            len += prost_uint64::encoded_len(12, &self.next_fusion_price);
-        }
-        if self.next_work_price != 0 {
-            len += prost_uint64::encoded_len(13, &self.next_work_price);
-        }
-        len
     }
+    out.push(header);
+    Ok(())
+}
 
-    fn clear(&mut self) {
-        *self = Self::default();
+fn merge_account_block_field(
+    pb: &mut AccountBlockProto,
+    tag: u32,
+    wt: WireType,
+    src: &mut &[u8],
+    budget: usize,
+) -> Result<(), NomError> {
+    match (tag, wt) {
+        (1, WireType::Varint) => pb.version = read_u64(src)?,
+        (2, WireType::Varint) => pb.chain_identifier = read_u64(src)?,
+        (3, WireType::Varint) => pb.block_type = read_u64(src)?,
+        (4, WireType::Bytes) => merge_hash_field(&mut pb.hash, src, budget)?,
+        (5, WireType::Bytes) => merge_hash_field(&mut pb.previous_hash, src, budget)?,
+        (6, WireType::Varint) => pb.height = read_u64(src)?,
+        (7, WireType::Bytes) => {
+            merge_hash_height_field(&mut pb.momentum_acknowledged, src, budget)?
+        }
+        (8, WireType::Bytes) => merge_address_field(&mut pb.address, src, budget)?,
+        (9, WireType::Bytes) => merge_address_field(&mut pb.to_address, src, budget)?,
+        (10, WireType::Bytes) => pb.amount = read_vec(src)?,
+        (11, WireType::Bytes) => pb.token_standard = read_vec(src)?,
+        (12, WireType::Bytes) => merge_hash_field(&mut pb.from_block_hash, src, budget)?,
+        (14, WireType::Bytes) => pb.data = read_vec(src)?,
+        (15, WireType::Varint) => pb.fused_plasma = read_u64(src)?,
+        (17, WireType::Varint) => pb.difficulty = read_u64(src)?,
+        (18, WireType::Bytes) => pb.nonce = read_vec(src)?,
+        (19, WireType::Varint) => pb.base_plasma = read_u64(src)?,
+        (20, WireType::Varint) => pb.total_plasma = read_u64(src)?,
+        (21, WireType::Bytes) => merge_hash_field(&mut pb.changes_hash, src, budget)?,
+        (22, WireType::Bytes) => pb.public_key = read_vec(src)?,
+        (23, WireType::Bytes) => pb.signature = read_vec(src)?,
+        _ => skip_field_iterative(wt, tag, src).map_err(map_proto_err)?,
     }
+    Ok(())
 }

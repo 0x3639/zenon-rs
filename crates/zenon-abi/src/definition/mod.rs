@@ -2,6 +2,9 @@
 //!
 //! 1:1 port of all 13 Go files in `vm/embedded/definition/`.
 
+#[macro_use]
+mod macros;
+
 pub mod accelerator;
 pub mod bridge;
 pub mod common;
@@ -64,9 +67,7 @@ pub fn abi_for_address(addr: &Address) -> Option<&'static AbiContract> {
     }
 }
 
-/// Looks up the compiled [`AbiContract`] by canonical contract name (`"Accelerator"`, `"Bridge"`,
-/// `"Htlc"`, `"Liquidity"`, `"Pillar"`, `"Plasma"`, `"Ptlc"`, `"Sentinel"`, `"Spork"`, `"Stake"`,
-/// `"Swap"`, `"Token"`, `"Common"`).
+/// Looks up the compiled [`AbiContract`] by canonical contract name.
 pub fn abi_for_name(name: &str) -> Option<&'static AbiContract> {
     match name {
         "Accelerator" => Some(&ABI_ACCELERATOR),

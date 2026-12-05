@@ -8,14 +8,13 @@ mod stall_test;
 
 use std::sync::Arc;
 
-use futures::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 use zenon_common::types::Hash;
 use zenon_nom::Momentum;
 
 use super::{AbsoluteHashFetcherFn, BlockFetcherFn, Config, Downloader, RelativeHashFetcherFn};
-use crate::error::{Error, Sentinel};
+use crate::error::{Error, ProtocolError};
 
 pub(super) fn test_hash(prefix: u8, height: u64) -> Hash {
     let mut b = [0u8; 9];
@@ -25,15 +24,15 @@ pub(super) fn test_hash(prefix: u8, height: u64) -> Hash {
 }
 
 pub(super) fn noop_rel() -> RelativeHashFetcherFn {
-    Arc::new(|_| async { Ok(()) }.boxed())
+    Arc::new(|_| Box::pin(async { Ok(()) }))
 }
 
 pub(super) fn noop_abs() -> AbsoluteHashFetcherFn {
-    Arc::new(|_, _| async { Ok(()) }.boxed())
+    Arc::new(|_, _| Box::pin(async { Ok(()) }))
 }
 
 pub(super) fn noop_blocks() -> BlockFetcherFn {
-    Arc::new(|_| async { Ok(()) }.boxed())
+    Arc::new(|_| Box::pin(async { Ok(()) }))
 }
 
 pub(super) fn new_idle_downloader() -> Arc<Downloader> {
@@ -73,17 +72,18 @@ pub(super) async fn expect_return_ok(
     }
 }
 
-pub(super) async fn expect_return_sentinel(
+pub(super) async fn expect_return_err(
     what: &str,
     rx: oneshot::Receiver<Result<(), Error>>,
-    want: &'static Sentinel,
+    want_name: &str,
+    pred: impl FnOnce(&Error) -> bool,
     timeout: Duration,
 ) {
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(Err(err))) => {
-            assert!(err.is(want), "{} returned {}, want {}", what, err, want);
+            assert!(pred(&err), "{} returned {}, want {}", what, err, want_name);
         }
-        Ok(Ok(Ok(()))) => panic!("{} returned Ok, want {}", what, want),
+        Ok(Ok(Ok(()))) => panic!("{} returned Ok, want {}", what, want_name),
         Ok(Err(_)) => panic!("{} channel dropped", what),
         Err(_) => panic!("{} did not return", what),
     }
@@ -93,16 +93,16 @@ pub(super) async fn expect_return_sentinel(
 async fn end_to_end_synchronise_and_terminate() {
     use std::collections::HashMap;
 
-    use parking_lot::Mutex;
+    use zenon_common::sync::{lock_rank, Mutex};
     use zenon_nom::DetailedMomentum;
 
-    use super::{
-        ERR_ALREADY_REGISTERED, ERR_BAD_PEER, ERR_NOT_REGISTERED, ERR_TERMINATED, ERR_UNKNOWN_PEER,
-        ETH61,
-    };
+    use super::ETH61;
 
     // Local chain has height 1; remote peer has heights 1..=10.
-    let local_chain = Arc::new(Mutex::new(HashMap::<Hash, Arc<DetailedMomentum>>::new()));
+    let local_chain = Arc::new(Mutex::with_rank(
+        HashMap::<Hash, Arc<DetailedMomentum>>::new(),
+        lock_rank::L5,
+    ));
     let h1 = test_hash(b'c', 1);
     local_chain.lock().insert(
         h1,
@@ -125,12 +125,15 @@ async fn end_to_end_synchronise_and_terminate() {
             .collect(),
     );
 
-    let head = Arc::new(Mutex::new(Momentum {
-        height: 1,
-        hash: h1,
-        ..Default::default()
-    }));
-    let dropped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let head = Arc::new(Mutex::with_rank(
+        Momentum {
+            height: 1,
+            hash: h1,
+            ..Default::default()
+        },
+        lock_rank::L6,
+    ));
+    let dropped = Arc::new(Mutex::with_rank(Vec::<String>::new(), lock_rank::L6));
 
     let c1 = Arc::clone(&local_chain);
     let c2 = Arc::clone(&local_chain);
@@ -158,13 +161,13 @@ async fn end_to_end_synchronise_and_terminate() {
         None,
     );
 
-    // Unregistered peer returns attempted=false, ERR_UNKNOWN_PEER, no drop.
+    // Unregistered peer returns attempted=false, UnknownPeer, no drop.
     let (attempted, err) = d.synchronise("missing", remote_hashes[9], 10).await;
     assert!(!attempted);
-    assert!(err.unwrap().is(&ERR_UNKNOWN_PEER));
+    assert!(matches!(err.unwrap(), ProtocolError::UnknownPeer));
     assert!(dropped.lock().is_empty());
 
-    // Unsupported version peer is attempted, returns ERR_BAD_PEER, and dropped.
+    // Unsupported version peer is attempted, returns BadPeer, and dropped.
     d.register_peer(
         "old-peer",
         60,
@@ -174,8 +177,8 @@ async fn end_to_end_synchronise_and_terminate() {
         noop_blocks(),
     )
     .unwrap();
-    assert!(d
-        .register_peer(
+    assert!(matches!(
+        d.register_peer(
             "old-peer",
             60,
             remote_hashes[9],
@@ -183,17 +186,18 @@ async fn end_to_end_synchronise_and_terminate() {
             noop_abs(),
             noop_blocks(),
         )
-        .unwrap_err()
-        .is(&ERR_ALREADY_REGISTERED));
+        .unwrap_err(),
+        ProtocolError::AlreadyRegistered
+    ));
     let (attempted, err) = d.synchronise("old-peer", remote_hashes[9], 10).await;
     assert!(attempted);
-    assert!(err.unwrap().is(&ERR_BAD_PEER));
+    assert!(matches!(err.unwrap(), ProtocolError::BadPeer));
     assert_eq!(*dropped.lock(), vec!["old-peer".to_string()]);
     d.unregister_peer("old-peer").unwrap();
-    assert!(d
-        .unregister_peer("old-peer")
-        .unwrap_err()
-        .is(&ERR_NOT_REGISTERED));
+    assert!(matches!(
+        d.unregister_peer("old-peer").unwrap_err(),
+        ProtocolError::NotRegistered
+    ));
 
     // Register a full eth61 peer and synchronise heights 2..=10.
     let d_h = Arc::downgrade(&d);
@@ -201,7 +205,7 @@ async fn end_to_end_synchronise_and_terminate() {
     let get_abs = Arc::new(move |from: u64, count: usize| {
         let d_weak = d_h.clone();
         let rh_c = Arc::clone(&rh);
-        async move {
+        Box::pin(async move {
             let Some(dl) = d_weak.upgrade() else {
                 return Ok(());
             };
@@ -215,8 +219,7 @@ async fn end_to_end_synchronise_and_terminate() {
             }
             let _ = dl.deliver_hashes("peer-1", reply, None).await;
             Ok(())
-        }
-        .boxed()
+        }) as crate::downloader::FetchFuture
     });
 
     let d_b = Arc::downgrade(&d);
@@ -224,7 +227,7 @@ async fn end_to_end_synchronise_and_terminate() {
     let get_blocks = Arc::new(move |hashes: Vec<Hash>| {
         let d_weak = d_b.clone();
         let rmap_c = Arc::clone(&rmap);
-        async move {
+        Box::pin(async move {
             let Some(dl) = d_weak.upgrade() else {
                 return Ok(());
             };
@@ -245,8 +248,7 @@ async fn end_to_end_synchronise_and_terminate() {
                 .collect();
             let _ = dl.deliver_blocks("peer-1", blocks, None).await;
             Ok(())
-        }
-        .boxed()
+        }) as crate::downloader::FetchFuture
     });
 
     d.register_peer(
@@ -276,5 +278,5 @@ async fn end_to_end_synchronise_and_terminate() {
     d.terminate().await;
     let (attempted, err) = d.synchronise("peer-1", remote_hashes[9], 10).await;
     assert!(!attempted);
-    assert!(err.unwrap().is(&ERR_TERMINATED));
+    assert!(matches!(err.unwrap(), ProtocolError::DownloaderTerminated));
 }

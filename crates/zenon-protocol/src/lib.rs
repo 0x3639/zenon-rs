@@ -1,6 +1,10 @@
-//! Zenon P2P wire protocol manager, downloader, fetcher, chain bridge, and broadcaster.
+//! Zenon P2P wire protocol manager, multi-core sync pipeline (Stages 1–5 + Stage 4b),
+//! downloader, fetcher, chain bridge, and broadcaster.
 //!
-//! 1:1 port of Go `protocol/`, `protocol/downloader/`, and `protocol/fetcher/`.
+//! 1:1 behavioral port of Go `protocol/`, `protocol/downloader/`, and `protocol/fetcher/`,
+//! upgraded with the v2 multi-core pipeline (`src/pipeline/`), `define_error!` [`ProtocolError`],
+//! C3 anti-poisoning [`ProtocolError::UncommittedBody`], C6 `RandomState` maps, and concrete
+//! v2 `zenon-chain` / `zenon-store` / `zenon-vm` integration.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +18,7 @@ pub mod handler;
 pub mod interfaces;
 pub mod peer;
 pub mod peer_broadcast;
+pub mod pipeline;
 pub mod protocol;
 pub mod prque;
 pub mod quarantine;
@@ -30,10 +35,7 @@ mod tests;
 pub use broadcaster::{new_broadcaster, new_broadcaster_with_fatal, BroadcasterImpl};
 pub use chain_bridge::{new_chain_bridge, new_chain_bridge_with_clock, ChainBridgeImpl};
 pub use clock::{process_exit_fatal_handler, tokio_now, FatalHandler, NowFn, SteppedClock};
-pub use error::{
-    Error, GoError, ImportDeferredError, Result, Sentinel, ERR_BATCH_INCONCLUSIVE,
-    ERR_BATCH_MISPLACED, ERR_BATCH_REJECTED, ERR_IMPORT_DEFERRED,
-};
+pub use error::{Error, ProtocolError, Result};
 pub use handler::ProtocolManager;
 pub use interfaces::{
     Broadcaster, ChainBridge, ChainManager, InsertChainResult, SyncInfo, SyncState, TxPool,

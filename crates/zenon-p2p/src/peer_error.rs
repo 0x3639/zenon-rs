@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
+use zenon_common::rlp::{self, RlpError};
+use zenon_store::StoreError;
 
 /// Error codes for [`PeerError`] matching Go `p2p/peer_error.go`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,43 +122,25 @@ impl fmt::Display for DiscReason {
 
 impl std::error::Error for DiscReason {}
 
-impl Encodable for DiscReason {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.0.encode(out);
+zenon_common::define_error! {
+    /// Unified error type for `zenon-p2p` transport, framing, protocol, and server operations.
+    #[derive(Debug)]
+    pub enum P2pError {
+        #[from]
+        Disc(reason: DiscReason) => "{reason}",
+        #[from]
+        Peer(err: PeerError) => "{err}",
+        PipeClosed => "p2p: read or write on closed message pipe",
+        ServerStopped => "server stopped",
+        ServerAlreadyRunning => "server already running",
+        #[from]
+        Rlp(err: RlpError) => "rlp decode error: {err}",
+        #[from]
+        Io(err: std::io::Error) => "io error: {err}",
+        #[from]
+        Store(err: StoreError) => "store error: {err}",
+        Other(msg: String) => "{msg}",
     }
-
-    fn length(&self) -> usize {
-        self.0.length()
-    }
-}
-
-impl Decodable for DiscReason {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        Ok(Self(u64::decode(buf)?))
-    }
-}
-
-/// Unified error type for `zenon-p2p` transport, framing, protocol, and server operations.
-#[derive(Debug, thiserror::Error)]
-pub enum P2pError {
-    #[error("{0}")]
-    Disc(#[from] DiscReason),
-    #[error("{0}")]
-    Peer(#[from] PeerError),
-    #[error("p2p: read or write on closed message pipe")]
-    PipeClosed,
-    #[error("server stopped")]
-    ServerStopped,
-    #[error("server already running")]
-    ServerAlreadyRunning,
-    #[error("rlp decode error: {0}")]
-    Rlp(#[from] alloy_rlp::Error),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("db error: {0}")]
-    Db(#[from] zenon_common::db::DbError),
-    #[error("{0}")]
-    Other(String),
 }
 
 impl P2pError {
@@ -185,40 +168,29 @@ pub fn disc_reason_for_error(err: &P2pError) -> DiscReason {
 
 /// RLP helper for Go's `[1]p2p.DiscReason` / `[]p2p.DiscReason{r}` disconnect payload.
 pub fn encode_disc_reason(reason: DiscReason) -> Vec<u8> {
-    let payload_len = reason.length();
-    let header = Header {
-        list: true,
-        payload_length: payload_len,
-    };
-    let mut out = Vec::with_capacity(header.length() + payload_len);
-    header.encode(&mut out);
-    reason.encode(&mut out);
+    let mut inner = Vec::with_capacity(9);
+    rlp::encode_u64(reason.0, &mut inner);
+    let mut out = Vec::with_capacity(rlp::list_header_len(inner.len()) + inner.len());
+    rlp::encode_list_header(inner.len(), &mut out);
+    out.extend_from_slice(&inner);
     out
 }
 
 /// Strictly decodes an RLP disconnect payload `[reason]` (Go `[1]p2p.DiscReason`).
 ///
-/// Rejects non-list payloads, truncated frames (`data.len() < header.payload_length`),
+/// Rejects non-list payloads, truncated frames (`data.len() < header.payload_len`),
 /// empty lists (`0xc0`), extra list elements (`[3, 4]`), and trailing bytes.
-pub fn decode_disc_reason(mut data: &[u8]) -> Result<DiscReason, alloy_rlp::Error> {
-    let header = Header::decode(&mut data)?;
-    if !header.list {
-        return Err(alloy_rlp::Error::UnexpectedString);
-    }
-    if data.len() < header.payload_length {
-        return Err(alloy_rlp::Error::InputTooShort);
-    }
-    let mut list_body = &data[..header.payload_length];
-    let rest = &data[header.payload_length..];
-    if !rest.is_empty() {
-        return Err(alloy_rlp::Error::UnexpectedLength);
+pub fn decode_disc_reason(mut data: &[u8]) -> Result<DiscReason, RlpError> {
+    let mut list_body = rlp::decode_list_payload(&mut data)?;
+    if !data.is_empty() {
+        return Err(RlpError::TrailingBytes);
     }
     if list_body.is_empty() {
-        return Err(alloy_rlp::Error::InputTooShort);
+        return Err(RlpError::UnexpectedEof);
     }
-    let reason = DiscReason::decode(&mut list_body)?;
+    let reason = DiscReason(rlp::decode_u64(&mut list_body)?);
     if !list_body.is_empty() {
-        return Err(alloy_rlp::Error::UnexpectedList);
+        return Err(RlpError::TrailingBytes);
     }
     Ok(reason)
 }
@@ -230,14 +202,15 @@ pub fn decode_disc_reason(mut data: &[u8]) -> Result<DiscReason, alloy_rlp::Erro
 /// trailing bytes such as `c2 03 04` or `c1 03 00`), and returns [`DiscReason::REQUESTED`]
 /// (`0`) if the payload is not a list, empty, or the first element fails to decode.
 pub fn decode_disc_reason_lenient(mut data: &[u8]) -> DiscReason {
-    let Ok(header) = Header::decode(&mut data) else {
+    let Ok(mut list_body) = rlp::decode_list_payload(&mut data) else {
         return DiscReason::REQUESTED;
     };
-    if !header.list || header.payload_length == 0 || data.len() < header.payload_length {
+    if list_body.is_empty() {
         return DiscReason::REQUESTED;
     }
-    let mut list_body = &data[..header.payload_length];
-    DiscReason::decode(&mut list_body).unwrap_or(DiscReason::REQUESTED)
+    rlp::decode_u64(&mut list_body)
+        .map(DiscReason)
+        .unwrap_or(DiscReason::REQUESTED)
 }
 
 #[cfg(test)]

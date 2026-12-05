@@ -4,9 +4,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 
 use crate::clock::SteppedClock;
@@ -38,13 +38,13 @@ struct HandoffDownloader {
 impl HandoffDownloader {
     fn new(stage: HandoffStage, session: bool) -> Self {
         Self {
-            stage: Mutex::new(stage),
+            stage: Mutex::with_rank(stage, lock_rank::L7),
             session,
             worker_starts_after_first_read: false,
-            before_first_read: Mutex::new(None),
-            worker_finishes_before_processing_read: Mutex::new(None),
+            before_first_read: Mutex::with_rank(None, lock_rank::L4),
+            worker_finishes_before_processing_read: Mutex::with_rank(None, lock_rank::L4),
             entered: AtomicBool::new(false),
-            reads: Mutex::new(Vec::new()),
+            reads: Mutex::with_rank(Vec::new(), lock_rank::L5),
         }
     }
 

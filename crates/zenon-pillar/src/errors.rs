@@ -4,69 +4,64 @@
 //! [`PillarError::EventEnded`]) are returned when the producer declines to process a
 //! `ProducerEvent`: the event is skipped rather than failing the node.
 
+use zenon_abi::abi::AbiError;
 use zenon_abi::constants::VmError;
 use zenon_chain::ChainError;
+use zenon_common::define_error;
 use zenon_common::types::Hash;
-use zenon_vm::VmExecError;
+use zenon_vm::{ExecError, VmExecError};
 
-/// Errors produced by the pillar manager and worker.
-#[derive(Debug, thiserror::Error)]
-pub enum PillarError {
-    /// The node has not finished syncing and so must not produce momentums yet
-    /// (`pillar.ErrSyncNotDone`).
-    #[error("sync is not done")]
-    SyncNotDone,
-    /// No coinbase key pair has been set (`pillar.ErrPillarNotDefined`).
-    #[error("pillar has no producer address defined")]
-    PillarNotDefined,
-    /// The event names another producer (`pillar.ErrNotOurEvent`).
-    #[error("not our event")]
-    NotOurEvent,
-    /// The current time is before the event's start (`pillar.ErrEventHasNotStarted`).
-    #[error("current time is before start time")]
-    EventHasNotStarted,
-    /// The current time is after the event's end (`pillar.ErrEventEnded`).
-    #[error("current time is after the event's finish time")]
-    EventEnded,
+define_error! {
+    /// Errors produced by the pillar manager and worker.
+    #[derive(Debug)]
+    pub enum PillarError {
+        /// The node has not finished syncing and so must not produce momentums yet
+        /// (`pillar.ErrSyncNotDone`).
+        SyncNotDone => "sync is not done",
+        /// No coinbase key pair has been set (`pillar.ErrPillarNotDefined`).
+        PillarNotDefined => "pillar has no producer address defined",
+        /// The event names another producer (`pillar.ErrNotOurEvent`).
+        NotOurEvent => "not our event",
+        /// The current time is before the event's start (`pillar.ErrEventHasNotStarted`).
+        EventHasNotStarted => "current time is before start time",
+        /// The current time is after the event's end (`pillar.ErrEventEnded`).
+        EventEnded => "current time is after the event's finish time",
 
-    /// The account pool has no store before an underpriced update block that is being
-    /// replaced (`pillar.ErrUpdatePredecessorMissing`).
-    #[error("account pool has no store before the update block to replace")]
-    UpdatePredecessorMissing,
-    /// The chain cache has no store at the update template's acknowledged momentum
-    /// (`pillar.ErrUpdateCacheStoreMissing`).
-    #[error("chain cache has no store at the update block's acknowledged momentum")]
-    UpdateCacheStoreMissing,
+        /// The account pool has no store before an underpriced update block that is being
+        /// replaced (`pillar.ErrUpdatePredecessorMissing`).
+        UpdatePredecessorMissing => "account pool has no store before the update block to replace",
+        /// The chain cache has no store at the update template's acknowledged momentum
+        /// (`pillar.ErrUpdateCacheStoreMissing`).
+        UpdateCacheStoreMissing => "chain cache has no store at the update block's acknowledged momentum",
 
-    /// An embedded contract's sequencer queue is empty, so no auto-generated receive block is
-    /// produced for it (`pillar.ErrNothingToGenerate`).
-    #[error("nothing to generate. sequencer-queue is empty")]
-    NothingToGenerate,
-    /// Reading a sequenced send block failed (`errors.Wrapf(err, "failed to read send block
-    /// %s for sequencer entry")`).
-    #[error("failed to read send block {hash} for sequencer entry: {source}")]
-    ReadSendBlock {
-        hash: Hash,
+        /// An embedded contract's sequencer queue is empty, so no auto-generated receive block
+        /// is produced for it (`pillar.ErrNothingToGenerate`).
+        NothingToGenerate => "nothing to generate. sequencer-queue is empty",
+        /// Reading a sequenced send block failed (`errors.Wrapf(err, "failed to read send
+        /// block %s for sequencer entry")`).
+        ReadSendBlock { hash: Hash, source: Box<ChainError> } =>
+            "failed to read send block {hash} for sequencer entry: {source}",
+        /// The sequencer references a send block that the momentum store does not hold.
+        SequencedBlockMissing => "can't get block but it exists in sequencer",
+        /// The supervisor failed to generate an auto-receive block
+        /// (`fmt.Errorf("failed to generate block. Reason: %w", err)`).
         #[source]
-        source: Box<ChainError>,
-    },
-    /// The sequencer references a send block that the momentum store does not hold.
-    #[error("can't get block but it exists in sequencer")]
-    SequencedBlockMissing,
-    /// The supervisor failed to generate an auto-receive block
-    /// (`fmt.Errorf("failed to generate block. Reason: %w", err)`).
-    #[error("failed to generate block. Reason: {0}")]
-    GenerateBlock(#[source] Box<VmExecError>),
+        GenerateBlock(err: Box<VmExecError>) => "failed to generate block. Reason: {err}",
 
-    /// A chain store error.
-    #[error(transparent)]
-    Chain(#[from] Box<ChainError>),
-    /// A VM, verifier, or supervisor error.
-    #[error(transparent)]
-    Vm(#[from] Box<VmExecError>),
-    /// Any other error.
-    #[error("{0}")]
-    Other(String),
+        /// A chain store error.
+        #[from]
+        Chain(err: Box<ChainError>) => "{err}",
+        /// A VM, verifier, or supervisor error.
+        #[from]
+        Vm(err: Box<VmExecError>) => "{err}",
+        /// Packing the embedded `Update` calldata failed.
+        #[from]
+        Abi(err: AbiError) => "{err}",
+        /// The producer runtime could not be started (no Tokio runtime is available).
+        Runtime(msg: String) => "{msg}",
+        /// Any other error.
+        Other(msg: String) => "{msg}",
+    }
 }
 
 impl From<ChainError> for PillarError {
@@ -81,21 +76,49 @@ impl From<VmExecError> for PillarError {
     }
 }
 
+impl From<ExecError> for PillarError {
+    fn from(err: ExecError) -> Self {
+        PillarError::Vm(Box::new(VmExecError::Exec(err)))
+    }
+}
+
 impl From<VmError> for PillarError {
     fn from(err: VmError) -> Self {
-        PillarError::Vm(Box::new(VmExecError::Vm(err)))
+        PillarError::Vm(Box::new(VmExecError::Exec(ExecError::Revert(err))))
     }
 }
 
 impl PillarError {
-    /// Returns the embedded-contract [`VmError`] carried by this error, if any.
+    /// Returns the embedded-contract [`VmError`] carried by this error, if any: the sentinel of
+    /// an [`ExecError::Revert`] (deterministic contract rejection). [`ExecError::VmRunPanic`],
+    /// [`ExecError::FatalStore`] and non-execution errors carry none.
     pub fn vm_error(&self) -> Option<&VmError> {
         match self {
             PillarError::Vm(err) => match err.as_ref() {
-                VmExecError::Vm(vm_err) => Some(vm_err),
+                VmExecError::Exec(ExecError::Revert(vm_err)) => Some(vm_err),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Returns the underlying 3-way [`ExecError`] (`Revert` / `RevertMsg` / `VmRunPanic` /
+    /// `FatalStore`) carried by this error, if any.
+    pub fn exec_error(&self) -> Option<&ExecError> {
+        match self {
+            PillarError::Vm(err) | PillarError::GenerateBlock(err) => err.as_exec_error(),
+            _ => None,
+        }
+    }
+
+    /// Reports whether this error is a fatal local storage failure (`ExecError::FatalStore`, or
+    /// a chain store `Io`/`Corrupt` error).
+    pub fn is_fatal_store(&self) -> bool {
+        match self {
+            PillarError::Vm(err) | PillarError::GenerateBlock(err) => err.is_fatal_store(),
+            PillarError::Chain(err) => err.is_fatal_io_or_corrupt(),
+            PillarError::ReadSendBlock { source, .. } => source.is_fatal_io_or_corrupt(),
+            _ => false,
         }
     }
 }

@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use zenon_common::errors::deal_with_err;
 use zenon_common::params::ProtocolParams;
 use zenon_nom::{Momentum, MomentumContent, MomentumTransaction};
 use zenon_vm::new_supervisor_with_params;
@@ -32,8 +31,7 @@ pub(crate) fn new_genesis_momentum(
     };
     m.ensure_cache();
 
-    deal_with_err(
-        supervisor
-            .generate_genesis_momentum_with_patches(&mut m, |addr, id| pool.get_patch(addr, id)),
-    )
+    supervisor
+        .generate_genesis_momentum_with_patches(&mut m, |addr, id| pool.get_patch(addr, id))
+        .expect("genesis momentum synthesis must succeed")
 }

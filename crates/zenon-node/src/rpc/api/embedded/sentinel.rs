@@ -7,7 +7,7 @@ use zenon_abi::definition::{
     get_all_sentinel_info, get_sentinel_info_by_owner, RewardDeposit,
     SentinelInfo as DefSentinelInfo,
 };
-use zenon_chain::store::Account;
+
 use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, SENTINEL_CONTRACT};
@@ -18,7 +18,7 @@ use crate::rpc::api::embedded::shared::{
     get_deposited_qsr, get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
 };
 use crate::rpc::api::errors::err_page_size_param_too_big;
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{get_frontier_context, get_range, ChainFrontier, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -43,7 +43,7 @@ pub struct SentinelInfoList {
 /// Implements the `"embedded.sentinel"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct SentinelApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
 }
 
@@ -70,6 +70,7 @@ impl SentinelApi {
     pub fn get_by_owner(&self, owner: Address) -> Result<Option<SentinelInfo>, RpcCallError> {
         let (m, ctx) = get_frontier_context(&self.chain, &self.params, SENTINEL_CONTRACT)?;
         Ok(get_sentinel_info_by_owner(&*ctx.storage(), owner)
+            .map_err(RpcCallError::from_display)?
             .map(|s| self.to_sentinel_info(&m, &s)))
     }
 
@@ -82,7 +83,8 @@ impl SentinelApi {
             return Err(err_page_size_param_too_big().into());
         }
         let (m, ctx) = get_frontier_context(&self.chain, &self.params, SENTINEL_CONTRACT)?;
-        let raw_list = get_all_sentinel_info(&*ctx.storage());
+        let raw_list =
+            get_all_sentinel_info(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         let list: Vec<SentinelInfo> = raw_list
             .iter()
             .filter(|raw| raw.revoke_timestamp == 0)
@@ -97,12 +99,20 @@ impl SentinelApi {
     }
 
     pub fn get_deposited_qsr(&self, address: Address) -> Result<String, RpcCallError> {
-        let amt = get_deposited_qsr(&self.chain, &self.params, SENTINEL_CONTRACT, address)?;
+        let amt = get_deposited_qsr(
+            &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
+            SENTINEL_CONTRACT,
+            address,
+        )?;
         Ok(amt.to_string())
     }
 
     pub fn get_uncollected_reward(&self, address: Address) -> Result<RewardDeposit, RpcCallError> {
-        get_uncollected_reward(&self.chain, &self.params, SENTINEL_CONTRACT, address)
+        get_uncollected_reward(
+            &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
+            SENTINEL_CONTRACT,
+            address,
+        )
     }
 
     pub fn get_frontier_reward_by_page(
@@ -115,8 +125,7 @@ impl SentinelApi {
             return Err(err_page_size_param_too_big().into());
         }
         get_frontier_reward_by_page(
-            &self.chain,
-            &self.params,
+            &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             SENTINEL_CONTRACT,
             address,
             page_index,
@@ -128,14 +137,14 @@ impl SentinelApi {
 impl RpcService for SentinelApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getByOwner", move |_ctx, args| {
+        builder.method_inline("getByOwner", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let owner: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_by_owner(owner)?)?)
         });
 
         let api = self.clone();
-        builder.method("getAllActive", move |_ctx, args| {
+        builder.method_inline("getAllActive", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -145,21 +154,21 @@ impl RpcService for SentinelApi {
         });
 
         let api = self.clone();
-        builder.method("getDepositedQsr", move |_ctx, args| {
+        builder.method_inline("getDepositedQsr", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_deposited_qsr(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getUncollectedReward", move |_ctx, args| {
+        builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getFrontierRewardByPage", move |_ctx, args| {
+        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;

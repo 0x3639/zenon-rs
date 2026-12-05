@@ -5,16 +5,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use alloy_rlp::Encodable;
-use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HASH_SIZE};
 use zenon_nom::{
     decode_detailed_momentums, encode_detailed_momentum, AccountBlock, DetailedMomentum, Momentum,
 };
-use zenon_p2p::{msg_pipe, send, MsgReadWriter, MsgReader};
+use zenon_p2p::{msg_pipe, send_raw, BoxFuture, MsgReadWriter, MsgReader};
 
 use crate::clock::SteppedClock;
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
@@ -24,9 +23,9 @@ use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
-    ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG,
-    GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, MAX_BLOCKS_REQUEST,
-    SOFT_RESPONSE_LIMIT,
+    decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData,
+    BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG,
+    GET_BLOCK_HASHES_MSG, MAX_BLOCKS_REQUEST, SOFT_RESPONSE_LIMIT,
 };
 use crate::request_budget::{
     sleep_unless_closed, RequestBudget, WaitFn, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE,
@@ -60,7 +59,7 @@ impl BudgetTestChain {
             head,
             lookups: AtomicUsize::new(0),
             hash_walks: AtomicUsize::new(0),
-            events: Mutex::new(Vec::new()),
+            events: Mutex::with_rank(Vec::new(), lock_rank::L7),
         })
     }
 
@@ -176,13 +175,16 @@ impl BudgetHarness {
     ) -> Self {
         let (app, net) = msg_pipe();
         let clock = SteppedClock::new();
-        let rec = Arc::new(Mutex::new(WaitRecorder {
-            waits: Vec::new(),
-            lookups_at_wait: Vec::new(),
-            events_at_wait: Vec::new(),
-            wait_err: None,
-            fail_wait_at: None,
-        }));
+        let rec = Arc::new(Mutex::with_rank(
+            WaitRecorder {
+                waits: Vec::new(),
+                lookups_at_wait: Vec::new(),
+                events_at_wait: Vec::new(),
+                wait_err: None,
+                fail_wait_at: None,
+            },
+            lock_rank::L6,
+        ));
 
         let rec_w = Arc::clone(&rec);
         let chain_w = Arc::clone(&chain);
@@ -232,7 +234,7 @@ impl BudgetHarness {
         let app_r = Arc::clone(&app);
         let reader_task = tokio::spawn(async move {
             while let Ok(mut msg) = app_r.read_msg().await {
-                let buf = msg.payload.read_all().to_vec();
+                let buf = msg.payload.read_all();
                 let _ = rep_tx.send(RequestReply {
                     code: msg.code,
                     payload: buf,
@@ -252,13 +254,14 @@ impl BudgetHarness {
         }
     }
 
-    async fn serve_request<T: Encodable + Send + 'static>(
+    async fn serve_request<T: TestPayload + Send + 'static>(
         &mut self,
         code: u64,
         payload: T,
     ) -> Result<RequestReply, Error> {
         let app_s = Arc::clone(&self.app);
-        let send_task = tokio::spawn(async move { send(&*app_s, code, &payload).await });
+        let raw = payload.into_rlp_bytes();
+        let send_task = tokio::spawn(async move { send_raw(&*app_s, code, raw).await });
         let res = self.pm.handle_msg(&self.peer).await;
         send_task.await.unwrap().expect("send request");
         res?;
@@ -294,6 +297,28 @@ impl BudgetHarness {
     }
 }
 
+trait TestPayload {
+    fn into_rlp_bytes(self) -> Vec<u8>;
+}
+
+impl TestPayload for Vec<Hash> {
+    fn into_rlp_bytes(self) -> Vec<u8> {
+        encode_hash_list(&self)
+    }
+}
+
+impl TestPayload for GetBlockHashesData {
+    fn into_rlp_bytes(self) -> Vec<u8> {
+        self.rlp_encode_to_vec()
+    }
+}
+
+impl TestPayload for GetBlockHashesFromNumberData {
+    fn into_rlp_bytes(self) -> Vec<u8> {
+        self.rlp_encode_to_vec()
+    }
+}
+
 fn decode_blocks_reply(r: &RequestReply) -> Vec<DetailedMomentum> {
     assert_eq!(r.code, BLOCKS_MSG);
     decode_detailed_momentums(&r.payload).expect("decode blocks reply")
@@ -301,8 +326,7 @@ fn decode_blocks_reply(r: &RequestReply) -> Vec<DetailedMomentum> {
 
 fn decode_hashes_reply(r: &RequestReply) -> Vec<Hash> {
     assert_eq!(r.code, BLOCK_HASHES_MSG);
-    let mut slice = r.payload.as_slice();
-    alloy_rlp::Decodable::decode(&mut slice).expect("decode hashes reply")
+    decode_hash_list(&r.payload).expect("decode hashes reply")
 }
 
 fn is_budget_error(err: &Error) -> bool {
@@ -1255,17 +1279,12 @@ fn request_budget_defaults_cover_honest_requesters() {
 async fn peer_default_budgets_are_independent_and_end_with_connection() {
     struct TokenRw(CancellationToken);
     impl MsgReader for TokenRw {
-        fn read_msg(
-            &self,
-        ) -> futures::future::BoxFuture<'_, Result<zenon_p2p::Msg, zenon_p2p::P2pError>> {
+        fn read_msg(&self) -> BoxFuture<'_, Result<zenon_p2p::Msg, zenon_p2p::P2pError>> {
             Box::pin(async { Err(zenon_p2p::P2pError::other("unused")) })
         }
     }
     impl zenon_p2p::MsgWriter for TokenRw {
-        fn write_msg(
-            &self,
-            _m: zenon_p2p::Msg,
-        ) -> futures::future::BoxFuture<'_, Result<(), zenon_p2p::P2pError>> {
+        fn write_msg(&self, _m: zenon_p2p::Msg) -> BoxFuture<'_, Result<(), zenon_p2p::P2pError>> {
             Box::pin(async { Ok(()) })
         }
     }

@@ -8,12 +8,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
+use zenon_common::sync::Mutex;
+use zenon_common::{zdebug, zinfo};
 
+use crate::message::BoxFuture;
 use crate::peer_error::P2pError;
 
 pub const MAP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -94,18 +96,20 @@ pub async fn map(
         .add_mapping(protocol, intport, extport, name, MAP_TIMEOUT)
         .await
     {
-        tracing::debug!(
-            protocol,
+        zdebug!(
+            target: targets::P2P,
+            protocol = protocol,
             port = intport,
             error = %err,
             "network port could not be mapped"
         );
     } else {
-        tracing::info!(
-            protocol,
-            extport,
-            intport,
-            name,
+        zinfo!(
+            target: targets::P2P,
+            protocol = protocol,
+            extport = extport,
+            intport = intport,
+            name = name,
             nat = %m,
             "mapped network port"
         );
@@ -115,11 +119,12 @@ pub async fn map(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(MAP_UPDATE_INTERVAL) => {
-                tracing::debug!(
-                    protocol,
-                    extport,
-                    intport,
-                    name,
+                zdebug!(
+                    target: targets::P2P,
+                    protocol = protocol,
+                    extport = extport,
+                    intport = intport,
+                    name = name,
                     nat = %m,
                     "refresh port mapping"
                 );
@@ -127,8 +132,9 @@ pub async fn map(
                     .add_mapping(protocol, intport, extport, name, MAP_TIMEOUT)
                     .await
                 {
-                    tracing::debug!(
-                        protocol,
+                    zdebug!(
+                        target: targets::P2P,
+                        protocol = protocol,
                         port = intport,
                         error = %err,
                         "network port could not be mapped"
@@ -138,11 +144,12 @@ pub async fn map(
         }
     }
 
-    tracing::debug!(
-        protocol,
-        extport,
-        intport,
-        name,
+    zdebug!(
+        target: targets::P2P,
+        protocol = protocol,
+        extport = extport,
+        intport = intport,
+        name = name,
         nat = %m,
         "deleting port mapping"
     );

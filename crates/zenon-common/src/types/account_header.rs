@@ -5,10 +5,10 @@
 
 use std::fmt;
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use prost::Message;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::rlp::{self, RlpError};
 
 use super::address::{Address, ADDRESS_SIZE};
 use super::hash::Hash;
@@ -163,46 +163,29 @@ impl AccountHeader {
 
 /// Explicit nested-list RLP encoding matching Go's embedded `HashHeight` reflection layout:
 /// `[Address[20], [Hash[32], Height]]`.
-impl Encodable for AccountHeader {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.address.length() + self.hash_height.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.address.encode(out);
-        self.hash_height.encode(out);
+impl AccountHeader {
+    /// Encodes `[Address[20], [Hash[32], Height]]` as a canonical nested 2-element RLP list.
+    pub fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let payload_len = self.address.rlp_encoded_len() + self.hash_height.rlp_encoded_len();
+        rlp::encode_list_header(payload_len, out);
+        self.address.rlp_encode(out);
+        self.hash_height.rlp_encode(out);
     }
 
-    fn length(&self) -> usize {
-        let payload_len = self.address.length() + self.hash_height.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+    /// Returns the exact RLP-encoded byte length.
+    #[must_use]
+    pub const fn rlp_encoded_len(&self) -> usize {
+        let payload_len = self.address.rlp_encoded_len() + self.hash_height.rlp_encoded_len();
+        rlp::list_header_len(payload_len) + payload_len
     }
-}
 
-impl Decodable for AccountHeader {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        let mut payload = buf
-            .get(..header.payload_length)
-            .ok_or(alloy_rlp::Error::InputTooShort)?;
-        *buf = &buf[header.payload_length..];
-        let address = Address::decode(&mut payload)?;
-        let hash_height = HashHeight::decode(&mut payload)?;
+    /// Decodes `[Address[20], [Hash[32], Height]]` from a canonical nested RLP list.
+    pub fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let address = Address::rlp_decode(&mut payload)?;
+        let hash_height = HashHeight::rlp_decode(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::ListLengthMismatch {
-                expected: header.payload_length - payload.len(),
-                got: header.payload_length,
-            });
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self {
             address,
@@ -271,25 +254,30 @@ mod tests {
             crate::types::address::PLASMA_CONTRACT,
             HashHeight::new(Hash::new(b"block"), 7),
         );
-        let encoded = alloy_rlp::encode(ah);
+        let mut encoded = Vec::new();
+        ah.rlp_encode(&mut encoded);
+        assert_eq!(encoded.len(), ah.rlp_encoded_len());
+        rlp::validate_rlp_frame(&encoded).unwrap();
 
         // Manually verify outer list has 2 elements: Address[20], then nested list [Hash[32], 7]
         let mut slice = encoded.as_slice();
-        let outer = Header::decode(&mut slice).unwrap();
+        let outer = rlp::decode_header(&mut slice).unwrap();
         assert!(outer.list);
-        assert_eq!(outer.payload_length, slice.len());
-        let addr = Address::decode(&mut slice).unwrap();
+        assert_eq!(outer.payload_len, slice.len());
+        let addr = Address::rlp_decode(&mut slice).unwrap();
         assert_eq!(addr, ah.address);
-        let inner = Header::decode(&mut slice).unwrap();
+        let inner = rlp::decode_header(&mut slice).unwrap();
         assert!(inner.list);
-        assert_eq!(inner.payload_length, slice.len());
-        let hash = Hash::decode(&mut slice).unwrap();
-        let height = <u64 as Decodable>::decode(&mut slice).unwrap();
+        assert_eq!(inner.payload_len, slice.len());
+        let hash = Hash::rlp_decode(&mut slice).unwrap();
+        let height = rlp::decode_u64(&mut slice).unwrap();
         assert_eq!(hash, ah.hash_height.hash);
         assert_eq!(height, 7);
         assert!(slice.is_empty());
 
-        let decoded: AccountHeader = alloy_rlp::decode_exact(&encoded).unwrap();
+        let mut full = encoded.as_slice();
+        let decoded = AccountHeader::rlp_decode(&mut full).unwrap();
+        assert!(full.is_empty());
         assert_eq!(decoded, ah);
     }
 

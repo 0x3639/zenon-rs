@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zenon_abi::definition::{get_all_sporks, Spork};
-use zenon_chain::store::Account;
+
 use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::SPORK_CONTRACT;
@@ -23,7 +23,7 @@ pub struct SporkList {
 /// Implements the `"embedded.spork"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct SporkApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
 }
 
@@ -40,7 +40,7 @@ impl SporkApi {
             return Err(err_page_size_param_too_big().into());
         }
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, SPORK_CONTRACT)?;
-        let sporks = get_all_sporks(&*ctx.storage());
+        let sporks = get_all_sporks(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         let list_len = sporks.len() as u32;
         let (start, end) = get_range(page_index, page_size, list_len);
         Ok(SporkList {
@@ -53,7 +53,7 @@ impl SporkApi {
 impl RpcService for SporkApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getAll", move |_ctx, args| {
+        builder.method_inline("getAll", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;

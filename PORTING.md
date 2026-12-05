@@ -8,108 +8,119 @@ This document is the single source of truth for translating `go-zenon/dev` into 
 3. **Strict anti-stub policy** — **ZERO `todo!()`**, **ZERO `unimplemented!()`**, **ZERO `#[ignore]` / skipped tests**, **ZERO placeholder stubs**, and **ZERO unjustified workarounds**.
    > *"If you need a paragraph-long comment to justify why the workaround is OK, the code is wrong — fix the code."*
 
+> **v2 Architecture Note (`refactor/v2-architecture`, Phases 0–8 complete):** Every wire, Protobuf, RLP, JSON, storage-key, `Patch::dump()`/`ChangesHash`, ABI, crypto, numeric (`Div` vs `Quo`), spork, height-gate, and PR (#339/#344/#346/#347) parity rule in Sections 2–6 below remains **100% authoritative and non-negotiable**. This document describes the finished v2 tree: the 16-crate DAG (15 production crates + dev-only `zenon-testkit`), `crates/zenon-store` (`redb` 5 + `HeightLog` + `WriteOnceStore` + `AtomicSnapFile` + `FlatOverlay` + `HotStateCache`) in place of `fjall`, fixed-width `Uint<N>`/`Int<N>`/`WireInt` in place of `num_bigint`, the hand-rolled P2P-A libp2p-protocol stack in place of `rust-libp2p`, the pure-Tokio HTTP/1.1 + WebSocket RPC transport, and 15 direct external dependencies. See [Section 8](#8-v2-architecture-summary-refactorv2-architecture) and [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md).
+
 ---
 
-## 1. Acyclic Cargo Workspace Crate DAG (14 Crates)
+## 1. Acyclic Cargo Workspace Crate DAG (16 Crates: 15 Production + Dev-Only `zenon-testkit`)
 
-Every one of the 56 Go package directories in `go-zenon/dev` maps deterministically into 14 workspace crates under `crates/`. The dependency graph is **strictly acyclic** (verified mechanically against every Go internal import edge and `cargo metadata --no-deps`).
+The 56 Go package directories in `go-zenon/dev` map deterministically onto the 15 production crates under `crates/` (the two Go test-only packages `vm/embedded/tests` and `test/e2e` have no dedicated Rust target; see the table below); a 16th crate, `zenon-testkit` (layer `L-1`, zero external and zero internal dependencies), is a dev-only property-testing harness that any crate may list under `[dev-dependencies]` only. The dependency graph is **strictly acyclic**: `python3 scripts/check_dag.py` reads `cargo metadata --no-deps` and enforces `rank(dep) < rank(crate)` for every internal `normal`, `dev`, AND `build` edge using the `LAYER_RANKS` table below, plus the `zenon-testkit` isolation rules.
 
-### Two Deliberate Structural Adjustments Required by Go's Import Graph
+### Structural Adjustments Required by Go's Import Graph
 
-1. **`zenon-abi` split out of `zenon-vm`**: In Go, `dp`, `chain/store`, `chain/momentum`, `chain/cache`, `chain`, `consensus`, `verifier`, and `protocol` all import `vm/constants` and/or `vm/embedded/definition`, while `vm`, `vm/vm_context`, `vm/embedded`, and `vm/embedded/implementation` import `chain` and `consensus`. Placing `vm/constants`, `vm/abi`, and `vm/embedded/definition` in Layer-1 crate `zenon-abi` eliminates the crate-level cycle and mirrors Go's acyclic package graph.
-2. **`RpcError` trait in `zenon-common`**: In Go, `common/errors.go` imports `rpc/server` solely to embed `server.Error` (`ErrorCode() int`). Defining `pub trait RpcError: std::error::Error { fn error_code(&self) -> i32; }` in `zenon-common::errors` removes the upward edge from `common` to `rpc/server`.
+1. **`zenon-abi` split out of `zenon-vm`**: In Go, `dp`, `chain/store`, `chain/momentum`, `chain/cache`, `chain`, `consensus`, `verifier`, and `protocol` all import `vm/constants` and/or `vm/embedded/definition`, while `vm`, `vm/vm_context`, `vm/embedded`, and `vm/embedded/implementation` import `chain` and `consensus`. Placing `vm/constants`, `vm/abi`, and `vm/embedded/definition` in the `L1` crate `zenon-abi` eliminates the crate-level cycle and mirrors Go's acyclic package graph.
+2. **`RpcError` trait in `zenon-common`**: In Go, `common/errors.go` imports `rpc/server` solely to embed `server.Error` (`ErrorCode() int`). Defining the `RpcError` trait (`error_code() -> i32`) in `zenon_common::errors` removes the upward edge from `common` to `rpc/server`.
+3. **Storage in `zenon-store` (`L1`)**: Go `common/db` (`ldbManager`, `memdb`, `merged`, `enableDelete`, `patch`) and `chain/cache/storage` (`cacheManager`) are replaced by `crates/zenon-store`, which depends only on `zenon-common`. Backend-agnostic `KvRead`/`KvWrite` traits live in `zenon_common::storage` so the `L1` siblings `zenon-abi` and `zenon-store` share them without an `L1 -> L1` edge.
+4. **Codecs and stateless crypto in `L0`**: the canonical iterative RLP codec lives in `zenon_common::rlp` (removing a `zenon-p2p -> zenon-abi` edge), the Protobuf wire codec in `zenon_common::protowire`, and stateless Ed25519 verify / CSPRNG in `zenon_common::crypto` (removing `zenon-pow`/`zenon-vm`/`zenon-genesis -> zenon-wallet` edges).
 
 ### Integration Test Placement Rule (Avoiding Cargo Dev-Dependency Cycles)
 
-In Go, `verifier/account_block_context_test.go` (Layer 5 `zenon-vm`) and 11 `protocol/*_test.go` files (Layer 6 `zenon-protocol`) import `zenon/mock` and `rpc/api` (Layer 8 `zenon-node`).
-- **NEVER** add `zenon-node` to `[dev-dependencies]` of `zenon-vm` or `zenon-protocol` (Cargo would resolve a dev-dependency cycle by compiling duplicate incompatible copies of those crates).
-- **Placement rule**: All cross-layer tests requiring `zenon/mock` or `rpc/api` (including `verifier` context tests, `protocol` mock-node tests, `chain/tests`, `vm/embedded/tests`, `test/bend`, and `test/e2e`) live as integration test targets under `crates/zenon-node/tests/`.
-- `protocol/chain_bridge_preflight_test.go` only needs `chain/genesis/mock` (`zenon-genesis`, sibling Layer 6 — strictly acyclic), so `zenon-genesis` is declared in `crates/zenon-protocol/Cargo.toml` `[dev-dependencies]`.
+In Go, `verifier/account_block_context_test.go` (`zenon-vm`) and 11 `protocol/*_test.go` files (`zenon-protocol`) import `zenon/mock` and `rpc/api` (`zenon-node`).
+- **NEVER** add `zenon-node` to `[dev-dependencies]` of `zenon-vm` or `zenon-protocol` (`check_dag.py` rejects it: `rank(zenon-node) = 9` is above both).
+- **Placement rule**: cross-layer tests requiring `zenon/mock` or `rpc/api` live as integration test targets under `crates/zenon-node/tests/`: `verifier_context_test.rs`, `protocol_mock_tests.rs`, `chain_tests.rs` (Go `chain/tests`), `bend_laws.rs` (Go `test/bend`), and `bend_selector_rpc.rs`. Layer-local Bend trace runners that need no mock node live in their own crate's `tests/` (e.g. `crates/zenon-vm/tests/bend_ledger.rs`).
+- `protocol/chain_bridge_preflight_test.go` only needs `chain/genesis/mock` (`zenon-genesis`, rank `6.5 < 7`), so `zenon-genesis` is declared in `crates/zenon-protocol/Cargo.toml` `[dev-dependencies]`. Likewise `zenon-genesis` dev-depends on `zenon-consensus` (`5 < 6.5`) and `zenon-node` dev-enables `zenon-chain`'s dev-only `test-hooks` feature.
 
-### Topological Layering
+### Topological Layering (`scripts/check_dag.py` `LAYER_RANKS`)
 
 ```text
-Layer 0:  zenon-common
-Layer 1:  zenon-abi       zenon-nom       zenon-wallet    zenon-p2p
-Layer 2:  zenon-pow       (depends on: common, wallet, nom, abi)
-Layer 3:  zenon-chain     (depends on: common, nom, abi, pow)
-Layer 4:  zenon-consensus (depends on: common, nom, abi, chain)
-Layer 5:  zenon-vm        (depends on: common, wallet, nom, abi, pow, chain, consensus)
-Layer 6:  zenon-genesis   (depends on: common, wallet, nom, abi, chain, vm)
-          zenon-protocol  (depends on: common, nom, abi, chain, consensus, vm, p2p; dev: genesis)
-Layer 7:  zenon-pillar    (depends on: common, wallet, nom, abi, pow, chain, consensus, vm, protocol)
-Layer 8:  zenon-node      (depends on: all crates in Layers 0..7)
-Layer 9:  zenon-app       (depends on: common, wallet, genesis, p2p, node; rlib + cdylib + 3 bins)
+L-1:   zenon-testkit   (no dependencies at all; [dev-dependencies] only, never a normal/build dep)
+L0:    zenon-common
+L1:    zenon-abi       (common)
+       zenon-store     (common)
+L2:    zenon-nom       (common, store)
+       zenon-wallet    (common)
+       zenon-p2p       (common, store)
+L3:    zenon-pow       (common, nom, abi)
+L4:    zenon-chain     (common, nom, abi, pow, store)
+L5:    zenon-consensus (common, nom, abi, chain, store)
+L6:    zenon-vm        (common, nom, abi, pow, chain, consensus, store)
+L6.5:  zenon-genesis   (common, nom, abi, chain, vm, store; dev: consensus)
+L7:    zenon-protocol  (common, nom, abi, pow, chain, consensus, vm, p2p, store; dev: genesis)
+L8:    zenon-pillar    (common, wallet, nom, abi, pow, chain, consensus, vm, protocol, store)
+L9:    zenon-node      (common, wallet, nom, abi, pow, chain, consensus, vm, genesis, p2p, protocol, pillar, store)
+L9.5:  zenon-app       (common, wallet, genesis, p2p, node; rlib + cdylib + 3 bins)
 ```
 
-### Complete Go Package -> Rust Crate & Module Mapping (56 / 56 Packages)
+Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `zenon-testkit` under `[dev-dependencies]`.
+
+### Complete Go Package -> Rust Crate & Module Mapping (All 56 Go Packages)
 
 | Layer | Rust Crate | Go Package | Rust Module / Target Path | Internal Crate Dependencies |
 |---:|---|---|---|---|
-| 0 | `zenon-common` | `common` | `zenon_common` (`bytes`, `errors`, `logs`, `math`, `task`, `ticker`, `time`) | *(none)* |
+| 0 | `zenon-common` | `common` | `zenon_common` (`bytes`, `errors`, `logs`, `math`, `task`, `ticker`, `time`, plus v2 `protowire`, `rlp`, `go_json`, `encoding`, `storage`, `sync`, `cancel`, `atomic_view`, `fs_lock`, `lru`, `params`) | *(none)* |
 | 0 | `zenon-common` | `common/crypto` | `zenon_common::crypto` | |
 | 0 | `zenon-common` | `common/types` | `zenon_common::types` | |
-| 0 | `zenon-common` | `common/db` | `zenon_common::db` | |
 | 0 | `zenon-common` | `metadata` | `zenon_common::metadata` | |
+| 1 | `zenon-store` | `common/db` | `zenon_store` (`patch`, `overlay`, `engine`, `height_log`, `write_once`, `hot_cache`, `historical`, `batch_committer`, `snap_file`) + `zenon_common::storage` | `zenon-common` |
 | 1 | `zenon-abi` | `vm/constants` | `zenon_abi::constants` | `zenon-common` |
 | 1 | `zenon-abi` | `vm/abi` | `zenon_abi::abi` | |
 | 1 | `zenon-abi` | `vm/embedded/definition` | `zenon_abi::definition` | |
-| 1 | `zenon-nom` | `chain/nom` | `zenon_nom` (`account_block`, `momentum`, `content`, `proto`, `rlp`) | `zenon-common` |
-| 1 | `zenon-wallet` | `wallet` | `zenon_wallet` (`crypto`, `derivation`, `keyfile`, `keypair`, `keystore`, `manager`, `password`) | `zenon-common` |
-| 1 | `zenon-p2p` | `p2p/legacy/nat` | `zenon_p2p::legacy::nat` | `zenon-common` |
-| 1 | `zenon-p2p` | `p2p/discover` | `zenon_p2p::discover` | |
-| 1 | `zenon-p2p` | `p2p` | `zenon_p2p` (`config`, `message`, `peer`, `protocol`) | |
-| 1 | `zenon-p2p` | `p2p/legacy` | `zenon_p2p::legacy` | |
-| 1 | `zenon-p2p` | `p2p/libp2p` | `zenon_p2p::libp2p` | |
-| 1 | `zenon-p2p` | `p2p/switcher` | `zenon_p2p::switcher` | |
-| 2 | `zenon-pow` | `pow` | `zenon_pow::pow` | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi` |
-| 2 | `zenon-pow` | `dp` | `zenon_pow::dp` | |
-| 3 | `zenon-chain` | `chain/store` | `zenon_chain::store` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-pow` |
-| 3 | `zenon-chain` | `chain/account` | `zenon_chain::account` | |
-| 3 | `zenon-chain` | `chain/account/mailbox` | `zenon_chain::account::mailbox` | |
-| 3 | `zenon-chain` | `chain/momentum` | `zenon_chain::momentum` | |
-| 3 | `zenon-chain` | `chain/cache/storage` | `zenon_chain::cache::storage` | |
-| 3 | `zenon-chain` | `chain/cache` | `zenon_chain::cache` | |
-| 3 | `zenon-chain` | `chain` | `zenon_chain` (`chain`, `account_pool`, `momentum_pool`, `momentum_events`, `acknowledgement_recency`, `chain_cache`) | |
-| 4 | `zenon-consensus` | `consensus/api` | `zenon_consensus::api` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-chain` |
-| 4 | `zenon-consensus` | `consensus/storage` | `zenon_consensus::storage` | |
-| 4 | `zenon-consensus` | `consensus` | `zenon_consensus` (`consensus`, `context`, `election`, `election_algorithm`, `events`, `points`, `chain_ticker`) | |
-| 5 | `zenon-vm` | `verifier` | `zenon_vm::verifier` | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus` |
-| 5 | `zenon-vm` | `vm/vm_context` | `zenon_vm::vm_context` | |
-| 5 | `zenon-vm` | `vm/embedded/implementation` | `zenon_vm::embedded::implementation` | |
-| 5 | `zenon-vm` | `vm/embedded` | `zenon_vm::embedded` | |
-| 5 | `zenon-vm` | `vm` | `zenon_vm` (`vm`, `supervisor`) | |
-| 6 | `zenon-genesis` | `chain/genesis` | `zenon_genesis` (`config`, `genesis`, `embedded_genesis`) | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-chain`, `zenon-vm` |
-| 6 | `zenon-genesis` | `chain/genesis/mock` | `zenon_genesis::mock` | |
-| 6 | `zenon-protocol` | `protocol/downloader` | `zenon_protocol::downloader` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-p2p` (dev: `zenon-genesis`) |
-| 6 | `zenon-protocol` | `protocol/fetcher` | `zenon_protocol::fetcher` | |
-| 6 | `zenon-protocol` | `protocol` | `zenon_protocol` (`handler`, `peer`, `peer_broadcast`, `broadcaster`, `chain_bridge`, `quarantine`, `readiness`, `sidechain_rejection`, `sync`) | |
-| 7 | `zenon-pillar` | `pillar` | `zenon_pillar` (`manager`, `worker`, `content_selector`, `worker_updater`) | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-protocol` |
-| 8 | `zenon-node` | `rpc/server` | `zenon_node::rpc_server` | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-genesis`, `zenon-p2p`, `zenon-protocol`, `zenon-pillar` |
-| 8 | `zenon-node` | `rpc/api/subscribe` | `zenon_node::rpc::subscribe` | |
-| 8 | `zenon-node` | `zenon` | `zenon_node::zenon` | |
-| 8 | `zenon-node` | `rpc/api` | `zenon_node::rpc::api` | |
-| 8 | `zenon-node` | `rpc/api/embedded` | `zenon_node::rpc::embedded` | |
-| 8 | `zenon-node` | `rpc` | `zenon_node::rpc` | |
-| 8 | `zenon-node` | `node` | `zenon_node::node` (`node`, `config`, `rpcstack`) | |
-| 8 | `zenon-node` | `zenon/mock` | `zenon_node::mock` | |
-| 8 | `zenon-node` | `chain/tests` | `crates/zenon-node/tests/chain_tests.rs` | *(integration test target)* |
-| 8 | `zenon-node` | `vm/embedded/tests` | `crates/zenon-node/tests/embedded_tests.rs` | *(integration test target)* |
-| 8 | `zenon-node` | `test/bend` | `crates/zenon-node/tests/bend_laws.rs` | *(integration test target; `--features bend-faults`)* |
-| 8 | `zenon-node` | `test/e2e` | `crates/zenon-node/tests/e2e.rs` | *(integration test target)* |
-| 9 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
-| 9 | `zenon-app` | `cmd/znnd` | `crates/zenon-app/src/bin/znnd.rs` | *(binary)* |
-| 9 | `zenon-app` | `cmd/libznn` | `zenon_app::libznn` (`[lib] crate-type = ["rlib", "cdylib"]`) | *(C FFI shared library)* |
-| 9 | `zenon-app` | `cmd/devnet-keygen` | `crates/zenon-app/src/bin/devnet_keygen.rs` | *(binary)* |
-| 9 | `zenon-app` | `test/devnet/genesishash` | `crates/zenon-app/src/bin/genesishash.rs` | *(binary)* |
+| 2 | `zenon-nom` | `chain/nom` | `zenon_nom` (`account_block`, `momentum`, `content`, `proto`, `rlp`) | `zenon-common`, `zenon-store` |
+| 2 | `zenon-wallet` | `wallet` | `zenon_wallet` (`bip39`, `crypto`, `derivation`, `keyfile`, `keypair`, `keystore`, `manager`, `password`) | `zenon-common` |
+| 2 | `zenon-p2p` | `p2p/legacy/nat` | `zenon_p2p::legacy::nat` | `zenon-common`, `zenon-store` |
+| 2 | `zenon-p2p` | `p2p/discover` | `zenon_p2p::discover` | |
+| 2 | `zenon-p2p` | `p2p` | `zenon_p2p` (`config`, `message`, `peer`, `peer_error`, `protocol`, `server`) | |
+| 2 | `zenon-p2p` | `p2p/legacy` | `zenon_p2p::legacy` | |
+| 2 | `zenon-p2p` | `p2p/libp2p` | `zenon_p2p::modern::backend` (Zenon-level server, peer, `stream_rw`, `peerdb`, `bootstrap`, `identity`) running on the hand-rolled P2P-A transport `zenon_p2p::modern` (`ModernServer`, `multistream`, `noise`, `yamux`, `protocols`, `multiaddr`, `chacha20poly1305`) | |
+| 2 | `zenon-p2p` | `p2p/switcher` | `zenon_p2p::switcher` | |
+| 3 | `zenon-pow` | `pow` | `zenon_pow::pow` | `zenon-common`, `zenon-nom`, `zenon-abi` |
+| 3 | `zenon-pow` | `dp` | `zenon_pow::dp` | |
+| 4 | `zenon-chain` | `chain/store` | `zenon_chain::store` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-store` |
+| 4 | `zenon-chain` | `chain/account` | `zenon_chain::account` | |
+| 4 | `zenon-chain` | `chain/account/mailbox` | `zenon_chain::account::mailbox` | |
+| 4 | `zenon-chain` | `chain/momentum` | `zenon_chain::momentum` | |
+| 4 | `zenon-chain` | `chain/cache/storage` | coalesced into `zenon_store` `TableId::ChainCache` + `TableId::ChainCacheRb` (no separate cache database) | |
+| 4 | `zenon-chain` | `chain/cache` | `zenon_chain::cache` | |
+| 4 | `zenon-chain` | `chain` | `zenon_chain` (`chain`, `account_pool`, `momentum_pool`, `momentum_events`, `acknowledgement_recency`, `chain_cache`, `indexes`) | |
+| 5 | `zenon-consensus` | `consensus/api` | `zenon_consensus::api` (+ `api_impl`) | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-chain`, `zenon-store` |
+| 5 | `zenon-consensus` | `consensus/storage` | `zenon_consensus::storage` | |
+| 5 | `zenon-consensus` | `consensus` | `zenon_consensus` (`consensus`, `context`, `election`, `election_algorithm`, `events`, `points`, `chain_ticker`, `go_rand`, `seal_verifier`) | |
+| 6 | `zenon-vm` | `verifier` | `zenon_vm::verifier` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-store` |
+| 6 | `zenon-vm` | `vm/vm_context` | `zenon_vm::vm_context` | |
+| 6 | `zenon-vm` | `vm/embedded/implementation` | `zenon_vm::embedded::implementation` | |
+| 6 | `zenon-vm` | `vm/embedded` | `zenon_vm::embedded` | |
+| 6 | `zenon-vm` | `vm` | `zenon_vm` (`vm`, `supervisor`, `plasma`, `error`) | |
+| 6.5 | `zenon-genesis` | `chain/genesis` | `zenon_genesis` (`config`, `genesis`, `embedded_genesis`, `account_block`, `momentum`, `check`) | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-chain`, `zenon-vm`, `zenon-store` (dev: `zenon-consensus`) |
+| 6.5 | `zenon-genesis` | `chain/genesis/mock` | `zenon_genesis::mock` | |
+| 7 | `zenon-protocol` | `protocol/downloader` | `zenon_protocol::downloader` | `zenon-common`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-p2p`, `zenon-store` (dev: `zenon-genesis`) |
+| 7 | `zenon-protocol` | `protocol/fetcher` | `zenon_protocol::fetcher` | |
+| 7 | `zenon-protocol` | `protocol` | `zenon_protocol` (`handler`, `peer`, `peer_broadcast`, `broadcaster`, `chain_bridge`, `quarantine`, `readiness`, `sidechain_rejection`, `sync`, `pipeline`, `request_budget`) | |
+| 8 | `zenon-pillar` | `pillar` | `zenon_pillar` (`manager`, `content_selector`, crate-private `worker`, `worker_momentum`, `worker_contract_generator`, `worker_updater`) | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-protocol`, `zenon-store` |
+| 9 | `zenon-node` | `rpc/server` | `zenon_node::rpc::server` over the in-tree HTTP/1.1 + RFC 6455 WebSocket transport `zenon_node::rpc::transport` | `zenon-common`, `zenon-wallet`, `zenon-nom`, `zenon-abi`, `zenon-pow`, `zenon-chain`, `zenon-consensus`, `zenon-vm`, `zenon-genesis`, `zenon-p2p`, `zenon-protocol`, `zenon-pillar`, `zenon-store` |
+| 9 | `zenon-node` | `rpc/api/subscribe` | `zenon_node::rpc::api::subscribe` (re-exported as `zenon_node::rpc::subscribe`) | |
+| 9 | `zenon-node` | `zenon` | `zenon_node::zenon` | |
+| 9 | `zenon-node` | `rpc/api` | `zenon_node::rpc::api` | |
+| 9 | `zenon-node` | `rpc/api/embedded` | `zenon_node::rpc::api::embedded` (re-exported as `zenon_node::rpc::embedded`) | |
+| 9 | `zenon-node` | `rpc` | `zenon_node::rpc` | |
+| 9 | `zenon-node` | `node` | `zenon_node::node` (`node`, `config`, `rpcstack`) | |
+| 9 | `zenon-node` | `zenon/mock` | `zenon_node::zenon::mock` (re-exported as `zenon_node::mock`) | |
+| 9 | `zenon-node` | `chain/tests` | `crates/zenon-node/tests/chain_tests.rs` | *(integration test target)* |
+| 9 | `zenon-node` | `vm/embedded/tests` | *(Go test package; no dedicated Rust integration target in this tree)* | |
+| 9 | `zenon-node` | `test/bend` | `crates/zenon-node/tests/bend_laws.rs` | *(integration test target; no Cargo features)* |
+| 9 | `zenon-node` | `test/e2e` | *(Go test package; no dedicated Rust integration target in this tree)* | |
+| 9.5 | `zenon-app` | `app` | `zenon_app` (`manager`, `cli`) | `zenon-common`, `zenon-wallet`, `zenon-genesis`, `zenon-p2p`, `zenon-node` |
+| 9.5 | `zenon-app` | `cmd/znnd` | `crates/zenon-app/src/bin/znnd.rs` | *(binary)* |
+| 9.5 | `zenon-app` | `cmd/libznn` | `zenon_app::libznn` (`[lib] crate-type = ["rlib", "cdylib"]`) | *(C FFI shared library)* |
+| 9.5 | `zenon-app` | `cmd/devnet-keygen` | `crates/zenon-app/src/bin/devnet_keygen.rs` | *(binary)* |
+| 9.5 | `zenon-app` | `test/devnet/genesishash` | `crates/zenon-app/src/bin/genesishash.rs` | *(binary)* |
 
 ---
 
 ## 2. Wire & Storage Byte-for-Byte Parity Rules
 
-### 2.1 Protobuf (`prost`)
+### 2.1 Protobuf (in-tree `zenon_common::protowire`)
 
-All four `.proto` schemas must use `prost` with **identical proto3 field tags and wire types**:
+All four `.proto` schemas are encoded by hand-written message codecs over the in-tree iterative wire codec `zenon_common::protowire` (`prost` / `prost-build` are no longer used): `zenon_common::types::proto` (schema 1), `zenon_nom::proto` (schema 2), and `zenon_consensus::storage::proto` (schemas 3–4). They MUST keep **identical proto3 field tags and wire types**:
 
 1. **`common/types/protobuf.proto`**:
    - `AddressProto { bytes address = 1; }`
@@ -138,19 +149,19 @@ All four `.proto` schemas must use `prost` with **identical proto3 field tags an
   - `ConsensusPointProto.totalWeight`, `ProducerDetailProto.weight`, and `PillarDelegationProto.weight` (`consensus/storage/point.go:73-120`, `election_data.go:31-37,62`) use **minimal big-endian `big.Int.Bytes()`** (**empty `[]` for `0`**), NOT 32-byte padded!
   - `ConsensusPointProto` decode (`point.go`): empty `prevHash` or `endHash` decodes to `ZeroHash` WITHOUT error (unlike `DeProtoHash` which requires 32 bytes).
   - **Nondeterministic `Point.Marshal` map order (`consensus/storage/point.go:78`)**: Go's `Point.Marshal` iterates a `map[string]*ProducerDetail`, so raw protobuf bytes of multi-pillar `ConsensusPointProto` messages have nondeterministic `content` element ordering. In Rust, emit `content` sorted by `name` (deterministic), and in differential tests against Go compare **decoded `Point` values** (or sorted `content` entries) rather than raw serialized bytes.
-- **Decode depth & stack safety (`chain/nom/account_block.go:515`)**: Go caps JSON/Protobuf `DescendantBlocks` nesting at `MaxDescendantDepth = protowire.DefaultRecursionLimit` (`10_000`) relying on Go's growable stacks, whereas Rust threads have fixed stacks (`prost` defaults to 100, `serde_json` to 128). To achieve full Go wire parity WITHOUT thread-stack overflow on adversarial frames:
-  - **Protobuf (`zenon-nom/src/proto.rs`)**: Uses a heap-stacked **iterative** wire decoder matching Go's `10_000` `protowire.DefaultRecursionLimit` (with an independent `10_000` group-nesting budget in `skip_field_iterative` and wire-type mismatch skipping as unknown fields).
-  - **JSON (`zenon-nom/src/json.rs`)**: `AccountBlock::unmarshal_json`, `Momentum::unmarshal_json`, and `DetailedMomentum::unmarshal_json` use a heap-stacked **iterative** JSON decoder matching Go's `10_000` `MaxDescendantDepth`, `MaxAmountDigits = 77` pre-parse guard, U+FFFD replacement on invalid UTF-8/lone surrogates, and Unicode simple case-folding.
-  - **RLP (`alloy-rlp`)**: See §2.1b — uses a heap-stacked **iterative** (or explicitly depth-bounded) decoder on untrusted frames (up to 10 MB) so deeply nested RLP lists cannot overflow a Rust thread stack.
+- **Decode depth & stack safety (`chain/nom/account_block.go:515`)**: Go caps JSON/Protobuf `DescendantBlocks` nesting at `MaxDescendantDepth = protowire.DefaultRecursionLimit` (`10_000`) relying on Go's growable stacks, whereas Rust threads have fixed-size stacks (a recursive decoder would overflow long before `10_000` levels). To achieve full Go wire parity WITHOUT thread-stack overflow on adversarial frames:
+  - **Protobuf (`zenon-nom/src/proto.rs` on `zenon_common::protowire`)**: Uses a heap-stacked **iterative** wire decoder (`decode_iterative(data, MAX_DESCENDANT_DEPTH)`, `MAX_DESCENDANT_DEPTH = 10_000`) matching Go's `protowire.DefaultRecursionLimit` (with an independent `MAX_GROUP_DEPTH = 10_000` group-nesting budget in `protowire::skip_field_iterative` and wire-type mismatch skipping as unknown fields).
+  - **JSON (`zenon-nom/src/json.rs` on `zenon_common::go_json`)**: `AccountBlock::unmarshal_json`, `Momentum::unmarshal_json`, and `DetailedMomentum::unmarshal_json` use a heap-stacked **iterative** JSON decoder matching Go's `10_000` `MaxDescendantDepth`, `MaxAmountDigits = 77` pre-parse guard, U+FFFD replacement on invalid UTF-8/lone surrogates, and Unicode simple case-folding.
+  - **RLP (`zenon_common::rlp` + `zenon_nom::rlp`)**: See §2.1b — heap-stacked **iterative** decoding on untrusted frames (up to `MAX_RLP_FRAME` = 10 MiB) so deeply nested RLP lists cannot overflow a Rust thread stack.
 - Proto3 omits default scalar fields (`0`, `""`, empty `bytes`) on the wire. `Hash::ZERO` and `Address::ZERO` inside `HashProto`/`AddressProto` serialize as 32/20 zero bytes because they are non-empty byte slices.
 
-### 2.1b RLP Wire Parity & P2P Framing (`alloy-rlp`)
+### 2.1b RLP Wire Parity & P2P Framing (in-tree `zenon_common::rlp`)
 
-All P2P wire messages (both legacy devp2p/RLPx and libp2p stream protocol **`"/znn/eth/1"`**) and account-pool byte-budget calculations (`chain/account_pool.go`, `pillar/content_selector.go`) encode Go structs with `github.com/ethereum/go-ethereum/rlp`.
+All P2P wire messages (both legacy devp2p/RLPx and the post-`Libp2pSpork` stream protocol **`"/znn/eth/1"`**) and account-pool byte-budget calculations (`chain/account_pool.go`, `pillar/content_selector.go`) encode Go structs with `github.com/ethereum/go-ethereum/rlp`. Rust uses the in-tree canonical iterative codec `zenon_common::rlp` (`L0`, replacing `alloy-rlp`), with the `nom` layouts hand-coded in `zenon_nom::rlp`.
 
-- **Libp2p stream framing** (`p2p/libp2p/stream_rw.go:26-33`): `[be_u32(msg_code) || be_u32(payload_len) || RLP(payload)]` over raw stream protocol **`"/znn/eth/1"`** (requires `libp2p-stream`). Custom Kademlia DHT protocol prefix is **`"/znn/kad/1.0.0"`** (`p2p/libp2p/server.go:773`).
-- **Stack-safe RLP decoding**: Because `AccountBlock.DescendantBlocks` is recursive and P2P frames can be up to 10 MB, the RLP `Decodable` implementation for `AccountBlock` MUST be **iterative (heap work-stack) or explicitly depth-bounded** (e.g. max nesting depth `<= 64`, rejecting deeper untrusted wire frames with a decode error before recursing) so an adversarial nested RLP payload can never overflow a Rust thread stack.
-- **DO NOT use naive `#[derive(RlpEncodable)]` on `nom` types** — implement explicit `alloy_rlp::Encodable` / `Decodable` matching Go's exact reflection layout:
+- **Libp2p stream framing** (`p2p/libp2p/stream_rw.go:26-33`): `[be_u32(msg_code) || be_u32(payload_len) || RLP(payload)]` over raw stream protocol **`"/znn/eth/1"`**, implemented by `zenon_p2p::modern::backend::stream_rw::StreamRw` over P2P-A Yamux substreams. Custom Kademlia DHT protocol prefix is **`"/znn/kad/1.0.0"`** (`p2p/libp2p/server.go:773`), served by `zenon_p2p::modern::protocols`.
+- **Stack-safe RLP decoding**: Because `AccountBlock.DescendantBlocks` is recursive and P2P frames can be up to 10 MB, the `AccountBlock` RLP decoder MUST be **iterative (heap work-stack) and depth-bounded**: `zenon_nom::rlp` walks descendants with a heap stack and rejects nesting deeper than `MAX_DESCENDANT_DEPTH` (`10_000`) with a decode error, and `zenon_common::rlp` validates/skips frames iteratively under `MAX_RLP_DEPTH` (`10_000`) and `MAX_RLP_FRAME` (10 MiB), so an adversarial nested RLP payload can never overflow a Rust thread stack.
+- **Never derive the RLP layout from Rust struct field order** — `zenon_nom::rlp` hand-codes Go's exact reflection layout:
   1. **`Momentum`**:
      - `Timestamp` and `producer` carry `rlp:"-"` (omitted completely).
      - `NextFusionPrice` and `NextWorkPrice` carry `rlp:"optional"`: omitted from the trailing end of the RLP list when zero on v1 momentums (and optional on decode, defaulting to `0`).
@@ -160,39 +171,41 @@ All P2P wire messages (both legacy devp2p/RLPx and libp2p stream protocol **`"/z
   4. **`AccountBlock.Amount`**: Encoded as Go `*big.Int` minimal unsigned big-endian (empty byte string `0x80` for `0` or `nil`, **NOT** 32-byte padded!). Reject negative `Amount` on **encode** (RLP integers are strictly unsigned and cannot represent negative values; decoded bytes are always interpreted unsigned).
   5. **`DetailedMomentum`**: `[Momentum, AccountBlocks]` — neither field carries `rlp:"nil"`, so `0x80` / empty-list nil encodings MUST be rejected on decode (`protocol/handler_decode_test.go`).
 
-### 2.2 Storage Engine (`fjall`), Key Prefixes, Tombstones, and `Patch.Dump()` (`ChangesHash`)
+### 2.2 Storage Engine (`zenon-store`), Key Prefixes, Tombstones, and `Patch.Dump()` (`ChangesHash`)
 
-- **Backend abstraction (`zenon_common::db::Db`)**:
-  - **On-disk backend**: **`fjall = "3"`** (`3.1.13+` / `lsm-tree 3.1.10+`, MSRV 1.90, pure-Rust LSM-tree, zero C/C++ or `cmake` dependency).
-    - **Why `fjall 3` is mandatory (do NOT downgrade to `fjall 2`)**: `fjall 2.11.2` (`lsm-tree 2.10.4`) has an upstream last-level compaction bug (`lsm-tree/src/compaction/worker.rs:329`) that drops tombstones unconditionally even when older `Value` versions survive for active/recent snapshot watermarks, silently resurrecting physically deleted keys on `major_compact()` (breaking PR #344 `cacheManager` `fullDelete=true` and `LdbManager::pop()`). `fjall 3` (`lsm-tree 3.1.10+`, `compaction/stream.rs:184-212`) only evicts tombstones after draining older versions below `gc_seqno_threshold`.
-    - `fjall::Database` and `fjall::Keyspace` are `Clone + Send + Sync`.
-    - Concurrent MVCC snapshots via `db.snapshot()` (`fjall::Snapshot`, `Send + Sync`).
-    - Forward AND reverse (`last()` / `prev()`) iteration via `DoubleEndedIterator` (`prefix().rev()`, `range().rev()`).
-    - Atomic multi-key batches (`WriteBatch`) with explicit durability: `batch.durability(Some(PersistMode::SyncAll))` for `writeSync` (e.g. metadata `genesis-spork-address` and durable commits) and `PersistMode::Buffer` for normal `write`.
-    - Lock-free concurrent full-range compaction via `keyspace.rotate_memtable_and_wait(&self)` + `keyspace.major_compact(&self)` — takes `&self` so PR #344 `CacheManager::compact()` holds ONLY `lifecycle.read()` across compaction I/O without holding `changes`.
-    - Full `Result<Option<Slice>, fjall::Error>` error propagation (never swallows I/O or corruption errors) and automatic WAL journal recovery on open (paired with an exclusive `fs2` `LOCK` file per DB directory to match LevelDB's single-writer process lock).
-    - **On-disk format scope**: `zenon-rs` guarantees 100% logical KV, key-prefix, value-encoding, tombstone, and `Patch.Dump()`/`PatchHash`/`ChangesHash` consensus parity with `go-zenon/dev`. It uses `fjall`'s pure-Rust LSM SST/journal files on disk (fresh data directories sync identically over the wire and compute identical consensus hashes; raw binary LevelDB SST file sharing with Go's `<DataDir>` is not assumed).
-  - **In-memory backend**: `MemDb` (`BTreeMap<Vec<u8>, Vec<u8>>` behind `parking_lot::RwLock`) for unit tests and `AccountPool` copy-on-write overlays.
-- **Missing-key sentinel**: `Db::get` returns `Err(DbError::NotFound)` on missing keys (matching `leveldb.ErrNotFound`). `DisableNotFoundDb` wraps a `Db` to return `Ok(Vec::new())` on `NotFound` (used by embedded contract storage).
-- **Delete tombstone encoding (`enableDeleteDB`) — EXACT `fullDelete` RULES**:
+The **logical** key/value contract below (key prefixes, value encodings, delete/tombstone visibility, patch ordering, and `Patch.Dump()` bytes) is the consensus contract with `go-zenon/dev` and is unchanged in v2. The **physical** layout is `zenon-rs`'s own: a go-zenon LevelDB `<DataDir>` (or a zenon-rs v1 `fjall` one) cannot be opened, and `zenon_node::zenon::legacy_db::check_data_dir` refuses such a directory before any store file is created (fresh v2 data directories sync identically over the wire and compute identical consensus hashes).
+
+- **Physical v2 layout (`crates/zenon-store`, `#![forbid(unsafe_code)]`; see `docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.3–4.4)** under `<DataDir>/nom/`:
+  - **`RedbEngine`** (`engine/redb_engine.rs`, `redb` 5 copy-on-write B+tree, file `state.db`, exclusive `DirLock`): five tables (`TableId`): `NomState` (logical frontier keys, stored **without** Go's `0x55` prefix or `[0x00]` exists-byte), `NomMeta` (node-local metadata such as `b"genesis-spork-address"`, the `WriteOnceStore` manifest, and the monotonic `b"commit-tx-id"` counter bumped by every write transaction), `ChainCache` (derived fused-QSR / chain-plasma / spork cache), `ChainCacheRb` (last `CHAIN_CACHE_ROLLBACK_WINDOW = 100` cache rollback dumps), and `Consensus` (`0x00` / `0x01` / `0x0a` consensus records). Every commit is one atomic `Durability::Immediate` write transaction across all five tables.
+  - **`HeightLog`** (`height_log.rs`, `nom/history/`): append-only `heights.idx` (16-byte entries) + rolling CRC-32C `seg_NNNNNN.dat` segments holding, per height, the serialized `MomentumProto` (`[0x02] || be_u64(h)`), the forward `Patch.Dump()` (`0x66`), and the rollback `Patch.Dump()` (`0x77`). On startup it is reconciled to the B+tree's committed frontier height.
+  - **`WriteOnceStore`** (`write_once.rs`, `nom/write_once/`): crash-safe immutable sorted runs with 14-bit/key Bloom filters for the 8 write-once `NomState` key prefixes (`[0x01]`, `[0x05]`, `[0x09]`, `[0x03||addr||{0x01,0x02,0x06}]`, `[0x04||addr||{0x04,0x06}]`); the run manifest commits atomically inside the `redb` transaction.
+  - **`AtomicSnapFile`** (`snap_file.rs`): `ZSNP` + SHA3-256 envelope whole-file snapshots (`.tmp` -> `sync_all` -> rename -> dir sync) backing the P2P `nodeDB` (`nodedb.snap`) and peer DB (`peerdb.snap`).
+  - **`FlatOverlay`** (`overlay.rs`): single-owner in-RAM overlay with an undo log (`save`/`reset`) used for VM execution; replaces `MemDb`, `MergedDb`, `EnableDeleteDb`, `SkipDeletedDb`, `SubDb`, and `DisableNotFoundDb`.
+  - **`HotStateCache`** (`hot_cache.rs`): 256-shard RAM cache. Every shard records the `committed_tx_id` it reflects; only the Stage-5 flusher (commit) and Stage 4 (`pop` after a drain barrier) write it, and a read hits only when the shard's `committed_tx_id` equals the reader's snapshot `commit_tx_id` (otherwise the reader falls back to its pinned `redb` snapshot, so reads are never torn).
+  - **`VersionedStore`** (`batch_committer.rs`): the Stage-5 double-buffered flusher (`B_staging` + `B_frozen`, one dedicated flusher thread). Commit order: `HeightLog` `fdatasync` -> atomic `redb` commit -> `HotStateCache` -> published `AtomicView<FrontierView>`; `pop_to` drains the flusher first and commits the `redb` rollback **before** `HeightLog::pop_above` truncates. Readers clone a lock-free `Arc<FrontierView>` snapshot.
+- **Physical delete encoding** (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §4.3.4): `NomState` `Patch::Delete` is a native B+tree remove (no `[]` tombstone is kept on disk; `ChangesHash` is computed from the in-RAM patch before commit and `HeightLog` keeps the exact rollback patch). `ChainCache` stores live values as `[0x01] || value` (`CACHE_PRESENT_TAG`), so a present empty value is the 1-byte `[0x01]` and an absent/pruned key is physically missing.
+- **Missing-key sentinel**: Go returns `leveldb.ErrNotFound` for missing keys; in Rust `KvRead::get` / `StateSnapshot::get` return `Ok(None)` (an absent key is never an error, and I/O or corruption errors are always propagated). Embedded contract storage keeps Go `DisableNotFoundDb` semantics: `zenon_abi::definition` maps an absent key to an empty value.
+- **Delete tombstone encoding (`enableDeleteDB`) — EXACT Go `fullDelete` RULES (logical visibility that v2 MUST reproduce)**:
   - Live value: `[0x00] || value` (`existsByte = [0]`). A 1-byte `[0x00]` is a **present key with an empty payload**.
-  - Deleted tombstone (`fullDelete == false`): `[]` (0-byte empty slice) -> reads as `DbError::NotFound`.
-  - **`ldbManager`** (`common/db/versioned_db.go:756,792`): uses **`fullDelete = false`** (writes `[]` tombstones into on-disk frontier `0x55`, so historical rollback diffs work identically).
-  - **`cacheManager`** (`chain/cache/storage/db.go:192,227`): uses **`fullDelete = true`** (actually removes deleted keys from `0x55`).
-  - **`cacheExtractor.Delete`** (`chain/cache/extractor.go:27-31`): does **NOT** issue a DB delete; it writes a **present empty value (`[0x00]` under `enableDeleteDB`, i.e., `Put(prefix || be_u64(height), &[])`)** so historical height lookups at `>= height` observe the key as cleared while earlier heights still see prior values!
-- **Iterator reverse-iteration contract**: `MergedIterator` (overlay over base DB) does NOT support `prev()` / `last()` (returns error + `false`, matching `common/db/merged.go`). Single-backend iterators (`FjallIterator`, `MemDbIterator`) MUST support `last()` and `prev()` (required by `chain/cache/store.go:88`).
+  - Deleted tombstone (`fullDelete == false`): `[]` (0-byte empty slice) -> reads as not found.
+  - **`ldbManager`** (`common/db/versioned_db.go:756,792`): uses **`fullDelete = false`** (writes `[]` tombstones into on-disk frontier `0x55`, so historical rollback diffs work identically). v2: `FlatOverlay::delete` always emits `0x00 || uvarint(|k|) || k` into the patch even when the key was absent (this parity), and `NomState` deletes physically.
+  - **`cacheManager`** (`chain/cache/storage/db.go:192,227`): uses **`fullDelete = true`** (actually removes deleted keys from `0x55`). v2: `ChainCache` rollback (`pop`) and pruning are physical removes.
+  - **`cacheExtractor.Delete`** (`chain/cache/extractor.go:27-31`): does **NOT** issue a DB delete; it writes a **present empty value (`[0x00]` under `enableDeleteDB`, i.e., `Put(prefix || be_u64(height), &[])`)** so historical height lookups at `>= height` observe the key as cleared while earlier heights still see prior values! v2 stores this as the 1-byte `[0x01]` `ChainCache` record.
+- **Iterator reverse-iteration contract**: Go's `MergedIterator` (`common/db/merged.go`) does not support `Prev()`/`Last()`; `chain/cache/store.go:88` needs `Last()` on the cache store. In v2 every cursor is a `DoubleEndedIterator` (`zenon_store::KvIter`, the `redb` `range_owned()` cursor, and the `FlatOverlay` merge cursor), and reverse lookups use `next_back()`.
 - **`MemDb::changes()` vs `Patch` ordering**:
-  - `MemDb::changes()` (`common/db/memdb.go:20-35`) iterates its sorted map and therefore emits **lexicographically sorted, deduplicated keys**.
-  - `Patch` preserves **exact insertion order** (with duplicate keys retained if appended twice). `Manager::add` replays/appends the state patch FIRST, then appends `SetFrontier` bookkeeping writes (`[0x00]`, `[0x01]||hash`, `[0x02]||be_u64(height)`) AFTER it.
+  - `MemDb::changes()` (`common/db/memdb.go:20-35`) iterates its sorted map and therefore emits **lexicographically sorted, deduplicated keys**. v2: `FlatOverlay::into_sorted_patch` / `stream_changes_hash` emit the same sorted, deduplicated order.
+  - `Patch` (`zenon_store::Patch`) preserves **exact insertion order** (with duplicate keys retained if appended twice). `Manager::add` replays/appends the state patch FIRST, then appends `SetFrontier` bookkeeping writes (`[0x00]`, `[0x01]||hash`, `[0x02]||be_u64(height)`) AFTER it; `VersionedStore` builds the forward `NomState` patch in exactly this order, so the per-height `0x66` patch bytes and the `patch_db.json` golden vectors stay byte-identical.
 
 #### Complete Key Prefix & Value Encoding Table (All Databases)
+
+The table lists Go's logical keys and value encodings (the parity contract). v2 physical placement: `common/db` frontier keys (`0x55 || logical_key`) live in `NomState` with the `0x55` prefix and `[0x00]` exists-byte stripped (the 8 write-once prefixes in `WriteOnceStore`); `0x66` / `0x77` / `[0x02] || be_u64(h)` live in `HeightLog`; `0x6d` metadata lives in `NomMeta`; `chain/cache/storage` `0x55` keys live in `ChainCache` (`[0x01]` presence tag) and its `0x77` rollback dumps in `ChainCacheRb`; `consensus/storage` keys live in `Consensus`; `nodeDB` and `peerDB` records live in `AtomicSnapFile` snapshots.
 
 | Store / Package | Prefix / Key | Key Layout | Exact Value Encoding |
 |---|---|---|---|
 | `common/db` (`ldbManager`) | `0x55` (`85`) | `[0x55] \|\| logical_key` | Frontier live state (`[0x00] \|\| val`, or `[]` tombstone; `fullDelete=false`) |
 | `common/db` (`ldbManager`) | `0x66` (`102`) | `[0x66] \|\| be_u64(height)` | Raw `Patch.Dump()` for height |
 | `common/db` (`ldbManager`) | `0x77` (`119`) | `[0x77] \|\| be_u64(height)` | Raw rollback `Patch.Dump()` for height |
-| `common/db` (`ldbManager`) | `0x6d` (`109`) | `[0x6d] \|\| meta_key` (e.g. `b"genesis-spork-address"`) | Node-local metadata (outside patches/hashes; `PersistMode::SyncAll`) |
+| `common/db` (`ldbManager`) | `0x6d` (`109`) | `[0x6d] \|\| meta_key` (e.g. `b"genesis-spork-address"`) | Node-local metadata (outside patches/hashes; written durably: v2 `VersionedStore::put_metadata` drains the flusher and commits a `Durability::Immediate` `redb` transaction) |
 | `common/db` (bookkeeping) | `0x00` | `[0x00]` | Frontier `HashHeightProto` |
 | `common/db` (bookkeeping) | `0x01` | `[0x01] \|\| hash[32]` | `be_u64(height)` (8B) |
 | `common/db` (bookkeeping) | `0x02` | `[0x02] \|\| be_u64(height)` | Serialized commit (`MomentumProto` or `AccountBlockProto`) |
@@ -217,8 +230,8 @@ All P2P wire messages (both legacy devp2p/RLPx and libp2p stream protocol **`"/z
 | `chain/cache/storage` | `0x55` (`85`) | `[0x55] \|\| [0x04] \|\| [0x00] \|\| spork_id[32] \|\| be_u64(h)` | ABI-encoded `Spork` (or present empty `[]` on delete) |
 | `chain/cache/storage` | `0x77` (`119`) | `[0x77] \|\| be_u64(height)` | Cache rollback `Patch.Dump()` (last `100` heights retained) |
 | `consensus/storage` | `0x00` / `0x01` / `0x0a` | `[0x00]\|\|be_u64(tick)`, `[0x01]\|\|be_u64(epoch)`, `[0x0a]\|\|hash[32]` | `ConsensusPointProto` / `ElectionDataProto` |
-| `p2p/discover` (`nodeDB`) | `"version"`, `"n:"` | `"version"`, `"n:"\|\|node_id[64]\|\|":discover"` (`":lastping"`, `":lastpong"`, `":findfail"`) | RLP node record / big-endian varint int64 timestamps |
-| `p2p/libp2p` (`peerDB`) | *(raw peer ID)* | Raw `peer.ID` bytes | JSON `peerDBRecord { v, addrs, lastSeen, failCount, firstSeen, origin }` |
+| `p2p/discover` (`nodeDB`) | `"version"`, `"n:"` | `"version"`, `"n:"\|\|node_id[64]\|\|":discover"` (`":discover:lastping"`, `":discover:lastpong"`, `":discover:findfail"`) | RLP node record / Go `binary.PutVarint` (zigzag varint) `int64` timestamps; v2: kept in RAM and persisted as an `AtomicSnapFile` (`network/nodedb.snap`, `zenon_p2p::discover::database`) |
+| `p2p/libp2p` (`peerDB`) | *(raw peer ID)* | Raw `peer.ID` bytes | JSON `peerDBRecord { v, addrs, lastSeen, failCount, firstSeen, origin }`; v2: `zenon_p2p::modern::backend::peerdb::PeerDb` (at most `PEER_DB_MAX_RECORDS = 2000`) persisted as an `AtomicSnapFile` (`network/libp2p-peerstore/peerdb.snap` by default, inner `ZNNPDB01` payload) |
 
 **CRITICAL EMBEDDED STORAGE ENDIANNESS GOTCHA (`le_u64` vs `be_u64`)**:
 - **`RewardDepositHistory`** (`vm/embedded/definition/common.go:543,557`) and **`PillarEpochHistory`** (`vm/embedded/definition/pillars.go:571,584`) encode their `epoch` key suffix as **`LittleEndian` `u64` (`epoch.to_le_bytes()`)**!
@@ -227,7 +240,7 @@ All P2P wire messages (both legacy devp2p/RLPx and libp2p stream protocol **`"/z
 
 #### CRITICAL CONSENSUS RULE: `Patch.Dump()` & `PatchHash` (`ChangesHash`)
 
-`AccountBlock.ChangesHash` and `Momentum.ChangesHash` are `SHA3_256(patch.dump())` where `patch.dump()` MUST match **`github.com/syndtr/goleveldb/leveldb.Batch.Dump()`** byte-for-byte, regardless of using `fjall` underneath:
+`AccountBlock.ChangesHash` and `Momentum.ChangesHash` are `SHA3_256(patch.dump())` where `patch.dump()` MUST match **`github.com/syndtr/goleveldb/leveldb.Batch.Dump()`** byte-for-byte, regardless of the physical storage engine underneath (`zenon_store::Patch`, `zenon_store::PatchHasher` / `stream_patch_hash`):
 - **`Put(key, value)`**: `[0x01] || uvarint(key.len() as u64) || key || uvarint(value.len() as u64) || value`
 - **`Delete(key)`**: `[0x00] || uvarint(key.len() as u64) || key`
 where `uvarint` is standard Go `encoding/binary.PutUvarint` (unsigned LEB128). Empty patch dumps to `[]`, whose `PatchHash` is `SHA3_256(b"")`. `Patch::from_dump` MUST validate varints and slice bounds without panicking on corrupt input.
@@ -259,6 +272,7 @@ where `uvarint` is standard Go `encoding/binary.PutUvarint` (unsigned LEB128). E
      - Pre-`DynamicPlasmaSpork` trailing bytes -> `ValidateSendBlock` re-packs `block.Data` -> hash mismatch -> `verifier::ErrABHashInvalid`.
      - Post-`DynamicPlasmaSpork` trailing bytes -> rejected early by `check_no_trailing_bytes` -> `constants::ErrABDataTrailingBytes`.
      - **Non-canonical padding** (same length as canonical, so passes `UnpackMethod` & `check_no_trailing_bytes`) -> `ValidateSendBlock` zeroes padding on repack -> hash mismatch in `apply_block_with_status` -> `verifier::ErrABHashInvalid` both pre- and post-spork!
+  4. **v2 implementation (same observable verdicts)**: `validate_send_block` takes `&AccountBlock` and returns `zenon_vm::embedded::CalldataCheck::{Canonical, Normalized(bytes)}`. On `Normalized`, `Vm::apply_send` installs the canonical bytes and marks the call as normalized; for an externally supplied block (`Supervisor::apply_block_with_status` with no signing function) this triggers a second transaction verification that rejects with `VerifierError::AbHashInvalid` (Go `ErrABHashInvalid`), while locally generated, still-unsigned templates are hashed and signed over the canonical bytes. `check_no_trailing_bytes` runs post-`DynamicPlasmaSpork` exactly as in item 2.
 
 ### 2.4 Bech32 Addresses & TokenStandard
 
@@ -329,49 +343,54 @@ where `uvarint` is standard Go `encoding/binary.PutUvarint` (unsigned LEB128). E
 
 ## 3. Cryptographic Primitives Parity
 
+v2 keeps the hardware-accelerated RustCrypto primitives (`sha3`, `sha2`, `hmac`, `aes`, `ctr`, `aes-gcm`, `ed25519-dalek`, `curve25519-dalek`, `k256`, `zeroize`, `getrandom`) and replaces `ripemd`, `blake2`, `base64`, `bech32`, `argon2`, and `bip39` with in-tree `#![forbid(unsafe_code)]` implementations. Protocol code calls the shared wrappers in `zenon_common::crypto` (OS randomness via `fill_random_bytes`, backed by `getrandom`).
+
 | Go Primitive / Package | Exact Usage in `go-zenon/dev` | Rust Crate & Exact API | Parity Notes / Gotchas |
 |---|---|---|---|
-| `golang.org/x/crypto/sha3.New256()` (`common/crypto.Hash` & RLPx MAC) | Canonical protocol hash (blocks, momentums, addresses, ZTS, PoW, ABI selectors, `PatchHash`, HTLC SHA3) **AND RLPx `EgressMAC`/`IngressMAC`** (`p2p/legacy/rlpx.go:256-276,373,433`) | `sha3::Sha3_256` | **FIPS-202 padding (`0x06`)**. For RLPx running MACs, **clone the `Sha3_256` hasher before `finalize()`** because Go's `hash.Sum(nil)` does not reset state! |
-| `golang.org/x/crypto/sha3.NewLegacyKeccak256()` (`common/crypto.Keccak256`) | devp2p discovery packet hashing, RLPx handshake secret derivation (`rlpx.go`), Bridge EVM message hashing (`bridge.go`) | `sha3::Keccak256` | **Pre-FIPS-202 Keccak padding (`0x01`)**. NEVER interchangeable with `Sha3_256`! |
-| `crypto/sha256` (`common/crypto.HashSHA256`) | HTLC SHA-256 hash locks, Swap Bitcoin Hash160, RLPx `ECIES_AES128_SHA256` (ConcatKDF + HMAC-SHA-256 + AES-128-CTR) | `sha2::Sha256`, `hmac::Hmac<Sha256>`, `aes::Aes128`, `ctr::Ctr128BE` | Plain concatenation of slices. |
-| `golang.org/x/crypto/ripemd160` | Swap Bitcoin address verification (`swap_utils.go`) | `ripemd::Ripemd160` | `RIPEMD160(SHA256(pubkey))`. |
-| `crypto/sha512` + `crypto/hmac` | SLIP-0010 Ed25519 HD derivation (`wallet/derivation.go`) | `sha2::Sha512`, `hmac::Hmac<Sha512>` | Master key: `HMAC-SHA512(b"ed25519 seed", seed)`. Hardened child `i >= 0x80000000`: `HMAC-SHA512(chain_code, [0x00] \|\| key[32] \|\| be_u32(i))`. Path: `m/44'/73404'/{index}'`. |
-| `blake2b` | Multihash / libp2p support | `blake2::Blake2b512` | Not used in NoM block hashes. |
-| `crypto/ed25519` | AccountBlock & Momentum signatures, PTLC Ed25519 witness | `ed25519_dalek::{SigningKey, VerifyingKey, Signature}` | Use `VerifyingKey::verify` (cofactorless RFC 8032 `[S]B == R + [k]A`, canonical `S < L`, `sig[:32] == R.to_bytes()` — rejecting non-canonical `R` while accepting non-canonical `A` `y ∈ [2^255-19, 2^255-1]` and `(x=0, sign=1)` per ZIP-215). Do **NOT** add extra canonical-`A` rejection or `verify_strict` globally! Seed-to-key: `SigningKey::from_bytes(&k_32)`. |
-| `filippo.io/edwards25519` | PTLC Ed25519 point-lock validation (`ptlc.go:57-65`) | `curve25519_dalek::edwards::CompressedEdwardsY` | Decompress via `decompress()` (ZIP-215 matching Go `SetBytes`, accepting non-canonical `y`) AND reject small-order points via `point.mul_by_cofactor().is_identity()`. |
-| `go-ethereum/crypto/secp256k1` & `btcec/v2` | Bridge ECDSA verify & `DecompressPubkey`, Swap ECDSA recover, PTLC secp256k1 scalar-base-mult (`k*G == P`), devp2p NodeID/ECIES | `k256` (`ecdsa`, `elliptic_curve`, `AffinePoint`, `ProjectivePoint`, `Scalar`) | **ECDSA recovery parity**: Go's `secp256k1.RecoverPubkey` (`bridge.go:56`, `swap_utils.go:167`) accepts **high-S** signatures and `recid ∈ 0..=3` (whereas `k256`'s high-level `VerifyPrimitive` rejects high-S — recovery MUST handle high-S identically to libsecp256k1, and `swap_utils.go:162-163` uses wrapping `header.wrapping_sub(31)`). For PTLC scalar check: reject `scalar == 0` or `scalar >= N` (no modular reduction). |
-| `btcec/v2/schnorr` | PTLC BIP-340 Schnorr point-lock & signature verify (`ptlc.go:68-76`) | `k256::schnorr::{VerifyingKey, Signature}` | **DOUBLE-HASH TRAP**: `k256::schnorr::VerifyingKey::verify()` SHA-256-hashes the message, whereas `btcec/v2/schnorr` verifies raw 32-byte digests! You **MUST** check `msg.len() == 32` and `sig.len() == 64` and call **`VerifyingKey::verify_raw(msg, &sig)`**! |
-| `encoding/base64.StdEncoding` | Bridge & Swap signatures/pubkeys (`bridge.go:40,48,73-75,89`, `swap_utils.go:128,138`) | `base64::engine::GeneralPurpose` (`STANDARD` alphabet, `decode_allow_trailing_bits(true)`, `DecodePaddingMode::RequireCanonical`) | **NEWLINE & TRAILING-BITS TRAPS**: Go's `base64.StdEncoding` (a) silently ignores `\r`/`\n` (strip before decoding) and (b) accepts non-zero trailing bits before `=`/`==` (use `decode_allow_trailing_bits(true)` with `RequireCanonical` padding, NOT default `STANDARD`!). |
-| `golang.org/x/crypto/argon2` + `crypto/aes` GCM | Wallet `KeyFile` encryption (`wallet/password.go`, `wallet/crypto.go`) | `argon2::Argon2` + `aes_gcm::Aes256Gcm` + `zeroize` | Argon2id: `t=1`, `m=65536` KiB (`64*1024`), `p=4`, `out=32`, 16B random salt (`"argon2.IDKey"`). AES-256-GCM: 12B random nonce, AAD `b"zenon"` (`"aes-256-gcm"`), `version=1`. Atomic write: `0600` `.keyfile-*.tmp` -> `sync_all` -> rename -> dir sync. Scrub `Entropy`, `Seed`, `Mnemonic` with `Zeroize` on lock/Drop. |
-| `tyler-smith/go-bip39` | Wallet mnemonic/entropy/seed (`wallet/keystore.go`) | `bip39::Mnemonic` (`features = ["zeroize"]`) | Always pass empty passphrase `""` to `to_seed("")`; zeroize mnemonic on lock/Drop. |
+| `golang.org/x/crypto/sha3.New256()` (`common/crypto.Hash` & RLPx MAC) | Canonical protocol hash (blocks, momentums, addresses, ZTS, PoW, ABI selectors, `PatchHash`, HTLC SHA3) **AND RLPx `EgressMAC`/`IngressMAC`** (`p2p/legacy/rlpx.go:256-276,373,433`) | `sha3::Sha3_256` via `zenon_common::crypto::{hash, sha3_256, Sha3Stream}` | **FIPS-202 padding (`0x06`)**. For RLPx running MACs, **clone the `Sha3_256` hasher before `finalize()`** (`zenon_p2p::legacy::rlpx`) because Go's `hash.Sum(nil)` does not reset state! |
+| `golang.org/x/crypto/sha3.NewLegacyKeccak256()` (`common/crypto.Keccak256`) | devp2p discovery packet hashing, RLPx handshake secret derivation (`rlpx.go`), Bridge EVM message hashing (`bridge.go`) | `sha3::Keccak256` via `zenon_common::crypto::{keccak256, keccak256_bytes}` | **Pre-FIPS-202 Keccak padding (`0x01`)**. NEVER interchangeable with `Sha3_256`! |
+| `crypto/sha256` (`common/crypto.HashSHA256`) | HTLC SHA-256 hash locks, Swap Bitcoin Hash160, RLPx `ECIES_AES128_SHA256` (ConcatKDF + HMAC-SHA-256 + AES-128-CTR) | `sha2::Sha256` (`zenon_common::crypto::{hash_sha256, hash_sha256_bytes}`), `hmac::Hmac<Sha256>`, `aes::Aes128`, `ctr::Ctr128BE` | Plain concatenation of slices. |
+| `golang.org/x/crypto/ripemd160` | Swap Bitcoin address verification (`swap_utils.go`), legacy Pillar registration key id | In-tree `zenon_common::crypto::{ripemd160, Ripemd160}` (80-round ISO/IEC 10118-3) and `zenon_common::crypto::hash160` | `RIPEMD160(SHA256(pubkey))`. |
+| `crypto/sha512` + `crypto/hmac` | SLIP-0010 Ed25519 HD derivation (`wallet/derivation.go`) | `sha2::Sha512`, `hmac::Hmac<Sha512>` (`zenon_wallet::derivation`) | Master key: `HMAC-SHA512(b"ed25519 seed", seed)`. Hardened child `i >= 0x80000000`: `HMAC-SHA512(chain_code, [0x00] \|\| key[32] \|\| be_u32(i))`. Path: `m/44'/73404'/{index}'`. |
+| `golang.org/x/crypto/blake2b` (inside `argon2.IDKey`) | Argon2id `H0` / `H'` hashing for wallet keyfiles | In-tree RFC 7693 `zenon_common::crypto::{blake2b_512, blake2b_256, blake2b_var, Blake2b}` | Not used in NoM block hashes. |
+| `crypto/ed25519` | AccountBlock & Momentum signatures, PTLC Ed25519 witness | `ed25519_dalek::{SigningKey, VerifyingKey, Signature}` via `zenon_common::crypto::{ed25519_verify, ed25519_sign, ed25519_public_key}` | Use `VerifyingKey::verify` (cofactorless RFC 8032 `[S]B == R + [k]A`, canonical `S < L`, `sig[:32] == R.to_bytes()` — rejecting non-canonical `R` while accepting non-canonical `A` `y ∈ [2^255-19, 2^255-1]` and `(x=0, sign=1)` per ZIP-215). Do **NOT** add extra canonical-`A` rejection or `verify_strict` globally! Wrong key/signature lengths return `false` without panicking. Seed-to-key: `SigningKey::from_bytes(&k_32)`. |
+| `filippo.io/edwards25519` | PTLC Ed25519 point-lock validation (`ptlc.go:57-65`) | `curve25519_dalek::edwards::CompressedEdwardsY` via `zenon_common::crypto::check_ed25519_point_lock` | Decompress via `decompress()` (ZIP-215 matching Go `SetBytes`, accepting non-canonical `y`) AND reject small-order points via `point.mul_by_cofactor().is_identity()`. |
+| `go-ethereum/crypto/secp256k1` & `btcec/v2` | Bridge ECDSA verify & `DecompressPubkey`, Swap ECDSA recover, PTLC secp256k1 scalar-base-mult (`k*G == P`), devp2p NodeID/ECIES | `k256` (`ecdsa`, `elliptic_curve`, `AffinePoint`, `ProjectivePoint`, `Scalar`) via `zenon_common::crypto::{secp256k1_recover_pubkey, secp256k1_decompress_pubkey, secp256k1_verify_point_scalar}` | **ECDSA recovery parity**: Go's `secp256k1.RecoverPubkey` (`bridge.go:56`, `swap_utils.go:167`) accepts **high-S** signatures and `recid ∈ 0..=3` (whereas `k256`'s high-level `VerifyPrimitive` rejects high-S — `secp256k1_recover_pubkey` normalizes a high-S signature and flips the recovery parity before `recover_from_prehash`, matching libsecp256k1, and `swap_utils.go:162-163` uses wrapping `header.wrapping_sub(31)`). For PTLC scalar check: reject `scalar == 0` or `scalar >= N` (no modular reduction). |
+| `btcec/v2/schnorr` | PTLC BIP-340 Schnorr point-lock & signature verify (`ptlc.go:68-76`) | `k256::schnorr::{VerifyingKey, Signature}` via `zenon_common::crypto::bip340_verify_raw` (alias `schnorr_verify_raw`) | **DOUBLE-HASH TRAP**: `k256::schnorr::VerifyingKey::verify()` SHA-256-hashes the message, whereas `btcec/v2/schnorr` verifies raw 32-byte digests! `bip340_verify_raw` checks `msg.len() == 32` and `sig.len() == 64` and calls **`VerifyingKey::verify_raw(msg, &sig)`**. |
+| `encoding/base64.StdEncoding` | Bridge & Swap signatures/pubkeys (`bridge.go:40,48,73-75,89`, `swap_utils.go:128,138`) | In-tree `zenon_common::encoding::base64` via `zenon_common::crypto::{decode_base64_go_std, encode_base64_std}` | **NEWLINE & TRAILING-BITS TRAPS**: Go's `base64.StdEncoding` (a) silently ignores `\r`/`\n` anywhere in the input and (b) accepts non-zero trailing bits before `=`/`==` while still requiring canonical padding (the non-CRLF length must be a multiple of 4). The in-tree decoder reproduces both. |
+| `golang.org/x/crypto/argon2` + `crypto/aes` GCM | Wallet `KeyFile` encryption (`wallet/password.go`, `wallet/crypto.go`) | In-tree RFC 9106 Argon2id v0x13 `zenon_wallet::password::derive_argon2id_key` + `aes_gcm::Aes256Gcm` + `zeroize` | Argon2id: `t=1`, `m=65536` KiB (`64*1024`), `p=4`, `out=32`, 16B random salt (`"argon2.IDKey"`); salts of any length (including `< 8` bytes) are accepted like Go. AES-256-GCM: 12B random nonce, AAD `b"zenon"` (`"aes-256-gcm"`), `version=1`. Atomic write: `0600` `.keyfile-*.tmp` -> `sync_all` -> rename -> dir sync. Scrub `Entropy`, `Seed`, `Mnemonic` with `Zeroize` on lock/Drop. |
+| `tyler-smith/go-bip39` | Wallet mnemonic/entropy/seed (`wallet/keystore.go`) | In-tree `zenon_wallet::bip39` (English wordlist, PBKDF2-HMAC-SHA512 via `hmac` + `sha2`; `Entropy`, `Mnemonic`, `Seed` are `Zeroize` + `ZeroizeOnDrop`) | Always derive the seed with an empty passphrase `""` (`canonical_mnemonic_to_seed(&mnemonic, "")`); zeroize mnemonic on lock/Drop. |
 
 ---
 
-## 4. Numeric Parity (`*big.Int` -> `num_bigint::BigInt`)
+## 4. Numeric Parity (`*big.Int` -> Fixed-Width `Uint<N>` / `Int<N>` + `WireInt`)
 
-### Choice: `num_bigint::BigInt` (Signed Arbitrary-Precision Integer)
+### Choice: Const-Generic Stack Integers With Per-Site Proven Widths (`docs/NUMERIC_BOUNDS.md`)
 
-Standardize on **`num_bigint::BigInt`** for all Go `*big.Int` fields and intermediate calculations. Fixed `U256`/`I256` MUST NOT be substituted because:
+v2 replaces `num_bigint` / `num_integer` / `num_traits` with `zenon_common::math`: unsigned `Uint<N>` (`U256 = Uint<4>`, `U512 = Uint<8>`, `U768 = Uint<12>`), signed sign-magnitude `Int<N>` (`I256 = Int<4>`, `I512 = Int<8>`), and `WireInt` (inline `U256` + sign, with an oversized big-endian fallback only for `|x| >= 2^256`) at untrusted wire/JSON/genesis boundaries (`AccountBlock.amount`, `GenesisConfig`). Every Go `*big.Int` site has a proven width in [`docs/NUMERIC_BOUNDS.md`](docs/NUMERIC_BOUNDS.md); a plain `U256`/`I256` everywhere would NOT be enough because:
 1. `pow.go` computes `2^64` (65 bits) and legacy `Quo(2^64, int64(difficulty))` where `int64(difficulty)` is negative for `difficulty >= 2^63` and `2^64 - y` exceeds `u64::MAX`.
-2. `dp.go` computes `AccountBlockBasePlasma * extremeFusionPrice` exceeding `u64::MAX`, and computes signed negative deltas in `nextResourcePrice`.
-3. Reward distribution (`stake.go`, `liquidity.go`, `pillar.go`) multiplies 256-bit amounts by durations and reward totals before dividing (>256-bit intermediates).
-4. `common.BigIntToBytes` preserves values wider than 32 bytes without truncation.
+2. `dp.go` computes `AccountBlockBasePlasma * extremeFusionPrice` exceeding `u64::MAX`, and computes signed negative deltas in `nextResourcePrice` (`I512`).
+3. Reward distribution (`stake.go`, `liquidity.go`, `pillar.go`) multiplies 256-bit amounts by durations and reward totals before dividing (>256-bit intermediates: weighted stake amounts in `U512`, reward-share products in `U768`).
+4. `common.BigIntToBytes` preserves values wider than 32 bytes without truncation (`WireInt`).
+
+Outside `abi::pack` and the documented Go `.Uint64()` conversions, no arithmetic site may wrap silently; an unexpected overflow past a proven bound is a hard error (`ExecError::VmRunPanic`), never a `Revert`.
 
 ### Critical Go `*big.Int` Semantics & Gotchas
 
 1. **`nil` vs `0`**:
-   - Prefer non-optional `BigInt` (`BigInt::ZERO`) for stored/wire fields.
-   - `big_int_to_bytes(&x)`: big-endian magnitude left-padded with `0x00` to 32 bytes (if magnitude > 32 bytes, returns natural length without truncation; `0` -> `[0u8; 32]`; sign ignored matching Go `x.Bytes()`).
-   - `bytes_to_big_int(b)`: unsigned big-endian decode (`BigInt::from_bytes_be(Sign::Plus, b)`); empty slice -> `BigInt::ZERO`.
-   - `string_to_big_int(s)`: base-10 parse returning `BigInt::ZERO` on empty/unparseable string.
+   - Prefer non-optional zero values (`U256::ZERO`, `WireInt::ZERO`) for stored/wire fields; `opt_wire_int_to_bytes(None)` encodes Go `nil` exactly like `0`.
+   - `BigIntToBytes` (`zenon_common::bytes::wire_int_to_bytes`, `WireInt::to_bytes32_or_full`, `Uint::to_be_bytes_32`): big-endian magnitude left-padded with `0x00` to 32 bytes (if magnitude > 32 bytes, returns natural length without truncation; `0` -> `[0u8; 32]`; sign ignored matching Go `x.Bytes()`).
+   - `BytesToBigInt` (`zenon_common::bytes::bytes_to_wire_int`): unsigned big-endian decode; empty slice -> `0`.
+   - `StringToBigInt` (`zenon_common::bytes::string_to_wire_int`, `WireInt::from_go_string`): base-10 parse returning `0` on empty/unparseable string.
 2. **CRITICAL: `Quo` (truncate toward 0) vs `Div` (Euclidean floor toward `-∞`)**:
-   - Go `big.Int.Quo(x, y)` truncates toward zero -> Rust `x / y` (`pow.go` uses `Quo`!).
-   - Go `big.Int.Div(x, y)` uses **Euclidean division** (`0 <= r < |y|`, flooring toward `-∞` for negative dividends with positive divisor) -> Rust **`num_integer::Integer::div_floor(&x, &y)`** (when `y > 0`)!
-   - **CONSENSUS SPLIT HAZARD (`dp/dp.go:126-127,134,141`)**: In `dp::next_resource_price`, whenever `usedPlasma < targetPlasma` (every under-target momentum!), `num < 0` and Go calls **`Div`**, NOT `Quo`! Using Rust `/` instead of `div_floor` causes an immediate `NextFusionPrice`/`NextWorkPrice` consensus split! Audit EVERY `.Div(` call across `dp`, `vm`, `pillar`, and `rpc` and use `div_floor` whenever the dividend can be negative.
+   - `Int<N>` deliberately does **not** implement `std::ops::Div`; every call site chooses explicitly.
+   - Go `big.Int.Quo(x, y)` truncates toward zero -> Rust **`Int::trunc_div`** (or `i128` `/`) (`pow.go` uses `Quo`!).
+   - Go `big.Int.Div(x, y)` uses **Euclidean division** (`0 <= r < |y|`, flooring toward `-∞` for negative dividends with positive divisor) -> Rust **`Int::floor_div`**!
+   - **CONSENSUS SPLIT HAZARD (`dp/dp.go:126-127,134,141`)**: In `dp::next_resource_price`, whenever `usedPlasma < targetPlasma` (every under-target momentum!), `num < 0` and Go calls **`Div`**, NOT `Quo`! Using truncating division instead of `I512::floor_div` causes an immediate `NextFusionPrice`/`NextWorkPrice` consensus split! Every `.Div(`/`.Quo(` site across `dp`, `vm`, `pillar`, and `rpc` is classified in `docs/NUMERIC_BOUNDS.md`; use `floor_div` whenever the dividend can be negative.
 3. **Low-64-bit truncation (`big.Int.Uint64()`)**:
-   - Go's `x.Uint64()` returns `x mod 2^64` (the low 64 bits of magnitude, never failing when `x > u64::MAX`), whereas `num_bigint::ToPrimitive::to_u64()` returns `None` if `x > u64::MAX`!
-   - Wherever Go calls `.Uint64()` on a `big.Int` that can exceed `u64::MAX` (notably `pow.go:121,144,157`), use `x.iter_u64_digits().next().unwrap_or(0)` (for non-negative `x`).
-4. **ABI `U256(n)`**: Masks `n` with `2^256 - 1` (two's complement for negative `n`) and left-pads to 32 bytes.
+   - Go's `x.Uint64()` returns `x mod 2^64` (the low 64 bits of magnitude, never failing when `x > u64::MAX`).
+   - Wherever Go calls `.Uint64()` on a `big.Int` that can exceed `u64::MAX` (notably `pow.go:121,144,157`), use `low_u64()` (`Uint::low_u64`, `Int::low_u64`, `WireInt::low_u64`, `zenon_common::bytes::wire_int_to_u64_truncating`), which returns `|x| mod 2^64` ignoring sign; never a checked conversion that fails above `u64::MAX`.
+4. **ABI `U256(n)`**: Masks `n` with `2^256 - 1` (two's complement for negative `n`) and left-pads to 32 bytes (`zenon_abi::abi::numbers::u256(n: I512)` via `Int::to_u256_twos_complement`). This is the only place a value wraps mod `2^256`.
 
 ---
 
@@ -379,39 +398,58 @@ Standardize on **`num_bigint::BigInt`** for all Go `*big.Int` fields and interme
 
 ### 5.1 Concurrency & Async Primitives
 
+`parking_lot`, `tokio-util`, `arc-swap`, and `fs2` are gone; their roles are filled by `std` plus small in-tree `#![forbid(unsafe_code)]` helpers in `zenon-common`.
+
 | Go Primitive | Rust Equivalent | Rules & Pitfalls |
 |---|---|---|
-| `go fn()` + `sync.WaitGroup` + `closed chan struct{}` | `tokio::spawn` + `tokio::task::JoinSet` / `JoinHandle` + `tokio_util::sync::CancellationToken` | Every background task MUST be tracked and joined on `stop()`. No detached fire-and-forget tasks (including `consensusCache::update`). |
-| `sync.Mutex` / `sync.RWMutex` (short synchronous critical section) | `parking_lot::Mutex` / `parking_lot::RwLock` | **NEVER hold a `parking_lot` guard across `.await`!** Scope guards inside `{ ... }` blocks. |
-| `sync.Mutex` / `sync.RWMutex` spanning `.await` or cross-task unlock | `tokio::sync::Mutex` / `tokio::sync::RwLock` (and `lock_owned()` for `pillar::worker`) | Required for `p2p::libp2p::Server::lock`, `p2p::switcher::Server::mu`, `node::Node::lock`, `pillar::worker::working` (`OwnedMutexGuard`). |
-| `sync/atomic` (`atomic.Bool`, `atomic.Int64`, `atomic.Pointer`) | `std::sync::atomic::*` / `arc_swap::ArcSwapOption` | Explicit `Acquire`/`Release`/`AcqRel` (or `SeqCst` where Go guarantees sequential consistency). |
-| `sync.Once` | `std::sync::OnceLock` / `std::sync::LazyLock` | Used for `embeddedVariantsOnce`, `oversizedReportedOnce`, `switcher.swapOnce`. |
-| Buffered / unbuffered `chan T` | `tokio::sync::mpsc` / `oneshot` / `broadcast` | Preserve exact buffer capacities and drop/backpressure behavior. |
-| `defer release()` / `Stop()` | RAII `Drop` + explicit idempotent `stop()` | `Stop()` MUST be idempotent. `Drop` scrubs secrets (`KeyStore`) and releases `dataDirLock` (`fs2`). |
+| `go fn()` + `sync.WaitGroup` + `closed chan struct{}` | `tokio::spawn` / dedicated OS threads + `zenon_common::task::{Task, TaskGroup}` / `JoinHandle` + `zenon_common::cancel::CancellationToken` | Every background task MUST be tracked and joined on `stop()`. No detached fire-and-forget tasks (including `consensusCache::update`). CPU-bound or blocking work (consensus worker, Stage-2/3 pipeline pools, Stage-5 flusher, pillar producer slots via `Task::spawn_blocking`) runs off the Tokio worker threads. |
+| `sync.Mutex` / `sync.RWMutex` (short synchronous critical section) | `zenon_common::sync::{Mutex, RwLock}` (poison-proof wrappers over `std::sync`; `Mutex::with_rank` / `RwLock::with_rank` attach a rank `L0`..`L7`) | **NEVER hold a synchronous guard across `.await`!** Scope guards inside `{ ... }` blocks. In debug/test builds every ranked acquisition asserts the new rank is strictly greater than every rank the thread already holds (§5.2). |
+| `sync.Mutex` / `sync.RWMutex` spanning `.await` | `tokio::sync::Mutex` / `tokio::sync::RwLock` | Used for `Node::state` (`RwLock<NodeState>`, the node lifecycle lock), `SwitcherServer::lifecycle`, `ModernBackend::lock`, and `StreamRw::{rmu, wmu}`. The pillar worker's Go `working` mutex is a synchronous `L0` `Mutex<()>` acquired **inside** the producer task (no owned guard is handed across tasks). |
+| `sync/atomic` (`atomic.Bool`, `atomic.Int64`, `atomic.Pointer`) | `std::sync::atomic::*` / `zenon_common::atomic_view::AtomicView<T>` (striped `RwLock<Arc<T>>` publication, replacing `arc_swap`) | Explicit `Acquire`/`Release`/`AcqRel` (or `SeqCst` where Go guarantees sequential consistency). Readers clone an `Arc` snapshot (e.g. `FrontierView`, `SwitcherServer::active`) and never block the writer. |
+| `sync.Once` | `std::sync::OnceLock` / `std::sync::LazyLock` / `AtomicBool` swap | Used for the embedded variant table (`EMBEDDED_VARIANTS: OnceLock`) and `SwitcherServer::swap_once` (`AtomicBool`). |
+| Buffered / unbuffered `chan T` | `tokio::sync::mpsc` / `oneshot` / `broadcast` / `watch` / `Notify`; `std::sync::mpsc` for OS-thread pipelines (Stage-5 flusher, `ChannelLogger`) | Preserve exact buffer capacities and drop/backpressure behavior. |
+| `defer release()` / `Stop()` | RAII `Drop` + explicit idempotent `stop()` | `Stop()` MUST be idempotent. `Drop` scrubs secrets (`KeyStore`, `zenon_wallet::bip39` buffers) and releases the data-dir lock (`zenon_common::fs_lock::DirLock`, std `File::try_lock`, replacing `fs2`). |
 
 ### 5.2 Mandatory Lock Ordering (Full Table in `OWNERSHIP.tsv`)
 
+v2 collapses the v1 per-subsystem orderings into **eight strictly ascending ranks** (`zenon_common::sync::lock_rank::L0` outermost -> `L7` leaf; `docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1). A thread holding a ranked lock may only acquire a lock of a **higher** rank; debug and test builds assert this on every acquisition. Representative ranked locks (grep `with_rank` for the full set):
+
+| Rank | Locks |
+|---:|---|
+| `L0` | pillar `Worker::working` (producer slot; acquires `L1` and everything below inside the slot) |
+| `L1` | `Chain::insert` (the `InsertGuard` single-writer token for every chain mutation) |
+| `L2` | `ConsensusImpl::lifecycle` |
+| `L3` | Stage-1 fetcher `active_windows` (`zenon_protocol::pipeline::fetcher_stage`) |
+| `L4` | `AccountPool::ap_mu` (single `PoolState` lock; also guards Dynamic Plasma state, so the v1 `accountPool.changes` vs `plasmaMu` ordering hazard is gone), `ProtocolManager::admission` |
+| `L5` | `MomentumPool::store` (`Mutex<VersionedStore>`), `ConsensusDb` / `ElectionManager` LRU caches, protocol `PeerSet` and downloader peer/queue tables, `ModernServer` peer and Kademlia tables, Yamux session stream tables |
+| `L6` | leaf state: `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`, `MomentumEventHub` / `ConsensusEventManager` listener slices, per-peer protocol state, pillar `Worker` / `PillarManager` state, Yamux per-stream state |
+| `L7` | terminal leaves (e.g. the protocol `SteppedClock`) |
+
+The async lifecycle locks (`Node::state`, `SwitcherServer::lifecycle`, `ModernBackend::lock`) are `tokio::sync` locks outside the debug rank checker; they are never acquired while a ranked lock is held.
+
 1. **Chain hierarchy (STRICT)**:
    ```text
-   chain.insert (parking_lot::Mutex<()>, async callers use spawn_blocking)
-     -> momentumEventManager.changes
-       -> accountPool.changes
-         -> { momentumPool.changes, chainCache.changes, accountPool.plasmaMu, memdbManager.changes }
-           -> { ldbManager.changes, cacheManager.changes }
+   Chain::insert (L1, InsertGuard; async callers use spawn_blocking)
+     -> AccountPool::ap_mu (L4)
+       -> MomentumPool::store (L5, VersionedStore)
+         -> { SporkIndex, TimestampIndex, DelegationIndex, ChainCache::last_plasma, MomentumEventHub } (L6)
    ```
-   - **MANDATORY UNLOCK-BEFORE-BROADCAST (`momentum_pool.go:104-106, 246-248`)**: `momentumPool.AddMomentumTransaction` and `RollbackTo` MUST **drop `momentumPool.changes` BEFORE calling `broadcastInsertMomentum` / `broadcastDeleteMomentum`** (still holding `chain.insert`), because `accountPool.InsertMomentum`/`DeleteMomentum` acquire `accountPool.changes` and call back into `momentumPool.changes` & `chainCache.changes`. Holding `momentumPool.changes` across broadcast is an instant self-deadlock!
-2. **`cacheManager` (PR #344)**: ALWAYS acquire **`lifecycle` BEFORE `changes`**. `compact()` acquires `lifecycle.read()`, checks `!stopped` under a brief `changes` lock, drops `changes`, then runs `keyspace.rotate_memtable_and_wait(&self)` + `keyspace.major_compact(&self)` while holding only `lifecycle.read()`. `stop()` acquires `lifecycle.write()` then `changes`.
+   - **MANDATORY UNLOCK-BEFORE-BROADCAST (`momentum_pool.go:104-106, 246-248`)**: `MomentumPool::add_momentum_transaction` and `rollback_to` MUST **drop `MomentumPool::store` BEFORE calling `broadcast_insert_momentum` / `broadcast_delete_momentum`** (still holding the `L1` `InsertGuard`), because listeners such as `AccountPool` (`L4`) call back into `MomentumPool` and `ChainCache`. Holding `store` across broadcast would invert `L5 -> L4`.
+   - **Unlock-Before-Callback Law**: event hubs (`MomentumEventHub`, `ConsensusEventManager`, subscribe server, `PeerSet`) clone their `Arc<[Arc<dyn Listener>]>` slice, **drop all locks**, then dispatch. No lock is held across listener callbacks, socket `.await` writes, or blocking channel sends.
+2. **Chain cache (PR #344)**: there is no separate cache database or `cacheManager` lifecycle lock in v2; the derived cache lives in `TableId::ChainCache` / `ChainCacheRb` and is committed in the same `redb` transaction as `NomState` (see §6.3).
 3. **`p2p`**:
-   - `p2p/libp2p::StreamRW`: ALWAYS **`wmu -> dmu`** (`WriteMsg` calls `setWriteDeadline`); NEVER acquire `wmu`/`rmu` under `dmu`.
-   - `p2p/libp2p::Server`: `lock` (`tokio::sync::Mutex`) -> `peer_mu` -> `backoff_mu`; keep `discovery_wg` and `loop_wg` SEPARATE (`discovery_wg` drains before `dht.close()`, `loop_wg` drains outside `lock` before `peerdb.close()`).
-   - `p2p/discover::nodeDB`: `close()` holds `seeder_mu` across expiry join + DB close; `mu` (`RwLock`) orders `expire_nodes` (`write`) against writers (`read`).
+   - `zenon_p2p::modern::backend::stream_rw::StreamRw` (Go `p2p/libp2p` `StreamRW`): ALWAYS **`wmu -> dmu`** (`write_msg` reads the write deadline while holding `wmu`); NEVER acquire `wmu`/`rmu` under `dmu`.
+   - `zenon_p2p::modern::backend::ModernBackend` (Go `p2p/libp2p.Server`): `lock` (`tokio::sync::Mutex`) -> `peer_mu` -> `backoff_mu`; never hold `peer_mu`/`backoff_mu` across `.await`; keep `discovery_wg` and `loop_wg` SEPARATE (`discovery_wg` drains before the transport closes, `loop_wg` drains outside `lock` before the `PeerDb` closes).
+   - `zenon_p2p::discover` `nodeDB`: `close()` holds `seeder_mu` across expiry join + store close; `mu` (`RwLock`) orders `expire_nodes` (`write`) against writers (`read`).
 4. **`protocol`**:
-   - `ProtocolManager.admission` serializes peer admission (`admit`) against quarantine/removal (`rejectPeer`, `removePeer`): `admission -> {quarantine.mu, peers.lock, downloader.peers.lock}`; ALWAYS release `admission` before `peer.disconnect()`.
-   - `peerSet.lock` -> `{peer.lock, peer.known*, unproductive.mu}`.
-5. **`zenon` & `node`**:
-   - `zenon` `Start()` order: **`chain -> consensus -> evPrinter -> subscribe -> pillar -> protocol` (`protocol` LAST!)**.
-   - `zenon` `Stop()` order: **`protocol` (FIRST!) `-> pillar -> subscribe -> evPrinter -> consensus -> chain -> db.close()`**.
-   - `node::Node::lock` (`tokio::sync::RwLock` / `Mutex`) IS held across `Start()`, `unwindStart()`, and `Stop()`; **`unwindStart()` MUST NOT re-acquire `node.lock` by calling `Stop()`** (unlock-free rollback helper).
+   - `ProtocolManager::admission` (`L4`) serializes peer admission (`admit`) against quarantine/removal (`reject_peer`, `remove_peer`): `admission -> {PeerSet (L5), downloader peers (L5), quarantine (L6)}`; ALWAYS release `admission` before `peer.disconnect()`.
+   - `PeerSet` (`L5`) -> `{per-peer head/known-hash LRUs, unproductive quarantine}` (`L6`).
+5. **`zenon` & `node`** (`crates/zenon-node/src/zenon/zenon.rs`, `crates/zenon-node/src/node/node.rs`):
+   - `Node::new`: acquire `<DataDir>/.lock` (`DirLock`) -> start wallet -> `ZenonImpl::new` (`legacy_db::check_data_dir` rejection of go-zenon LevelDB / v1 `fjall` data dirs BEFORE any store file is written, then open `zenon-store` + `Chain`) -> build the dual-stack `SwitcherServer`.
+   - `Zenon::init`: `chain` (fail-closed unimplemented-active-spork check) `-> consensus -> evPrinter -> subscribe -> pillar` (`protocol.init()` omitted, as in Go).
+   - `Node::start`: `Zenon::start` (**`chain -> consensus -> evPrinter -> subscribe -> spork listener -> pillar -> protocol`**) -> HTTP/WS RPC -> **P2P `SwitcherServer` LAST**.
+   - `Node::stop`: **pillar producer -> HTTP/WS RPC (bounded `5 s` drain, `DEFAULT_SHUTDOWN_TIMEOUT`, before any storage closes) -> P2P `SwitcherServer` -> `Zenon::stop` (`subscribe -> protocol -> spork listener -> evPrinter -> task group -> consensus -> chain` = Stage-5 drain barrier + store close) -> wallet -> release `DirLock`**. Every step runs even if an earlier one fails; errors are joined.
+   - `Node::state` (`tokio::sync::RwLock<NodeState>`) IS held across `start()`, `unwind_start()`, and `stop()`; **`unwind_start()` MUST NOT re-acquire it by calling `stop()`** (unlock-free rollback helper).
 
 ### 5.3 Eliminating Process-Global Mutable State (Parallel `cargo test` Safety)
 
@@ -422,23 +460,24 @@ Go tests mutate process-global variables across `common`, `common/types`, `vm/co
   - Pillar, sentinel, stake & fusion durations: `pillar_epoch_lock_time`, `pillar_epoch_revoke_time`, `sentinel_lock_time_window`, `sentinel_revoke_time_window`, `stake_time_unit_sec`, `stake_time_min_sec`, `stake_time_max_sec`, `fuse_expiration`.
   - Bridge & liquidity governance: `initial_bridge_administrator`, `min_guardians`, `max_guardians`, `min_administrator_delay`, `min_soft_delay`, `min_unhalt_duration_in_momentums`.
   - Consensus, Dynamic Plasma & momentum/pool limits: `consensus_config`, `epoch_duration`, `default_max_base_plasma_in_momentum`, `default_fused_plasma_target`, `default_pow_plasma_target`, `default_max_price_change_percent`, `default_price_change_denominator`, `max_account_blocks_in_momentum`, `max_uncommitted_blocks_per_account`, `receiver_mismatch_enforcement_height`.
-- Eliminate `rpc/api/subscribe`'s global singleton — each `Zenon`/`Node` instance owns its `Arc<SubscribeServer>`.
+- Eliminate `rpc/api/subscribe`'s global singleton — each `Zenon`/`Node` instance owns its own subscribe server (`ZenonImpl::subscribe`, a per-instance `Arc<dyn SubscribeHook>`).
 
 ### 5.4 Critical Rollback, Error-Path & Fault-Injection Contracts
 
 1. **Cache-first momentum commit & fail-closed abort (`protocol/chain_bridge.go:533-581,1050-1074`, `broadcaster.go:69-91`)**:
    - `UpdateCache` runs **BEFORE** `AddMomentumTransaction`; if `AddMomentumTransaction` fails without advancing the frontier, immediately call `RollbackCacheTo(oldFrontier)`.
    - Reorg sequence: `CaptureBranchAbove` -> `SnapshotUncommitted` -> rollback chain/cache -> attempt new branch -> on failure `restoreBranch` + `RestoreUncommitted`.
-   - On `ErrCanonicalStateUncertain`, failed `restoreBranch`, or failed cache rollback, invoke a configurable `FatalHandler`: **`std::process::exit(2)` in `znnd`**, or return a fatal error in `libznn`/tests.
+   - On `ErrCanonicalStateUncertain`, failed `restoreBranch`, or failed cache rollback, apply the configured `NodeFatalPolicy`: **`ExitProcess(2)` in `znnd`** (`zenon_app::manager::ZNND_FATAL_POLICY`), or **`ReturnError`** in `libznn` and tests (the node halts, `Node::fatal_error` reports the failure, and the host process is never exited).
 2. **`AccountPool` same-identifier replacement (`chain/account_pool.go:353-470`)**:
    - Walk `Previous()` with loop-guard `later.previous().height >= later.height`, deep-copy patch dumps (`Patch::from_dump(bytes.to_vec())`), `pop()` down to `previous`, `add()` replacement, and re-`add()` kept suffix. Callers rely on `SnapshotUncommitted`/`RestoreUncommitted` if a post-pop `add()` fails.
 3. **`VM::rollback_embedded` (`vm/vm.go:483-525`) & `pillar/worker.go:136-158`**:
    - Pre-`EmbeddedRefundSpork`: failed contract-to-contract refunds route through `apply_send` (failing method lookup on data-less sends to embedded contracts; `pillar::worker` isolates per-contract failures in its `failed` map so other contracts proceed).
    - Post-`EmbeddedRefundSpork`: `rollback_embedded` calls `apply_transfer` directly, and `generate_embedded_receive` credits `is_embedded_deposit` sends directly without method lookup.
 4. **Bend node fault injection & harness contract (`docs/BEND_LAWS.md`, `test/bend/run.sh`, `test/bend/node_faults.py`)**:
-   - Rust has no `go test -overlay`; instead, all 21 deliberate node fault hooks (across `ledger`, `escrow`, `plasma`, `rewards`) live in **`zenon-vm`** (`zenon_vm::{verifier,vm,embedded}`) and are compiled **ONLY** under Cargo feature **`bend-faults`** (wired exclusively in `crates/zenon-vm/Cargo.toml` and forwarded by `crates/zenon-node/Cargo.toml`; NEVER enabled by default or in release builds), armed at runtime via `ZENON_BEND_FAULT=<name>`.
-   - **Thread-safe stdout capture rule (preventing `STALE` false failures)**: Fault hooks MUST NOT call `println!` directly from worker/background threads (which bypasses Rust `libtest` stdout capture!). Instead, hooks record their activation in a shared thread-safe armed-fault registry (`zenon_vm::bend_faults::record_armed(name)` backed by `OnceLock<Mutex<BTreeSet<&'static str>>>`), and the `bend_laws` harness prints `bend-fault-armed: <name>` once per armed fault on the main test thread (e.g. via a RAII drop guard) so `libtest --show-output` captures it deterministically.
-   - `crates/zenon-node/tests/bend_laws.rs` MUST expose the exact 10 `NODE_TESTS` and 8 `EXHAUSTIVE_TESTS` listed in `docs/BEND_LAWS.md` and emit the structured stdout markers (`bend-fault-armed: <name>`, `bend-diff:`, `bend-check:`, `bend-unreadable:`, `exhaustive: test=...`).
+   - **No fault hooks in production source.** Since Phase 8 there is no `bend-faults` Cargo feature, no `crates/zenon-vm/src/bend_faults.rs`, no `ZENON_BEND_FAULT` variable, and no fault hook anywhere under `crates/**`. Instead, `test/bend/node_faults.py` (step 5 of `run.sh`) applies **48 transient source-overlay faults** across all 11 suites (`arith_abi` 4, `storage_overlay` 5, `plasma` 4, `pool_recency` 3, `elections_index` 4, `ledger` 3, `rewards` 6, `escrow` 10, `bridge_swap` 2, `sync_reorg` 4, `selector_rpc` 3; list them with `python3 test/bend/node_faults.py --list`).
+   - **Overlay discipline**: each fault is written into a hardlinked mirror of the workspace at `test/bend/.scratch/overlay-ws/`, building into `CARGO_TARGET_DIR=test/bend/.scratch/target-faults/` with `--locked`. The mirror file is replaced by `unlink` first and a brand-new file (never written through a hardlink) whose mtime is bumped to now + 2 s; it is restored the same way, and the SHA-256 of every working-tree file is re-checked after every fault (any difference aborts the run).
+   - **Thread-safe armed marker (preventing `STALE` false results)**: the mutated code appends `bend-fault-armed: <name>` to the file named by `$ZENON_OVERLAY_ARMED_FILE` at the moment the faulty path changes behavior (safe from any thread), and the `bend_laws` harness copies those markers onto the test's own stdout on the main test thread (`ArmedMarkerGuard`). A fault counts as caught only if its own marker fired, exactly one test ran, and it failed with the pinned `bend-diff:` / `bend-check:` evidence (or, for layer-local runners, the pinned assertion text).
+   - `crates/zenon-node/tests/bend_laws.rs` MUST expose the exact 10 `NODE_TESTS` and 8 `EXHAUSTIVE_TESTS` listed in `test/bend/run.sh` / `docs/BEND_LAWS.md` and emit the structured stdout markers (`bend-fault-armed: <name>`, `bend-diff:`, `bend-check:`, `bend-unreadable:`, `exhaustive: test=...`). It needs no Cargo features.
 
 ---
 
@@ -455,7 +494,7 @@ Note: `Spork.CreateSpork` rejects unauthorized callers at **`ValidateSendBlock`*
 | `HtlcSpork` | `ceb7e3808ef17ea910adda2f3ab547be4cdfb54de8400ce3683258d06be1354b` | Mainnet | Activates HTLC embedded contract. |
 | `PtlcSpork` | `e59f1e97f1096a18c2bc8421345b2633b11b839adb153e96dc65034c95f83f8d` | Mainnet | Activates PTLC embedded contract. |
 | `BridgeAndLiquiditySpork` | `ddd43466769461c5b5d109c639da0f50a7eeb96ad6e7274b1928a35c431d7b1b` | Mainnet | Activates Bridge contract & Liquidity admin/staking methods. |
-| `Libp2pSpork` | `0000000000000000000000000000000000000000000000000000000000000001` | Placeholder | Atomically switches `p2p::switcher` from legacy devp2p/RLPx to libp2p. |
+| `Libp2pSpork` | `0000000000000000000000000000000000000000000000000000000000000001` | Placeholder | Atomically switches `zenon_p2p::switcher::SwitcherServer` from legacy devp2p/RLPx to the libp2p-protocol network, served in v2 by the hand-rolled P2P-A stack (`zenon_p2p::modern::backend::ModernBackend` on `zenon_p2p::modern::ModernServer`) as the sole post-spork backend. |
 | `DynamicPlasmaSpork` | `0000000000000000000000000000000000000000000000000000000000000002` | Placeholder | Momentum v2 (`NextFusionPrice`/`NextWorkPrice`), `dp` fusion/PoW bounds, Plasma `SetVariables`, `AcknowledgementRequirement` (#227), trailing ABI bytes rejection (`ErrABDataTrailingBytes`), non-empty Data rejection on user receives (`ErrABDataMustBeEmpty`), `check_spork_gated_send_rules` (#198 `SetTokenTuple`, #229 `NominateGuardians`, HTLC preimage len, Bridge sig len, PR #347 `ChangeTssECDSAPubKey` curve check & 32B coordinate padding), PR #346 PoW cap & unsigned target, Stake/Liquidity double-revoke guards (`stake.go:154`, `liquidity.go:622`), zero-stake entry deletion (`stake.go:269`, `liquidity.go:834`), `MaxRewardEpochsPerCall = 50` (`stake.go:318`, `pillars.go:709`, `sentinel.go:319`), guardian majority fix (`bridge.go:2340`, `liquidity.go:1455`), Accelerator vote/expiry fixes (`common.go:475,570`, `accelerator.go:334,475`), and `MaxMomentumContent` formula (`verifier/momentum.go:235-256`). |
 | `EmbeddedRefundSpork` | `0000000000000000000000000000000000000000000000000000000000000004` | Placeholder | Fixes failed contract-to-contract refunds (#271) & `EmbeddedRefundRecoveryHeight`. |
 | `EpochRewardTermsSpork` | `0000000000000000000000000000000000000000000000000000000000000007` | Placeholder | Schedules `UpdatePillar` give-percentage changes for next epoch & settles rewards using epoch-active terms (#228). |
@@ -478,14 +517,13 @@ Note: `Spork.CreateSpork` rejects unauthorized callers at **`ValidateSendBlock`*
 ### 6.3 Mandatory Parity for Recent `dev` PRs (#339, #344, #346, #347)
 
 1. **PR #344 — Safe Cache Compaction (`chain/cache/storage/db.go`, `chain/cache.go`)**:
-   - `CacheManager::compact()` acquires `lifecycle.read()`, checks `!stopped` under a brief `changes` lock, drops `changes`, and calls `fjall::Keyspace::rotate_memtable_and_wait(&self)` + `major_compact(&self)` while holding ONLY `lifecycle.read()`.
-   - `CacheManager::stop()` acquires `lifecycle.write()`, then `changes`, preventing close while compaction is in flight.
-   - `chainCache::init()` calls `compact()` **once after backfill** (`if replayed`), NEVER per `Add()`.
+   - Go behavior: `cacheManager.compact()` holds `lifecycle.read()` (never `changes`) across compaction I/O, `stop()` takes `lifecycle.write()` then `changes`, and `chainCache.init()` compacts **once after backfill**, NEVER per `Add()`.
+   - v2: the chain cache has no separate database. It lives in `TableId::ChainCache` + `TableId::ChainCacheRb` (last `100` heights of rollback dumps) inside the single `redb` `state.db` and is committed atomically with `NomState`; `redb` runs no background compaction, so no chain-cache maintenance can block `Add()`. `Chain::init` verifies the coalesced cache is aligned with the frontier (`ChainCache::verify_aligned`) instead of replaying a separate cache store. The observable cache semantics (`fullDelete=true` rollback, present-empty `cacheExtractor.Delete` records) are preserved as described in §2.2.
 2. **PR #346 — Spork-Gated PoW Target & Difficulty Cap (`pow/pow.go`, `verifier/account_block.go`)**:
    - Zero-difficulty guard (`pow/pow.go:134-136,149-151`): when `difficulty == 0`, BOTH `get_target_by_difficulty` and `get_target_by_difficulty_legacy` return `[0u8; 8]` without dividing by zero.
    - Embedded-address rejection (`verifier/account_block.go:333-335`): any block with `difficulty != 0` and `types::is_embedded_address(block.address)` is unconditionally rejected with `ErrABPoWInvalid`.
-   - Unsigned target (`check_pow_nonce`): `x = 2^64 - (2^64 / BigInt::from(difficulty_u64))` (`Quo`), low-64-bit truncation `x.iter_u64_digits().next().unwrap_or(0)` encoded little-endian; valid iff `SHA3_256(nonce[8] || data_hash[32])[0..8]` (LE `u64`) `>= threshold`.
-   - Legacy target (`check_pow_nonce_legacy`): `x = 2^64 - (2^64 / BigInt::from(difficulty_u64 as i64))` (`Quo` truncation toward zero!), **low-64-bit truncation `x.iter_u64_digits().next().unwrap_or(0)`** (`x mod 2^64`, matching Go `big.Int.Uint64()`; **NEVER** use `.to_u64()` which returns `None` for all `difficulty >= 2^63`!). Examples: `2^63` -> target `2`, `2^64-2` -> target `2^63`, `2^64-1` -> target `0` (accepts any nonce).
+   - Unsigned target (`check_pow_nonce`, `zenon_pow::pow::get_threshold_by_difficulty`): `x = 2^64 - (2^64 / difficulty_u64)` (`Quo`, computed in `u128`; the `I512` cross-check uses `trunc_div` + `low_u64()`), truncated to the low 64 bits and encoded little-endian; valid iff `SHA3_256(nonce[8] || data_hash[32])[0..8]` (LE `u64`) `>= threshold`.
+   - Legacy target (`check_pow_nonce_legacy`, `get_threshold_by_difficulty_legacy`): `x = 2^64 - (2^64 / (difficulty_u64 as i64))` (`Quo` truncation toward zero, computed in `i128`!), **magnitude low-64-bit truncation** (`|x| mod 2^64`, matching Go `big.Int.Uint64()`; **NEVER** a checked conversion that fails for `difficulty >= 2^63`!). Examples: `2^63` -> target `2`, `2^64-2` -> target `2^63`, `2^64-1` -> target `0` (accepts any nonce).
    - Verification order in `AccountBlockVerifier`:
      - In `pow()`: if `strict_pow && difficulty > dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK` -> `ErrABPoWInvalid`. If `difficulty < (1 << 63)` -> verify immediately with `check_pow_nonce`.
      - In `pow_spork_rules()` (after `MomentumAcknowledged` is verified canonical): if `difficulty > dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK`, reject if `strict_pow` or `DynamicPlasmaSpork` active at MA; else if `difficulty >= (1 << 63)` -> verify with `check_pow_nonce_legacy`.
@@ -506,4 +544,22 @@ Before marking ANY crate or module complete:
 2. Port Go unit tests AND wire up golden vector tests against `testdata/vectors/*.json`.
 3. Verify `cargo test -p <crate>` passes 100% with ZERO ignored tests and ZERO mutable-global races under parallel execution.
 4. Verify `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo fmt --all -- --check` pass cleanly.
-5. For ledger/escrow/plasma/rewards changes, run `test/bend/run.sh` (including `--features bend-faults` once `zenon-node` is implemented) and confirm all 160 laws across 4 rules (20 ledger, 33 escrow, 54 plasma, 53 rewards), Lean `--verdict`, 101 witnessed mutants (16 ledger, 17 escrow, 37 plasma, 31 rewards), and 21 node fault hooks pass.
+5. Verify the crate DAG and dependency budget with `python3 scripts/check_dag.py --phase 8`.
+6. For changes to any Bend-modelled behavior, run `test/bend/run.sh` (no Cargo features needed) and confirm all 11 suites pass: 302 laws (`ledger` 20, `escrow` 33, `plasma` 54, `rewards` 53, `arith_abi` 18, `storage_overlay` 24, `pool_recency` 21, `elections_index` 22, `bridge_swap` 22, `sync_reorg` 19, `selector_rpc` 16) with `ALL PROOFS CHECK` and the Lean 4.34.0 `--verdict`, all 208 witnessed mutants caught (`ledger` 16, `escrow` 17, `plasma` 37, `rewards` 31, `arith_abi` 12, `storage_overlay` 16, `pool_recency` 23, `elections_index` 17, `bridge_swap` 15, `sync_reorg` 14, `selector_rpc` 10), the node comparison (`zenon-node --test bend_laws` plus the 13 layer-local runners), all 48 transient source-overlay node faults caught, and the exhaustive short sequences. `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` runs steps 1–3 only.
+
+---
+
+## 8. v2 Architecture Summary (`refactor/v2-architecture`)
+
+The v2 re-architecture specified in [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) is complete (Commit 0 + Phases 0–8). It replaced the v1 internals of the mechanical port while **every byte-for-byte consensus, wire, storage-key, `ChangesHash`, ABI, crypto, spork, height-gate, and PR parity invariant in Sections 2–6 remained binding without modification.** The upgrades, each described in place above:
+
+1. **16-crate acyclic DAG (`L-1`–`L9.5`, §1):** dev-only `crates/zenon-testkit` (`L-1`, zero external and zero internal dependencies; tape-based shrinking property tests) and `crates/zenon-store` (`L1`, depends only on `zenon-common`). Canonical iterative RLP (`zenon_common::rlp`) and the Protobuf wire codec (`zenon_common::protowire`) live in `L0`; stateless Ed25519 verify / CSPRNG live in `zenon_common::crypto`. `scripts/check_dag.py` enforces the ranks across `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]`.
+2. **Storage (`crates/zenon-store`, §2.2):** `fjall` and `zenon-common::db` are gone. `RedbEngine` (`redb` 5, tables `NomState`, `NomMeta` with monotonic `commit_tx_id`, `ChainCache` with the 1-byte `[0x01]` presence tag, `ChainCacheRb`, `Consensus`), `HeightLog` (`0x66` / `0x77` / `[0x02]` history segments), `WriteOnceStore`, `AtomicSnapFile` (`nodeDB` / `peerDB`), the in-RAM `FlatOverlay` (exact `goleveldb.Batch.Dump()` encoding for `ChangesHash`), the 256-shard `HotStateCache`, and the `VersionedStore` double-buffered Stage-5 flusher. `legacy_db::check_data_dir` refuses go-zenon LevelDB and v1 `fjall` data directories.
+3. **Fixed-width consensus numerics (§4, `docs/NUMERIC_BOUNDS.md`):** const-generic `Uint<N>` / `Int<N>` (`U256`, `U512`, `U768`, `I256`, `I512`) with explicit `floor_div` (`Div`) vs `trunc_div` (`Quo`), and `WireInt` for `AccountBlock.amount` and `GenesisConfig`. Wrapping mod `2^256` happens **only** at `abi::pack` (`U256(n)`).
+4. **Execution errors (`docs/DEAL_WITH_ERR_LEDGER.md`):** all 252 core Go `DealWithErr` sites map onto `ExecError`'s three outcome classes — revert (`Revert(VmError)` / `RevertMsg(String)`, status 2), `VmRunPanic(String)`, and `FatalStore(StoreError)` — while 7 `Supervisor` entry points keep a defense-in-depth `catch_unwind` that maps a panic to `VmRunPanic`.
+5. **P2P (§2.1b, §5.2, §6.1):** before `Libp2pSpork`, `SwitcherServer` runs the legacy DevP2P/RLPx stack; at activation it swaps to the hand-rolled **P2P-A** stack in `crates/zenon-p2p/src/modern/` (Multistream 1.0, Noise XX with secp256k1 and Ed25519 peer identities, an RFC 8439 ChaCha20-Poly1305 checked against RFC 8439 and a vendored Wycheproof suite, Yamux with `256 KiB` windows and a `256`-stream cap, identify, ping, `/znn/kad/1.0.0` Kademlia, `/znn/eth/1`), served by `modern::backend::ModernBackend` on `modern::ModernServer` as the sole post-spork backend. `rust-libp2p` (`libp2p`, `libp2p-stream`) was evicted in Phase 8 Wave A after a live 3-way interop sign-off (P2P-A <-> rust-libp2p <-> go-zenon/go-libp2p); the go-libp2p wire stays pinned by the `libp2p_wire` golden vectors in `testdata/vectors/p2p.json`.
+6. **RPC transport:** `axum`, `tokio-tungstenite`, and `reqwest` were replaced by the in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport `zenon_node::rpc::transport` (`conn`, `http`, `ws`, `gzip`, `client`, `url`, `sha1`) under the retained Go-port `rpc::server` dispatcher. Go JSON-RPC 2.0 batch limits are preserved: a batch of more than `MAX_BATCH_REQUESTS = 1000` elements gets one `-32600` `"batch too large"` error, and once the `MAX_BATCH_RESPONSE_BYTES = 25,000,000`-byte response budget is spent the remaining calls get `-32003`.
+7. **Concurrency (§5):** `parking_lot`, `tokio-util`, `arc-swap`, and `fs2` were replaced by `zenon_common::{sync, cancel, task, atomic_view, fs_lock}`, with the `L0`–`L7` lock ranks asserted in debug/test builds.
+8. **Dependencies:** exactly **15** direct external `[workspace.dependencies]` (v1: 53): `sha3`, `sha2`, `hmac`, `ed25519-dalek`, `curve25519-dalek`, `k256`, `aes-gcm`, `aes`, `ctr`, `getrandom`, `zeroize`, `serde`, `serde_json`, `redb`, `tokio`. `Cargo.lock` holds 73 external packages with 0 duplicate versions (Commit 0 `6862402`: 459 external entries with 33 duplicated names, -84%). `python3 scripts/check_dag.py --phase 8` enforces <= 15 direct dependencies, <= 75 external lockfile entries, 0 duplicate versions, and full 40-character commit-SHA pins for every GitHub Action in `.github/workflows/`.
+9. **Formal verification (§5.4, §7):** `test/bend/` grew from 4 suites to 11 suites / 302 laws / 208 witnessed mutants (Bend 2.0.40 + Lean 4.34.0 `--verdict`). In Phase 8 the `bend-faults` Cargo feature and `crates/zenon-vm/src/bend_faults.rs` were removed in favor of 48 transient source-overlay faults applied by `test/bend/node_faults.py`.
+10. **Transition discipline (`docs/TEST_MIGRATION_LEDGER.md`, `docs/BUG_CATALOG.md`):** Phases 0–6 ran prefix-gated checks over the migrated crates `L0..Lk`; Phases 7–8 restored full `--workspace` verification. Every retired or changed test is recorded in the test migration ledger.

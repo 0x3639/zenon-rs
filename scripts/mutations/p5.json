@@ -1,0 +1,191 @@
+[
+  {
+    "name": "genesis_check_amount_rejects_negative",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "    if amount.is_negative() {",
+    "replace": "    if false && amount.is_negative() {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
+  },
+  {
+    "name": "genesis_check_amount_rejects_overflow_u256",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "    let Some(u) = amount.as_u256() else {\n        return Err(GenesisError::AmountOverflow(format!(\n            \"{amount} for {subject}\"\n        )));\n    };",
+    "replace": "    let u = amount.as_u256().unwrap_or(U256::MAX);",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
+  },
+  {
+    "name": "genesis_fusion_min_and_divisibility_check",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "        if amount < FUSE_MIN_AMOUNT || !rem.is_zero() {",
+    "replace": "        if amount < FUSE_MIN_AMOUNT && !rem.is_zero() {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip"
+  },
+  {
+    "name": "genesis_unique_addresses_duplicate_rejected",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "            if !seen.insert(key) {",
+    "replace": "            if false && !seen.insert(key) {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
+  },
+  {
+    "name": "genesis_legacy_entries_zero_slots_rejected",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "        if entry.pillar_count == 0 {",
+    "replace": "        if false && entry.pillar_count == 0 {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
+  },
+  {
+    "name": "genesis_pillar_stake_amount_exact",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "        if pillar.amount.as_ref() != Some(&expected) {",
+    "replace": "        if false && pillar.amount.as_ref() != Some(&expected) {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
+  },
+  {
+    "name": "genesis_balance_check_missing_block_rejected",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "    if !found {\n        for (&token, &amount) in required {",
+    "replace": "    if false && !found {\n        for (&token, &amount) in required {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_balance_check_fails_without_genesis_block"
+  },
+  {
+    "name": "genesis_checksum_mismatch_rejected",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "    if check_sum != expected {",
+    "replace": "    if false && check_sum != expected {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_check_genesis_checksum_mismatch"
+  },
+  {
+    "name": "genesis_json_eof_vs_syntax_taxonomy",
+    "file": "crates/zenon-genesis/src/json_decode.rs",
+    "find": "        GoJsonError::Eof | GoJsonError::UnexpectedEof(_) => GenesisError::IncompleteGenesisJson,",
+    "replace": "        GoJsonError::Eof | GoJsonError::UnexpectedEof(_) => GenesisError::InvalidGenesisJson,",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_partially_written_file"
+  },
+  {
+    "name": "genesis_json_depth_exceeded_is_invalid_not_incomplete",
+    "file": "crates/zenon-genesis/src/json_decode.rs",
+    "find": "        GoJsonError::Syntax(_)\n        | GoJsonError::DepthExceeded",
+    "replace": "        GoJsonError::DepthExceeded => GenesisError::IncompleteGenesisJson,\n        GoJsonError::Syntax(_)",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_go_json_max_nesting_depth_10000"
+  },
+  {
+    "name": "genesis_momentum_timestamp_hash_binding",
+    "file": "crates/zenon-genesis/src/momentum.rs",
+    "find": "        timestamp_unix: genesis_config.genesis_timestamp_sec as u64,",
+    "replace": "        timestamp_unix: (genesis_config.genesis_timestamp_sec as u64).wrapping_add(1),",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::test_mock_genesis_checksum"
+  },
+  {
+    "name": "bridge_change_pub_key_bad_base64_reverts_not_panics",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/bridge.rs",
+    "find": "        decode_base64_go_std(pub_key).map_err(|e| ExecError::revert_msg(e.to_string()))?;",
+    "replace": "        decode_base64_go_std(pub_key).map_err(|e| ExecError::vm_panic(e.to_string()))?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::bridge::tests::get_change_pub_key_message_invalid_base64_returns_revert_msg"
+  },
+  {
+    "name": "liquidity_set_token_tuple_invalid_zts_reverts_not_panics",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/liquidity.rs",
+    "find": "                let zts = ZenonTokenStandard::parse(zts_str)\n                    .map_err(|err| ExecError::revert_msg(err.to_string()))?;",
+    "replace": "                let zts = ZenonTokenStandard::parse(zts_str)\n                    .map_err(|err| ExecError::vm_panic(err.to_string()))?;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "embedded::implementation::group_a::liquidity::tests::test_set_token_tuple_rejects_invalid_zts_as_revert_msg"
+  },
+  {
+    "name": "swap_apply_decay_tick_formula",
+    "file": "crates/zenon-vm/src/embedded/implementation/group_a/swap.rs",
+    "find": "        let num_ticks = (current_epoch - offset + 1) / tick_epochs;",
+    "replace": "        let num_ticks = (current_epoch - offset) / tick_epochs;",
+    "package": "zenon-vm",
+    "test_target": "bend_bridge_swap",
+    "test": "bend_bridge_swap_d5_swap_decay_and_retrieve_parity"
+  },
+  {
+    "name": "delegation_index_at_id_rejects_sibling_hash_aba",
+    "file": "crates/zenon-chain/src/indexes/delegation_index.rs",
+    "find": "                matched = u.prev_frontier_id == *id;",
+    "replace": "                matched = true;",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::delegation_index::tests::compute_pillar_delegations_at_id_matches_store_and_rejects_sibling_aba"
+  },
+  {
+    "name": "delegation_index_at_id_walks_reverse_ops",
+    "file": "crates/zenon-chain/src/indexes/delegation_index.rs",
+    "find": "            for op in u.ops.iter().rev() {",
+    "replace": "            for op in u.ops.iter() {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::delegation_index::tests::compute_pillar_delegations_at_id_matches_store_and_rejects_sibling_aba"
+  },
+  {
+    "name": "store_pinned_staged_historical_backward_unwind_order",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                for h in (target_height + 1)..=frontier_height {",
+    "replace": "                for h in ((target_height + 1)..=frontier_height).rev() {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::pinned_staged_historical_backward_unwind_matches_forward_fold"
+  },
+  {
+    "name": "store_pinned_staged_view_immutability_seq_guard",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                        if let Some(opt) = guard\n                            .nom_state\n                            .get(key)\n                            .and_then(|v| v.at_seq(self.staging_seq))",
+    "replace": "                        if let Some(opt) = guard\n                            .nom_state\n                            .get(key)\n                            .and_then(|v| v.at_seq(u64::MAX))",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::pinned_staged_view_immutable_across_staging_freeze_commit_and_reopen"
+  },
+  {
+    "name": "supervisor_preverified_reuses_stale_flags_after_calldata_normalization",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "                    if allow_preverified { preverified } else { None },",
+    "replace": "                    preverified,",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::preverified_normalized_calldata_discards_stale_flags_and_rejects_hash_invalid"
+  },
+  {
+    "name": "supervisor_preverified_disables_contract_receive_rules",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "        let contract_receive_rules =\n            momentum_height >= self.params.community_spork_address_renewal_start_height;",
+    "replace": "        let contract_receive_rules = false;",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::preverified_contract_receive_rules_enforced_at_renewal_height_boundary"
+  },
+  {
+    "name": "supervisor_preverified_skips_momentum_transaction_verify",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "            if let Some(pv) = preverified {\n                self.verifier_ref()\n                    .momentum_transaction_with_preverified(&transaction, Some(pv))?;\n            } else {",
+    "replace": "            if let Some(_pv) = preverified {\n            } else {",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "supervisor::tests::preverified_apply_momentum_rejects_invalid_momentum_transaction"
+  }
+]

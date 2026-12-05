@@ -5,24 +5,47 @@ use std::sync::Arc;
 use zenon_chain::store::Genesis;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash};
-use zenon_nom::{Momentum, MomentumTransaction};
+use zenon_nom::{AccountBlockTransaction, Momentum, MomentumTransaction};
 
 use crate::account_block::new_genesis_account_blocks;
 use crate::config::GenesisConfig;
 use crate::momentum::new_genesis_momentum;
 
 /// Concrete [`Genesis`] implementation holding the deterministic height-1 genesis momentum
-/// transaction and configuration (`genesis.genesis`).
+/// transaction, synthesized genesis account-block transactions, and configuration (`genesis.genesis`).
 pub struct GenesisImpl {
     config: GenesisConfig,
     momentum_transaction: MomentumTransaction,
+    account_block_transactions: Vec<AccountBlockTransaction>,
 }
 
 impl GenesisImpl {
     /// Returns the underlying [`GenesisConfig`] used to synthesize this genesis state.
     #[inline]
+    #[must_use]
     pub fn config(&self) -> &GenesisConfig {
         &self.config
+    }
+
+    /// Zero-clone reference to the synthesized height-1 genesis [`Momentum`].
+    #[inline]
+    #[must_use]
+    pub fn momentum(&self) -> &Momentum {
+        &self.momentum_transaction.momentum
+    }
+
+    /// Zero-clone reference to the synthesized height-1 [`MomentumTransaction`].
+    #[inline]
+    #[must_use]
+    pub fn momentum_transaction(&self) -> &MomentumTransaction {
+        &self.momentum_transaction
+    }
+
+    /// Zero-clone slice of all synthesized height-1 [`AccountBlockTransaction`]s.
+    #[inline]
+    #[must_use]
+    pub fn account_block_transactions(&self) -> &[AccountBlockTransaction] {
+        &self.account_block_transactions
     }
 }
 
@@ -57,10 +80,12 @@ pub fn new_genesis_concrete_with_params(
 ) -> GenesisImpl {
     let account_pool = new_genesis_account_blocks(config, &params);
     let momentum_transaction = new_genesis_momentum(config, &account_pool, params);
+    let account_block_transactions = account_pool.into_transactions();
 
     GenesisImpl {
         config: config.clone(),
         momentum_transaction,
+        account_block_transactions,
     }
 }
 

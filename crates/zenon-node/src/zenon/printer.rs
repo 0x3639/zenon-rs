@@ -16,13 +16,13 @@ use crate::zenon::interfaces::ZenonError;
 /// While syncing, only every fiftieth momentum is printed; once `SyncState::SyncDone`
 /// is reached, every inserted momentum is printed. Every deleted momentum is printed.
 pub struct EventPrinter {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     broadcaster: Arc<dyn Broadcaster>,
 }
 
 impl EventPrinter {
     /// Creates a new [`EventPrinter`] observing `chain` and gated by `broadcaster`'s sync state.
-    pub fn new(chain: Arc<dyn Chain>, broadcaster: Arc<dyn Broadcaster>) -> Self {
+    pub fn new(chain: Arc<Chain>, broadcaster: Arc<dyn Broadcaster>) -> Self {
         Self { chain, broadcaster }
     }
 

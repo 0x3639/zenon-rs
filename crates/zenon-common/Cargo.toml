@@ -6,33 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-alloy-rlp.workspace = true
-base64.workspace = true
-bech32.workspace = true
-blake2.workspace = true
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
-fjall.workspace = true
-fs2.workspace = true
-hex.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
 k256.workspace = true
-lru.workspace = true
-num-bigint.workspace = true
-num-integer.workspace = true
-num-traits.workspace = true
-parking_lot.workspace = true
-prost.workspace = true
-ripemd.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 sha3.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-rand.workspace = true
-tempfile.workspace = true
+zenon-testkit.workspace = true

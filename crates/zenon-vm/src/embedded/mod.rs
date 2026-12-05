@@ -1,4 +1,5 @@
-//! Embedded contract dispatch, spork-variant registry, and PL-8 trailing-bytes check.
+//! Embedded contract dispatch, spork-variant registry, immutable-block [`CalldataCheck`],
+//! and PL-8 trailing-bytes check.
 //!
 //! 1:1 port of Go `vm/embedded/embedded.go`.
 
@@ -13,24 +14,67 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::types::{is_embedded_address, Address};
 use zenon_nom::AccountBlock;
 
-use crate::error::VmResult;
-use crate::vm_context::AccountVmContext;
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::{EmbeddedVmCtx, SporkQuery};
+
+/// Result of canonical ABI calldata validation on an immutable [`AccountBlock`]
+/// (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §5.3, PR #339 without `&mut` mutation or clones).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalldataCheck {
+    /// `block.data` already matches canonical `ABI.pack_method(...)` output byte-for-byte.
+    Canonical,
+    /// `block.data` unpacked cleanly, but its canonical re-encoding differs from `block.data`.
+    ///
+    /// - External block verification deterministically rejects with `VerifierError::AbHashInvalid`.
+    /// - Local unsigned template generation substitutes these canonical bytes before hashing/signing.
+    Normalized(Vec<u8>),
+}
+
+impl CalldataCheck {
+    /// Compares `original` (`block.data`) against `repacked` canonical ABI bytes.
+    #[inline]
+    #[must_use]
+    pub fn compare(original: &[u8], repacked: Vec<u8>) -> Self {
+        if original == repacked.as_slice() {
+            Self::Canonical
+        } else {
+            Self::Normalized(repacked)
+        }
+    }
+
+    /// Returns `true` if the block's calldata was already canonical.
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical(&self) -> bool {
+        matches!(self, Self::Canonical)
+    }
+
+    /// Consumes `self`, returning `Some(canonical_bytes)` if normalization changed the bytes.
+    #[inline]
+    #[must_use]
+    pub fn into_normalized(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Canonical => None,
+            Self::Normalized(bytes) => Some(bytes),
+        }
+    }
+}
 
 /// Executable method of an embedded system contract (`embedded.Method`).
 pub trait EmbeddedMethod: Send + Sync {
     /// Returns the plasma tier required to call this method (`Method.GetPlasma`).
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64>;
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64>;
 
-    /// Statically checks a send block and canonically re-packs `block.data` in place
-    /// (`Method.ValidateSendBlock`).
+    /// Statically checks an immutable send `block` and reports whether `block.data` already
+    /// matches canonical ABI encoding or requires normalization (`Method.ValidateSendBlock`).
     ///
     /// Receives per-instance [`ProtocolParams`] so spork addresses, staking durations, guardian
     /// bounds, etc. never touch mutable global statics.
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()>;
+    ) -> ExecResult<CalldataCheck>;
 
     /// Per-method send rules enforced ONLY once `DynamicPlasmaSpork` is active
     /// (`vm.checkSporkGatedSendRules`).
@@ -48,20 +92,22 @@ pub trait EmbeddedMethod: Send + Sync {
         &self,
         _block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         Ok(())
     }
 
-    /// Executes the contract method against `context` when the VM auto-generates a
+    /// Executes the contract method against `ctx` when the VM auto-generates a
     /// `ContractReceive` block (`Method.ReceiveBlock`).
     ///
-    /// Returns descendant `BlockTypeContractSend` blocks to emit; returning `Err` rolls back
-    /// `context` and refunds any sent tokens.
+    /// Returns descendant `BlockTypeContractSend` blocks to emit; returning
+    /// `Err(ExecError::Revert(_) | ExecError::RevertMsg(_))` rolls back `ctx` to `saved_cp` and
+    /// refunds any sent tokens, whereas `Err(ExecError::VmRunPanic(_))` /
+    /// `Err(ExecError::FatalStore(_))` aborts without producing a status-2 block.
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>>;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>>;
 }
 
 /// Dispatch table for one embedded contract: ABI definition plus method-name map
@@ -130,24 +176,24 @@ impl SporkFlags {
     }
 
     /// Computes the normalized [`SporkFlags`] active at `context`'s acknowledged momentum.
-    pub fn from_context(context: &dyn AccountVmContext) -> Self {
+    pub fn from_context(context: &(impl SporkQuery + ?Sized)) -> ExecResult<Self> {
         let mut bits = 0u8;
-        if context.is_accelerator_spork_enforced() {
+        if context.is_accelerator_spork_enforced()? {
             bits |= Self::ACCELERATOR;
         }
-        if context.is_bridge_and_liquidity_spork_enforced() {
+        if context.is_bridge_and_liquidity_spork_enforced()? {
             bits |= Self::BRIDGE_AND_LIQUIDITY;
         }
-        if context.is_htlc_spork_enforced() {
+        if context.is_htlc_spork_enforced()? {
             bits |= Self::HTLC;
         }
-        if context.is_dynamic_plasma_spork_enforced() {
+        if context.is_dynamic_plasma_spork_enforced()? {
             bits |= Self::DYNAMIC_PLASMA;
         }
-        if context.is_ptlc_spork_enforced() {
+        if context.is_ptlc_spork_enforced()? {
             bits |= Self::PTLC;
         }
-        Self(bits).normalize()
+        Ok(Self(bits).normalize())
     }
 
     #[inline]
@@ -183,8 +229,8 @@ impl SporkFlags {
 
 /// Computes the variant-table index (`0..32`) for `context` (`embedded.sporkVariantKey`).
 #[inline]
-pub fn spork_variant_key(context: &dyn AccountVmContext) -> usize {
-    SporkFlags::from_context(context).index()
+pub fn spork_variant_key(context: &(impl SporkQuery + ?Sized)) -> ExecResult<usize> {
+    Ok(SporkFlags::from_context(context)?.index())
 }
 
 type VariantTable = [HashMap<Address, SimpleContract>; SporkFlags::COMBINATIONS];
@@ -209,16 +255,10 @@ fn variants() -> &'static VariantTable {
     EMBEDDED_VARIANTS.get_or_init(build_embedded_variants)
 }
 
-/// Resolves an embedded contract method by contract `address` and `abi_selector` bytes
-/// (`embedded.GetEmbeddedMethod`).
-///
-/// - Returns `Err(VmError::NotContractAddress)` if `address` is not an embedded contract address.
-/// - Returns `Err(VmError::ContractDoesntExist)` if no contract is active at `address` under the
-///   context's spork state.
-/// - Returns `Err(VmError::ContractMethodNotFound)` if the selector does not resolve to an active
-///   method on that contract.
-pub fn get_embedded_method(
-    context: &dyn AccountVmContext,
+/// Pure spork-flag lookup resolving an embedded contract method by `sporks`, `address`, and
+/// `abi_selector`.
+pub fn get_embedded_method_for_flags(
+    sporks: SporkFlags,
     address: Address,
     abi_selector: &[u8],
 ) -> Result<Arc<dyn EmbeddedMethod>, VmError> {
@@ -226,7 +266,7 @@ pub fn get_embedded_method(
         return Err(VmError::NotContractAddress);
     }
 
-    let contracts_map = &variants()[spork_variant_key(context)];
+    let contracts_map = &variants()[sporks.normalize().index()];
     let Some(contract) = contracts_map.get(&address) else {
         return Err(VmError::ContractDoesntExist);
     };
@@ -239,14 +279,30 @@ pub fn get_embedded_method(
     Err(VmError::ContractMethodNotFound)
 }
 
-/// Verifies that `data` carries no trailing bytes past the canonical ABI-encoded arguments of the
-/// selected embedded method (`embedded.CheckNoTrailingBytes`, PR #339 / PL-8).
+/// Resolves an embedded contract method by contract `address` and `abi_selector` bytes
+/// (`embedded.GetEmbeddedMethod`).
 ///
-/// Returns `Ok(())` when `address` is not an embedded contract, `data.len() <= 4`, the contract
-/// or selector is unknown, or unpacking/packing fails (deferring those errors to
-/// `ValidateSendBlock`). Returns `Err(VmError::AbDataTrailingBytes)` when `repacked.len() + 4 != data.len()`.
-pub fn check_no_trailing_bytes(
-    context: &dyn AccountVmContext,
+/// - Returns `Err(ExecError::Revert(VmError::NotContractAddress))` if `address` is not an embedded
+///   contract address.
+/// - Returns `Err(ExecError::Revert(VmError::ContractDoesntExist))` if no contract is active at
+///   `address` under the context's spork state.
+/// - Returns `Err(ExecError::Revert(VmError::ContractMethodNotFound))` if the selector does not
+///   resolve to an active method on that contract.
+pub fn get_embedded_method(
+    context: &(impl SporkQuery + ?Sized),
+    address: Address,
+    abi_selector: &[u8],
+) -> ExecResult<Arc<dyn EmbeddedMethod>> {
+    if !is_embedded_address(address) {
+        return Err(ExecError::Revert(VmError::NotContractAddress));
+    }
+    let sporks = SporkFlags::from_context(context)?;
+    get_embedded_method_for_flags(sporks, address, abi_selector).map_err(ExecError::Revert)
+}
+
+/// Pure spork-flag trailing-bytes check (`embedded.CheckNoTrailingBytes`, PR #339 / PL-8).
+pub fn check_no_trailing_bytes_for_flags(
+    sporks: SporkFlags,
     address: Address,
     data: &[u8],
 ) -> Result<(), VmError> {
@@ -254,7 +310,7 @@ pub fn check_no_trailing_bytes(
         return Ok(());
     }
 
-    let contracts_map = &variants()[spork_variant_key(context)];
+    let contracts_map = &variants()[sporks.normalize().index()];
     let Some(contract) = contracts_map.get(&address) else {
         return Ok(());
     };
@@ -262,12 +318,29 @@ pub fn check_no_trailing_bytes(
     contract.abi.check_no_trailing_bytes(data)
 }
 
+/// Verifies that `data` carries no trailing bytes past the canonical ABI-encoded arguments of the
+/// selected embedded method (`embedded.CheckNoTrailingBytes`, PR #339 / PL-8).
+///
+/// Returns `Ok(())` when `address` is not an embedded contract, `data.len() <= 4`, the contract
+/// or selector is unknown, or unpacking/packing fails (deferring those errors to
+/// `ValidateSendBlock`). Returns `Err(ExecError::Revert(VmError::AbDataTrailingBytes))` when
+/// `repacked.len() + 4 != data.len()`.
+pub fn check_no_trailing_bytes(
+    context: &(impl SporkQuery + ?Sized),
+    address: Address,
+    data: &[u8],
+) -> ExecResult<()> {
+    if !is_embedded_address(address) || data.len() <= 4 {
+        return Ok(());
+    }
+    let sporks = SporkFlags::from_context(context)?;
+    check_no_trailing_bytes_for_flags(sporks, address, data).map_err(ExecError::Revert)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
     use zenon_abi::abi::AbiValue;
     use zenon_abi::constants::ALPHANET_PLASMA_TABLE;
     use zenon_abi::definition::{
@@ -276,17 +349,12 @@ mod tests {
         EMERGENCY_METHOD_NAME, FUSE_METHOD_NAME, POINT_TYPE_ED25519,
         RECLAIM_WITH_SIGNATURE_PTLC_METHOD_NAME, SET_VARIABLES_METHOD_NAME, UPDATE_METHOD_NAME,
     };
-    use zenon_chain::store::{Account, AccountMailbox, Cache, Momentum};
-    use zenon_chain::ChainError;
-    use zenon_common::db::{Db, Patch};
+    use zenon_common::encoding::hex::encode_hex;
     use zenon_common::params::ProtocolParams;
-    use zenon_common::ticker::Ticker;
     use zenon_common::types::{
-        AccountHeader, Address, Hash, HashHeight, PillarDelegationDetail, ZenonTokenStandard,
-        ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, LIQUIDITY_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
+        Address, Hash, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, LIQUIDITY_CONTRACT, PLASMA_CONTRACT,
+        PTLC_CONTRACT,
     };
-    use zenon_consensus::{ConsensusError, EpochStats, PillarReader};
-    use zenon_nom::{AccountBlock, Momentum as NomMomentum};
 
     use super::*;
 
@@ -314,120 +382,30 @@ mod tests {
         }
     }
 
-    impl PillarReader for SporkTestContext {
-        fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError> {
-            Ok(HashMap::new())
-        }
-        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
-            unreachable!()
-        }
-        fn epoch_stats(&self, _: u64) -> Result<Option<EpochStats>, ConsensusError> {
-            Ok(None)
-        }
-        fn get_pillar_delegations_by_epoch(
-            &self,
-            _: u64,
-        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
-            Ok(HashMap::new())
-        }
-    }
-
-    impl Account for SporkTestContext {
-        fn identifier(&self) -> HashHeight {
-            HashHeight::ZERO
-        }
-        fn address(&self) -> Address {
-            Address::ZERO
-        }
-        fn storage(&self) -> Arc<dyn Db> {
-            unreachable!()
-        }
-        fn frontier(&self) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn by_height(&self, _: u64) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn more_by_height(&self, _: u64, _: u64) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_balance(&self, _: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn set_balance(&self, _: ZenonTokenStandard, _: &BigInt) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-            Ok(HashMap::new())
-        }
-        fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn add_chain_plasma(&self, _: u64) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn mark_as_received(&self, _: Hash) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn is_received(&self, _: Hash) -> bool {
-            false
-        }
-        fn sequencer_front(
-            &self,
-            _: &dyn AccountMailbox,
-        ) -> Result<Option<AccountHeader>, ChainError> {
-            Ok(None)
-        }
-        fn sequencer_pop_front(&self) {}
-        fn apply(&self, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn snapshot(&self) -> Arc<dyn Account> {
-            unreachable!()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-    }
-
-    impl AccountVmContext for SporkTestContext {
+    impl SporkQuery for SporkTestContext {
         fn params(&self) -> &Arc<ProtocolParams> {
             &self.params
         }
-        fn cache_store(&self) -> Option<Arc<dyn Cache>> {
-            None
+        fn is_accelerator_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(self.accelerator)
         }
-        fn momentum_store(&self) -> Option<Arc<dyn Momentum>> {
-            None
+        fn is_htlc_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(self.htlc)
         }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(None)
+        fn is_bridge_and_liquidity_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(self.bridge_and_liquidity)
         }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            NomMomentum::default()
+        fn is_dynamic_plasma_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(self.dynamic_plasma)
         }
-        fn save(&mut self) {}
-        fn reset(&mut self) {}
-        fn done(&mut self) {}
-        fn add_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn sub_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn is_accelerator_spork_enforced(&self) -> bool {
-            self.accelerator
+        fn is_ptlc_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(self.ptlc)
         }
-        fn is_htlc_spork_enforced(&self) -> bool {
-            self.htlc
+        fn is_embedded_refund_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(false)
         }
-        fn is_bridge_and_liquidity_spork_enforced(&self) -> bool {
-            self.bridge_and_liquidity
-        }
-        fn is_dynamic_plasma_spork_enforced(&self) -> bool {
-            self.dynamic_plasma
-        }
-        fn is_ptlc_spork_enforced(&self) -> bool {
-            self.ptlc
+        fn is_epoch_reward_terms_spork_enforced(&self) -> ExecResult<bool> {
+            Ok(false)
         }
     }
 
@@ -489,7 +467,7 @@ mod tests {
                     r#"{{"address":"{}", "name":"{}", "id":"{}", "signature":"{}"}}"#,
                     addr,
                     method.name,
-                    hex::encode(method.id()),
+                    encode_hex(method.id().as_slice()),
                     method.sig()
                 ));
             }
@@ -767,7 +745,7 @@ z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0 UpdateToken 52500";
                 dynamic_plasma: key & 8 != 0,
                 ptlc: key & 16 != 0,
             };
-            let table = &variants()[spork_variant_key(&ctx)];
+            let table = &variants()[spork_variant_key(&ctx).unwrap()];
             let mut lines: Vec<String> = Vec::new();
             for (addr, contract) in table {
                 for (name, method) in &contract.methods {
@@ -866,10 +844,9 @@ z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0 UpdateToken 52500";
         // CheckNoTrailingBytes sees BridgeContract under HTLC-only ladder.
         let mut data = ABI_BRIDGE.pack_method_panic(EMERGENCY_METHOD_NAME, &[]);
         data.push(0);
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, BRIDGE_CONTRACT, &data),
-            Err(VmError::AbDataTrailingBytes)
-        );
+        assert!(check_no_trailing_bytes(&ctx, BRIDGE_CONTRACT, &data)
+            .unwrap_err()
+            .is_vm_error(VmError::AbDataTrailingBytes));
     }
 
     /// 1:1 port of Go `vm/embedded/check_trailing_bytes_test.go`.
@@ -880,46 +857,32 @@ z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0 UpdateToken 52500";
         let clean = ABI_PLASMA.pack_method_panic(FUSE_METHOD_NAME, &[beneficiary.into()]);
 
         // Clean canonical data
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &clean),
-            Ok(())
-        );
+        assert!(check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &clean).is_ok());
 
         // 1 trailing byte
         let mut plus_one = clean.clone();
         plus_one.push(0x00);
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &plus_one),
-            Err(VmError::AbDataTrailingBytes)
-        );
+        assert!(check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &plus_one)
+            .unwrap_err()
+            .is_vm_error(VmError::AbDataTrailingBytes));
 
         // 1 MiB trailing bytes
         let mut plus_mib = clean;
         plus_mib.extend(std::iter::repeat_n(0u8, 1 << 20));
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &plus_mib),
-            Err(VmError::AbDataTrailingBytes)
-        );
+        assert!(check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &plus_mib)
+            .unwrap_err()
+            .is_vm_error(VmError::AbDataTrailingBytes));
 
         // Non-embedded address
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, beneficiary, b"any data"),
-            Ok(())
-        );
+        assert!(check_no_trailing_bytes(&ctx, beneficiary, b"any data").is_ok());
 
         // Short data <= 4 bytes
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &[0x01, 0x02]),
-            Ok(())
-        );
+        assert!(check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &[0x01, 0x02]).is_ok());
 
         // Unknown selector
         let mut bad_sel = vec![0xde, 0xad, 0xbe, 0xef];
         bad_sel.extend_from_slice(&[0u8; 32]);
-        assert_eq!(
-            check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &bad_sel),
-            Ok(())
-        );
+        assert!(check_no_trailing_bytes(&ctx, PLASMA_CONTRACT, &bad_sel).is_ok());
     }
 
     /// 1:1 port of Go `vm/embedded/ptlc_reclaim_methods_test.go::TestPtlcReclaimLockMethodsBehindPtlcSpork`.
@@ -954,30 +917,31 @@ z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0 UpdateToken 52500";
         let post = SporkTestContext::all_enforced(true);
 
         for (name, data) in calls {
-            assert_eq!(
-                get_embedded_method(&pre, PTLC_CONTRACT, &data).err(),
-                Some(VmError::ContractDoesntExist),
+            assert!(
+                get_embedded_method(&pre, PTLC_CONTRACT, &data)
+                    .err()
+                    .is_some_and(|e| e.is_vm_error(VmError::ContractDoesntExist)),
                 "{name} before PTLC spork"
             );
             let method = get_embedded_method(&post, PTLC_CONTRACT, &data)
                 .unwrap_or_else(|e| panic!("{name} after PTLC spork: {e}"));
             assert!(method.get_plasma(&ALPHANET_PLASMA_TABLE).is_ok());
 
-            assert_eq!(
-                check_no_trailing_bytes(&post, PTLC_CONTRACT, &data),
-                Ok(()),
+            assert!(
+                check_no_trailing_bytes(&post, PTLC_CONTRACT, &data).is_ok(),
                 "{name} clean"
             );
             let mut trailing = data.clone();
             trailing.push(0);
-            assert_eq!(
-                check_no_trailing_bytes(&post, PTLC_CONTRACT, &trailing),
-                Err(VmError::AbDataTrailingBytes),
+            assert!(
+                check_no_trailing_bytes(&post, PTLC_CONTRACT, &trailing)
+                    .unwrap_err()
+                    .is_vm_error(VmError::AbDataTrailingBytes),
                 "{name} trailing byte"
             );
         }
 
-        // Also ensure unused definition import check doesn't trigger: verify ABI_PTLC has 6 methods
+        // Verify ABI_PTLC has 6 methods
         assert_eq!(definition::ABI_PTLC.methods.len(), 6);
     }
 }

@@ -9,7 +9,7 @@ sidebar_position: 2
 `znnd` uses the same CLI flags, default ports, and `config.json` layout as `go-zenon`.
 
 :::caution Separate Data Directory from `go-zenon`
-`zenon-rs` stores chain state in a pure-Rust **`fjall` LSM** database rather than `goleveldb`. **Do not** point `zenon-rs` at an existing `go-zenon` data directory (`~/.znn` or `~/Library/znn`). Always pass a fresh `--data` path when running alongside `go-zenon`.
+`zenon-rs` v2 keeps the whole ledger in **`zenon-store`** (`<DataDir>/nom/state.db`, `nom/history/`, `nom/write_once/`) rather than `goleveldb`. It cannot read an existing `go-zenon` data directory (`~/.znn` or `~/Library/znn`) or a zenon-rs v1 `fjall` data directory: `znnd` detects either layout in `nom/`, `cache/`, `consensus/` or `network/` and refuses to start instead of creating an empty ledger next to it. Always pass a fresh `--data` path when running alongside `go-zenon`.
 :::
 
 ## Start Syncing Mainnet
@@ -52,7 +52,7 @@ curl -s http://127.0.0.1:35997 \
 
 ## Cold Syncing a Post-`Libp2pSpork` Network
 
-On networks where `Libp2pSpork` is already active and legacy DevP2P peers are no longer available, set `"P2PBackend": "libp2p"` in `config.json` (matching upstream `go-zenon` PR `#121`) so `znnd` starts directly on the libp2p stack from `height = 1`:
+On networks where `Libp2pSpork` is already active and legacy DevP2P peers are no longer available, set `"P2PBackend": "libp2p"` in `config.json` (matching upstream `go-zenon` PR `#121`) so `znnd` starts directly on the post-spork P2P-A stack (`/znn/eth/1`, `/znn/kad/1.0.0`) from `height = 1`:
 
 ```json
 {
@@ -67,4 +67,6 @@ On networks where `Libp2pSpork` is already active and legacy DevP2P peers are no
 
 ## Clean Shutdown
 
-Send `SIGINT` (`Ctrl+C`) or `SIGTERM` to flush `fjall` write buffers and close P2P/RPC listeners cleanly. Abrupt process termination (`SIGKILL`) recovers from the `fjall` write-ahead log (tested in Phase 7A of the mixed-validator fuzz suite). Hardware power-loss recovery is not exercised by that test, and writes committed without an explicit `fsync` can still be lost on sudden power failure.
+Send `SIGINT` (`Ctrl+C`) or `SIGTERM` for a graceful `Node::stop`: the Pillar producer stops first, the HTTP/WebSocket RPC servers drain in-flight requests for up to `5 s`, P2P shuts down, and the Stage-5 flusher writes and `fdatasync`s every staged momentum before the store closes.
+
+After an abrupt `SIGKILL`, the store reopens at its last committed `redb` transaction and `HeightLog` truncates any tail that transaction did not cover; momentums that were still staged in memory are fetched again from peers. `crates/zenon-store/tests/sigkill_chaos.rs` exercises this with real `kill -9` crashes, and Phase 7A of the mixed-validator fuzz suite kills live nodes mid-production. Hardware power-loss recovery is not exercised by either test.

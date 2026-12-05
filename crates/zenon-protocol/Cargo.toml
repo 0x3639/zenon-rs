@@ -6,27 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-alloy-rlp.workspace = true
-bytes.workspace = true
-futures.workspace = true
-lru.workspace = true
-parking_lot.workspace = true
-rand.workspace = true
-thiserror.workspace = true
+ed25519-dalek.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
 zenon-abi.workspace = true
 zenon-chain.workspace = true
 zenon-common.workspace = true
 zenon-consensus.workspace = true
 zenon-nom.workspace = true
 zenon-p2p.workspace = true
+zenon-pow.workspace = true
+zenon-store.workspace = true
 zenon-vm.workspace = true
 
 [dev-dependencies]
-hex.workspace = true
-num-bigint.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 zenon-genesis.workspace = true
+zenon-testkit.workspace = true

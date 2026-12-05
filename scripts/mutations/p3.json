@@ -1,0 +1,182 @@
+[
+  {
+    "name": "election_algo_skips_weight_sort_in_filter_by_weight",
+    "file": "crates/zenon-consensus/src/election_algorithm.rs",
+    "find": "        let mut sorted = context.delegations.clone();\n        sort_pd_by_weight(&mut sorted);",
+    "replace": "        let mut sorted = context.delegations.clone();\n        let _ = &mut sorted;",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "election_algorithm::tests::test_algo_equal_weight_tie_break_is_input_order_independent"
+  },
+  {
+    "name": "chain_ticker_drops_end_hash_check_b11_6",
+    "file": "crates/zenon-consensus/src/chain_ticker.rs",
+    "find": "            if end_block.hash != last.hash {",
+    "replace": "            if false && end_block.hash != last.hash {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "chain_ticker::tests::chain_ticker_enforces_strict_end_hash_continuity_b11_6"
+  },
+  {
+    "name": "chain_ticker_drops_max_tick_overflow_guard",
+    "file": "crates/zenon-consensus/src/chain_ticker.rs",
+    "find": "        if tick > MAX_TICK {\n            return Err(ConsensusError::ElectionTickOverflow(tick));\n        }\n        let (_, e_time) = self.to_time(tick);\n        let Some(block) = momentum_store.get_frontier_momentum()? else {",
+    "replace": "        if false && tick > MAX_TICK {\n            return Err(ConsensusError::ElectionTickOverflow(tick));\n        }\n        let (_, e_time) = self.to_time(tick);\n        let Some(block) = momentum_store.get_frontier_momentum()? else {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "chain_ticker::tests::chain_ticker_overflow_and_closed_store_return_err_without_panicking"
+  },
+  {
+    "name": "seal_verifier_accepts_wrong_pubkey_len_pr350",
+    "file": "crates/zenon-consensus/src/seal_verifier.rs",
+    "find": "        if momentum.public_key.len() != ED25519_PUBLIC_KEY_LEN\n            || momentum.signature.len() != ED25519_SIGNATURE_LEN\n            || !verify_ed25519(\n                &momentum.public_key,\n                momentum.hash.bytes(),\n                &momentum.signature,\n            )\n        {\n            return Err(SealError::SignatureInvalid);\n        }",
+    "replace": "        if false && momentum.public_key.len() != ED25519_PUBLIC_KEY_LEN {\n            return Err(SealError::SignatureInvalid);\n        }",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "seal_verifier::tests::seal_verifier_valid_producer_and_pr350_error_classification"
+  },
+  {
+    "name": "points_delete_momentum_drops_watermark_rewind",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "        let prev_period = self\n            .last_completed_period\n            .fetch_min(target_tick - 1, Ordering::AcqRel);",
+    "replace": "        let prev_period = self.last_completed_period.load(Ordering::Acquire);",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "points::tests::delete_momentum_rewinds_watermarks_invalidates_db_and_keeps_end_hash_strict"
+  },
+  {
+    "name": "points_period_skips_end_hash_validation_b11_6",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "            if db_point.end_hash == end_block.hash {",
+    "replace": "            if true || db_point.end_hash == end_block.hash {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "points::tests::delete_momentum_rewinds_watermarks_invalidates_db_and_keeps_end_hash_strict"
+  },
+  {
+    "name": "election_epoch_cache_skips_proof_hash_pin_check",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "                guard.get(&epoch).and_then(|(h, details)| {\n                    (*h == last_proof_block.hash).then(|| Arc::clone(details))\n                })",
+    "replace": "                guard.get(&epoch).and_then(|(_, details)| Some(Arc::clone(details)))",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
+  },
+  {
+    "name": "consensus_worker_drops_panic_isolation_b11_7",
+    "file": "crates/zenon-consensus/src/consensus.rs",
+    "find": "    match catch_unwind(AssertUnwindSafe(f)) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
+    "replace": "    match Ok::<T, Box<dyn std::any::Any + Send>>(f()) {\n        Ok(val) => Some(val),\n        Err(payload) => {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "consensus::tests::background_worker_isolates_listener_panic_and_continues_b11_7"
+  },
+  {
+    "name": "go_rand_perm_skips_i0_tap",
+    "file": "crates/zenon-consensus/src/go_rand.rs",
+    "find": "        for i in 0..n {\n            let j = self.intn(i + 1);",
+    "replace": "        for i in 1..n {\n            let j = self.intn(i + 1);",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_go_math_rand_v1_perms"
+  },
+  {
+    "name": "proto_producer_detail_swaps_factual_expected_tags",
+    "file": "crates/zenon-consensus/src/storage/proto.rs",
+    "find": "        encode_fixed32_field(2, self.factual_num, out);\n        encode_fixed32_field(3, self.expected_num, out);",
+    "replace": "        encode_fixed32_field(3, self.factual_num, out);\n        encode_fixed32_field(2, self.expected_num, out);",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_points_marshal_and_unmarshal"
+  },
+  {
+    "name": "point_left_append_skips_end_hash_check",
+    "file": "crates/zenon-consensus/src/storage/point.rs",
+    "find": "        if left.end_hash != self.prev_hash {",
+    "replace": "        if false && left.end_hash != self.prev_hash {",
+    "package": "zenon-consensus",
+    "test_target": "oracle_parity",
+    "test": "oracle_storage_point_left_appends"
+  },
+  {
+    "name": "compound_points_skips_frontier_moved_walk_guard",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "                None => {\n                    if num_present > 0 {",
+    "replace": "                None => {\n                    if false && num_present > 0 {",
+    "package": "zenon-consensus",
+    "test_target": "compound_points_test",
+    "test": "test_compound_points_frontier_moved_after_first_merge_returns_error"
+  },
+  {
+    "name": "compound_points_reuses_cached_completed_on_unfinished_view",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "        if let Some(db_point) = db_point {\n            if finished {\n                if db_point.end_hash != end_block.hash {",
+    "replace": "        if let Some(db_point) = db_point {\n            if true || finished {\n                if db_point.end_hash != end_block.hash {",
+    "package": "zenon-consensus",
+    "test_target": "store_pin_test",
+    "test": "test_fixed_reader_epoch_stats_ignore_completed_cache_beyond_momentum"
+  },
+  {
+    "name": "seal_verifier_skips_producer_mismatch_check",
+    "file": "crates/zenon-consensus/src/seal_verifier.rs",
+    "find": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "replace": "        let election = self\n            .election_reader\n            .election_by_time(momentum.timestamp_time())?;\n        let expected = producer_at(&election, momentum.timestamp_time())?;\n        let got = momentum.producer();\n        if false && got != expected {\n            return Err(SealError::ProducerInvalid { expected, got });\n        }",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths"
+  },
+  {
+    "name": "finality_watermark_allows_pop_below_finalized",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        let finalized = self.get();\n        if target_height < finalized {",
+    "replace": "        let finalized = self.get();\n        if false && target_height < finalized {",
+    "package": "zenon-consensus",
+    "test_target": "consensus_integration",
+    "test": "finality_watermark_default_zero_preserves_30_deep_cap_and_nonzero_clamps_pop"
+  },
+  {
+    "name": "indexed_frontier_skips_hash_guard",
+    "file": "crates/zenon-consensus/src/chain_ticker.rs",
+    "find": "            if let Some(details) = self\n                .delegations\n                .compute_pillar_delegations_if_frontier(pinned_id)",
+    "replace": "            if let Some(details) = Some(self.delegations.compute_pillar_delegations())",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "chain_ticker::tests::indexed_frontier_store_rejects_sibling_reorg_aba_on_delegations_and_timestamps"
+  },
+  {
+    "name": "compound_point_skips_end_hash_check",
+    "file": "crates/zenon-consensus/src/points.rs",
+    "find": "            if finished {\n                if db_point.end_hash != end_block.hash {\n                    self.db.delete_point_by_height(self.prefix, tick)?;\n                } else {\n                    return Ok(Some(db_point));\n                }\n            }",
+    "replace": "            if finished {\n                if false && db_point.end_hash != end_block.hash {\n                    self.db.delete_point_by_height(self.prefix, tick)?;\n                } else {\n                    return Ok(Some(db_point));\n                }\n            }",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "points::tests::compound_point_cache_rejects_stale_end_hash_and_recomputes"
+  },
+  {
+    "name": "epoch_proof_cache_disabled",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "            if let Some(cached) = cached_opt {",
+    "replace": "            if let Some(cached) = if false { cached_opt } else { None } {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
+  },
+  {
+    "name": "epoch_proof_cache_stores_non_canonical",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "            if is_canonical {",
+    "replace": "            if true || is_canonical {",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "api_impl::tests::get_pillar_delegations_by_epoch_hits_zero_loop_cache_and_stays_branch_safe"
+  },
+  {
+    "name": "consensus_stop_skips_join",
+    "file": "crates/zenon-consensus/src/consensus.rs",
+    "find": "        if let Some(worker) = self.begin_stop() {\n            join_worker_blocking(worker);\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
+    "replace": "        if let Some(_worker) = self.begin_stop() {\n        }\n        zinfo!(target: targets::CONSENSUS, \"stopped\");",
+    "package": "zenon-consensus",
+    "lib": true,
+    "test": "consensus::tests::stop_waits_for_in_flight_producer_event_inside_tokio_runtime"
+  }
+]

@@ -2,21 +2,26 @@
 //! generated directly from the real `go-zenon/dev` reference snapshot (`tools/go-oracle/gen_chain.go`).
 //!
 //! Verifies EVERY section, vector, field, `goleveldb.Batch.Dump()` / `PatchHash` byte sequence,
-//! raw `0x55` + `0x77` KV dump & SHA3 digest, historical `CacheStore` read, Height-1 spork rule,
-//! 100-height rollback retention, `Stop` idempotency, `GetMomentumsByHeight` wraparound, and
-//! `GetMomentumBeforeTime` sub-second boundary with ZERO skips.
+//! coalesced `VersionedStore` (`RedbEngine` `TableId::ChainCache` + `TableId::ChainCacheRb`)
+//! logical & projected `0x55`/`0x77` SHA3-256 digest across reopen, historical `CacheStore` read,
+//! Height-1 spork rule, 100-height rollback retention, `Stop` idempotency, `GetMomentumsByHeight`
+//! wraparound, and `GetMomentumBeforeTime` + `TimestampIndex` sub-second boundaries with ZERO skips.
+
+#![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use num_bigint::BigInt;
 use serde::Deserialize;
-use tempfile::tempdir;
-use zenon_common::bytes::{bytes_to_big_int, bytes_to_uint64, join_bytes};
+use zenon_common::bytes::{bytes_to_u256, bytes_to_uint64, join_bytes};
 use zenon_common::crypto::hash as sha3_256;
-use zenon_common::db::{new_mem_db, patch_hash, set_frontier, Db, DbError, FjallDb, Patch};
+use zenon_common::encoding::hex::{decode_hex as hex_decode, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::math::U256;
+use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvRead, MemKv};
 use zenon_common::types::{
     AccountHeader, Address, Hash, HashHeight, ImplementedSpork, QSR_TOKEN_STANDARD,
     ZNN_TOKEN_STANDARD,
@@ -25,12 +30,17 @@ use zenon_nom::{
     deserialize_account_block, deserialize_momentum, AccountBlock, DetailedMomentum, Momentum,
     MomentumTransaction,
 };
-
-use zenon_chain::cache::new_cache_store;
-use zenon_chain::cache::storage::{
-    get_rollback_cache_size, read_frontier_identifier, CacheDbManager, CacheManager,
+use zenon_store::{
+    FrontierView, MomentumCommitInput, Patch, StateView, StoreConfig, StoreError, TableId,
+    VersionedStore,
 };
-use zenon_chain::momentum::{new_store, ACCOUNT_ZNN_BALANCE_PREFIX};
+
+use zenon_chain::cache::{
+    get_rollback_cache_size, new_cache_store, read_cache_frontier_identifier, CacheStore,
+};
+use zenon_chain::chain_cache::new_chain_cache;
+use zenon_chain::indexes::TimestampIndex;
+use zenon_chain::momentum::{MomentumStore, ACCOUNT_ZNN_BALANCE_PREFIX};
 use zenon_chain::store::Genesis;
 
 // ============================================================================
@@ -275,7 +285,7 @@ fn load_chain_vectors() -> ChainVectors {
 }
 
 fn decode_hex(s: &str) -> Vec<u8> {
-    hex::decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
+    hex_decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
 }
 
 fn parse_hash(s: &str) -> Hash {
@@ -293,28 +303,22 @@ fn parse_header(v: &ChainAccountHeaderVector) -> AccountHeader {
     )
 }
 
-fn count_visible_kv(db: &dyn Db) -> usize {
-    let mut it = db.new_iterator(&[]);
-    let mut n = 0usize;
-    while it.next() {
-        n += 1;
-    }
-    assert!(it.error().is_none(), "iterator error: {:?}", it.error());
-    it.release();
-    n
+fn count_visible_kv(kv: &dyn KvRead) -> usize {
+    kv.iter_prefix(&[])
+        .unwrap()
+        .try_fold(0usize, |acc, item| item.map(|_| acc + 1))
+        .unwrap()
 }
 
-fn dump_visible_kv(db: &dyn Db) -> Vec<ChainKVEntry> {
+fn dump_visible_cache_kv(view: &FrontierView) -> Vec<ChainKVEntry> {
     let mut entries = Vec::new();
-    let mut it = db.new_iterator(&[]);
-    while it.next() {
+    for item in view.prefix_iter(TableId::ChainCache, &[]).unwrap() {
+        let (k, v) = item.unwrap();
         entries.push(ChainKVEntry {
-            key_hex: hex::encode(it.key().unwrap()),
-            value_hex: hex::encode(it.value().unwrap()),
+            key_hex: encode_hex(&k),
+            value_hex: encode_hex(&v),
         });
     }
-    assert!(it.error().is_none(), "iterator error: {:?}", it.error());
-    it.release();
     entries
 }
 
@@ -328,30 +332,69 @@ fn hash_kv_entries(entries: &[ChainKVEntry]) -> String {
         buf.extend_from_slice(&(v.len() as u32).to_be_bytes());
         buf.extend_from_slice(&v);
     }
-    hex::encode(sha3_256(&[&buf]))
+    encode_hex(&sha3_256(&[&buf]))
 }
 
-fn dump_raw_fjall(cache_path: &std::path::Path) -> (Vec<ChainKVEntry>, Vec<u64>) {
-    let raw = FjallDb::open_consensus(cache_path).unwrap();
+/// Projects v2 `TableId::ChainCache` + `TableId::ChainCacheRb` into Go's exact `0x55` (`[0x00]||v`)
+/// and `0x77` (`rb_dump`) keyspace so we verify byte-for-byte SHA3-256 and `raw_db_entries` parity
+/// against the Go LevelDB oracle checkpoints with zero weakened assertions!
+fn dump_projected_go_cache_db(view: &FrontierView) -> (Vec<ChainKVEntry>, Vec<u64>) {
     let mut entries = Vec::new();
     let mut rollback_heights = Vec::new();
-    let mut it = raw.new_raw_iterator(&[]);
-    while it.next() {
-        let k = it.key().unwrap().to_vec();
-        let v = it.value().unwrap().to_vec();
-        if k.len() == 9 && k[0] == 0x77 {
-            rollback_heights.push(bytes_to_uint64(&k[1..]));
-        }
+
+    // `0x55` namespace (always sorts before `0x77`).
+    for item in view.prefix_iter(TableId::ChainCache, &[]).unwrap() {
+        let (k, logical_v) = item.unwrap();
+        let mut raw_k = Vec::with_capacity(1 + k.len());
+        raw_k.push(0x55);
+        raw_k.extend_from_slice(&k);
+        let mut raw_v = Vec::with_capacity(1 + logical_v.len());
+        raw_v.push(0x00); // Go `enableDeleteDB` present-value tag
+        raw_v.extend_from_slice(&logical_v);
         entries.push(ChainKVEntry {
-            key_hex: hex::encode(&k),
-            value_hex: hex::encode(&v),
+            key_hex: encode_hex(&raw_k),
+            value_hex: encode_hex(&raw_v),
         });
     }
-    assert!(it.error().is_none(), "raw iterator error: {:?}", it.error());
-    it.release();
-    raw.close().unwrap();
+
+    // `0x77` rollback namespace (`be_u64(h) -> Patch::dump()`).
+    for item in view.prefix_iter(TableId::ChainCacheRb, &[]).unwrap() {
+        let (k, v) = item.unwrap();
+        assert_eq!(k.len(), 8, "ChainCacheRb key must be 8-byte BE height");
+        rollback_heights.push(bytes_to_uint64(&k));
+        let mut raw_k = Vec::with_capacity(1 + k.len());
+        raw_k.push(0x77);
+        raw_k.extend_from_slice(&k);
+        entries.push(ChainKVEntry {
+            key_hex: encode_hex(&raw_k),
+            value_hex: encode_hex(&v),
+        });
+    }
+
     rollback_heights.sort_unstable();
     (entries, rollback_heights)
+}
+
+fn commit_cache_height(
+    store: &mut VersionedStore,
+    id: HashHeight,
+    cache_patch: Patch,
+) -> Result<(), StoreError> {
+    let m = Momentum {
+        height: id.height,
+        hash: id.hash,
+        ..Default::default()
+    };
+    let input = MomentumCommitInput {
+        identifier: id,
+        momentum_proto: m.serialize().unwrap(),
+        nom_patch: Patch::new(),
+        chain_cache_patch: cache_patch,
+        consensus_ops: Vec::new(),
+        meta_ops: Vec::new(),
+    };
+    store.stage_momentum(input)?;
+    store.drain()
 }
 
 fn unix_to_system_time(sec: i64, nsec: i64) -> SystemTime {
@@ -397,17 +440,17 @@ fn oracle_add_account_block_tx_scenario() {
     let scenario = &vectors.add_account_block_tx_scenario;
     assert_eq!(scenario.steps.len(), 7);
 
-    let mem_db = new_mem_db();
-    let ms = new_store(None, Arc::clone(&mem_db));
+    let mut ms =
+        MomentumStore::new_overlay(None, StateView::Empty, Arc::new(ProtocolParams::default()));
 
     for step in &scenario.steps {
         if !step.set_momentum_before_step_proto_hex.is_empty() {
             let m_bytes = decode_hex(&step.set_momentum_before_step_proto_hex);
             let m = deserialize_momentum(&m_bytes).unwrap();
-            set_frontier(&*mem_db, m.identifier(), &m_bytes).unwrap();
+            ms.set_frontier(m.identifier(), &m_bytes).unwrap();
         }
         assert_eq!(
-            ms.identifier().height,
+            ms.identifier().unwrap().height,
             step.momentum_frontier_height_before,
             "step {}: frontier height before mismatch",
             step.name
@@ -420,7 +463,7 @@ fn oracle_add_account_block_tx_scenario() {
             let p_bytes = decode_hex(&step.account_patch_dump_hex);
             let patch = Patch::from_dump(&p_bytes).unwrap();
             assert_eq!(
-                hex::encode(patch_hash(&patch).bytes()),
+                encode_hex(patch.hash().as_bytes()),
                 step.account_patch_hash_hex,
                 "step {}: account patch hash mismatch",
                 step.name
@@ -458,7 +501,7 @@ fn oracle_add_account_block_tx_scenario() {
             let got_desc: Vec<String> = got_block
                 .descendant_blocks
                 .iter()
-                .map(|d| hex::encode(d.hash.bytes()))
+                .map(|d| encode_hex(d.hash.as_bytes()))
                 .collect();
             assert_eq!(
                 got_desc, step.descendant_hashes_hex,
@@ -467,22 +510,28 @@ fn oracle_add_account_block_tx_scenario() {
             );
         }
 
-        // Exact byte-for-byte goleveldb.Batch.Dump() and PatchHash parity!
-        let changes = mem_db.changes().unwrap();
+        // Exact byte-for-byte goleveldb.Batch.Dump() and PatchHash parity via FlatOverlay!
+        let changes = ms.into_sorted_patch();
         assert_eq!(
-            hex::encode(changes.dump()),
+            encode_hex(&changes.dump()),
             step.changes_dump_hex,
             "step {}: changes dump hex mismatch",
             step.name
         );
         assert_eq!(
-            hex::encode(patch_hash(&changes).bytes()),
+            encode_hex(changes.hash().as_bytes()),
             step.changes_hash_hex,
             "step {}: changes PatchHash mismatch",
             step.name
         );
         assert_eq!(
-            count_visible_kv(&*mem_db),
+            encode_hex(ms.changes_hash().as_bytes()),
+            step.changes_hash_hex,
+            "step {}: streaming ChangesHash mismatch",
+            step.name
+        );
+        assert_eq!(
+            count_visible_kv(ms.kv()),
             step.store_kv_count,
             "step {}: store KV count mismatch",
             step.name
@@ -491,29 +540,31 @@ fn oracle_add_account_block_tx_scenario() {
         // Balances (account ZNN, account QSR, momentum ZNN cache prefix 0x08).
         for bc in &step.balances {
             let addr = parse_addr(&bc.address);
-            let acc = ms.get_account_store(addr);
+            let acc = ms.account_store(addr);
             assert_eq!(
-                acc.get_balance(ZNN_TOKEN_STANDARD).unwrap().to_string(),
+                acc.get_balance(ZNN_TOKEN_STANDARD).unwrap().to_dec_string(),
                 bc.znn_balance_dec,
                 "step {} addr {}: znn balance mismatch",
                 step.name,
                 bc.address
             );
             assert_eq!(
-                acc.get_balance(QSR_TOKEN_STANDARD).unwrap().to_string(),
+                acc.get_balance(QSR_TOKEN_STANDARD).unwrap().to_dec_string(),
                 bc.qsr_balance_dec,
                 "step {} addr {}: qsr balance mismatch",
                 step.name,
                 bc.address
             );
-            let mom_znn = match mem_db.get(&join_bytes(&[ACCOUNT_ZNN_BALANCE_PREFIX, addr.bytes()]))
+            let mom_znn = match ms
+                .kv()
+                .get(&join_bytes(&[ACCOUNT_ZNN_BALANCE_PREFIX, addr.as_bytes()]))
+                .unwrap()
             {
-                Ok(raw) => bytes_to_big_int(&raw),
-                Err(DbError::NotFound) => BigInt::ZERO,
-                Err(e) => panic!("step {}: momentum znn get failed: {e}", step.name),
+                Some(raw) => bytes_to_u256(&raw).unwrap(),
+                None => U256::ZERO,
             };
             assert_eq!(
-                mom_znn.to_string(),
+                mom_znn.to_dec_string(),
                 bc.momentum_znn_balance_dec,
                 "step {} addr {}: momentum 0x08 ZNN balance mismatch",
                 step.name,
@@ -538,7 +589,7 @@ fn oracle_add_account_block_tx_scenario() {
             let recv = ms
                 .get_block_which_receives(parse_hash(&rc.send_hash_hex))
                 .unwrap()
-                .map(|b| hex::encode(b.hash.bytes()));
+                .map(|b| encode_hex(b.hash.as_bytes()));
             assert_eq!(
                 recv, rc.receiver_hash_hex,
                 "step {} send {}: receiver mismatch",
@@ -549,13 +600,13 @@ fn oracle_add_account_block_tx_scenario() {
         // Mailboxes (unreceived, sequencer size & front).
         for mc in &step.mailboxes {
             let addr = parse_addr(&mc.address);
-            let mb = ms.get_account_mailbox(addr);
-            let acc = ms.get_account_store(addr);
+            let mb = ms.account_mailbox(addr);
+            let acc = ms.account_store(addr);
             let unrec: Vec<String> = mb
                 .get_unreceived_account_block_hashes(100)
                 .unwrap()
                 .into_iter()
-                .map(|h| hex::encode(h.bytes()))
+                .map(|h| encode_hex(h.as_bytes()))
                 .collect();
             assert_eq!(
                 unrec, mc.unreceived_hashes_hex,
@@ -570,11 +621,11 @@ fn oracle_add_account_block_tx_scenario() {
                 mc.address
             );
             let front = acc
-                .sequencer_front(&*mb)
+                .sequencer_front(&mb)
                 .unwrap()
                 .map(|h| ChainAccountHeaderVector {
                     address: h.address.to_string(),
-                    hash_hex: hex::encode(h.hash_height.hash.bytes()),
+                    hash_hex: encode_hex(h.hash_height.hash.as_bytes()),
                     height: h.hash_height.height,
                 });
             assert_eq!(
@@ -587,11 +638,11 @@ fn oracle_add_account_block_tx_scenario() {
         // Account frontiers.
         for fc in &step.account_frontiers {
             let addr = parse_addr(&fc.address);
-            let acc = ms.get_account_store(addr);
+            let acc = ms.account_store(addr);
             let fr = acc.frontier().unwrap();
             let (got_h, got_hash) = match fr {
-                Some(b) => (b.height, hex::encode(b.hash.bytes())),
-                None => (0, hex::encode(Hash::ZERO.bytes())),
+                Some(b) => (b.height, encode_hex(b.hash.as_bytes())),
+                None => (0, encode_hex(Hash::ZERO.as_bytes())),
             };
             assert_eq!(
                 (got_h, got_hash),
@@ -615,16 +666,28 @@ fn oracle_cache_extractor_cases() {
     assert_eq!(cases.len(), 5);
 
     for tc in cases {
-        let dir = tempdir().unwrap();
-        let mgr = CacheDbManager::open(dir.path()).unwrap();
+        let dir = ScratchDir::new(&format!("oracle_ext_{}", tc.name)).unwrap();
+        let mut store = VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
 
         let base_id = HashHeight::new(parse_hash(&tc.base_hash_hex), tc.base_height);
         if tc.base_height > 0 {
+            // Stage contiguous placeholder heights `1..base_height`, then commit `base_patch`
+            // at `base_id` so `TableId::ChainCache` holds the exact oracle base snapshot.
+            for h in 1..tc.base_height {
+                commit_cache_height(
+                    &mut store,
+                    HashHeight::new(Hash::new(&h.to_be_bytes()), h),
+                    Patch::new(),
+                )
+                .unwrap();
+            }
             let base_patch = Patch::from_dump(&decode_hex(&tc.base_committed_patch_hex)).unwrap();
-            mgr.add(base_id, base_patch).unwrap();
+            commit_cache_height(&mut store, base_id, base_patch).unwrap();
         }
 
-        let cs = new_cache_store(base_id, &*mgr)
+        let fv = store.frontier_view();
+        let cs = CacheStore::try_open_frontier(base_id, Arc::clone(&fv))
+            .unwrap()
             .unwrap_or_else(|| panic!("case {}: CacheStore was None", tc.name));
         let blocks: Vec<AccountBlock> = tc
             .account_blocks_proto_hex
@@ -644,33 +707,44 @@ fn oracle_cache_extractor_cases() {
 
         let in_patch = Patch::from_dump(&decode_hex(&tc.input_changes_dump_hex)).unwrap();
         assert_eq!(
-            hex::encode(patch_hash(&in_patch).bytes()),
+            encode_hex(in_patch.hash().as_bytes()),
             tc.input_changes_hash_hex,
             "case {}: input patch hash mismatch",
             tc.name
         );
 
-        cs.apply_momentum(&detailed, &in_patch).unwrap();
-        let out_patch = cs.changes().unwrap();
+        let out_patch = cs.extract_momentum(&detailed, &in_patch).unwrap();
         assert_eq!(
-            hex::encode(out_patch.dump()),
+            encode_hex(&out_patch.dump()),
             tc.extracted_patch_dump_hex,
             "case {}: extracted patch dump mismatch",
             tc.name
         );
         assert_eq!(
-            hex::encode(patch_hash(&out_patch).bytes()),
+            encode_hex(out_patch.hash().as_bytes()),
             tc.extracted_patch_hash_hex,
             "case {}: extracted PatchHash mismatch",
             tc.name
         );
 
-        mgr.stop().unwrap();
+        // Also verify `ChainCache::extract_momentum_patch` matches byte-for-byte!
+        let cc = new_chain_cache(store.shared_frontier_view());
+        let cc_patch = cc
+            .extract_momentum_patch(&detailed, &in_patch, StateView::Frontier(&fv))
+            .unwrap();
+        assert_eq!(
+            cc_patch.dump(),
+            out_patch.dump(),
+            "case {}: ChainCache::extract_momentum_patch diverged from CacheStore",
+            tc.name
+        );
+
+        store.stop().unwrap();
     }
 }
 
 // ============================================================================
-// Section 2b: CacheDbManager + CacheStore 213-op lifecycle oracle parity
+// Section 2b: Coalesced VersionedStore (RedbEngine) + CacheStore 213-op lifecycle
 // ============================================================================
 
 #[test]
@@ -693,37 +767,39 @@ fn oracle_cache_manager_lifecycle() {
         spork_id: parse_hash(&scenario.sporks.bridge_and_liquidity_id_hex),
     };
 
-    let dir = tempdir().unwrap();
-    let cache_path = dir.path().join("cache");
-    let mut mgr = CacheDbManager::open(dir.path()).unwrap();
+    let dir = ScratchDir::new("oracle_cache_lifecycle").unwrap();
+    let mut store = Some(VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap());
 
     for op in &life.ops {
-        let res = match op.op_kind.as_str() {
+        let s = store.as_mut().unwrap();
+        let res: Result<(), StoreError> = match op.op_kind.as_str() {
             "add" => {
                 let id = HashHeight::new(parse_hash(&op.hash_hex), op.height);
                 let patch = Patch::from_dump(&decode_hex(&op.patch_dump_hex)).unwrap();
-                mgr.add(id, patch)
+                commit_cache_height(s, id, patch)
             }
-            "pop" => mgr.pop(),
-            "compact" => mgr.compact(),
-            "stop" => mgr.stop(),
+            "pop" => s.pop(),
+            // CoW B+Tree (`redb`) has no manual LSM compaction; `drain()` exercises the
+            // equivalent durability/post-stop-closed contract.
+            "compact" => s.drain(),
+            "stop" => s.stop(),
             other => panic!("unexpected op_kind {other:?} in op {}", op.name),
         };
 
         match (&op.expected_error, &res) {
             (None, Ok(())) => {}
             (Some(exp_err), Err(got_err)) => {
-                // Verify exact LevelDB sentinel parity (not found / closed).
                 if exp_err.contains("not found") {
                     assert!(
-                        got_err.to_string().contains("not found"),
-                        "op {}: expected not-found error ({exp_err}), got {got_err}",
+                        got_err.to_string().contains("outside")
+                            || got_err.to_string().contains("not found"),
+                        "op {}: expected rollback-evicted / not-found error ({exp_err}), got {got_err}",
                         op.name
                     );
                 } else if exp_err.contains("closed") {
                     assert!(
-                        got_err.is_closed(),
-                        "op {}: expected closed error ({exp_err}), got {got_err}",
+                        matches!(got_err, StoreError::Closed),
+                        "op {}: expected Closed error ({exp_err}), got {got_err:?}",
                         op.name
                     );
                 }
@@ -733,28 +809,30 @@ fn oracle_cache_manager_lifecycle() {
         }
 
         if op.op_kind == "stop" {
+            let fv = store.as_ref().unwrap().frontier_view();
             assert!(
-                mgr.db().is_none(),
-                "op {}: expected None DB after stop",
+                fv.is_closed(),
+                "op {}: expected closed FrontierView after stop",
                 op.name
             );
             assert!(
-                new_cache_store(HashHeight::new(Hash::ZERO, 5), &*mgr).is_none(),
+                new_cache_store(HashHeight::new(Hash::ZERO, 5), fv).is_none(),
                 "op {}: expected None CacheStore after stop",
                 op.name
             );
         }
 
         if let Some(cp) = &op.checkpoint {
-            let live_db = mgr.db().unwrap();
-            let frontier = read_frontier_identifier(&*live_db).unwrap();
+            let fv = store.as_ref().unwrap().frontier_view();
+            let was_closed = fv.is_closed();
+            let frontier = read_cache_frontier_identifier(StateView::Frontier(&fv)).unwrap();
             assert_eq!(
                 frontier.height, cp.frontier_height,
                 "op {}: frontier height mismatch",
                 op.name
             );
             assert_eq!(
-                hex::encode(frontier.hash.bytes()),
+                encode_hex(frontier.hash.as_bytes()),
                 cp.frontier_hash_hex,
                 "op {}: frontier hash mismatch",
                 op.name
@@ -762,9 +840,9 @@ fn oracle_cache_manager_lifecycle() {
 
             if !cp.storage_entries.is_empty() {
                 assert_eq!(
-                    dump_visible_kv(&*live_db),
+                    dump_visible_cache_kv(&fv),
                     cp.storage_entries,
-                    "op {}: logical 0x55 storage entries mismatch",
+                    "op {}: logical ChainCache storage entries mismatch",
                     op.name
                 );
             }
@@ -772,7 +850,7 @@ fn oracle_cache_manager_lifecycle() {
             // Historical CacheStore reads (fused, chain plasma, Height-1 spork always false, etc.).
             for hr in &cp.historical_reads {
                 let qid = HashHeight::new(parse_hash(&hr.query_hash_hex), hr.query_height);
-                let cs_opt = new_cache_store(qid, &*mgr);
+                let cs_opt = new_cache_store(qid, Arc::clone(&fv));
                 if hr.store_is_nil {
                     assert!(
                         cs_opt.is_none(),
@@ -789,21 +867,23 @@ fn oracle_cache_manager_lifecycle() {
                     )
                 });
                 assert_eq!(
-                    cs.get_stake_beneficial_amount(alice).unwrap().to_string(),
+                    cs.get_stake_beneficial_amount(alice)
+                        .unwrap()
+                        .to_dec_string(),
                     hr.alice_fused_dec,
                     "op {} qh={}: alice fused mismatch",
                     op.name,
                     hr.query_height
                 );
                 assert_eq!(
-                    cs.get_stake_beneficial_amount(bob).unwrap().to_string(),
+                    cs.get_stake_beneficial_amount(bob).unwrap().to_dec_string(),
                     hr.bob_fused_dec,
                     "op {} qh={}: bob fused mismatch",
                     op.name,
                     hr.query_height
                 );
                 assert_eq!(
-                    cs.get_chain_plasma(alice).unwrap().to_string(),
+                    cs.get_chain_plasma(alice).unwrap().to_dec_string(),
                     hr.alice_chain_plasma_dec,
                     "op {} qh={}: alice chain plasma mismatch",
                     op.name,
@@ -832,41 +912,53 @@ fn oracle_cache_manager_lifecycle() {
                 );
             }
 
-            // Close, inspect raw 0x55 + 0x77 KV bytes and SHA3 digest, then reopen!
-            drop(live_db);
-            mgr.stop().unwrap();
-            let (raw_entries, rollback_heights) = dump_raw_fjall(&cache_path);
+            // Close persistent RedbEngine store, release LOCK by dropping the handle, reopen from
+            // disk, and verify exact rollback heights, entry counts, projected `0x55`/`0x77`
+            // SHA3-256 digest & verbatim entries!
+            drop(fv);
+            let mut old_store = store.take().unwrap();
+            old_store.stop().unwrap();
+            drop(old_store);
+            let mut reopened =
+                VersionedStore::open_redb(dir.path(), StoreConfig::default()).unwrap();
+            let reopened_fv = reopened.frontier_view();
+            let (projected_entries, rollback_heights) = dump_projected_go_cache_db(&reopened_fv);
             assert_eq!(
                 rollback_heights, cp.rollback_heights,
-                "op {}: rollback heights mismatch",
+                "op {}: rollback heights mismatch after reopen",
                 op.name
             );
             assert_eq!(
-                raw_entries.len(),
+                projected_entries.len(),
                 cp.raw_db_count,
-                "op {}: raw DB entry count mismatch",
+                "op {}: raw DB entry count mismatch after reopen",
                 op.name
             );
             assert_eq!(
-                hash_kv_entries(&raw_entries),
+                hash_kv_entries(&projected_entries),
                 cp.raw_db_sha3_hex,
-                "op {}: raw DB SHA3-256 mismatch",
+                "op {}: raw DB SHA3-256 mismatch after reopen",
                 op.name
             );
             if !cp.raw_db_entries.is_empty() {
                 assert_eq!(
-                    raw_entries, cp.raw_db_entries,
-                    "op {}: verbatim raw DB entries mismatch",
+                    projected_entries, cp.raw_db_entries,
+                    "op {}: verbatim raw DB entries mismatch after reopen",
                     op.name
                 );
             }
-            mgr = CacheDbManager::open(dir.path()).unwrap();
+            drop(reopened_fv);
+            if was_closed {
+                reopened.stop().unwrap();
+            }
+            store = Some(reopened);
         }
     }
 }
 
 // ============================================================================
 // Section 3: GetMomentumsByHeight, GetMomentumsByHash, Hole, GetMomentumBeforeTime
+//            + TimestampIndex O(1) parity across all 21 cases
 // ============================================================================
 
 #[test]
@@ -878,25 +970,48 @@ fn oracle_momentum_queries() {
     assert_eq!(q.by_hash_cases.len(), 3);
     assert_eq!(q.before_time_cases.len(), 21);
 
-    let mem_db = new_mem_db();
+    let dir = ScratchDir::new("oracle_mom_queries").unwrap();
+    let mut store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).unwrap();
+
+    let mut ms_kv = MomentumStore::new(None, MemKv::new());
+    let ts_pushed = TimestampIndex::new();
     let mut genesis_m = None;
+    let mut hashes_by_height = std::collections::HashMap::new();
+
     for entry in &q.chain_momentums {
         let bytes = decode_hex(&entry.proto_hex);
         let m = deserialize_momentum(&bytes).unwrap();
         assert_eq!(m.height, entry.height);
-        assert_eq!(hex::encode(m.hash.bytes()), entry.hash_hex);
+        assert_eq!(encode_hex(m.hash.as_bytes()), entry.hash_hex);
         assert_eq!(m.timestamp_unix as i64, entry.timestamp_sec);
-        set_frontier(&*mem_db, m.identifier(), &bytes).unwrap();
+
+        ms_kv.set_frontier(m.identifier(), &bytes).unwrap();
+        ts_pushed.push(m.height, m.timestamp_unix);
+        hashes_by_height.insert(m.height, entry.hash_hex.clone());
+
+        store
+            .stage_momentum(MomentumCommitInput::nom_only(
+                m.identifier(),
+                bytes,
+                Patch::new(),
+            ))
+            .unwrap();
         if m.height == 1 {
             genesis_m = Some(m);
         }
     }
+    store.drain().unwrap();
 
-    let ms = new_store(
+    let ts_bootstrapped = TimestampIndex::new();
+    ts_bootstrapped
+        .bootstrap_from_view(&store.frontier_view(), q.chain_momentums.len() as u64)
+        .unwrap();
+
+    let ms = MomentumStore::new(
         Some(Arc::new(FixedGenesis {
             momentum: genesis_m.unwrap(),
         })),
-        mem_db,
+        ms_kv.into_inner(),
     );
 
     // 16 GetMomentumsByHeight cases (including u64 wraparound!).
@@ -906,7 +1021,7 @@ fn oracle_momentum_queries() {
             (None, Ok(list)) => {
                 let heights: Vec<u64> = list.iter().map(|m| m.height).collect();
                 let hashes: Vec<String> =
-                    list.iter().map(|m| hex::encode(m.hash.bytes())).collect();
+                    list.iter().map(|m| encode_hex(m.hash.as_bytes())).collect();
                 assert_eq!(heights, tc.expected_heights, "case {}", tc.name);
                 assert_eq!(hashes, tc.expected_hashes_hex, "case {}", tc.name);
             }
@@ -944,11 +1059,10 @@ fn oracle_momentum_queries() {
 
     // Hole below frontier error case.
     {
-        let hole_db = new_mem_db();
+        let mut hole_ms = MomentumStore::new(None, MemKv::new());
         let bytes = decode_hex(&q.hole_below_frontier.frontier_momentum_proto_hex);
         let frontier = deserialize_momentum(&bytes).unwrap();
-        set_frontier(&*hole_db, frontier.identifier(), &bytes).unwrap();
-        let hole_ms = new_store(None, hole_db);
+        hole_ms.set_frontier(frontier.identifier(), &bytes).unwrap();
         let err = hole_ms
             .get_momentums_by_height(
                 q.hole_below_frontier.query_height,
@@ -959,16 +1073,36 @@ fn oracle_momentum_queries() {
         assert_eq!(err.to_string(), q.hole_below_frontier.expected_error);
     }
 
-    // 21 GetMomentumBeforeTime cases (sub-second, exact boundaries, duplicate seconds, gaps, frontier).
+    // 21 GetMomentumBeforeTime cases verified against BOTH MomentumStore AND TimestampIndex!
     for tc in &q.before_time_cases {
         let query = unix_to_system_time(tc.query_sec, tc.query_nsec);
         let got = ms.get_momentum_before_time(query);
         match (&tc.expected_error, got) {
             (None, Ok(opt)) => {
                 let got_h = opt.as_ref().map(|m| m.height);
-                let got_hash = opt.as_ref().map(|m| hex::encode(m.hash.bytes()));
+                let got_hash = opt.as_ref().map(|m| encode_hex(m.hash.as_bytes()));
                 assert_eq!(got_h, tc.expected_height, "case {}", tc.name);
                 assert_eq!(got_hash, tc.expected_hash_hex, "case {}", tc.name);
+
+                // Verify both pushed and HeightLog-bootstrapped TimestampIndex match 1:1!
+                let ts_h1 = ts_pushed.height_before_time(query);
+                let ts_h2 = ts_bootstrapped.height_before_time(query);
+                assert_eq!(
+                    ts_h1, tc.expected_height,
+                    "case {} (TimestampIndex pushed)",
+                    tc.name
+                );
+                assert_eq!(
+                    ts_h2, tc.expected_height,
+                    "case {} (TimestampIndex bootstrapped)",
+                    tc.name
+                );
+                assert_eq!(
+                    ts_h1.and_then(|h| hashes_by_height.get(&h).cloned()),
+                    tc.expected_hash_hex,
+                    "case {} (TimestampIndex hash)",
+                    tc.name
+                );
             }
             (Some(_), Err(_)) => {}
             (None, Err(e)) => panic!("case {}: unexpected error: {e}", tc.name),
@@ -977,4 +1111,6 @@ fn oracle_momentum_queries() {
             }
         }
     }
+
+    store.stop().unwrap();
 }

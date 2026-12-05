@@ -52,11 +52,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_genesis::EMBEDDED_GENESIS_JSON;
 
     #[test]
     fn computes_hash_for_valid_genesis_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-genesishash").unwrap();
         let path = dir.path().join("genesis.json");
         std::fs::write(&path, EMBEDDED_GENESIS_JSON).unwrap();
 
@@ -71,7 +72,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_and_empty_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-genesishash").unwrap();
         let missing = dir.path().join("missing.json");
         assert!(compute_genesis_hash(missing.to_str().unwrap()).is_err());
         assert!(compute_genesis_hash("").is_err());

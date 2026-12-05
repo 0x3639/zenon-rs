@@ -17,17 +17,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
-use axum::routing::any;
-use axum::Router;
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::Body;
+use crate::rpc::transport::http::{header, HeaderMap, Method, Request, Response, StatusCode};
+use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Barrier, Notify};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS;
 use crate::rpc::server::client::{BatchElem, Client};
@@ -58,7 +62,7 @@ use crate::rpc::server::websocket::{
 };
 
 async fn body_bytes(body: Body) -> Vec<u8> {
-    axum::body::to_bytes(body, usize::MAX)
+    crate::rpc::transport::http::to_bytes(body, usize::MAX)
         .await
         .unwrap()
         .to_vec()
@@ -329,9 +333,9 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
     // Overloaded HTTP error flows through HTTP Client cleanly.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = Router::new().route("/", any(|| async { overloaded_http_response() }));
+    let router = Router::new().route("/", no_args(|| async { overloaded_http_response() }));
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = crate::rpc::transport::conn::serve(listener, router).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let err = client
@@ -602,33 +606,32 @@ async fn test_http_error_body_bounded_and_options_and_notify_and_batch_missing()
     let router = Router::new()
         .route(
             "/huge-err",
-            any(|| async {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "x".repeat(MAX_HTTP_ERROR_BODY_SIZE * 3),
-                )
+            no_args(|| async {
+                let mut resp = Response::new("x".repeat(MAX_HTTP_ERROR_BODY_SIZE * 3));
+                resp.set_status(StatusCode::INTERNAL_SERVER_ERROR);
+                resp
             }),
         )
         .route(
             "/missing-batch",
-            any(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    r#"[{"jsonrpc":"2.0","id":2,"result":"second"}]"#,
-                )
+            no_args(|| async {
+                let mut resp = Response::new(r#"[{"jsonrpc":"2.0","id":2,"result":"second"}]"#);
+                resp.headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json");
+                resp
             }),
         )
         .route(
             "/reordered-batch",
-            any(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    r#"[{"jsonrpc":"2.0","id":2,"result":"b"},{"jsonrpc":"2.0","id":1,"result":"a"}]"#,
-                )
+            no_args(|| async {
+                let mut resp = Response::new(r#"[{"jsonrpc":"2.0","id":2,"result":"b"},{"jsonrpc":"2.0","id":1,"result":"a"}]"#);
+                resp.headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json");
+                resp
             }),
         );
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = crate::rpc::transport::conn::serve(listener, router).await;
     });
 
     let c_err = Client::dial_http(&format!("http://{addr}/huge-err")).unwrap();
@@ -1106,7 +1109,7 @@ async fn test_websocket_ping_pong_and_clean_teardown() {
     let srv_ws = Arc::clone(&srv);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = Arc::clone(&validator);
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "test".to_owned()).await }
@@ -1116,7 +1119,7 @@ async fn test_websocket_ping_pong_and_clean_teardown() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     // Reject disallowed origin with 403.

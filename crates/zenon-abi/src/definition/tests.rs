@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use num_bigint::{BigInt, Sign};
-use zenon_common::db::{disable_not_found, new_mem_db, Db, DbError, Patch, StorageIterator};
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::math::{I512, U256, U512};
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE, PTLC_CONTRACT,
     ZENON_TOKEN_STANDARD_SIZE, ZNN_TOKEN_STANDARD,
@@ -17,15 +18,20 @@ use crate::abi::{right_pad_bytes, AbiContract, WORD_SIZE};
 
 use super::*;
 
+/// Builds an [`I512`] from any integer literal/primitive (test-only shorthand).
+fn bi(v: impl Into<i128>) -> I512 {
+    I512::from_i128(v.into())
+}
+
 // === CountingDb wrapper (port of per_entity_iteration_test.go) ===
 
-struct CountingDb {
-    inner: Arc<dyn Db>,
+struct CountingDb<'a> {
+    inner: &'a dyn KvRead,
     count: Arc<AtomicUsize>,
 }
 
-impl CountingDb {
-    fn new(inner: Arc<dyn Db>) -> Self {
+impl<'a> CountingDb<'a> {
+    fn new(inner: &'a dyn KvRead) -> Self {
         Self {
             inner,
             count: Arc::new(AtomicUsize::new(0)),
@@ -37,69 +43,47 @@ impl CountingDb {
     }
 }
 
-struct CountingIterator {
-    inner: Box<dyn StorageIterator>,
+struct CountingIterator<'a> {
+    inner: KvIter<'a>,
     count: Arc<AtomicUsize>,
 }
 
-impl StorageIterator for CountingIterator {
-    fn next(&mut self) -> bool {
-        let ok = self.inner.next();
-        if ok {
+impl Iterator for CountingIterator<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>), KvError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next();
+        if item.is_some() {
             self.count.fetch_add(1, Ordering::SeqCst);
         }
-        ok
-    }
-    fn prev(&mut self) -> bool {
-        self.inner.prev()
-    }
-    fn last(&mut self) -> bool {
-        self.inner.last()
-    }
-    fn key(&self) -> Option<&[u8]> {
-        self.inner.key()
-    }
-    fn value(&self) -> Option<&[u8]> {
-        self.inner.value()
-    }
-    fn error(&self) -> Option<&DbError> {
-        self.inner.error()
-    }
-    fn release(&mut self) {
-        self.inner.release()
+        item
     }
 }
 
-impl Db for CountingDb {
-    fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
+impl DoubleEndedIterator for CountingIterator<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next_back();
+        if item.is_some() {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        item
+    }
+}
+
+impl KvRead for CountingDb<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.inner.get(key)
     }
-    fn has(&self, key: &[u8]) -> Result<bool, DbError> {
+
+    fn has(&self, key: &[u8]) -> Result<bool, KvError> {
         self.inner.has(key)
     }
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-        self.inner.put(key, value)
-    }
-    fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-        self.inner.delete(key)
-    }
-    fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
-        Box::new(CountingIterator {
-            inner: self.inner.new_iterator(prefix),
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        Ok(Box::new(CountingIterator {
+            inner: self.inner.iter_prefix(prefix)?,
             count: Arc::clone(&self.count),
-        })
-    }
-    fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
-        self.inner.subset(prefix)
-    }
-    fn apply(&self, patch: &Patch) -> Result<(), DbError> {
-        self.inner.apply(patch)
-    }
-    fn changes(&self) -> Result<Patch, DbError> {
-        self.inner.changes()
-    }
-    fn snapshot(&self) -> Arc<dyn Db> {
-        self.inner.snapshot()
+        }))
     }
 }
 
@@ -117,13 +101,13 @@ fn make_hash(seed: u8) -> Hash {
     Hash::new(&b)
 }
 
-fn setup_stakes(db: &dyn Db, n_addr: usize, n_stake: usize) -> Vec<Address> {
+fn setup_stakes(db: &mut dyn KvWrite, n_addr: usize, n_stake: usize) -> Vec<Address> {
     let addresses: Vec<Address> = (0..n_addr).map(|i| make_address((i + 1) as u8)).collect();
     for i in 0..n_stake {
         let addr = addresses[i % n_addr];
         let stake = StakeInfo {
-            amount: BigInt::from(100 + i as i64),
-            weighted_amount: BigInt::from(200 + i as i64),
+            amount: bi(100 + i as i64),
+            weighted_amount: bi(200 + i as i64),
             start_time: i as i64,
             revoke_time: 0,
             expiration_time: i as i64 + 1000,
@@ -135,14 +119,14 @@ fn setup_stakes(db: &dyn Db, n_addr: usize, n_stake: usize) -> Vec<Address> {
     addresses
 }
 
-fn setup_liquidity_stakes(db: &dyn Db, n_addr: usize, n_stake: usize) -> Vec<Address> {
+fn setup_liquidity_stakes(db: &mut dyn KvWrite, n_addr: usize, n_stake: usize) -> Vec<Address> {
     let addresses: Vec<Address> = (0..n_addr).map(|i| make_address((i + 1) as u8)).collect();
     for i in 0..n_stake {
         let addr = addresses[i % n_addr];
         let entry = LiquidityStakeEntry {
-            amount: BigInt::from(100 + i as i64),
+            amount: bi(100 + i as i64),
             token_standard: ZenonTokenStandard::ZERO,
-            weighted_amount: BigInt::from(200 + i as i64),
+            weighted_amount: bi(200 + i as i64),
             start_time: i as i64,
             revoke_time: 0,
             expiration_time: i as i64 + 1000,
@@ -154,7 +138,7 @@ fn setup_liquidity_stakes(db: &dyn Db, n_addr: usize, n_stake: usize) -> Vec<Add
     addresses
 }
 
-fn setup_votes(db: &dyn Db, id: Hash, n_votes: usize) {
+fn setup_votes(db: &mut dyn KvWrite, id: Hash, n_votes: usize) {
     for i in 0..n_votes {
         let vote = PillarVote {
             id,
@@ -220,7 +204,7 @@ fn test_set_token_tuple_aliased_token_standards_rejected() {
         token_standards: vec![GoString::from("zts1a"), GoString::from("zts1b")],
         znn_percentages: vec![5000, 5000],
         qsr_percentages: vec![5000, 5000],
-        min_amounts: vec![BigInt::from(1), BigInt::from(2)],
+        min_amounts: vec![bi(1), bi(2)],
     };
     let encoded = canonical.pack().unwrap();
     let decoded = TokenTuplesParam::unpack(&encoded).unwrap();
@@ -231,57 +215,57 @@ fn test_set_token_tuple_aliased_token_standards_rejected() {
 #[test]
 fn test_per_entity_sub_range_iteration() {
     // Stake sub-range
-    let mem = new_mem_db();
-    let addresses = setup_stakes(mem.as_ref(), 5, 20);
-    let wrapped = CountingDb::new(Arc::clone(&mem));
+    let mut mem = MemKv::new();
+    let addresses = setup_stakes(&mut mem, 5, 20);
+    let wrapped = CountingDb::new(&mem);
     let (list, total, weighted) = get_stake_list_by_address(&wrapped, addresses[0]).unwrap();
     assert_eq!(list.len(), 4);
     assert_eq!(wrapped.count(), 4);
     let expected_total: i64 = (0..20).filter(|i| i % 5 == 0).map(|i| 100 + i).sum();
     let expected_weighted: i64 = (0..20).filter(|i| i % 5 == 0).map(|i| 200 + i).sum();
-    assert_eq!(total, BigInt::from(expected_total));
-    assert_eq!(weighted, BigInt::from(expected_weighted));
+    assert_eq!(total, bi(expected_total));
+    assert_eq!(weighted, bi(expected_weighted));
 
     // Empty entity visits 0 rows
-    let empty_wrap = CountingDb::new(Arc::clone(&mem));
+    let empty_wrap = CountingDb::new(&mem);
     let (list, total, weighted) =
         get_stake_list_by_address(&empty_wrap, make_address(200)).unwrap();
     assert!(list.is_empty());
-    assert_eq!(total, BigInt::ZERO);
-    assert_eq!(weighted, BigInt::ZERO);
+    assert_eq!(total, I512::ZERO);
+    assert_eq!(weighted, I512::ZERO);
     assert_eq!(empty_wrap.count(), 0);
 
     // Revoked skipped
-    let mem2 = new_mem_db();
+    let mut mem2 = MemKv::new();
     let addr = make_address(1);
     let active = StakeInfo {
-        amount: BigInt::from(100),
-        weighted_amount: BigInt::from(200),
+        amount: bi(100),
+        weighted_amount: bi(200),
         start_time: 1,
         revoke_time: 0,
         expiration_time: 1001,
         stake_address: addr,
         id: make_hash(1),
     };
-    active.save(mem2.as_ref()).unwrap();
+    active.save(&mut mem2).unwrap();
     let revoked = StakeInfo {
-        amount: BigInt::from(300),
-        weighted_amount: BigInt::from(400),
+        amount: bi(300),
+        weighted_amount: bi(400),
         start_time: 2,
         revoke_time: 500,
         expiration_time: 1002,
         stake_address: addr,
         id: make_hash(2),
     };
-    revoked.save(mem2.as_ref()).unwrap();
-    let wrapped2 = CountingDb::new(Arc::clone(&mem2));
+    revoked.save(&mut mem2).unwrap();
+    let wrapped2 = CountingDb::new(&mem2);
     let (list, _, _) = get_stake_list_by_address(&wrapped2, addr).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, active.id);
     assert_eq!(wrapped2.count(), 2);
 
     // Shared prefix isolation (stake)
-    let mem3 = new_mem_db();
+    let mut mem3 = MemKv::new();
     let mut shared = [0u8; 20];
     shared[0] = 0x42;
     shared[19] = 1;
@@ -290,37 +274,37 @@ fn test_per_entity_sub_range_iteration() {
     let a2 = Address(shared);
     for (i, a) in [a1, a2].iter().enumerate() {
         StakeInfo {
-            amount: BigInt::from(100 + i as i64),
-            weighted_amount: BigInt::from(200 + i as i64),
+            amount: bi(100 + i as i64),
+            weighted_amount: bi(200 + i as i64),
             start_time: i as i64,
             revoke_time: 0,
             expiration_time: 1000 + i as i64,
             stake_address: *a,
             id: make_hash((i + 1) as u8),
         }
-        .save(mem3.as_ref())
+        .save(&mut mem3)
         .unwrap();
     }
-    let w3 = CountingDb::new(Arc::clone(&mem3));
+    let w3 = CountingDb::new(&mem3);
     let (list, _, _) = get_stake_list_by_address(&w3, a1).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].stake_address, a1);
     assert_eq!(w3.count(), 1);
 
     // Liquidity stake sub-range
-    let mem4 = new_mem_db();
-    let addrs4 = setup_liquidity_stakes(mem4.as_ref(), 5, 20);
-    let w4 = CountingDb::new(Arc::clone(&mem4));
+    let mut mem4 = MemKv::new();
+    let addrs4 = setup_liquidity_stakes(&mut mem4, 5, 20);
+    let w4 = CountingDb::new(&mem4);
     let (list, total, weighted) = get_liquidity_stake_list_by_address(&w4, addrs4[1]).unwrap();
     assert_eq!(list.len(), 4);
     assert_eq!(w4.count(), 4);
     let exp_t: i64 = (0..20).filter(|i| i % 5 == 1).map(|i| 100 + i).sum();
     let exp_w: i64 = (0..20).filter(|i| i % 5 == 1).map(|i| 200 + i).sum();
-    assert_eq!(total, BigInt::from(exp_t));
-    assert_eq!(weighted, BigInt::from(exp_w));
+    assert_eq!(total, bi(exp_t));
+    assert_eq!(weighted, bi(exp_w));
 
     // Shared prefix isolation (liquidity)
-    let mem5 = new_mem_db();
+    let mut mem5 = MemKv::new();
     let mut s19 = [0x42u8; 20];
     s19[19] = 1;
     let la1 = Address(s19);
@@ -328,42 +312,44 @@ fn test_per_entity_sub_range_iteration() {
     let la2 = Address(s19);
     for (i, a) in [la1, la2].iter().enumerate() {
         LiquidityStakeEntry {
-            amount: BigInt::from(100 + i as i64),
+            amount: bi(100 + i as i64),
             token_standard: ZenonTokenStandard::ZERO,
-            weighted_amount: BigInt::from(200 + i as i64),
+            weighted_amount: bi(200 + i as i64),
             start_time: i as i64,
             revoke_time: 0,
             expiration_time: 1000 + i as i64,
             stake_address: *a,
             id: make_hash((i + 1) as u8),
         }
-        .save(mem5.as_ref())
+        .save(&mut mem5)
         .unwrap();
     }
-    let w5 = CountingDb::new(Arc::clone(&mem5));
+    let w5 = CountingDb::new(&mem5);
     let (list, _, _) = get_liquidity_stake_list_by_address(&w5, la1).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].stake_address, la1);
     assert_eq!(w5.count(), 1);
 
     // Pillar votes sub-range + shared 31-byte prefix isolation
-    let mem6 = new_mem_db();
+    let mut mem6 = MemKv::new();
     let mut h_shared = [0x42u8; 32];
     h_shared[31] = 1;
     let id1 = Hash(h_shared);
     h_shared[31] = 2;
     let id2 = Hash(h_shared);
-    setup_votes(mem6.as_ref(), id1, 2);
-    setup_votes(mem6.as_ref(), id2, 5);
-    let w6 = CountingDb::new(Arc::clone(&mem6));
-    let votes = get_all_pillar_votes(&w6, id1);
+    setup_votes(&mut mem6, id1, 2);
+    setup_votes(&mut mem6, id2, 5);
+    let w6 = CountingDb::new(&mem6);
+    let votes = get_all_pillar_votes(&w6, id1).unwrap();
     assert_eq!(votes.len(), 2);
     assert_eq!(w6.count(), 2);
     assert!(votes.iter().all(|v| v.id == id1));
 
     let empty_id = make_hash(99);
-    let w6_empty = CountingDb::new(Arc::clone(&mem6));
-    assert!(get_all_pillar_votes(&w6_empty, empty_id).is_empty());
+    let w6_empty = CountingDb::new(&mem6);
+    assert!(get_all_pillar_votes(&w6_empty, empty_id)
+        .unwrap()
+        .is_empty());
     assert_eq!(w6_empty.count(), 0);
 }
 
@@ -375,10 +361,10 @@ fn test_ptlc_unlock_message_vectors() {
     let ramp =
         Hash::from_hex_panic("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     let dest =
-        Address::from_bytes(&hex::decode("0022222222222222222222222222222222222222").unwrap())
+        Address::from_bytes(&decode_hex("0022222222222222222222222222222222222222").unwrap())
             .unwrap();
     let other =
-        Address::from_bytes(&hex::decode("0033333333333333333333333333333333333333").unwrap())
+        Address::from_bytes(&decode_hex("0033333333333333333333333333333333333333").unwrap())
             .unwrap();
 
     let cases = [
@@ -473,7 +459,7 @@ fn test_ptlc_unlock_message_vectors() {
     ];
 
     for (name, chain, pt, id, d, want) in cases {
-        let got = hex::encode(get_ptlc_unlock_message(chain, pt, id, d));
+        let got = encode_hex(&get_ptlc_unlock_message(chain, pt, id, d));
         assert_eq!(got, want, "vector {name}");
     }
 }
@@ -482,24 +468,24 @@ fn test_ptlc_unlock_message_vectors() {
 #[test]
 fn test_ptlc_reclaim_message_vectors_and_storage() {
     let creator =
-        Address::from_bytes(&hex::decode("0022222222222222222222222222222222222222").unwrap())
+        Address::from_bytes(&decode_hex("0022222222222222222222222222222222222222").unwrap())
             .unwrap();
     let other_creator =
-        Address::from_bytes(&hex::decode("0033333333333333333333333333333333333333").unwrap())
+        Address::from_bytes(&decode_hex("0033333333333333333333333333333333333333").unwrap())
             .unwrap();
     let destination =
-        Address::from_bytes(&hex::decode("0044444444444444444444444444444444444444").unwrap())
+        Address::from_bytes(&decode_hex("0044444444444444444444444444444444444444").unwrap())
             .unwrap();
     let token = ZenonTokenStandard([0x55; ZENON_TOKEN_STANDARD_SIZE]);
     let other_token = ZenonTokenStandard([0x66; ZENON_TOKEN_STANDARD_SIZE]);
     let ramp_lock =
-        hex::decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
+        decode_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
 
     let base_terms = || PtlcInfo {
         id: Hash([0x11; HASH_SIZE]),
         time_locked: creator,
         token_standard: token,
-        amount: BigInt::from(0x3b9a_ca00u64),
+        amount: bi(0x3b9a_ca00u64),
         expiration_time: 1_700_000_000,
         point_type: POINT_TYPE_ED25519,
         point_lock: vec![0x11; 32],
@@ -568,14 +554,14 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
             "amount-one",
             69,
             POINT_TYPE_ED25519,
-            Box::new(|e| e.amount = BigInt::from(1)),
+            Box::new(|e| e.amount = bi(1)),
             "b51053faab6fac9c5fea266d01c9dfc497ce14dbe5230632c672ca496a3c2698",
         ),
         (
             "amount-max",
             69,
             POINT_TYPE_ED25519,
-            Box::new(|e| e.amount = BigInt::from_bytes_be(Sign::Plus, &[0xff; 32])),
+            Box::new(|e| e.amount = I512::from_uint(U256::MAX.widen::<8>())),
             "a05d1cda114918a1ffdce6f4e8294ab2156c1a16deebaae7e001548abf12f596",
         ),
         (
@@ -610,7 +596,7 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
         let mut entry = base_terms();
         edit(&mut entry);
         let msg = get_ptlc_reclaim_message(chain, rt, &entry);
-        assert_eq!(hex::encode(msg), want, "reclaim vector {name}");
+        assert_eq!(encode_hex(&msg), want, "reclaim vector {name}");
         entry.id = Hash::new(b"another entry with the same terms");
         assert_eq!(get_ptlc_reclaim_message(chain, rt, &entry), msg);
         assert_ne!(
@@ -631,7 +617,7 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
         {"type":"function","name":"ProxyUnlock","inputs":[{"name":"id","type":"hash"},{"name":"destination","type":"address"},{"name":"signature","type":"bytes"}]},
         {"type":"variable","name":"ptlcInfo","inputs":[{"name":"timeLocked","type":"address"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"amount","type":"uint256"},{"name":"expirationTime","type":"int64"},{"name":"pointType","type":"uint8"},{"name":"pointLock","type":"bytes"},{"name":"destination","type":"address"}]}
     ]"#;
-    let before = AbiContract::from_json_panic(JSON_PTLC_BEFORE);
+    let before = AbiContract::from_json(JSON_PTLC_BEFORE).unwrap();
     for name in [
         CREATE_PTLC_METHOD_NAME,
         RECLAIM_PTLC_METHOD_NAME,
@@ -665,7 +651,7 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
         id: Hash::new(b"encoding"),
         time_locked: PTLC_CONTRACT,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(123_456_789u64),
+        amount: bi(123_456_789u64),
         expiration_time: 1_000_000_300,
         point_type: POINT_TYPE_ED25519,
         point_lock: vec![7; 32],
@@ -685,32 +671,35 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
             ],
         )
         .unwrap();
-    let enc_store = new_mem_db();
-    enc_info.save(enc_store.as_ref()).unwrap();
-    let new_data = enc_store.get(&get_ptlc_info_key(enc_info.id)).unwrap();
+    let mut enc_store = MemKv::new();
+    enc_info.save(&mut enc_store).unwrap();
+    let new_data = enc_store
+        .get(&get_ptlc_info_key(enc_info.id))
+        .unwrap()
+        .unwrap();
     assert_eq!(new_data, old_data, "stored PtlcInfo encoding changed");
 
-    let old_store = disable_not_found(new_mem_db());
+    let mut old_store = MemKv::new();
     old_store
         .put(&get_ptlc_info_key(enc_info.id), &old_data)
         .unwrap();
-    let decoded = get_ptlc_info(old_store.as_ref(), enc_info.id).unwrap();
+    let decoded = get_ptlc_info(&old_store, enc_info.id).unwrap();
     assert_eq!(decoded.to_string(), enc_info.to_string());
 
-    let store = disable_not_found(new_mem_db());
+    let mut store = MemKv::new();
     let id = Hash::new(b"reclaim-lock");
     let info = PtlcInfo {
         id,
         time_locked: PTLC_CONTRACT,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(1),
+        amount: bi(1),
         expiration_time: 1_000_000_300,
         point_type: POINT_TYPE_ED25519,
         point_lock: vec![7; 32],
         destination: Address::ZERO,
     };
-    info.save(store.as_ref()).unwrap();
-    assert!(get_ptlc_reclaim_lock(store.as_ref(), id)
+    info.save(&mut store).unwrap();
+    assert!(get_ptlc_reclaim_lock(&store, id)
         .unwrap_err()
         .is_data_non_existent());
 
@@ -719,14 +708,14 @@ fn test_ptlc_reclaim_message_vectors_and_storage() {
         point_type: POINT_TYPE_BIP340,
         point_lock: vec![9; 32],
     };
-    lock.save(store.as_ref()).unwrap();
-    assert_eq!(get_ptlc_reclaim_lock(store.as_ref(), id).unwrap(), lock);
-    assert_eq!(get_ptlc_info(store.as_ref(), id).unwrap(), info);
-    lock.delete(store.as_ref()).unwrap();
-    assert!(get_ptlc_reclaim_lock(store.as_ref(), id)
+    lock.save(&mut store).unwrap();
+    assert_eq!(get_ptlc_reclaim_lock(&store, id).unwrap(), lock);
+    assert_eq!(get_ptlc_info(&store, id).unwrap(), info);
+    lock.delete(&mut store).unwrap();
+    assert!(get_ptlc_reclaim_lock(&store, id)
         .unwrap_err()
         .is_data_non_existent());
-    assert_eq!(get_ptlc_info(store.as_ref(), id).unwrap(), info);
+    assert_eq!(get_ptlc_info(&store, id).unwrap(), info);
     assert_ne!(get_ptlc_reclaim_lock_key(id), get_ptlc_info_key(id));
     assert!(!is_ptlc_info_key(&get_ptlc_reclaim_lock_key(id)));
 }
@@ -750,7 +739,7 @@ fn test_ptlc_info_key_parsing() {
 // 7. Port of spork_test.go
 #[test]
 fn test_get_all_sporks_skips_tombstones() {
-    let context = new_mem_db();
+    let mut context = MemKv::new();
     let real = Spork {
         id: Hash::new(&[1]),
         name: GoString::from("test-spork"),
@@ -769,10 +758,7 @@ fn test_get_all_sporks_skips_tombstones() {
     };
     context.put(&tombstone.key(), &tombstone.data()).unwrap();
     context.delete(&tombstone.key()).unwrap();
-    assert!(matches!(
-        context.get(&tombstone.key()),
-        Err(DbError::NotFound)
-    ));
+    assert_eq!(context.get(&tombstone.key()), Ok(None));
 
     let empty = Spork {
         id: Hash::new(&[3]),
@@ -782,9 +768,9 @@ fn test_get_all_sporks_skips_tombstones() {
         enforcement_height: 0,
     };
     context.put(&empty.key(), &[]).unwrap();
-    assert_eq!(context.get(&empty.key()).unwrap().len(), 0);
+    assert_eq!(context.get(&empty.key()), Ok(Some(Vec::new())));
 
-    let sporks = get_all_sporks(context.as_ref());
+    let sporks = get_all_sporks(&context).unwrap();
     assert_eq!(sporks.len(), 1);
     assert_eq!(sporks[0].id, real.id);
     assert_eq!(sporks[0].name, "test-spork");
@@ -804,17 +790,17 @@ fn test_get_all_sporks_skips_tombstones() {
 // 8. Port of swap_test.go
 #[test]
 fn test_get_swap_assets_skips_empty_values() {
-    let context = new_mem_db();
+    let mut context = MemKv::new();
     let real = SwapAssets {
         key_id_hash: Hash::new(&[1]),
-        znn: BigInt::from(100),
-        qsr: BigInt::from(200),
+        znn: bi(100),
+        qsr: bi(200),
     };
-    real.save(context.as_ref()).unwrap();
+    real.save(&mut context).unwrap();
     let empty = Hash::new(&[2]);
     context.put(&get_swap_assets_key(empty), &[]).unwrap();
 
-    let list = get_swap_assets(context.as_ref()).unwrap();
+    let list = get_swap_assets(&context).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].key_id_hash, real.key_id_hash);
 }
@@ -831,34 +817,34 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
     let owner3 = Address(o3);
 
     // Sentinels
-    let ctx = new_mem_db();
+    let mut ctx = MemKv::new();
     let real = SentinelInfo {
         owner: owner1,
         registration_timestamp: 0,
         revoke_timestamp: 0,
-        znn_amount: BigInt::from(100),
-        qsr_amount: BigInt::from(200),
+        znn_amount: bi(100),
+        qsr_amount: bi(200),
     };
     ctx.put(&real.key(), &real.data()).unwrap();
     let tomb = SentinelInfo {
         owner: owner2,
         registration_timestamp: 0,
         revoke_timestamp: 0,
-        znn_amount: BigInt::from(300),
-        qsr_amount: BigInt::from(400),
+        znn_amount: bi(300),
+        qsr_amount: bi(400),
     };
     ctx.put(&tomb.key(), &tomb.data()).unwrap();
     ctx.delete(&tomb.key()).unwrap();
-    assert!(matches!(ctx.get(&tomb.key()), Err(DbError::NotFound)));
+    assert_eq!(ctx.get(&tomb.key()), Ok(None));
     ctx.put(&SentinelInfoKey { owner: owner3 }.key(), &[])
         .unwrap();
 
-    let sentinels = get_all_sentinel_info(ctx.as_ref());
+    let sentinels = get_all_sentinel_info(&ctx).unwrap();
     assert_eq!(sentinels.len(), 1);
     assert_eq!(sentinels[0].owner, owner1);
 
     let mut count = 0;
-    iterate_sentinel_entries(ctx.as_ref(), |s| {
+    iterate_sentinel_entries(&ctx, |s| {
         count += 1;
         assert_eq!(s.owner, owner1);
         Ok(())
@@ -867,15 +853,15 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
     assert_eq!(count, 1);
 
     // Projects
-    let pctx = new_mem_db();
+    let mut pctx = MemKv::new();
     let p_real = Project {
         id: Hash::new(&[1]),
         owner: owner1,
         name: GoString::from("test-project"),
         description: GoString::new(),
         url: GoString::new(),
-        znn_funds_needed: BigInt::from(1000),
-        qsr_funds_needed: BigInt::from(2000),
+        znn_funds_needed: bi(1000),
+        qsr_funds_needed: bi(2000),
         creation_timestamp: 0,
         last_update_timestamp: 0,
         status: VOTING_STATUS,
@@ -888,8 +874,8 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
         name: GoString::from("rolled-back-project"),
         description: GoString::new(),
         url: GoString::new(),
-        znn_funds_needed: BigInt::from(3000),
-        qsr_funds_needed: BigInt::from(4000),
+        znn_funds_needed: bi(3000),
+        qsr_funds_needed: bi(4000),
         creation_timestamp: 0,
         last_update_timestamp: 0,
         status: VOTING_STATUS,
@@ -897,7 +883,7 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
     };
     pctx.put(&p_tomb.key(), &p_tomb.data()).unwrap();
     pctx.delete(&p_tomb.key()).unwrap();
-    assert!(matches!(pctx.get(&p_tomb.key()), Err(DbError::NotFound)));
+    assert_eq!(pctx.get(&p_tomb.key()), Ok(None));
     pctx.put(
         &Project {
             id: Hash::new(&[3]),
@@ -905,8 +891,8 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
             name: GoString::new(),
             description: GoString::new(),
             url: GoString::new(),
-            znn_funds_needed: BigInt::ZERO,
-            qsr_funds_needed: BigInt::ZERO,
+            znn_funds_needed: I512::ZERO,
+            qsr_funds_needed: I512::ZERO,
             creation_timestamp: 0,
             last_update_timestamp: 0,
             status: 0,
@@ -917,7 +903,7 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
     )
     .unwrap();
 
-    let projects = get_project_list(pctx.as_ref()).unwrap();
+    let projects = get_project_list(&pctx).unwrap();
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].id, p_real.id);
     assert_eq!(projects[0].name, "test-project");
@@ -926,7 +912,7 @@ fn test_tombstones_and_empty_values_skipped_for_sentinels_and_projects() {
 // 10. Port of vote_breakdown_test.go
 #[test]
 fn test_vote_breakdown_for_pillars() {
-    let context = new_mem_db();
+    let mut context = MemKv::new();
     let id = make_hash(20);
     for (name, v) in [
         ("active-yes", VOTE_YES),
@@ -943,14 +929,14 @@ fn test_vote_breakdown_for_pillars() {
         context.put(&pv.key(), &pv.data()).unwrap();
     }
 
-    let full = get_vote_breakdown(context.as_ref(), id);
+    let full = get_vote_breakdown(&context, id).unwrap();
     assert_eq!((full.id, full.total, full.yes, full.no), (id, 5, 2, 2));
 
     let eligible: HashSet<GoString> = ["active-yes", "active-no", "active-abstain", "never-voted"]
         .into_iter()
         .map(GoString::from)
         .collect();
-    let filtered = get_vote_breakdown_for_pillars(context.as_ref(), id, Some(&eligible));
+    let filtered = get_vote_breakdown_for_pillars(&context, id, Some(&eligible)).unwrap();
     assert_eq!(
         (filtered.id, filtered.total, filtered.yes, filtered.no),
         (id, 3, 1, 1)
@@ -963,14 +949,14 @@ fn test_vote_breakdown_for_pillars() {
         vote: VOTE_NO,
     };
     context.put(&pv.key(), &pv.data()).unwrap();
-    let filtered2 = get_vote_breakdown_for_pillars(context.as_ref(), id, Some(&eligible));
+    let filtered2 = get_vote_breakdown_for_pillars(&context, id, Some(&eligible)).unwrap();
     assert_eq!(filtered2, filtered);
 
     // Empty / None electorate yields all-zero counts.
     let id22 = make_hash(22);
-    setup_votes(context.as_ref(), id22, 3);
+    setup_votes(&mut context, id22, 3);
     assert_eq!(
-        get_vote_breakdown_for_pillars(context.as_ref(), id22, None),
+        get_vote_breakdown_for_pillars(&context, id22, None).unwrap(),
         VoteBreakdown {
             id: id22,
             total: 0,
@@ -979,7 +965,7 @@ fn test_vote_breakdown_for_pillars() {
         }
     );
     assert_eq!(
-        get_vote_breakdown_for_pillars(context.as_ref(), id22, Some(&HashSet::new())),
+        get_vote_breakdown_for_pillars(&context, id22, Some(&HashSet::new())).unwrap(),
         VoteBreakdown {
             id: id22,
             total: 0,
@@ -987,7 +973,7 @@ fn test_vote_breakdown_for_pillars() {
             no: 0
         }
     );
-    let unfiltered = get_vote_breakdown(context.as_ref(), id22);
+    let unfiltered = get_vote_breakdown(&context, id22).unwrap();
     assert_eq!((unfiltered.total, unfiltered.yes, unfiltered.no), (3, 3, 0));
 }
 
@@ -1026,17 +1012,17 @@ fn test_little_endian_vs_big_endian_storage_keys() {
         &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
     );
 
-    // Round-trip through DisableNotFound DB
-    let store = disable_not_found(new_mem_db());
+    // Round-trip through MemKv
+    let mut store = MemKv::new();
     let rdh = RewardDepositHistory {
         epoch,
         address: addr,
-        znn: BigInt::from(12345),
-        qsr: BigInt::from(67890),
+        znn: bi(12345),
+        qsr: bi(67890),
     };
-    rdh.save(store.as_ref()).unwrap();
+    rdh.save(&mut store).unwrap();
     assert_eq!(
-        get_reward_deposit_history(store.as_ref(), epoch, &addr).unwrap(),
+        get_reward_deposit_history(&store, epoch, &addr).unwrap(),
         rdh
     );
 
@@ -1047,11 +1033,11 @@ fn test_little_endian_vs_big_endian_storage_keys() {
         give_delegate_reward_percentage: 25,
         produced_block_num: 100,
         expected_block_num: 101,
-        weight: BigInt::from(999_999),
+        weight: bi(999_999),
     };
-    peh.save(store.as_ref()).unwrap();
+    peh.save(&mut store).unwrap();
     assert_eq!(
-        get_pillar_epoch_history_list(store.as_ref(), epoch).unwrap(),
+        get_pillar_epoch_history_list(&store, epoch).unwrap(),
         vec![peh]
     );
 
@@ -1067,11 +1053,11 @@ fn test_little_endian_vs_big_endian_storage_keys() {
         give_block_reward_percentage: 60,
         give_delegate_reward_percentage: 20,
     };
-    pet2.save(store.as_ref()).unwrap();
-    pet1.save(store.as_ref()).unwrap();
+    pet2.save(&mut store).unwrap();
+    pet1.save(&mut store).unwrap();
     // Big-endian key ordering returns ascending EffectiveEpoch!
     assert_eq!(
-        get_pillar_epoch_terms_list(store.as_ref(), "alpha").unwrap(),
+        get_pillar_epoch_terms_list(&store, "alpha").unwrap(),
         vec![pet1, pet2]
     );
 
@@ -1085,8 +1071,8 @@ fn test_little_endian_vs_big_endian_storage_keys() {
         to_address: GoString::from("0xabc"),
         token_standard: ZNN_TOKEN_STANDARD,
         token_address: GoString::from("0xdef"),
-        amount: BigInt::from(1000),
-        fee: BigInt::from(10),
+        amount: bi(1000),
+        fee: bi(10),
         signature: GoString::new(),
         creation_momentum_height: 50,
     };
@@ -1095,26 +1081,25 @@ fn test_little_endian_vs_big_endian_storage_keys() {
         creation_momentum_height: 100,
         ..wrap_old.clone()
     };
-    wrap_old.save(store.as_ref()).unwrap();
-    wrap_new.save(store.as_ref()).unwrap();
-    let wraps = get_wrap_token_requests(store.as_ref()).unwrap();
+    wrap_old.save(&mut store).unwrap();
+    wrap_new.save(&mut store).unwrap();
+    let wraps = get_wrap_token_requests(&store).unwrap();
     assert_eq!(wraps.len(), 2);
     assert_eq!(wraps[0].id, id_new);
     assert_eq!(wraps[1].id, id_old);
     assert_eq!(
-        get_wrap_token_request_by_id(store.as_ref(), id_old).unwrap(),
+        get_wrap_token_request_by_id(&store, id_old).unwrap(),
         wrap_old
     );
 
-    let tp_err =
-        get_token_pair_variable(store.as_ref(), EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap_err();
+    let tp_err = get_token_pair_variable(&store, EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap_err();
     assert!(tp_err.is_not_found());
 }
 
 // 12. Comprehensive storage roundtrips, bridge scanners, JSON marshal formats, and ProtocolParams defaults
 #[test]
 fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
-    let store = disable_not_found(new_mem_db());
+    let mut store = MemKv::new();
     let addr = make_address(9);
     let custom_admin = make_address(42);
     let custom_params = ProtocolParams::alphanet()
@@ -1124,120 +1109,103 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
 
     // Common defaults & roundtrips
     assert_eq!(
-        get_reward_deposit(store.as_ref(), &addr).unwrap(),
+        get_reward_deposit(&store, &addr).unwrap(),
         RewardDeposit::new(addr)
     );
     let rd = RewardDeposit {
         address: addr,
-        znn: BigInt::from(1_000_000_000u64),
-        qsr: BigInt::from(2_000_000_000u64),
+        znn: bi(1_000_000_000u64),
+        qsr: bi(2_000_000_000u64),
     };
-    rd.save(store.as_ref()).unwrap();
-    assert_eq!(get_reward_deposit(store.as_ref(), &addr).unwrap(), rd);
+    rd.save(&mut store).unwrap();
+    assert_eq!(get_reward_deposit(&store, &addr).unwrap(), rd);
     let rd_json = serde_json::to_string(&rd).unwrap();
     assert!(rd_json.contains("\"znnAmount\":\"1000000000\""));
     assert_eq!(serde_json::from_str::<RewardDeposit>(&rd_json).unwrap(), rd);
-    rd.delete(store.as_ref()).unwrap();
+    rd.delete(&mut store).unwrap();
     assert_eq!(
-        get_reward_deposit(store.as_ref(), &addr).unwrap(),
+        get_reward_deposit(&store, &addr).unwrap(),
         RewardDeposit::new(addr)
     );
 
-    assert_eq!(get_last_update(store.as_ref()).unwrap().height, 0);
-    LastUpdateVariable { height: 777 }
-        .save(store.as_ref())
-        .unwrap();
-    assert_eq!(get_last_update(store.as_ref()).unwrap().height, 777);
+    assert_eq!(get_last_update(&store).unwrap().height, 0);
+    LastUpdateVariable { height: 777 }.save(&mut store).unwrap();
+    assert_eq!(get_last_update(&store).unwrap().height, 777);
 
-    assert_eq!(
-        get_last_epoch_update(store.as_ref()).unwrap().last_epoch,
-        -1
-    );
-    LastEpochUpdate { last_epoch: 12 }
-        .save(store.as_ref())
-        .unwrap();
-    assert_eq!(
-        get_last_epoch_update(store.as_ref()).unwrap().last_epoch,
-        12
-    );
+    assert_eq!(get_last_epoch_update(&store).unwrap().last_epoch, -1);
+    LastEpochUpdate { last_epoch: 12 }.save(&mut store).unwrap();
+    assert_eq!(get_last_epoch_update(&store).unwrap().last_epoch, 12);
 
-    assert_eq!(
-        get_qsr_deposit(store.as_ref(), &addr).unwrap().qsr,
-        BigInt::ZERO
-    );
+    assert_eq!(get_qsr_deposit(&store, &addr).unwrap().qsr, I512::ZERO);
     let qd = QsrDeposit {
         address: addr,
-        qsr: BigInt::from(50_000),
+        qsr: bi(50_000),
     };
-    qd.save(store.as_ref()).unwrap();
-    assert_eq!(get_qsr_deposit(store.as_ref(), &addr).unwrap(), qd);
-    qd.delete(store.as_ref()).unwrap();
+    qd.save(&mut store).unwrap();
+    assert_eq!(get_qsr_deposit(&store, &addr).unwrap(), qd);
+    qd.delete(&mut store).unwrap();
 
     let vh = VotableHash {
         id: make_hash(55),
         exists: true,
     };
-    vh.save(store.as_ref());
-    assert_eq!(get_votable_hash(store.as_ref(), vh.id).unwrap(), vh);
-    vh.delete(store.as_ref());
-    assert!(get_votable_hash(store.as_ref(), vh.id)
+    vh.save(&mut store).unwrap();
+    assert_eq!(get_votable_hash(&store, vh.id).unwrap(), vh);
+    vh.delete(&mut store).unwrap();
+    assert!(get_votable_hash(&store, vh.id)
         .unwrap_err()
         .is_data_non_existent());
 
-    assert!(
-        get_time_challenge_info_variable(store.as_ref(), "SetTokenPair")
-            .unwrap()
-            .is_none()
-    );
+    assert!(get_time_challenge_info_variable(&store, "SetTokenPair")
+        .unwrap()
+        .is_none());
     let tc = TimeChallengeInfo {
         method_name: GoString::from("SetTokenPair"),
         params_hash: make_hash(77),
         challenge_start_height: 1234,
     };
-    tc.save(store.as_ref()).unwrap();
+    tc.save(&mut store).unwrap();
     assert_eq!(
-        get_time_challenge_info_variable(store.as_ref(), "SetTokenPair")
+        get_time_challenge_info_variable(&store, "SetTokenPair")
             .unwrap()
             .unwrap(),
         tc
     );
-    tc.delete(store.as_ref()).unwrap();
+    tc.delete(&mut store).unwrap();
 
-    let sec_custom =
-        get_security_info_variable_with_params(store.as_ref(), &custom_params).unwrap();
+    let sec_custom = get_security_info_variable_with_params(&store, &custom_params).unwrap();
     assert_eq!(sec_custom.administrator_delay, 111);
     assert_eq!(sec_custom.soft_delay, 222);
 
     // Plasma defaults with_params & FusionInfo/FusedAmount roundtrip
-    let pv_custom = get_plasma_variables_with_params(store.as_ref(), &custom_params).unwrap();
+    let pv_custom = get_plasma_variables_with_params(&store, &custom_params).unwrap();
     assert_eq!(pv_custom.max_base_plasma_in_momentum, 999_000);
-    pv_custom.save(store.as_ref()).unwrap();
-    assert_eq!(get_plasma_variables(store.as_ref()).unwrap(), pv_custom);
+    pv_custom.save(&mut store).unwrap();
+    assert_eq!(get_plasma_variables(&store).unwrap(), pv_custom);
 
     let fi = FusionInfo {
         owner: addr,
         id: make_hash(31),
-        amount: BigInt::from(10_000_000_000u64),
+        amount: bi(10_000_000_000u64),
         expiration_height: 3600,
         beneficiary: custom_admin,
     };
-    fi.save(store.as_ref()).unwrap();
-    assert_eq!(get_fusion_info(store.as_ref(), addr, fi.id).unwrap(), fi);
-    let (flist, fsum) = get_fusion_info_list_by_owner(store.as_ref(), addr).unwrap();
+    fi.save(&mut store).unwrap();
+    assert_eq!(get_fusion_info(&store, addr, fi.id).unwrap(), fi);
+    let (flist, fsum) = get_fusion_info_list_by_owner(&store, addr).unwrap();
     assert_eq!(flist, vec![fi.clone()]);
     assert_eq!(fsum, fi.amount);
 
     let fa = FusedAmount {
         beneficiary: custom_admin,
-        amount: fi.amount.clone(),
+        amount: fi.amount,
     };
-    fa.save(store.as_ref()).unwrap();
-    assert_eq!(get_fused_amount(store.as_ref(), custom_admin).unwrap(), fa);
+    fa.save(&mut store).unwrap();
+    assert_eq!(get_fused_amount(&store, custom_admin).unwrap(), fa);
 
     // Bridge defaults with_params, NetworkInfo, TokenPair, TokenPairParam::hash, Unwrap & Scanners
-    let bridge_store = disable_not_found(new_mem_db());
-    let bi_custom =
-        get_bridge_info_variable_with_params(bridge_store.as_ref(), &custom_params).unwrap();
+    let mut bridge_store = MemKv::new();
+    let bi_custom = get_bridge_info_variable_with_params(&bridge_store, &custom_params).unwrap();
     assert_eq!(bi_custom.administrator, custom_admin);
     assert_eq!(bi_custom.unhalt_duration_in_momentums, 333);
 
@@ -1247,7 +1215,7 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         bridgeable: true,
         redeemable: true,
         owned: false,
-        min_amount: BigInt::from(500),
+        min_amount: bi(500),
         fee_percentage: 100,
         redeem_delay: 10,
         metadata: GoString::from("{}"),
@@ -1262,15 +1230,15 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
     };
     encode_network_info(&net)
         .unwrap()
-        .save(bridge_store.as_ref())
+        .save(&mut bridge_store)
         .unwrap();
     assert_eq!(
-        get_network_info_variable(bridge_store.as_ref(), EVM_CLASS, 1).unwrap(),
+        get_network_info_variable(&bridge_store, EVM_CLASS, 1).unwrap(),
         net
     );
-    assert_eq!(get_network_list(bridge_store.as_ref()).unwrap(), vec![net]);
+    assert_eq!(get_network_list(&bridge_store).unwrap(), vec![net]);
     assert_eq!(
-        get_token_pair_variable(bridge_store.as_ref(), EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap(),
+        get_token_pair_variable(&bridge_store, EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap(),
         pair
     );
 
@@ -1282,7 +1250,7 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         bridgeable: true,
         redeemable: true,
         owned: false,
-        min_amount: BigInt::from(500),
+        min_amount: bi(500),
         fee_percentage: 100,
         redeem_delay: 10,
         metadata: GoString::from("{}"),
@@ -1302,23 +1270,19 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         to_address: addr,
         token_address: GoString::from("0xabcdef"),
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(42_000),
+        amount: bi(42_000),
         signature: GoString::from("sig"),
         redeemed: 0,
         revoked: 0,
     };
-    unwrap_req.save(bridge_store.as_ref()).unwrap();
+    unwrap_req.save(&mut bridge_store).unwrap();
     assert_eq!(
-        get_unwrap_token_request_by_tx_hash_and_log(
-            bridge_store.as_ref(),
-            unwrap_req.transaction_hash,
-            3
-        )
-        .unwrap(),
+        get_unwrap_token_request_by_tx_hash_and_log(&bridge_store, unwrap_req.transaction_hash, 3)
+            .unwrap(),
         unwrap_req
     );
     let mut scanned_unwraps = Vec::new();
-    scan_unwrap_token_requests(bridge_store.as_ref(), |k, v| {
+    scan_unwrap_token_requests(&bridge_store, |k, v| {
         scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
         Ok(())
     })
@@ -1326,36 +1290,36 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
     assert_eq!(scanned_unwraps, vec![unwrap_req.clone()]);
 
     // Malformed wrap key triggers MalformedRequestKey in scanner
-    let bad_store = new_mem_db();
+    let mut bad_store = MemKv::new();
     bad_store
         .put(&[WRAP_TOKEN_REQUEST_KEY_PREFIX[0], 1, 2], &[1])
         .unwrap();
     assert!(matches!(
-        scan_wrap_token_requests(bad_store.as_ref(), |_, _| Ok(())),
+        scan_wrap_token_requests(&bad_store, |_, _| Ok(())),
         Err(DefinitionError::MalformedRequestKey)
     ));
 
     // LiquidityInfo defaults with_params + encode/decode + JSON
-    let liq_store = disable_not_found(new_mem_db());
-    let li_custom = get_liquidity_info_with_params(liq_store.as_ref(), &custom_params).unwrap();
+    let mut liq_store = MemKv::new();
+    let li_custom = get_liquidity_info_with_params(&liq_store, &custom_params).unwrap();
     assert_eq!(li_custom.administrator, custom_admin);
     let li = LiquidityInfo {
         administrator: custom_admin,
         is_halted: true,
-        znn_reward: BigInt::from(10),
-        qsr_reward: BigInt::from(20),
+        znn_reward: bi(10),
+        qsr_reward: bi(20),
         token_tuples: vec![TokenTuple {
             token_standard: GoString::from(ZNN_TOKEN_STANDARD.to_string()),
             znn_percentage: 10_000,
             qsr_percentage: 10_000,
-            min_amount: BigInt::from(100),
+            min_amount: bi(100),
         }],
     };
     encode_liquidity_info(&li)
         .unwrap()
-        .save(liq_store.as_ref())
+        .save(&mut liq_store)
         .unwrap();
-    assert_eq!(get_liquidity_info(liq_store.as_ref()).unwrap(), li);
+    assert_eq!(get_liquidity_info(&liq_store).unwrap(), li);
     let li_json = serde_json::to_string(&li).unwrap();
     assert_eq!(serde_json::from_str::<LiquidityInfo>(&li_json).unwrap(), li);
 
@@ -1366,8 +1330,8 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         name: GoString::from("p1"),
         description: GoString::from("desc"),
         url: GoString::from("https://zenon.network"),
-        znn_funds_needed: BigInt::from(100),
-        qsr_funds_needed: BigInt::from(200),
+        znn_funds_needed: bi(100),
+        qsr_funds_needed: bi(200),
         creation_timestamp: 10,
         accepted_timestamp: 20,
         status: PAID_STATUS,
@@ -1380,20 +1344,20 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
     assert!(serde_json::from_str::<PtlcInfo>(bad_ptlc_json).is_err());
 
     // HTLC storage + Display + JSON
-    let htlc_store = disable_not_found(new_mem_db());
+    let mut htlc_store = MemKv::new();
     let htlc = HtlcInfo {
         id: make_hash(61),
         time_locked: addr,
         hash_locked: custom_admin,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(555),
+        amount: bi(555),
         expiration_time: 9999,
         hash_type: HASH_TYPE_SHA3,
         key_max_size: 32,
         hash_lock: vec![0xaa; 32],
     };
-    htlc.save(htlc_store.as_ref()).unwrap();
-    assert_eq!(get_htlc_info(htlc_store.as_ref(), htlc.id).unwrap(), htlc);
+    htlc.save(&mut htlc_store).unwrap();
+    assert_eq!(get_htlc_info(&htlc_store, htlc.id).unwrap(), htlc);
     let htlc_json = serde_json::to_string(&htlc).unwrap();
     assert_eq!(serde_json::from_str::<HtlcInfo>(&htlc_json).unwrap(), htlc);
     assert!(htlc.to_string().contains("HashLock:"));
@@ -1417,7 +1381,7 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
     }"#;
     let zeus: PillarInfo = serde_json::from_str(alphanet_pillar_json).unwrap();
     assert_eq!(zeus.name, "Zeus");
-    assert_eq!(zeus.amount, BigInt::from(1_500_000_000_000u64));
+    assert_eq!(zeus.amount, bi(1_500_000_000_000u64));
     assert_eq!(zeus.registration_time, 1_637_755_200);
     assert_eq!(zeus.revoke_time, 0);
     assert_eq!(zeus.give_block_reward_percentage, 4);
@@ -1480,8 +1444,8 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
     let rdh = RewardDepositHistory {
         epoch: 9,
         address: Address::ZERO,
-        znn: BigInt::from(100),
-        qsr: BigInt::from(200),
+        znn: bi(100),
+        qsr: bi(200),
     };
     let rdh_json = serde_json::to_string(&rdh).unwrap();
     assert!(rdh_json.contains("\"Epoch\":9"));
@@ -1504,7 +1468,7 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
     );
     assert!(serde_json::to_string(&QsrDeposit {
         address: Address::ZERO,
-        qsr: BigInt::from(7),
+        qsr: bi(7),
     })
     .unwrap()
     .contains("\"Qsr\":7"));
@@ -1516,7 +1480,7 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
     .contains("\"Exists\":true"));
     assert!(serde_json::to_string(&FusedAmount {
         beneficiary: Address::ZERO,
-        amount: BigInt::from(11),
+        amount: bi(11),
     })
     .unwrap()
     .contains("\"Beneficiary\":"));
@@ -1530,13 +1494,13 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
     );
 
     // bigint_number: rejects quoted strings, "+123", underscores, floats; accepts null -> 0 & arbitrary-precision integers
-    let huge = (BigInt::from(1u8) << 256usize) + BigInt::from(99u8);
+    let huge = I512::from_uint(U512::P256.checked_add(U512::from_u64(99)).unwrap());
     let swap_huge = format!(
         r#"{{"keyIdHash":"0000000000000000000000000000000000000000000000000000000000000000","znn":{huge},"qsr":null}}"#
     );
     let parsed_swap: SwapAssets = serde_json::from_str(&swap_huge).unwrap();
     assert_eq!(parsed_swap.znn, huge);
-    assert_eq!(parsed_swap.qsr, BigInt::ZERO);
+    assert_eq!(parsed_swap.qsr, I512::ZERO);
 
     for bad_num in [
         r#""123""#,
@@ -1566,13 +1530,13 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
         serde_json::from_str::<PtlcInfo>(&make_ptlc(r#""+42""#))
             .unwrap()
             .amount,
-        BigInt::from(42)
+        bi(42)
     );
     assert_eq!(
         serde_json::from_str::<PtlcInfo>(&make_ptlc(r#""-7""#))
             .unwrap()
             .amount,
-        BigInt::from(-7)
+        bi(-7)
     );
     for bad_amt in [
         r#""1_000""#,
@@ -1587,6 +1551,29 @@ fn test_genesis_rpc_json_wire_parity_and_serde_helpers() {
             "bigint_string_strict should reject {bad_amt}"
         );
     }
+
+    // bigint_string (RewardDeposit): lenient "" / invalid / null -> 0, but >= 2^512 overflow errors
+    let make_dep = |znn: &str| {
+        format!(
+            r#"{{"address":"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f","znnAmount":{znn},"qsrAmount":"0"}}"#
+        )
+    };
+    for zero_case in [r#""""#, r#""not-a-number""#, "null"] {
+        assert_eq!(
+            serde_json::from_str::<RewardDeposit>(&make_dep(zero_case))
+                .unwrap()
+                .znn,
+            I512::ZERO
+        );
+    }
+    // 2^512 and -2^512 overflow I512 and MUST error rather than silently clamping to 0.
+    let two_pow_512 = "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096";
+    assert!(
+        serde_json::from_str::<RewardDeposit>(&make_dep(&format!("\"{two_pow_512}\""))).is_err()
+    );
+    assert!(
+        serde_json::from_str::<RewardDeposit>(&make_dep(&format!("\"-{two_pow_512}\""))).is_err()
+    );
 
     // bytes_base64: accepts base64 string (including \r\n), null -> [], and JSON byte arrays [1, 2, 3]
     let make_lock = |pl: &str| {
@@ -1652,8 +1639,8 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         name: raw_name.clone(),
         description: raw_desc.clone(),
         url: GoString::from("https://zenon.network/p"),
-        znn_funds_needed: BigInt::from(100),
-        qsr_funds_needed: BigInt::from(200),
+        znn_funds_needed: bi(100),
+        qsr_funds_needed: bi(200),
     };
     let cp_call = param.pack_create_project().unwrap();
     let cp_unpacked = AcceleratorParam::unpack_create_project(&cp_call).unwrap();
@@ -1666,26 +1653,23 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         AcceleratorParam::unpack_phase_method(ADD_PHASE_METHOD_NAME, &ap_call).unwrap();
     assert_eq!(ap_unpacked, param);
 
-    let acc_db = disable_not_found(new_mem_db());
+    let mut acc_db = MemKv::new();
     let proj = Project {
         id: make_hash(11),
         owner: make_address(1),
         name: raw_name.clone(),
         description: raw_desc.clone(),
         url: GoString::from("https://zenon.network/p"),
-        znn_funds_needed: BigInt::from(100),
-        qsr_funds_needed: BigInt::from(200),
+        znn_funds_needed: bi(100),
+        qsr_funds_needed: bi(200),
         creation_timestamp: 1,
         last_update_timestamp: 2,
         status: VOTING_STATUS,
         phase_ids: vec![make_hash(12)],
     };
-    proj.save(acc_db.as_ref());
-    assert_eq!(get_project_entry(acc_db.as_ref(), proj.id).unwrap(), proj);
-    assert_eq!(
-        get_project_list(acc_db.as_ref()).unwrap(),
-        vec![proj.clone()]
-    );
+    proj.save(&mut acc_db).unwrap();
+    assert_eq!(get_project_entry(&acc_db, proj.id).unwrap(), proj);
+    assert_eq!(get_project_list(&acc_db).unwrap(), vec![proj.clone()]);
 
     let ph = Phase {
         id: make_hash(12),
@@ -1693,16 +1677,16 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         name: raw_name.clone(),
         description: raw_desc.clone(),
         url: GoString::from("https://zenon.network/ph"),
-        znn_funds_needed: BigInt::from(50),
-        qsr_funds_needed: BigInt::from(60),
+        znn_funds_needed: bi(50),
+        qsr_funds_needed: bi(60),
         creation_timestamp: 3,
         accepted_timestamp: 4,
         status: VOTING_STATUS,
     };
-    ph.save(acc_db.as_ref());
-    assert_eq!(get_phase_entry(acc_db.as_ref(), ph.id).unwrap(), ph);
+    ph.save(&mut acc_db).unwrap();
+    assert_eq!(get_phase_entry(&acc_db, ph.id).unwrap(), ph);
 
-    // Common: PillarVote (VoteByName + raw-byte key + deal_with_err parse) & TimeChallengeInfo
+    // Common: PillarVote (VoteByName + raw-byte key + fallible parse) & TimeChallengeInfo
     let vote = PillarVote {
         id: proj.id,
         name: raw_name.clone(),
@@ -1710,27 +1694,24 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     };
     let v_call = vote.pack_vote_by_name().unwrap();
     assert_eq!(PillarVote::unpack_vote_by_name(&v_call).unwrap(), vote);
-    let vote_db = disable_not_found(new_mem_db());
-    vote.save(vote_db.as_ref());
-    assert_eq!(
-        get_pillar_vote(vote_db.as_ref(), proj.id, &raw_name).unwrap(),
-        vote
-    );
+    let mut vote_db = MemKv::new();
+    vote.save(&mut vote_db).unwrap();
+    assert_eq!(get_pillar_vote(&vote_db, proj.id, &raw_name).unwrap(), vote);
     let tc = TimeChallengeInfo {
         method_name: raw_name.clone(),
         params_hash: make_hash(13),
         challenge_start_height: 99,
     };
-    tc.save(vote_db.as_ref()).unwrap();
+    tc.save(&mut vote_db).unwrap();
     assert_eq!(
-        get_time_challenge_info_variable(vote_db.as_ref(), &raw_name)
+        get_time_challenge_info_variable(&vote_db, &raw_name)
             .unwrap()
             .unwrap(),
         tc
     );
 
-    // Spork (zero deal_with_err panics!)
-    let spork_db = disable_not_found(new_mem_db());
+    // Spork (fallible storage & parse)
+    let mut spork_db = MemKv::new();
     let spork = Spork {
         id: make_hash(14),
         name: raw_name.clone(),
@@ -1738,31 +1719,28 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         activated: true,
         enforcement_height: 500,
     };
-    spork.save(spork_db.as_ref());
+    spork.save(&mut spork_db).unwrap();
     assert_eq!(
-        get_spork_info_by_id(spork_db.as_ref(), spork.id).unwrap(),
-        spork
+        get_spork_info_by_id(&spork_db, spork.id).unwrap(),
+        Some(spork)
     );
 
     // Pillars (raw-byte name key + PillarEpochHistory raw-byte LE key roundtrip)
-    let pillar_db = disable_not_found(new_mem_db());
+    let mut pillar_db = MemKv::new();
     let pinfo = PillarInfo {
         name: raw_name.clone(),
         block_producing_address: make_address(2),
         reward_withdraw_address: make_address(3),
         stake_address: make_address(4),
-        amount: BigInt::from(15_000),
+        amount: bi(15_000),
         registration_time: 10,
         revoke_time: 0,
         give_block_reward_percentage: 5,
         give_delegate_reward_percentage: 10,
         pillar_type: NORMAL_PILLAR_TYPE,
     };
-    pinfo.save(pillar_db.as_ref()).unwrap();
-    assert_eq!(
-        get_pillar_info(pillar_db.as_ref(), &raw_name).unwrap(),
-        pinfo
-    );
+    pinfo.save(&mut pillar_db).unwrap();
+    assert_eq!(get_pillar_info(&pillar_db, &raw_name).unwrap(), pinfo);
     let peh = PillarEpochHistory {
         name: raw_name.clone(),
         epoch: 7,
@@ -1770,37 +1748,37 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         give_delegate_reward_percentage: 10,
         produced_block_num: 1,
         expected_block_num: 2,
-        weight: BigInt::from(100),
+        weight: bi(100),
     };
-    peh.save(pillar_db.as_ref()).unwrap();
+    peh.save(&mut pillar_db).unwrap();
     assert_eq!(
-        get_pillar_epoch_history_list(pillar_db.as_ref(), 7).unwrap(),
+        get_pillar_epoch_history_list(&pillar_db, 7).unwrap(),
         vec![peh]
     );
 
     // Liquidity (no silent drop of non-UTF-8 TokenTuple!)
-    let liq_db = disable_not_found(new_mem_db());
+    let mut liq_db = MemKv::new();
     let liq = LiquidityInfo {
         administrator: make_address(5),
         is_halted: false,
-        znn_reward: BigInt::from(1),
-        qsr_reward: BigInt::from(2),
+        znn_reward: bi(1),
+        qsr_reward: bi(2),
         token_tuples: vec![TokenTuple {
             token_standard: raw_name.clone(),
             znn_percentage: 5000,
             qsr_percentage: 5000,
-            min_amount: BigInt::from(10),
+            min_amount: bi(10),
         }],
     };
     encode_liquidity_info(&liq)
         .unwrap()
-        .save(liq_db.as_ref())
+        .save(&mut liq_db)
         .unwrap();
-    assert_eq!(get_liquidity_info(liq_db.as_ref()).unwrap(), liq);
+    assert_eq!(get_liquidity_info(&liq_db).unwrap(), liq);
 
     // Bridge: non-UTF-8 TokenPair is NOT silently dropped, AND L4 absent NetworkInfo serializes `"tokenPairs":null`!
-    let br_db = disable_not_found(new_mem_db());
-    let absent = get_network_info_variable(br_db.as_ref(), EVM_CLASS, 999).unwrap();
+    let mut br_db = MemKv::new();
+    let absent = get_network_info_variable(&br_db, EVM_CLASS, 999).unwrap();
     assert_eq!(absent.token_pairs, None);
     assert!(absent.token_pairs_slice().is_empty());
     let absent_json = serde_json::to_string(&absent).unwrap();
@@ -1809,7 +1787,7 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         "expected null tokenPairs for absent network, got {absent_json}"
     );
     assert!(
-        get_token_pair_variable(br_db.as_ref(), EVM_CLASS, 999, ZNN_TOKEN_STANDARD)
+        get_token_pair_variable(&br_db, EVM_CLASS, 999, ZNN_TOKEN_STANDARD)
             .unwrap_err()
             .is_not_found()
     );
@@ -1825,9 +1803,9 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     };
     encode_network_info(&empty_net)
         .unwrap()
-        .save(br_db.as_ref())
+        .save(&mut br_db)
         .unwrap();
-    let loaded_empty = get_network_info_variable(br_db.as_ref(), EVM_CLASS, 2).unwrap();
+    let loaded_empty = get_network_info_variable(&br_db, EVM_CLASS, 2).unwrap();
     assert_eq!(loaded_empty, empty_net);
     let empty_json = serde_json::to_string(&loaded_empty).unwrap();
     assert!(
@@ -1842,7 +1820,7 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
         bridgeable: true,
         redeemable: true,
         owned: false,
-        min_amount: BigInt::from(1),
+        min_amount: bi(1),
         fee_percentage: 0,
         redeem_delay: 0,
         metadata: raw_desc.clone(),
@@ -1857,12 +1835,12 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     };
     encode_network_info(&net_with_raw_pair)
         .unwrap()
-        .save(br_db.as_ref())
+        .save(&mut br_db)
         .unwrap();
-    let loaded_raw = get_network_info_variable(br_db.as_ref(), EVM_CLASS, 3).unwrap();
+    let loaded_raw = get_network_info_variable(&br_db, EVM_CLASS, 3).unwrap();
     assert_eq!(loaded_raw, net_with_raw_pair);
     assert_eq!(
-        get_token_pair_variable(br_db.as_ref(), EVM_CLASS, 3, ZNN_TOKEN_STANDARD).unwrap(),
+        get_token_pair_variable(&br_db, EVM_CLASS, 3, ZNN_TOKEN_STANDARD).unwrap(),
         raw_pair
     );
 }
@@ -1885,7 +1863,7 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
         bridgeable: true,
         redeemable: true,
         owned: false,
-        min_amount: BigInt::from(500),
+        min_amount: bi(500),
         fee_percentage: 100,
         redeem_delay: 10,
         metadata: GoString::from("{}"),
@@ -1896,7 +1874,7 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
     let i_ascii = make_param(GoString::from("0xi"));
     assert_eq!(i_dot.hash(), i_ascii.hash());
     assert_eq!(
-        hex::encode(i_dot.hash()),
+        encode_hex(&i_dot.hash()),
         "d5bb858c6d5e9cd757b064341abc350b656b956be386d177e14577c49b2454ad"
     );
 
@@ -1904,7 +1882,7 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
     let sigma_lower = make_param(GoString::from("0x\u{03B1}\u{03C3}"));
     assert_eq!(sigma_upper.hash(), sigma_lower.hash());
     assert_eq!(
-        hex::encode(sigma_upper.hash()),
+        encode_hex(&sigma_upper.hash()),
         "2e4d2f47c3a301b9af8d94f27f010dc7817a6565a3d87fc600fdf2b286385503"
     );
 
@@ -1912,7 +1890,471 @@ fn test_go_strings_to_lower_and_token_pair_param_hash_unicode_parity() {
     mixed.extend_from_slice("\u{0130}\u{0391}\u{03A3}".as_bytes());
     let mixed_param = make_param(GoString(mixed));
     assert_eq!(
-        hex::encode(mixed_param.hash()),
+        encode_hex(&mixed_param.hash()),
         "20f074677f991173c7ec799d3152e19cca41d22aff80bf2a685da910d7c37985"
     );
+}
+
+// === zenon-testkit shrinking property tests (BUG_CATALOG RS-22 / T8, #165, #261/#262, #269) ===
+
+mod props {
+    use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
+
+    use crate::constants::VmError;
+
+    use super::*;
+
+    fn rand_addr(g: &mut zenon_testkit::Gen<'_>) -> Address {
+        Address(g.fixed_bytes::<ADDRESS_SIZE>())
+    }
+
+    fn rand_hash(g: &mut zenon_testkit::Gen<'_>) -> Hash {
+        Hash::new(&g.fixed_bytes::<HASH_SIZE>())
+    }
+
+    /// RS-22 / Trap T8: `RewardDepositHistory` & `PillarEpochHistory` keys carry a
+    /// **little-endian** `u64` epoch while `PillarEpochTerms` carries a **big-endian** one; every key
+    /// round-trips through its reader and BE terms iterate in ascending numeric epoch order.
+    #[test]
+    fn prop_le_u64_vs_be_u64_epoch_keys_roundtrip_and_order() {
+        check_prop("prop_le_u64_vs_be_u64_epoch_keys", |g| {
+            let mut db = MemKv::new();
+            let epoch = g.boundary_u64();
+            let addr = rand_addr(g);
+            let name = g.ascii_string(0..=24);
+            let (znn, qsr) = (bi(g.u64()), bi(g.u64()));
+
+            let rdh_key = get_reward_deposit_history_entry_key(epoch, &addr);
+            let mut want = vec![REWARD_DEPOSIT_HISTORY_KEY_PREFIX[0]];
+            want.extend_from_slice(addr.bytes());
+            want.extend_from_slice(&epoch.to_le_bytes());
+            prop_assert_eq!(&rdh_key, &want);
+            RewardDepositHistory {
+                epoch,
+                address: addr,
+                znn,
+                qsr,
+            }
+            .save(&mut db)
+            .map_err(|e| e.to_string())?;
+            let got = get_reward_deposit_history(&db, epoch, &addr).map_err(|e| e.to_string())?;
+            prop_assert_eq!(
+                (got.epoch, got.address, got.znn, got.qsr),
+                (epoch, addr, znn, qsr)
+            );
+
+            let peh_key = get_pillar_epoch_history_entry_key(epoch, &name);
+            let mut want = vec![PILLAR_EPOCH_HISTORY_KEY_PREFIX[0]];
+            want.extend_from_slice(&epoch.to_le_bytes());
+            want.extend_from_slice(name.as_bytes());
+            prop_assert_eq!(&peh_key, &want);
+            let other_epoch = epoch.wrapping_add(1 + g.range_u64(0..=7));
+            for (e, w) in [(epoch, 7i64), (other_epoch, 9)] {
+                PillarEpochHistory {
+                    name: GoString::from(name.as_str()),
+                    epoch: e,
+                    give_block_reward_percentage: 1,
+                    give_delegate_reward_percentage: 2,
+                    produced_block_num: 3,
+                    expected_block_num: 4,
+                    weight: bi(w),
+                }
+                .save(&mut db)
+                .map_err(|e| e.to_string())?;
+            }
+            let list = get_pillar_epoch_history_list(&db, epoch).map_err(|e| e.to_string())?;
+            prop_assert_eq!(list.len(), 1);
+            prop_assert_eq!(
+                (list[0].epoch, list[0].name.as_bytes(), list[0].weight),
+                (epoch, name.as_bytes(), bi(7))
+            );
+
+            let pet_key = get_pillar_epoch_terms_key(&name, epoch);
+            let mut want = vec![PILLAR_EPOCH_TERMS_KEY_PREFIX[0]];
+            want.extend_from_slice(Hash::new(name.as_bytes()).bytes());
+            want.extend_from_slice(&epoch.to_be_bytes());
+            prop_assert_eq!(&pet_key, &want);
+            let mut epochs = g.vec_of(1..=6, |g| g.boundary_u64());
+            for &e in &epochs {
+                PillarEpochTerms {
+                    name: GoString::from(name.as_str()),
+                    effective_epoch: e,
+                    give_block_reward_percentage: (e % 101) as u8,
+                    give_delegate_reward_percentage: 0,
+                }
+                .save(&mut db)
+                .map_err(|e| e.to_string())?;
+            }
+            epochs.sort_unstable();
+            epochs.dedup();
+            let terms = get_pillar_epoch_terms_list(&db, &name).map_err(|e| e.to_string())?;
+            let got: Vec<u64> = terms.iter().map(|t| t.effective_epoch).collect();
+            prop_assert_eq!(got, epochs);
+            prop_assert!(terms.iter().all(|t| t.name.as_bytes() == name.as_bytes()
+                && t.give_block_reward_percentage == (t.effective_epoch % 101) as u8));
+            Ok(())
+        });
+    }
+
+    /// #269 (`f7c24a7e`, PR #236): per-entity getters iterate ONLY the queried entity's sub-range,
+    /// visit exactly its rows, and sum only active entries.
+    #[test]
+    fn prop_per_entity_sub_range_isolation() {
+        check_prop("prop_per_entity_sub_range_isolation", |g| {
+            // One storage per embedded contract (stake/fusion both use prefix `[1]`).
+            let (mut stake_db, mut liq_db, mut plasma_db, mut vote_db) =
+                (MemKv::new(), MemKv::new(), MemKv::new(), MemKv::new());
+            let n_entities = g.range_usize(2..=5);
+            let owners: Vec<Address> = (0..n_entities).map(|i| make_address(i as u8 + 1)).collect();
+            let vote_ids: Vec<Hash> = (0..n_entities).map(|i| make_hash(i as u8 + 1)).collect();
+            let mut stake_rows = vec![(0usize, I512::ZERO, I512::ZERO); n_entities];
+            let mut liq_rows = stake_rows.clone();
+            let mut fuse_rows = vec![(0usize, I512::ZERO); n_entities];
+            let mut vote_rows = vec![0usize; n_entities];
+            for idx in 0..n_entities {
+                for k in 0..g.range_usize(0..=4) {
+                    let id = Hash::new(&[idx as u8, k as u8]);
+                    let (amount, weighted) = (bi(g.u64()), bi(g.u64()));
+                    let revoke_time = if g.bool() { 0 } else { 1 + k as i64 };
+                    StakeInfo {
+                        amount,
+                        weighted_amount: weighted,
+                        start_time: 0,
+                        revoke_time,
+                        expiration_time: 1,
+                        stake_address: owners[idx],
+                        id,
+                    }
+                    .save(&mut stake_db)
+                    .map_err(|e| e.to_string())?;
+                    LiquidityStakeEntry {
+                        amount,
+                        token_standard: ZenonTokenStandard::ZERO,
+                        weighted_amount: weighted,
+                        start_time: 0,
+                        revoke_time,
+                        expiration_time: 1,
+                        stake_address: owners[idx],
+                        id,
+                    }
+                    .save(&mut liq_db)
+                    .map_err(|e| e.to_string())?;
+                    FusionInfo {
+                        owner: owners[idx],
+                        id,
+                        amount,
+                        expiration_height: 1,
+                        beneficiary: owners[idx],
+                    }
+                    .save(&mut plasma_db)
+                    .map_err(|e| e.to_string())?;
+                    PillarVote {
+                        id: vote_ids[idx],
+                        name: GoString::from(format!("p{idx}-{k}")),
+                        vote: VOTE_YES,
+                    }
+                    .save(&mut vote_db)
+                    .map_err(|e| e.to_string())?;
+                    for rows in [&mut stake_rows[idx], &mut liq_rows[idx]] {
+                        rows.0 += 1;
+                        if revoke_time == 0 {
+                            rows.1 = rows.1.checked_add(amount).unwrap();
+                            rows.2 = rows.2.checked_add(weighted).unwrap();
+                        }
+                    }
+                    fuse_rows[idx].0 += 1;
+                    fuse_rows[idx].1 = fuse_rows[idx].1.checked_add(amount).unwrap();
+                    vote_rows[idx] += 1;
+                }
+            }
+            let target = g.choose_index(n_entities);
+
+            let w = CountingDb::new(&stake_db);
+            let (list, total, weighted) =
+                get_stake_list_by_address(&w, owners[target]).map_err(|e| e.to_string())?;
+            prop_assert_eq!(w.count(), stake_rows[target].0);
+            prop_assert!(list
+                .iter()
+                .all(|s| s.stake_address == owners[target] && s.revoke_time == 0));
+            prop_assert_eq!(
+                (total, weighted),
+                (stake_rows[target].1, stake_rows[target].2)
+            );
+
+            let w = CountingDb::new(&liq_db);
+            let (list, total, weighted) = get_liquidity_stake_list_by_address(&w, owners[target])
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(w.count(), liq_rows[target].0);
+            prop_assert!(list
+                .iter()
+                .all(|s| s.stake_address == owners[target] && s.revoke_time == 0));
+            prop_assert_eq!((total, weighted), (liq_rows[target].1, liq_rows[target].2));
+
+            let w = CountingDb::new(&plasma_db);
+            let (list, fused) =
+                get_fusion_info_list_by_owner(&w, owners[target]).map_err(|e| e.to_string())?;
+            prop_assert_eq!(w.count(), fuse_rows[target].0);
+            prop_assert_eq!((list.len(), fused), fuse_rows[target]);
+
+            let w = CountingDb::new(&vote_db);
+            let votes = get_all_pillar_votes(&w, vote_ids[target]).map_err(|e| e.to_string())?;
+            prop_assert_eq!(w.count(), vote_rows[target]);
+            prop_assert_eq!(votes.len(), vote_rows[target]);
+            prop_assert!(votes.iter().all(|v| v.id == vote_ids[target]));
+            Ok(())
+        });
+    }
+
+    /// #261/#262 (`b40c46a9`, `8d66789e`): tombstoned (empty-valued) rows are skipped by collection
+    /// readers; #165 (`b4b73762`): bridge request scans FAIL on tombstones and malformed keys.
+    #[test]
+    fn prop_tombstones_skipped_and_bridge_scans_fail_closed() {
+        check_prop("prop_tombstones_and_bridge_scans", |g| {
+            let mut mem = MemKv::new();
+            let backers: Vec<Address> = (0..g.range_usize(1..=6))
+                .map(|i| make_address(i as u8 + 1))
+                .collect();
+            let mut live = HashSet::new();
+            for b in &backers {
+                if g.bool() {
+                    DelegationInfo {
+                        backer: *b,
+                        name: GoString::from("pillar"),
+                    }
+                    .save(&mut mem)
+                    .map_err(|e| e.to_string())?;
+                    live.insert(*b);
+                } else {
+                    mem.put(&get_delegation_info_key(*b), &[])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let got: HashSet<Address> = get_delegations_list(&mem)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|d| d.backer)
+                .collect();
+            prop_assert_eq!(got, live);
+
+            let mut db = MemKv::new();
+            let id = rand_hash(g);
+            // `WRAP_TOKEN_REQUEST_ID_OFFSET` assumes a 19-digit complement (Go-faithful).
+            let height = g.range_u64(0..=(i64::MAX as u64 - 1_000_000_000_000_000_000));
+            let key = get_wrap_token_request_key(height, id);
+            prop_assert_eq!(key.len(), WRAP_TOKEN_REQUEST_ID_OFFSET + HASH_SIZE);
+            let mode = g.range_u64(0..=2);
+            match mode {
+                0 => db.put(&key, &[]).map_err(|e| e.to_string())?,
+                1 => db
+                    .put(&key[..WRAP_TOKEN_REQUEST_ID_OFFSET - 1], &[1])
+                    .map_err(|e| e.to_string())?,
+                _ => db
+                    .put(&key[..key.len() - 1], &[1])
+                    .map_err(|e| e.to_string())?,
+            }
+            let res = scan_wrap_token_requests(&db, |_, _| Ok(()));
+            match mode {
+                0 => prop_assert!(matches!(
+                    res,
+                    Err(DefinitionError::Vm(VmError::DataNonExistent))
+                )),
+                1 => prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey))),
+                _ => prop_assert!(
+                    res.is_err() && !matches!(res, Err(DefinitionError::MalformedRequestKey))
+                ),
+            }
+
+            let mut db = MemKv::new();
+            let ukey = get_unwrap_token_request_key(id, g.u32());
+            let cut = g.range_usize(1..=ukey.len() - 1);
+            db.put(&ukey[..cut], &[1]).map_err(|e| e.to_string())?;
+            let res = scan_unwrap_token_requests(&db, |_, _| Ok(()));
+            prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey)));
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
+    struct FailingKv {
+        corrupt: bool,
+        fail_in_item: bool,
+    }
+
+    impl FailingKv {
+        fn err(&self) -> KvError {
+            if self.corrupt {
+                KvError::Corrupt("injected corrupt page".to_owned())
+            } else {
+                KvError::Io("injected io error".to_owned())
+            }
+        }
+    }
+
+    impl KvRead for FailingKv {
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            Err(self.err())
+        }
+
+        fn has(&self, _key: &[u8]) -> Result<bool, KvError> {
+            Err(self.err())
+        }
+
+        fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            if self.fail_in_item {
+                Ok(Box::new(std::iter::once(Err(self.err()))))
+            } else {
+                Err(self.err())
+            }
+        }
+    }
+
+    impl KvWrite for FailingKv {
+        fn put(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), KvError> {
+            Err(self.err())
+        }
+
+        fn delete(&mut self, _key: &[u8]) -> Result<(), KvError> {
+            Err(self.err())
+        }
+    }
+
+    let proj = Project {
+        id: make_hash(1),
+        owner: make_address(1),
+        name: GoString::from("p"),
+        description: GoString::new(),
+        url: GoString::new(),
+        znn_funds_needed: I512::ZERO,
+        qsr_funds_needed: I512::ZERO,
+        creation_timestamp: 0,
+        last_update_timestamp: 0,
+        status: VOTING_STATUS,
+        phase_ids: Vec::new(),
+    };
+    let phase = Phase {
+        id: make_hash(2),
+        project_id: proj.id,
+        name: GoString::from("ph"),
+        description: GoString::new(),
+        url: GoString::new(),
+        znn_funds_needed: I512::ZERO,
+        qsr_funds_needed: I512::ZERO,
+        creation_timestamp: 0,
+        accepted_timestamp: 0,
+        status: VOTING_STATUS,
+    };
+    let vote = PillarVote {
+        id: proj.id,
+        name: GoString::from("pillar"),
+        vote: VOTE_YES,
+    };
+    let vh = VotableHash {
+        id: proj.id,
+        exists: true,
+    };
+    let sentinel = SentinelInfo {
+        owner: make_address(2),
+        registration_timestamp: 1,
+        revoke_timestamp: 0,
+        znn_amount: I512::ZERO,
+        qsr_amount: I512::ZERO,
+    };
+    let spork = Spork {
+        id: make_hash(3),
+        name: GoString::from("s"),
+        description: GoString::new(),
+        activated: true,
+        enforcement_height: 10,
+    };
+
+    for (corrupt, fail_in_item) in [(false, false), (true, false), (true, true)] {
+        let mut db = FailingKv {
+            corrupt,
+            fail_in_item,
+        };
+        let check = |err: DefinitionError| match err {
+            DefinitionError::Kv(KvError::Corrupt(_)) => assert!(corrupt),
+            DefinitionError::Kv(KvError::Io(_)) => assert!(!corrupt),
+            other => panic!("expected KvError Io/Corrupt, got {other:?}"),
+        };
+
+        check(proj.save(&mut db).unwrap_err());
+        check(proj.delete(&mut db).unwrap_err());
+        check(phase.save(&mut db).unwrap_err());
+        check(phase.delete(&mut db).unwrap_err());
+        check(get_project_list(&db).unwrap_err());
+        check(get_project_entry(&db, proj.id).unwrap_err());
+        check(get_phase_entry(&db, phase.id).unwrap_err());
+
+        check(vote.save(&mut db).unwrap_err());
+        check(vote.delete(&mut db).unwrap_err());
+        check(get_all_pillar_votes(&db, proj.id).unwrap_err());
+        check(get_pillar_vote(&db, proj.id, "pillar").unwrap_err());
+        check(get_vote_breakdown(&db, proj.id).unwrap_err());
+        check(get_vote_breakdown_for_pillars(&db, proj.id, None).unwrap_err());
+        check(vh.save(&mut db).unwrap_err());
+        check(vh.delete(&mut db).unwrap_err());
+
+        check(sentinel.save(&mut db).unwrap_err());
+        check(sentinel.delete(&mut db).unwrap_err());
+        check(get_sentinel_info_by_owner(&db, sentinel.owner).unwrap_err());
+        check(get_all_sentinel_info(&db).unwrap_err());
+        check(iterate_sentinel_entries(&db, |_| Ok(())).unwrap_err());
+
+        check(spork.save(&mut db).unwrap_err());
+        check(get_spork_info_by_id(&db, spork.id).unwrap_err());
+        check(get_all_sporks(&db).unwrap_err());
+        check(read_all_sporks(&db).unwrap_err());
+
+        check(get_network_list(&db).unwrap_err());
+        check(get_all_liquidity_stake_entries(&db).unwrap_err());
+    }
+
+    // Malformed ABI payloads return Err(DefinitionError::Abi(_)) instead of panicking.
+    let mut bad = MemKv::new();
+    let garbage = [0xFFu8; 7];
+    bad.put(&proj.key(), &garbage).unwrap();
+    bad.put(&phase.key(), &garbage).unwrap();
+    bad.put(&vote.key(), &garbage).unwrap();
+    bad.put(&sentinel.key(), &garbage).unwrap();
+    bad.put(&spork.key(), &garbage).unwrap();
+    assert!(matches!(
+        get_project_entry(&bad, proj.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_project_list(&bad),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_phase_entry(&bad, phase.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_pillar_vote(&bad, proj.id, "pillar"),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_all_pillar_votes(&bad, proj.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_sentinel_info_by_owner(&bad, sentinel.owner),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_all_sentinel_info(&bad),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        parse_spork_info(&garbage),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(
+        get_spork_info_by_id(&bad, spork.id),
+        Err(DefinitionError::Abi(_))
+    ));
+    assert!(matches!(get_all_sporks(&bad), Err(DefinitionError::Abi(_))));
 }

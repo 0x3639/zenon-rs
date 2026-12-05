@@ -5,16 +5,10 @@
 use std::env;
 use std::io::{self, Write};
 
-use clap::Command;
 use zenon_common::metadata;
 
 /// Subcommand name for `version`.
 pub const VERSION_COMMAND_NAME: &str = "version";
-
-/// Builds the `version` clap subcommand.
-pub fn version_command() -> Command {
-    Command::new(VERSION_COMMAND_NAME).about("Print version numbers")
-}
 
 /// Formats the `znnd version` output string matching Go `app/action_version.go`.
 pub fn format_version() -> String {

@@ -5,7 +5,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use crate::sync::RwLock;
 
 /// Time source threaded through node subsystems via [`crate::params::ProtocolParams`].
 pub trait Clock: Send + Sync + fmt::Debug {

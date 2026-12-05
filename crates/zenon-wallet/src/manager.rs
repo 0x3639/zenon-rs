@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use zenon_common::logs::targets;
+use zenon_common::{zerror, zinfo, zwarn};
 
 use crate::errors::WalletError;
 use crate::keyfile::{read_key_file, KeyFile};
@@ -49,10 +50,9 @@ impl Default for Config {
 /// Manages a wallet directory, indexing known encrypted [`KeyFile`]s and retaining currently
 /// unlocked [`KeyStore`]s in memory.
 ///
-/// Mirrors Go `wallet.Manager`: not internally synchronized (wrap in
-/// `Arc<parking_lot::RwLock<Manager>>` when shared across node/RPC tasks per `OWNERSHIP.tsv`).
-/// All unlocked [`KeyStore`]s are zeroized on [`Manager::lock`], rescan eviction in
-/// [`Manager::start`], [`Manager::stop`], and `Drop`.
+/// Mirrors Go `wallet.Manager`: not internally synchronized (wrap in `Arc<RwLock<Manager>>` when
+/// shared across node/RPC tasks per `OWNERSHIP.tsv`). All unlocked [`KeyStore`]s are zeroized on
+/// [`Manager::lock`], rescan eviction in [`Manager::start`], [`Manager::stop`], and `Drop`.
 pub struct Manager {
     config: Config,
     pub(crate) encrypted: HashMap<String, KeyFile>,
@@ -93,11 +93,10 @@ impl Manager {
     ///   unreadable, invalid, or holds different encrypted key material is zeroed and dropped
     ///   with a warning logged.
     pub fn start(&mut self) -> Result<(), WalletError> {
-        let abs_dir = resolve_abs_dir(&self.config.wallet_dir)?;
-        self.config.wallet_dir = abs_dir;
+        self.config.wallet_dir = resolve_abs_dir(&self.config.wallet_dir)?;
 
         create_dir_all_0700(Path::new(&self.config.wallet_dir))?;
-        tracing::info!(
+        zinfo!(
             target: targets::WALLET,
             wallet_dir_path = %self.config.wallet_dir,
             "successfully ensured WalletDir exists"
@@ -106,7 +105,7 @@ impl Manager {
         let key_files = match self.list_entropy_files_in_standard_dir() {
             Ok(files) => files,
             Err(err) => {
-                tracing::error!(target: targets::WALLET, err = %err, "wallet start err");
+                zerror!(target: targets::WALLET, err = %err, "wallet start err");
                 return Err(err);
             }
         };
@@ -127,7 +126,7 @@ impl Manager {
                 self.decrypted.insert(path, ks);
             } else {
                 ks.zero();
-                tracing::warn!(
+                zwarn!(
                     target: targets::WALLET,
                     path = %path,
                     "locked a key store: its key file is gone, unreadable or changed"
@@ -216,9 +215,6 @@ impl Manager {
 
         let mut files = Vec::new();
         for entry in entries {
-            // Match Go `if file.IsDir() || file.Type() != 0 { continue }`:
-            // `DirEntry::file_type` does not follow symlinks, so `is_file()` is true
-            // strictly for regular files.
             let Ok(ft) = entry.file_type() else {
                 continue;
             };

@@ -1,0 +1,164 @@
+[
+  {
+    "name": "abi_issue269_alias_budget_disabled",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "if length > output.len() - decoded {",
+    "replace": "if false {",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "abi::tests::prop_abi_aliased_dynamic_array_budget_guard"
+  },
+  {
+    "name": "abi_bool_dirty_padding_accepted",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "if word[..31].iter().any(|&b| b != 0) {",
+    "replace": "if false {",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "abi::tests::prop_abi_bool_strict_padding_vs_dirty_scalar_padding"
+  },
+  {
+    "name": "abi_pr339_trailing_bytes_accepted",
+    "file": "crates/zenon-abi/src/abi/contract.rs",
+    "find": "if packed.len() + 4 != data.len() {",
+    "replace": "if packed.len() + 4 > data.len() {",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "abi::tests::prop_abi_pr339_repack_and_trailing_bytes"
+  },
+  {
+    "name": "reward_deposit_history_epoch_key_big_endian",
+    "file": "crates/zenon-abi/src/definition/common.rs",
+    "find": "let epoch_bytes = epoch.to_le_bytes();",
+    "replace": "let epoch_bytes = epoch.to_be_bytes();",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "definition::tests::props::prop_le_u64_vs_be_u64_epoch_keys_roundtrip_and_order"
+  },
+  {
+    "name": "pillar_epoch_terms_key_little_endian",
+    "file": "crates/zenon-abi/src/definition/pillars.rs",
+    "find": "&effective_epoch.to_be_bytes(),",
+    "replace": "&effective_epoch.to_le_bytes(),",
+    "package": "zenon-abi",
+    "lib": true,
+    "test": "definition::tests::props::prop_le_u64_vs_be_u64_epoch_keys_roundtrip_and_order"
+  },
+  {
+    "name": "bend_issue269_alias_budget_disabled",
+    "file": "crates/zenon-abi/src/abi/unpack.rs",
+    "find": "if length > output.len() - decoded {",
+    "replace": "if false {",
+    "package": "zenon-abi",
+    "test_target": "bend_arith_abi",
+    "test": "bend_arith_abi_issue269_aliasing_guard_parity"
+  },
+  {
+    "name": "bend_pr339_trailing_bytes_accepted",
+    "file": "crates/zenon-abi/src/abi/contract.rs",
+    "find": "if packed.len() + 4 != data.len() {",
+    "replace": "if packed.len() + 4 > data.len() {",
+    "package": "zenon-abi",
+    "test_target": "bend_arith_abi",
+    "test": "bend_arith_abi_pr339_repack_and_trailing_bytes_parity"
+  },
+  {
+    "name": "nom_momentum_v1_hashes_dynamic_prices",
+    "file": "crates/zenon-nom/src/momentum.rs",
+    "find": "if self.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION {",
+    "replace": "if self.version >= 1 {",
+    "package": "zenon-nom",
+    "test_target": "prop_tests",
+    "test": "prop_chain_protocol_replace_pool_copy_00fc75"
+  },
+  {
+    "name": "nom_account_block_rlp_allows_negative_amount",
+    "file": "crates/zenon-nom/src/rlp.rs",
+    "find": "if node.amount.is_negative() {",
+    "replace": "if false {",
+    "package": "zenon-nom",
+    "test_target": "prop_tests",
+    "test": "prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys"
+  },
+  {
+    "name": "nom_account_block_proto_uses_skipped_tag_16",
+    "file": "crates/zenon-nom/src/proto.rs",
+    "find": "encode_u64_field(17, $s.difficulty, out);",
+    "replace": "encode_u64_field(16, $s.difficulty, out);",
+    "package": "zenon-nom",
+    "test_target": "prop_tests",
+    "test": "prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys"
+  },
+  {
+    "name": "nom_account_block_compute_hash_empty_data_zero_hash",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "let data_hash = if self.data.is_empty() {\n            EMPTY_SHA3\n        } else {\n            Hash::new(&self.data)\n        };",
+    "replace": "let data_hash = if self.data.is_empty() {\n            Hash::ZERO\n        } else {\n            Hash::new(&self.data)\n        };",
+    "package": "zenon-nom",
+    "test_target": "oracle_parity",
+    "test": "oracle_parity_nom_json"
+  },
+  {
+    "name": "nom_amount_length_bound_off_by_one",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if node.amount.len() > MAX_AMOUNT_DIGITS {",
+    "replace": "if node.amount.len() > MAX_AMOUNT_DIGITS + 1 {",
+    "package": "zenon-nom",
+    "test_target": "prop_tests",
+    "test": "prop_decode_account_block_json_in_52cda4"
+  },
+  {
+    "name": "nom_momentum_deproto_content_before_changes_hash",
+    "file": "crates/zenon-nom/src/momentum.rs",
+    "find": "    let changes_hash =\n        de_proto_hash(pb.changes_hash.as_ref()).map_err(field_err(\"changes hash\"))?;\n    let content = de_proto_momentum_content(&pb.content)\n        .map_err(|e| NomError::DeProtoContent(Box::new(e)))?;",
+    "replace": "    let content = de_proto_momentum_content(&pb.content)\n        .map_err(|e| NomError::DeProtoContent(Box::new(e)))?;\n    let changes_hash =\n        de_proto_hash(pb.changes_hash.as_ref()).map_err(field_err(\"changes hash\"))?;",
+    "package": "zenon-nom",
+    "test_target": "nom_unit_tests",
+    "test": "test_de_proto_momentum_error_precedence"
+  },
+  {
+    "name": "wallet_bip39_checksum_bypass",
+    "file": "crates/zenon-wallet/src/bip39.rs",
+    "find": "if actual_cs != expected_cs {",
+    "replace": "if false {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::prop_bip39_entropy_mnemonic_roundtrip_and_checksum_rejection"
+  },
+  {
+    "name": "wallet_argon2id_degrades_to_argon2d_second_slice",
+    "file": "crates/zenon-wallet/src/password.rs",
+    "find": "slice < SYNC_POINTS / 2;",
+    "replace": "slice < SYNC_POINTS / 4;",
+    "package": "zenon-wallet",
+    "test_target": "oracle_parity",
+    "test": "oracle_short_salt_argon2_parity"
+  },
+  {
+    "name": "wallet_aes_gcm_aad_drift",
+    "file": "crates/zenon-wallet/src/crypto.rs",
+    "find": "b\"zenon\"",
+    "replace": "b\"zenoN\"",
+    "package": "zenon-wallet",
+    "test_target": "oracle_parity",
+    "test": "oracle_deterministic_keyfile_roundtrip_parity"
+  },
+  {
+    "name": "wallet_decrypt_nonce_check_after_argon2",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "if self.crypto.aes_nonce.len() != GCM_NONCE_SIZE {",
+    "replace": "if false {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_decrypt_malformed_nonce_is_an_error"
+  },
+  {
+    "name": "wallet_slip0010_allows_non_hardened",
+    "file": "crates/zenon-wallet/src/derivation.rs",
+    "find": "        if i < FIRST_HARDENED_INDEX {",
+    "replace": "        if false {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_derivation_hardened_wrap_returns_no_public_derivation"
+  }
+]

@@ -11,47 +11,35 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, PILLAR_NAME_LENGTH_MAX, PROJECT_CREATION_AMOUNT};
 use zenon_abi::definition::{
     encode_network_info, get_orchestrator_info_variable, get_unwrap_token_requests,
     get_wrap_token_requests, scan_unwrap_token_requests, scan_wrap_token_requests, LastEpochUpdate,
     NetworkInfo, OrchestratorInfo, Phase as DefPhase, PillarEpochHistory, PillarVote,
-    PlasmaVariables, RewardDepositHistory, TokenInfo, TokenPair,
-    UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
-    WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK, ACTIVE_STATUS,
-    ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    PlasmaVariables, RewardDepositHistory, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest,
+    VoteBreakdown, WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK,
+    ACTIVE_STATUS, ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, VOTE_BY_PROD_ADDRESS_METHOD_NAME, VOTE_YES, VOTING_STATUS,
 };
 use zenon_abi::GoString;
-use zenon_chain::account::new_account_store;
-use zenon_chain::account_pool::UncommittedSnapshot;
-use zenon_chain::momentum_pool::RemovedMomentum;
-use zenon_chain::store::{Account, AccountMailbox, Cache, Genesis, Momentum as MomentumStore};
-use zenon_chain::{
-    AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-    MomentumEventManager, MomentumPool,
-};
+use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
+use zenon_chain::{CacheReader, Chain, ChainError};
 use zenon_common::bytes::join_bytes;
-use zenon_common::db::{new_mem_db, Db, DbError, Patch, StorageIterator};
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
+use zenon_common::sync::Mutex;
 use zenon_common::types::{
-    AccountHeader, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-    ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT, HASH_SIZE, PILLAR_CONTRACT,
-    PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT,
-    ZERO_ADDRESS, ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, ImplementedSpork, ZenonTokenStandard, ACCELERATOR_CONTRACT,
+    BRIDGE_CONTRACT, HASH_SIZE, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
+    SPORK_CONTRACT, STAKE_CONTRACT, TOKEN_CONTRACT, ZERO_ADDRESS, ZNN_TOKEN_STANDARD,
 };
 use zenon_genesis::mock as g;
-use zenon_nom::{
-    AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
-    BLOCK_TYPE_USER_SEND,
-};
+use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND};
 use zenon_pow::dp::DynamicPlasma;
-use zenon_vm::vm_context::AccountVmContext;
 
 use crate::rpc::api::embedded::accelerator::{AcceleratorApi, Phase, Project, ProjectList};
 use crate::rpc::api::embedded::bridge::{
@@ -68,7 +56,9 @@ use crate::rpc::api::errors::{
     err_list_param_too_big, err_name_param_too_long, err_page_size_param_too_big,
 };
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_range, DynKv, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::RpcCallError;
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, new_mock_zenon_with_params,
@@ -77,307 +67,110 @@ use crate::zenon::mock::{
 use crate::zenon::Zenon;
 
 // ---------------------------------------------------------------------------
-// Synthetic chain / store overlays (mirrors Go requiredPoWQuoteChain & countingChain)
+// Synthetic frontier overlays (mirrors Go requiredPoWQuoteChain & countingChain)
 // ---------------------------------------------------------------------------
 
-struct CountingDb {
-    inner: Arc<dyn Db>,
-    counter: Arc<dyn Fn() + Send + Sync>,
+/// Account key-value view serving contract storage (`[0x04] || key`) from `storage` (when the
+/// account's storage is replaced) and everything else from `rest`, counting every storage read
+/// and iteration (Go `countingDB`).
+struct CountingAccountKv {
+    address: Address,
+    storage: Option<MemKv>,
+    rest: DynKv,
+    lookups: Arc<Mutex<HashMap<Address, usize>>>,
 }
 
-impl Db for CountingDb {
-    fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
-        (self.counter)();
-        self.inner.get(key)
-    }
-    fn has(&self, key: &[u8]) -> Result<bool, DbError> {
-        self.inner.has(key)
-    }
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-        self.inner.put(key, value)
-    }
-    fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-        self.inner.delete(key)
-    }
-    fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
-        (self.counter)();
-        self.inner.new_iterator(prefix)
-    }
-    fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
-        self.inner.subset(prefix)
-    }
-    fn apply(&self, patch: &Patch) -> Result<(), DbError> {
-        self.inner.apply(patch)
-    }
-    fn changes(&self) -> Result<Patch, DbError> {
-        self.inner.changes()
-    }
-    fn snapshot(&self) -> Arc<dyn Db> {
-        self.inner.snapshot()
+impl CountingAccountKv {
+    fn count(&self, key: &[u8]) {
+        if key.starts_with(STORAGE_KEY_PREFIX) {
+            *self.lookups.lock().entry(self.address).or_insert(0) += 1;
+        }
     }
 }
 
-struct CountingAccount {
-    inner: Arc<dyn Account>,
-    storage: Arc<dyn Db>,
-}
+impl KvRead for CountingAccountKv {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        self.count(key);
+        match (&self.storage, key.strip_prefix(STORAGE_KEY_PREFIX)) {
+            (Some(storage), Some(inner)) => storage.get(inner),
+            _ => self.rest.get(key),
+        }
+    }
 
-impl Account for CountingAccount {
-    fn identifier(&self) -> HashHeight {
-        self.inner.identifier()
+    fn has(&self, key: &[u8]) -> Result<bool, KvError> {
+        match (&self.storage, key.strip_prefix(STORAGE_KEY_PREFIX)) {
+            (Some(storage), Some(inner)) => storage.has(inner),
+            _ => self.rest.has(key),
+        }
     }
-    fn address(&self) -> Address {
-        self.inner.address()
-    }
-    fn storage(&self) -> Arc<dyn Db> {
-        Arc::clone(&self.storage)
-    }
-    fn frontier(&self) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.frontier()
-    }
-    fn by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.by_hash(hash)
-    }
-    fn by_height(&self, height: u64) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.by_height(height)
-    }
-    fn more_by_height(&self, height: u64, count: u64) -> Result<Vec<AccountBlock>, ChainError> {
-        self.inner.more_by_height(height, count)
-    }
-    fn get_balance(&self, zts: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-        self.inner.get_balance(zts)
-    }
-    fn set_balance(&self, zts: ZenonTokenStandard, balance: &BigInt) -> Result<(), ChainError> {
-        self.inner.set_balance(zts, balance)
-    }
-    fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-        self.inner.get_balance_map()
-    }
-    fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-        self.inner.get_chain_plasma()
-    }
-    fn add_chain_plasma(&self, add: u64) -> Result<(), ChainError> {
-        self.inner.add_chain_plasma(add)
-    }
-    fn mark_as_received(&self, hash: Hash) -> Result<(), ChainError> {
-        self.inner.mark_as_received(hash)
-    }
-    fn is_received(&self, hash: Hash) -> bool {
-        self.inner.is_received(hash)
-    }
-    fn sequencer_front(
-        &self,
-        mailbox: &dyn AccountMailbox,
-    ) -> Result<Option<AccountHeader>, ChainError> {
-        self.inner.sequencer_front(mailbox)
-    }
-    fn sequencer_pop_front(&self) {
-        self.inner.sequencer_pop_front()
-    }
-    fn apply(&self, patch: &Patch) -> Result<(), ChainError> {
-        self.inner.apply(patch)
-    }
-    fn snapshot(&self) -> Arc<dyn Account> {
-        self.inner.snapshot()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        self.inner.changes()
+
+    fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        self.count(prefix);
+        match (&self.storage, prefix.strip_prefix(STORAGE_KEY_PREFIX)) {
+            (Some(storage), Some(inner)) => {
+                let items: Vec<_> = storage
+                    .iter_prefix(inner)?
+                    .map(|item| item.map(|(k, v)| (join_bytes(&[STORAGE_KEY_PREFIX, &k]), v)))
+                    .collect();
+                Ok(Box::new(items.into_iter()))
+            }
+            _ => self.rest.iter_prefix(prefix),
+        }
     }
 }
 
-struct OverrideMomentumStore {
-    inner: Arc<dyn MomentumStore>,
-    frontier: Momentum,
-}
-
-impl Genesis for OverrideMomentumStore {
-    fn get_genesis_momentum(&self) -> Momentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-
-impl MomentumStore for OverrideMomentumStore {
-    fn identifier(&self) -> HashHeight {
-        self.frontier.identifier()
-    }
-    fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
-        Ok(Some(self.frontier.clone()))
-    }
-    fn get_momentum_by_hash(&self, hash: Hash) -> Result<Option<Momentum>, ChainError> {
-        self.inner.get_momentum_by_hash(hash)
-    }
-    fn get_momentum_by_height(&self, height: u64) -> Result<Option<Momentum>, ChainError> {
-        self.inner.get_momentum_by_height(height)
-    }
-    fn get_account_block(&self, header: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.get_account_block(header)
-    }
-    fn get_frontier_account_block(
-        &self,
-        address: Address,
-    ) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.get_frontier_account_block(address)
-    }
-    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.get_account_block_by_hash(hash)
-    }
-    fn get_account_block_by_height(
-        &self,
-        address: Address,
-        height: u64,
-    ) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.get_account_block_by_height(address, height)
-    }
-    fn get_account_blocks_by_height(
-        &self,
-        address: Address,
-        height: u64,
-        count: u64,
-    ) -> Result<Vec<AccountBlock>, ChainError> {
-        self.inner
-            .get_account_blocks_by_height(address, height, count)
-    }
-    fn get_momentums_by_hash(
-        &self,
-        block_hash: Hash,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<Momentum>, ChainError> {
-        self.inner.get_momentums_by_hash(block_hash, higher, count)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<Momentum>, ChainError> {
-        self.inner.get_momentums_by_height(height, higher, count)
-    }
-    fn get_momentum_before_time(
-        &self,
-        timestamp: SystemTime,
-    ) -> Result<Option<Momentum>, ChainError> {
-        self.inner.get_momentum_before_time(timestamp)
-    }
-    fn prefetch_momentum(&self, momentum: &Momentum) -> Result<DetailedMomentum, ChainError> {
-        self.inner.prefetch_momentum(momentum)
-    }
-    fn get_block_which_receives(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-        self.inner.get_block_which_receives(hash)
-    }
-    fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
-        self.inner.get_block_confirmation_height(hash)
-    }
-    fn get_all_defined_sporks(&self) -> Result<Vec<zenon_abi::definition::Spork>, ChainError> {
-        self.inner.get_all_defined_sporks()
-    }
-    fn get_active_pillars(&self) -> Result<Vec<zenon_abi::definition::PillarInfo>, ChainError> {
-        self.inner.get_active_pillars()
-    }
-    fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
-        self.inner.is_spork_active(implemented)
-    }
-    fn get_stake_beneficial_amount(&self, addr: Address) -> Result<BigInt, ChainError> {
-        self.inner.get_stake_beneficial_amount(addr)
-    }
-    fn get_plasma_variables(&self) -> Result<zenon_abi::definition::PlasmaVariables, ChainError> {
-        self.inner.get_plasma_variables()
-    }
-    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-        self.inner.get_token_info_by_ts(ts)
-    }
-    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-        self.inner.compute_pillar_delegations()
-    }
-    fn get_account_store(&self, address: Address) -> Arc<dyn Account> {
-        self.inner.get_account_store(address)
-    }
-    fn get_account_db(&self, address: Address) -> Arc<dyn Db> {
-        self.inner.get_account_db(address)
-    }
-    fn get_account_mailbox(&self, address: Address) -> Arc<dyn AccountMailbox> {
-        self.inner.get_account_mailbox(address)
-    }
-    fn snapshot(&self) -> Arc<dyn MomentumStore> {
-        self.inner.snapshot()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        self.inner.changes()
-    }
-    fn add_account_block_transaction(
-        &self,
-        header: AccountHeader,
-        patch: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(header, patch)
-    }
-}
-
+/// Cache store pinned to one momentum with fixed fusion and dynamic-plasma spork state.
 struct QuoteCache {
     id: HashHeight,
     active: bool,
-    fused: BigInt,
+    fused: U256,
     dp_spork_id: Hash,
 }
 
-impl Cache for QuoteCache {
+impl CacheReader for QuoteCache {
     fn identifier(&self) -> HashHeight {
         self.id
     }
-    fn get_stake_beneficial_amount(&self, _address: Address) -> Result<BigInt, ChainError> {
-        Ok(self.fused.clone())
+    fn get_stake_beneficial_amount(&self, _address: Address) -> Result<U256, ChainError> {
+        Ok(self.fused)
     }
-    fn get_chain_plasma(&self, _address: Address) -> Result<BigInt, ChainError> {
-        Ok(BigInt::ZERO)
+    fn get_chain_plasma(&self, _address: Address) -> Result<U256, ChainError> {
+        Ok(U256::ZERO)
     }
     fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
         Ok(self.active && implemented.spork_id == self.dp_spork_id)
     }
-    fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-        Ok(())
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        Ok(Patch::default())
-    }
 }
 
-/// Delegating chain overlay used by embedded RPC unit tests to substitute frontier momentum,
-/// contract storage, cache stores, and count store/storage lookups.
-struct OverlayChain {
-    inner: Arc<dyn Chain>,
+/// Delegating frontier overlay used by embedded RPC unit tests to substitute the frontier
+/// momentum, contract storage and cache stores, and to count store/storage lookups.
+struct OverlayFrontier {
+    chain: Arc<Chain>,
+    params: Arc<ProtocolParams>,
     frontier_override: Option<Momentum>,
-    replaced_storage: Mutex<HashMap<Address, Arc<dyn Db>>>,
-    replaced_account: Mutex<HashMap<Address, Arc<dyn Account>>>,
-    cache_for_frontier: Option<Option<Arc<dyn Cache>>>,
-    cache_at_frontier: Option<Arc<dyn Cache>>,
+    replaced_storage: Mutex<HashMap<Address, MemKv>>,
+    cache_for_frontier: Option<Option<Arc<dyn CacheReader>>>,
+    cache_at_frontier: Option<Arc<dyn CacheReader>>,
     store_handle_lookups: AtomicUsize,
     storage_lookups: Arc<Mutex<HashMap<Address, usize>>>,
 }
 
-impl OverlayChain {
-    fn new(inner: Arc<dyn Chain>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
+impl OverlayFrontier {
+    fn builder(chain: Arc<Chain>, params: Arc<ProtocolParams>) -> Self {
+        Self {
+            chain,
+            params,
             frontier_override: None,
             replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
             cache_for_frontier: None,
             cache_at_frontier: None,
             store_handle_lookups: AtomicUsize::new(0),
             storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        })
+        }
+    }
+
+    fn new(chain: Arc<Chain>, params: Arc<ProtocolParams>) -> Arc<Self> {
+        Arc::new(Self::builder(chain, params))
     }
 
     fn with_frontier(mut self, frontier: Momentum) -> Self {
@@ -385,23 +178,24 @@ impl OverlayChain {
         self
     }
 
-    fn with_account(self, addr: Address, acc: Arc<dyn Account>) -> Self {
-        self.replaced_account.lock().insert(addr, acc);
+    /// Replaces `addr`'s account with a fresh one whose contract storage is `storage`.
+    fn with_storage(self, addr: Address, storage: MemKv) -> Self {
+        self.replaced_storage.lock().insert(addr, storage);
         self
     }
 
     fn with_cache(
         mut self,
-        cache_for_frontier: Option<Arc<dyn Cache>>,
-        cache_at_frontier: Arc<dyn Cache>,
+        cache_for_frontier: Option<Arc<dyn CacheReader>>,
+        cache_at_frontier: Arc<dyn CacheReader>,
     ) -> Self {
         self.cache_for_frontier = Some(cache_for_frontier);
         self.cache_at_frontier = Some(cache_at_frontier);
         self
     }
 
-    fn replace_storage(&self, addr: Address, db: Arc<dyn Db>) {
-        self.replaced_storage.lock().insert(addr, db);
+    fn replace_storage(&self, addr: Address, storage: MemKv) {
+        self.replaced_storage.lock().insert(addr, storage);
     }
 
     fn store_lookups(&self) -> usize {
@@ -418,183 +212,86 @@ impl OverlayChain {
     }
 }
 
-impl Genesis for OverlayChain {
-    fn get_genesis_momentum(&self) -> Momentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-
-impl MomentumEventManager for OverlayChain {
-    fn register(&self, listener: Arc<dyn MomentumEventListener>) {
-        self.inner.register(listener);
-    }
-    fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
-        self.inner.unregister(listener);
-    }
-}
-
-impl MomentumPool for OverlayChain {
-    fn capture_branch_above(
+impl FrontierSource for OverlayFrontier {
+    fn frontier_context(
         &self,
-        g: &InsertGuard<'_>,
-        id: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.inner.capture_branch_above(g, id)
-    }
-    fn add_momentum_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_momentum_transaction(g, tx)
-    }
-    fn rollback_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_to(g, id)
-    }
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
+        address: Address,
+    ) -> Result<(Momentum, FrontierContext), RpcCallError> {
         self.store_handle_lookups.fetch_add(1, Ordering::AcqRel);
-        let base = self.inner.get_frontier_momentum_store()?;
-        if let Some(ref frontier) = self.frontier_override {
-            Some(Arc::new(OverrideMomentumStore {
-                inner: base,
-                frontier: frontier.clone(),
-            }))
+        let momentum = match self.frontier_override {
+            Some(ref m) => m.clone(),
+            None => self
+                .chain
+                .get_frontier_momentum_store()
+                .ok_or_else(|| {
+                    RpcCallError::default_code("frontier momentum store is unavailable")
+                })?
+                .get_frontier_momentum()
+                .map_err(RpcCallError::from_display)?
+                .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?,
+        };
+        let storage = self.replaced_storage.lock().get(&address).cloned();
+        let rest: DynKv = if storage.is_some() {
+            Arc::new(MemKv::new())
         } else {
-            Some(base)
-        }
-    }
-    fn get_momentum_store(&self, id: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_momentum_store(id)
-    }
-}
-
-impl AccountPool for OverlayChain {
-    fn add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(g, tx)
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.force_add_account_block_transaction(g, tx)
-    }
-    fn get_patch(&self, addr: Address, id: HashHeight) -> Option<Patch> {
-        self.inner.get_patch(addr, id)
-    }
-    fn get_account_store(&self, addr: Address, id: HashHeight) -> Option<Arc<dyn Account>> {
-        self.inner.get_account_store(addr, id)
-    }
-    fn get_frontier_account_store(&self, addr: Address) -> Arc<dyn Account> {
-        self.store_handle_lookups.fetch_add(1, Ordering::AcqRel);
-        let acc = self
-            .replaced_account
-            .lock()
-            .get(&addr)
-            .cloned()
-            .unwrap_or_else(|| self.inner.get_frontier_account_store(addr));
-        let storage = self
-            .replaced_storage
-            .lock()
-            .get(&addr)
-            .cloned()
-            .unwrap_or_else(|| acc.storage());
-        let lookups = Arc::clone(&self.storage_lookups);
-        let counted_db: Arc<dyn Db> = Arc::new(CountingDb {
-            inner: storage,
-            counter: Arc::new(move || {
-                *lookups.lock().entry(addr).or_insert(0) += 1;
-            }),
+            Arc::new(self.chain.get_frontier_account_store(address).kv().clone())
+        };
+        let kv: DynKv = Arc::new(CountingAccountKv {
+            address,
+            storage,
+            rest,
+            lookups: Arc::clone(&self.storage_lookups),
         });
-        Arc::new(CountingAccount {
-            inner: acc,
-            storage: counted_db,
-        })
+        let cache = match self.cache_at_frontier {
+            Some(ref c) => Some(Arc::clone(c)),
+            None => self.chain.get_frontier_cache_store(),
+        };
+        let ctx = FrontierContext::new(
+            momentum.clone(),
+            AccountStore::new(address, kv),
+            cache,
+            Arc::clone(&self.params),
+        );
+        Ok((momentum, ctx))
     }
-    fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.inner.get_new_momentum_content()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        self.inner.get_all_uncommitted_account_blocks()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, addr: Address) -> Vec<AccountBlock> {
-        self.inner.get_uncommitted_account_blocks_by_address(addr)
-    }
-    fn snapshot_uncommitted(&self, g: &InsertGuard<'_>, addrs: &[Address]) -> UncommittedSnapshot {
-        self.inner.snapshot_uncommitted(g, addrs)
-    }
-    fn restore_uncommitted(
-        &self,
-        g: &InsertGuard<'_>,
-        snap: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.inner.restore_uncommitted(g, snap)
-    }
-}
 
-impl ChainCache for OverlayChain {
-    fn update_cache(
-        &self,
-        g: &InsertGuard<'_>,
-        d: &DetailedMomentum,
-        p: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.update_cache(g, d, p)
-    }
-    fn rollback_cache_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_cache_to(g, id)
-    }
-    fn get_cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn Cache>> {
+    fn cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn CacheReader>> {
         if let Some(ref opt_cache) = self.cache_for_frontier {
             let expected = self
                 .frontier_override
                 .as_ref()
-                .map(|m| m.identifier())
+                .map(Momentum::identifier)
                 .unwrap_or(HashHeight::ZERO);
             if identifier != expected {
                 return None;
             }
             return opt_cache.clone();
         }
-        self.inner.get_cache_store(identifier)
+        self.chain.get_cache_store(identifier)
     }
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        if let Some(ref c) = self.cache_at_frontier {
-            return Some(Arc::clone(c));
+
+    fn stake_beneficial_amount(&self, address: Address) -> Result<U256, RpcCallError> {
+        match self.cache_at_frontier {
+            Some(ref c) => c
+                .get_stake_beneficial_amount(address)
+                .map_err(RpcCallError::from_display),
+            None => self
+                .chain
+                .get_frontier_momentum_store()
+                .ok_or_else(|| {
+                    RpcCallError::default_code("frontier momentum store is unavailable")
+                })?
+                .get_stake_beneficial_amount(address)
+                .map_err(RpcCallError::from_display),
         }
-        self.inner.get_frontier_cache_store()
     }
 }
 
-impl Chain for OverlayChain {
-    fn init(&self) -> Result<(), ChainError> {
-        self.inner.init()
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        self.inner.start()
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        self.inner.stop()
-    }
-    fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(reason)
-    }
+/// Writes contract-storage entries through `f` into a fresh in-memory store.
+fn storage_with(f: impl FnOnce(&mut dyn KvWrite)) -> MemKv {
+    let mut kv = MemKv::new();
+    f(&mut kv);
+    kv
 }
 
 // ---------------------------------------------------------------------------
@@ -609,8 +306,8 @@ fn test_project_unmarshal_fresh_receiver() {
         name: "project".to_owned(),
         description: String::new(),
         url: String::new(),
-        znn_funds_needed: BigInt::from(100),
-        qsr_funds_needed: BigInt::from(200),
+        znn_funds_needed: WireInt::from(100_i64),
+        qsr_funds_needed: WireInt::from(200_i64),
         creation_timestamp: 0,
         last_update_timestamp: 0,
         status: VOTING_STATUS,
@@ -628,8 +325,8 @@ fn test_project_unmarshal_fresh_receiver() {
                 name: GoString::from("phase"),
                 description: GoString::default(),
                 url: GoString::default(),
-                znn_funds_needed: BigInt::from(10),
-                qsr_funds_needed: BigInt::from(20),
+                znn_funds_needed: I512::from(10_i64),
+                qsr_funds_needed: I512::from(20_i64),
                 creation_timestamp: 0,
                 accepted_timestamp: 0,
                 status: 0,
@@ -658,8 +355,8 @@ fn test_wrap_token_request_unmarshal_empty() {
     for input in ["{}", "null"] {
         let w: WrapTokenRequest =
             serde_json::from_str(input).unwrap_or_else(|e| panic!("input {input}: {e}"));
-        assert_eq!(w.inner.amount, BigInt::ZERO);
-        assert_eq!(w.inner.fee, BigInt::ZERO);
+        assert_eq!(w.inner.amount, I512::ZERO);
+        assert_eq!(w.inner.fee, I512::ZERO);
         assert_eq!(w.confirmations_to_finality, 0);
         assert!(w.token_info.is_none());
     }
@@ -670,7 +367,7 @@ fn test_unwrap_token_request_unmarshal_empty() {
     for input in ["{}", "null"] {
         let u: UnwrapTokenRequest =
             serde_json::from_str(input).unwrap_or_else(|e| panic!("input {input}: {e}"));
-        assert_eq!(u.inner.amount, BigInt::ZERO);
+        assert_eq!(u.inner.amount, I512::ZERO);
         assert_eq!(u.redeemable_in, 0);
         assert!(u.token_info.is_none());
     }
@@ -685,14 +382,14 @@ const BRIDGE_COUNTDOWN_CHAIN_ID: u32 = 123;
 const BRIDGE_COUNTDOWN_DELAY: u32 = 20;
 
 fn bridge_countdown_chain(
-    base: &Arc<dyn Chain>,
+    base: &Arc<Chain>,
+    params: &Arc<ProtocolParams>,
     height: u64,
     creation: u64,
-) -> (Arc<OverlayChain>, Hash, Hash) {
+) -> (Arc<OverlayFrontier>, Hash, Hash) {
     let wrap_id = Hash::new(b"wrap");
     let unwrap_tx = Hash::new(b"unwrap");
-    let acc_store = new_account_store(BRIDGE_CONTRACT, new_mem_db());
-    let storage = acc_store.storage();
+    let mut storage = MemKv::new();
 
     OrchestratorInfo {
         window_size: 10,
@@ -701,7 +398,7 @@ fn bridge_countdown_chain(
         estimated_momentum_time: 10,
         allow_key_gen_height: 0,
     }
-    .save(&*storage)
+    .save(&mut storage)
     .unwrap();
 
     let net_var = encode_network_info(&NetworkInfo {
@@ -716,14 +413,14 @@ fn bridge_countdown_chain(
             bridgeable: true,
             redeemable: true,
             owned: false,
-            min_amount: BigInt::from(1),
+            min_amount: I512::from(1_i64),
             fee_percentage: 0,
             redeem_delay: BRIDGE_COUNTDOWN_DELAY,
             metadata: GoString::from("{}"),
         }]),
     })
     .unwrap();
-    net_var.save(&*storage).unwrap();
+    net_var.save(&mut storage).unwrap();
 
     DefWrapTokenRequest {
         network_class: BRIDGE_COUNTDOWN_NETWORK_CLASS,
@@ -732,12 +429,12 @@ fn bridge_countdown_chain(
         to_address: GoString::from("0xb794f5ea0ba39494ce839613fffba74279579268"),
         token_standard: ZNN_TOKEN_STANDARD,
         token_address: GoString::from("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
-        amount: BigInt::from(100),
-        fee: BigInt::ZERO,
+        amount: I512::from(100_i64),
+        fee: I512::ZERO,
         signature: GoString::default(),
         creation_momentum_height: creation,
     }
-    .save(&*storage)
+    .save(&mut storage)
     .unwrap();
 
     DefUnwrapTokenRequest {
@@ -752,29 +449,21 @@ fn bridge_countdown_chain(
         .unwrap(),
         token_address: GoString::from("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: BigInt::from(100),
+        amount: I512::from(100_i64),
         signature: GoString::default(),
         redeemed: 0,
         revoked: 0,
     }
-    .save(&*storage)
+    .save(&mut storage)
     .unwrap();
 
     let overlay = Arc::new(
-        OverlayChain {
-            inner: Arc::clone(base),
-            frontier_override: Some(Momentum {
+        OverlayFrontier::builder(Arc::clone(base), Arc::clone(params))
+            .with_frontier(Momentum {
                 height,
                 ..Default::default()
-            }),
-            replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
-            store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        }
-        .with_account(BRIDGE_CONTRACT, acc_store),
+            })
+            .with_storage(BRIDGE_CONTRACT, storage),
     );
     (overlay, wrap_id, unwrap_tx)
 }
@@ -789,8 +478,9 @@ fn test_bridge_getters_countdown_stays_positive_for_request_ahead_of_momentum() 
         ("request exactly final", 31, 11, 0),
     ];
     for (name, height, creation, want) in cases {
-        let (overlay, wrap_id, unwrap_tx) = bridge_countdown_chain(&mock.chain(), height, creation);
-        let bridge_api = BridgeApi::from_chain(overlay, mock.params());
+        let (overlay, wrap_id, unwrap_tx) =
+            bridge_countdown_chain(&mock.chain(), &mock.params(), height, creation);
+        let bridge_api = BridgeApi::from_source(mock.params(), overlay);
 
         let wrap = bridge_api.get_wrap_token_request_by_id(wrap_id).unwrap();
         assert_eq!(wrap.confirmations_to_finality, want, "{name}: wrap");
@@ -808,23 +498,23 @@ fn test_bridge_getters_countdown_stays_positive_for_request_ahead_of_momentum() 
 // ---------------------------------------------------------------------------
 
 fn epoch_history_chain(
-    base: &Arc<dyn Chain>,
+    base: &Arc<Chain>,
+    params: &Arc<ProtocolParams>,
     contract: Address,
     user: Address,
     pillar_name: &str,
     last_epoch: i64,
-) -> Arc<OverlayChain> {
-    let acc_store = new_account_store(contract, new_mem_db());
-    let storage = acc_store.storage();
-    LastEpochUpdate { last_epoch }.save(&*storage).unwrap();
+) -> Arc<OverlayFrontier> {
+    let mut storage = MemKv::new();
+    LastEpochUpdate { last_epoch }.save(&mut storage).unwrap();
     for e in 0..=(last_epoch as u64) {
         RewardDepositHistory {
             epoch: e,
             address: user,
-            znn: BigInt::from(e + 1),
-            qsr: BigInt::ZERO,
+            znn: I512::from((e + 1) as i64),
+            qsr: I512::ZERO,
         }
-        .save(&*storage)
+        .save(&mut storage)
         .unwrap();
         PillarEpochHistory {
             name: GoString::from(pillar_name),
@@ -833,26 +523,18 @@ fn epoch_history_chain(
             give_delegate_reward_percentage: 0,
             produced_block_num: (e + 1) as i32,
             expected_block_num: 0,
-            weight: BigInt::ZERO,
+            weight: I512::ZERO,
         }
-        .save(&*storage)
+        .save(&mut storage)
         .unwrap();
     }
     Arc::new(
-        OverlayChain {
-            inner: Arc::clone(base),
-            frontier_override: Some(Momentum {
+        OverlayFrontier::builder(Arc::clone(base), Arc::clone(params))
+            .with_frontier(Momentum {
                 height: 1,
                 ..Default::default()
-            }),
-            replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
-            store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        }
-        .with_account(contract, acc_store),
+            })
+            .with_storage(contract, storage),
     )
 }
 
@@ -863,24 +545,22 @@ fn test_reward_history_page_large_index_does_not_wrap() {
         0, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ])
     .unwrap();
-    let chain: Arc<dyn Chain> = epoch_history_chain(&mock.chain(), STAKE_CONTRACT, user, "p", 9);
-    let params = mock.params();
+    let chain = epoch_history_chain(&mock.chain(), &mock.params(), STAKE_CONTRACT, user, "p", 9);
 
     let result =
-        get_frontier_reward_by_page(&chain, &params, STAKE_CONTRACT, user, 4_194_304, 1024)
-            .unwrap();
+        get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 4_194_304, 1024).unwrap();
     assert!(result.list.is_empty());
 
-    let result = get_frontier_reward_by_page(&chain, &params, STAKE_CONTRACT, user, 1, 4).unwrap();
+    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 1, 4).unwrap();
     assert_eq!(result.list.len(), 4);
     assert_eq!(result.list[0].epoch, 5);
     assert_eq!(result.list[3].epoch, 2);
 
-    let result = get_frontier_reward_by_page(&chain, &params, STAKE_CONTRACT, user, 2, 4).unwrap();
+    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 2, 4).unwrap();
     assert_eq!(result.list.len(), 2);
     assert_eq!(result.list[0].epoch, 1);
 
-    let result = get_frontier_reward_by_page(&chain, &params, STAKE_CONTRACT, user, 3, 4).unwrap();
+    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 3, 4).unwrap();
     assert!(result.list.is_empty());
     mock.stop_panic();
 }
@@ -892,8 +572,8 @@ fn test_pillar_epoch_history_page_large_index_does_not_wrap() {
         0, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ])
     .unwrap();
-    let chain = epoch_history_chain(&mock.chain(), PILLAR_CONTRACT, user, "p", 9);
-    let pillar_api = PillarApi::from_chain(chain, mock.params());
+    let chain = epoch_history_chain(&mock.chain(), &mock.params(), PILLAR_CONTRACT, user, "p", 9);
+    let pillar_api = PillarApi::from_source(mock.chain(), mock.params(), chain);
 
     let result = pillar_api
         .get_pillar_epoch_history("p", 4_194_304, 1024)
@@ -925,12 +605,11 @@ fn test_history_pages_complete_sequence_and_count() {
     .unwrap();
     let params = mock.params();
 
-    let stake_chain: Arc<dyn Chain> =
-        epoch_history_chain(&mock.chain(), STAKE_CONTRACT, user, "p", 9);
+    let stake_chain = epoch_history_chain(&mock.chain(), &params, STAKE_CONTRACT, user, "p", 9);
     let mut reward_epochs = Vec::new();
     for page in 0u32.. {
-        let res = get_frontier_reward_by_page(&stake_chain, &params, STAKE_CONTRACT, user, page, 3)
-            .unwrap();
+        let res =
+            get_frontier_reward_by_page(&*stake_chain, STAKE_CONTRACT, user, page, 3).unwrap();
         assert_eq!(res.count, 10);
         if res.list.is_empty() {
             break;
@@ -939,8 +618,8 @@ fn test_history_pages_complete_sequence_and_count() {
     }
     assert_eq!(reward_epochs, vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
 
-    let pillar_chain = epoch_history_chain(&mock.chain(), PILLAR_CONTRACT, user, "p", 9);
-    let pillar_api = PillarApi::from_chain(pillar_chain, params);
+    let pillar_chain = epoch_history_chain(&mock.chain(), &params, PILLAR_CONTRACT, user, "p", 9);
+    let pillar_api = PillarApi::from_source(mock.chain(), params, pillar_chain);
     let mut pillar_epochs = Vec::new();
     for page in 0u32.. {
         let res = pillar_api.get_pillar_epoch_history("p", page, 3).unwrap();
@@ -960,8 +639,12 @@ fn test_pillar_epoch_history_rejects_oversized_name_before_reading_state() {
         0, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ])
     .unwrap();
-    let chain = epoch_history_chain(&mock.chain(), PILLAR_CONTRACT, user, "p", 9);
-    let pillar_api = PillarApi::from_chain(Arc::clone(&chain) as Arc<dyn Chain>, mock.params());
+    let chain = epoch_history_chain(&mock.chain(), &mock.params(), PILLAR_CONTRACT, user, "p", 9);
+    let pillar_api = PillarApi::from_source(
+        mock.chain(),
+        mock.params(),
+        Arc::clone(&chain) as Arc<dyn FrontierSource>,
+    );
 
     let too_long = "n".repeat(PILLAR_NAME_LENGTH_MAX + 1);
     let err = pillar_api
@@ -983,30 +666,24 @@ fn test_pillar_epoch_history_rejects_oversized_name_before_reading_state() {
 fn test_pillar_votes_rejects_oversized_name_and_list_before_reading_state() {
     let mock = new_mock_zenon();
     let id = Hash::new(&[7]);
-    let acc_store = new_account_store(ACCELERATOR_CONTRACT, new_mem_db());
-    PillarVote {
-        id,
-        name: GoString::from("p"),
-        vote: VOTE_YES,
-    }
-    .save(&*acc_store.storage());
+    let storage = storage_with(|kv| {
+        PillarVote {
+            id,
+            name: GoString::from("p"),
+            vote: VOTE_YES,
+        }
+        .save(kv)
+        .unwrap();
+    });
     let chain = Arc::new(
-        OverlayChain {
-            inner: mock.chain(),
-            frontier_override: Some(Momentum {
+        OverlayFrontier::builder(mock.chain(), mock.params())
+            .with_frontier(Momentum {
                 height: 1,
                 ..Default::default()
-            }),
-            replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
-            store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        }
-        .with_account(ACCELERATOR_CONTRACT, acc_store),
+            })
+            .with_storage(ACCELERATOR_CONTRACT, storage),
     );
-    let accel_api = AcceleratorApi::from_chain(Arc::clone(&chain) as Arc<dyn Chain>, mock.params());
+    let accel_api = AcceleratorApi::from_source(Arc::clone(&chain) as Arc<dyn FrontierSource>);
 
     let too_long = "n".repeat(PILLAR_NAME_LENGTH_MAX + 1);
     let err = accel_api.get_pillar_votes(&too_long, &[id]).unwrap_err();
@@ -1087,7 +764,7 @@ fn test_bridge_countdowns_do_not_underflow_when_momentum_is_behind_request() {
 
 #[allow(clippy::too_many_arguments)]
 fn required_pow_quote(
-    base: &Arc<dyn Chain>,
+    base: &Arc<Chain>,
     params: &Arc<ProtocolParams>,
     active: bool,
     version: u64,
@@ -1111,38 +788,30 @@ fn required_pow_quote(
         next_work_price: work_price,
         ..Default::default()
     };
-    let fused = BigInt::from(units) * BigInt::from(COST_PER_FUSION_UNIT);
+    let fused = U256::from(units)
+        .checked_mul_u64(COST_PER_FUSION_UNIT)
+        .expect("fused amount fits U256");
     let dp_id = params.spork_ids.dynamic_plasma.spork_id;
-    let cache: Arc<dyn Cache> = Arc::new(QuoteCache {
+    let cache: Arc<dyn CacheReader> = Arc::new(QuoteCache {
         id: frontier.identifier(),
         active,
         fused,
         dp_spork_id: dp_id,
     });
     // Cache frontier disagrees on both spork state and fusion to verify handler pins to captured frontier.
-    let disagreeing_cache: Arc<dyn Cache> = Arc::new(QuoteCache {
+    let disagreeing_cache: Arc<dyn CacheReader> = Arc::new(QuoteCache {
         id: frontier.identifier(),
         active: !active,
-        fused: BigInt::ZERO,
+        fused: U256::ZERO,
         dp_spork_id: dp_id,
     });
-    let acc_store = new_account_store(self_addr, new_mem_db());
     let overlay = Arc::new(
-        OverlayChain {
-            inner: Arc::clone(base),
-            frontier_override: None,
-            replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
-            store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        }
-        .with_frontier(frontier.clone())
-        .with_account(self_addr, acc_store)
-        .with_cache(Some(cache), disagreeing_cache),
+        OverlayFrontier::builder(Arc::clone(base), Arc::clone(params))
+            .with_frontier(frontier.clone())
+            .with_storage(self_addr, MemKv::new())
+            .with_cache(Some(cache), disagreeing_cache),
     );
-    let api = PlasmaApi::from_chain(overlay, Arc::clone(params));
+    let api = PlasmaApi::from_source(Arc::clone(params), overlay);
     let res = api
         .get_required_pow_for_account_block(GetRequiredParam {
             self_addr,
@@ -1399,10 +1068,10 @@ fn test_get_required_result_json_includes_zero_fused_target() {
 #[test]
 fn test_fusion_entry_list_unmarshal_fresh_receiver() {
     let original = FusionEntryList {
-        qsr_amount: BigInt::from(5000),
+        qsr_amount: WireInt::from(5000_i64),
         count: 1,
         fusions: vec![FusionEntry {
-            qsr_amount: BigInt::from(5000),
+            qsr_amount: WireInt::from(5000_i64),
             beneficiary: PLASMA_CONTRACT,
             expiration_height: 42,
             id: Hash::new(&[1]),
@@ -1432,28 +1101,19 @@ fn test_get_required_pow_missing_captured_frontier_cache() {
         height: 100,
         ..Default::default()
     };
-    let disagreeing_cache: Arc<dyn Cache> = Arc::new(QuoteCache {
+    let disagreeing_cache: Arc<dyn CacheReader> = Arc::new(QuoteCache {
         id: frontier.identifier(),
         active: true,
-        fused: BigInt::ZERO,
+        fused: U256::ZERO,
         dp_spork_id: mock.params().spork_ids.dynamic_plasma.spork_id,
     });
     let overlay = Arc::new(
-        OverlayChain {
-            inner: mock.chain(),
-            frontier_override: None,
-            replaced_storage: Mutex::new(HashMap::new()),
-            replaced_account: Mutex::new(HashMap::new()),
-            cache_for_frontier: None,
-            cache_at_frontier: None,
-            store_handle_lookups: AtomicUsize::new(0),
-            storage_lookups: Arc::new(Mutex::new(HashMap::new())),
-        }
-        .with_frontier(frontier)
-        .with_account(self_addr, new_account_store(self_addr, new_mem_db()))
-        .with_cache(None, disagreeing_cache),
+        OverlayFrontier::builder(mock.chain(), mock.params())
+            .with_frontier(frontier)
+            .with_storage(self_addr, MemKv::new())
+            .with_cache(None, disagreeing_cache),
     );
-    let api = PlasmaApi::from_chain(overlay, mock.params());
+    let api = PlasmaApi::from_source(mock.params(), overlay);
     let err = api
         .get_required_pow_for_account_block(GetRequiredParam {
             self_addr,
@@ -1478,7 +1138,7 @@ const PAGING_EVM_ADDRESSES: [&str; 3] = [
 const PAGING_TOKEN_ADDRESS: &str = "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0";
 const PAGING_NETWORKS: [(u32, u32); 3] = [(2, 123), (2, 456), (3, 7)];
 
-fn stage_wrap_requests(storage: &dyn Db, n: usize) -> Vec<Hash> {
+fn stage_wrap_requests(storage: &mut dyn KvWrite, n: usize) -> Vec<Hash> {
     OrchestratorInfo {
         window_size: 10,
         key_gen_threshold: 1,
@@ -1504,8 +1164,8 @@ fn stage_wrap_requests(storage: &dyn Db, n: usize) -> Vec<Hash> {
             to_address: GoString::from("0xb794f5ea0ba39494ce839613fffba74279579268"),
             token_standard: ZNN_TOKEN_STANDARD,
             token_address: GoString::from("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
-            amount: BigInt::from(i + 1),
-            fee: BigInt::ZERO,
+            amount: I512::from((i + 1) as i64),
+            fee: I512::ZERO,
             signature: sig,
             creation_momentum_height: (3 * i + 1) as u64,
         }
@@ -1517,9 +1177,9 @@ fn stage_wrap_requests(storage: &dyn Db, n: usize) -> Vec<Hash> {
 
 #[test]
 fn test_unsigned_wrap_requests_are_oldest_first() {
-    let storage = new_mem_db();
-    let unsigned = stage_wrap_requests(&*storage, 10);
-    let requests = get_wrap_token_requests(&*storage).unwrap();
+    let mut storage = MemKv::new();
+    let unsigned = stage_wrap_requests(&mut storage, 10);
+    let requests = get_wrap_token_requests(&storage).unwrap();
     assert_eq!(requests.len(), 10);
     for i in 1..requests.len() {
         assert!(requests[i - 1].creation_momentum_height > requests[i].creation_momentum_height);
@@ -1555,11 +1215,14 @@ fn test_bridge_unsigned_wrap_requests_enrich_only_the_page() {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
     mock.insert_momentums_to(40);
 
-    let storage = new_mem_db();
-    let unsigned = stage_wrap_requests(&*storage, 10);
-    let overlay = OverlayChain::new(mock.chain());
+    let mut storage = MemKv::new();
+    let unsigned = stage_wrap_requests(&mut storage, 10);
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
     overlay.replace_storage(BRIDGE_CONTRACT, storage);
-    let b = BridgeApi::from_chain(Arc::clone(&overlay) as Arc<dyn Chain>, mock.params());
+    let b = BridgeApi::from_source(
+        mock.params(),
+        Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+    );
 
     let get = |page_index: u32, page_size: u32| -> (WrapTokenRequestList, usize) {
         overlay.reset_lookups();
@@ -1684,7 +1347,7 @@ fn test_accelerator_get_all_enriches_only_the_page() {
             address: g::USER1.address,
             to_address: ACCELERATOR_CONTRACT,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: PROJECT_CREATION_AMOUNT.clone(),
+            amount: WireInt::from_u256(PROJECT_CREATION_AMOUNT),
             data: ABI_ACCELERATOR
                 .pack_method(
                     CREATE_PROJECT_METHOD_NAME,
@@ -1692,8 +1355,8 @@ fn test_accelerator_get_all_enriches_only_the_page() {
                         AbiValue::String(format!("Project {i}")),
                         AbiValue::String("description".to_owned()),
                         AbiValue::String("test.com".to_owned()),
-                        AbiValue::BigInt(BigInt::from(100)),
-                        AbiValue::BigInt(BigInt::from(1000)),
+                        AbiValue::BigInt(I512::from(100_i64)),
+                        AbiValue::BigInt(I512::from(1000_i64)),
                     ],
                 )
                 .unwrap(),
@@ -1701,9 +1364,8 @@ fn test_accelerator_get_all_enriches_only_the_page() {
         });
     }
 
-    let overlay = OverlayChain::new(mock.chain());
-    let accel_api =
-        AcceleratorApi::from_chain(Arc::clone(&overlay) as Arc<dyn Chain>, mock.params());
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
+    let accel_api = AcceleratorApi::from_source(Arc::clone(&overlay) as Arc<dyn FrontierSource>);
 
     let get_all = |page_index: u32, page_size: u32| -> ProjectList {
         let list = accel_api.get_all(page_index, page_size).unwrap();
@@ -1743,8 +1405,8 @@ fn test_accelerator_get_all_enriches_only_the_page() {
                     AbiValue::String("Phase 1".to_owned()),
                     AbiValue::String("description".to_owned()),
                     AbiValue::String("phase.com".to_owned()),
-                    AbiValue::BigInt(BigInt::from(10)),
-                    AbiValue::BigInt(BigInt::from(10)),
+                    AbiValue::BigInt(I512::from(10_i64)),
+                    AbiValue::BigInt(I512::from(10_i64)),
                 ],
             )
             .unwrap(),
@@ -1791,7 +1453,7 @@ fn test_accelerator_get_all_enriches_only_the_page() {
     mock.stop_panic();
 }
 
-fn stage_paging_fixture(storage: &dyn Db, n_wrap: usize, n_unwrap: usize) {
+fn stage_paging_fixture(storage: &mut dyn KvWrite, n_wrap: usize, n_unwrap: usize) {
     OrchestratorInfo {
         window_size: 10,
         key_gen_threshold: 1,
@@ -1815,7 +1477,7 @@ fn stage_paging_fixture(storage: &dyn Db, n_wrap: usize, n_unwrap: usize) {
                 bridgeable: true,
                 redeemable: true,
                 owned: false,
-                min_amount: BigInt::from(1),
+                min_amount: I512::from(1_i64),
                 fee_percentage: 0,
                 redeem_delay: (5 + 10 * i) as u32,
                 metadata: GoString::from("{}"),
@@ -1838,8 +1500,8 @@ fn stage_paging_fixture(storage: &dyn Db, n_wrap: usize, n_unwrap: usize) {
             to_address: GoString::from(PAGING_EVM_ADDRESSES[(i / 2) % PAGING_EVM_ADDRESSES.len()]),
             token_standard: tokens[i % tokens.len()],
             token_address: GoString::from(PAGING_TOKEN_ADDRESS),
-            amount: BigInt::from(1000 + i),
-            fee: BigInt::from(i),
+            amount: I512::from((1000 + i) as i64),
+            fee: I512::from((i) as i64),
             signature: GoString::default(),
             creation_momentum_height: (1 + i / 4) as u64,
         };
@@ -1864,7 +1526,7 @@ fn stage_paging_fixture(storage: &dyn Db, n_wrap: usize, n_unwrap: usize) {
             to_address: nom_addrs[(i / 3) % nom_addrs.len()],
             token_address: GoString::from(PAGING_TOKEN_ADDRESS),
             token_standard: tokens[i % tokens.len()],
-            amount: BigInt::from(2000 + i),
+            amount: I512::from((2000 + i) as i64),
             signature: GoString::default(),
             redeemed: (i % 2) as u8,
             revoked: ((i / 2) % 2) as u8,
@@ -1892,8 +1554,7 @@ fn paging_pages(n: usize) -> Vec<(u32, u32)> {
 }
 
 fn legacy_wrap_oracle(
-    chain: &Arc<dyn Chain>,
-    params: &Arc<ProtocolParams>,
+    source: &dyn FrontierSource,
     filter: impl Fn(&DefWrapTokenRequest) -> bool,
     reverse_before_slice: bool,
     page_index: u32,
@@ -1902,7 +1563,7 @@ fn legacy_wrap_oracle(
     if page_size > RPC_MAX_PAGE_SIZE {
         return Err(err_page_size_param_too_big().into());
     }
-    let (_, ctx) = get_frontier_context(chain, params, BRIDGE_CONTRACT)?;
+    let (_, ctx) = source.frontier_context(BRIDGE_CONTRACT)?;
     let all = get_wrap_token_requests(&*ctx.storage()).map_err(RpcCallError::from_display)?;
     let mut filtered: Vec<DefWrapTokenRequest> = all.into_iter().filter(filter).collect();
     if reverse_before_slice {
@@ -1916,7 +1577,7 @@ fn legacy_wrap_oracle(
         .ok_or_else(|| RpcCallError::default_code("frontier momentum not found"))?;
     let orch =
         get_orchestrator_info_variable(&*ctx.storage()).map_err(RpcCallError::from_display)?;
-    let (_, token_ctx) = get_frontier_context(chain, params, TOKEN_CONTRACT)?;
+    let (_, token_ctx) = source.frontier_context(TOKEN_CONTRACT)?;
     let mut list = Vec::with_capacity(end - start);
     for req in &filtered[start..end] {
         let token_info =
@@ -1938,8 +1599,7 @@ fn legacy_wrap_oracle(
 }
 
 fn legacy_unwrap_oracle(
-    chain: &Arc<dyn Chain>,
-    params: &Arc<ProtocolParams>,
+    source: &dyn FrontierSource,
     to_address: Option<&str>,
     page_index: u32,
     page_size: u32,
@@ -1947,7 +1607,7 @@ fn legacy_unwrap_oracle(
     if page_size > RPC_MAX_PAGE_SIZE {
         return Err(err_page_size_param_too_big().into());
     }
-    let (_, ctx) = get_frontier_context(chain, params, BRIDGE_CONTRACT)?;
+    let (_, ctx) = source.frontier_context(BRIDGE_CONTRACT)?;
     let all = get_unwrap_token_requests(&*ctx.storage()).map_err(RpcCallError::from_display)?;
     let mut filtered = Vec::new();
     for req in all {
@@ -1984,7 +1644,7 @@ fn legacy_unwrap_oracle(
         .get_frontier_momentum()
         .map_err(RpcCallError::from_display)?
         .ok_or_else(|| RpcCallError::default_code("frontier momentum not found"))?;
-    let (_, token_ctx) = get_frontier_context(chain, params, TOKEN_CONTRACT)?;
+    let (_, token_ctx) = source.frontier_context(TOKEN_CONTRACT)?;
     let mut list = Vec::with_capacity(end - start);
     for (req, pair) in &filtered[start..end] {
         let token_info =
@@ -2012,15 +1672,17 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
     const N_WRAP: usize = 45;
     const N_UNWRAP: usize = 50;
 
-    let storage = new_account_store(BRIDGE_CONTRACT, new_mem_db()).storage();
-    stage_paging_fixture(&*storage, N_WRAP, N_UNWRAP);
-    let overlay = OverlayChain::new(mock.chain());
+    let mut storage = MemKv::new();
+    stage_paging_fixture(&mut storage, N_WRAP, N_UNWRAP);
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
     overlay.replace_storage(BRIDGE_CONTRACT, storage);
-    let chain_dyn: Arc<dyn Chain> = Arc::clone(&overlay) as Arc<dyn Chain>;
-    let params = mock.params();
-    let b = BridgeApi::from_chain(Arc::clone(&chain_dyn), Arc::clone(&params));
+    let chain_dyn: &dyn FrontierSource = &*overlay;
+    let b = BridgeApi::from_source(
+        mock.params(),
+        Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+    );
 
-    let all_unwrap = legacy_unwrap_oracle(&chain_dyn, &params, None, 0, RPC_MAX_PAGE_SIZE).unwrap();
+    let all_unwrap = legacy_unwrap_oracle(chain_dyn, None, 0, RPC_MAX_PAGE_SIZE).unwrap();
     assert!(all_unwrap.count < N_UNWRAP && all_unwrap.count >= 20);
 
     let wrap_addrs = [
@@ -2046,22 +1708,15 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
 
     for (index, size) in paging_pages(N_WRAP) {
         let got = b.get_all_wrap_token_requests(index, size).unwrap();
-        let want = legacy_wrap_oracle(&chain_dyn, &params, |_| true, false, index, size).unwrap();
+        let want = legacy_wrap_oracle(chain_dyn, |_| true, false, index, size).unwrap();
         assert_eq!(
             serde_json::to_value(&got).unwrap(),
             serde_json::to_value(&want).unwrap()
         );
 
         let got = b.get_all_unsigned_wrap_token_requests(index, size).unwrap();
-        let want = legacy_wrap_oracle(
-            &chain_dyn,
-            &params,
-            |r| r.signature.is_empty(),
-            true,
-            index,
-            size,
-        )
-        .unwrap();
+        let want =
+            legacy_wrap_oracle(chain_dyn, |r| r.signature.is_empty(), true, index, size).unwrap();
         assert_eq!(
             serde_json::to_value(&got).unwrap(),
             serde_json::to_value(&want).unwrap()
@@ -2073,8 +1728,7 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
                 .get_all_wrap_token_requests_by_to_address(addr, index, size)
                 .unwrap();
             let want = legacy_wrap_oracle(
-                &chain_dyn,
-                &params,
+                chain_dyn,
                 |r| lower.is_empty() || r.to_address.as_bytes() == lower.as_bytes(),
                 false,
                 index,
@@ -2093,8 +1747,7 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
                     )
                     .unwrap();
                 let want = legacy_wrap_oracle(
-                    &chain_dyn,
-                    &params,
+                    chain_dyn,
                     |r| {
                         r.network_class == nc
                             && r.chain_id == cid
@@ -2115,7 +1768,7 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
 
     for (index, size) in paging_pages(N_UNWRAP) {
         let got = b.get_all_unwrap_token_requests(index, size).unwrap();
-        let want = legacy_unwrap_oracle(&chain_dyn, &params, None, index, size).unwrap();
+        let want = legacy_unwrap_oracle(chain_dyn, None, index, size).unwrap();
         assert_eq!(
             serde_json::to_value(&got).unwrap(),
             serde_json::to_value(&want).unwrap()
@@ -2125,7 +1778,7 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
             let got = b
                 .get_all_unwrap_token_requests_by_to_address(addr, index, size)
                 .unwrap();
-            let want = legacy_unwrap_oracle(&chain_dyn, &params, Some(addr), index, size).unwrap();
+            let want = legacy_unwrap_oracle(chain_dyn, Some(addr), index, size).unwrap();
             assert_eq!(
                 serde_json::to_value(&got).unwrap(),
                 serde_json::to_value(&want).unwrap()
@@ -2139,17 +1792,20 @@ fn test_bridge_request_pages_match_full_decode_oracle() {
 fn test_bridge_request_pages_decode_only_what_they_need() {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
     mock.insert_momentums_to(40);
-    let storage = new_account_store(BRIDGE_CONTRACT, new_mem_db()).storage();
-    stage_paging_fixture(&*storage, 20, 20);
+    let mut storage = MemKv::new();
+    stage_paging_fixture(&mut storage, 20, 20);
 
     let undecodable_wrap_key = join_bytes(&[&[1u8], b"9999999999999999999", &[0u8; HASH_SIZE]]);
     let undecodable_unwrap_key = join_bytes(&[&[2u8], &[0u8; HASH_SIZE], &[0u8; 4]]);
     storage.put(&undecodable_wrap_key, &[0xff]).unwrap();
     storage.put(&undecodable_unwrap_key, &[0xff]).unwrap();
 
-    let overlay = OverlayChain::new(mock.chain());
+    let overlay = OverlayFrontier::new(mock.chain(), mock.params());
     overlay.replace_storage(BRIDGE_CONTRACT, storage);
-    let b = BridgeApi::from_chain(Arc::clone(&overlay) as Arc<dyn Chain>, mock.params());
+    let b = BridgeApi::from_source(
+        mock.params(),
+        Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+    );
 
     // First page does NOT decode the undecodable oldest wrap entry.
     let list = b.get_all_wrap_token_requests(0, 1).unwrap();
@@ -2189,30 +1845,33 @@ fn test_bridge_request_pages_decode_only_what_they_need() {
 fn test_bridge_request_pages_reject_malformed_keys() {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
     mock.insert_momentums_to(40);
-    let source = new_account_store(BRIDGE_CONTRACT, new_mem_db()).storage();
-    stage_paging_fixture(&*source, 1, 1);
+    let mut source = MemKv::new();
+    stage_paging_fixture(&mut source, 1, 1);
 
     let mut wrap_val = Vec::new();
-    scan_wrap_token_requests(&*source, |_, v| {
+    scan_wrap_token_requests(&source, |_, v| {
         wrap_val = v.to_vec();
         Ok(())
     })
     .unwrap();
     let mut unwrap_val = Vec::new();
-    scan_unwrap_token_requests(&*source, |_, v| {
+    scan_unwrap_token_requests(&source, |_, v| {
         unwrap_val = v.to_vec();
         Ok(())
     })
     .unwrap();
 
     for short in [0usize, 5, HASH_SIZE - 1] {
-        let storage = new_account_store(BRIDGE_CONTRACT, new_mem_db()).storage();
-        stage_paging_fixture(&*storage, 20, 0);
+        let mut storage = MemKv::new();
+        stage_paging_fixture(&mut storage, 20, 0);
         let full_key = join_bytes(&[&[1u8], b"9999999999999999999", &[0u8; HASH_SIZE - 1]]);
         storage.put(&full_key[..20 + short], &wrap_val).unwrap();
-        let overlay = OverlayChain::new(mock.chain());
+        let overlay = OverlayFrontier::new(mock.chain(), mock.params());
         overlay.replace_storage(BRIDGE_CONTRACT, storage);
-        let b = BridgeApi::from_chain(Arc::clone(&overlay) as Arc<dyn Chain>, mock.params());
+        let b = BridgeApi::from_source(
+            mock.params(),
+            Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+        );
         assert!(b.get_all_wrap_token_requests(0, 1).is_err());
         assert!(b
             .get_all_wrap_token_requests_by_to_address(PAGING_EVM_ADDRESSES[0], 0, 1)
@@ -2220,13 +1879,16 @@ fn test_bridge_request_pages_reject_malformed_keys() {
     }
 
     for len in [1usize, 33, 36] {
-        let storage = new_account_store(BRIDGE_CONTRACT, new_mem_db()).storage();
-        stage_paging_fixture(&*storage, 0, 20);
+        let mut storage = MemKv::new();
+        stage_paging_fixture(&mut storage, 0, 20);
         let full_key = join_bytes(&[&[2u8], &[0u8; 36]]);
         storage.put(&full_key[..len], &unwrap_val).unwrap();
-        let overlay = OverlayChain::new(mock.chain());
+        let overlay = OverlayFrontier::new(mock.chain(), mock.params());
         overlay.replace_storage(BRIDGE_CONTRACT, storage);
-        let b = BridgeApi::from_chain(Arc::clone(&overlay) as Arc<dyn Chain>, mock.params());
+        let b = BridgeApi::from_source(
+            mock.params(),
+            Arc::clone(&overlay) as Arc<dyn FrontierSource>,
+        );
         assert!(b
             .get_all_unwrap_token_requests_by_to_address(&g::USER5.address.to_string(), 0, 1)
             .is_err());

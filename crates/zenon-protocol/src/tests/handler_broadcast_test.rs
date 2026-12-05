@@ -3,15 +3,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use alloy_rlp::Encodable;
-use futures::future::BoxFuture;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Duration};
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{
     encode_account_blocks, encode_detailed_momentum, AccountBlock, DetailedMomentum, Momentum,
 };
-use zenon_p2p::{msg_pipe, send, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_p2p::{
+    msg_pipe, send_raw, BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
+};
 
 use crate::error::Error;
 use crate::handler::ProtocolManager;
@@ -19,7 +20,8 @@ use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::{ensure_momentum_wire_cache, Peer};
 use crate::peer_broadcast::{BroadcastQueue, MAX_QUEUED_BROADCAST_BYTES};
 use crate::protocol::{
-    StatusData, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
+    encode_hash_list, StatusData, NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_VERSIONS,
+    STATUS_MSG, TX_MSG,
 };
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
@@ -50,7 +52,7 @@ impl MsgReader for RecordingRw {
 
 impl MsgWriter for RecordingRw {
     fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
-        let b = msg.payload.read_all().to_vec();
+        let b = msg.payload.read_all();
         let _ = self.tx.send(SentMsg {
             code: msg.code,
             payload: b,
@@ -112,7 +114,7 @@ impl MsgReader for StallingRw {
 impl MsgWriter for StallingRw {
     fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
         let code = msg.code;
-        let payload = msg.payload.read_all().to_vec();
+        let payload = msg.payload.read_all();
         let _ = self.entered_tx.send(());
         Box::pin(async move {
             loop {
@@ -200,10 +202,7 @@ fn test_account_block(n: u8) -> AccountBlock {
 }
 
 fn encode_hashes(hashes: &[Hash]) -> Vec<u8> {
-    let list = hashes.to_vec();
-    let mut buf = Vec::with_capacity(list.length());
-    list.encode(&mut buf);
-    buf
+    encode_hash_list(hashes)
 }
 
 fn add_broadcast_peer_with_queue(
@@ -614,7 +613,7 @@ async fn stop_broadcast_joins_overflow_disconnect() {
     let (stalled, mut stalled_entered, _stalled_got) = StallingRw::new();
     let (disc_entered_tx, disc_entered_rx) = tokio::sync::oneshot::channel::<()>();
     let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
-    let disc_tx = parking_lot::Mutex::new(Some(disc_entered_tx));
+    let disc_tx = Mutex::with_rank(Some(disc_entered_tx), lock_rank::L6);
 
     let (np, _discs) = StubP2pPeer::with_disconnect(
         1,
@@ -690,19 +689,17 @@ async fn handle_releases_broadcast_writer_on_removal() {
     assert_eq!(msg.code, STATUS_MSG);
     let _ = msg.discard();
     let (_, _, genesis) = pm.chainman.status();
-    send(
-        &*remote,
-        STATUS_MSG,
-        &StatusData {
-            protocol_version: PROTOCOL_VERSIONS[0],
-            network_id: 1,
-            td: 0,
-            current_block: Hash::ZERO,
-            genesis_block: genesis,
-        },
-    )
-    .await
-    .expect("send status");
+    let status_bytes = StatusData {
+        protocol_version: PROTOCOL_VERSIONS[0],
+        network_id: 1,
+        td: 0,
+        current_block: Hash::ZERO,
+        genesis_block: genesis,
+    }
+    .rlp_encode_to_vec();
+    send_raw(&*remote, STATUS_MSG, status_bytes)
+        .await
+        .expect("send status");
 
     let deadline = tokio::time::Instant::now() + BROADCAST_TEST_WAIT;
     while pm.peers.peer(&p.id).is_none() {

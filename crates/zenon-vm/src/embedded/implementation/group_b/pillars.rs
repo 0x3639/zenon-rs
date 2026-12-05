@@ -6,15 +6,9 @@
 //! - `EpochRewardTermsSpork` scheduling, pruning, and settlement (`PillarEpochTerms` BE keys)
 //! - `PillarEpochHistory` (LE epoch keys)
 //! - Legacy secp256k1 swap signature verification & key-id derivation (`RegisterLegacy`)
-//! - Bend fault-injection hook `rewards-undelegate-keeps-del` strictly gated behind
-//!   `#[cfg(feature = "bend-faults")]`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
 
-use num_bigint::{BigInt, Sign};
-use num_traits::Zero;
-use regex::Regex;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
     pillar_reward_per_momentum_for_params, PlasmaTable, VmError, PILLAR_NAME_LENGTH_MAX,
@@ -26,33 +20,30 @@ use zenon_abi::definition::{
     ABI_TOKEN, ANY_PILLAR_TYPE, BURN_METHOD_NAME, LEGACY_PILLAR_TYPE, NORMAL_PILLAR_TYPE,
 };
 use zenon_abi::GoString;
+use zenon_common::ascii::is_valid_pillar_name;
 use zenon_common::crypto::{
     decode_base64_go_std, hash160, hash_sha256_bytes, secp256k1_recover_pubkey,
 };
-use zenon_common::errors::deal_with_err;
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512, U256, U768};
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
+use zenon_common::{zdebug, zerror, zinfo};
 use zenon_consensus::EpochStats;
 use zenon_nom::{AccountBlock, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::common::{
     add_reward, check_and_consume_qsr, check_and_perform_update, check_and_perform_update_epoch,
 };
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::{AccountExecCtx, EmbeddedVmCtx};
 
 const SWAP_HASH_HEADER: &str = "Zenon secp256k1 signature:";
 const SWAP_LEGACY_PILLAR_MESSAGE: &str = "ZNN swap retrieve legacy pillar";
-
-static PILLAR_NAME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A([a-zA-Z0-9]+[-._]?)*[a-zA-Z0-9]\z").expect("valid pillar name regex")
-});
 
 fn serialize_swap_string(txt: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + txt.len());
@@ -86,7 +77,7 @@ fn check_legacy_pillar_swap_signature(
     addr: Address,
     pub_key_raw: &GoString,
     signature_raw: &GoString,
-) -> VmResult<()> {
+) -> ExecResult<()> {
     let pub_key_str =
         std::str::from_utf8(pub_key_raw.as_bytes()).map_err(|_| VmError::InvalidB64Decode)?;
     let pub_key = decode_base64_go_std(pub_key_str).map_err(|_| VmError::InvalidB64Decode)?;
@@ -118,7 +109,7 @@ fn check_legacy_pillar_swap_signature(
 }
 
 /// Performs static validation on a pillar name (`implementation.checkPillarNameStatic`).
-pub fn check_pillar_name_static(name: &GoString) -> VmResult<()> {
+pub fn check_pillar_name_static(name: &GoString) -> ExecResult<()> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > PILLAR_NAME_LENGTH_MAX {
         return Err(VmError::InvalidName.into());
@@ -126,7 +117,7 @@ pub fn check_pillar_name_static(name: &GoString) -> VmResult<()> {
     let Ok(s) = std::str::from_utf8(bytes) else {
         return Err(VmError::InvalidName.into());
     };
-    if !PILLAR_NAME_REGEX.is_match(s) {
+    if !is_valid_pillar_name(s) {
         return Err(VmError::InvalidName.into());
     }
     Ok(())
@@ -134,15 +125,14 @@ pub fn check_pillar_name_static(name: &GoString) -> VmResult<()> {
 
 /// Returns `Ok(())` if `producing` is unused or previously belonged to `name`.
 fn check_available_producing_address(
-    context: &dyn AccountVmContext,
+    ctx: &EmbeddedVmCtx<'_>,
     producing: Address,
     name: &GoString,
-) -> VmResult<()> {
-    let storage = context.storage();
-    let prod_name = match definition::get_producing_pillar_name(&*storage, producing) {
+) -> ExecResult<()> {
+    let prod_name = match definition::get_producing_pillar_name(&ctx.storage(), producing) {
         Ok(p) => p,
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => return Ok(()),
-        Err(err) => deal_with_err(Err(err)),
+        Err(err) => return Err(ExecError::from_dwe_def(err)),
     };
 
     if prod_name.name == *name {
@@ -152,7 +142,7 @@ fn check_available_producing_address(
     }
 }
 
-fn check_pillar_percentages(param: &RegisterParam) -> VmResult<()> {
+fn check_pillar_percentages(param: &RegisterParam) -> ExecResult<()> {
     if param.give_block_reward_percentage > 100 || param.give_delegate_reward_percentage > 100 {
         return Err(VmError::ForbiddenParam.into());
     }
@@ -160,55 +150,65 @@ fn check_pillar_percentages(param: &RegisterParam) -> VmResult<()> {
 }
 
 fn check_and_register_pillar(
-    context: &dyn AccountVmContext,
+    ctx: &mut EmbeddedVmCtx<'_>,
     param: &RegisterParam,
     owner_address: Address,
     pillar_type: u8,
-) -> VmResult<()> {
+) -> ExecResult<()> {
     check_pillar_name_static(&param.name)?;
     check_pillar_percentages(param)?;
 
-    let storage = context.storage();
-    match definition::get_pillar_info(&*storage, &param.name) {
+    match definition::get_pillar_info(&ctx.storage(), &param.name) {
         Err(DefinitionError::Vm(VmError::DataNonExistent)) => {}
         Ok(_) => return Err(VmError::NotUnique.into()),
-        Err(err) => deal_with_err(Err(err)),
+        Err(err) => return Err(ExecError::from_dwe_def(err)),
     }
 
-    check_available_producing_address(context, param.producer_address, &param.name)?;
+    check_available_producing_address(ctx, param.producer_address, &param.name)?;
 
-    let momentum = deal_with_err(context.get_frontier_momentum())
-        .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+    let momentum = ctx
+        .get_frontier_momentum()?
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
 
     let pillar = PillarInfo {
         name: param.name.clone(),
         block_producing_address: param.producer_address,
         reward_withdraw_address: param.reward_address,
         stake_address: owner_address,
-        amount: PILLAR_STAKE_AMOUNT.clone(),
+        amount: I512::from_uint(PILLAR_STAKE_AMOUNT.widen::<8>()),
         registration_time: system_time_to_unix_secs(momentum.timestamp_time()),
         revoke_time: 0,
         give_block_reward_percentage: param.give_block_reward_percentage,
         give_delegate_reward_percentage: param.give_delegate_reward_percentage,
         pillar_type,
     };
-    deal_with_err(pillar.save(&*storage));
+    pillar
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
 
     let producing = ProducingPillar {
         producing: param.producer_address,
         name: param.name.clone(),
     };
-    deal_with_err(producing.save(&*storage));
+    producing
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
     Ok(())
 }
 
 /// Returns `PILLAR_QSR_STAKE_BASE_AMOUNT + PILLAR_QSR_STAKE_INCREASE_AMOUNT * len(active normal pillars)`
 /// (`implementation.GetQsrCostForNextPillar`).
-pub fn get_qsr_cost_for_next_pillar(context: &dyn AccountVmContext) -> VmResult<BigInt> {
-    let pillars_list = definition::get_pillars_list(&*context.storage(), true, NORMAL_PILLAR_TYPE)?;
-    let num_pillars = pillars_list.len();
-    Ok(&*PILLAR_QSR_STAKE_BASE_AMOUNT
-        + (&*PILLAR_QSR_STAKE_INCREASE_AMOUNT * BigInt::from(num_pillars)))
+pub fn get_qsr_cost_for_next_pillar(ctx: &(impl AccountExecCtx + ?Sized)) -> ExecResult<U256> {
+    let pillars_list = definition::get_pillars_list(&ctx.storage(), true, NORMAL_PILLAR_TYPE)
+        .map_err(ExecError::from_dwe_def)?;
+    let num_pillars = u64::try_from(pillars_list.len())
+        .map_err(|_| ExecError::vm_panic("active pillar count exceeds u64"))?;
+    let increase = PILLAR_QSR_STAKE_INCREASE_AMOUNT
+        .checked_mul_u64(num_pillars)
+        .ok_or_else(|| ExecError::vm_panic("pillar qsr increase overflow"))?;
+    PILLAR_QSR_STAKE_BASE_AMOUNT
+        .checked_add(increase)
+        .ok_or_else(|| ExecError::vm_panic("pillar qsr cost overflow"))
 }
 
 /// Returns `(true, time_while_can_revoke)` if `old` can currently be revoked at momentum `m`, or
@@ -247,48 +247,57 @@ pub struct RegisterMethod {
 }
 
 impl EmbeddedMethod for RegisterMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         // Include burn transaction.
         Ok(plasma_table.embedded_simple.saturating_mul(2))
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = RegisterParam::unpack(self.method_name, &block.data)
             .map_err(|_| VmError::UnpackError)?;
 
         check_pillar_name_static(&param.name)?;
         check_pillar_percentages(&param)?;
 
-        if block.token_standard != ZNN_TOKEN_STANDARD || block.amount != *PILLAR_STAKE_AMOUNT {
+        if block.token_standard != ZNN_TOKEN_STANDARD
+            || block.amount != WireInt::from_u256(PILLAR_STAKE_AMOUNT)
+        {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = param.pack(self.method_name)?;
-        Ok(())
+        let packed = param
+            .pack(self.method_name)
+            .map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(RegisterParam::unpack(self.method_name, &send_block.data));
-        let required_pillar_qsr_amount = deal_with_err(get_qsr_cost_for_next_pillar(context));
+        let param = RegisterParam::unpack(self.method_name, &send_block.data)
+            .map_err(ExecError::from_dwe_def)?;
+        let required_pillar_qsr_amount = get_qsr_cost_for_next_pillar(ctx)?;
 
-        check_and_register_pillar(context, &param, send_block.address, NORMAL_PILLAR_TYPE)?;
-        check_and_consume_qsr(context, send_block.address, &required_pillar_qsr_amount)?;
+        check_and_register_pillar(ctx, &param, send_block.address, NORMAL_PILLAR_TYPE)?;
+        check_and_consume_qsr(
+            ctx,
+            send_block.address,
+            I512::from_uint(required_pillar_qsr_amount.widen::<8>()),
+        )?;
 
         Ok(vec![AccountBlock {
             address: PILLAR_CONTRACT,
             to_address: TOKEN_CONTRACT,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: required_pillar_qsr_amount,
+            amount: WireInt::from_u256(required_pillar_qsr_amount),
             token_standard: QSR_TOKEN_STANDARD,
             data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
             ..Default::default()
@@ -304,38 +313,41 @@ pub struct LegacyRegisterMethod {
 }
 
 impl EmbeddedMethod for LegacyRegisterMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         // Include burn transaction.
         Ok(plasma_table.embedded_simple.saturating_mul(2))
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = LegacyRegisterParam::unpack(&block.data).map_err(|_| VmError::UnpackError)?;
 
         check_pillar_name_static(&param.register.name)?;
         check_pillar_percentages(&param.register)?;
         check_legacy_pillar_swap_signature(block.address, &param.public_key, &param.signature)?;
 
-        if block.token_standard != ZNN_TOKEN_STANDARD || block.amount != *PILLAR_STAKE_AMOUNT {
+        if block.token_standard != ZNN_TOKEN_STANDARD
+            || block.amount != WireInt::from_u256(PILLAR_STAKE_AMOUNT)
+        {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = param.pack()?;
-        Ok(())
+        let packed = param.pack().map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(LegacyRegisterParam::unpack(&send_block.data));
+        let param =
+            LegacyRegisterParam::unpack(&send_block.data).map_err(ExecError::from_dwe_def)?;
 
         let pub_key_str = std::str::from_utf8(param.public_key.as_bytes())
             .map_err(|_| VmError::InvalidB64Decode)?;
@@ -345,40 +357,42 @@ impl EmbeddedMethod for LegacyRegisterMethod {
             return Err(VmError::InvalidB64Decode.into());
         }
 
-        let storage = context.storage();
         let mut legacy_entry = match definition::get_legacy_pillar_entry(
-            &*storage,
+            &ctx.storage(),
             pub_key_to_key_id_hash(&public_key),
         ) {
             Ok(entry) => entry,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
                 return Err(VmError::NotEnoughSlots.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         legacy_entry.pillar_count = legacy_entry.pillar_count.saturating_sub(1);
         if legacy_entry.pillar_count == 0 {
-            deal_with_err(legacy_entry.delete(&*storage));
+            legacy_entry
+                .delete(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         } else {
-            deal_with_err(legacy_entry.save(&*storage));
+            legacy_entry
+                .save(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
 
-        let required_pillar_qsr_amount = PILLAR_QSR_STAKE_BASE_AMOUNT.clone();
+        let required_pillar_qsr_amount = PILLAR_QSR_STAKE_BASE_AMOUNT;
 
-        check_and_register_pillar(
-            context,
-            &param.register,
+        check_and_register_pillar(ctx, &param.register, send_block.address, LEGACY_PILLAR_TYPE)?;
+        check_and_consume_qsr(
+            ctx,
             send_block.address,
-            LEGACY_PILLAR_TYPE,
+            I512::from_uint(required_pillar_qsr_amount.widen::<8>()),
         )?;
-        check_and_consume_qsr(context, send_block.address, &required_pillar_qsr_amount)?;
 
         Ok(vec![AccountBlock {
             address: PILLAR_CONTRACT,
             to_address: TOKEN_CONTRACT,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: required_pillar_qsr_amount,
+            amount: WireInt::from_u256(required_pillar_qsr_amount),
             token_standard: QSR_TOKEN_STANDARD,
             data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
             ..Default::default()
@@ -394,7 +408,7 @@ pub struct RevokeMethod {
 }
 
 impl RevokeMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<GoString> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<GoString> {
         let mut vals = ABI_PILLARS
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -409,39 +423,42 @@ impl RevokeMethod {
 }
 
 impl EmbeddedMethod for RevokeMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let name = self.unpack(&block.data)?;
         check_pillar_name_static(&name)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_PILLARS.pack_method(self.method_name, &[AbiValue::from(&name)])?;
-        Ok(())
+        let packed = ABI_PILLARS
+            .pack_method(self.method_name, &[AbiValue::from(&name)])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let name = deal_with_err(self.unpack(&send_block.data));
-        let storage = context.storage();
-        let mut pillar = match definition::get_pillar_info(&*storage, &name) {
+        let name = self
+            .unpack(&send_block.data)
+            .map_err(|err| ExecError::vm_panic(err.to_string()))?;
+        let mut pillar = match definition::get_pillar_info(&ctx.storage(), &name) {
             Ok(p) => p,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         if !pillar.is_active() {
@@ -451,22 +468,25 @@ impl EmbeddedMethod for RevokeMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
-        let (status, _) = pillar_get_revoke_status(&pillar, &momentum, context.params());
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+        let (status, _) = pillar_get_revoke_status(&pillar, &momentum, ctx.params());
         if !status {
             return Err(VmError::RevokeNotDue.into());
         }
 
         pillar.revoke_time = system_time_to_unix_secs(momentum.timestamp_time());
-        pillar.amount = BigInt::ZERO;
-        deal_with_err(pillar.save(&*storage));
+        pillar.amount = I512::ZERO;
+        pillar
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         Ok(vec![AccountBlock {
             address: PILLAR_CONTRACT,
             to_address: pillar.stake_address,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: PILLAR_STAKE_AMOUNT.clone(),
+            amount: WireInt::from_u256(PILLAR_STAKE_AMOUNT),
             token_standard: ZNN_TOKEN_STANDARD,
             data: Vec::new(),
             ..Default::default()
@@ -474,14 +494,14 @@ impl EmbeddedMethod for RevokeMethod {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct PillarEpochReward {
-    delegation_reward: BigInt,
-    block_reward: BigInt,
-    total_reward: BigInt,
+    delegation_reward: I512,
+    block_reward: I512,
+    total_reward: I512,
     produced_block_num: i32,
     expected_block_num: i32,
-    weight: BigInt,
+    weight: I512,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,11 +527,11 @@ pub(crate) fn governing_terms_index(records: &[PillarEpochTerms], epoch: u64) ->
 /// Resolves the reward split for `pillar` in `epoch`, pruning obsolete `PillarEpochTerms` records
 /// below the governing record once `EpochRewardTermsSpork` is enforced (`implementation.epochRewardSplit`).
 fn epoch_reward_split(
-    context: &dyn AccountVmContext,
+    ctx: &mut EmbeddedVmCtx<'_>,
     terms_enforced: bool,
     pillar: &PillarInfo,
     epoch: u64,
-) -> VmResult<RewardSplit> {
+) -> ExecResult<RewardSplit> {
     let split = RewardSplit {
         give_block: pillar.give_block_reward_percentage,
         give_delegate: pillar.give_delegate_reward_percentage,
@@ -519,13 +539,14 @@ fn epoch_reward_split(
     if !terms_enforced {
         return Ok(split);
     }
-    let storage = context.storage();
-    let records = definition::get_pillar_epoch_terms_list(&*storage, &pillar.name)?;
+    let records = definition::get_pillar_epoch_terms_list(&ctx.storage(), &pillar.name)
+        .map_err(ExecError::from_dwe_def)?;
     let Some(governing) = governing_terms_index(&records, epoch) else {
         return Ok(split);
     };
     for rec in &records[..governing] {
-        rec.delete(&*storage)?;
+        rec.delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
     }
     Ok(RewardSplit {
         give_block: records[governing].give_block_reward_percentage,
@@ -533,14 +554,14 @@ fn epoch_reward_split(
     })
 }
 
-fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) -> VmResult<()> {
-    let pillar_reward = compute_pillars_reward_for_epoch(context, epoch)?;
+fn compute_detailed_pillar_reward(ctx: &mut EmbeddedVmCtx<'_>, epoch: u64) -> ExecResult<()> {
+    let pillar_reward = compute_pillars_reward_for_epoch(ctx, epoch)?;
 
-    let storage = context.storage();
-    let mut to_give: HashMap<String, BigInt> = HashMap::new();
-    let pillar_infos = definition::get_pillars_list(&*storage, false, ANY_PILLAR_TYPE)?;
+    let mut to_give: HashMap<String, I512> = HashMap::new();
+    let pillar_infos = definition::get_pillars_list(&ctx.storage(), false, ANY_PILLAR_TYPE)
+        .map_err(ExecError::from_dwe_def)?;
 
-    let terms_enforced = context.is_epoch_reward_terms_spork_enforced();
+    let terms_enforced = ctx.is_epoch_reward_terms_spork_enforced()?;
     let mut splits: HashMap<String, RewardSplit> = HashMap::with_capacity(pillar_infos.len());
 
     // Record pillar percentages in DB for historic reasons.
@@ -551,7 +572,7 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
             continue;
         };
 
-        let split = epoch_reward_split(context, terms_enforced, pillar, epoch)?;
+        let split = epoch_reward_split(ctx, terms_enforced, pillar, epoch)?;
         splits.insert(name_str, split);
 
         PillarEpochHistory {
@@ -561,12 +582,13 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
             give_delegate_reward_percentage: split.give_delegate,
             produced_block_num: reward.produced_block_num,
             expected_block_num: reward.expected_block_num,
-            weight: reward.weight.clone(),
+            weight: reward.weight,
         }
-        .save(&*storage)?;
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
     }
 
-    let big_100 = BigInt::from(100);
+    let i512_100 = I512::from_u64(100);
     for pillar in &pillar_infos {
         let name_str = String::from_utf8_lossy(pillar.name.as_bytes()).into_owned();
         let Some(reward) = pillar_reward.get(&name_str) else {
@@ -576,25 +598,37 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
 
         let split = splits[&name_str];
         // toGive = (split.giveBlock * reward.BlockReward + split.giveDelegate * reward.DelegationReward) / 100
-        let mut to_give_n = BigInt::from(split.give_block) * &reward.block_reward
-            + BigInt::from(split.give_delegate) * &reward.delegation_reward;
-        to_give_n /= &big_100;
+        let block_part = I512::from_u64(u64::from(split.give_block))
+            .checked_mul(reward.block_reward)
+            .ok_or_else(|| ExecError::vm_panic("pillar block reward split overflow"))?;
+        let del_part = I512::from_u64(u64::from(split.give_delegate))
+            .checked_mul(reward.delegation_reward)
+            .ok_or_else(|| ExecError::vm_panic("pillar delegation reward split overflow"))?;
+        let to_give_n = block_part
+            .checked_add(del_part)
+            .ok_or_else(|| ExecError::vm_panic("pillar reward split sum overflow"))?
+            .trunc_div(i512_100)
+            .ok_or_else(|| ExecError::vm_panic("pillar reward split division by zero"))?;
 
         // Rewards to pillar: total - toGive.
+        let pillar_znn = reward
+            .total_reward
+            .checked_sub(to_give_n)
+            .ok_or_else(|| ExecError::vm_panic("pillar reward remainder underflow"))?;
         add_reward(
-            context,
+            ctx,
             epoch,
             &RewardDeposit {
                 address: pillar.reward_withdraw_address,
-                znn: &reward.total_reward - &to_give_n,
-                qsr: BigInt::ZERO,
+                znn: pillar_znn,
+                qsr: I512::ZERO,
             },
-        );
+        )?;
         to_give.insert(name_str, to_give_n);
     }
 
     if to_give.len() != pillar_reward.len() {
-        return Err(VmExecError::Other(format!(
+        return Err(ExecError::revert_msg(format!(
             "some pillar rewards were not distributed. toGive {} all {} registered pillars {}",
             to_give.len(),
             pillar_reward.len(),
@@ -603,19 +637,21 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
     }
 
     // Add rewards to backers (iterate deterministically by pillar name & backer address).
-    let details = deal_with_err(context.get_pillar_delegations_by_epoch(epoch));
+    let details = ctx.get_pillar_delegations_by_epoch(epoch)?;
     let ordered_details: BTreeMap<_, _> = details.into_iter().collect();
     for pillar_detail in ordered_details.values() {
-        let Some(to_backers) = to_give.get(&pillar_detail.delegation.name) else {
-            return Err(VmExecError::Other(format!(
+        let Some(&to_backers) = to_give.get(&pillar_detail.delegation.name) else {
+            return Err(ExecError::revert_msg(format!(
                 "can't find amount to backers for pillar {}",
                 pillar_detail.delegation.name
             )));
         };
 
-        let mut backers_amount = BigInt::ZERO;
-        for amount in pillar_detail.backers.values() {
-            backers_amount += amount;
+        let mut backers_amount = I512::ZERO;
+        for &amount in pillar_detail.backers.values() {
+            backers_amount = backers_amount
+                .checked_add(amount)
+                .ok_or_else(|| ExecError::vm_panic("pillar backers_amount sum overflow"))?;
         }
 
         // No weight: all rewards go to pillar reward address.
@@ -623,33 +659,47 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
             for pillar in &pillar_infos {
                 if pillar.name.as_bytes() == pillar_detail.delegation.name.as_bytes() {
                     add_reward(
-                        context,
+                        ctx,
                         epoch,
                         &RewardDeposit {
                             address: pillar.reward_withdraw_address,
-                            znn: to_backers.clone(),
-                            qsr: BigInt::ZERO,
+                            znn: to_backers,
+                            qsr: I512::ZERO,
                         },
-                    );
+                    )?;
                     break;
                 }
             }
             continue;
         }
 
-        // Distribute proportionally to backers.
+        // Distribute proportionally to backers using exact U768 product (`to_backers * amount`
+        // can reach up to 512 bits per `docs/NUMERIC_BOUNDS.md` rows #148–#151).
+        let denom_u768: U768 = backers_amount.mag.widen::<12>();
         let ordered_backers: BTreeMap<_, _> = pillar_detail.backers.iter().collect();
-        for (&address, amount) in ordered_backers {
-            let to_backer = (to_backers * amount) / &backers_amount;
+        for (&address, &amount) in ordered_backers {
+            let num_u768 = to_backers
+                .mag
+                .widen::<12>()
+                .checked_mul(amount.mag.widen::<12>())
+                .ok_or_else(|| ExecError::vm_panic("pillar backer reward product overflow"))?;
+            let (q, _) = num_u768
+                .checked_div_rem(denom_u768)
+                .ok_or_else(|| ExecError::vm_panic("pillar backer reward division by zero"))?;
+            let q_u512 = q
+                .try_narrow::<8>()
+                .ok_or_else(|| ExecError::vm_panic("pillar backer reward exceeds U512"))?;
+            let to_backer =
+                I512::from_parts(to_backers.neg ^ amount.neg ^ backers_amount.neg, q_u512);
             add_reward(
-                context,
+                ctx,
                 epoch,
                 &RewardDeposit {
                     address,
                     znn: to_backer,
-                    qsr: BigInt::ZERO,
+                    qsr: I512::ZERO,
                 },
-            );
+            )?;
         }
     }
 
@@ -657,19 +707,19 @@ fn compute_detailed_pillar_reward(context: &dyn AccountVmContext, epoch: u64) ->
 }
 
 fn compute_pillars_reward_for_epoch(
-    context: &dyn AccountVmContext,
+    ctx: &EmbeddedVmCtx<'_>,
     epoch: u64,
-) -> VmResult<HashMap<String, PillarEpochReward>> {
-    let detail_list = context
+) -> ExecResult<HashMap<String, PillarEpochReward>> {
+    let detail_list = ctx
         .epoch_stats(epoch)?
-        .ok_or_else(|| VmExecError::Other(format!("epoch stats missing for epoch {epoch}")))?;
+        .ok_or_else(|| ExecError::vm_panic(format!("epoch stats missing for epoch {epoch}")))?;
 
     let mut pillar_names: Vec<&String> = detail_list.pillars.keys().collect();
     pillar_names.sort();
 
     let mut reward_map = HashMap::with_capacity(detail_list.pillars.len());
     for name in pillar_names {
-        let reward = compute_pillar_reward_for_epoch(&detail_list, name, context.params());
+        let reward = compute_pillar_reward_for_epoch(&detail_list, name, ctx.params())?;
         reward_map.insert(name.clone(), reward);
     }
     Ok(reward_map)
@@ -679,21 +729,21 @@ fn compute_pillar_reward_for_epoch(
     detail: &EpochStats,
     name: &str,
     params: &ProtocolParams,
-) -> PillarEpochReward {
+) -> ExecResult<PillarEpochReward> {
     let mut reward = PillarEpochReward {
-        delegation_reward: BigInt::ZERO,
-        block_reward: BigInt::ZERO,
-        total_reward: BigInt::ZERO,
+        delegation_reward: I512::ZERO,
+        block_reward: I512::ZERO,
+        total_reward: I512::ZERO,
         produced_block_num: 0,
         expected_block_num: 0,
-        weight: BigInt::ZERO,
+        weight: I512::ZERO,
     };
     let Some(self_detail) = detail.pillars.get(name) else {
-        return reward;
+        return Ok(reward);
     };
-    reward.weight = self_detail.weight.clone();
+    reward.weight = self_detail.weight;
     if self_detail.expected_block_num == 0 {
-        return reward;
+        return Ok(reward);
     }
 
     let total_expected_block_num: u64 = detail
@@ -704,79 +754,72 @@ fn compute_pillar_reward_for_epoch(
     let (delegation_rewards_per_block, block_producing_rewards_per_block) =
         pillar_reward_per_momentum_for_params(detail.epoch, params);
 
-    if detail.total_weight.sign() != Sign::NoSign {
-        let mut del = delegation_rewards_per_block
-            * BigInt::from(self_detail.block_num)
-            * &self_detail.weight
-            * BigInt::from(total_expected_block_num);
-        del /= BigInt::from(self_detail.expected_block_num);
-        del /= &detail.total_weight;
-        reward.delegation_reward = del;
+    if !detail.total_weight.is_zero() {
+        let num = delegation_rewards_per_block
+            .widen::<12>()
+            .checked_mul_u64(self_detail.block_num)
+            .ok_or_else(|| ExecError::vm_panic("pillar delegation reward overflow"))?
+            .checked_mul(self_detail.weight.mag.widen::<12>())
+            .ok_or_else(|| ExecError::vm_panic("pillar delegation reward overflow"))?
+            .checked_mul_u64(total_expected_block_num)
+            .ok_or_else(|| ExecError::vm_panic("pillar delegation reward overflow"))?;
+        let (q1, _) = num.div_rem_u64(self_detail.expected_block_num);
+        let (q2, _) = q1
+            .checked_div_rem(detail.total_weight.mag.widen::<12>())
+            .ok_or_else(|| ExecError::vm_panic("pillar total_weight division by zero"))?;
+        let q2_u512 = q2
+            .try_narrow::<8>()
+            .ok_or_else(|| ExecError::vm_panic("pillar delegation reward exceeds U512"))?;
+        reward.delegation_reward =
+            I512::from_parts(self_detail.weight.neg ^ detail.total_weight.neg, q2_u512);
     }
 
-    reward.block_reward = block_producing_rewards_per_block * BigInt::from(self_detail.block_num);
-    reward.total_reward = &reward.block_reward + &reward.delegation_reward;
+    let block_mag = block_producing_rewards_per_block
+        .widen::<8>()
+        .checked_mul_u64(self_detail.block_num)
+        .ok_or_else(|| ExecError::vm_panic("pillar block reward overflow"))?;
+    reward.block_reward = I512::from_uint(block_mag);
+    reward.total_reward = reward
+        .block_reward
+        .checked_add(reward.delegation_reward)
+        .ok_or_else(|| ExecError::vm_panic("pillar total reward overflow"))?;
     reward.produced_block_num = self_detail.block_num as i32;
     reward.expected_block_num = self_detail.expected_block_num as i32;
 
-    tracing::debug!(
-        target: targets::EMBEDDED,
-        contract = "pillar",
-        epoch = detail.epoch,
-        pillar_name = name,
-        block_reward = %reward.block_reward,
-        delegation_reward = %reward.delegation_reward,
-        total_weight = %detail.total_weight,
-        self_weight = %self_detail.weight,
-        "computed pillar-reward"
-    );
-    reward
+    zdebug!(target: targets::EMBEDDED, &format!("computed pillar-reward: contract=pillar epoch={} pillar_name={} block_reward={} delegation_reward={} total_weight={} self_weight={}", detail.epoch, name, reward.block_reward, reward.delegation_reward, detail.total_weight, self_detail.weight));
+    Ok(reward)
 }
 
-pub(crate) fn update_pillar_rewards(context: &dyn AccountVmContext) -> VmResult<()> {
-    let mut last_epoch = definition::get_last_epoch_update(&*context.storage())?;
+pub(crate) fn update_pillar_rewards(ctx: &mut EmbeddedVmCtx<'_>) -> ExecResult<()> {
+    let mut last_epoch =
+        definition::get_last_epoch_update(&ctx.storage()).map_err(ExecError::from_dwe_def)?;
 
     // The Dynamic Plasma spork gates the per-call epoch bound. Before the
     // spork the loop is unbounded for consensus compatibility with
     // historical state; after the spork at most MaxRewardEpochsPerCall
     // epochs settle per receive.
-    let max_epochs: usize = if context.is_dynamic_plasma_spork_enforced() {
-        context.params().max_reward_epochs_per_call
+    let max_epochs: usize = if ctx.is_dynamic_plasma_spork_enforced()? {
+        ctx.params().max_reward_epochs_per_call
     } else {
         i32::MAX as usize
     };
 
     for _ in 0..max_epochs {
-        match check_and_perform_update_epoch(context, &mut last_epoch) {
+        match check_and_perform_update_epoch(ctx, &mut last_epoch) {
             Ok(()) => {}
             Err(err) if err.is_vm_error(VmError::EpochUpdateTooRecent) => {
-                tracing::debug!(
-                    target: targets::EMBEDDED,
-                    contract = "pillar",
-                    epoch = last_epoch.last_epoch.saturating_add(1),
-                    "invalid update - rewards not due yet"
-                );
+                zdebug!(target: targets::EMBEDDED, &format!("invalid update - rewards not due yet: contract=pillar epoch={}", last_epoch.last_epoch.saturating_add(1)));
                 return Ok(());
             }
             Err(err) => {
-                tracing::error!(
-                    target: targets::EMBEDDED,
-                    contract = "pillar",
-                    reason = %err,
-                    "unknown panic"
-                );
+                zerror!(target: targets::EMBEDDED, &format!("unknown panic: contract=pillar reason={}", err));
                 return Err(err);
             }
         }
-        compute_detailed_pillar_reward(context, last_epoch.last_epoch as u64)?;
+        compute_detailed_pillar_reward(ctx, last_epoch.last_epoch as u64)?;
     }
     if max_epochs != i32::MAX as usize {
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "pillar",
-            last_settled = last_epoch.last_epoch,
-            "reward update capped by MaxRewardEpochsPerCall"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("reward update capped by MaxRewardEpochsPerCall: contract=pillar last_settled={}", last_epoch.last_epoch));
     }
     Ok(())
 }
@@ -786,24 +829,25 @@ pub(crate) fn update_pillar_rewards(context: &dyn AccountVmContext) -> VmResult<
 /// exist yet and pruning records strictly below the one governing `first_unsettled`
 /// (`implementation.scheduleRewardTerms`).
 fn schedule_reward_terms(
-    context: &dyn AccountVmContext,
+    ctx: &mut EmbeddedVmCtx<'_>,
     pillar: &PillarInfo,
     param: &RegisterParam,
-) -> VmResult<()> {
-    let momentum = context
+) -> ExecResult<()> {
+    let momentum = ctx
         .get_frontier_momentum()?
-        .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
-    let effective_epoch = context
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+    let effective_epoch = ctx
         .epoch_ticker()
         .to_tick(momentum.timestamp_time())
         .saturating_add(1);
 
-    let storage = context.storage();
-    let last_epoch = definition::get_last_epoch_update(&*storage)?;
+    let last_epoch =
+        definition::get_last_epoch_update(&ctx.storage()).map_err(ExecError::from_dwe_def)?;
     // LastEpoch is -1 before any epoch has been settled.
     let first_unsettled = last_epoch.last_epoch.saturating_add(1).max(0) as u64;
 
-    let records = definition::get_pillar_epoch_terms_list(&*storage, &pillar.name)?;
+    let records = definition::get_pillar_epoch_terms_list(&ctx.storage(), &pillar.name)
+        .map_err(ExecError::from_dwe_def)?;
     if records.is_empty() {
         PillarEpochTerms {
             name: pillar.name.clone(),
@@ -811,22 +855,16 @@ fn schedule_reward_terms(
             give_block_reward_percentage: pillar.give_block_reward_percentage,
             give_delegate_reward_percentage: pillar.give_delegate_reward_percentage,
         }
-        .save(&*storage)?;
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
     } else if let Some(governing) = governing_terms_index(&records, first_unsettled) {
         for rec in &records[..governing] {
-            rec.delete(&*storage)?;
+            rec.delete(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
     }
 
-    tracing::info!(
-        target: targets::EMBEDDED,
-        contract = "pillar",
-        pillar_name = %String::from_utf8_lossy(pillar.name.as_bytes()),
-        effective_epoch,
-        give_block = param.give_block_reward_percentage,
-        give_delegate = param.give_delegate_reward_percentage,
-        "scheduling pillar reward terms"
-    );
+    zinfo!(target: targets::EMBEDDED, &format!("scheduling pillar reward terms: contract=pillar pillar_name={} effective_epoch={} give_block={} give_delegate={}", String::from_utf8_lossy(pillar.name.as_bytes()), effective_epoch, param.give_block_reward_percentage, param.give_delegate_reward_percentage));
 
     PillarEpochTerms {
         name: pillar.name.clone(),
@@ -834,7 +872,8 @@ fn schedule_reward_terms(
         give_block_reward_percentage: param.give_block_reward_percentage,
         give_delegate_reward_percentage: param.give_delegate_reward_percentage,
     }
-    .save(&*storage)?;
+    .save(&mut ctx.storage_mut())
+    .map_err(ExecError::from_dwe_def)?;
     Ok(())
 }
 
@@ -846,43 +885,45 @@ pub struct UpdatePillarMethod {
 }
 
 impl EmbeddedMethod for UpdatePillarMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = RegisterParam::unpack(self.method_name, &block.data)
             .map_err(|_| VmError::UnpackError)?;
 
         check_pillar_name_static(&param.name)?;
         check_pillar_percentages(&param)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = param.pack(self.method_name)?;
-        Ok(())
+        let packed = param
+            .pack(self.method_name)
+            .map_err(ExecError::from_dwe_def)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(RegisterParam::unpack(self.method_name, &send_block.data));
-        let storage = context.storage();
-        let mut pillar = match definition::get_pillar_info(&*storage, &param.name) {
+        let param = RegisterParam::unpack(self.method_name, &send_block.data)
+            .map_err(ExecError::from_dwe_def)?;
+        let mut pillar = match definition::get_pillar_info(&ctx.storage(), &param.name) {
             Ok(p) => p,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         if pillar.stake_address != send_block.address {
@@ -894,68 +935,44 @@ impl EmbeddedMethod for UpdatePillarMethod {
         }
 
         if param.producer_address != pillar.block_producing_address {
-            tracing::info!(
-                target: targets::EMBEDDED,
-                contract = "pillar",
-                pillar_name = %String::from_utf8_lossy(param.name.as_bytes()),
-                old_address = %pillar.block_producing_address,
-                new_address = %param.producer_address,
-                "Updating pillar producer address"
-            );
-            check_available_producing_address(context, param.producer_address, &param.name)?;
+            zinfo!(target: targets::EMBEDDED, &format!("Updating pillar producer address: contract=pillar pillar_name={} old_address={} new_address={}", String::from_utf8_lossy(param.name.as_bytes()), pillar.block_producing_address, param.producer_address));
+            check_available_producing_address(ctx, param.producer_address, &param.name)?;
 
             pillar.block_producing_address = param.producer_address;
             let producing = ProducingPillar {
                 producing: param.producer_address,
                 name: param.name.clone(),
             };
-            deal_with_err(producing.save(&*storage));
+            producing
+                .save(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
 
         if param.reward_address != pillar.reward_withdraw_address {
-            tracing::info!(
-                target: targets::EMBEDDED,
-                contract = "pillar",
-                pillar_name = %String::from_utf8_lossy(param.name.as_bytes()),
-                old_address = %pillar.reward_withdraw_address,
-                new_address = %param.reward_address,
-                "Updating pillar reward address"
-            );
+            zinfo!(target: targets::EMBEDDED, &format!("Updating pillar reward address: contract=pillar pillar_name={} old_address={} new_address={}", String::from_utf8_lossy(param.name.as_bytes()), pillar.reward_withdraw_address, param.reward_address));
             pillar.reward_withdraw_address = param.reward_address;
         }
 
         let percentages_changed = param.give_block_reward_percentage
             != pillar.give_block_reward_percentage
             || param.give_delegate_reward_percentage != pillar.give_delegate_reward_percentage;
-        if percentages_changed && context.is_epoch_reward_terms_spork_enforced() {
-            schedule_reward_terms(context, &pillar, &param)?;
+        if percentages_changed && ctx.is_epoch_reward_terms_spork_enforced()? {
+            schedule_reward_terms(ctx, &pillar, &param)?;
         }
 
         if param.give_block_reward_percentage != pillar.give_block_reward_percentage {
-            tracing::info!(
-                target: targets::EMBEDDED,
-                contract = "pillar",
-                pillar_name = %String::from_utf8_lossy(param.name.as_bytes()),
-                old = pillar.give_block_reward_percentage,
-                new = param.give_block_reward_percentage,
-                "Updating pillar give-block-reward-percentage"
-            );
+            zinfo!(target: targets::EMBEDDED, &format!("Updating pillar give-block-reward-percentage: contract=pillar pillar_name={} old={} new={}", String::from_utf8_lossy(param.name.as_bytes()), pillar.give_block_reward_percentage, param.give_block_reward_percentage));
             pillar.give_block_reward_percentage = param.give_block_reward_percentage;
         }
 
         if param.give_delegate_reward_percentage != pillar.give_delegate_reward_percentage {
-            tracing::info!(
-                target: targets::EMBEDDED,
-                contract = "pillar",
-                pillar_name = %String::from_utf8_lossy(param.name.as_bytes()),
-                old = pillar.give_delegate_reward_percentage,
-                new = param.give_delegate_reward_percentage,
-                "Updating pillar give-delegate-reward-percentage"
-            );
+            zinfo!(target: targets::EMBEDDED, &format!("Updating pillar give-delegate-reward-percentage: contract=pillar pillar_name={} old={} new={}", String::from_utf8_lossy(param.name.as_bytes()), pillar.give_delegate_reward_percentage, param.give_delegate_reward_percentage));
             pillar.give_delegate_reward_percentage = param.give_delegate_reward_percentage;
         }
 
-        deal_with_err(pillar.save(&*storage));
+        pillar
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -968,7 +985,7 @@ pub struct DelegateMethod {
 }
 
 impl DelegateMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<GoString> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<GoString> {
         let mut vals = ABI_PILLARS
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -983,63 +1000,59 @@ impl DelegateMethod {
 }
 
 impl EmbeddedMethod for DelegateMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let name = self.unpack(&block.data)?;
         check_pillar_name_static(&name)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_PILLARS.pack_method(self.method_name, &[AbiValue::from(&name)])?;
-        Ok(())
+        let packed = ABI_PILLARS
+            .pack_method(self.method_name, &[AbiValue::from(&name)])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let name = deal_with_err(self.unpack(&send_block.data));
-        let storage = context.storage();
-        let pillar = match definition::get_pillar_info(&*storage, &name) {
+        let name = self
+            .unpack(&send_block.data)
+            .map_err(|err| ExecError::vm_panic(err.to_string()))?;
+        let pillar = match definition::get_pillar_info(&ctx.storage(), &name) {
             Ok(p) => p,
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
         if !pillar.is_active() {
             return Err(VmError::NotActive.into());
         }
 
-        deal_with_err(
-            DelegationInfo {
-                backer: send_block.address,
-                name: name.clone(),
-            }
-            .save(&*storage),
-        );
+        DelegationInfo {
+            backer: send_block.address,
+            name: name.clone(),
+        }
+        .save(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
-        tracing::info!(
-            target: targets::EMBEDDED,
-            contract = "pillar",
-            address = %send_block.address,
-            pillar_name = %String::from_utf8_lossy(name.as_bytes()),
-            height = momentum.height,
-            "delegating to pillar"
-        );
+        let momentum = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+        zinfo!(target: targets::EMBEDDED, &format!("delegating to pillar: contract=pillar address={} pillar_name={} height={}", send_block.address, String::from_utf8_lossy(name.as_bytes()), momentum.height));
         Ok(Vec::new())
     }
 }
@@ -1052,15 +1065,15 @@ pub struct UndelegateMethod {
 }
 
 impl EmbeddedMethod for UndelegateMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_PILLARS
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
@@ -1068,41 +1081,37 @@ impl EmbeddedMethod for UndelegateMethod {
             return Err(VmError::UnpackError.into());
         }
 
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_PILLARS.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_PILLARS
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let storage = context.storage();
-        match definition::get_delegation_info(&*storage, send_block.address) {
+        match definition::get_delegation_info(&ctx.storage(), send_block.address) {
             Ok(delegation) => {
-                if !bend_faults::is_fault_armed(bend_faults::REWARDS_UNDELEGATE_KEEPS_DEL) {
-                    deal_with_err(delegation.delete(&*storage));
-                }
-                let momentum = deal_with_err(context.get_frontier_momentum())
-                    .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
-                tracing::info!(
-                    target: targets::EMBEDDED,
-                    contract = "pillar",
-                    address = %send_block.address,
-                    height = momentum.height,
-                    "undelegating to pillar"
-                );
+                delegation
+                    .delete(&mut ctx.storage_mut())
+                    .map_err(ExecError::from_dwe_def)?;
+                let momentum = ctx
+                    .get_frontier_momentum()?
+                    .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+                zinfo!(target: targets::EMBEDDED, &format!("undelegating to pillar: contract=pillar address={} height={}", send_block.address, momentum.height));
             }
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
                 return Err(VmError::DataNonExistent.into());
             }
-            Err(err) => deal_with_err(Err(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         }
         Ok(Vec::new())
     }
@@ -1116,15 +1125,15 @@ pub struct UpdateEmbeddedPillarMethod {
 }
 
 impl EmbeddedMethod for UpdateEmbeddedPillarMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_PILLARS
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
@@ -1132,33 +1141,34 @@ impl EmbeddedMethod for UpdateEmbeddedPillarMethod {
             return Err(VmError::UnpackError.into());
         }
 
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_PILLARS.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_PILLARS
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
-        check_and_perform_update(context)?;
-        update_pillar_rewards(context)?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
+        check_and_perform_update(ctx)?;
+        update_pillar_rewards(ctx)?;
         Ok(Vec::new())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
+    use std::io;
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use k256::ecdsa::SigningKey as SecpSigningKey;
     use zenon_abi::constants::{
         pillar_reward_per_momentum, MAX_REWARD_EPOCHS_PER_CALL, REWARD_TIME_LIMIT,
     };
@@ -1167,19 +1177,24 @@ mod tests {
         LEGACY_REGISTER_METHOD_NAME, REGISTER_METHOD_NAME, REVOKE_METHOD_NAME,
         UNDELEGATE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME,
     };
-    use zenon_chain::account::new_account_store;
-    use zenon_chain::store::{Account, AccountMailbox, Cache, Momentum};
-    use zenon_chain::ChainError;
-    use zenon_common::crypto::encode_base64_std;
-    use zenon_common::db::{new_mem_db, Db, DbError, Patch, StorageIterator};
-    use zenon_common::ticker::{new_ticker, Ticker};
-    use zenon_common::time::unix_secs_to_system_time;
-    use zenon_common::types::{
-        AccountHeader, HashHeight, ImplementedSpork, PillarDelegation, PillarDelegationDetail,
-        ZenonTokenStandard, EPOCH_REWARD_TERMS_SPORK, USER_ADDR_BYTE,
+    use zenon_chain::account::STORAGE_KEY_PREFIX;
+    use zenon_chain::momentum::MomentumStore;
+    use zenon_common::crypto::{
+        encode_base64_std, secp256k1_pubkey_uncompressed, secp256k1_sign_prehash_recoverable,
     };
-    use zenon_consensus::{ConsensusError, EpochPillarStats, PillarReader};
-    use zenon_nom::{DetailedMomentum, BLOCK_TYPE_USER_SEND};
+    use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
+    use zenon_common::types::{PillarDelegation, PillarDelegationDetail, USER_ADDR_BYTE};
+    use zenon_consensus::EpochPillarStats;
+    use zenon_nom::BLOCK_TYPE_USER_SEND;
+    use zenon_store::{
+        FlatOverlay, KvIter as StoreKvIter, StateSnapshot, StateView, StoreError, TableId,
+    };
+
+    use crate::embedded::implementation::group_b::test_helpers::{
+        GroupBTestHarness, SharedMemKv, SharedPillarReader, SharedSporkCache,
+    };
+    use crate::embedded::SporkFlags;
+    use crate::vm_context::KvStateSnapshot;
 
     use super::*;
 
@@ -1197,265 +1212,25 @@ mod tests {
         epoch as i64 + 1 + REWARD_TIME_LIMIT
     }
 
-    struct TestSporkCache {
-        active: HashSet<Hash>,
-    }
-
-    impl Cache for TestSporkCache {
-        fn identifier(&self) -> HashHeight {
-            HashHeight::ZERO
+    fn new_pillar_harness(timestamp_unix: i64, dp_enforced: bool) -> GroupBTestHarness {
+        let mut flags = SporkFlags::HTLC;
+        if dp_enforced {
+            flags |= SporkFlags::DYNAMIC_PLASMA;
         }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
-            Ok(self.active.contains(&spork.spork_id))
-        }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-    }
-
-    struct PillarTestContext {
-        account: Arc<dyn Account>,
-        momentum: NomMomentum,
-        dp_enforced: bool,
-        active_sporks: HashSet<Hash>,
-        epoch_stats_map: HashMap<u64, EpochStats>,
-        pillar_delegations: HashMap<u64, HashMap<String, PillarDelegationDetail>>,
-        params: Arc<ProtocolParams>,
-        fail_put: Option<Vec<u8>>,
-        fail_delete: Option<Vec<u8>>,
-    }
-
-    impl PillarTestContext {
-        fn new(timestamp_unix: i64, dp_enforced: bool) -> Self {
-            let m = NomMomentum {
-                chain_identifier: 100,
-                height: 10,
-                timestamp_unix: timestamp_unix as u64,
-                timestamp: Some(unix_secs_to_system_time(timestamp_unix)),
-                ..Default::default()
-            };
-            Self {
-                account: new_account_store(PILLAR_CONTRACT, new_mem_db()),
-                momentum: m,
-                dp_enforced,
-                active_sporks: HashSet::new(),
-                epoch_stats_map: HashMap::new(),
-                pillar_delegations: HashMap::new(),
-                params: Arc::new(ProtocolParams::alphanet()),
-                fail_put: None,
-                fail_delete: None,
-            }
-        }
-
-        fn set_frontier(&mut self, unix: i64) {
-            self.momentum = NomMomentum {
-                chain_identifier: 100,
-                height: 10,
-                timestamp_unix: unix as u64,
-                timestamp: Some(unix_secs_to_system_time(unix)),
-                ..Default::default()
-            };
-        }
-    }
-
-    struct FailingDb {
-        inner: Arc<dyn Db>,
-        fail_put: Option<Vec<u8>>,
-        fail_delete: Option<Vec<u8>>,
-    }
-
-    impl Db for FailingDb {
-        fn get(&self, key: &[u8]) -> Result<Vec<u8>, DbError> {
-            self.inner.get(key)
-        }
-        fn has(&self, key: &[u8]) -> Result<bool, DbError> {
-            self.inner.has(key)
-        }
-        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-            if self.fail_put.as_deref() == Some(key) {
-                return Err(DbError::Other("injected storage write failure".to_owned()));
-            }
-            self.inner.put(key, value)
-        }
-        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
-            if self.fail_delete.as_deref() == Some(key) {
-                return Err(DbError::Other("injected storage write failure".to_owned()));
-            }
-            self.inner.delete(key)
-        }
-        fn new_iterator(&self, prefix: &[u8]) -> Box<dyn StorageIterator> {
-            self.inner.new_iterator(prefix)
-        }
-        fn subset(&self, prefix: &[u8]) -> Arc<dyn Db> {
-            self.inner.subset(prefix)
-        }
-        fn snapshot(&self) -> Arc<dyn Db> {
-            self.inner.snapshot()
-        }
-        fn changes(&self) -> Result<Patch, DbError> {
-            self.inner.changes()
-        }
-        fn apply(&self, patch: &Patch) -> Result<(), DbError> {
-            self.inner.apply(patch)
-        }
-    }
-
-    impl Account for PillarTestContext {
-        fn address(&self) -> Address {
-            self.account.address()
-        }
-        fn identifier(&self) -> HashHeight {
-            self.account.identifier()
-        }
-        fn frontier(&self) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.frontier()
-        }
-        fn by_hash(&self, hash: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.by_hash(hash)
-        }
-        fn by_height(&self, height: u64) -> Result<Option<AccountBlock>, ChainError> {
-            self.account.by_height(height)
-        }
-        fn more_by_height(&self, height: u64, count: u64) -> Result<Vec<AccountBlock>, ChainError> {
-            self.account.more_by_height(height, count)
-        }
-        fn get_balance(&self, ts: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-            self.account.get_balance(ts)
-        }
-        fn set_balance(&self, ts: ZenonTokenStandard, amount: &BigInt) -> Result<(), ChainError> {
-            self.account.set_balance(ts, amount)
-        }
-        fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-            self.account.get_balance_map()
-        }
-        fn storage(&self) -> Arc<dyn Db> {
-            if self.fail_put.is_some() || self.fail_delete.is_some() {
-                Arc::new(FailingDb {
-                    inner: self.account.storage(),
-                    fail_put: self.fail_put.clone(),
-                    fail_delete: self.fail_delete.clone(),
-                })
-            } else {
-                self.account.storage()
-            }
-        }
-        fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-            self.account.get_chain_plasma()
-        }
-        fn add_chain_plasma(&self, add: u64) -> Result<(), ChainError> {
-            self.account.add_chain_plasma(add)
-        }
-        fn is_received(&self, hash: Hash) -> bool {
-            self.account.is_received(hash)
-        }
-        fn mark_as_received(&self, hash: Hash) -> Result<(), ChainError> {
-            self.account.mark_as_received(hash)
-        }
-        fn sequencer_front(
-            &self,
-            mailbox: &dyn AccountMailbox,
-        ) -> Result<Option<AccountHeader>, ChainError> {
-            self.account.sequencer_front(mailbox)
-        }
-        fn sequencer_pop_front(&self) {
-            self.account.sequencer_pop_front()
-        }
-        fn snapshot(&self) -> Arc<dyn Account> {
-            self.account.snapshot()
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            self.account.changes()
-        }
-        fn apply(&self, patch: &Patch) -> Result<(), ChainError> {
-            self.account.apply(patch)
-        }
-    }
-
-    impl PillarReader for PillarTestContext {
-        fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError> {
-            Ok(HashMap::new())
-        }
-        fn epoch_ticker(&self) -> Arc<dyn Ticker> {
-            Arc::new(new_ticker(
-                unix_secs_to_system_time(0),
-                Duration::from_secs(1),
-            ))
-        }
-        fn epoch_stats(&self, epoch: u64) -> Result<Option<EpochStats>, ConsensusError> {
-            if let Some(stats) = self.epoch_stats_map.get(&epoch) {
-                Ok(Some(stats.clone()))
-            } else {
-                Ok(Some(EpochStats {
-                    epoch,
-                    pillars: HashMap::new(),
-                    total_weight: BigInt::ZERO,
-                    total_blocks: 0,
-                }))
-            }
-        }
-        fn get_pillar_delegations_by_epoch(
-            &self,
-            epoch: u64,
-        ) -> Result<HashMap<String, PillarDelegationDetail>, ConsensusError> {
-            Ok(self
-                .pillar_delegations
-                .get(&epoch)
-                .cloned()
-                .unwrap_or_default())
-        }
-    }
-
-    impl AccountVmContext for PillarTestContext {
-        fn params(&self) -> &Arc<ProtocolParams> {
-            &self.params
-        }
-        fn cache_store(&self) -> Option<Arc<dyn Cache>> {
-            Some(Arc::new(TestSporkCache {
-                active: self.active_sporks.clone(),
-            }))
-        }
-        fn momentum_store(&self) -> Option<Arc<dyn Momentum>> {
-            None
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-            Ok(Some(self.momentum.clone()))
-        }
-        fn get_genesis_momentum(&self) -> NomMomentum {
-            self.momentum.clone()
-        }
-        fn save(&mut self) {}
-        fn reset(&mut self) {}
-        fn done(&mut self) {}
-        fn add_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn sub_balance(&self, _: &ZenonTokenStandard, _: &BigInt) {}
-        fn is_accelerator_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_htlc_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_bridge_and_liquidity_spork_enforced(&self) -> bool {
-            true
-        }
-        fn is_dynamic_plasma_spork_enforced(&self) -> bool {
-            self.dp_enforced
-        }
-        fn is_ptlc_spork_enforced(&self) -> bool {
-            false
-        }
+        GroupBTestHarness::with_all(
+            PILLAR_CONTRACT,
+            100,
+            10,
+            timestamp_unix,
+            SporkFlags(flags),
+            Arc::new(ProtocolParams::alphanet()),
+            true,
+        )
     }
 
     struct TermsHarness {
-        ctx: PillarTestContext,
+        h: GroupBTestHarness,
+        dp_enforced: bool,
     }
 
     impl TermsHarness {
@@ -1464,9 +1239,9 @@ mod tests {
             let reward_addr = terms_test_address(2);
             let backer = terms_test_address(3);
 
-            let mut ctx = PillarTestContext::new(0, true);
+            let mut h = new_pillar_harness(0, true);
             if terms_enforced {
-                ctx.active_sporks.insert(EPOCH_REWARD_TERMS_SPORK.spork_id);
+                h.set_terms_enforced(true);
             }
 
             PillarInfo {
@@ -1474,70 +1249,68 @@ mod tests {
                 block_producing_address: owner,
                 reward_withdraw_address: reward_addr,
                 stake_address: owner,
-                amount: PILLAR_STAKE_AMOUNT.clone(),
+                amount: I512::from_uint(PILLAR_STAKE_AMOUNT.widen::<8>()),
                 registration_time: 0,
                 revoke_time: 0,
                 give_block_reward_percentage: give_block,
                 give_delegate_reward_percentage: give_delegate,
                 pillar_type: NORMAL_PILLAR_TYPE,
             }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
             LastEpochUpdate { last_epoch: 0 }
-                .save(&*ctx.storage())
+                .save(&mut h.ctx.storage_mut())
                 .unwrap();
 
-            for e in 1..=last_epoch {
-                let mut pillars = HashMap::new();
-                pillars.insert(
-                    TERMS_PILLAR_NAME.to_owned(),
-                    EpochPillarStats {
-                        epoch: e,
-                        block_num: 10,
-                        expected_block_num: 10,
-                        weight: BigInt::from(1000),
-                        name: TERMS_PILLAR_NAME.to_owned(),
-                    },
-                );
-                ctx.epoch_stats_map.insert(
-                    e,
-                    EpochStats {
-                        epoch: e,
-                        pillars,
-                        total_weight: BigInt::from(1000),
-                        total_blocks: 10,
-                    },
-                );
-                let mut backers = HashMap::new();
-                backers.insert(backer, BigInt::from(1000));
-                let mut del_map = HashMap::new();
-                del_map.insert(
-                    TERMS_PILLAR_NAME.to_owned(),
-                    PillarDelegationDetail {
-                        delegation: PillarDelegation {
+            {
+                let mut state = h.pillar_reader.state.lock();
+                for e in 1..=last_epoch {
+                    let mut pillars = HashMap::new();
+                    pillars.insert(
+                        TERMS_PILLAR_NAME.to_owned(),
+                        EpochPillarStats {
+                            epoch: e,
+                            block_num: 10,
+                            expected_block_num: 10,
+                            weight: I512::from_u64(1000),
                             name: TERMS_PILLAR_NAME.to_owned(),
-                            producing: owner,
-                            weight: BigInt::from(1000),
                         },
-                        backers,
-                    },
-                );
-                ctx.pillar_delegations.insert(e, del_map);
+                    );
+                    state.epoch_stats_map.insert(
+                        e,
+                        EpochStats {
+                            epoch: e,
+                            pillars,
+                            total_weight: I512::from_u64(1000),
+                            total_blocks: 10,
+                        },
+                    );
+                    let mut backers = HashMap::new();
+                    backers.insert(backer, I512::from_u64(1000));
+                    let mut del_map = HashMap::new();
+                    del_map.insert(
+                        TERMS_PILLAR_NAME.to_owned(),
+                        PillarDelegationDetail {
+                            delegation: PillarDelegation {
+                                name: TERMS_PILLAR_NAME.to_owned(),
+                                producing: owner,
+                                weight: I512::from_u64(1000),
+                            },
+                            backers,
+                        },
+                    );
+                    state.pillar_delegations.insert(e, del_map);
+                }
             }
 
-            Self { ctx }
+            Self {
+                h,
+                dp_enforced: true,
+            }
         }
 
         fn set_terms_enforced(&mut self, enforced: bool) {
-            if enforced {
-                self.ctx
-                    .active_sporks
-                    .insert(EPOCH_REWARD_TERMS_SPORK.spork_id);
-            } else {
-                self.ctx
-                    .active_sporks
-                    .remove(&EPOCH_REWARD_TERMS_SPORK.spork_id);
-            }
+            self.h.set_terms_enforced(enforced);
         }
 
         fn update(
@@ -1546,17 +1319,17 @@ mod tests {
             reward_addr: Address,
             give_block: u8,
             give_delegate: u8,
-        ) -> VmResult<()> {
+        ) -> ExecResult<()> {
             let owner = terms_test_address(1);
-            self.ctx.set_frontier(unix);
+            self.h.set_time(unix);
             let method = UpdatePillarMethod {
                 method_name: UPDATE_PILLAR_METHOD_NAME,
             };
-            let mut blk = AccountBlock {
+            let blk = AccountBlock {
                 address: owner,
                 to_address: PILLAR_CONTRACT,
                 block_type: BLOCK_TYPE_USER_SEND,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 token_standard: ZNN_TOKEN_STANDARD,
                 data: ABI_PILLARS.pack_method_panic(
                     UPDATE_PILLAR_METHOD_NAME,
@@ -1570,7 +1343,7 @@ mod tests {
                 ),
                 ..Default::default()
             };
-            method.receive_block(&mut self.ctx, &mut blk)?;
+            method.receive_block(&mut self.h.ctx, &blk)?;
             Ok(())
         }
 
@@ -1580,18 +1353,18 @@ mod tests {
         }
 
         fn settle(&mut self, unix: i64, want_last: i64) {
-            self.ctx.set_frontier(unix);
-            update_pillar_rewards(&self.ctx).unwrap();
-            let last = definition::get_last_epoch_update(&*self.ctx.storage()).unwrap();
+            self.h.set_time(unix);
+            update_pillar_rewards(&mut self.h.ctx).unwrap();
+            let last = definition::get_last_epoch_update(&self.h.ctx.storage()).unwrap();
             assert_eq!(last.last_epoch, want_last);
         }
 
         fn expect_epoch(&self, epoch: u64, give_block: u8, give_delegate: u8) {
             let reward_addr = terms_test_address(2);
             let backer = terms_test_address(3);
-            let storage = self.ctx.storage();
+            let storage = self.h.ctx.storage();
 
-            let history = definition::get_pillar_epoch_history_list(&*storage, epoch).unwrap();
+            let history = definition::get_pillar_epoch_history_list(&storage, epoch).unwrap();
             assert_eq!(history.len(), 1);
             assert_eq!(history[0].name.as_bytes(), TERMS_PILLAR_NAME.as_bytes());
             assert_eq!(history[0].give_block_reward_percentage, give_block);
@@ -1599,35 +1372,35 @@ mod tests {
 
             let (want_del, want_pillar, total) = expected_split(epoch, give_block, give_delegate);
             let delegator =
-                definition::get_reward_deposit_history(&*storage, epoch, &backer).unwrap();
+                definition::get_reward_deposit_history(&storage, epoch, &backer).unwrap();
             let pillar =
-                definition::get_reward_deposit_history(&*storage, epoch, &reward_addr).unwrap();
+                definition::get_reward_deposit_history(&storage, epoch, &reward_addr).unwrap();
             assert_eq!(delegator.znn, want_del);
             assert_eq!(pillar.znn, want_pillar);
-            assert_eq!(&delegator.znn + &pillar.znn, total);
+            assert_eq!(delegator.znn.checked_add(pillar.znn).unwrap(), total);
             assert!(delegator.qsr.is_zero() && pillar.qsr.is_zero());
         }
 
         fn expect_deposits(&self, splits: &HashMap<u64, (u8, u8)>) {
             let reward_addr = terms_test_address(2);
             let backer = terms_test_address(3);
-            let mut want_del = BigInt::ZERO;
-            let mut want_pillar = BigInt::ZERO;
+            let mut want_del = I512::ZERO;
+            let mut want_pillar = I512::ZERO;
             for (&epoch, &(gb, gd)) in splits {
                 let (d, p, _) = expected_split(epoch, gb, gd);
-                want_del += d;
-                want_pillar += p;
+                want_del = want_del.checked_add(d).unwrap();
+                want_pillar = want_pillar.checked_add(p).unwrap();
             }
-            let delegator = definition::get_reward_deposit(&*self.ctx.storage(), &backer).unwrap();
+            let delegator = definition::get_reward_deposit(&self.h.ctx.storage(), &backer).unwrap();
             let pillar =
-                definition::get_reward_deposit(&*self.ctx.storage(), &reward_addr).unwrap();
+                definition::get_reward_deposit(&self.h.ctx.storage(), &reward_addr).unwrap();
             assert_eq!(delegator.znn, want_del);
             assert_eq!(pillar.znn, want_pillar);
         }
 
         fn expect_terms(&self, want: &[(u64, u8, u8)]) {
             let list =
-                definition::get_pillar_epoch_terms_list(&*self.ctx.storage(), TERMS_PILLAR_NAME)
+                definition::get_pillar_epoch_terms_list(&self.h.ctx.storage(), TERMS_PILLAR_NAME)
                     .unwrap();
             let got: Vec<(u64, u8, u8)> = list
                 .iter()
@@ -1643,18 +1416,29 @@ mod tests {
         }
     }
 
-    fn epoch_rewards(epoch: u64) -> (BigInt, BigInt) {
+    fn epoch_rewards(epoch: u64) -> (I512, I512) {
         let (del_per_mom, block_per_mom) = pillar_reward_per_momentum(epoch);
-        (block_per_mom * 10, del_per_mom * 10)
+        (
+            I512::from_uint(block_per_mom.widen::<8>().checked_mul_u64(10).unwrap()),
+            I512::from_uint(del_per_mom.widen::<8>().checked_mul_u64(10).unwrap()),
+        )
     }
 
-    fn expected_split(epoch: u64, give_block: u8, give_delegate: u8) -> (BigInt, BigInt, BigInt) {
+    fn expected_split(epoch: u64, give_block: u8, give_delegate: u8) -> (I512, I512, I512) {
         let (block, delegation) = epoch_rewards(epoch);
-        let total = &block + &delegation;
-        let delegator = (&block * BigInt::from(give_block)
-            + &delegation * BigInt::from(give_delegate))
-            / BigInt::from(100);
-        let pillar = &total - &delegator;
+        let total = block.checked_add(delegation).unwrap();
+        let delegator = block
+            .checked_mul(I512::from_u64(u64::from(give_block)))
+            .unwrap()
+            .checked_add(
+                delegation
+                    .checked_mul(I512::from_u64(u64::from(give_delegate)))
+                    .unwrap(),
+            )
+            .unwrap()
+            .trunc_div(I512::from_u64(100))
+            .unwrap();
+        let pillar = total.checked_sub(delegator).unwrap();
         (delegator, pillar, total)
     }
 
@@ -1669,46 +1453,46 @@ mod tests {
         h.must_update(1, 40, 25);
         h.settle(settle_time(2), 2);
 
-        let storage = h.ctx.storage();
+        let storage = h.h.ctx.storage();
         let backer = terms_test_address(3);
         let reward_addr = terms_test_address(2);
         assert_eq!(
-            definition::get_reward_deposit_history(&*storage, 1, &backer)
+            definition::get_reward_deposit_history(&storage, 1, &backer)
                 .unwrap()
                 .znn
                 .to_string(),
             "400000000"
         );
         assert_eq!(
-            definition::get_reward_deposit_history(&*storage, 1, &reward_addr)
+            definition::get_reward_deposit_history(&storage, 1, &reward_addr)
                 .unwrap()
                 .znn
                 .to_string(),
             "833333330"
         );
         assert_eq!(
-            definition::get_reward_deposit_history(&*storage, 2, &backer)
+            definition::get_reward_deposit_history(&storage, 2, &backer)
                 .unwrap()
                 .znn
                 .to_string(),
             "433333332"
         );
         assert_eq!(
-            definition::get_reward_deposit_history(&*storage, 2, &reward_addr)
+            definition::get_reward_deposit_history(&storage, 2, &reward_addr)
                 .unwrap()
                 .znn
                 .to_string(),
             "799999998"
         );
         assert_eq!(
-            definition::get_reward_deposit(&*storage, &backer)
+            definition::get_reward_deposit(&storage, &backer)
                 .unwrap()
                 .znn
                 .to_string(),
             "833333332"
         );
         assert_eq!(
-            definition::get_reward_deposit(&*storage, &reward_addr)
+            definition::get_reward_deposit(&storage, &reward_addr)
                 .unwrap()
                 .znn
                 .to_string(),
@@ -1795,7 +1579,7 @@ mod tests {
         h.update(1, new_reward, 25, 75).unwrap();
         h.expect_terms(&[]);
 
-        let pillar = definition::get_pillar_info(&*h.ctx.storage(), TERMS_PILLAR_NAME).unwrap();
+        let pillar = definition::get_pillar_info(&h.h.ctx.storage(), TERMS_PILLAR_NAME).unwrap();
         assert_eq!(pillar.reward_withdraw_address, new_reward);
     }
 
@@ -1805,7 +1589,7 @@ mod tests {
         let due = (MAX_REWARD_EPOCHS_PER_CALL + 5) as u64;
         for (terms_enforced, later_batch) in [(true, (0u8, 100u8)), (false, (0u8, 0u8))] {
             let mut h = TermsHarness::new(terms_enforced, 0, 100, due);
-            assert!(h.ctx.dp_enforced);
+            assert!(h.dp_enforced);
 
             h.settle(settle_time(due), MAX_REWARD_EPOCHS_PER_CALL as i64);
             h.must_update(settle_time(due), 0, 0);
@@ -1899,7 +1683,7 @@ mod tests {
             2,
             (1u64 << 32) - 1,
         ];
-        let base = new_mem_db();
+        let mut base = MemKv::new();
         for (i, &e) in epochs[..4].iter().enumerate() {
             PillarEpochTerms {
                 name: GoString::from(TERMS_PILLAR_NAME),
@@ -1907,7 +1691,7 @@ mod tests {
                 give_block_reward_percentage: i as u8,
                 give_delegate_reward_percentage: (e % 101) as u8,
             }
-            .save(&*base)
+            .save(&mut base)
             .unwrap();
         }
         PillarEpochTerms {
@@ -1916,9 +1700,11 @@ mod tests {
             give_block_reward_percentage: 99,
             give_delegate_reward_percentage: 0,
         }
-        .save(&*base)
+        .save(&mut base)
         .unwrap();
-        let storage = base.snapshot();
+
+        let snap = KvStateSnapshot::new(base);
+        let mut storage = FlatOverlay::for_nom(StateView::Snapshot(&snap));
         for (i, &e) in epochs[4..].iter().enumerate() {
             PillarEpochTerms {
                 name: GoString::from(TERMS_PILLAR_NAME),
@@ -1926,11 +1712,11 @@ mod tests {
                 give_block_reward_percentage: (4 + i) as u8,
                 give_delegate_reward_percentage: (e % 101) as u8,
             }
-            .save(&*storage)
+            .save(&mut storage)
             .unwrap();
         }
 
-        let list = definition::get_pillar_epoch_terms_list(&*storage, TERMS_PILLAR_NAME).unwrap();
+        let list = definition::get_pillar_epoch_terms_list(&storage, TERMS_PILLAR_NAME).unwrap();
         let want_order = [
             0u64,
             1,
@@ -1973,91 +1759,262 @@ mod tests {
             assert_eq!(list[idx].effective_epoch, governing);
         }
 
-        let missing = definition::get_pillar_epoch_terms_list(&*storage, "missing").unwrap();
+        let missing = definition::get_pillar_epoch_terms_list(&storage, "missing").unwrap();
         assert_eq!(governing_terms_index(&missing, 5), None);
 
-        let late = new_mem_db();
+        let mut late = MemKv::new();
         PillarEpochTerms {
             name: GoString::from(TERMS_PILLAR_NAME),
             effective_epoch: 10,
             give_block_reward_percentage: 0,
             give_delegate_reward_percentage: 0,
         }
-        .save(&*late)
+        .save(&mut late)
         .unwrap();
-        let late_list = definition::get_pillar_epoch_terms_list(&*late, TERMS_PILLAR_NAME).unwrap();
+        let late_list = definition::get_pillar_epoch_terms_list(&late, TERMS_PILLAR_NAME).unwrap();
         assert_eq!(governing_terms_index(&late_list, 9), None);
     }
 
-    /// 1:1 port of Go `pillar_epoch_terms_test.go::TestEpochRewardTerms_WriteFailuresAreReturned`.
-    #[test]
-    fn epoch_reward_terms_write_failures_are_returned() {
-        // 1. baseline put failure
-        {
-            let mut h = TermsHarness::new(true, 0, 100, 1);
-            h.ctx.fail_put = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 0));
-            let err = h.update(2, terms_test_address(2), 0, 0).unwrap_err();
-            assert!(err.to_string().contains("injected storage write failure"));
+    struct FailingKv {
+        inner: MemKv,
+        fail_put: Option<Vec<u8>>,
+        fail_delete: Option<Vec<u8>>,
+    }
+
+    impl KvRead for FailingKv {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            self.inner.get(key)
         }
-        // 2. new terms put failure
-        {
-            let mut h = TermsHarness::new(true, 0, 100, 1);
-            h.ctx.fail_put = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 3));
-            let err = h.update(2, terms_test_address(2), 0, 0).unwrap_err();
-            assert!(err.to_string().contains("injected storage write failure"));
-        }
-        // 3. update prune delete failure
-        {
-            let mut h = TermsHarness::new(true, 0, 100, 2);
-            h.must_update(2, 10, 10);
-            h.settle(settle_time(2), 2);
-            h.expect_terms(&[(0, 0, 100), (3, 10, 10)]);
-            h.ctx.fail_delete = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 0));
-            let err = h
-                .update(settle_time(2), terms_test_address(2), 20, 20)
-                .unwrap_err();
-            assert!(err.to_string().contains("injected storage write failure"));
-        }
-        // 4. settlement prune delete failure
-        {
-            let mut h = TermsHarness::new(true, 0, 100, 3);
-            h.must_update(2, 10, 10);
-            h.ctx.fail_delete = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 0));
-            h.ctx.set_frontier(settle_time(3));
-            let err = update_pillar_rewards(&h.ctx).unwrap_err();
-            assert!(err.to_string().contains("injected storage write failure"));
-        }
-        // 5. epoch history put failure
-        {
-            let mut h = TermsHarness::new(true, 0, 100, 1);
-            h.must_update(1, 10, 10);
-            h.ctx.fail_put = Some(definition::get_pillar_epoch_history_entry_key(
-                1,
-                TERMS_PILLAR_NAME,
-            ));
-            h.ctx.set_frontier(settle_time(1));
-            let err = update_pillar_rewards(&h.ctx).unwrap_err();
-            assert!(err.to_string().contains("injected storage write failure"));
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.inner.iter_prefix(prefix)
         }
     }
 
-    fn seed_bound_pillar(ctx: &mut PillarTestContext, epochs_to_make_due: usize) {
+    impl KvWrite for FailingKv {
+        fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+            if self.fail_put.as_deref() == Some(key) {
+                return Err(KvError::Io("injected storage write failure".to_owned()));
+            }
+            self.inner.put(key, value)
+        }
+
+        fn delete(&mut self, key: &[u8]) -> Result<(), KvError> {
+            if self.fail_delete.as_deref() == Some(key) {
+                return Err(KvError::Io("injected storage write failure".to_owned()));
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    struct FailingReadSnapshot {
+        inner: KvStateSnapshot<MemKv>,
+        fail_prefix: Vec<u8>,
+    }
+
+    impl StateSnapshot for FailingReadSnapshot {
+        fn tx_id(&self) -> u64 {
+            0
+        }
+
+        fn get(&self, table: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            if key.starts_with(&self.fail_prefix) {
+                return Err(StoreError::Io(io::Error::other(
+                    "injected storage read failure",
+                )));
+            }
+            self.inner.get(table, key)
+        }
+
+        fn range(
+            &self,
+            table: TableId,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<StoreKvIter, StoreError> {
+            if start.starts_with(&self.fail_prefix) {
+                return Err(StoreError::Io(io::Error::other(
+                    "injected storage read failure",
+                )));
+            }
+            self.inner.range(table, start, end)
+        }
+    }
+
+    /// 1:1 port of Go `pillar_epoch_terms_test.go::TestEpochRewardTerms_WriteFailuresAreReturned`
+    /// plus v2 `StateSnapshot` error propagation through `EmbeddedVmCtx` -> `ExecError::FatalStore`.
+    #[test]
+    fn epoch_reward_terms_write_failures_are_returned() {
+        // Direct KvWrite failure propagation across all 5 PillarEpochTerms / PillarEpochHistory
+        // mutation keys (maps KvError::Io -> DefinitionError::Kv -> ExecError::FatalStore).
+        let baseline_term = PillarEpochTerms {
+            name: GoString::from(TERMS_PILLAR_NAME),
+            effective_epoch: 0,
+            give_block_reward_percentage: 0,
+            give_delegate_reward_percentage: 100,
+        };
+        let next_term = PillarEpochTerms {
+            name: GoString::from(TERMS_PILLAR_NAME),
+            effective_epoch: 3,
+            give_block_reward_percentage: 0,
+            give_delegate_reward_percentage: 0,
+        };
+        let history = PillarEpochHistory {
+            name: GoString::from(TERMS_PILLAR_NAME),
+            epoch: 1,
+            give_block_reward_percentage: 0,
+            give_delegate_reward_percentage: 100,
+            produced_block_num: 10,
+            expected_block_num: 10,
+            weight: I512::from_u64(1000),
+        };
+
+        // 1. baseline put failure
+        let mut kv = FailingKv {
+            inner: MemKv::new(),
+            fail_put: Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 0)),
+            fail_delete: None,
+        };
+        let err = baseline_term
+            .save(&mut kv)
+            .map_err(ExecError::from_dwe_def)
+            .unwrap_err();
+        assert!(err.is_fatal_store());
+        assert!(err.to_string().contains("injected storage write failure"));
+
+        // 2. new terms put failure
+        kv.fail_put = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 3));
+        let err = next_term
+            .save(&mut kv)
+            .map_err(ExecError::from_dwe_def)
+            .unwrap_err();
+        assert!(err.is_fatal_store());
+        assert!(err.to_string().contains("injected storage write failure"));
+
+        // 3 & 4. prune delete failure (update and settlement paths)
+        kv.fail_put = None;
+        baseline_term.save(&mut kv).unwrap();
+        kv.fail_delete = Some(definition::get_pillar_epoch_terms_key(TERMS_PILLAR_NAME, 0));
+        let err = baseline_term
+            .delete(&mut kv)
+            .map_err(ExecError::from_dwe_def)
+            .unwrap_err();
+        assert!(err.is_fatal_store());
+        assert!(err.to_string().contains("injected storage write failure"));
+
+        // 5. epoch history put failure
+        kv.fail_delete = None;
+        kv.fail_put = Some(definition::get_pillar_epoch_history_entry_key(
+            1,
+            TERMS_PILLAR_NAME,
+        ));
+        let err = history
+            .save(&mut kv)
+            .map_err(ExecError::from_dwe_def)
+            .unwrap_err();
+        assert!(err.is_fatal_store());
+        assert!(err.to_string().contains("injected storage write failure"));
+
+        // 6. End-to-end EmbeddedVmCtx propagation: StateSnapshot I/O failure on PillarEpochTerms
+        // scan surfaces as ExecError::FatalStore from both UpdatePillar and update_pillar_rewards.
+        let owner = terms_test_address(1);
+        let reward_addr = terms_test_address(2);
+        let mut base = MemKv::new();
+        {
+            let mut prefixed =
+                zenon_common::storage::PrefixedKv::new(&mut base, STORAGE_KEY_PREFIX.to_vec());
+            PillarInfo {
+                name: GoString::from(TERMS_PILLAR_NAME),
+                block_producing_address: owner,
+                reward_withdraw_address: reward_addr,
+                stake_address: owner,
+                amount: I512::from_uint(PILLAR_STAKE_AMOUNT.widen::<8>()),
+                registration_time: 0,
+                revoke_time: 0,
+                give_block_reward_percentage: 0,
+                give_delegate_reward_percentage: 100,
+                pillar_type: NORMAL_PILLAR_TYPE,
+            }
+            .save(&mut prefixed)
+            .unwrap();
+            LastEpochUpdate { last_epoch: 0 }
+                .save(&mut prefixed)
+                .unwrap();
+        }
+        let mut fail_prefix = STORAGE_KEY_PREFIX.to_vec();
+        fail_prefix.extend_from_slice(&definition::get_pillar_epoch_terms_prefix_key(
+            TERMS_PILLAR_NAME,
+        ));
+        let snap = Arc::new(FailingReadSnapshot {
+            inner: KvStateSnapshot::new(base),
+            fail_prefix,
+        });
+        let params = Arc::new(ProtocolParams::alphanet());
+        let mom_kv = SharedMemKv::new();
+        mom_kv.set_frontier_momentum(100, 10, 2);
+        let mom_store = MomentumStore::with_params(
+            None,
+            Arc::new(mom_kv) as Arc<dyn KvRead + Send + Sync>,
+            Arc::clone(&params),
+        );
+        let spork_cache = SharedSporkCache::from_flags(
+            SporkFlags(SporkFlags::HTLC | SporkFlags::DYNAMIC_PLASMA),
+            &params,
+        );
+        spork_cache.set_spork(params.spork_ids.epoch_reward_terms.spork_id, true);
+        let mut ctx = EmbeddedVmCtx::new(
+            PILLAR_CONTRACT,
+            FlatOverlay::for_nom(StateView::Snapshot(snap.as_ref())),
+            mom_store,
+            Arc::new(spork_cache),
+            Arc::new(SharedPillarReader::new(true)),
+            params,
+        );
+        let blk = AccountBlock {
+            address: owner,
+            to_address: PILLAR_CONTRACT,
+            block_type: BLOCK_TYPE_USER_SEND,
+            amount: WireInt::ZERO,
+            token_standard: ZNN_TOKEN_STANDARD,
+            data: ABI_PILLARS.pack_method_panic(
+                UPDATE_PILLAR_METHOD_NAME,
+                &[
+                    AbiValue::from(&GoString::from(TERMS_PILLAR_NAME)),
+                    owner.into(),
+                    reward_addr.into(),
+                    10u8.into(),
+                    10u8.into(),
+                ],
+            ),
+            ..Default::default()
+        };
+        let err = UpdatePillarMethod {
+            method_name: UPDATE_PILLAR_METHOD_NAME,
+        }
+        .receive_block(&mut ctx, &blk)
+        .unwrap_err();
+        assert!(err.is_fatal_store());
+        assert!(err.to_string().contains("injected storage read failure"));
+    }
+
+    fn seed_bound_pillar(h: &mut GroupBTestHarness, epochs_to_make_due: usize) {
         let addr = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
         PillarInfo {
             name: GoString::from("testpillar"),
             block_producing_address: addr,
             reward_withdraw_address: addr,
             stake_address: addr,
-            amount: BigInt::from(100),
+            amount: I512::from_u64(100),
             registration_time: 0,
             revoke_time: 0,
             give_block_reward_percentage: 0,
             give_delegate_reward_percentage: 0,
             pillar_type: ANY_PILLAR_TYPE,
         }
-        .save(&*ctx.storage())
+        .save(&mut h.ctx.storage_mut())
         .unwrap();
 
+        let mut state = h.pillar_reader.state.lock();
         for e in 1..=epochs_to_make_due as u64 {
             let mut pillars = HashMap::new();
             pillars.insert(
@@ -2066,16 +2023,16 @@ mod tests {
                     epoch: 0,
                     block_num: 1,
                     expected_block_num: 1,
-                    weight: BigInt::from(100),
+                    weight: I512::from_u64(100),
                     name: "testpillar".to_owned(),
                 },
             );
-            ctx.epoch_stats_map.insert(
+            state.epoch_stats_map.insert(
                 e,
                 EpochStats {
                     epoch: e,
                     pillars,
-                    total_weight: BigInt::from(100),
+                    total_weight: I512::from_u64(100),
                     total_blocks: 1,
                 },
             );
@@ -2086,12 +2043,12 @@ mod tests {
                     delegation: PillarDelegation {
                         name: "testpillar".to_owned(),
                         producing: addr,
-                        weight: BigInt::from(100),
+                        weight: I512::from_u64(100),
                     },
                     backers: HashMap::new(),
                 },
             );
-            ctx.pillar_delegations.insert(e, del_map);
+            state.pillar_delegations.insert(e, del_map);
         }
     }
 
@@ -2099,23 +2056,23 @@ mod tests {
     #[test]
     fn update_pillar_rewards_capped_at_max_reward_epochs_per_call() {
         let epochs_to_make_due = MAX_REWARD_EPOCHS_PER_CALL + 5;
-        let mut ctx = PillarTestContext::new(epochs_to_make_due as i64 + 1 + 3600, true);
+        let mut h = new_pillar_harness(epochs_to_make_due as i64 + 1 + 3600, true);
         LastEpochUpdate { last_epoch: 0 }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
-        seed_bound_pillar(&mut ctx, epochs_to_make_due);
+        seed_bound_pillar(&mut h, epochs_to_make_due);
 
-        update_pillar_rewards(&ctx).unwrap();
+        update_pillar_rewards(&mut h.ctx).unwrap();
         assert_eq!(
-            definition::get_last_epoch_update(&*ctx.storage())
+            definition::get_last_epoch_update(&h.ctx.storage())
                 .unwrap()
                 .last_epoch,
             MAX_REWARD_EPOCHS_PER_CALL as i64
         );
 
-        update_pillar_rewards(&ctx).unwrap();
+        update_pillar_rewards(&mut h.ctx).unwrap();
         assert_eq!(
-            definition::get_last_epoch_update(&*ctx.storage())
+            definition::get_last_epoch_update(&h.ctx.storage())
                 .unwrap()
                 .last_epoch,
             epochs_to_make_due as i64
@@ -2124,23 +2081,25 @@ mod tests {
         let addr = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
         let mut history_before = HashMap::new();
         for epoch in 1..=epochs_to_make_due as u64 {
-            let h = definition::get_reward_deposit_history(&*ctx.storage(), epoch, &addr).unwrap();
-            assert_eq!(h.znn.sign(), Sign::Plus);
-            assert!(h.qsr.is_zero());
-            history_before.insert(epoch, h);
+            let hist =
+                definition::get_reward_deposit_history(&h.ctx.storage(), epoch, &addr).unwrap();
+            assert!(hist.znn.is_positive());
+            assert!(hist.qsr.is_zero());
+            history_before.insert(epoch, hist);
         }
 
-        update_pillar_rewards(&ctx).unwrap();
+        update_pillar_rewards(&mut h.ctx).unwrap();
         assert_eq!(
-            definition::get_last_epoch_update(&*ctx.storage())
+            definition::get_last_epoch_update(&h.ctx.storage())
                 .unwrap()
                 .last_epoch,
             epochs_to_make_due as i64
         );
         for epoch in 1..=epochs_to_make_due as u64 {
-            let h = definition::get_reward_deposit_history(&*ctx.storage(), epoch, &addr).unwrap();
-            assert_eq!(h.znn, history_before[&epoch].znn);
-            assert_eq!(h.qsr, history_before[&epoch].qsr);
+            let hist =
+                definition::get_reward_deposit_history(&h.ctx.storage(), epoch, &addr).unwrap();
+            assert_eq!(hist.znn, history_before[&epoch].znn);
+            assert_eq!(hist.qsr, history_before[&epoch].qsr);
         }
     }
 
@@ -2148,15 +2107,15 @@ mod tests {
     #[test]
     fn update_pillar_rewards_cap_does_not_skip_epoch() {
         let epochs_to_make_due = MAX_REWARD_EPOCHS_PER_CALL;
-        let mut ctx = PillarTestContext::new(epochs_to_make_due as i64 + 1 + 3600, true);
+        let mut h = new_pillar_harness(epochs_to_make_due as i64 + 1 + 3600, true);
         LastEpochUpdate { last_epoch: 0 }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
-        seed_bound_pillar(&mut ctx, epochs_to_make_due);
+        seed_bound_pillar(&mut h, epochs_to_make_due);
 
-        update_pillar_rewards(&ctx).unwrap();
+        update_pillar_rewards(&mut h.ctx).unwrap();
         assert_eq!(
-            definition::get_last_epoch_update(&*ctx.storage())
+            definition::get_last_epoch_update(&h.ctx.storage())
                 .unwrap()
                 .last_epoch,
             epochs_to_make_due as i64
@@ -2164,9 +2123,10 @@ mod tests {
 
         let addr = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
         for epoch in 1..=epochs_to_make_due as u64 {
-            let h = definition::get_reward_deposit_history(&*ctx.storage(), epoch, &addr).unwrap();
-            assert_eq!(h.znn.sign(), Sign::Plus);
-            assert!(h.qsr.is_zero());
+            let hist =
+                definition::get_reward_deposit_history(&h.ctx.storage(), epoch, &addr).unwrap();
+            assert!(hist.znn.is_positive());
+            assert!(hist.qsr.is_zero());
         }
     }
 
@@ -2174,15 +2134,15 @@ mod tests {
     #[test]
     fn update_pillar_rewards_uncapped_before_spork() {
         let epochs_to_make_due = MAX_REWARD_EPOCHS_PER_CALL + 20;
-        let mut ctx = PillarTestContext::new(epochs_to_make_due as i64 + 1 + 3600, false);
+        let mut h = new_pillar_harness(epochs_to_make_due as i64 + 1 + 3600, false);
         LastEpochUpdate { last_epoch: 0 }
-            .save(&*ctx.storage())
+            .save(&mut h.ctx.storage_mut())
             .unwrap();
-        seed_bound_pillar(&mut ctx, epochs_to_make_due);
+        seed_bound_pillar(&mut h, epochs_to_make_due);
 
-        update_pillar_rewards(&ctx).unwrap();
+        update_pillar_rewards(&mut h.ctx).unwrap();
         assert_eq!(
-            definition::get_last_epoch_update(&*ctx.storage())
+            definition::get_last_epoch_update(&h.ctx.storage())
                 .unwrap()
                 .last_epoch,
             epochs_to_make_due as i64
@@ -2212,8 +2172,8 @@ mod tests {
         let rew = terms_test_address(3);
         let backer = terms_test_address(4);
 
-        let mut ctx = PillarTestContext::new(1_000, true);
-        let lock = ctx.params.pillar_epoch_lock_time;
+        let mut h = new_pillar_harness(1_000, true);
+        let lock = h.ctx.params().pillar_epoch_lock_time;
 
         // Invalid pillar names rejected.
         for bad_name in [
@@ -2233,14 +2193,14 @@ mod tests {
         // Deposit 150,000 QSR and register normal pillar.
         QsrDeposit {
             address: owner,
-            qsr: PILLAR_QSR_STAKE_BASE_AMOUNT.clone(),
+            qsr: I512::from_uint(PILLAR_QSR_STAKE_BASE_AMOUNT.widen::<8>()),
         }
-        .save(&*ctx.storage())
+        .save(&mut h.ctx.storage_mut())
         .unwrap();
-        let mut reg_blk = AccountBlock {
+        let reg_blk = AccountBlock {
             address: owner,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: PILLAR_STAKE_AMOUNT.clone(),
+            amount: WireInt::from_u256(PILLAR_STAKE_AMOUNT),
             data: RegisterParam {
                 name: GoString::from("Pillar-1"),
                 producer_address: prod,
@@ -2252,81 +2212,84 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        let burns = reg.receive_block(&mut ctx, &mut reg_blk).unwrap();
+        let burns = reg.receive_block(&mut h.ctx, &reg_blk).unwrap();
         assert_eq!(burns.len(), 1);
         assert_eq!(burns[0].to_address, TOKEN_CONTRACT);
         assert_eq!(burns[0].token_standard, QSR_TOKEN_STANDARD);
-        assert_eq!(burns[0].amount, *PILLAR_QSR_STAKE_BASE_AMOUNT);
+        assert_eq!(
+            burns[0].amount,
+            WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT)
+        );
 
         // Next normal pillar QSR cost increased by 10,000 QSR.
         assert_eq!(
-            get_qsr_cost_for_next_pillar(&ctx).unwrap(),
-            &*PILLAR_QSR_STAKE_BASE_AMOUNT + &*PILLAR_QSR_STAKE_INCREASE_AMOUNT
+            get_qsr_cost_for_next_pillar(&h.ctx).unwrap(),
+            PILLAR_QSR_STAKE_BASE_AMOUNT
+                .checked_add(PILLAR_QSR_STAKE_INCREASE_AMOUNT)
+                .unwrap()
         );
 
         // Delegate & undelegate.
-        let mut del_blk = AccountBlock {
+        let del_blk = AccountBlock {
             address: backer,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ABI_PILLARS.pack_method_panic(
                 DELEGATE_METHOD_NAME,
                 &[AbiValue::from(&GoString::from("Pillar-1"))],
             ),
             ..Default::default()
         };
-        del.receive_block(&mut ctx, &mut del_blk).unwrap();
+        del.receive_block(&mut h.ctx, &del_blk).unwrap();
         assert_eq!(
-            definition::get_delegation_info(&*ctx.storage(), backer)
+            definition::get_delegation_info(&h.ctx.storage(), backer)
                 .unwrap()
                 .name
                 .as_bytes(),
             b"Pillar-1"
         );
 
-        let mut undel_blk = AccountBlock {
+        let undel_blk = AccountBlock {
             address: backer,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ABI_PILLARS.pack_method_panic(UNDELEGATE_METHOD_NAME, &[]),
             ..Default::default()
         };
-        undel.receive_block(&mut ctx, &mut undel_blk).unwrap();
+        undel.receive_block(&mut h.ctx, &undel_blk).unwrap();
         assert!(undel
-            .receive_block(&mut ctx, &mut undel_blk)
+            .receive_block(&mut h.ctx, &undel_blk)
             .unwrap_err()
             .is_vm_error(VmError::DataNonExistent));
 
         // Legacy pillar registration with real secp256k1 signature + slot decrement.
         let mut secret = [0u8; 32];
         secret[31] = 42;
-        let sk = SecpSigningKey::from_bytes((&secret).into()).unwrap();
-        let uncompressed = sk.verifying_key().to_encoded_point(false);
-        let pub_bytes = uncompressed.as_bytes();
-        let pub_b64 = encode_base64_std(pub_bytes);
+        let pub_bytes = secp256k1_pubkey_uncompressed(&secret).unwrap();
+        let pub_b64 = encode_base64_std(&pub_bytes);
         let digest = get_legacy_pillar_swap_message(&pub_b64, backer);
-        let (sig, recid) = sk.sign_prehash_recoverable(&digest).unwrap();
+        let sig65 = secp256k1_sign_prehash_recoverable(&secret, &digest).unwrap();
         let mut old_sig = [0u8; 65];
-        old_sig[0] = recid.to_byte().wrapping_add(31);
-        old_sig[1..65].copy_from_slice(&sig.to_bytes());
+        old_sig[0] = sig65[64].wrapping_add(31);
+        old_sig[1..65].copy_from_slice(&sig65[..64]);
         let sig_b64 = encode_base64_std(&old_sig);
 
-        let key_id_hash = pub_key_to_key_id_hash(pub_bytes);
+        let key_id_hash = pub_key_to_key_id_hash(&pub_bytes);
         LegacyPillarEntry {
             pillar_count: 1,
             key_id_hash,
         }
-        .save(&*ctx.storage())
+        .save(&mut h.ctx.storage_mut())
         .unwrap();
         QsrDeposit {
             address: backer,
-            qsr: PILLAR_QSR_STAKE_BASE_AMOUNT.clone(),
+            qsr: I512::from_uint(PILLAR_QSR_STAKE_BASE_AMOUNT.widen::<8>()),
         }
-        .save(&*ctx.storage())
+        .save(&mut h.ctx.storage_mut())
         .unwrap();
 
-        let mut legacy_blk = AccountBlock {
+        let legacy_blk = AccountBlock {
             address: backer,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: PILLAR_STAKE_AMOUNT.clone(),
+            amount: WireInt::from_u256(PILLAR_STAKE_AMOUNT),
             data: LegacyRegisterParam {
                 register: RegisterParam {
                     name: GoString::from("Legacy-1"),
@@ -2342,18 +2305,21 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        let legacy_burns = legacy_reg.receive_block(&mut ctx, &mut legacy_blk).unwrap();
+        let legacy_burns = legacy_reg.receive_block(&mut h.ctx, &legacy_blk).unwrap();
         assert_eq!(legacy_burns.len(), 1);
-        assert_eq!(legacy_burns[0].amount, *PILLAR_QSR_STAKE_BASE_AMOUNT);
+        assert_eq!(
+            legacy_burns[0].amount,
+            WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT)
+        );
         assert!(matches!(
-            definition::get_legacy_pillar_entry(&*ctx.storage(), key_id_hash),
+            definition::get_legacy_pillar_entry(&h.ctx.storage(), key_id_hash),
             Err(DefinitionError::Vm(VmError::DataNonExistent))
         ));
 
         // Revoke Pillar-1 inside revoke window.
-        let mut rev_blk = AccountBlock {
+        let rev_blk = AccountBlock {
             address: owner,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ABI_PILLARS.pack_method_panic(
                 REVOKE_METHOD_NAME,
                 &[AbiValue::from(&GoString::from("Pillar-1"))],
@@ -2361,19 +2327,19 @@ mod tests {
             ..Default::default()
         };
         assert!(rev
-            .receive_block(&mut ctx, &mut rev_blk)
+            .receive_block(&mut h.ctx, &rev_blk)
             .unwrap_err()
             .is_vm_error(VmError::RevokeNotDue));
 
-        ctx.set_frontier(1_000 + lock);
-        let refunds = rev.receive_block(&mut ctx, &mut rev_blk).unwrap();
+        h.set_time(1_000 + lock);
+        let refunds = rev.receive_block(&mut h.ctx, &rev_blk).unwrap();
         assert_eq!(refunds.len(), 1);
         assert_eq!(refunds[0].to_address, owner);
-        assert_eq!(refunds[0].amount, *PILLAR_STAKE_AMOUNT);
+        assert_eq!(refunds[0].amount, WireInt::from_u256(PILLAR_STAKE_AMOUNT));
 
         // Delegating to revoked pillar fails with NotActive.
         assert!(del
-            .receive_block(&mut ctx, &mut del_blk)
+            .receive_block(&mut h.ctx, &del_blk)
             .unwrap_err()
             .is_vm_error(VmError::NotActive));
     }

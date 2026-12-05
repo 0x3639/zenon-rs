@@ -20,6 +20,8 @@ pub mod types;
 pub mod websocket;
 
 #[cfg(test)]
+pub(crate) mod test_util;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_go_parity;
@@ -43,8 +45,8 @@ pub use errors::{
 pub use handler::MAX_CONCURRENT_CALLS_PER_CONN;
 pub use http::{
     check_batch_response, overloaded_http_response, serve_admitted_http, serve_http,
-    validate_request, HttpAdmittedMarker, HttpTimeouts, ACCEPTED_CONTENT_TYPES, CONTENT_TYPE,
-    DEFAULT_HTTP_TIMEOUTS, ERR_INVALID_BATCH_RESPONSE, ERR_MISSING_BATCH_RESPONSE,
+    validate_request, HttpAdmittedMarker, HttpTimeouts, RpcHttpHandler, ACCEPTED_CONTENT_TYPES,
+    CONTENT_TYPE, DEFAULT_HTTP_TIMEOUTS, ERR_INVALID_BATCH_RESPONSE, ERR_MISSING_BATCH_RESPONSE,
     MAX_HTTP_ERROR_BODY_SIZE, MAX_REQUEST_CONTENT_LENGTH,
 };
 pub use inproc::dial_in_proc;
@@ -78,7 +80,6 @@ pub use types::{
 };
 pub use websocket::{
     handle_websocket_upgrade, is_websocket_request, origin_is_allowed, origin_rule_admits_any_host,
-    parse_origin_url, rule_allows_origin, ws_client_headers, AxumWebsocketCodec,
-    TungsteniteWebsocketCodec, WsOriginValidator, WS_MESSAGE_SIZE_LIMIT, WS_PING_INTERVAL,
-    WS_PING_WRITE_TIMEOUT,
+    parse_origin_url, rule_allows_origin, ws_client_headers, WebsocketCodec, WsOriginValidator,
+    WS_MESSAGE_SIZE_LIMIT, WS_PING_INTERVAL, WS_PING_WRITE_TIMEOUT,
 };

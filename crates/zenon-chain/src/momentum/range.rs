@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zenon_common::storage::KvRead;
 use zenon_common::time::system_time_to_unix_secs;
 use zenon_nom::Momentum;
 
 use crate::error::ChainError;
-use crate::store::Genesis as _;
+use crate::store::read_entry_by_height;
 
 use super::ledger_store::MomentumStore;
 
@@ -27,13 +28,15 @@ fn momentum_unix_nanos(m: &Momentum) -> i128 {
     (m.timestamp_unix as i128) * 1_000_000_000
 }
 
-impl MomentumStore {
-    pub(crate) fn get_momentum_before_time_impl(
+impl<S: KvRead> MomentumStore<S> {
+    /// Returns the highest momentum with timestamp strictly before `timestamp`, or `Ok(None)` if
+    /// `timestamp <= genesis.timestamp` or the chain is empty.
+    pub fn get_momentum_before_time(
         &self,
         timestamp: SystemTime,
     ) -> Result<Option<Momentum>, ChainError> {
-        let genesis = self.get_genesis_momentum();
-        let Some(frontier_momentum) = self.get_frontier_momentum_impl()? else {
+        let genesis = self.genesis_ref().get_genesis_momentum();
+        let Some(frontier_momentum) = self.get_frontier_momentum()? else {
             return Ok(None);
         };
 
@@ -60,7 +63,7 @@ impl MomentumStore {
 
         while high_boundary.is_none() || low_boundary.is_none() {
             let block = self
-                .get_momentum_by_height_impl(estimate_height)
+                .momentum_or_genesis(estimate_height, &genesis)
                 .map_err(|err| {
                     ChainError::Other(format!(
                         "GetMomentumByHeight failed; reason: {err}; height: {estimate_height}"
@@ -119,6 +122,22 @@ impl MomentumStore {
             })
     }
 
+    /// `GetMomentumByHeight(height)`, except that height 1 (the genesis momentum, pinned to the
+    /// configured genesis hash by `Chain::init`) is answered with `genesis` once its stored entry
+    /// has been read: the read keeps a stale pinned view failing closed, and skipping the decode
+    /// matters because the estimate above lands on height 1 for every target older than
+    /// `frontier.height` seconds and the Alphanet genesis momentum is large (`RS-27`).
+    fn momentum_or_genesis(
+        &self,
+        height: u64,
+        genesis: &Momentum,
+    ) -> Result<Option<Momentum>, ChainError> {
+        if height == 1 && genesis.height == 1 {
+            return Ok(read_entry_by_height(&self.kv, height)?.map(|_| genesis.clone()));
+        }
+        self.get_momentum_by_height(height)
+    }
+
     pub(crate) fn binary_search_before_time(
         &self,
         start: &Momentum,
@@ -141,7 +160,7 @@ impl MomentumStore {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let height = start.height + mid as u64;
-            let Some(block) = self.get_momentum_by_height_impl(height)? else {
+            let Some(block) = self.momentum_or_genesis(height, start)? else {
                 return Err(ChainError::Other(
                     "GetMomentumByHeight failed; reason: block is nill".into(),
                 ));
@@ -162,6 +181,6 @@ impl MomentumStore {
         if let Some(block) = block_map.remove(&(i - 1)) {
             return Ok(Some(block));
         }
-        self.get_momentum_by_height_impl(start.height + (i - 1) as u64)
+        self.get_momentum_by_height(start.height + (i - 1) as u64)
     }
 }

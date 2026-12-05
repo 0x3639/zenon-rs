@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenon_chain::store::{Account as AccountStore, AccountMailbox};
-use zenon_chain::Chain;
+use zenon_chain::account::AccountStore;
+use zenon_chain::{Chain, ChainError, Genesis as _};
+use zenon_common::math::WireInt;
+use zenon_common::storage::KvRead;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{is_embedded_address, Address, Hash};
-use zenon_vm::new_supervisor_with_params;
 
 use crate::rpc::api::errors::{
     err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
@@ -17,7 +18,7 @@ use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_block_to_rpc, ledger_account_blocks_to_rpc,
     ledger_account_blocks_to_rpc_with_store, ledger_momentum_to_rpc, ledger_momentums_to_rpc,
     ledger_token_info_to_rpc, AccountBlock, AccountBlockList, AccountInfo, BalanceInfo,
-    DetailedMomentumList, Momentum, MomentumList, DETAILED_MOMENTUMS_BYTE_BUDGET,
+    DetailedMomentumList, LedgerReads, Momentum, MomentumList, DETAILED_MOMENTUMS_BYTE_BUDGET,
 };
 use crate::rpc::api::utils::{
     check_token_id_valid, get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
@@ -35,7 +36,7 @@ pub const UNRECEIVED_MAX_SCAN: u64 = 10_000;
 /// Implements the `"ledger"` JSON-RPC namespace.
 pub struct LedgerApi {
     z: Arc<dyn Zenon>,
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     detailed_momentums_byte_budget: usize,
 }
 
@@ -56,7 +57,7 @@ impl LedgerApi {
     }
 
     #[cfg(test)]
-    pub fn with_chain(mut self, chain: Arc<dyn Chain>) -> Self {
+    pub fn with_chain(mut self, chain: Arc<Chain>) -> Self {
         self.chain = chain;
         self
     }
@@ -97,12 +98,10 @@ impl LedgerApi {
             return Err(RpcCallError::default_code("failed to get latest momentum"));
         }
 
-        let supervisor = new_supervisor_with_params(
-            Some(self.z.chain()),
-            Some(self.z.consensus()),
-            self.z.params(),
-        );
-        let transaction = supervisor
+        // The node's single shared supervisor (no per-transaction VM supervisor allocation).
+        let transaction = self
+            .z
+            .supervisor()
             .apply_block(&mut lb)
             .map_err(RpcCallError::from_display)?;
 
@@ -278,7 +277,7 @@ impl LedgerApi {
                     zts,
                     BalanceInfo {
                         token_info: Some(ledger_token_info_to_rpc(&token_info)),
-                        balance,
+                        balance: WireInt::from_u256(balance),
                     },
                 );
             }
@@ -298,6 +297,37 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
+        let chain = Arc::clone(&self.chain);
+        self.get_unreceived_blocks_by_address_with(
+            address,
+            page_index,
+            page_size,
+            || chain.get_frontier_account_store(address),
+            || {
+                chain.get_frontier_momentum_store().ok_or_else(|| {
+                    RpcCallError::default_code("frontier momentum store is unavailable")
+                })
+            },
+        )
+    }
+
+    /// [`LedgerApi::get_unreceived_blocks_by_address`] over explicit store pins (parameters
+    /// are validated before either store is pinned; the account store is pinned FIRST, then the
+    /// momentum store, matching Go `ledger.go:419-420`).
+    pub fn get_unreceived_blocks_by_address_with<A, M, PA, PM>(
+        &self,
+        address: Address,
+        page_index: u32,
+        page_size: u32,
+        pin_account: PA,
+        pin_momentum: PM,
+    ) -> Result<AccountBlockList, RpcCallError>
+    where
+        A: ReceivedLookup,
+        M: LedgerReads,
+        PA: FnOnce() -> A,
+        PM: FnOnce() -> Result<M, RpcCallError>,
+    {
         if page_size > UNRECEIVED_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
@@ -306,17 +336,13 @@ impl LedgerApi {
             return Err(err_page_index_param_too_big().into());
         }
 
-        // Pin account store FIRST, then momentum store (matching Go ledger.go:419-420).
-        let account_store = self.chain.get_frontier_account_store(address);
-        let momentum_store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
+        let account_store = pin_account();
+        let momentum_store = pin_momentum()?;
 
-        let mailbox = momentum_store.get_account_mailbox(address);
         let (unreceived, more) = scan_unreceived(
-            mailbox.as_ref(),
-            account_store.as_ref(),
+            &momentum_store,
+            address,
+            &account_store,
             offset + (page_size as u64),
         )?;
 
@@ -480,18 +506,30 @@ impl LedgerApi {
     }
 }
 
+/// Receive-status lookups of an account store (decorated in unit tests).
+pub trait ReceivedLookup {
+    fn is_received(&self, hash: Hash) -> Result<bool, ChainError>;
+}
+
+impl<S: KvRead> ReceivedLookup for AccountStore<S> {
+    fn is_received(&self, hash: Hash) -> Result<bool, ChainError> {
+        AccountStore::is_received(self, hash)
+    }
+}
+
 fn scan_unreceived(
-    mailbox: &dyn AccountMailbox,
-    account_store: &dyn AccountStore,
+    reads: &dyn LedgerReads,
+    address: Address,
+    account_store: &dyn ReceivedLookup,
     need: u64,
 ) -> Result<(Vec<Hash>, bool), RpcCallError> {
     let mut unreceived = Vec::new();
     let mut examined = 0u64;
     let mut more = false;
-    mailbox
-        .for_each_unreceived_account_block_hash(&mut |hash| {
+    reads
+        .for_each_unreceived(address, &mut |hash| {
             examined += 1;
-            if !account_store.is_received(hash) {
+            if !account_store.is_received(hash)? {
                 unreceived.push(hash);
             }
             if examined == UNRECEIVED_MAX_SCAN
@@ -516,7 +554,7 @@ impl RpcService for LedgerApi {
             detailed_momentums_byte_budget: budget,
         };
 
-        builder.method("string", |_ctx, args| {
+        builder.method_inline("string", |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::Value::String("LedgerApi".to_owned()))
         });
@@ -531,7 +569,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getUnconfirmedBlocksByAddress", move |_ctx, args| {
+        builder.method_inline("getUnconfirmedBlocksByAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -542,21 +580,21 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getFrontierAccountBlock", move |_ctx, args| {
+        builder.method_inline("getFrontierAccountBlock", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(m().get_frontier_account_block(addr)?)?)
         });
 
         let m = make.clone();
-        builder.method("getAccountBlockByHash", move |_ctx, args| {
+        builder.method_inline("getAccountBlockByHash", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(m().get_account_block_by_hash(hash)?)?)
         });
 
         let m = make.clone();
-        builder.method("getAccountBlocksByHeight", move |_ctx, args| {
+        builder.method_inline("getAccountBlocksByHeight", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let height: u64 = decode_arg(&args, 1)?;
@@ -567,7 +605,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getAccountBlocksByPage", move |_ctx, args| {
+        builder.method_inline("getAccountBlocksByPage", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -578,7 +616,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getAccountInfoByAddress", move |_ctx, args| {
+        builder.method_inline("getAccountInfoByAddress", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(
@@ -587,7 +625,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getUnreceivedBlocksByAddress", move |_ctx, args| {
+        builder.method_inline("getUnreceivedBlocksByAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -598,27 +636,27 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getFrontierMomentum", move |_ctx, args| {
+        builder.method_inline("getFrontierMomentum", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(m().get_frontier_momentum()?)?)
         });
 
         let m = make.clone();
-        builder.method("getMomentumBeforeTime", move |_ctx, args| {
+        builder.method_inline("getMomentumBeforeTime", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let ts: i64 = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(m().get_momentum_before_time(ts)?)?)
         });
 
         let m = make.clone();
-        builder.method("getMomentumByHash", move |_ctx, args| {
+        builder.method_inline("getMomentumByHash", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(m().get_momentum_by_hash(hash)?)?)
         });
 
         let m = make.clone();
-        builder.method("getMomentumsByHeight", move |_ctx, args| {
+        builder.method_inline("getMomentumsByHeight", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;
@@ -628,7 +666,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getMomentumsByPage", move |_ctx, args| {
+        builder.method_inline("getMomentumsByPage", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -638,7 +676,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make;
-        builder.method("getDetailedMomentumsByHeight", move |_ctx, args| {
+        builder.method_inline("getDetailedMomentumsByHeight", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;

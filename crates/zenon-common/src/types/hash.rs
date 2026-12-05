@@ -5,10 +5,11 @@
 use std::fmt;
 use std::str::FromStr;
 
-use alloy_rlp::{BufMut, Decodable, Encodable};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto;
+use crate::encoding::hex::{decode_hex_exact, encode_hex_stack};
+use crate::rlp::{self, RlpError};
 
 use super::proto::HashProto;
 use super::TypeError;
@@ -80,8 +81,9 @@ impl Hash {
         if hex_str.len() != 2 * HASH_SIZE {
             return Err(TypeError::InvalidHexHashSize(hex_str.len()));
         }
-        let decoded = hex::decode(hex_str).map_err(|e| TypeError::InvalidHex(e.to_string()))?;
-        Self::from_bytes(&decoded)
+        let decoded = decode_hex_exact::<HASH_SIZE>(hex_str)
+            .map_err(|e| TypeError::InvalidHex(e.to_string()))?;
+        Ok(Self(decoded))
     }
 
     /// Like [`Hash::from_hex`] but panics on invalid input (`types.HexToHashPanic`).
@@ -143,7 +145,9 @@ const fn hex_nibble_const(b: u8) -> u8 {
 
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&hex::encode(self.0))
+        let buf = encode_hex_stack::<HASH_SIZE, 64>(&self.0);
+        let s = std::str::from_utf8(&buf).expect("encode_hex_stack always emits ASCII");
+        f.write_str(s)
     }
 }
 
@@ -190,20 +194,24 @@ impl<'de> Deserialize<'de> for Hash {
     }
 }
 
-impl Encodable for Hash {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.0.as_slice().encode(out);
+impl Hash {
+    /// Encodes this 32-byte hash as an RLP byte string (`0xa0 || bytes[32]`).
+    #[inline]
+    pub fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(&self.0, out);
     }
 
-    fn length(&self) -> usize {
-        self.0.as_slice().length()
+    /// Returns the exact RLP-encoded byte length (`33`).
+    #[inline]
+    #[must_use]
+    pub const fn rlp_encoded_len(&self) -> usize {
+        rlp::bytes_encoded_len(&self.0)
     }
-}
 
-impl Decodable for Hash {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let arr: [u8; HASH_SIZE] = Decodable::decode(buf)?;
-        Ok(Self(arr))
+    /// Decodes a 32-byte hash from an RLP byte string.
+    #[inline]
+    pub fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(Self(rlp::decode_fixed_bytes::<HASH_SIZE>(buf)?))
     }
 }
 
@@ -256,9 +264,14 @@ mod tests {
     #[test]
     fn test_hash_rlp_roundtrip() {
         let h = Hash::new(b"zenon");
-        let encoded = alloy_rlp::encode(h);
+        let mut encoded = Vec::new();
+        h.rlp_encode(&mut encoded);
         assert_eq!(encoded.len(), 33); // 0xa0 (0x80 + 32) + 32 bytes
-        let decoded: Hash = alloy_rlp::decode_exact(&encoded).unwrap();
+        assert_eq!(encoded.len(), h.rlp_encoded_len());
+        rlp::validate_rlp_frame(&encoded).unwrap();
+        let mut slice = encoded.as_slice();
+        let decoded = Hash::rlp_decode(&mut slice).unwrap();
+        assert!(slice.is_empty());
         assert_eq!(decoded, h);
     }
 }

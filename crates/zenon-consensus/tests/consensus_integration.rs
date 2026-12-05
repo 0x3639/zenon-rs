@@ -1,4 +1,5 @@
-//! End-to-end tests for `ElectionManager`, `PointsImpl`, `ConsensusApi`, and `ConsensusImpl`.
+//! End-to-end tests for `ElectionManager`, `PointsImpl`, `ConsensusApi`, `SealVerifier`,
+//! `FinalityWatermark`, and `ConsensusImpl`.
 //!
 //! Covers:
 //! - `ElectionManager`: proof-time selection, DB caching, `ElectionBeforeGenesis`, `InsertMomentum`
@@ -11,32 +12,45 @@
 //!   `stop_async()`, `VerifyMomentumProducer`, `VerifyMomentumProducerAt` (including fork branches),
 //!   `GetMomentumProducer`, `FrontierPillarReader`, `FixedPillarReader`, `FixedPillarReaderForStore`,
 //!   and parallel isolated `ProtocolParams` instances.
+//! - `SealVerifier`: concrete `LegacyDposV1` valid/invalid producer & PR #350 bad key/sig lengths.
+//! - `FinalityWatermark`: default-`0` preserving Go's 30-deep reorg cap & nonzero floor clamping pops.
+
+#![forbid(unsafe_code)]
 
 mod common;
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::error::Error as _;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, SystemTime};
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
-use zenon_chain::Chain;
-use zenon_common::db::new_mem_db;
+use zenon_chain::ChainError;
+use zenon_common::crypto::{ed25519_public_key, ed25519_sign};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::math::I512;
 use zenon_common::params::{ConsensusConfig, ProtocolParams};
+use zenon_common::storage::KvError;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{new_ticker, Ticker};
 use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::{
     pub_key_to_address, Address, Hash, HashHeight, PillarDelegation, PillarDelegationDetail,
     ZNN_TOKEN_STANDARD,
 };
+use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
+use zenon_consensus::seal_verifier::SealError;
 use zenon_consensus::storage::{
-    new_consensus_db, new_empty_point, ElectionData, ProducerDetail, PREFIX_PERIOD_POINT,
+    new_consensus_db, new_empty_point, new_in_memory_consensus_db, ElectionData, ProducerDetail,
+    PREFIX_PERIOD_POINT,
 };
 use zenon_consensus::{
     new_consensus_with_params, Consensus, ConsensusError, ConsensusVerifier, ElectionManager,
-    ElectionReader, EventListener, EventManager, PointsImpl, ProducerEvent,
+    ElectionReader, EventListener, EventManager, PointsImpl, ProducerEvent, SealVerifier,
 };
 use zenon_nom::{DetailedMomentum, Momentum};
+use zenon_store::{
+    MemEngine, MomentumCommitInput, Patch, StateBackend, StoreConfig, StoreError, VersionedStore,
+};
 
 use crate::common::{InMemoryMomentumStore, MockChain};
 
@@ -49,8 +63,8 @@ fn make_pubkey(tag: u8) -> Vec<u8> {
 fn make_delegation(name: &str, key: &[u8], weight: i64) -> PillarDelegationDetail {
     let addr = pub_key_to_address(key);
     let mut backers = HashMap::new();
-    backers.insert(addr, BigInt::from(weight));
-    PillarDelegationDetail::new(name, addr, BigInt::from(weight), backers)
+    backers.insert(addr, I512::from_i64(weight));
+    PillarDelegationDetail::new(name, addr, I512::from_i64(weight), backers)
 }
 
 fn make_momentum(height: u64, ts_unix: u64, prev: Hash, pubkey: &[u8], branch_tag: u8) -> Momentum {
@@ -69,6 +83,34 @@ fn make_momentum(height: u64, ts_unix: u64, prev: Hash, pubkey: &[u8], branch_ta
         public_key: pubkey.to_vec(),
         ..Default::default()
     }
+}
+
+fn make_signed_momentum(
+    height: u64,
+    ts_unix: u64,
+    prev: Hash,
+    seed: &[u8; 32],
+    data: &[u8],
+) -> Momentum {
+    let pk = ed25519_public_key(seed);
+    let mut m = Momentum {
+        version: 1,
+        chain_identifier: 1,
+        previous_hash: prev,
+        height,
+        timestamp_unix: ts_unix,
+        timestamp: Some(unix_secs_to_system_time(ts_unix as i64)),
+        data: data.to_vec(),
+        public_key: pk.to_vec(),
+        ..Default::default()
+    };
+    m.hash = m.compute_hash();
+    m.signature = ed25519_sign(seed, m.hash.bytes()).to_vec();
+    m
+}
+
+fn mem_backend() -> Arc<dyn StateBackend> {
+    Arc::new(MemEngine::new())
 }
 
 #[test]
@@ -98,7 +140,7 @@ fn election_manager_errors_caching_and_prewarming() {
     chain.put_store(genesis.identifier(), store_genesis.clone());
     chain.put_store(m2.identifier(), store_full.clone());
 
-    let db = new_consensus_db(new_mem_db(), 16, 16);
+    let db = new_in_memory_consensus_db(16, 16);
     let em = ElectionManager::new_with_config(chain.clone(), Arc::clone(&db), cfg);
 
     // Pre-genesis timestamp fails with ElectionBeforeGenesis
@@ -142,7 +184,7 @@ fn election_manager_errors_caching_and_prewarming() {
             vec![PillarDelegation::new(
                 "other",
                 pub_key_to_address(&key_a),
-                BigInt::from(100),
+                I512::from_i64(100),
             )],
         ),
     )
@@ -188,10 +230,10 @@ fn points_db_binary_search_recovery_and_consensus_insert_listener() {
         chain.put_store(m.identifier(), store.clone());
     }
 
-    let raw_db = new_mem_db();
+    let raw_db = mem_backend();
     let cs = new_consensus_with_params(
         Arc::clone(&raw_db),
-        chain.clone() as Arc<dyn Chain>,
+        chain.clone() as Arc<dyn ConsensusChain>,
         Arc::clone(&params),
         true,
     );
@@ -208,8 +250,8 @@ fn points_db_binary_search_recovery_and_consensus_insert_listener() {
     // Verify FrontierPillarReader queries
     let reader = cs.frontier_pillar_reader();
     let weights = reader.get_pillar_weights().expect("get_pillar_weights");
-    assert_eq!(weights.get("alpha"), Some(&BigInt::from(5000)));
-    assert_eq!(weights.get("beta"), Some(&BigInt::from(3000)));
+    assert_eq!(weights.get("alpha"), Some(&I512::from_i64(5000)));
+    assert_eq!(weights.get("beta"), Some(&I512::from_i64(3000)));
 
     let stats0 = reader
         .epoch_stats(0)
@@ -217,7 +259,7 @@ fn points_db_binary_search_recovery_and_consensus_insert_listener() {
         .expect("epoch 0 finished");
     assert_eq!(stats0.epoch, 0);
     assert_eq!(stats0.total_blocks, 2); // m2 (tick 0) + m3 (tick 1)
-    assert_eq!(stats0.total_weight, BigInt::from(8000));
+    assert_eq!(stats0.total_weight, I512::from_i64(8000));
 
     // Future epoch 5 returns Ok(None)
     assert!(reader.epoch_stats(5).unwrap().is_none());
@@ -226,40 +268,49 @@ fn points_db_binary_search_recovery_and_consensus_insert_listener() {
     let ep_delegs = reader
         .get_pillar_delegations_by_epoch(0)
         .expect("delegations by epoch");
-    assert_eq!(ep_delegs["alpha"].delegation.weight, BigInt::from(5000));
-    assert_eq!(ep_delegs["beta"].delegation.weight, BigInt::from(3000));
+    assert_eq!(ep_delegs["alpha"].delegation.weight, I512::from_i64(5000));
+    assert_eq!(ep_delegs["beta"].delegation.weight, I512::from_i64(3000));
 
     // Restarting PointsImpl against the SAME DB must recover last_completed_period == 1 via binary search!
     let cdb2 = new_consensus_db(Arc::clone(&raw_db), 16, 16);
     let em2 = ElectionManager::new_with_config(
-        chain.clone() as Arc<dyn Chain>,
+        chain.clone() as Arc<dyn ConsensusChain>,
         Arc::clone(&cdb2),
         params.consensus_config,
     );
     let epoch_ticker = Arc::new(new_ticker(genesis.timestamp_time(), params.epoch_duration));
-    let pts2 = PointsImpl::new(em2, epoch_ticker, chain.clone() as Arc<dyn Chain>, cdb2);
+    let pts2 = PointsImpl::new(
+        em2,
+        epoch_ticker,
+        chain.clone() as Arc<dyn ConsensusChain>,
+        cdb2,
+    );
     assert_eq!(pts2.last_completed_period(), 1);
     assert_eq!(pts2.last_completed_epoch(), -1); // (1 / 2) - 1 == -1 matching Go points.go:62
 
     // Also test DB binary search when ticks 0..=5 exist (period=5, epoch = (5/2)-1 = 1)
-    let raw_db3 = new_mem_db();
-    let cdb3 = new_consensus_db(Arc::clone(&raw_db3), 16, 16);
+    let cdb3 = new_in_memory_consensus_db(16, 16);
     for t in 0u64..=5 {
         let mut pt = new_empty_point(Hash::new(&t.to_be_bytes()));
         pt.pillars.insert(
             "alpha".to_string(),
-            ProducerDetail::new(1, 1, BigInt::from(100)),
+            ProducerDetail::new(1, 1, I512::from_i64(100)),
         );
         cdb3.store_point_by_height(PREFIX_PERIOD_POINT, t, &pt)
             .unwrap();
     }
     let em3 = ElectionManager::new_with_config(
-        chain.clone() as Arc<dyn Chain>,
+        chain.clone() as Arc<dyn ConsensusChain>,
         Arc::clone(&cdb3),
         params.consensus_config,
     );
     let epoch_ticker3 = Arc::new(new_ticker(genesis.timestamp_time(), params.epoch_duration));
-    let pts3 = PointsImpl::new(em3, epoch_ticker3, chain.clone() as Arc<dyn Chain>, cdb3);
+    let pts3 = PointsImpl::new(
+        em3,
+        epoch_ticker3,
+        chain.clone() as Arc<dyn ConsensusChain>,
+        cdb3,
+    );
     assert_eq!(pts3.last_completed_period(), 5);
     assert_eq!(pts3.last_completed_epoch(), 1);
 
@@ -309,7 +360,7 @@ fn verify_momentum_producer_and_fork_verify_at() {
     chain.put_store(h2_a.identifier(), store_a.clone());
     chain.put_store(h2_b.identifier(), store_b.clone());
 
-    let cs = new_consensus_with_params(new_mem_db(), chain.clone(), params, true);
+    let cs = new_consensus_with_params(mem_backend(), chain.clone(), params, true);
 
     // Tick 2 starts at genesis + 8s; proof time = end(0) = genesis + 4s => proof block is h2!
     let slot_ts = genesis_unix + 8;
@@ -397,11 +448,11 @@ async fn consensus_worker_broadcasts_producer_events_and_stops_cleanly() {
             .with_epoch_duration(Duration::from_secs(4)),
     );
 
-    let cs = new_consensus_with_params(new_mem_db(), chain, params, false);
+    let cs = new_consensus_with_params(mem_backend(), chain, params, false);
 
     let notify = Arc::new(tokio::sync::Notify::new());
     let listener = Arc::new(CaptureListener {
-        received: Mutex::new(Vec::new()),
+        received: Mutex::with_rank(Vec::new(), lock_rank::L6),
         notify: Arc::clone(&notify),
     });
     let listener_dyn: Arc<dyn EventListener> = listener.clone();
@@ -409,7 +460,7 @@ async fn consensus_worker_broadcasts_producer_events_and_stops_cleanly() {
 
     cs.start().expect("start consensus worker");
 
-    // Wait for first ProducerEvent to be broadcast by the worker thread
+    // Wait for first ProducerEvent to be broadcast by the worker
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if !listener.received.lock().is_empty() {
@@ -433,7 +484,7 @@ async fn consensus_worker_broadcasts_producer_events_and_stops_cleanly() {
 
     cs.unregister(&listener_dyn);
 
-    // stop_async terminates and joins the worker thread cleanly without deadlocking current_thread runtime
+    // stop_async terminates cleanly without deadlocking current_thread runtime
     tokio::time::timeout(Duration::from_secs(2), cs.stop_async())
         .await
         .expect("stop_async timed out")
@@ -474,8 +525,8 @@ fn isolated_protocol_params_instances_run_independently() {
             .with_epoch_duration(Duration::from_secs(86_400)),
     );
 
-    let cs_fast = new_consensus_with_params(new_mem_db(), chain.clone(), params_fast, true);
-    let cs_slow = new_consensus_with_params(new_mem_db(), chain, params_slow, true);
+    let cs_fast = new_consensus_with_params(mem_backend(), chain.clone(), params_fast, true);
+    let cs_slow = new_consensus_with_params(mem_backend(), chain, params_slow, true);
 
     assert_eq!(
         cs_fast.election_manager().to_time(1).0,
@@ -511,7 +562,7 @@ fn extreme_ticks_and_untrusted_timestamps_return_error_without_panicking() {
     chain.put_store(genesis.identifier(), store);
 
     let params = Arc::new(ProtocolParams::alphanet());
-    let cs = new_consensus_with_params(new_mem_db(), chain, params, true);
+    let cs = new_consensus_with_params(mem_backend(), chain, params, true);
 
     // Large positive tick (1 << 55): checked_to_time overflows -> Err(ElectionTickOverflow)
     let err = cs
@@ -571,7 +622,7 @@ fn concurrent_start_and_stop_never_leaks_chain_listeners() {
 
         let clock = Arc::new(MockClock::from_unix((genesis_unix - 10) as i64));
         let params = Arc::new(ProtocolParams::alphanet().with_clock(clock));
-        let cs = new_consensus_with_params(new_mem_db(), chain.clone(), params, false);
+        let cs = new_consensus_with_params(mem_backend(), chain.clone(), params, false);
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let cs_s = Arc::clone(&cs);
@@ -606,14 +657,15 @@ fn concurrent_start_and_stop_never_leaks_chain_listeners() {
 fn listener_calling_stop_on_worker_thread_does_not_self_join() {
     struct SelfStoppingListener {
         cs: Mutex<Option<Arc<zenon_consensus::ConsensusImpl>>>,
-        done: Arc<(Mutex<bool>, parking_lot::Condvar)>,
+        done: Arc<(StdMutex<bool>, Condvar)>,
     }
 
     impl EventListener for SelfStoppingListener {
         fn new_producer_event(&self, _event: ProducerEvent) {
-            if let Some(cs) = self.cs.lock().take() {
+            let cs_opt = self.cs.lock().take();
+            if let Some(cs) = cs_opt {
                 cs.stop().expect("re-entrant stop from worker thread");
-                let mut done = self.done.0.lock();
+                let mut done = self.done.0.lock().unwrap();
                 *done = true;
                 self.done.1.notify_all();
             }
@@ -642,20 +694,20 @@ fn listener_calling_stop_on_worker_thread_does_not_self_join() {
             })
             .with_epoch_duration(Duration::from_secs(4)),
     );
-    let cs = new_consensus_with_params(new_mem_db(), chain.clone(), params, false);
+    let cs = new_consensus_with_params(mem_backend(), chain.clone(), params, false);
 
-    let done = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let done = Arc::new((StdMutex::new(false), Condvar::new()));
     let listener = Arc::new(SelfStoppingListener {
-        cs: Mutex::new(Some(Arc::clone(&cs))),
+        cs: Mutex::with_rank(Some(Arc::clone(&cs)), lock_rank::L6),
         done: Arc::clone(&done),
     });
     cs.register(listener);
     cs.start().unwrap();
 
-    let mut finished = done.0.lock();
-    if !*finished {
-        done.1.wait_for(&mut finished, Duration::from_secs(2));
-    }
+    let (finished, _) = done
+        .1
+        .wait_timeout_while(done.0.lock().unwrap(), Duration::from_secs(2), |f| !*f)
+        .unwrap();
     assert!(*finished, "self-stopping listener was never invoked");
     assert!(cs.cancellation_token().is_cancelled());
     assert_eq!(chain.registered_listener_count(), 0);
@@ -666,27 +718,37 @@ fn listener_calling_stop_on_worker_thread_does_not_self_join() {
 /// `std::error::Error::source()` / variant matching).
 #[test]
 fn consensus_error_preserves_typed_chain_error_and_is_closed() {
-    use zenon_chain::cache::storage::CacheStorageError;
-    use zenon_chain::ChainError;
-    use zenon_common::db::DbError;
-
-    // Direct DbError::Closed wrapped in ChainError::Db
-    let chain_closed = ChainError::Db(DbError::Closed);
-    let cons_err = ConsensusError::from(chain_closed);
+    // Direct StoreError::Closed wrapped in ChainError::Store
+    let chain_store_closed = ChainError::Store(StoreError::Closed);
+    let cons_err = ConsensusError::from(chain_store_closed);
     assert!(cons_err.is_closed());
+    assert!(cons_err.source().is_some());
     match &cons_err {
         ConsensusError::Chain(ce) => assert!(ce.is_closed()),
         other => panic!("expected ConsensusError::Chain, got {other:?}"),
     }
 
-    // CacheStorageError::Db(DbError::Closed) wrapped in ChainError::CacheStorage
-    let cache_closed = ChainError::CacheStorage(CacheStorageError::Db(DbError::Closed));
-    let cons_cache_err = ConsensusError::from(cache_closed);
-    assert!(cons_cache_err.is_closed());
+    // KvError::Closed wrapped in ChainError::Kv
+    let kv_closed = ChainError::Kv(KvError::Closed);
+    let cons_kv_err = ConsensusError::from(kv_closed);
+    assert!(cons_kv_err.is_closed());
 
-    // Direct ConsensusError::Db(DbError::Closed)
-    let direct_db_closed = ConsensusError::from(DbError::Closed);
-    assert!(direct_db_closed.is_closed());
+    // Shared(StoreError::Closed) wrapped in ChainError::Shared
+    let shared_closed = ChainError::Shared(Arc::new(ChainError::Store(StoreError::Closed)));
+    let cons_shared_err = ConsensusError::from(shared_closed);
+    assert!(cons_shared_err.is_closed());
+
+    // ChainError::CacheStopped preserves typed is_cache_stopped() through ConsensusError::Chain
+    let cache_stopped = ChainError::cache_stopped();
+    let cons_cache_err = ConsensusError::from(cache_stopped);
+    match &cons_cache_err {
+        ConsensusError::Chain(ce) => assert!(ce.is_cache_stopped()),
+        other => panic!("expected ConsensusError::Chain, got {other:?}"),
+    }
+
+    // Direct ConsensusError::Store(StoreError::Closed)
+    let direct_store_closed = ConsensusError::from(StoreError::Closed);
+    assert!(direct_store_closed.is_closed());
 
     // Non-closed ChainError preserves variant and reports is_closed() == false
     let not_closed = ConsensusError::from(ChainError::BlockHeightNotFound);
@@ -697,7 +759,7 @@ fn consensus_error_preserves_typed_chain_error_and_is_closed() {
     ));
 
     // End-to-end propagation through ChainTicker::get_end_block_at & ConsensusApi::get_pillar_weights
-    // on a closed store preserves ChainError::Db(DbError::Closed) and is_closed() == true.
+    // on a closed store preserves ChainError::Store(StoreError::Closed) and is_closed() == true.
     let closed_store = Arc::new(ClosedMomentumStore);
     let genesis = make_momentum(1, 1_700_000_000, Hash::ZERO, &make_pubkey(0xaa), 10);
     let chain = MockChain::new(genesis.clone(), Some(closed_store.clone()));
@@ -713,11 +775,11 @@ fn consensus_error_preserves_typed_chain_error_and_is_closed() {
     assert!(err.is_closed());
     assert!(matches!(
         err,
-        ConsensusError::Chain(ChainError::Db(DbError::Closed))
+        ConsensusError::Chain(ChainError::Store(StoreError::Closed))
     ));
 
     let cs = new_consensus_with_params(
-        new_mem_db(),
+        mem_backend(),
         chain,
         Arc::new(ProtocolParams::alphanet()),
         true,
@@ -729,223 +791,252 @@ fn consensus_error_preserves_typed_chain_error_and_is_closed() {
     assert!(w_err.is_closed());
     assert!(matches!(
         w_err,
-        ConsensusError::Chain(ChainError::Db(DbError::Closed))
+        ConsensusError::Chain(ChainError::Store(StoreError::Closed))
     ));
 }
 
 struct ClosedMomentumStore;
 
-impl zenon_chain::store::Genesis for ClosedMomentumStore {
-    fn chain_identifier(&self) -> u64 {
-        1
+impl ConsensusMomentumStore for ClosedMomentumStore {
+    fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
+        Err(ChainError::Store(StoreError::Closed))
     }
-    fn is_genesis_momentum(&self, _hash: Hash) -> bool {
-        false
-    }
-    fn get_genesis_momentum(&self) -> Momentum {
-        Momentum::default()
-    }
-    fn get_genesis_transaction(&self) -> zenon_nom::MomentumTransaction {
-        zenon_nom::MomentumTransaction::new(Momentum::default(), zenon_common::db::Patch::new())
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        None
-    }
-}
 
-impl zenon_chain::store::Momentum for ClosedMomentumStore {
-    fn identifier(&self) -> HashHeight {
-        HashHeight::ZERO
-    }
-    fn get_frontier_momentum(&self) -> Result<Option<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_momentum_by_hash(
-        &self,
-        _hash: Hash,
-    ) -> Result<Option<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_momentum_by_height(
-        &self,
-        _height: u64,
-    ) -> Result<Option<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_account_block(
-        &self,
-        _header: zenon_common::types::AccountHeader,
-    ) -> Result<Option<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_frontier_account_block(
-        &self,
-        _address: Address,
-    ) -> Result<Option<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_account_block_by_hash(
-        &self,
-        _hash: Hash,
-    ) -> Result<Option<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_account_block_by_height(
-        &self,
-        _address: Address,
-        _height: u64,
-    ) -> Result<Option<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_account_blocks_by_height(
-        &self,
-        _address: Address,
-        _height: u64,
-        _count: u64,
-    ) -> Result<Vec<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_momentums_by_hash(
-        &self,
-        _block_hash: Hash,
-        _higher: bool,
-        _count: u64,
-    ) -> Result<Vec<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
     fn get_momentums_by_height(
         &self,
         _height: u64,
         _higher: bool,
         _count: u64,
-    ) -> Result<Vec<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
+    ) -> Result<Vec<Momentum>, ChainError> {
+        Err(ChainError::Store(StoreError::Closed))
     }
+
     fn get_momentum_before_time(
         &self,
-        _timestamp: std::time::SystemTime,
-    ) -> Result<Option<Momentum>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
+        _timestamp: SystemTime,
+    ) -> Result<Option<Momentum>, ChainError> {
+        Err(ChainError::Store(StoreError::Closed))
     }
-    fn prefetch_momentum(
-        &self,
-        _momentum: &Momentum,
-    ) -> Result<DetailedMomentum, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
+
+    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
+        Err(ChainError::Store(StoreError::Closed))
     }
-    fn get_block_which_receives(
-        &self,
-        _hash: Hash,
-    ) -> Result<Option<zenon_nom::AccountBlock>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
+}
+
+/// Phase 3 §6.3 concrete `SealVerifier` integration test:
+/// verifies `LegacyDposV1` valid/invalid producer across live & forked branches plus PR #350
+/// non-canonical public-key/signature lengths (`0`, `31`, `33`, `63`, `65` -> `SealError` cleanly,
+/// never panicking).
+#[test]
+fn seal_verifier_legacy_dpos_v1_valid_invalid_and_pr350_lengths() {
+    let genesis_unix = 1_700_000_000u64;
+    let seed_a = [0x11u8; 32];
+    let seed_b = [0x22u8; 32];
+    let pk_a = ed25519_public_key(&seed_a);
+    let pk_b = ed25519_public_key(&seed_b);
+
+    let cfg = ConsensusConfig {
+        block_time: 2,
+        node_count: 2,
+        rand_count: 1,
+        counting_zts: ZNN_TOKEN_STANDARD,
+    };
+    let params = Arc::new(
+        ProtocolParams::alphanet()
+            .with_consensus_config(cfg)
+            .with_epoch_duration(Duration::from_secs(8)),
+    );
+
+    let genesis = make_signed_momentum(1, genesis_unix, Hash::ZERO, &seed_a, b"genesis");
+    let h2_a = make_signed_momentum(2, genesis_unix + 2, genesis.hash, &seed_a, b"a2");
+    let h2_b = make_signed_momentum(2, genesis_unix + 2, genesis.hash, &seed_b, b"b2");
+
+    let store_a = InMemoryMomentumStore::new(
+        vec![genesis.clone(), h2_a.clone()],
+        vec![make_delegation("pillar-a", &pk_a, 1000)],
+    );
+    let store_b = InMemoryMomentumStore::new(
+        vec![genesis.clone(), h2_b.clone()],
+        vec![make_delegation("pillar-b", &pk_b, 2000)],
+    );
+
+    let chain = MockChain::new(genesis.clone(), Some(store_a.clone()));
+    chain.put_store(h2_a.identifier(), store_a.clone());
+    chain.put_store(h2_b.identifier(), store_b.clone());
+
+    let cs = new_consensus_with_params(mem_backend(), chain, params, true);
+    let verifier = cs.seal_verifier();
+
+    // Tick 2 slot 0 = genesis + 8s; proof block is h2 (branch A -> pillar-a, branch B -> pillar-b).
+    let slot_ts = genesis_unix + 8;
+    let valid_a = make_signed_momentum(3, slot_ts, h2_a.hash, &seed_a, b"slot-a");
+    let valid_b = make_signed_momentum(3, slot_ts, h2_b.hash, &seed_b, b"slot-b");
+
+    // 1. Valid signed momentum accepted on its elected branch; rejected as ProducerInvalid on other branch.
+    verifier.verify_seal(&valid_a).expect("valid_a on live A");
+    assert!(matches!(
+        verifier.verify_seal(&valid_b),
+        Err(SealError::ProducerInvalid { expected, got })
+            if expected == pub_key_to_address(&pk_a) && got == pub_key_to_address(&pk_b)
+    ));
+    verifier
+        .verify_seal_at(h2_b.identifier(), &valid_b)
+        .expect("valid_b on pinned fork B");
+    assert!(matches!(
+        verifier.verify_seal_at(h2_b.identifier(), &valid_a),
+        Err(SealError::ProducerInvalid { expected, got })
+            if expected == pub_key_to_address(&pk_b) && got == pub_key_to_address(&pk_a)
+    ));
+
+    // 2. Hash tampering -> SealError::HashInvalid.
+    let mut bad_hash = valid_a.clone();
+    bad_hash.hash = Hash([0xFF; 32]);
+    assert!(matches!(
+        SealVerifier::verify_static_seal(&bad_hash),
+        Err(SealError::HashInvalid { .. })
+    ));
+
+    // 3. Empty signature / empty public key -> SignatureMissing / PublicKeyMissing.
+    let mut no_sig = valid_a.clone();
+    no_sig.signature.clear();
+    assert!(matches!(
+        SealVerifier::verify_static_seal(&no_sig),
+        Err(SealError::SignatureMissing)
+    ));
+
+    let mut no_pk = valid_a.clone();
+    no_pk.public_key.clear();
+    assert!(matches!(
+        SealVerifier::verify_static_seal(&no_pk),
+        Err(SealError::PublicKeyMissing)
+    ));
+
+    // 4. PR #350 strict length classification: bad pubkey lengths (31, 33) and bad sig lengths
+    //    (63, 65) + bit-flipped 64B sig MUST return SealError::SignatureInvalid without panicking.
+    for bad_pk_len in [1usize, 31, 33, 64] {
+        let mut m = valid_a.clone();
+        m.public_key = vec![0x42; bad_pk_len];
+        assert!(
+            matches!(verifier.verify_seal(&m), Err(SealError::SignatureInvalid)),
+            "expected SignatureInvalid for pubkey len {bad_pk_len}"
+        );
     }
-    fn get_block_confirmation_height(&self, _hash: Hash) -> Result<u64, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
+    for bad_sig_len in [1usize, 63, 65, 96] {
+        let mut m = valid_a.clone();
+        m.signature = vec![0x42; bad_sig_len];
+        assert!(
+            matches!(verifier.verify_seal(&m), Err(SealError::SignatureInvalid)),
+            "expected SignatureInvalid for sig len {bad_sig_len}"
+        );
     }
-    fn get_all_defined_sporks(
-        &self,
-    ) -> Result<Vec<zenon_abi::definition::Spork>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_active_pillars(
-        &self,
-    ) -> Result<Vec<zenon_abi::definition::PillarInfo>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn is_spork_active(
-        &self,
-        _implemented: &zenon_common::types::ImplementedSpork,
-    ) -> Result<bool, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_stake_beneficial_amount(
-        &self,
-        _addr: Address,
-    ) -> Result<BigInt, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_plasma_variables(
-        &self,
-    ) -> Result<zenon_abi::definition::PlasmaVariables, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_token_info_by_ts(
-        &self,
-        _ts: zenon_common::types::ZenonTokenStandard,
-    ) -> Result<zenon_abi::definition::TokenInfo, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn compute_pillar_delegations(
-        &self,
-    ) -> Result<Vec<PillarDelegationDetail>, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn get_account_store(&self, address: Address) -> Arc<dyn zenon_chain::store::Account> {
-        zenon_chain::account::new_account_store(address, new_mem_db())
-    }
-    fn get_account_db(&self, _address: Address) -> Arc<dyn zenon_common::db::Db> {
-        new_mem_db()
-    }
-    fn get_account_mailbox(&self, address: Address) -> Arc<dyn zenon_chain::store::AccountMailbox> {
-        zenon_chain::account::mailbox::new_account_mailbox(address, new_mem_db())
-    }
-    fn snapshot(&self) -> Arc<dyn zenon_chain::store::Momentum> {
-        Arc::new(Self)
-    }
-    fn changes(&self) -> Result<zenon_common::db::Patch, zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
-    fn add_account_block_transaction(
-        &self,
-        _header: zenon_common::types::AccountHeader,
-        _patch: Option<&zenon_common::db::Patch>,
-    ) -> Result<(), zenon_chain::ChainError> {
-        Err(zenon_chain::ChainError::Db(
-            zenon_common::db::DbError::Closed,
-        ))
-    }
+    let mut flipped_sig = valid_a.clone();
+    flipped_sig.signature[0] ^= 0x01;
+    assert!(matches!(
+        verifier.verify_seal(&flipped_sig),
+        Err(SealError::SignatureInvalid)
+    ));
+}
+
+/// Phase 3 `FinalityWatermark` integration test on real persistent `VersionedStore::open_redb`:
+/// - Default `finalized_height == 0` preserves Go's exact `30`-deep reorg window (`40 -> 10` allowed).
+/// - Raising `finalized_height > 0` monotonically clamps `pop_to(target < finalized_height)` with
+///   `StoreError::Finalized { requested, finalized }`, while allowing `pop_to(finalized_height)`.
+#[test]
+fn finality_watermark_default_zero_preserves_30_deep_cap_and_nonzero_clamps_pop() {
+    const GO_MAX_REORG_DEPTH: u64 = 30;
+
+    let dir = ScratchDir::new("zenon_consensus_finality_watermark").expect("scratch dir");
+    let mut store =
+        VersionedStore::open_redb(dir.path(), StoreConfig::default()).expect("open redb store");
+
+    let commit_range = |store: &mut VersionedStore, from: u64, to: u64| {
+        let mut prev = if from == 1 {
+            Hash::ZERO
+        } else {
+            store.frontier_view().frontier().hash
+        };
+        for h in from..=to {
+            let m = make_momentum(h, 1_700_000_000 + h * 10, prev, &make_pubkey(0xCC), 0xF1);
+            let proto = m.serialize().expect("serialize momentum");
+            store
+                .stage_momentum(MomentumCommitInput {
+                    identifier: m.identifier(),
+                    momentum_proto: proto,
+                    nom_patch: Patch::new(),
+                    chain_cache_patch: Patch::new(),
+                    consensus_ops: Vec::new(),
+                    meta_ops: Vec::new(),
+                })
+                .expect("stage momentum");
+            prev = m.hash;
+        }
+        store.drain().expect("drain momentums");
+    };
+
+    commit_range(&mut store, 1, 40);
+    assert_eq!(store.frontier_view().frontier().height, 40);
+
+    // 1. Default `finalized_height == 0`: Go's exact 30-deep reorg cap applies unchanged
+    //    (depth 30 -> 40 - 30 = 10 allowed; depth 31 -> 40 - 31 = 9 rejected by 30-deep policy).
+    let tip = store.frontier_view().frontier().height;
+    let watermark = store.finality();
+    assert_eq!(watermark.get(), 0);
+    assert!(watermark.check_pop(10).is_ok());
+    assert!(tip - 10 <= GO_MAX_REORG_DEPTH);
+    assert!(tip - 9 > GO_MAX_REORG_DEPTH);
+
+    // Actually pop 30 momentums (40 -> 10) under default finalized_height == 0!
+    store
+        .pop_to(10)
+        .expect("30-deep pop_to(10) allowed when finalized == 0");
+    assert_eq!(store.frontier_view().frontier().height, 10);
+
+    // Re-commit heights 11..=40 to test nonzero finality watermark clamping.
+    commit_range(&mut store, 11, 40);
+    assert_eq!(store.frontier_view().frontier().height, 40);
+
+    // 2. Monotonic watermark advancement: advance(25) -> 25; advance(20) MUST NOT regress (< 25).
+    assert_eq!(watermark.advance(25), 25);
+    assert_eq!(watermark.advance(20), 25);
+    assert_eq!(watermark.get(), 25);
+
+    // 3. Reorg below finalized_height=25 (even though depth 40-24=16 <= 30!) MUST fail with Finalized.
+    let err = store
+        .pop_to(24)
+        .expect_err("pop_to(24) below finalized_height=25 must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::Finalized {
+                requested: 24,
+                finalized: 25
+            }
+        ),
+        "expected StoreError::Finalized {{ requested: 24, finalized: 25 }}, got {err:?}"
+    );
+    assert_eq!(store.frontier_view().frontier().height, 40);
+
+    // 4. Reorg landing AT finalized_height=25 (depth 15 <= 30) succeeds cleanly!
+    store
+        .pop_to(25)
+        .expect("pop_to(25) at finalized_height=25 must succeed");
+    assert_eq!(store.frontier_view().frontier().height, 25);
+
+    // 5. Further single pop (25 -> 24) MUST also be blocked by finalized_height=25!
+    let pop_err = store
+        .pop()
+        .expect_err("pop() below finalized_height=25 must fail");
+    assert!(
+        matches!(
+            pop_err,
+            StoreError::Finalized {
+                requested: 24,
+                finalized: 25
+            }
+        ),
+        "expected StoreError::Finalized from pop(), got {pop_err:?}"
+    );
+    assert_eq!(store.frontier_view().frontier().height, 25);
+
+    store.stop().expect("stop store");
 }

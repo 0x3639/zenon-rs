@@ -1,8 +1,11 @@
 //! Spork-gated dual-stack P2P server transitioning atomically from legacy
-//! devp2p/RLPx to libp2p when `Libp2pSpork` activates (`p2p/switcher/server.go`).
+//! devp2p/RLPx to the libp2p protocol when `Libp2pSpork` activates
+//! (`p2p/switcher/server.go`). The post-spork backend is P2P-A
+//! ([`crate::modern::backend::ModernBackend`] on [`crate::modern::ModernServer`]), the sole
+//! post-`Libp2pSpork` network since Phase 8.
 //!
 //! Concurrency & locking discipline (`OWNERSHIP.tsv` row 40):
-//! - `active: ArcSwapOption<ActiveBackend>` serves lock-free reads for
+//! - `active: AtomicView<Option<Arc<dyn Server>>>` serves lock-free reads for
 //!   `peers()`, `peer_count()`, `add_peer()`, and `self_node()`.
 //! - `lifecycle: tokio::sync::Mutex<SwitcherLifecycle>` serializes `start()`,
 //!   `stop()`, and Stage 1 / Stage 3 of `swap()` without blocking Tokio worker
@@ -16,18 +19,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
-use futures::future::BoxFuture;
 use k256::ecdsa::SigningKey;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::atomic_view::AtomicView;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
+use zenon_common::{zerror, zinfo, zwarn};
 
 use super::oracle::SporkOracle;
 use crate::config::P2pBackend;
 use crate::discover::{Node, NodeId};
 use crate::legacy::{LegacyServerConfig, LegacyServerHandle};
-use crate::libp2p::{AddrInfo, Libp2pServerConfig, Libp2pServerHandle};
+use crate::message::BoxFuture;
+use crate::modern::backend::{AddrInfo, ModernBackendConfig, ModernBackendHandle};
 use crate::peer::Peer;
 use crate::peer_error::P2pError;
 use crate::protocol::Protocol;
@@ -69,6 +75,9 @@ pub struct SwitcherConfig {
 
     // ---- activation gate ----
     pub oracle: Option<Arc<dyn SporkOracle>>,
+    /// Optional event-driven wakeup triggered when a spork activates (avoids waiting for
+    /// `poll_interval`; `poll_interval` remains as fallback).
+    pub activation_notify: Option<Arc<Notify>>,
     pub p2p_backend: P2pBackend,
 
     // ---- timing parameters (per-instance; zero mutable globals) ----
@@ -97,6 +106,7 @@ impl Default for SwitcherConfig {
             nat_port_map: false,
             peerstore_dir: String::new(),
             oracle: None,
+            activation_notify: None,
             p2p_backend: P2pBackend::default(),
             poll_interval: DEFAULT_SPORK_POLL_INTERVAL,
             swap_retry_base: DEFAULT_SWAP_RETRY_BASE,
@@ -106,9 +116,6 @@ impl Default for SwitcherConfig {
         }
     }
 }
-
-/// Sized wrapper around `Arc<dyn Server>` for `ArcSwapOption` storage.
-struct ActiveBackend(Arc<dyn Server>);
 
 struct SwitcherLifecycle {
     stop_token: Option<CancellationToken>,
@@ -121,13 +128,18 @@ struct SwitcherLifecycle {
 pub struct SwitcherServer {
     cfg: SwitcherConfig,
     lifecycle: AsyncMutex<SwitcherLifecycle>,
-    active: ArcSwapOption<ActiveBackend>,
+    active: AtomicView<Option<Arc<dyn Server>>>,
+    activation_notify: Arc<Notify>,
     swap_once: AtomicBool,
     empty_bootstrap_warned: AtomicBool,
 }
 
 impl SwitcherServer {
     pub fn new(cfg: SwitcherConfig) -> Arc<Self> {
+        let activation_notify = cfg
+            .activation_notify
+            .clone()
+            .unwrap_or_else(|| Arc::new(Notify::new()));
         Arc::new(Self {
             cfg,
             lifecycle: AsyncMutex::new(SwitcherLifecycle {
@@ -136,15 +148,25 @@ impl SwitcherServer {
                 libp2p: None,
                 watcher: None,
             }),
-            active: ArcSwapOption::from(None),
+            active: AtomicView::new(Arc::new(None)),
+            activation_notify,
             swap_once: AtomicBool::new(false),
             empty_bootstrap_warned: AtomicBool::new(false),
         })
     }
 
+    /// Signals the activation watcher immediately when a spork event fires (event-driven
+    /// transition without waiting for the fallback poll tick).
+    ///
+    /// Wired to `zenon-node`'s `Chain` spork activation listener; the swap starts the P2P-A
+    /// backend ([`ModernBackend`](crate::modern::backend::ModernBackend)).
+    pub fn notify_activation(&self) {
+        self.activation_notify.notify_waiters();
+    }
+
     /// Returns a clone of the currently active backend, if any (lock-free).
     pub fn active_backend(&self) -> Option<Arc<dyn Server>> {
-        self.active.load_full().map(|b| Arc::clone(&b.0))
+        self.active.load().as_ref().clone()
     }
 
     /// Launches the switcher and the selected transport backend (`Server.Start`).
@@ -179,13 +201,15 @@ impl SwitcherServer {
 
         let result = match self.cfg.p2p_backend.as_str() {
             P2pBackend::LIBP2P => {
-                tracing::info!(
+                zinfo!(
+                    target: targets::P2P,
                     "P2PBackend=libp2p; starting libp2p backend directly (skipping spork oracle)"
                 );
                 self.start_libp2p_locked(&mut state).await
             }
             P2pBackend::LEGACY => {
-                tracing::warn!(
+                zwarn!(
+                    target: targets::P2P,
                     "P2PBackend=legacy; starting legacy backend (will not swap to libp2p)"
                 );
                 self.start_legacy_locked(&mut state).await
@@ -198,17 +222,20 @@ impl SwitcherServer {
                     .as_ref()
                     .is_some_and(|o| o.is_libp2p_active());
                 if libp2p_active {
-                    tracing::info!(
+                    zinfo!(
+                        target: targets::P2P,
                         "libp2p spork already active on local chain; starting libp2p backend directly"
                     );
                     self.start_libp2p_locked(&mut state).await
                 } else {
-                    tracing::info!(
+                    zinfo!(
+                        target: targets::P2P,
                         "libp2p spork not active; starting legacy (devp2p/RLPX) backend"
                     );
                     if self.cfg.libp2p_bootstrap_peers.is_empty() {
                         self.empty_bootstrap_warned.store(true, Ordering::Release);
-                        tracing::warn!(
+                        zwarn!(
+                            target: targets::P2P,
                             "libp2p bootstrap list is empty; after the activation spork this node will rely on its peer database and inbound connections — populate Net.BootstrapPeers before activation is scheduled"
                         );
                     }
@@ -222,7 +249,8 @@ impl SwitcherServer {
                                     srv.watch_activation(oracle, token).await;
                                 }));
                             } else {
-                                tracing::warn!(
+                                zwarn!(
+                                    target: targets::P2P,
                                     "no spork oracle configured; activation watcher not started"
                                 );
                             }
@@ -249,7 +277,7 @@ impl SwitcherServer {
                 return;
             };
             token.cancel();
-            self.active.store(None);
+            self.active.store(Arc::new(None));
             (
                 state.legacy.take(),
                 state.libp2p.take(),
@@ -309,7 +337,7 @@ impl SwitcherServer {
             )));
         }
         state.legacy = Some(Arc::clone(&backend));
-        self.active.store(Some(Arc::new(ActiveBackend(backend))));
+        self.active.store(Arc::new(Some(backend)));
         Ok(())
     }
 
@@ -326,7 +354,7 @@ impl SwitcherServer {
             )));
         }
         state.libp2p = Some(Arc::clone(&backend));
-        self.active.store(Some(Arc::new(ActiveBackend(backend))));
+        self.active.store(Arc::new(Some(backend)));
         Ok(())
     }
 
@@ -346,8 +374,9 @@ impl SwitcherServer {
         }))
     }
 
+    /// Builds the post-spork P2P-A backend (the only libp2p-protocol implementation).
     fn build_libp2p(&self) -> Arc<dyn Server> {
-        Arc::new(Libp2pServerHandle::new(Libp2pServerConfig {
+        Arc::new(ModernBackendHandle::new(ModernBackendConfig {
             private_key: self.cfg.private_key.clone(),
             name: self.cfg.name.clone(),
             max_peers: self.cfg.max_peers,
@@ -360,7 +389,7 @@ impl SwitcherServer {
             peerstore_dir: self.cfg.peerstore_dir.clone(),
             listen_addr: self.cfg.listen_addr.clone(),
             protocols: self.cfg.protocols.clone(),
-            ..Libp2pServerConfig::default()
+            ..ModernBackendConfig::default()
         }))
     }
 
@@ -379,8 +408,21 @@ impl SwitcherServer {
         ticker.tick().await;
 
         loop {
+            let notified = self.activation_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if oracle.is_libp2p_active() {
+                self.swap().await;
+                return;
+            }
             tokio::select! {
                 _ = stop_token.cancelled() => return,
+                _ = notified => {
+                    if oracle.is_libp2p_active() {
+                        self.swap().await;
+                        return;
+                    }
+                }
                 _ = ticker.tick() => {
                     if oracle.is_libp2p_active() {
                         self.swap().await;
@@ -401,7 +443,10 @@ impl SwitcherServer {
             return;
         }
 
-        tracing::info!("libp2p spork EnforcementHeight reached; swapping to libp2p backend");
+        zinfo!(
+            target: targets::P2P,
+            "libp2p spork EnforcementHeight reached; swapping to libp2p backend"
+        );
 
         // Stage 1: detach legacy from active state under the lock, then stop it
         // outside the lock so readers observe an empty peer set rather than blocking.
@@ -412,7 +457,7 @@ impl SwitcherServer {
             };
             let token = token.clone();
             let legacy_srv = state.legacy.take();
-            self.active.store(None);
+            self.active.store(Arc::new(None));
             (token, legacy_srv)
         };
 
@@ -446,7 +491,8 @@ impl SwitcherServer {
             match candidate.start().await {
                 Ok(()) => {
                     if attempt > 1 {
-                        tracing::info!(
+                        zinfo!(
+                            target: targets::P2P,
                             attempts = attempt,
                             "libp2p backend started during swap after retries"
                         );
@@ -454,9 +500,10 @@ impl SwitcherServer {
                     break candidate;
                 }
                 Err(err) => {
-                    tracing::error!(
-                        %err,
-                        attempt,
+                    zerror!(
+                        target: targets::P2P,
+                        err = %err,
+                        attempt = attempt,
                         next_retry = ?delay,
                         "failed to start libp2p backend during swap; node has no active network listener; will retry"
                     );
@@ -480,8 +527,7 @@ impl SwitcherServer {
                 false
             } else {
                 state.libp2p = Some(Arc::clone(&new_backend));
-                self.active
-                    .store(Some(Arc::new(ActiveBackend(Arc::clone(&new_backend)))));
+                self.active.store(Arc::new(Some(Arc::clone(&new_backend))));
                 true
             }
         };
@@ -491,7 +537,7 @@ impl SwitcherServer {
             return;
         }
 
-        tracing::info!("libp2p swap complete");
+        zinfo!(target: targets::P2P, "libp2p swap complete");
     }
 
     #[cfg(test)]
@@ -572,8 +618,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
-    use parking_lot::Mutex as SyncMutex;
     use tokio::sync::mpsc;
+    use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
     use crate::config::generate_key;
@@ -840,10 +886,10 @@ mod tests {
         );
 
         let oracle2 = FakeOracle::new(false);
-        let peer_id = crate::libp2p::peer_id_from_ecdsa(&generate_key()).expect("peer id");
+        let peer_id = crate::modern::backend::peer_id_from_ecdsa(&generate_key());
         let (srv2, _, _) = new_mock_server_with(Some(oracle2), |cfg| {
             cfg.libp2p_bootstrap_peers = vec![AddrInfo {
-                id: peer_id,
+                id: peer_id.clone(),
                 addrs: Vec::new(),
             }];
         });
@@ -1201,5 +1247,138 @@ mod tests {
             srv.stop_server().await;
             assert!(failing.is_stopped());
         }
+    }
+
+    /// Relay protocol: on every adopted peer sends `relay-from-<name>` and reports
+    /// `(transport network, received text)`.
+    fn relay_protocol(name: &'static str, tx: mpsc::UnboundedSender<(String, String)>) -> Protocol {
+        Protocol {
+            name: "znn".to_owned(),
+            version: 61,
+            length: 9,
+            run: Arc::new(move |peer, rw| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    crate::message::send(&*rw, 0, &format!("relay-from-{name}")).await?;
+                    let mut msg = rw.read_msg().await?;
+                    let text: String = msg.decode()?;
+                    let _ = tx.send((peer.remote_addr().network().to_owned(), text));
+                    if let Some(closed) = rw.closed() {
+                        closed.cancelled().await;
+                    }
+                    Ok(())
+                })
+            }),
+        }
+    }
+
+    async fn recv_relay(
+        rx: &mut mpsc::UnboundedReceiver<(String, String)>,
+        want_network: &str,
+        want_text: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (net, text) = tokio::time::timeout(left, rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no {want_network} relay message {want_text:?}"))
+                .expect("relay channel closed");
+            if net == want_network && text == want_text {
+                return;
+            }
+        }
+    }
+
+    /// Phase 8 cutover: two real switchers peer over DevP2P/RLPx, the `Libp2pSpork` activates,
+    /// both swap atomically to the P2P-A backend on the same port, reconnect over
+    /// `TCP + Noise XX + Yamux` (`/znn/eth/1`), and relay protocol messages again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn real_switchers_cut_over_from_devp2p_to_p2p_a_and_relay_messages() {
+        let oracle_a = FakeOracle::new(false);
+        let oracle_b = FakeOracle::new(false);
+        let key_a = generate_key();
+        let key_b = generate_key();
+        let port_a = free_port();
+        let port_b = free_port();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+
+        let b_node = Node::new(
+            crate::discover::pubkey_id(key_b.verifying_key()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port_b,
+            port_b,
+        );
+        let b_libp2p = AddrInfo {
+            id: crate::modern::backend::peer_id_from_ecdsa(&key_b),
+            addrs: vec![format!("/ip4/127.0.0.1/tcp/{port_b}").parse().unwrap()],
+        };
+
+        let srv_b = SwitcherServer::new(SwitcherConfig {
+            private_key: Some(key_b),
+            name: "switcher-b".to_owned(),
+            max_peers: 8,
+            listen_addr: format!("127.0.0.1:{port_b}"),
+            protocols: vec![relay_protocol("b", tx_b)],
+            oracle: Some(Arc::clone(&oracle_b) as Arc<dyn SporkOracle>),
+            poll_interval: Duration::from_millis(20),
+            ..SwitcherConfig::default()
+        });
+        let srv_a = SwitcherServer::new(SwitcherConfig {
+            private_key: Some(key_a),
+            name: "switcher-a".to_owned(),
+            max_peers: 8,
+            min_connected_peers: 1,
+            listen_addr: format!("127.0.0.1:{port_a}"),
+            protocols: vec![relay_protocol("a", tx_a)],
+            libp2p_bootstrap_peers: vec![b_libp2p],
+            oracle: Some(Arc::clone(&oracle_a) as Arc<dyn SporkOracle>),
+            poll_interval: Duration::from_millis(20),
+            ..SwitcherConfig::default()
+        });
+        srv_b.start_server().await.expect("start B (legacy)");
+        srv_a.start_server().await.expect("start A (legacy)");
+
+        // 1. DevP2P/RLPx: A dials B, both relay over `tcp` (RLPx) peers.
+        srv_a.add_peer(b_node);
+        recv_relay(&mut rx_a, "tcp", "relay-from-b").await;
+        recv_relay(&mut rx_b, "tcp", "relay-from-a").await;
+        assert_eq!(srv_a.peer_count(), 1);
+
+        // 2. Spork activates: both swap to P2P-A on the same ports (legacy unbinds first). B
+        //    swaps first so A's immediate bootstrap dial finds B's P2P-A listener (otherwise a
+        //    failed first dial waits for the 30s bootstrap redial, like Go).
+        let b_legacy = srv_b.active_backend().expect("B legacy backend");
+        oracle_b.set_active(true);
+        srv_b.notify_activation();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while srv_b
+            .active_backend()
+            .is_none_or(|cur| Arc::ptr_eq(&cur, &b_legacy))
+        {
+            assert!(Instant::now() < deadline, "B did not swap to P2P-A");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        oracle_a.set_active(true);
+        srv_a.notify_activation();
+
+        // 3. A reconnects to B over P2P-A (`libp2p` network) and both relay again.
+        recv_relay(&mut rx_a, "libp2p", "relay-from-b").await;
+        recv_relay(&mut rx_b, "libp2p", "relay-from-a").await;
+        let a_backend = srv_a.active_backend().expect("A active backend");
+        assert_eq!(a_backend.peer_count(), 1);
+        let a_peer = &srv_a.peers()[0];
+        assert_eq!(a_peer.remote_addr().network(), "libp2p");
+        assert_eq!(a_peer.name(), "switcher-b");
+        assert_eq!(srv_b.peers()[0].name(), "switcher-a");
+        assert_eq!(srv_a.self_node().tcp, port_a);
+
+        tokio::time::timeout(Duration::from_secs(10), srv_a.stop_server())
+            .await
+            .expect("stop A");
+        tokio::time::timeout(Duration::from_secs(10), srv_b.stop_server())
+            .await
+            .expect("stop B");
     }
 }

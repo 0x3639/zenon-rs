@@ -4,17 +4,16 @@
 
 use std::sync::LazyLock;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use zenon_common::bytes::join_bytes;
-use zenon_common::db::Db;
-use zenon_common::errors::deal_with_err;
+use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash};
 
-use crate::abi::{AbiContract, AbiValue, GoString};
+use crate::abi::{AbiContract, GoString};
 use crate::constants::VmError;
 
 use super::error::DefinitionError;
+use super::macros::{collect_skip_nonexistent, decode_var_values, get_or_empty, key_with_prefix};
 use super::serde_helpers::{bigint_number, bigint_string};
 
 pub const VOTING_STATUS: u8 = 0;
@@ -23,71 +22,17 @@ pub const PAID_STATUS: u8 = 2;
 pub const CLOSED_STATUS: u8 = 3;
 pub const COMPLETED_STATUS: u8 = 4;
 
-pub const JSON_ACCELERATOR: &str = r#"
-	[
-		{"type":"function","name":"Update", "inputs":[]},
-		{"type":"function","name":"Donate", "inputs":[]},
-		
-		{"type":"function","name":"CreateProject", "inputs":[
-			{"name":"name","type":"string"},
-			{"name":"description","type":"string"},
-			{"name":"url","type":"string"},
-			{"name":"znnFundsNeeded","type":"uint256"},
-			{"name":"qsrFundsNeeded","type":"uint256"}
-		]},
-		{"type":"function","name":"AddPhase", "inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"name","type":"string"},
-			{"name":"description","type":"string"},
-			{"name":"url","type":"string"},
-			{"name":"znnFundsNeeded","type":"uint256"},
-			{"name":"qsrFundsNeeded","type":"uint256"}
-		]},
-		{"type":"function","name":"UpdatePhase", "inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"name","type":"string"},
-			{"name":"description","type":"string"},
-			{"name":"url","type":"string"},
-			{"name":"znnFundsNeeded","type":"uint256"},
-			{"name":"qsrFundsNeeded","type":"uint256"}
-		]},
-		{"type":"function","name":"VoteByName","inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"name","type":"string"},
-			{"name":"vote","type":"uint8"}
-		]},
-		{"type":"function","name":"VoteByProdAddress","inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"vote","type":"uint8"}
-		]},
-
-		{"type":"variable","name":"project","inputs":[
-			{"name":"id", "type":"hash"},
-			{"name":"owner","type":"address"},
-			{"name":"name","type":"string"},
-			{"name":"description","type":"string"},
-			{"name":"url","type":"string"},
-			{"name":"znnFundsNeeded","type":"uint256"},
-			{"name":"qsrFundsNeeded","type":"uint256"},
-			{"name":"creationTimestamp","type":"int64"},
-			{"name":"lastUpdateTimestamp","type":"int64"},
-			{"name":"status","type":"uint8"},
-			{"name":"phaseIds","type":"hash[]"}
-		]},
-
-		{"type":"variable","name":"phase","inputs":[
-			{"name":"id", "type":"hash"},
-			{"name":"projectId", "type":"hash"},
-			{"name":"name","type":"string"},
-			{"name":"description","type":"string"},
-			{"name":"url","type":"string"},
-			{"name":"znnFundsNeeded","type":"uint256"},
-			{"name":"qsrFundsNeeded","type":"uint256"},
-			{"name":"creationTimestamp","type":"int64"},
-			{"name":"acceptedTimestamp","type":"int64"},
-			{"name":"status","type":"uint8"}
-		]}
-	]"#;
+pub const JSON_ACCELERATOR: &str = r#"[
+	{"type":"function","name":"Update","inputs":[]},
+	{"type":"function","name":"Donate","inputs":[]},
+	{"type":"function","name":"CreateProject","inputs":[{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"url","type":"string"},{"name":"znnFundsNeeded","type":"uint256"},{"name":"qsrFundsNeeded","type":"uint256"}]},
+	{"type":"function","name":"AddPhase","inputs":[{"name":"id","type":"hash"},{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"url","type":"string"},{"name":"znnFundsNeeded","type":"uint256"},{"name":"qsrFundsNeeded","type":"uint256"}]},
+	{"type":"function","name":"UpdatePhase","inputs":[{"name":"id","type":"hash"},{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"url","type":"string"},{"name":"znnFundsNeeded","type":"uint256"},{"name":"qsrFundsNeeded","type":"uint256"}]},
+	{"type":"function","name":"VoteByName","inputs":[{"name":"id","type":"hash"},{"name":"name","type":"string"},{"name":"vote","type":"uint8"}]},
+	{"type":"function","name":"VoteByProdAddress","inputs":[{"name":"id","type":"hash"},{"name":"vote","type":"uint8"}]},
+	{"type":"variable","name":"project","inputs":[{"name":"id","type":"hash"},{"name":"owner","type":"address"},{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"url","type":"string"},{"name":"znnFundsNeeded","type":"uint256"},{"name":"qsrFundsNeeded","type":"uint256"},{"name":"creationTimestamp","type":"int64"},{"name":"lastUpdateTimestamp","type":"int64"},{"name":"status","type":"uint8"},{"name":"phaseIds","type":"hash[]"}]},
+	{"type":"variable","name":"phase","inputs":[{"name":"id","type":"hash"},{"name":"projectId","type":"hash"},{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"url","type":"string"},{"name":"znnFundsNeeded","type":"uint256"},{"name":"qsrFundsNeeded","type":"uint256"},{"name":"creationTimestamp","type":"int64"},{"name":"acceptedTimestamp","type":"int64"},{"name":"status","type":"uint8"}]}
+]"#;
 
 pub const CREATE_PROJECT_METHOD_NAME: &str = "CreateProject";
 pub const ADD_PHASE_METHOD_NAME: &str = "AddPhase";
@@ -99,9 +44,9 @@ pub const PHASE_VARIABLE_NAME: &str = "phase";
 pub const PROJECT_KEY_PREFIX: u8 = 12;
 pub const PHASE_KEY_PREFIX: u8 = 13;
 
-/// Parsed ABI of the accelerator embedded contract (`definition.ABIAccelerator`).
-pub static ABI_ACCELERATOR: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_ACCELERATOR));
+pub static ABI_ACCELERATOR: LazyLock<AbiContract> = LazyLock::new(|| {
+    AbiContract::from_json(JSON_ACCELERATOR).expect("valid static embedded ABI JSON")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceleratorParam {
@@ -109,8 +54,8 @@ pub struct AcceleratorParam {
     pub name: GoString,
     pub description: GoString,
     pub url: GoString,
-    pub znn_funds_needed: BigInt,
-    pub qsr_funds_needed: BigInt,
+    pub znn_funds_needed: I512,
+    pub qsr_funds_needed: I512,
 }
 
 impl AcceleratorParam {
@@ -120,23 +65,23 @@ impl AcceleratorParam {
             .into_iter();
         Ok(Self {
             id: Hash::ZERO,
-            name: vals.next().unwrap().into_go_string()?,
-            description: vals.next().unwrap().into_go_string()?,
-            url: vals.next().unwrap().into_go_string()?,
-            znn_funds_needed: vals.next().unwrap().into_big_int()?,
-            qsr_funds_needed: vals.next().unwrap().into_big_int()?,
+            name: abi_next!(vals),
+            description: abi_next!(vals),
+            url: abi_next!(vals),
+            znn_funds_needed: abi_next!(vals),
+            qsr_funds_needed: abi_next!(vals),
         })
     }
 
     pub fn pack_create_project(&self) -> Result<Vec<u8>, DefinitionError> {
         Ok(ABI_ACCELERATOR.pack_method(
             CREATE_PROJECT_METHOD_NAME,
-            &[
-                AbiValue::from(&self.name),
-                AbiValue::from(&self.description),
-                AbiValue::from(&self.url),
-                AbiValue::from(&self.znn_funds_needed),
-                AbiValue::from(&self.qsr_funds_needed),
+            abi_vals![
+                self.name,
+                self.description,
+                self.url,
+                self.znn_funds_needed,
+                self.qsr_funds_needed
             ],
         )?)
     }
@@ -144,25 +89,25 @@ impl AcceleratorParam {
     pub fn unpack_phase_method(method: &str, input: &[u8]) -> Result<Self, DefinitionError> {
         let mut vals = ABI_ACCELERATOR.unpack_method(method, input)?.into_iter();
         Ok(Self {
-            id: vals.next().unwrap().into_hash()?,
-            name: vals.next().unwrap().into_go_string()?,
-            description: vals.next().unwrap().into_go_string()?,
-            url: vals.next().unwrap().into_go_string()?,
-            znn_funds_needed: vals.next().unwrap().into_big_int()?,
-            qsr_funds_needed: vals.next().unwrap().into_big_int()?,
+            id: abi_next!(vals),
+            name: abi_next!(vals),
+            description: abi_next!(vals),
+            url: abi_next!(vals),
+            znn_funds_needed: abi_next!(vals),
+            qsr_funds_needed: abi_next!(vals),
         })
     }
 
     pub fn pack_phase_method(&self, method: &str) -> Result<Vec<u8>, DefinitionError> {
         Ok(ABI_ACCELERATOR.pack_method(
             method,
-            &[
-                self.id.into(),
-                AbiValue::from(&self.name),
-                AbiValue::from(&self.description),
-                AbiValue::from(&self.url),
-                AbiValue::from(&self.znn_funds_needed),
-                AbiValue::from(&self.qsr_funds_needed),
+            abi_vals![
+                self.id,
+                self.name,
+                self.description,
+                self.url,
+                self.znn_funds_needed,
+                self.qsr_funds_needed
             ],
         )?)
     }
@@ -181,9 +126,9 @@ pub struct Project {
     #[serde(rename = "url")]
     pub url: GoString,
     #[serde(rename = "znnFundsNeeded", with = "bigint_number")]
-    pub znn_funds_needed: BigInt,
+    pub znn_funds_needed: I512,
     #[serde(rename = "qsrFundsNeeded", with = "bigint_number")]
-    pub qsr_funds_needed: BigInt,
+    pub qsr_funds_needed: I512,
     #[serde(rename = "creationTimestamp")]
     pub creation_timestamp: i64,
     #[serde(rename = "lastUpdateTimestamp")]
@@ -196,62 +141,62 @@ pub struct Project {
 
 impl Project {
     pub fn key(&self) -> Vec<u8> {
-        join_bytes(&[&[PROJECT_KEY_PREFIX], self.id.bytes()])
+        key_with_prefix(PROJECT_KEY_PREFIX, &[self.id.bytes()])
     }
 
     pub fn data(&self) -> Vec<u8> {
         ABI_ACCELERATOR.pack_variable_panic(
             PROJECT_VARIABLE_NAME,
-            &[
-                self.id.into(),
-                self.owner.into(),
-                AbiValue::from(&self.name),
-                AbiValue::from(&self.description),
-                AbiValue::from(&self.url),
-                AbiValue::from(&self.znn_funds_needed),
-                AbiValue::from(&self.qsr_funds_needed),
-                self.creation_timestamp.into(),
-                self.last_update_timestamp.into(),
-                self.status.into(),
-                self.phase_ids.as_slice().into(),
+            abi_vals![
+                self.id,
+                self.owner,
+                self.name,
+                self.description,
+                self.url,
+                self.znn_funds_needed,
+                self.qsr_funds_needed,
+                self.creation_timestamp,
+                self.last_update_timestamp,
+                self.status,
+                self.phase_ids
             ],
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 
-    pub fn get_current_phase(&self, db: &dyn Db) -> Result<Phase, DefinitionError> {
-        if let Some(&last_id) = self.phase_ids.last() {
-            get_phase_entry(db, last_id)
-        } else {
-            Err(VmError::DataNonExistent.into())
-        }
+    pub fn get_current_phase(&self, db: &dyn KvRead) -> Result<Phase, DefinitionError> {
+        self.phase_ids
+            .last()
+            .copied()
+            .ok_or_else(|| DefinitionError::from(VmError::DataNonExistent))
+            .and_then(|last_id| get_phase_entry(db, last_id))
     }
 }
 
-fn parse_project(data: &[u8]) -> Project {
-    let mut vals = ABI_ACCELERATOR
-        .unpack_variable_panic(PROJECT_VARIABLE_NAME, data)
-        .into_iter();
-    Project {
-        id: deal_with_err(vals.next().unwrap().into_hash()),
-        owner: deal_with_err(vals.next().unwrap().into_address()),
-        name: deal_with_err(vals.next().unwrap().into_go_string()),
-        description: deal_with_err(vals.next().unwrap().into_go_string()),
-        url: deal_with_err(vals.next().unwrap().into_go_string()),
-        znn_funds_needed: deal_with_err(vals.next().unwrap().into_big_int()),
-        qsr_funds_needed: deal_with_err(vals.next().unwrap().into_big_int()),
-        creation_timestamp: deal_with_err(vals.next().unwrap().into_i64()),
-        last_update_timestamp: deal_with_err(vals.next().unwrap().into_i64()),
-        status: deal_with_err(vals.next().unwrap().into_u8()),
-        phase_ids: deal_with_err(vals.next().unwrap().into_vec_hash()),
-    }
+fn parse_project(data: &[u8]) -> Result<Project, DefinitionError> {
+    let mut vals = decode_var_values(&ABI_ACCELERATOR, PROJECT_VARIABLE_NAME, data)?;
+    Ok(Project {
+        id: abi_next!(vals),
+        owner: abi_next!(vals),
+        name: abi_next!(vals),
+        description: abi_next!(vals),
+        url: abi_next!(vals),
+        znn_funds_needed: abi_next!(vals),
+        qsr_funds_needed: abi_next!(vals),
+        creation_timestamp: abi_next!(vals),
+        last_update_timestamp: abi_next!(vals),
+        status: abi_next!(vals),
+        phase_ids: abi_next!(vals),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,9 +212,9 @@ pub struct Phase {
     #[serde(rename = "url")]
     pub url: GoString,
     #[serde(rename = "znnFundsNeeded", with = "bigint_string")]
-    pub znn_funds_needed: BigInt,
+    pub znn_funds_needed: I512,
     #[serde(rename = "qsrFundsNeeded", with = "bigint_string")]
-    pub qsr_funds_needed: BigInt,
+    pub qsr_funds_needed: I512,
     #[serde(rename = "creationTimestamp")]
     pub creation_timestamp: i64,
     #[serde(rename = "acceptedTimestamp")]
@@ -280,91 +225,64 @@ pub struct Phase {
 
 impl Phase {
     pub fn key(&self) -> Vec<u8> {
-        join_bytes(&[&[PHASE_KEY_PREFIX], self.id.bytes()])
+        key_with_prefix(PHASE_KEY_PREFIX, &[self.id.bytes()])
     }
 
     pub fn data(&self) -> Vec<u8> {
         ABI_ACCELERATOR.pack_variable_panic(
             PHASE_VARIABLE_NAME,
-            &[
-                self.id.into(),
-                self.project_id.into(),
-                AbiValue::from(&self.name),
-                AbiValue::from(&self.description),
-                AbiValue::from(&self.url),
-                AbiValue::from(&self.znn_funds_needed),
-                AbiValue::from(&self.qsr_funds_needed),
-                self.creation_timestamp.into(),
-                self.accepted_timestamp.into(),
-                self.status.into(),
+            abi_vals![
+                self.id,
+                self.project_id,
+                self.name,
+                self.description,
+                self.url,
+                self.znn_funds_needed,
+                self.qsr_funds_needed,
+                self.creation_timestamp,
+                self.accepted_timestamp,
+                self.status
             ],
         )
     }
 
-    pub fn save(&self, db: &dyn Db) {
-        deal_with_err(db.put(&self.key(), &self.data()));
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.put(&self.key(), &self.data())?;
+        Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) {
-        deal_with_err(db.delete(&self.key()));
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        db.delete(&self.key())?;
+        Ok(())
     }
 }
 
-fn parse_phase(data: &[u8]) -> Phase {
-    let mut vals = ABI_ACCELERATOR
-        .unpack_variable_panic(PHASE_VARIABLE_NAME, data)
-        .into_iter();
-    Phase {
-        id: deal_with_err(vals.next().unwrap().into_hash()),
-        project_id: deal_with_err(vals.next().unwrap().into_hash()),
-        name: deal_with_err(vals.next().unwrap().into_go_string()),
-        description: deal_with_err(vals.next().unwrap().into_go_string()),
-        url: deal_with_err(vals.next().unwrap().into_go_string()),
-        znn_funds_needed: deal_with_err(vals.next().unwrap().into_big_int()),
-        qsr_funds_needed: deal_with_err(vals.next().unwrap().into_big_int()),
-        creation_timestamp: deal_with_err(vals.next().unwrap().into_i64()),
-        accepted_timestamp: deal_with_err(vals.next().unwrap().into_i64()),
-        status: deal_with_err(vals.next().unwrap().into_u8()),
-    }
+fn parse_phase(data: &[u8]) -> Result<Phase, DefinitionError> {
+    let mut vals = decode_var_values(&ABI_ACCELERATOR, PHASE_VARIABLE_NAME, data)?;
+    Ok(Phase {
+        id: abi_next!(vals),
+        project_id: abi_next!(vals),
+        name: abi_next!(vals),
+        description: abi_next!(vals),
+        url: abi_next!(vals),
+        znn_funds_needed: abi_next!(vals),
+        qsr_funds_needed: abi_next!(vals),
+        creation_timestamp: abi_next!(vals),
+        accepted_timestamp: abi_next!(vals),
+        status: abi_next!(vals),
+    })
 }
 
-/// Returns every stored project in storage-key order, skipping empty-value entries/tombstones.
-pub fn get_project_list(db: &dyn Db) -> Result<Vec<Project>, DefinitionError> {
-    let mut iterator = db.new_iterator(&[PROJECT_KEY_PREFIX]);
-    let mut list = Vec::new();
-    loop {
-        if !iterator.next() {
-            if let Some(err) = iterator.error() {
-                deal_with_err(Err::<(), _>(err));
-            }
-            break;
-        }
-        if let Some(data) = iterator.value() {
-            if !data.is_empty() {
-                list.push(parse_project(data));
-            }
-        }
-    }
-    iterator.release();
-    Ok(list)
+pub fn get_project_list(db: &dyn KvRead) -> Result<Vec<Project>, DefinitionError> {
+    collect_skip_nonexistent(db, &[PROJECT_KEY_PREFIX], |_, data| parse_project(data))
 }
 
-pub fn get_project_entry(db: &dyn Db, id: Hash) -> Result<Project, DefinitionError> {
-    let key = join_bytes(&[&[PROJECT_KEY_PREFIX], id.bytes()]);
-    let data = deal_with_err(db.get(&key));
-    if data.is_empty() {
-        Err(VmError::DataNonExistent.into())
-    } else {
-        Ok(parse_project(&data))
-    }
+pub fn get_project_entry(db: &dyn KvRead, id: Hash) -> Result<Project, DefinitionError> {
+    let data = get_or_empty(db, &key_with_prefix(PROJECT_KEY_PREFIX, &[id.bytes()]))?;
+    parse_project(&data)
 }
 
-pub fn get_phase_entry(db: &dyn Db, id: Hash) -> Result<Phase, DefinitionError> {
-    let key = join_bytes(&[&[PHASE_KEY_PREFIX], id.bytes()]);
-    let data = deal_with_err(db.get(&key));
-    if data.is_empty() {
-        Err(VmError::DataNonExistent.into())
-    } else {
-        Ok(parse_phase(&data))
-    }
+pub fn get_phase_entry(db: &dyn KvRead, id: Hash) -> Result<Phase, DefinitionError> {
+    let data = get_or_empty(db, &key_with_prefix(PHASE_KEY_PREFIX, &[id.bytes()]))?;
+    parse_phase(&data)
 }

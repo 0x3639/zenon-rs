@@ -7,31 +7,31 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use zenon_common::math::I512;
 use zenon_common::ticker::Ticker;
 use zenon_common::types::PillarDelegationDetail;
 
 use crate::error::ConsensusError;
 
-/// Serializes a [`BigInt`] as an unquoted arbitrary-precision JSON integer,
+/// Serializes an [`I512`] as an unquoted arbitrary-precision JSON integer,
 /// matching Go's `encoding/json` + `(*big.Int).MarshalJSON`.
-pub(crate) fn serialize_bigint_json_number<S: Serializer>(
-    value: &BigInt,
+pub(crate) fn serialize_i512_json_number<S: Serializer>(
+    value: &I512,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let raw = RawValue::from_string(value.to_string()).map_err(serde::ser::Error::custom)?;
+    let raw = RawValue::from_string(value.to_dec_string()).map_err(serde::ser::Error::custom)?;
     raw.serialize(serializer)
 }
 
-/// Deserializes a JSON integer (or `null` -> `None`) into `Option<BigInt>`,
+/// Deserializes a JSON integer (or `null` -> `None`) into `Option<I512>`,
 /// rejecting quoted strings to match Go's `encoding/json` + `(*big.Int).UnmarshalJSON`.
-pub(crate) struct OptBigIntJsonNumber(pub Option<BigInt>);
+pub(crate) struct OptI512JsonNumber(pub Option<I512>);
 
-impl<'de> Deserialize<'de> for OptBigIntJsonNumber {
+impl<'de> Deserialize<'de> for OptI512JsonNumber {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw: Box<RawValue> = Deserialize::deserialize(deserializer)?;
         let trimmed = raw.get().trim();
@@ -40,18 +40,17 @@ impl<'de> Deserialize<'de> for OptBigIntJsonNumber {
         }
         if trimmed.starts_with('"') {
             return Err(serde::de::Error::custom(format!(
-                "BigInt JSON field must be an unquoted integer, got string: {trimmed}"
+                "I512 JSON field must be an unquoted integer, got string: {trimmed}"
             )));
         }
         let check = trimmed.strip_prefix('-').unwrap_or(trimmed);
         if check.is_empty() || !check.bytes().all(|b| b.is_ascii_digit()) {
             return Err(serde::de::Error::custom(format!(
-                "invalid BigInt JSON value: {trimmed}"
+                "invalid I512 JSON value: {trimmed}"
             )));
         }
-        let parsed = BigInt::parse_bytes(trimmed.as_bytes(), 10).ok_or_else(|| {
-            serde::de::Error::custom(format!("invalid BigInt JSON value: {trimmed}"))
-        })?;
+        let parsed = I512::from_dec_str(trimmed)
+            .map_err(|_| serde::de::Error::custom(format!("invalid I512 JSON value: {trimmed}")))?;
         Ok(Self(Some(parsed)))
     }
 }
@@ -66,16 +65,16 @@ pub struct EpochPillarStats {
     pub block_num: u64,
     /// Wire JSON tag is `"exceptedBlockNum"` (misspelling kept for Go compatibility).
     pub expected_block_num: u64,
-    pub weight: BigInt,
+    pub weight: I512,
     pub name: String,
 }
 
 impl Serialize for EpochPillarStats {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct RawBigInt<'a>(&'a BigInt);
-        impl Serialize for RawBigInt<'_> {
+        struct RawI512(I512);
+        impl Serialize for RawI512 {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serialize_bigint_json_number(self.0, serializer)
+                serialize_i512_json_number(&self.0, serializer)
             }
         }
 
@@ -83,7 +82,7 @@ impl Serialize for EpochPillarStats {
         s.serialize_field("epoch", &self.epoch)?;
         s.serialize_field("blockNum", &self.block_num)?;
         s.serialize_field("exceptedBlockNum", &self.expected_block_num)?;
-        s.serialize_field("weight", &RawBigInt(&self.weight))?;
+        s.serialize_field("weight", &RawI512(self.weight))?;
         s.serialize_field("name", &self.name)?;
         s.end()
     }
@@ -124,7 +123,7 @@ impl<'de> Deserialize<'de> for EpochPillarStats {
                             out.expected_block_num = v;
                         }
                     } else if key.eq_ignore_ascii_case("weight") {
-                        if let Some(v) = map.next_value::<OptBigIntJsonNumber>()?.0 {
+                        if let Some(v) = map.next_value::<OptI512JsonNumber>()?.0 {
                             out.weight = v;
                         }
                     } else if key.eq_ignore_ascii_case("name") {
@@ -148,24 +147,24 @@ impl<'de> Deserialize<'de> for EpochPillarStats {
 pub struct EpochStats {
     pub epoch: u64,
     pub pillars: HashMap<String, EpochPillarStats>,
-    pub total_weight: BigInt,
+    pub total_weight: I512,
     /// Total number of blocks generated in an epoch.
     pub total_blocks: u64,
 }
 
 impl Serialize for EpochStats {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct RawBigInt<'a>(&'a BigInt);
-        impl Serialize for RawBigInt<'_> {
+        struct RawI512(I512);
+        impl Serialize for RawI512 {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serialize_bigint_json_number(self.0, serializer)
+                serialize_i512_json_number(&self.0, serializer)
             }
         }
 
         let mut s = serializer.serialize_struct("EpochStats", 4)?;
         s.serialize_field("epoch", &self.epoch)?;
         s.serialize_field("pillars", &self.pillars)?;
-        s.serialize_field("totalWeight", &RawBigInt(&self.total_weight))?;
+        s.serialize_field("totalWeight", &RawI512(self.total_weight))?;
         s.serialize_field("totalBlocks", &self.total_blocks)?;
         s.end()
     }
@@ -204,7 +203,7 @@ impl<'de> Deserialize<'de> for EpochStats {
                             out.pillars = v;
                         }
                     } else if key.eq_ignore_ascii_case("totalWeight") {
-                        if let Some(v) = map.next_value::<OptBigIntJsonNumber>()?.0 {
+                        if let Some(v) = map.next_value::<OptI512JsonNumber>()?.0 {
                             out.total_weight = v;
                         }
                     } else if key.eq_ignore_ascii_case("totalBlocks") {
@@ -227,7 +226,7 @@ impl<'de> Deserialize<'de> for EpochStats {
 /// (`api.PillarReader`).
 pub trait PillarReader: Send + Sync {
     /// Returns the delegated weight of every pillar, keyed by pillar name.
-    fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError>;
+    fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError>;
 
     /// Returns the 24-hour epoch ticker anchored at genesis.
     fn epoch_ticker(&self) -> Arc<dyn Ticker>;
@@ -247,22 +246,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn epoch_stats_json_wire_tag_and_bigint_parity() {
+    fn epoch_stats_json_wire_tag_and_i512_parity() {
         let mut pillars = HashMap::new();
+        let w = I512::from_i128(100_000_000_000_000_000_000i128);
         pillars.insert(
             "pillar-a".to_string(),
             EpochPillarStats {
                 epoch: 3,
                 block_num: 12,
                 expected_block_num: 15,
-                weight: BigInt::from(100_000_000_000_000_000_000u128),
+                weight: w,
                 name: "pillar-a".to_string(),
             },
         );
         let stats = EpochStats {
             epoch: 3,
             pillars,
-            total_weight: BigInt::from(100_000_000_000_000_000_000u128),
+            total_weight: w,
             total_blocks: 12,
         };
 
@@ -273,5 +273,14 @@ mod tests {
 
         let decoded: EpochStats = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, stats);
+
+        // Quoted weight strings MUST be rejected (Go encoding/json parity).
+        let quoted = r#"{"epoch":3,"blockNum":1,"exceptedBlockNum":2,"weight":"100","name":"a"}"#;
+        assert!(serde_json::from_str::<EpochPillarStats>(quoted).is_err());
+
+        // Null weight defaults cleanly to zero.
+        let nulled = r#"{"epoch":3,"blockNum":1,"exceptedBlockNum":2,"weight":null,"name":"a"}"#;
+        let parsed: EpochPillarStats = serde_json::from_str(nulled).unwrap();
+        assert_eq!(parsed.weight, I512::ZERO);
     }
 }

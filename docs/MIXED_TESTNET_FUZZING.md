@@ -4,6 +4,8 @@ This document describes the reproducible **6-node mixed-validator adversarial te
 
 The goal of this testbed is to actively try to **split, fork, crash, or diverge** `zenon-rs` against the reference `go-zenon` implementation (`dev` commit `175f30560fa7347880f0c98cabb1ad27ba849f06`) while both implementations co-produce momentums on the same live network.
 
+The harness was ported to the v2 workspace in Phase 7 and runs whatever `znnd` you build from this tree, so the Rust nodes are v2 nodes: ledger state in `zenon-store` (`redb` `state.db` + `HeightLog` + `WriteOnceStore` under `nom/`), legacy DevP2P/RLPx until `Libp2pSpork` and the in-tree P2P-A stack (`zenon_p2p::modern`) after it, and the pure-Tokio HTTP/1.1 + WebSocket JSON-RPC server. The harness itself uses the same in-tree pieces: `zenon_node::rpc::transport::{client, ws}` for every HTTP and WebSocket call, `zenon_common::math` `WireInt`/`I512` amounts, and a P2P-A `ModernBackend` for the Phase 6 attacker. [Section 6](#6-empirical-results--discovered-issues) records the Phase 8 release-gate runs with the v2 `znnd` (2026-12-05) next to the historical v1 (`64eb6a7`) baseline.
+
 ---
 
 ## 1. Topology & Design
@@ -11,9 +13,9 @@ The goal of this testbed is to actively try to **split, fork, crash, or diverge*
 | Role | Nodes | Implementation | Notes |
 |---|---|---|---|
 | **Active Pillars (Go)** | `go1`, `go2`, `go3` | `go-zenon` (`znnd`) | 3 genesis Pillars with deterministic producer/owner keys |
-| **Active Pillars (Rust)** | `rs1`, `rs2`, `rs3` | `zenon-rs` (`znnd`) | 3 genesis Pillars with deterministic producer/owner keys |
+| **Active Pillars (Rust)** | `rs1`, `rs2`, `rs3` | `zenon-rs` v2 (`znnd`) | 3 genesis Pillars with deterministic producer/owner keys |
 | **Cold Late-Joiners** | `rs-cold`, `go-cold` | `zenon-rs`, `go-zenon` | Spawned in Phase 9 to sync `1..tip` exclusively from the *other* implementation |
-| **Rogue P2P Attacker** | `rogue-fuzzer-peer` | Custom `zenon-p2p` libp2p host | Connects directly over `/znn/eth/1` in Phase 6 to inject malformed wire frames & momentums |
+| **Rogue P2P Attacker** | `rogue-fuzzer-peer` | `zenon_p2p::modern::backend::ModernBackend` (P2P-A) peer | Connects directly over `/znn/eth/1` in Phase 6 to inject malformed wire frames & momentums |
 
 ### Deterministic Devnet Parameters
 
@@ -87,7 +89,8 @@ cargo run --release --locked -p zenon-node --example mixed_testnet_fuzzer -- \
 
 Every run writes to `--work-dir`:
 - `genesis.json` — generated deterministic 6-Pillar devnet genesis.
-- `<node>/` (`go1`..`go3`, `rs1`..`rs3`, `rs-cold`, `go-cold`) — isolated `config.json`, `wallet/`, `nom/`, `consensus/`, `cache/`, and `<node>.log`.
+- `<node>/` (`go1`..`go3`, `rs1`..`rs3`, `rs-cold`, `go-cold`) — isolated `config.json`, deterministic `network-private-key`, `wallet/`, `network/` (peer stores), and the node's own databases (LevelDB for `go-zenon`; `zenon-store`'s `nom/state.db`, `nom/history/` and `nom/write_once/` for `zenon-rs`).
+- `<node>.log` — each node's stdout/stderr log, next to the node directories.
 - `report.json` — structured JSON summary (`elapsed_sec`, `seed`, `genesis_hash`, `last_verified_height`, `production` Go/Rust momentum counts, `completed_phases`, `findings`, and `outcome`).
 
 ---
@@ -101,7 +104,7 @@ Every run writes to `--work-dir`:
 
 ### Phase 2: Live Spork Activation Ladder (All 5 Upgrade Sporks)
 Activates every remaining upgrade spork on the live mixed network via signed `Spork.ActivateSpork` calls from `SporkAddress`, asserting exact enforcement height cutovers across all 6 nodes:
-1. **`Libp2pSpork`**: Live P2P transport switchover from legacy DevP2P/RLPx to libp2p (`/znn/eth/1`, `/znn/kad/1.0.0`) without stopping any validator.
+1. **`Libp2pSpork`**: Live P2P transport switchover from legacy DevP2P/RLPx to libp2p (`/znn/eth/1`, `/znn/kad/1.0.0`) without stopping any validator: `go-zenon` moves to `go-libp2p`, `zenon-rs` to P2P-A, and the two must keep peering.
 2. **`DynamicPlasmaSpork`**: Exact `v1` -> `v2` momentum cutover at `enforcementHeight` (`h = dp_enf - 1` stays `v1`; `h = dp_enf` transitions to `v2` with non-zero prices). Exercises:
    - **S-7 / S-7b (PR #280, #333)**: Stale `momentumAcknowledged` refusal & recovery.
    - **PR #179**: Post-DP `UserReceive` with non-empty `data` refused identically.
@@ -137,16 +140,16 @@ Runs live positive and adversarial negative transactions across every embedded c
 - **5C — Dynamic Plasma Congestion Burst**: Blasts 72 chained 1-KiB blocks across multiple accounts to drive Dynamic Plasma pricing upward (`nextFusionPrice`) and stress `content_selector` momentum byte/plasma budgets with zero splits.
 
 ### Phase 6: Rogue Adversarial Libp2p Wire Fuzzer
-Launches a real libp2p host speaking `/znn/eth/1` directly against `rs1` and `go1`, completing `STATUS_MSG` and injecting:
+Launches a rogue P2P-A peer (`ModernBackend`) speaking `/znn/eth/1` directly against `rs1` and `go1`, completing `STATUS_MSG` and injecting:
 1. **PR #350 Bad Ed25519 Pubkey Momentums**: Served through both downloader sync (`GET_BLOCK_HASHES` -> `GET_BLOCKS` -> `BLOCKS_MSG`) and `NEW_BLOCK_MSG` gossip with 1, 31, 33, and 64-byte public keys to verify `VerifierError::MSignatureInvalid` classification and peer quarantine.
 2. **Tampered `ChangesHash`** momentum signed by a real Pillar key.
 3. **Oversized `GET_BLOCKS_MSG`** containing 1,024 duplicate hashes (**PR #84, #129**).
 4. **Invalid 3-block competing side-chain** offered via `NEW_BLOCK_HASHES_MSG` (**PR #83, #175, #244**).
 5. **Corrupted/truncated Protobuf payloads** inside `NEW_BLOCK_MSG`, `BLOCKS_MSG`, and `TX_MSG` (**PR #141, #154**).
-6. **Raw TCP junk burst** (`2 KiB` of `0xFF`) directly to `rs1`'s libp2p listener (**PR #252**).
+6. **Raw TCP junk burst** (`2 KiB` of `0xFF`) directly to `rs1`'s P2P-A listener (**PR #252**).
 
 ### Phase 7: Crash, Full Halt/Restart & Quorum Recovery
-- **7A — Abrupt `SIGKILL` & WAL Recovery**: Kills `rs2` and `go2` mid-flight with `SIGKILL`, restarts both, and verifies clean `fjall`/`leveldb` WAL recovery and full 6-node convergence.
+- **7A — Abrupt `SIGKILL` & Crash Recovery**: Kills `rs2` and `go2` mid-flight with `SIGKILL` while the 4 survivors keep producing and confirm a transfer, restarts both, and verifies full 6-node convergence and that the recovered `rs2` has the transfer confirmed while it was down. On `rs2` this exercises `zenon-store` recovery (reopen at the last committed `redb` transaction, `HeightLog` tail truncation, re-sync of momentums that were only staged in memory); on `go2`, LevelDB journal recovery.
 - **7B — Full 6-Node Chain Halt & Staggered Restart (S-5)**: Gracefully stops all 6 nodes for 25 seconds (skipping multiple Pillar election windows), restarts Rust validators first and Go validators second, and verifies persisted spork state and resumed production.
 - **7C — Minority Quorum Loss & Rejoin**: Stops 4 of 6 nodes (dropping below `MinConnectedPeers = 3` so production halts), confirms stall, restarts the 4 nodes, and verifies full recovery.
 
@@ -186,7 +189,22 @@ All 249 upstream PRs in `zenon-network/go-zenon` (through PR #357) were audited 
 
 ## 6. Empirical Results & Discovered Issues
 
-### Full 10-Phase Baseline Run (`--seed 1337`, `zenon-rs` @ `64eb6a7` vs `go-zenon` @ `175f305`)
+### Phase 8 Release-Gate Runs With `zenon-rs` v2 (`--seed 1337`, 2026-12-05)
+
+Full tables and numbers are in [`docs/BASELINE_MANIFEST.md`](BASELINE_MANIFEST.md) §8.4. Two harnesses were run with the final release v2 `znnd`:
+
+- **This harness, 3 `go-zenon/dev` + 3 `zenon-rs` v2:** Phases 1–7, 9 and 10 passed. Phase 8A built true competing forks, and on healing all three Rust nodes rolled back their 7-momentum fork onto the Go chain; the harness's own waits then timed out on the Go island (election schedule, go-libp2p re-peering), so 8B ran only in the second harness. Phase 6 recorded two `MEDIUM` coverage findings that apply to `go1` and `rs1` alike (the rogue P2P-A peer is cut off before either node requests its bad-pubkey blocks).
+- **go-zenon-v1's harness in 3-way mode, 2 `go-zenon/dev` + 2 `go-zenon-v1` + 2 `zenon-rs` v2** (`cmd/mixed-testnet-fuzzer --ref-znnd … --v1-znnd … --rs-znnd …` in the go-zenon-v1 repository): Phases 1–4 and 6–9 passed, including both 3v3 reorg directions with the Rust nodes on either island and `rs1` `SIGKILL`ed. Phase 5 could not finish because of that harness's 45 s "next height" waits (empty slots of the unrun 7th pillar plus a go-zenon producer that skipped its own slot). Phase 10 recorded a `CRITICAL` finding: one of its 250 ms polls saw `rs1`'s rejected momentum at the unknown-spork enforcement height before it was rolled back. That momentum was never committed, and the open fix is tracked in `BASELINE_MANIFEST.md` §8.4.
+- **Across all phases of both harnesses:** `0` chain splits and `0` state divergences.
+
+**Harness fixes in Phase 8 Wave B2:**
+
+1. `wait_contract_settle` waits until the send's paired contract receive is confirmed on both nodes. A go-zenon producer creates embedded autoreceives only after its own momentum, and a node that receives such a block before the momentum it acknowledges drops it and creates it again one slot later. The old `conf_h + 1` assumption made a Phase 3 Token transfer run before its Mint had paid out.
+2. `--start-phase N` waits until every node passes the highest frontier seen at restart before comparing chains, as go-zenon-v1's harness does. Without that, a run interrupted mid-partition always resumed into the partition's own forks.
+
+### Full 10-Phase Baseline Run (`--seed 1337`, `zenon-rs` v1 @ `64eb6a7` vs `go-zenon` @ `175f305`)
+
+> These numbers are from the v1 port (before the v2 re-architecture, when `zenon-rs` still used `fjall` storage and `rust-libp2p`). They are kept as the historical baseline; the v2 release-gate runs are summarised above.
 
 - **Consensus splits / state divergences / panics:** **`0`** across **`420`** mixed momentums (`Go = 202`, `Rust = 209`).
 - **Spork activations:** All 5 upgrade sporks activated live cleanly (including DevP2P -> libp2p transport cutover at `h = 20` and Dynamic Plasma `v1 -> v2` cutover at `h = 29 -> 30`).
@@ -199,9 +217,9 @@ All 249 upstream PRs in `zenon-network/go-zenon` (through PR #357) were audited 
 - **Cold cross-implementation sync:** Both `rs-cold <- go1` and `go-cold <- rs1` synced `1..412` bit-for-bit.
 - **Unknown spork emergency halt:** All 6 validators halted identically at `h = 420` (`enforcementHeight = 421`) and refused to advance on restart.
 
-### Issues Discovered & Fixed
+### Issues Discovered & Fixed (v1)
 
-Zero consensus bugs were found. Two non-consensus DoS/hygiene gaps matching post-`175f305` upstream `go-zenon` PRs were identified, filed, and fixed:
+Zero consensus bugs were found. Two non-consensus DoS/hygiene gaps matching post-`175f305` upstream `go-zenon` PRs were identified, filed, and fixed. The file, type and function names below are the v1 ones at the time of the fix; both fixes carry over to v2 as tracked regressions (`RS-01`, `RS-02` in [`docs/BUG_CATALOG.md`](BUG_CATALOG.md)):
 
 1. **Issue [#1](https://github.com/0x3639/zenon-rs/issues/1) -> Fixed in PR [#3](https://github.com/0x3639/zenon-rs/pull/3)** *(ports upstream `go-zenon` PR #350)*:
    - `crates/zenon-vm/src/verifier/momentum.rs::momentum_static` mapped `verify_signature` errors (non-32-byte Ed25519 public keys) to `VerifierError::Internal` instead of `VerifierError::MSignatureInvalid`, bypassing downloader `rejectedCandidates` memory and peer quarantine.
@@ -210,7 +228,7 @@ Zero consensus bugs were found. Two non-consensus DoS/hygiene gaps matching post
    - Read-only `AccountPoolImpl` paths (`get_patch`, `get_account_store`, `get_frontier_account_store`, `get_uncommitted_account_blocks_by_address`) called `get_account_manager_locked`, opening stable account DB snapshots and inserting empty `AccountManager` entries into `AccountPoolInner.managers` for every unseen-address read miss.
    - Confirmed via code audit and Phase 4D RSS probe (`+5.5 MiB` across 1,500 random unseen addresses prior to fix).
 
-### Post-Fix Live Verification (PR #3 + PR #4 Combined)
+### Post-Fix Live Verification (PR #3 + PR #4 Combined, v1)
 
 Rebuilding `znnd` with both PR [#3](https://github.com/0x3639/zenon-rs/pull/3) and PR [#4](https://github.com/0x3639/zenon-rs/pull/4) applied and re-running Phases 1–2, Phase 4 (`accountPool` probe), and Phase 6 (rogue libp2p attacker) on a fresh 6-node mixed cluster confirmed **`0` total findings**:
 

@@ -12,14 +12,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use tokio::sync::mpsc;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{AccountBlock, DetailedMomentum, Momentum};
 use zenon_p2p::discover::NodeId;
 use zenon_p2p::{
-    Cap, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError, Peer as P2pPeer,
-    RemoteAddr,
+    BoxFuture, Cap, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
+    Peer as P2pPeer, RemoteAddr,
 };
 
 use crate::clock::SteppedClock;
@@ -87,7 +87,7 @@ impl ChainManager for StubChainBridge {
 pub struct StubP2pPeer {
     pub id: NodeId,
     pub discs: Option<mpsc::UnboundedSender<DiscReason>>,
-    pub on_disc: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub on_disc: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl fmt::Debug for StubP2pPeer {
@@ -107,7 +107,7 @@ impl StubP2pPeer {
         Arc::new(Self {
             id: node_id_of(id_byte),
             discs: None,
-            on_disc: parking_lot::Mutex::new(None),
+            on_disc: Mutex::with_rank(None, lock_rank::L6),
         })
     }
 
@@ -120,7 +120,7 @@ impl StubP2pPeer {
             Arc::new(Self {
                 id: node_id_of(id_byte),
                 discs: Some(tx),
-                on_disc: parking_lot::Mutex::new(on_disc),
+                on_disc: Mutex::with_rank(on_disc, lock_rank::L6),
             }),
             rx,
         )
@@ -180,11 +180,12 @@ pub fn new_stub_peer(id_byte: u8) -> Arc<Peer> {
     ))
 }
 
-/// Stub bridge with settable frontier height, moved flag, and optional insert failure.
+/// Stub bridge with settable frontier height, moved flag, optional insert failure, and drain counter.
 pub struct ReadinessBridge {
     pub height: AtomicU64,
     pub moved: AtomicBool,
     pub fail_insert: AtomicBool,
+    pub drain_calls: AtomicU64,
 }
 
 impl ReadinessBridge {
@@ -193,6 +194,7 @@ impl ReadinessBridge {
             height: AtomicU64::new(height),
             moved: AtomicBool::new(false),
             fail_insert: AtomicBool::new(false),
+            drain_calls: AtomicU64::new(0),
         })
     }
 }
@@ -245,6 +247,10 @@ impl ChainManager for ReadinessBridge {
         (0, moved, err)
     }
     fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
+        Ok(())
+    }
+    fn drain_storage(&self) -> Result<(), Error> {
+        self.drain_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }

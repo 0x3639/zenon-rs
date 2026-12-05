@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, Method, Request, StatusCode};
-use axum::routing::{any, post};
-use axum::Router;
-use futures::SinkExt;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::{header, Method, Request, StatusCode};
+use crate::rpc::transport::http::{to_bytes, Body};
+use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -115,7 +118,7 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let srv_http = Arc::clone(&srv);
     let app = Router::new().route(
         "/",
-        post(move |req: Request<Body>| {
+        any(move |req: Request| {
             let s = Arc::clone(&srv_http);
             async move { serve_http(&s, req).await }
         }),
@@ -123,26 +126,23 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let url = format!("http://{addr}/");
-    let http = reqwest::Client::new();
 
-    // Launch a 5-call batch whose 1st call blocks until server-side ctx cancels.
+    // Launch a 5-call batch whose 1st call blocks until server-side ctx cancels. Dropping the
+    // client socket below sends an ordinary TCP FIN, matching Go's `TestHTTPBatchStopsWhenClientIsGone`.
     let batch_body = step_batch_body(5);
-    let req_task = {
-        let http = http.clone();
-        let url = url.clone();
-        tokio::spawn(async move {
-            let _ = http
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(batch_body)
-                .send()
-                .await;
-        })
-    };
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let raw = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch_body}",
+            batch_body.len()
+        );
+        client.write_all(raw.as_bytes()).await.unwrap();
+    }
 
     // Wait until call #1 is running and holding the single admission slot.
     tokio::time::timeout(Duration::from_secs(3), svc.first_started.notified())
@@ -150,18 +150,19 @@ async fn test_http_batch_stops_when_client_is_gone() {
         .expect("first batch call started");
 
     // Verify slot is saturated (503).
-    let overloaded = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":99,"method":"batch.ping","params":[]}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let overloaded = http_post(
+        &url,
+        &[],
+        br#"{"jsonrpc":"2.0","id":99,"method":"batch.ping","params":[]}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(overloaded.status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Abort the client HTTP request (closes TCP connection).
-    req_task.abort();
-    let _ = req_task.await;
+    // Ordinary client disconnect (TCP FIN): cancels the request context so call #1 unblocks,
+    // no further batch call starts, and the admission slot is released promptly.
+    drop(client);
 
     // Wait for admission slot to be released without any 2nd call starting.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -174,15 +175,16 @@ async fn test_http_batch_stops_when_client_is_gone() {
     }
 
     // Next request is served cleanly and only call #1 ever ran.
-    let ok_resp = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":100,"method":"batch.ping","params":[]}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let body: Value = ok_resp.json().await.unwrap();
+    let ok_resp = http_post(
+        &url,
+        &[],
+        br#"{"jsonrpc":"2.0","id":100,"method":"batch.ping","params":[]}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&ok_resp.body).unwrap();
     assert_eq!(body["result"], json!("pong"));
     assert_eq!(
         svc.started.load(Ordering::Acquire),
@@ -207,23 +209,21 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
 
     let app = Router::new().route(
         "/ws",
-        any(
-            move |ws: WebSocketUpgrade, headers: axum::http::HeaderMap| {
+        ws_handler(
+            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
                 let s = Arc::clone(&srv_ws);
                 let v = validator.clone();
                 let done = Arc::clone(&served_done_ws);
                 async move {
                     if !v.check_headers(&headers) {
-                        return axum::response::Response::builder()
+                        return crate::rpc::transport::http::Response::builder()
                             .status(StatusCode::FORBIDDEN)
                             .body(Body::empty())
                             .unwrap();
                     }
                     ws.on_upgrade(move |socket| async move {
-                        let codec = crate::rpc::server::AxumWebsocketCodec::new(
-                            socket,
-                            "test-ws".to_owned(),
-                        );
+                        let codec =
+                            crate::rpc::server::WebsocketCodec::new(socket, "test-ws".to_owned());
                         s.serve_codec(codec, crate::rpc::server::CodecOption(0))
                             .await;
                         done.notify_waiters();
@@ -236,15 +236,13 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let ws_url = format!("ws://{addr}/ws");
-    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut ws_stream = ws_connect(&ws_url).await;
     ws_stream
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            step_batch_body(5).into(),
-        ))
+        .send(crate::rpc::transport::ws::Message::Text(step_batch_body(5)))
         .await
         .unwrap();
 

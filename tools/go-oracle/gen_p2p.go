@@ -17,16 +17,65 @@ const p2pResultMarker = "GO_ORACLE_P2P_RESULT:"
 var p2pHelperRunner func() *P2PVectors
 
 type P2PVectors struct {
-	Meta                 VectorMeta              `json:"meta"`
-	DiscV4Packets        []DiscV4PacketVector    `json:"discv4_packets"`
-	ProtoHandshakes      []ProtoHandshakeVector  `json:"proto_handshakes"`
-	DiscReasons          []DiscReasonVector      `json:"disc_reasons"`
-	DiscReasonDecodes    []DiscReasonDecodeCase  `json:"disc_reason_decode_cases"`
-	NodeRLPCases         []NodeRLPVector         `json:"node_rlp_cases"`
-	NodeDBKeys           []NodeDBKeyVector       `json:"nodedb_keys"`
-	NodeDBVarints        []NodeDBVarintVector    `json:"nodedb_varints"`
-	NodeIDPeerIDPairs    []NodeIDPeerIDVector    `json:"node_id_peer_id_pairs"`
-	RLPxTranscript       RLPxTranscriptVector    `json:"rlpx_transcript"`
+	Meta              VectorMeta             `json:"meta"`
+	DiscV4Packets     []DiscV4PacketVector   `json:"discv4_packets"`
+	ProtoHandshakes   []ProtoHandshakeVector `json:"proto_handshakes"`
+	DiscReasons       []DiscReasonVector     `json:"disc_reasons"`
+	DiscReasonDecodes []DiscReasonDecodeCase `json:"disc_reason_decode_cases"`
+	NodeRLPCases      []NodeRLPVector        `json:"node_rlp_cases"`
+	NodeDBKeys        []NodeDBKeyVector      `json:"nodedb_keys"`
+	NodeDBVarints     []NodeDBVarintVector   `json:"nodedb_varints"`
+	NodeIDPeerIDPairs []NodeIDPeerIDVector   `json:"node_id_peer_id_pairs"`
+	RLPxTranscript    RLPxTranscriptVector   `json:"rlpx_transcript"`
+	Libp2pWire        Libp2pWireVectors      `json:"libp2p_wire"`
+}
+
+// Libp2pWireVectors pins the post-Libp2pSpork wire encodings produced by the real go-libp2p /
+// go-libp2p-kad-dht code go-zenon links (P2P-A golden vectors once rust-libp2p is evicted).
+type Libp2pWireVectors struct {
+	NoisePayloads []NoisePayloadVector `json:"noise_payloads"`
+	KadMessages   []KadMessageVector   `json:"kad_messages"`
+	Identify      IdentifyVector       `json:"identify"`
+}
+
+// NoisePayloadVector is a libp2p Noise `NoiseHandshakePayload` (identity key + go-libp2p
+// `PrivKey.Sign` over `"noise-libp2p-static-key:" || static X25519 key`) for a fixed identity;
+// the generator proves it by completing a real go-libp2p Noise XX handshake with it.
+type NoisePayloadVector struct {
+	Name           string `json:"name"`
+	KeyType        string `json:"key_type"`
+	PrivateKeyHex  string `json:"private_key_hex"`
+	PublicKeyPBHex string `json:"public_key_pb_hex"`
+	PeerID         string `json:"peer_id"`
+	StaticPubHex   string `json:"static_x25519_pub_hex"`
+	PayloadPBHex   string `json:"payload_pb_hex"`
+	IdentitySigHex string `json:"identity_sig_hex"`
+}
+
+type KadPeerVector struct {
+	PeerID     string   `json:"peer_id"`
+	AddrsHex   []string `json:"addrs_hex"`
+	Connection int32    `json:"connection"`
+}
+
+// KadMessageVector is a go-libp2p-kad-dht `pb.Message` marshalled by the real library.
+type KadMessageVector struct {
+	Name        string          `json:"name"`
+	MsgType     int32           `json:"msg_type"`
+	KeyHex      string          `json:"key_hex"`
+	CloserPeers []KadPeerVector `json:"closer_peers"`
+	PBHex       string          `json:"pb_hex"`
+}
+
+// IdentifyVector is a go-libp2p identify `pb.Identify` marshalled by the real library.
+type IdentifyVector struct {
+	ProtocolVersion string   `json:"protocol_version"`
+	AgentVersion    string   `json:"agent_version"`
+	PublicKeyPBHex  string   `json:"public_key_pb_hex"`
+	ListenAddrsHex  []string `json:"listen_addrs_hex"`
+	ObservedAddrHex string   `json:"observed_addr_hex"`
+	Protocols       []string `json:"protocols"`
+	PBHex           string   `json:"pb_hex"`
 }
 
 type DiscV4EndpointVector struct {
@@ -134,14 +183,14 @@ type NodeIDPeerIDVector struct {
 }
 
 type RLPxSecretsVector struct {
-	ECDHESecretHex                 string `json:"ecdhe_secret_hex"`
-	AESSecretHex                   string `json:"aes_secret_hex"`
-	MACSecretHex                   string `json:"mac_secret_hex"`
-	TokenHex                       string `json:"token_hex"`
-	InitiatorEgressMACInitialHex   string `json:"initiator_egress_mac_initial_sum_hex"`
-	InitiatorIngressMACInitialHex  string `json:"initiator_ingress_mac_initial_sum_hex"`
-	ResponderEgressMACInitialHex   string `json:"responder_egress_mac_initial_sum_hex"`
-	ResponderIngressMACInitialHex  string `json:"responder_ingress_mac_initial_sum_hex"`
+	ECDHESecretHex                string `json:"ecdhe_secret_hex"`
+	AESSecretHex                  string `json:"aes_secret_hex"`
+	MACSecretHex                  string `json:"mac_secret_hex"`
+	TokenHex                      string `json:"token_hex"`
+	InitiatorEgressMACInitialHex  string `json:"initiator_egress_mac_initial_sum_hex"`
+	InitiatorIngressMACInitialHex string `json:"initiator_ingress_mac_initial_sum_hex"`
+	ResponderEgressMACInitialHex  string `json:"responder_egress_mac_initial_sum_hex"`
+	ResponderIngressMACInitialHex string `json:"responder_ingress_mac_initial_sum_hex"`
 }
 
 type RLPxFrameVector struct {
@@ -336,6 +385,252 @@ import (
 
 func OracleNodeIDFromPeerID(pid peer.ID) (discover.NodeID, error) {
 	return nodeIDFromPeerID(pid)
+}
+`
+
+const overlayLibp2pWireExportGo = `package libp2p
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"time"
+
+	"github.com/flynn/noise"
+	dhtpb "github.com/libp2p/go-libp2p-kad-dht/pb"
+	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	identifypb "github.com/libp2p/go-libp2p/p2p/protocol/identify/pb"
+	noisetpt "github.com/libp2p/go-libp2p/p2p/security/noise"
+	noisepb "github.com/libp2p/go-libp2p/p2p/security/noise/pb"
+	ma "github.com/multiformats/go-multiaddr"
+	"google.golang.org/protobuf/proto"
+)
+
+type OracleNoisePayload struct {
+	Name, KeyType                     string
+	PrivRaw, PubPB                    []byte
+	PeerID                            string
+	StaticPub, Payload, Sig           []byte
+}
+
+type OracleKadPeer struct {
+	PeerID     string
+	Addrs      [][]byte
+	Connection int32
+}
+
+type OracleKadMessage struct {
+	Name    string
+	MsgType int32
+	Key     []byte
+	Closer  []OracleKadPeer
+	PB      []byte
+}
+
+type OracleIdentify struct {
+	ProtocolVersion, AgentVersion string
+	PubPB                         []byte
+	ListenAddrs                   [][]byte
+	Observed                      []byte
+	Protocols                     []string
+	PB                            []byte
+}
+
+type OracleWire struct {
+	Noise    []OracleNoisePayload
+	Kad      []OracleKadMessage
+	Identify OracleIdentify
+}
+
+// oracleNoiseSigPrefix is the libp2p Noise spec static-key signature prefix; every payload built
+// with it is checked by a real go-libp2p Noise handshake in oracleVerifyNoisePayload.
+const oracleNoiseSigPrefix = "noise-libp2p-static-key:"
+
+func oracleRead32(rnd io.Reader) []byte {
+	b := make([]byte, 32)
+	if _, err := io.ReadFull(rnd, b); err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// OracleLibp2pWire builds post-Libp2pSpork wire vectors with the real go-libp2p and
+// go-libp2p-kad-dht libraries go-zenon links.
+func OracleLibp2pWire(rnd io.Reader) OracleWire {
+	var w OracleWire
+
+	edSeed := oracleRead32(rnd)
+	edPriv, _, err := libp2pcrypto.GenerateEd25519Key(bytes.NewReader(edSeed))
+	if err != nil {
+		panic(err)
+	}
+	secpRaw := oracleRead32(rnd)
+	secpPriv, err := libp2pcrypto.UnmarshalSecp256k1PrivateKey(secpRaw)
+	if err != nil {
+		panic(err)
+	}
+	for _, id := range []struct {
+		name, keyType string
+		raw           []byte
+		priv          libp2pcrypto.PrivKey
+	}{
+		{"ed25519_identity", "ed25519", edSeed, edPriv},
+		{"secp256k1_identity", "secp256k1", secpRaw, secpPriv},
+	} {
+		staticKP, err := noise.DH25519.GenerateKeypair(bytes.NewReader(oracleRead32(rnd)))
+		if err != nil {
+			panic(err)
+		}
+		pubPB, err := libp2pcrypto.MarshalPublicKey(id.priv.GetPublic())
+		if err != nil {
+			panic(err)
+		}
+		sig, err := id.priv.Sign(append([]byte(oracleNoiseSigPrefix), staticKP.Public...))
+		if err != nil {
+			panic(err)
+		}
+		payload, err := proto.Marshal(&noisepb.NoiseHandshakePayload{IdentityKey: pubPB, IdentitySig: sig})
+		if err != nil {
+			panic(err)
+		}
+		oracleVerifyNoisePayload(payload, staticKP, rnd)
+		pid, err := peer.IDFromPrivateKey(id.priv)
+		if err != nil {
+			panic(err)
+		}
+		w.Noise = append(w.Noise, OracleNoisePayload{
+			Name: id.name, KeyType: id.keyType, PrivRaw: id.raw, PubPB: pubPB,
+			PeerID: pid.String(), StaticPub: staticKP.Public, Payload: payload, Sig: sig,
+		})
+	}
+
+	secpPID, _ := peer.IDFromPrivateKey(secpPriv)
+	edPID, _ := peer.IDFromPrivateKey(edPriv)
+	req := dhtpb.NewMessage(dhtpb.Message_FIND_NODE, []byte(secpPID), 0)
+	reqPB, err := req.Marshal()
+	if err != nil {
+		panic(err)
+	}
+	w.Kad = append(w.Kad, OracleKadMessage{Name: "find_node_request", MsgType: int32(dhtpb.Message_FIND_NODE), Key: []byte(secpPID), PB: reqPB})
+	addr4 := ma.StringCast("/ip4/203.0.113.7/tcp/35995")
+	addr6 := ma.StringCast("/ip6/2001:db8::7/tcp/35995")
+	resp := dhtpb.NewMessage(dhtpb.Message_FIND_NODE, nil, 0)
+	resp.CloserPeers = dhtpb.RawPeerInfosToPBPeers([]peer.AddrInfo{
+		{ID: edPID, Addrs: []ma.Multiaddr{addr4, addr6}},
+		{ID: secpPID, Addrs: []ma.Multiaddr{addr4}},
+	})
+	resp.CloserPeers[0].Connection = dhtpb.Message_CONNECTED
+	respPB, err := resp.Marshal()
+	if err != nil {
+		panic(err)
+	}
+	var closer []OracleKadPeer
+	for _, cp := range resp.CloserPeers {
+		pi := dhtpb.PBPeerToPeerInfo(cp)
+		var addrs [][]byte
+		for _, a := range pi.Addrs {
+			addrs = append(addrs, a.Bytes())
+		}
+		closer = append(closer, OracleKadPeer{PeerID: pi.ID.String(), Addrs: addrs, Connection: int32(cp.Connection)})
+	}
+	w.Kad = append(w.Kad, OracleKadMessage{Name: "find_node_response", MsgType: int32(dhtpb.Message_FIND_NODE), Closer: closer, PB: respPB})
+	ping := dhtpb.NewMessage(dhtpb.Message_PING, nil, 0)
+	pingPB, err := ping.Marshal()
+	if err != nil {
+		panic(err)
+	}
+	w.Kad = append(w.Kad, OracleKadMessage{Name: "ping_request", MsgType: int32(dhtpb.Message_PING), PB: pingPB})
+
+	pv, av := "/znn/id/1.0.0", "go-zenon-oracle"
+	edPubPB, _ := libp2pcrypto.MarshalPublicKey(edPriv.GetPublic())
+	observed := ma.StringCast("/ip4/198.51.100.9/tcp/50000")
+	protocols := []string{"/ipfs/id/1.0.0", "/ipfs/ping/1.0.0", "/znn/kad/1.0.0", "/znn/eth/1"}
+	idPB, err := proto.Marshal(&identifypb.Identify{
+		ProtocolVersion: &pv, AgentVersion: &av, PublicKey: edPubPB,
+		ListenAddrs: [][]byte{addr4.Bytes(), addr6.Bytes()}, ObservedAddr: observed.Bytes(), Protocols: protocols,
+	})
+	if err != nil {
+		panic(err)
+	}
+	w.Identify = OracleIdentify{
+		ProtocolVersion: pv, AgentVersion: av, PubPB: edPubPB,
+		ListenAddrs: [][]byte{addr4.Bytes(), addr6.Bytes()}, Observed: observed.Bytes(), Protocols: protocols, PB: idPB,
+	}
+	return w
+}
+
+// oracleVerifyNoisePayload runs a Noise XX handshake whose initiator (flynn/noise, the library
+// go-libp2p wraps) sends payload against a real go-libp2p Noise responder, and panics unless
+// go-libp2p accepts it (it re-derives the signed bytes with its own payloadSigPrefix).
+func oracleVerifyNoisePayload(payload []byte, staticKP noise.DHKey, rnd io.Reader) {
+	respPriv, _, err := libp2pcrypto.GenerateEd25519Key(rnd)
+	if err != nil {
+		panic(err)
+	}
+	tpt, err := noisetpt.New(noisetpt.ID, respPriv, nil)
+	if err != nil {
+		panic(err)
+	}
+	initConn, respConn := net.Pipe()
+	defer initConn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() {
+		sc, err := tpt.SecureInbound(ctx, respConn, "")
+		if err == nil {
+			_ = sc.Close()
+		}
+		errc <- err
+	}()
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256),
+		Pattern:       noise.HandshakeXX,
+		Initiator:     true,
+		StaticKeypair: staticKP,
+		Random:        rnd,
+	})
+	if err != nil {
+		panic(err)
+	}
+	writeMsg := func(m []byte) {
+		var l [2]byte
+		binary.BigEndian.PutUint16(l[:], uint16(len(m)))
+		if _, err := initConn.Write(append(l[:], m...)); err != nil {
+			panic(err)
+		}
+	}
+	readMsg := func() []byte {
+		var l [2]byte
+		if _, err := io.ReadFull(initConn, l[:]); err != nil {
+			panic(err)
+		}
+		b := make([]byte, binary.BigEndian.Uint16(l[:]))
+		if _, err := io.ReadFull(initConn, b); err != nil {
+			panic(err)
+		}
+		return b
+	}
+	m1, _, _, err := hs.WriteMessage(nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	writeMsg(m1)
+	if _, _, _, err := hs.ReadMessage(nil, readMsg()); err != nil {
+		panic(err)
+	}
+	m3, _, _, err := hs.WriteMessage(nil, payload)
+	if err != nil {
+		panic(err)
+	}
+	writeMsg(m3)
+	if err := <-errc; err != nil {
+		panic(fmt.Sprintf("go-libp2p Noise responder rejected the handshake payload: %v", err))
+	}
 }
 `
 
@@ -595,12 +890,14 @@ func generateP2P() *P2PVectors {
 	discTmp := writeOverlayFile("discover_oracle_export.go", overlayDiscoverExportGo)
 	libp2pTmp := writeOverlayFile("libp2p_oracle_export.go", overlayLibp2pExportGo)
 	legacyTmp := writeOverlayFile("legacy_oracle_export.go", overlayLegacyExportGo)
+	wireTmp := writeOverlayFile("libp2p_wire_oracle_export.go", overlayLibp2pWireExportGo)
 
 	overlayDoc := map[string]interface{}{
 		"Replace": map[string]string{
-			filepath.Join(goZenonDir, "p2p", "discover", "oracle_export_gen.go"): discTmp,
-			filepath.Join(goZenonDir, "p2p", "libp2p", "oracle_export_gen.go"):   libp2pTmp,
-			filepath.Join(goZenonDir, "p2p", "legacy", "oracle_export_gen.go"):   legacyTmp,
+			filepath.Join(goZenonDir, "p2p", "discover", "oracle_export_gen.go"):    discTmp,
+			filepath.Join(goZenonDir, "p2p", "libp2p", "oracle_export_gen.go"):      libp2pTmp,
+			filepath.Join(goZenonDir, "p2p", "libp2p", "oracle_wire_export_gen.go"): wireTmp,
+			filepath.Join(goZenonDir, "p2p", "legacy", "oracle_export_gen.go"):      legacyTmp,
 		},
 	}
 	overlayBytes, err := json.MarshalIndent(overlayDoc, "", "  ")

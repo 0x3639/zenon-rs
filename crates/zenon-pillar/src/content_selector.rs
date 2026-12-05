@@ -9,14 +9,24 @@
 //! The k-way merge uses a 1:1 port of Go's `container/heap` (`Init` / `Pop` / `Fix` with the
 //! exact `up` / `down` sift order) rather than `std::collections::BinaryHeap`, so the emitted
 //! order — including every tie — matches go-zenon block for block.
+//!
+//! # Zero-copy candidate paths
+//!
+//! Selection runs over borrowed candidates (`&AccountBlock` plus their input position), so the
+//! same ordering/budget code serves three entry points with identical results:
+//! - [`ContentSelector::content`] over `&[AccountBlock]` (clones only the selected blocks),
+//! - [`MomentumContentSelector::content_owned`] over an owned `Vec<AccountBlock>` (moves the
+//!   selected blocks out; `0` block clones — the producer's path),
+//! - [`MomentumContentSelector::content_arcs`] over `&[Arc<AccountBlock>]` (`0` block clones).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use alloy_rlp::Encodable;
 use zenon_chain::{is_acknowledgement_rejection, AcknowledgementRequirement, ChainError};
 use zenon_common::logs::targets;
 use zenon_common::types::{is_embedded_address, Address, Hash};
+use zenon_common::{zdebug, zinfo, zwarn};
 use zenon_nom::{
     account_block_rlp_length, encode_momentum, AccountBlock, Momentum, MomentumContent,
     BLOCK_TYPE_CONTRACT_SEND,
@@ -41,16 +51,18 @@ pub(crate) fn block_wire_size(block: &AccountBlock) -> Option<usize> {
 /// It measures the actual header from the block rather than a synthetic worst-case entry, so
 /// the budget tracks real bytes.
 pub(crate) fn content_entry_size(block: &AccountBlock) -> usize {
-    block.header().length()
+    block.header().rlp_encoded_len()
 }
 
 /// Returns the protobuf-serialized size of `block` (`blockProtoSize`): the representation the
 /// verifier's content byte bound measures against [`MAX_MOMENTUM_CONTENT_BYTES`].
 ///
 /// For empty-data user sends the protobuf encoding can be larger than the RLP encoding, so the
-/// selector tracks both budgets independently. Returns `None` on serialization failure.
+/// selector tracks both budgets independently. The v2 protobuf encoder is infallible and
+/// `proto_encoded_len()` equals `serialize()?.len()` byte for byte, so the size is measured
+/// without materializing the encoding.
 pub(crate) fn block_proto_size(block: &AccountBlock) -> Option<usize> {
-    block.serialize().ok().map(|data| data.len())
+    Some(block.proto_encoded_len())
 }
 
 /// Bounds the RLP list-prefix growth that the byte budget cannot predict from per-block
@@ -60,7 +72,7 @@ pub(crate) fn block_proto_size(block: &AccountBlock) -> Option<usize> {
 /// `Content`, `AccountBlocks`). As entries are added each prefix can widen by up to 3 bytes
 /// (from the 1-byte empty-list form to the 4-byte `0xF9` + 3-byte-length form used for payloads
 /// `> 65535` bytes). 16 bytes covers all four lists with margin.
-pub(crate) const LIST_PREFIX_ALLOWANCE: usize = 16;
+pub const LIST_PREFIX_ALLOWANCE: usize = 16;
 
 /// Returns the RLP-encoded size of a fully populated momentum header with every field at its
 /// maximum width and an empty `Content` list (`worstCaseMomentumHeaderSize`).
@@ -69,7 +81,7 @@ pub(crate) const LIST_PREFIX_ALLOWANCE: usize = 16;
 /// at most this size, so starting the budget here guarantees the final `DetailedMomentum` fits
 /// within [`MAX_DETAILED_MOMENTUM_WIRE_SIZE`]. Callers add [`LIST_PREFIX_ALLOWANCE`] for list
 /// prefix growth when `Content` and `AccountBlocks` are populated.
-pub(crate) fn worst_case_momentum_header_size() -> usize {
+pub fn worst_case_momentum_header_size() -> usize {
     let m = worst_case_momentum_header();
     encode_momentum(&m).len()
 }
@@ -141,20 +153,143 @@ pub fn new_momentum_content_selector_with_acknowledgement(
 
 impl ContentSelector for MomentumContentSelector {
     fn content(&mut self, blocks: &[AccountBlock]) -> Vec<AccountBlock> {
-        let filtered;
-        let blocks: &[AccountBlock] = match self.acknowledgement.as_mut() {
-            Some(requirement) => {
-                filtered = requirement.filter(blocks, Some(report_stale_acknowledgement));
-                &filtered
-            }
-            None => blocks,
-        };
-        let sorted = self.sort_blocks_by_priority(blocks);
-        self.filter_blocks_to_commit(&sorted)
+        self.select(blocks.iter())
             .into_iter()
-            .cloned()
+            .map(|candidate| candidate.block.clone())
             .collect()
     }
+}
+
+impl MomentumContentSelector {
+    /// [`ContentSelector::content`] over an owned candidate list, moving the selected blocks
+    /// out in selection order instead of cloning them.
+    pub fn content_owned(&mut self, blocks: Vec<AccountBlock>) -> Vec<AccountBlock> {
+        let order: Vec<usize> = self
+            .select(blocks.iter())
+            .into_iter()
+            .map(|candidate| candidate.index)
+            .collect();
+        let mut slots: Vec<Option<AccountBlock>> = blocks.into_iter().map(Some).collect();
+        let mut selected = Vec::with_capacity(order.len());
+        for index in order {
+            if let Some(block) = slots[index].take() {
+                selected.push(block);
+            }
+        }
+        selected
+    }
+
+    /// [`ContentSelector::content`] over shared candidates, returning the selected blocks as
+    /// cheap `Arc` clones in selection order (`0` block clones).
+    pub fn content_arcs(&mut self, blocks: &[Arc<AccountBlock>]) -> Vec<Arc<AccountBlock>> {
+        self.select(blocks.iter().map(|block| &**block))
+            .into_iter()
+            .map(|candidate| Arc::clone(&blocks[candidate.index]))
+            .collect()
+    }
+
+    /// Runs `Content` over borrowed candidates: acknowledgement filter, priority ordering and
+    /// budget cut, returning the selected candidates (with their input positions) in order.
+    fn select<'a, I>(&mut self, blocks: I) -> Vec<Candidate<'a>>
+    where
+        I: ExactSizeIterator<Item = &'a AccountBlock>,
+    {
+        let candidates: Vec<Candidate<'a>> = blocks
+            .enumerate()
+            .map(|(index, block)| Candidate { index, block })
+            .collect();
+        let candidates = match self.acknowledgement.as_mut() {
+            Some(requirement) => filter_acknowledged(requirement, candidates),
+            None => candidates,
+        };
+        let sorted = self.sort_candidates(&candidates);
+        self.filter_candidates_to_commit(&sorted).0
+    }
+}
+
+/// A borrowed candidate block together with its position in the caller's input.
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    index: usize,
+    block: &'a AccountBlock,
+}
+
+/// Borrowed views the ordering and budget code runs over: plain block references (the
+/// test-facing `sort_blocks_by_priority` / `filter_blocks_to_commit` API) or indexed
+/// [`Candidate`]s (the `content*` entry points).
+trait CandidateRef<'a>: Copy {
+    fn block(self) -> &'a AccountBlock;
+}
+
+impl<'a> CandidateRef<'a> for &'a AccountBlock {
+    #[inline]
+    fn block(self) -> &'a AccountBlock {
+        self
+    }
+}
+
+impl<'a> CandidateRef<'a> for Candidate<'a> {
+    #[inline]
+    fn block(self) -> &'a AccountBlock {
+        self.block
+    }
+}
+
+/// Leaves out each account's lowest block failing the acknowledgement recency rule together
+/// with every block of that account above it, preserving the relative order of the rest and
+/// reporting each cut once in input order (`AcknowledgementRequirement.Filter` with
+/// `reportStaleAcknowledgement`).
+///
+/// Mirrors [`AcknowledgementRequirement::filter`] step for step over borrowed candidates so the
+/// owned and shared selection paths need no block clones; parity is pinned by
+/// `content_selector_acknowledgement_test`.
+fn filter_acknowledged<'a>(
+    requirement: &mut AcknowledgementRequirement,
+    candidates: Vec<Candidate<'a>>,
+) -> Vec<Candidate<'a>> {
+    struct Cut {
+        index: usize,
+        height: u64,
+        err: ChainError,
+    }
+
+    let mut cuts: HashMap<Address, Cut> = HashMap::new();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let block = candidate.block;
+        if let Err(err) = requirement.check(block) {
+            let replace = match cuts.get(&block.address) {
+                None => true,
+                Some(existing) => block.height < existing.height,
+            };
+            if replace {
+                cuts.insert(
+                    block.address,
+                    Cut {
+                        index: idx,
+                        height: block.height,
+                        err,
+                    },
+                );
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return candidates;
+    }
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if let Some(cut) = cuts.get(&candidate.block.address) {
+            if cut.index == idx {
+                report_stale_acknowledgement(candidate.block, &cut.err);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            cuts.get(&candidate.block.address)
+                .is_none_or(|cut| candidate.block.height < cut.height)
+        })
+        .collect()
 }
 
 /// Logs a pending account chain the producer leaves out of the momentum because its lowest
@@ -162,7 +297,7 @@ impl ContentSelector for MomentumContentSelector {
 /// (`reportStaleAcknowledgement`).
 fn report_stale_acknowledgement(block: &AccountBlock, err: &ChainError) {
     if is_acknowledgement_rejection(err) {
-        tracing::info!(
+        zinfo!(
             target: targets::PILLAR,
             submodule = "content-selector",
             from = ?block.header(),
@@ -171,7 +306,7 @@ fn report_stale_acknowledgement(block: &AccountBlock, err: &ChainError) {
         );
         return;
     }
-    tracing::warn!(
+    zwarn!(
         target: targets::PILLAR,
         submodule = "content-selector",
         from = ?block.header(),
@@ -182,8 +317,8 @@ fn report_stale_acknowledgement(block: &AccountBlock, err: &ChainError) {
 
 /// A single address' height-ordered blocks, tracked by the k-way merge in
 /// [`MomentumContentSelector::sort_blocks_by_priority`] (`addressGroup`).
-struct AddressGroup<'a> {
-    blocks: Vec<&'a AccountBlock>,
+struct AddressGroup<C> {
+    blocks: Vec<C>,
     pos: usize,
     /// First-seen index; the stable tie-break.
     order: usize,
@@ -191,12 +326,12 @@ struct AddressGroup<'a> {
 
 /// Min-heap keyed by each group's current head price (via `compare_block_priority`), so the
 /// highest-priced head is always at the root (`groupHeap`).
-struct GroupHeap<'s, 'a> {
+struct GroupHeap<'s, C> {
     cs: &'s MomentumContentSelector,
-    groups: Vec<AddressGroup<'a>>,
+    groups: Vec<AddressGroup<C>>,
 }
 
-impl go_heap::Interface for GroupHeap<'_, '_> {
+impl<'a, C: CandidateRef<'a>> go_heap::Interface for GroupHeap<'_, C> {
     fn len(&self) -> usize {
         self.groups.len()
     }
@@ -205,7 +340,7 @@ impl go_heap::Interface for GroupHeap<'_, '_> {
         let (a, b) = (&self.groups[i], &self.groups[j]);
         match self
             .cs
-            .compare_block_priority(a.blocks[a.pos], b.blocks[b.pos])
+            .compare_block_priority(a.blocks[a.pos].block(), b.blocks[b.pos].block())
         {
             Ordering::Greater => true,
             Ordering::Less => false,
@@ -232,33 +367,42 @@ impl MomentumContentSelector {
     /// A block's price is compared only against other addresses' current heads — never against
     /// a lower-priority block from its own chain — while the per-address
     /// ancestor-before-descendant order is preserved by construction.
+    ///
+    /// Test-facing view over plain block references; production selection runs the same
+    /// ordering over indexed candidates.
+    #[cfg(test)]
     pub(crate) fn sort_blocks_by_priority<'a>(
         &self,
         blocks: &'a [AccountBlock],
     ) -> Vec<&'a AccountBlock> {
-        let mut groups: HashMap<Address, Vec<&'a AccountBlock>> =
-            HashMap::with_capacity(blocks.len());
+        let refs: Vec<&'a AccountBlock> = blocks.iter().collect();
+        self.sort_candidates(&refs)
+    }
+
+    fn sort_candidates<'a, C: CandidateRef<'a>>(&self, blocks: &[C]) -> Vec<C> {
+        let mut groups: HashMap<Address, Vec<C>> = HashMap::with_capacity(blocks.len());
         let mut order: Vec<Address> = Vec::with_capacity(blocks.len());
-        for block in blocks {
+        for &candidate in blocks {
+            let address = candidate.block().address;
             groups
-                .entry(block.address)
+                .entry(address)
                 .or_insert_with(|| {
-                    order.push(block.address);
+                    order.push(address);
                     Vec::new()
                 })
-                .push(block);
+                .push(candidate);
         }
 
         for address in &order {
             if let Some(group) = groups.get_mut(address) {
                 // Stable sort (Go `sort.SliceStable`).
-                group.sort_by_key(|a| a.height);
+                group.sort_by_key(|candidate| candidate.block().height);
             }
         }
 
-        let mut result: Vec<&'a AccountBlock> = Vec::with_capacity(blocks.len());
+        let mut result: Vec<C> = Vec::with_capacity(blocks.len());
 
-        let mut user_groups: Vec<AddressGroup<'a>> = Vec::new();
+        let mut user_groups: Vec<AddressGroup<C>> = Vec::new();
         for address in &order {
             let Some(group) = groups.remove(address) else {
                 continue;
@@ -297,6 +441,7 @@ impl MomentumContentSelector {
     /// Cuts the priority-ordered `blocks` at the plasma budget, contract-block cap, RLP wire
     /// budget and protobuf content budget, skipping every later block of an address once one
     /// of its blocks is skipped (`filterBlocksToCommit`).
+    #[cfg(test)]
     pub(crate) fn filter_blocks_to_commit<'a>(
         &self,
         blocks: &[&'a AccountBlock],
@@ -304,13 +449,21 @@ impl MomentumContentSelector {
         self.filter_blocks_to_commit_with_caps(blocks).0
     }
 
-    /// Same as [`Self::filter_blocks_to_commit`], also returning the allocated capacities of
-    /// the internal `contract_batch` and `to_commit` buffers so preallocation tests can assert
-    /// exact bounds without `unsafe`.
+    /// Same as [`Self::filter_blocks_to_commit`], also returning the peak allocated capacity
+    /// of the internal `contract_batch` buffer so preallocation tests can assert exact bounds
+    /// without `unsafe`.
+    #[cfg(test)]
     pub(crate) fn filter_blocks_to_commit_with_caps<'a>(
         &self,
         blocks: &[&'a AccountBlock],
     ) -> (Vec<&'a AccountBlock>, usize) {
+        self.filter_candidates_to_commit(blocks)
+    }
+
+    fn filter_candidates_to_commit<'a, C: CandidateRef<'a>>(
+        &self,
+        blocks: &[C],
+    ) -> (Vec<C>, usize) {
         let max_contract_blocks =
             usize::try_from(self.plasma.max_contract_blocks_in_momentum()).unwrap_or(usize::MAX);
         let mut contract_block_count: usize = 0;
@@ -323,21 +476,21 @@ impl MomentumContentSelector {
         // Cumulative protobuf-serialized size of all selected blocks: the representation the
         // verifier's content byte bound measures against MAX_MOMENTUM_CONTENT_BYTES.
         let mut proto_size_estimate: usize = 0;
-        let mut to_commit: Vec<&'a AccountBlock> = Vec::with_capacity(blocks.len());
+        let mut to_commit: Vec<C> = Vec::with_capacity(blocks.len());
         // A batch can never hold more blocks than were offered, so size it by the input. The
         // configured contract-block cap is only a limit on what is committed and can be orders
         // of magnitude larger than the pending set.
-        let mut contract_batch: Vec<&'a AccountBlock> =
-            Vec::with_capacity(blocks.len().min(max_contract_blocks));
+        let mut contract_batch: Vec<C> = Vec::with_capacity(blocks.len().min(max_contract_blocks));
         let mut peak_contract_batch_cap = contract_batch.capacity();
         let mut skipped_addresses: HashSet<Address> = HashSet::new();
 
-        for &block in blocks {
+        for &candidate in blocks {
+            let block = candidate.block();
             if is_embedded_address(block.address) {
                 if skipped_addresses.contains(&block.address) {
                     continue;
                 }
-                contract_batch.push(block);
+                contract_batch.push(candidate);
                 peak_contract_batch_cap = peak_contract_batch_cap.max(contract_batch.capacity());
                 // Can't end in BlockTypeContractSend because otherwise the embedded send blocks
                 // would be included but not the embedded receive block, since the embedded
@@ -347,7 +500,7 @@ impl MomentumContentSelector {
                 }
                 if contract_batch.len().saturating_add(contract_block_count) > max_contract_blocks {
                     for dropped in contract_batch.drain(..) {
-                        skipped_addresses.insert(dropped.address);
+                        skipped_addresses.insert(dropped.block().address);
                     }
                     continue;
                 }
@@ -358,6 +511,7 @@ impl MomentumContentSelector {
                 let mut batch_proto_size: usize = 0;
                 let mut encode_failed = false;
                 for b in &contract_batch {
+                    let b = b.block();
                     let Some(sz) = block_wire_size(b) else {
                         encode_failed = true;
                         break;
@@ -371,39 +525,39 @@ impl MomentumContentSelector {
                     batch_proto_size = batch_proto_size.saturating_add(ps);
                 }
                 if encode_failed {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         addresses = contract_batch.len(),
                         "content selector: dropping contract batch with unencodable block"
                     );
                     for dropped in contract_batch.drain(..) {
-                        skipped_addresses.insert(dropped.address);
+                        skipped_addresses.insert(dropped.block().address);
                     }
                     continue;
                 }
                 if size_estimate.saturating_add(batch_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         addresses = contract_batch.len(),
                         "content selector: dropping contract batch over byte budget"
                     );
                     for dropped in contract_batch.drain(..) {
-                        skipped_addresses.insert(dropped.address);
+                        skipped_addresses.insert(dropped.block().address);
                     }
                     continue;
                 }
                 if proto_size_estimate.saturating_add(batch_proto_size) > MAX_MOMENTUM_CONTENT_BYTES
                 {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         addresses = contract_batch.len(),
                         "content selector: dropping contract batch over protobuf budget"
                     );
                     for dropped in contract_batch.drain(..) {
-                        skipped_addresses.insert(dropped.address);
+                        skipped_addresses.insert(dropped.block().address);
                     }
                     continue;
                 }
@@ -452,7 +606,7 @@ impl MomentumContentSelector {
                     .saturating_add(entry_size)
                     > MAX_DETAILED_MOMENTUM_WIRE_SIZE
                 {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         address = %block.address,
@@ -463,7 +617,7 @@ impl MomentumContentSelector {
                     continue;
                 }
                 let Some(wire_size) = block_wire_size(block) else {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         address = %block.address,
@@ -474,7 +628,7 @@ impl MomentumContentSelector {
                     continue;
                 };
                 let Some(proto_size) = block_proto_size(block) else {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         address = %block.address,
@@ -486,7 +640,7 @@ impl MomentumContentSelector {
                 };
                 let block_size = wire_size.saturating_add(entry_size);
                 if size_estimate.saturating_add(block_size) > MAX_DETAILED_MOMENTUM_WIRE_SIZE {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         address = %block.address,
@@ -497,7 +651,7 @@ impl MomentumContentSelector {
                     continue;
                 }
                 if proto_size_estimate.saturating_add(proto_size) > MAX_MOMENTUM_CONTENT_BYTES {
-                    tracing::debug!(
+                    zdebug!(
                         target: targets::PILLAR,
                         submodule = "content-selector",
                         address = %block.address,
@@ -510,7 +664,7 @@ impl MomentumContentSelector {
                 proto_size_estimate = proto_size_estimate.saturating_add(proto_size);
                 size_estimate = size_estimate.saturating_add(block_size);
                 base_plasma = base_plasma.wrapping_add(block.base_plasma);
-                to_commit.push(block);
+                to_commit.push(candidate);
             }
         }
         (to_commit, peak_contract_batch_cap)
@@ -520,7 +674,9 @@ impl MomentumContentSelector {
     /// [`Ordering::Less`] when after, and [`Ordering::Equal`] when the two are
     /// indistinguishable (`compareBlockPriority`).
     ///
-    /// Higher-priced blocks come first; an exact price tie is broken by the larger block hash.
+    /// Higher-priced blocks come first; an exact price tie is broken by the larger block hash
+    /// (`a.hash > b.hash` wins — the opposite polarity of the account pool's same-height
+    /// replacement rule).
     fn compare_block_priority(&self, a: &AccountBlock, b: &AccountBlock) -> Ordering {
         match self.plasma.higher_price(a, b) {
             Ok(()) => Ordering::Greater,

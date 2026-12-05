@@ -9,7 +9,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -20,8 +19,10 @@ use zenon_abi::definition::{
 };
 use zenon_chain::store::Genesis;
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512, U512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
+use zenon_common::zerror;
 
 use crate::check::check_genesis;
 use crate::embedded_genesis::{embedded_genesis_opt, EMBEDDED_GENESIS_JSON};
@@ -92,7 +93,7 @@ pub fn read_genesis_config_from_file_with_params(
     let mut file = match fs::File::open(path) {
         Ok(f) => f,
         Err(err) => {
-            tracing::error!(
+            zerror!(
                 target: targets::CHAIN,
                 submodule = "genesis",
                 method = "readGenesis",
@@ -106,7 +107,7 @@ pub fn read_genesis_config_from_file_with_params(
 
     let mut bytes = Vec::new();
     if let Err(err) = file.read_to_end(&mut bytes) {
-        tracing::error!(
+        zerror!(
             target: targets::CHAIN,
             submodule = "genesis",
             method = "readGenesis",
@@ -120,7 +121,7 @@ pub fn read_genesis_config_from_file_with_params(
     let config = match decode_genesis_config_json(&bytes) {
         Ok(cfg) => cfg,
         Err(err) => {
-            tracing::error!(
+            zerror!(
                 target: targets::CHAIN,
                 submodule = "genesis",
                 method = "readGenesis",
@@ -133,7 +134,7 @@ pub fn read_genesis_config_from_file_with_params(
     };
 
     if let Err(err) = check_genesis(Some(&config)) {
-        tracing::error!(
+        zerror!(
             target: targets::CHAIN,
             submodule = "genesis",
             method = "readGenesis",
@@ -150,7 +151,7 @@ pub fn read_genesis_config_from_file_with_params(
         Ok(store) => Ok(Some(store)),
         Err(payload) => {
             let reason = zenon_common::errors::format_panic_payload(&*payload);
-            tracing::error!(
+            zerror!(
                 target: targets::CHAIN,
                 submodule = "genesis",
                 method = "readGenesis",
@@ -159,6 +160,26 @@ pub fn read_genesis_config_from_file_with_params(
                 "invalid genesis file"
             );
             Err(GenesisError::InvalidGenesisConfig)
+        }
+    }
+}
+
+/// Converts an optional [`WireInt`] into [`I512`] for definition synthesis (`to_definition()`),
+/// supporting any value fitting in `I512` (including negative values on unchecked configs).
+fn wire_opt_to_i512(val: Option<&WireInt>, subject: String) -> Result<I512, GenesisError> {
+    let Some(w) = val else {
+        return Err(GenesisError::NilAmount(subject));
+    };
+    match w {
+        WireInt::Inline { neg, mag } => {
+            let widened = mag.widen::<8>();
+            Ok(I512::from_parts(*neg && !mag.is_zero(), widened))
+        }
+        WireInt::Oversized { neg, mag_be } => {
+            let Some(mag) = U512::from_be_slice(mag_be) else {
+                return Err(GenesisError::AmountOverflow(format!("{w} for {subject}")));
+            };
+            Ok(I512::from_parts(*neg && !mag.is_zero(), mag))
         }
     }
 }
@@ -175,18 +196,18 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-mod opt_bigint_number {
+mod opt_wire_int_number {
     use super::*;
 
     pub fn serialize<S: Serializer>(
-        val: &Option<BigInt>,
+        val: &Option<WireInt>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match val {
             None => serializer.serialize_none(),
             Some(v) => {
                 let raw =
-                    RawValue::from_string(v.to_string()).map_err(serde::ser::Error::custom)?;
+                    RawValue::from_string(v.to_dec_string()).map_err(serde::ser::Error::custom)?;
                 serde::Serialize::serialize(&raw, serializer)
             }
         }
@@ -194,7 +215,7 @@ mod opt_bigint_number {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<BigInt>, D::Error> {
+    ) -> Result<Option<WireInt>, D::Error> {
         let raw: Box<RawValue> = Deserialize::deserialize(deserializer)?;
         let trimmed = raw.get().trim();
         if trimmed == "null" {
@@ -202,46 +223,38 @@ mod opt_bigint_number {
         }
         if trimmed.starts_with('"') {
             return Err(serde::de::Error::custom(format!(
-                "BigInt JSON field must be an unquoted integer, got string: {trimmed}"
+                "WireInt JSON field must be an unquoted integer, got string: {trimmed}"
             )));
         }
-        let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(serde::de::Error::custom(format!(
-                "invalid BigInt JSON value: {trimmed}"
-            )));
-        }
-        BigInt::parse_bytes(trimmed.as_bytes(), 10)
+        WireInt::from_dec_str(trimmed)
             .map(Some)
-            .ok_or_else(|| {
-                serde::de::Error::custom(format!("invalid BigInt JSON value: {trimmed}"))
-            })
+            .map_err(|_| serde::de::Error::custom(format!("invalid WireInt JSON value: {trimmed}")))
     }
 }
 
 mod balance_list_serde {
     use super::*;
 
-    struct OptBigIntSeed(Option<BigInt>);
+    struct OptWireIntSeed(Option<WireInt>);
 
-    impl Serialize for OptBigIntSeed {
+    impl Serialize for OptWireIntSeed {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            opt_bigint_number::serialize(&self.0, serializer)
+            opt_wire_int_number::serialize(&self.0, serializer)
         }
     }
 
-    impl<'de> Deserialize<'de> for OptBigIntSeed {
+    impl<'de> Deserialize<'de> for OptWireIntSeed {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            opt_bigint_number::deserialize(deserializer).map(Self)
+            opt_wire_int_number::deserialize(deserializer).map(Self)
         }
     }
 
     pub fn serialize<S: Serializer>(
-        map: &BTreeMap<ZenonTokenStandard, Option<BigInt>>,
+        map: &BTreeMap<ZenonTokenStandard, Option<WireInt>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         // Match Go `encoding/json`: sort map keys lexicographically by their Bech32 string.
-        let mut entries: Vec<(String, &Option<BigInt>)> = map
+        let mut entries: Vec<(String, &Option<WireInt>)> = map
             .iter()
             .map(|(zts, amt)| (zts.to_string(), amt))
             .collect();
@@ -249,18 +262,18 @@ mod balance_list_serde {
 
         let mut ser_map = serializer.serialize_map(Some(entries.len()))?;
         for (k, v) in entries {
-            ser_map.serialize_entry(&k, &OptBigIntSeed(v.clone()))?;
+            ser_map.serialize_entry(&k, &OptWireIntSeed(v.clone()))?;
         }
         ser_map.end()
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<ZenonTokenStandard, Option<BigInt>>, D::Error> {
+    ) -> Result<BTreeMap<ZenonTokenStandard, Option<WireInt>>, D::Error> {
         struct BalanceMapVisitor;
 
         impl<'de> Visitor<'de> for BalanceMapVisitor {
-            type Value = BTreeMap<ZenonTokenStandard, Option<BigInt>>;
+            type Value = BTreeMap<ZenonTokenStandard, Option<WireInt>>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a map of token standards to integer amounts, or null")
@@ -276,7 +289,7 @@ mod balance_list_serde {
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut map = BTreeMap::new();
-                while let Some((k, v)) = access.next_entry::<String, OptBigIntSeed>()? {
+                while let Some((k, v)) = access.next_entry::<String, OptWireIntSeed>()? {
                     let zts = ZenonTokenStandard::parse(&k).map_err(serde::de::Error::custom)?;
                     map.insert(zts, v.0);
                 }
@@ -452,7 +465,7 @@ mod spork_list_serde {
 // GenesisConfig & section types
 // ============================================================================
 
-/// JSON-serializable description of a network's initial state, consumed by [`new_genesis`].
+/// JSON-serializable description of a network's initial state, consumed by [`crate::new_genesis`].
 ///
 /// Mirrors Go `genesis.GenesisConfig`. All sections except `spork_config` and `extra_data` are
 /// mandatory (see [`crate::check::check_fields_exist`]), and balances must agree with contract
@@ -485,7 +498,7 @@ pub struct GenesisConfig {
 }
 
 /// Pillar entry inside [`PillarContractConfig`], preserving Go's nullable `Amount` (`*big.Int`)
-/// and default-zero omitted JSON fields for exact [`check_genesis`] validation parity.
+/// via `Option<WireInt>` for exact [`check_genesis`] validation parity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GenesisPillarInfo {
@@ -497,8 +510,8 @@ pub struct GenesisPillarInfo {
     pub reward_withdraw_address: Address,
     #[serde(default)]
     pub stake_address: Address,
-    #[serde(default, with = "opt_bigint_number")]
-    pub amount: Option<BigInt>,
+    #[serde(default, with = "opt_wire_int_number")]
+    pub amount: Option<WireInt>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub registration_time: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -514,10 +527,7 @@ pub struct GenesisPillarInfo {
 impl GenesisPillarInfo {
     /// Converts to [`PillarInfo`], returning [`GenesisError::NilAmount`] if `amount` is `None`.
     pub fn try_to_definition(&self) -> Result<PillarInfo, GenesisError> {
-        let amount = self
-            .amount
-            .clone()
-            .ok_or_else(|| GenesisError::NilAmount(format!("pillar {:?}", self.name)))?;
+        let amount = wire_opt_to_i512(self.amount.as_ref(), format!("pillar {:?}", self.name))?;
         Ok(PillarInfo {
             name: self.name.clone(),
             block_producing_address: self.block_producing_address,
@@ -532,11 +542,10 @@ impl GenesisPillarInfo {
         })
     }
 
-    /// Converts to [`PillarInfo`], panicking if `amount` is `None` (matching Go `NewGenesis`
-    /// behavior when invoked on an unchecked config).
+    /// Converts to [`PillarInfo`], panicking if `amount` is `None` or overflows `I512`.
     pub fn to_definition(&self) -> PillarInfo {
         self.try_to_definition()
-            .expect("genesis pillar info has nil amount")
+            .expect("genesis pillar info has nil or invalid amount")
     }
 }
 
@@ -547,7 +556,7 @@ impl From<PillarInfo> for GenesisPillarInfo {
             block_producing_address: p.block_producing_address,
             reward_withdraw_address: p.reward_withdraw_address,
             stake_address: p.stake_address,
-            amount: Some(p.amount),
+            amount: Some(WireInt::from_i512(p.amount)),
             registration_time: p.registration_time,
             revoke_time: p.revoke_time,
             give_block_reward_percentage: p.give_block_reward_percentage,
@@ -570,7 +579,7 @@ pub struct PillarContractConfig {
 }
 
 /// Token entry inside [`TokenContractConfig`], preserving Go's nullable `TotalSupply` and
-/// `MaxSupply` (`*big.Int`) and default-zero omitted JSON fields.
+/// `MaxSupply` (`*big.Int`) via `Option<WireInt>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisTokenInfo {
     #[serde(rename = "owner", default)]
@@ -581,10 +590,10 @@ pub struct GenesisTokenInfo {
     pub token_symbol: GoString,
     #[serde(rename = "tokenDomain", default)]
     pub token_domain: GoString,
-    #[serde(rename = "totalSupply", default, with = "opt_bigint_number")]
-    pub total_supply: Option<BigInt>,
-    #[serde(rename = "maxSupply", default, with = "opt_bigint_number")]
-    pub max_supply: Option<BigInt>,
+    #[serde(rename = "totalSupply", default, with = "opt_wire_int_number")]
+    pub total_supply: Option<WireInt>,
+    #[serde(rename = "maxSupply", default, with = "opt_wire_int_number")]
+    pub max_supply: Option<WireInt>,
     #[serde(
         rename = "decimals",
         default,
@@ -616,12 +625,14 @@ pub struct GenesisTokenInfo {
 impl GenesisTokenInfo {
     /// Converts to [`TokenInfo`], returning [`GenesisError::NilAmount`] if a supply is `None`.
     pub fn try_to_definition(&self) -> Result<TokenInfo, GenesisError> {
-        let total_supply = self.total_supply.clone().ok_or_else(|| {
-            GenesisError::NilAmount(format!("TotalSupply of {}", self.token_standard))
-        })?;
-        let max_supply = self.max_supply.clone().ok_or_else(|| {
-            GenesisError::NilAmount(format!("MaxSupply of {}", self.token_standard))
-        })?;
+        let total_supply = wire_opt_to_i512(
+            self.total_supply.as_ref(),
+            format!("TotalSupply of {}", self.token_standard),
+        )?;
+        let max_supply = wire_opt_to_i512(
+            self.max_supply.as_ref(),
+            format!("MaxSupply of {}", self.token_standard),
+        )?;
         Ok(TokenInfo {
             owner: self.owner,
             token_name: self.token_name.clone(),
@@ -637,10 +648,10 @@ impl GenesisTokenInfo {
         })
     }
 
-    /// Converts to [`TokenInfo`], panicking if a supply field is `None`.
+    /// Converts to [`TokenInfo`], panicking if a supply field is `None` or invalid.
     pub fn to_definition(&self) -> TokenInfo {
         self.try_to_definition()
-            .expect("genesis token info has nil supply")
+            .expect("genesis token info has nil or invalid supply")
     }
 }
 
@@ -651,8 +662,8 @@ impl From<TokenInfo> for GenesisTokenInfo {
             token_name: t.token_name,
             token_symbol: t.token_symbol,
             token_domain: t.token_domain,
-            total_supply: Some(t.total_supply),
-            max_supply: Some(t.max_supply),
+            total_supply: Some(WireInt::from_i512(t.total_supply)),
+            max_supply: Some(WireInt::from_i512(t.max_supply)),
             decimals: t.decimals,
             is_mintable: t.is_mintable,
             is_burnable: t.is_burnable,
@@ -671,15 +682,15 @@ pub struct TokenContractConfig {
 }
 
 /// Fusion entry inside [`PlasmaContractConfig`], preserving Go's nullable `Amount` (`*big.Int`)
-/// and default-zero omitted JSON fields.
+/// via `Option<WireInt>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisFusionInfo {
     #[serde(rename = "owner", default)]
     pub owner: Address,
     #[serde(rename = "id", default)]
     pub id: Hash,
-    #[serde(rename = "amount", default, with = "opt_bigint_number")]
-    pub amount: Option<BigInt>,
+    #[serde(rename = "amount", default, with = "opt_wire_int_number")]
+    pub amount: Option<WireInt>,
     #[serde(
         rename = "withdrawHeight",
         default,
@@ -693,10 +704,7 @@ pub struct GenesisFusionInfo {
 impl GenesisFusionInfo {
     /// Converts to [`FusionInfo`], returning [`GenesisError::NilAmount`] if `amount` is `None`.
     pub fn try_to_definition(&self) -> Result<FusionInfo, GenesisError> {
-        let amount = self
-            .amount
-            .clone()
-            .ok_or_else(|| GenesisError::NilAmount(format!("fusion {}", self.id)))?;
+        let amount = wire_opt_to_i512(self.amount.as_ref(), format!("fusion {}", self.id))?;
         Ok(FusionInfo {
             owner: self.owner,
             id: self.id,
@@ -706,10 +714,10 @@ impl GenesisFusionInfo {
         })
     }
 
-    /// Converts to [`FusionInfo`], panicking if `amount` is `None`.
+    /// Converts to [`FusionInfo`], panicking if `amount` is `None` or invalid.
     pub fn to_definition(&self) -> FusionInfo {
         self.try_to_definition()
-            .expect("genesis fusion info has nil amount")
+            .expect("genesis fusion info has nil or invalid amount")
     }
 }
 
@@ -718,7 +726,7 @@ impl From<FusionInfo> for GenesisFusionInfo {
         Self {
             owner: f.owner,
             id: f.id,
-            amount: Some(f.amount),
+            amount: Some(WireInt::from_i512(f.amount)),
             expiration_height: f.expiration_height,
             beneficiary: f.beneficiary,
         }
@@ -734,26 +742,28 @@ pub struct PlasmaContractConfig {
 }
 
 /// Swap entry inside [`SwapContractConfig`], preserving Go's nullable `Znn` and `Qsr` (`*big.Int`)
-/// and default-zero omitted JSON fields.
+/// via `Option<WireInt>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisSwapAssets {
     #[serde(rename = "keyIdHash", default)]
     pub key_id_hash: Hash,
-    #[serde(rename = "znn", default, with = "opt_bigint_number")]
-    pub znn: Option<BigInt>,
-    #[serde(rename = "qsr", default, with = "opt_bigint_number")]
-    pub qsr: Option<BigInt>,
+    #[serde(rename = "znn", default, with = "opt_wire_int_number")]
+    pub znn: Option<WireInt>,
+    #[serde(rename = "qsr", default, with = "opt_wire_int_number")]
+    pub qsr: Option<WireInt>,
 }
 
 impl GenesisSwapAssets {
     /// Converts to [`SwapAssets`], returning [`GenesisError::NilAmount`] if `znn` or `qsr` is `None`.
     pub fn try_to_definition(&self) -> Result<SwapAssets, GenesisError> {
-        let znn = self.znn.clone().ok_or_else(|| {
-            GenesisError::NilAmount(format!("znn of swap entry {}", self.key_id_hash))
-        })?;
-        let qsr = self.qsr.clone().ok_or_else(|| {
-            GenesisError::NilAmount(format!("qsr of swap entry {}", self.key_id_hash))
-        })?;
+        let znn = wire_opt_to_i512(
+            self.znn.as_ref(),
+            format!("znn of swap entry {}", self.key_id_hash),
+        )?;
+        let qsr = wire_opt_to_i512(
+            self.qsr.as_ref(),
+            format!("qsr of swap entry {}", self.key_id_hash),
+        )?;
         Ok(SwapAssets {
             key_id_hash: self.key_id_hash,
             znn,
@@ -761,10 +771,10 @@ impl GenesisSwapAssets {
         })
     }
 
-    /// Converts to [`SwapAssets`], panicking if `znn` or `qsr` is `None`.
+    /// Converts to [`SwapAssets`], panicking if `znn` or `qsr` is `None` or invalid.
     pub fn to_definition(&self) -> SwapAssets {
         self.try_to_definition()
-            .expect("genesis swap assets has nil amount")
+            .expect("genesis swap assets has nil or invalid amount")
     }
 }
 
@@ -772,8 +782,8 @@ impl From<SwapAssets> for GenesisSwapAssets {
     fn from(s: SwapAssets) -> Self {
         Self {
             key_id_hash: s.key_id_hash,
-            znn: Some(s.znn),
-            qsr: Some(s.qsr),
+            znn: Some(WireInt::from_i512(s.znn)),
+            qsr: Some(WireInt::from_i512(s.qsr)),
         }
     }
 }
@@ -801,7 +811,7 @@ pub struct GenesisBlockConfig {
     #[serde(default)]
     pub address: Address,
     #[serde(default, with = "balance_list_serde")]
-    pub balance_list: BTreeMap<ZenonTokenStandard, Option<BigInt>>,
+    pub balance_list: BTreeMap<ZenonTokenStandard, Option<WireInt>>,
 }
 
 /// Lists sporks stored in the spork contract at genesis (`genesis.SporkConfig`).

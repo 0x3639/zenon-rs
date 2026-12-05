@@ -1,8 +1,7 @@
 //! Per-account received send-block markers (`chain/account/received.go`).
 
-use zenon_common::bytes::{join_bytes, uint64_to_bytes};
-use zenon_common::db::DbError;
-use zenon_common::errors::deal_with_err;
+use zenon_common::bytes::uint64_to_bytes;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::Hash;
 
 use crate::error::ChainError;
@@ -11,22 +10,25 @@ use super::keys::{RECEIVED, RECEIVED_BLOCK_PREFIX};
 use super::store::AccountStore;
 
 #[inline]
-fn received_block_key(hash: Hash) -> Vec<u8> {
-    join_bytes(&[RECEIVED_BLOCK_PREFIX, hash.bytes()])
+fn received_block_key(hash: Hash) -> [u8; 33] {
+    let mut k = [0u8; 33];
+    k[0] = RECEIVED_BLOCK_PREFIX[0];
+    k[1..33].copy_from_slice(hash.bytes());
+    k
 }
 
-impl AccountStore {
-    pub(crate) fn mark_as_received_impl(&self, hash: Hash) -> Result<(), ChainError> {
-        self.db
+impl<S: KvRead> AccountStore<S> {
+    /// Returns `Ok(true)` if `hash` has already been marked received.
+    pub fn is_received(&self, hash: Hash) -> Result<bool, ChainError> {
+        Ok(self.kv.has(&received_block_key(hash))?)
+    }
+}
+
+impl<S: KvWrite> AccountStore<S> {
+    /// Marks incoming send block `hash` as received by this account.
+    pub fn mark_as_received(&mut self, hash: Hash) -> Result<(), ChainError> {
+        self.kv
             .put(&received_block_key(hash), &uint64_to_bytes(RECEIVED))?;
         Ok(())
-    }
-
-    pub(crate) fn is_received_impl(&self, hash: Hash) -> bool {
-        match self.db.get(&received_block_key(hash)) {
-            Ok(_) => true,
-            Err(DbError::NotFound) => false,
-            Err(e) => deal_with_err(Err::<bool, DbError>(e)),
-        }
     }
 }

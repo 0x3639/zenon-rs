@@ -16,18 +16,16 @@ use zenon_abi::definition::{
     WrapTokenRequest as DefWrapTokenRequest, ZtsFeesInfo,
 };
 use zenon_abi::GoString;
-use zenon_chain::store::Account;
-use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
-use zenon_common::db::Db;
+
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, BRIDGE_CONTRACT, TOKEN_CONTRACT};
-use zenon_vm::embedded::implementation::group_a::bridge::check_network_and_pair_exist;
-use zenon_vm::vm_context::AccountVmContext;
 
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_range, string_to_i512, ChainFrontier, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -89,8 +87,8 @@ impl<'de> Deserialize<'de> for WrapTokenRequest {
                 to_address: aux.to_address,
                 token_standard: aux.token_standard,
                 token_address: aux.token_address,
-                amount: string_to_big_int(&aux.amount),
-                fee: string_to_big_int(&aux.fee),
+                amount: string_to_i512(&aux.amount),
+                fee: string_to_i512(&aux.fee),
                 signature: aux.signature,
                 creation_momentum_height: aux.creation_momentum_height,
             },
@@ -159,7 +157,7 @@ impl<'de> Deserialize<'de> for UnwrapTokenRequest {
                 to_address: aux.to_address,
                 token_address: aux.token_address,
                 token_standard: aux.token_standard,
-                amount: string_to_big_int(&aux.amount),
+                amount: string_to_i512(&aux.amount),
                 signature: aux.signature,
                 redeemed: aux.redeemed,
                 revoked: aux.revoked,
@@ -217,7 +215,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn scan_wrap_requests<C, M>(
-    storage: &dyn Db,
+    storage: &dyn KvRead,
     candidate: Option<C>,
     match_fn: Option<M>,
     page_index: u32,
@@ -300,8 +298,53 @@ type ActiveUnwrapRequests = (
 );
 type BytePredicate = Box<dyn Fn(&[u8]) -> bool>;
 
+/// Read-only `implementation.CheckNetworkAndPairExist`: the network's token pair whose ZTS or
+/// token address equals `zts_or_token`, else `ErrUnknownNetwork` / `ErrTokenNotFound`.
+fn check_network_and_pair_exist(
+    storage: &dyn KvRead,
+    network_class: u32,
+    chain_id: u32,
+    zts_or_token: &str,
+) -> Result<TokenPair, RpcCallError> {
+    let network = get_network_info_variable(storage, network_class, chain_id)
+        .map_err(RpcCallError::from_display)?;
+    if network.name.is_empty() {
+        return Err(RpcCallError::from_display(ERR_UNKNOWN_NETWORK));
+    }
+    network
+        .token_pairs_slice()
+        .iter()
+        .find(|pair| {
+            zts_or_token == pair.token_standard.to_string() || pair.token_address == zts_or_token
+        })
+        .cloned()
+        .ok_or_else(|| RpcCallError::from_display(ERR_TOKEN_NOT_FOUND))
+}
+
+/// [`check_network_and_pair_exist`] mapping `ErrUnknownNetwork` / `ErrTokenNotFound` to `None`.
+fn network_and_pair(
+    storage: &dyn KvRead,
+    network_class: u32,
+    chain_id: u32,
+    zts_or_token: &str,
+) -> Result<Option<TokenPair>, RpcCallError> {
+    match check_network_and_pair_exist(storage, network_class, chain_id, zts_or_token) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(&ERR_TOKEN_NOT_FOUND.to_string())
+                || msg.contains(&ERR_UNKNOWN_NETWORK.to_string())
+            {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 fn filter_active_unwrap_requests(
-    ctx: &dyn AccountVmContext,
+    ctx: &FrontierContext,
     requests: Vec<DefUnwrapTokenRequest>,
 ) -> Result<ActiveUnwrapRequests, RpcCallError> {
     let mut active = Vec::with_capacity(requests.len());
@@ -317,24 +360,12 @@ fn filter_active_unwrap_requests(
             cached.is_some()
         } else {
             let token_addr_str = req.token_address.to_string_lossy();
-            let pair = match check_network_and_pair_exist(
-                ctx,
+            let pair = network_and_pair(
+                &*ctx.storage(),
                 req.network_class,
                 req.chain_id,
                 &token_addr_str,
-            ) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains(&ERR_TOKEN_NOT_FOUND.to_string())
-                        || msg.contains(&ERR_UNKNOWN_NETWORK.to_string())
-                    {
-                        None
-                    } else {
-                        return Err(RpcCallError::from_display(e));
-                    }
-                }
-            };
+            )?;
             let exists = pair.is_some();
             pairs.insert(key, pair);
             exists
@@ -349,25 +380,28 @@ fn filter_active_unwrap_requests(
 /// Implements the `"embedded.bridge"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct BridgeApi {
-    chain: Arc<dyn Chain>,
     params: Arc<ProtocolParams>,
+    source: Arc<dyn FrontierSource>,
 }
 
 impl BridgeApi {
     pub fn new(z: &Arc<dyn Zenon>) -> Self {
         Self {
-            chain: z.chain(),
             params: z.params(),
+            source: ChainFrontier::new(z.chain(), z.params()),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn from_chain(chain: Arc<dyn Chain>, params: Arc<ProtocolParams>) -> Self {
-        Self { chain, params }
+    pub(super) fn from_source(
+        params: Arc<ProtocolParams>,
+        source: Arc<dyn FrontierSource>,
+    ) -> Self {
+        Self { params, source }
     }
 
     fn get_token(&self, zts: ZenonTokenStandard) -> Result<Option<Token>, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, TOKEN_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(TOKEN_CONTRACT)?;
         match get_token_info(&*ctx.storage(), zts) {
             Ok(info) => Ok(Some(ledger_token_info_to_rpc(&info))),
             Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => Ok(None),
@@ -376,24 +410,24 @@ impl BridgeApi {
     }
 
     pub fn get_bridge_info(&self) -> Result<BridgeInfoVariable, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         get_bridge_info_variable_with_params(&*ctx.storage(), &self.params)
             .map_err(RpcCallError::from_display)
     }
 
     pub fn get_security_info(&self) -> Result<SecurityInfoVariable, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         get_security_info_variable_with_params(&*ctx.storage(), &self.params)
             .map_err(RpcCallError::from_display)
     }
 
     pub fn get_orchestrator_info(&self) -> Result<OrchestratorInfo, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         get_orchestrator_info_variable(&*ctx.storage()).map_err(RpcCallError::from_display)
     }
 
     pub fn get_time_challenges_info(&self) -> Result<TimeChallengesList, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let storage = ctx.storage();
         let methods = [
             "NominateGuardians",
@@ -420,7 +454,7 @@ impl BridgeApi {
         network_class: u32,
         chain_id: u32,
     ) -> Result<NetworkInfo, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         get_network_info_variable(&*ctx.storage(), network_class, chain_id)
             .map_err(RpcCallError::from_display)
     }
@@ -433,7 +467,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let list = get_network_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         let count = list.len();
         let (start, end) = get_range(page_index, page_size, count as u32);
@@ -444,7 +478,7 @@ impl BridgeApi {
     }
 
     pub fn get_wrap_token_request_by_id(&self, id: Hash) -> Result<WrapTokenRequest, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let req = get_wrap_token_request_by_id(&*ctx.storage(), id)
             .map_err(RpcCallError::from_display)?;
         let token = self.get_token(req.token_standard)?;
@@ -468,7 +502,7 @@ impl BridgeApi {
 
     fn wrap_request_list(
         &self,
-        ctx: &dyn AccountVmContext,
+        ctx: &FrontierContext,
         page: Vec<DefWrapTokenRequest>,
         count: usize,
     ) -> Result<WrapTokenRequestList, RpcCallError> {
@@ -503,7 +537,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = scan_wrap_requests::<
             fn(&[u8]) -> bool,
             fn(&DefWrapTokenRequest) -> bool,
@@ -521,7 +555,7 @@ impl BridgeApi {
             return Err(err_page_size_param_too_big().into());
         }
         let to_lower = to_address.to_lowercase();
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = if to_lower.is_empty() {
             scan_wrap_requests::<fn(&[u8]) -> bool, fn(&DefWrapTokenRequest) -> bool>(
                 &*ctx.storage(),
@@ -558,7 +592,7 @@ impl BridgeApi {
             return Err(err_page_size_param_too_big().into());
         }
         let to_lower = to_address.to_lowercase();
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
 
         let cand: Option<BytePredicate> = if to_lower.is_empty() {
             None
@@ -584,7 +618,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let mut unsigned = Vec::new();
         scan_wrap_token_requests(&*ctx.storage(), |key, value| {
             let req = parse_wrap_token_request(key, value)?;
@@ -604,7 +638,7 @@ impl BridgeApi {
         tx_hash: Hash,
         log_index: u32,
     ) -> Result<UnwrapTokenRequest, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let req = get_unwrap_token_request_by_tx_hash_and_log(&*ctx.storage(), tx_hash, log_index)
             .map_err(RpcCallError::from_display)?;
         let token = self.get_token(req.token_standard)?;
@@ -613,9 +647,12 @@ impl BridgeApi {
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
         let token_addr_str = req.token_address.to_string_lossy();
-        let token_pair =
-            check_network_and_pair_exist(&ctx, req.network_class, req.chain_id, &token_addr_str)
-                .map_err(RpcCallError::from_display)?;
+        let token_pair = check_network_and_pair_exist(
+            &*ctx.storage(),
+            req.network_class,
+            req.chain_id,
+            &token_addr_str,
+        )?;
         let redeemable_in = countdown_from(
             req.registration_momentum_height,
             token_pair.redeem_delay,
@@ -636,7 +673,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         self.unwrap_request_list::<fn(&[u8]) -> bool, fn(&DefUnwrapTokenRequest) -> bool>(
             &ctx, None, None, page_index, page_size,
         )
@@ -651,7 +688,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         if to_address.is_empty() {
             return self
                 .unwrap_request_list::<fn(&[u8]) -> bool, fn(&DefUnwrapTokenRequest) -> bool>(
@@ -671,7 +708,7 @@ impl BridgeApi {
 
     fn unwrap_request_list<C, M>(
         &self,
-        ctx: &dyn AccountVmContext,
+        ctx: &FrontierContext,
         candidate: Option<C>,
         match_fn: Option<M>,
         page_index: u32,
@@ -737,7 +774,7 @@ impl BridgeApi {
     }
 
     pub fn get_fee_token_pair(&self, zts: ZenonTokenStandard) -> Result<ZtsFeesInfo, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, BRIDGE_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         get_zts_fees_info_variable(&*ctx.storage(), zts).map_err(RpcCallError::from_display)
     }
 }
@@ -745,31 +782,31 @@ impl BridgeApi {
 impl RpcService for BridgeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getBridgeInfo", move |_ctx, args| {
+        builder.method_inline("getBridgeInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_bridge_info()?)?)
         });
 
         let api = self.clone();
-        builder.method("getSecurityInfo", move |_ctx, args| {
+        builder.method_inline("getSecurityInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_security_info()?)?)
         });
 
         let api = self.clone();
-        builder.method("getOrchestratorInfo", move |_ctx, args| {
+        builder.method_inline("getOrchestratorInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_orchestrator_info()?)?)
         });
 
         let api = self.clone();
-        builder.method("getTimeChallengesInfo", move |_ctx, args| {
+        builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_time_challenges_info()?)?)
         });
 
         let api = self.clone();
-        builder.method("getNetworkInfo", move |_ctx, args| {
+        builder.method_inline("getNetworkInfo", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let network_class: u32 = decode_arg(&args, 0)?;
             let chain_id: u32 = decode_arg(&args, 1)?;
@@ -779,7 +816,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllNetworks", move |_ctx, args| {
+        builder.method_inline("getAllNetworks", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -789,14 +826,14 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getWrapTokenRequestById", move |_ctx, args| {
+        builder.method_inline("getWrapTokenRequestById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_wrap_token_request_by_id(id)?)?)
         });
 
         let api = self.clone();
-        builder.method("getAllWrapTokenRequests", move |_ctx, args| {
+        builder.method_inline("getAllWrapTokenRequests", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -806,7 +843,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllWrapTokenRequestsByToAddress", move |_ctx, args| {
+        builder.method_inline("getAllWrapTokenRequestsByToAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -817,7 +854,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method(
+        builder.method_inline(
             "getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
             move |_ctx, args| {
                 check_max_args(&args, 5)?;
@@ -839,7 +876,7 @@ impl RpcService for BridgeApi {
         );
 
         let api = self.clone();
-        builder.method("getAllUnsignedWrapTokenRequests", move |_ctx, args| {
+        builder.method_inline("getAllUnsignedWrapTokenRequests", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -849,7 +886,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getUnwrapTokenRequestByHashAndLog", move |_ctx, args| {
+        builder.method_inline("getUnwrapTokenRequestByHashAndLog", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let tx_hash: Hash = decode_arg(&args, 0)?;
             let log_index: u32 = decode_arg(&args, 1)?;
@@ -859,7 +896,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllUnwrapTokenRequests", move |_ctx, args| {
+        builder.method_inline("getAllUnwrapTokenRequests", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -869,7 +906,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllUnwrapTokenRequestsByToAddress", move |_ctx, args| {
+        builder.method_inline("getAllUnwrapTokenRequestsByToAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -884,7 +921,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getFeeTokenPair", move |_ctx, args| {
+        builder.method_inline("getFeeTokenPair", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_fee_token_pair(zts)?)?)

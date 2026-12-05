@@ -1,45 +1,81 @@
 //! Momentum and contract-receive producer worker (`pillar/worker.go`).
 //!
 //! The worker is processed once per local producer event and automatically stops when the
-//! event ends. Lock discipline (`OWNERSHIP.tsv`, `pillar manager / worker`): `working` is a
-//! `tokio::sync::Mutex<()>` acquired by [`Worker::process`] via `lock_owned()` and the
-//! resulting `OwnedMutexGuard` is moved into the spawned producer task, which releases it when
-//! the work ends (Go locks `working` in `Process` and unlocks it in the spawned goroutine).
-//! `children` (Go `sync.WaitGroup`) is a [`TaskTracker`] whose tokens are taken before waiting
-//! on `working`, so [`Worker::stop`] also waits for callers queued behind the lock.
+//! event ends.
+//!
+//! # Concurrency (`OWNERSHIP.tsv`, `pillar manager / worker`)
+//!
+//! - `working` (Go `working sync.Mutex`) serializes producer slots. It is acquired **inside**
+//!   the producer task itself (never handed across tasks as an owned guard), held for the whole
+//!   slot, and ranked `L0` because the slot acquires the chain insert lock (`L1`) and every
+//!   lower-level lock beneath it while holding it.
+//! - `state` (`L6` leaf) holds Go's `closed chan struct{}` (as a [`CancellationToken`]) and the
+//!   `children sync.WaitGroup` (as the live producer [`Task`] handles). [`Worker::process`]
+//!   checks `closed` and registers the new task under the same lock that [`Worker::stop`] uses
+//!   to cancel `closed` and drain `children`, so a slot can never slip past a concurrent stop.
+//! - Panics inside a producer slot are caught, logged and recorded by the [`Task`] primitive
+//!   (Go `defer common.RecoverStack()`); [`Worker::stop`] waits for the slot to finish without
+//!   re-raising them.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use zenon_chain::momentum::MomentumStore;
 use zenon_chain::Chain;
-use zenon_common::errors::recover_stack;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::KvRead;
+use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::task::{Task, TaskResolver};
 use zenon_common::types::{Address, EMBEDDED_CONTRACTS};
-use zenon_consensus::ProducerEvent;
+use zenon_common::{zerror, zinfo};
+use zenon_consensus::{Consensus, ProducerEvent};
 use zenon_protocol::Broadcaster;
+use zenon_store::PinnedStagedView;
 use zenon_vm::{SignFunc, Supervisor, VmExecError, VmResult};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
+use crate::worker_contract_generator::ReceiptListener;
+
+/// Read-only momentum store over a type-erased KV view, as consumed by embedded VM contexts.
+pub(crate) type DynMomentumStore = MomentumStore<Arc<dyn KvRead + Send + Sync>>;
+
+/// Type-erases the chain's staged frontier [`MomentumStore`] (the form embedded VM contexts
+/// and the consensus pillar reader consume).
+pub(crate) fn into_dyn_momentum_store(
+    store: MomentumStore<Arc<PinnedStagedView>>,
+) -> DynMomentumStore {
+    let genesis = store.genesis().cloned();
+    let params = Arc::clone(store.params());
+    let kv: Arc<dyn KvRead + Send + Sync> = store.into_inner();
+    MomentumStore::with_params(genesis, kv, params)
+}
+
+/// Go's `closed` channel and `children` wait group, guarded together (`L6` leaf).
+struct WorkerState {
+    /// `None` until [`Worker::start`], cancelled by [`Worker::stop`].
+    closed: Option<CancellationToken>,
+    /// Producer tasks that may still be running.
+    children: Vec<Arc<Task>>,
+}
 
 /// Generates momentums, auto-receive blocks for embedded contracts, and embedded-contract
 /// update blocks (`pillar.worker`).
 pub(crate) struct Worker {
-    /// Go `closed chan struct{}`: `None` until [`Worker::start`], cancelled by [`Worker::stop`].
-    closed: Mutex<Option<CancellationToken>>,
-    working: Arc<tokio::sync::Mutex<()>>,
-    children: TaskTracker,
+    state: Mutex<WorkerState>,
+    working: Mutex<()>,
 
     contracts: Vec<Address>,
     coinbase: RwLock<Option<Arc<KeyPair>>>,
+    /// Observer of generated auto-receives (`L6` leaf; cloned out before it is called).
+    receipt_listener: RwLock<Option<ReceiptListener>>,
 
     // modules
-    pub(crate) chain: Arc<dyn Chain>,
+    pub(crate) chain: Arc<Chain>,
+    pub(crate) consensus: Arc<dyn Consensus>,
     pub(crate) supervisor: Arc<Supervisor>,
     pub(crate) broadcaster: Arc<dyn Broadcaster>,
     pub(crate) params: Arc<ProtocolParams>,
@@ -48,18 +84,26 @@ pub(crate) struct Worker {
 impl Worker {
     /// Creates a worker over `chain` (`pillar.newWorker`).
     pub(crate) fn new(
-        chain: Arc<dyn Chain>,
+        chain: Arc<Chain>,
+        consensus: Arc<dyn Consensus>,
         supervisor: Arc<Supervisor>,
         broadcaster: Arc<dyn Broadcaster>,
         params: Arc<ProtocolParams>,
     ) -> Self {
         Self {
-            closed: Mutex::new(None),
-            working: Arc::new(tokio::sync::Mutex::new(())),
-            children: TaskTracker::new(),
+            state: Mutex::with_rank(
+                WorkerState {
+                    closed: None,
+                    children: Vec::new(),
+                },
+                lock_rank::L6,
+            ),
+            working: Mutex::with_rank((), lock_rank::L0),
             contracts: EMBEDDED_CONTRACTS.to_vec(),
-            coinbase: RwLock::new(None),
+            coinbase: RwLock::with_rank(None, lock_rank::L6),
+            receipt_listener: RwLock::with_rank(None, lock_rank::L6),
             chain,
+            consensus,
             supervisor,
             broadcaster,
             params,
@@ -71,9 +115,8 @@ impl Worker {
     }
 
     pub(crate) fn start(&self) -> Result<(), PillarError> {
-        *self.closed.lock() = Some(CancellationToken::new());
-        self.children.reopen();
-        tracing::info!(
+        self.state.lock().closed = Some(CancellationToken::new());
+        zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             "start contract worker"
@@ -87,24 +130,30 @@ impl Worker {
     /// sub-components that were never started), and still marks the worker stopped so later
     /// [`Worker::process`] calls decline to spawn work.
     pub(crate) async fn stop(&self) -> Result<(), PillarError> {
-        self.closed
-            .lock()
-            .get_or_insert_with(CancellationToken::new)
-            .cancel();
+        let children = {
+            let mut state = self.state.lock();
+            state
+                .closed
+                .get_or_insert_with(CancellationToken::new)
+                .cancel();
+            mem::take(&mut state.children)
+        };
 
-        tracing::info!(target: targets::PILLAR, submodule = "worker", "stop all task");
-        self.children.close();
-        self.children.wait().await;
-        tracing::info!(target: targets::PILLAR, submodule = "worker", "end stop all task");
-        tracing::info!(target: targets::PILLAR, submodule = "worker", "stopped");
+        zinfo!(target: targets::PILLAR, submodule = "worker", "stop all task");
+        for child in children {
+            child.finished_token().cancelled().await;
+        }
+        zinfo!(target: targets::PILLAR, submodule = "worker", "end stop all task");
+        zinfo!(target: targets::PILLAR, submodule = "worker", "stopped");
 
         Ok(())
     }
 
     /// Reports whether [`Worker::stop`] has closed the worker (`worker.shouldStop`).
     pub(crate) fn should_stop(&self) -> bool {
-        self.closed
+        self.state
             .lock()
+            .closed
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
     }
@@ -124,34 +173,54 @@ impl Worker {
         self.coinbase.read().clone()
     }
 
-    /// Waits for any previous producer task to release `working`, then spawns the producer
-    /// task for `e` (`worker.Process`). Returns `None` if the worker has been stopped.
-    ///
-    /// Note: dropping the returned `Arc<Task>` calls [`Task::force_stop`] (unlike Go's
-    /// `common.Task`); callers must keep the handle alive until completion.
-    #[must_use = "dropping the returned Task cancels momentum production; use process_supervised for detached execution"]
-    pub(crate) async fn process(self: &Arc<Self>, e: ProducerEvent) -> Option<Arc<Task>> {
-        let child = self.children.token();
-        let working = Arc::clone(&self.working).lock_owned().await;
+    pub(crate) fn set_receipt_listener(&self, listener: Option<ReceiptListener>) {
+        *self.receipt_listener.write() = listener;
+    }
 
-        if self.should_stop() {
-            drop(child);
-            drop(working);
+    /// The current [`ReceiptListener`], cloned out so it is called with no lock held.
+    pub(crate) fn receipt_listener(&self) -> Option<ReceiptListener> {
+        self.receipt_listener.read().clone()
+    }
+
+    /// Spawns the producer task for `e` (`worker.Process`), or returns `None` if the worker has
+    /// been stopped.
+    ///
+    /// The task first waits for any previous slot to release `working`, then re-checks
+    /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
+    /// worker never produces. The returned handle is also tracked by the worker, so dropping it
+    /// does not cancel production; use [`Task::force_stop`] to end the slot early.
+    /// Holds the slot lock (`working`) so a test can keep a producer slot from running until
+    /// it is force-stopped.
+    #[cfg(test)]
+    pub(crate) fn hold_working(&self) -> zenon_common::sync::MutexGuard<'_, ()> {
+        self.working.lock()
+    }
+
+    pub(crate) fn process(self: &Arc<Self>, e: ProducerEvent) -> Option<Arc<Task>> {
+        let mut state = self.state.lock();
+        if state
+            .closed
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             return None;
         }
+        state.children.retain(|child| !child.is_finished());
 
         let worker = Arc::clone(self);
-        Some(Task::spawn_blocking(move |task| {
-            // Dropped in reverse order: `child` (children.Done) first, then `working`
-            // (working.Unlock), matching Go's deferred calls.
-            let _working = working;
-            let _child = child;
-            recover_stack(|| worker.work(&task, &e));
-        }))
+        let task = Task::spawn_blocking(move |task| {
+            let _working = worker.working.lock();
+            if worker.should_stop() {
+                return;
+            }
+            worker.work(&task, &e);
+        });
+        state.children.push(Arc::clone(&task));
+        Some(task)
     }
 
     fn work(&self, task: &TaskResolver, e: &ProducerEvent) {
-        tracing::info!(
+        zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             event = ?e,
@@ -160,7 +229,7 @@ impl Worker {
         let (transaction, detailed) = match self.generate_momentum(e) {
             Ok(generated) => generated,
             Err(err) => {
-                tracing::error!(
+                zerror!(
                     target: targets::PILLAR,
                     submodule = "worker",
                     reason = %err,
@@ -182,7 +251,7 @@ impl Worker {
             .checked_add(Duration::from_secs(3))
             .is_some_and(|too_late| self.params.clock.now() > too_late);
         if is_too_late {
-            tracing::error!(
+            zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 identifier = ?identifier,
@@ -190,7 +259,7 @@ impl Worker {
                 "do not broadcast own momentum"
             );
         } else {
-            tracing::info!(
+            zinfo!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 identifier = ?identifier,
@@ -205,13 +274,13 @@ impl Worker {
         if self.should_stop() {
             return;
         }
-        tracing::info!(
+        zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             "start creating autoreceive blocks"
         );
         let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
-            tracing::error!(
+            zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 "unable to get frontier momentum store"
@@ -237,24 +306,25 @@ impl Worker {
                     continue;
                 }
 
-                let transaction = match self.generate_next(&*momentum_store, contract_address) {
-                    Ok(transaction) => transaction,
-                    Err(PillarError::NothingToGenerate) => continue,
-                    Err(err) => {
-                        tracing::error!(
-                            target: targets::PILLAR,
-                            submodule = "worker",
-                            contract_address = %contract_address,
-                            reason = %err,
-                            "unable to generate receive block for contract"
-                        );
-                        failed.push(contract_address);
-                        continue;
-                    }
-                };
+                let (transaction, receipt) =
+                    match self.generate_next(&momentum_store, contract_address) {
+                        Ok(generated) => generated,
+                        Err(PillarError::NothingToGenerate) => continue,
+                        Err(err) => {
+                            zerror!(
+                                target: targets::PILLAR,
+                                submodule = "worker",
+                                contract_address = %contract_address,
+                                reason = %err,
+                                "unable to generate receive block for contract"
+                            );
+                            failed.push(contract_address);
+                            continue;
+                        }
+                    };
                 let header = transaction.block.header();
                 if let Err(err) = self.broadcaster.create_account_block(transaction) {
-                    tracing::error!(
+                    zerror!(
                         target: targets::PILLAR,
                         submodule = "worker",
                         contract_address = %contract_address,
@@ -263,10 +333,11 @@ impl Worker {
                     );
                     continue;
                 }
-                tracing::info!(
+                zinfo!(
                     target: targets::PILLAR,
                     submodule = "worker",
                     identifier = ?header,
+                    receipt = ?receipt,
                     "created autoreceive-block"
                 );
 
@@ -283,21 +354,21 @@ impl Worker {
         if self.should_stop() {
             return;
         }
-        tracing::info!(
+        zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             "checking if can update contracts"
         );
         let Some(momentum_store) = self.chain.get_frontier_momentum_store() else {
-            tracing::error!(
+            zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 "unable to get frontier momentum store"
             );
             return;
         };
-        if let Err(err) = self.update_contracts(&momentum_store) {
-            tracing::error!(
+        if let Err(err) = self.update_contracts(&into_dyn_momentum_store(momentum_store)) {
+            zerror!(
                 target: targets::PILLAR,
                 submodule = "worker",
                 reason = %err,
@@ -313,7 +384,11 @@ type SignOutput = (Vec<u8>, Address, Vec<u8>);
 pub(crate) fn coinbase_signer(
     coinbase: Arc<KeyPair>,
 ) -> impl Fn(&[u8]) -> VmResult<SignOutput> + 'static {
-    move |data: &[u8]| coinbase.signer(data).map_err(VmExecError::from)
+    move |data: &[u8]| {
+        coinbase
+            .signer(data)
+            .map_err(|err| VmExecError::Other(err.to_string()))
+    }
 }
 
 /// Coerces a signer closure to the supervisor's [`SignFunc`].

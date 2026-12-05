@@ -2,10 +2,6 @@
 //!
 //! 1:1 port of Go `IssueMethod`, `MintMethod`, `BurnMethod`, and `UpdateTokenMethod`.
 
-use std::sync::LazyLock;
-
-use num_bigint::Sign;
-use regex::Regex;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
     PlasmaTable, VmError, TOKEN_DOMAIN_LENGTH_MAX, TOKEN_ISSUE_AMOUNT, TOKEN_MAX_DECIMALS,
@@ -15,29 +11,35 @@ use zenon_abi::definition::{
     self, DefinitionError, IssueParam, MintParam, TokenInfo, UpdateTokenParam, ABI_COMMON,
     ABI_TOKEN, DONATE_METHOD_NAME,
 };
-use zenon_common::errors::deal_with_err;
+use zenon_common::ascii::{
+    is_reserved_token_symbol, is_valid_token_domain, is_valid_token_name, is_valid_token_symbol,
+};
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     is_embedded_address, Hash, ZenonTokenStandard, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::embedded::EmbeddedMethod;
-use crate::error::VmResult;
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
 
-static RE_TOKEN_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9]+[-._]?)*[a-zA-Z0-9]$").expect("valid regex"));
-static RE_TOKEN_SYMBOL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Z0-9]+$").expect("valid regex"));
-static RE_TOKEN_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]\.)+[A-Za-z]{2,}$").expect("valid regex")
-});
+#[inline]
+fn i512_to_u256(val: I512, label: &str) -> ExecResult<U256> {
+    if val.is_negative() {
+        return Err(ExecError::vm_panic(format!("{label}: negative value")));
+    }
+    val.abs()
+        .try_narrow::<4>()
+        .ok_or_else(|| ExecError::vm_panic(format!("{label}: exceeds U256")))
+}
 
 /// Static validation of token issuance parameters (`implementation.checkToken`).
-pub(crate) fn check_token(param: &IssueParam) -> VmResult<()> {
+pub(crate) fn check_token(param: &IssueParam) -> ExecResult<()> {
     if param.token_name.is_empty() || param.token_name.len() > TOKEN_NAME_LENGTH_MAX {
         return Err(VmError::TokenInvalidText.into());
     }
@@ -52,7 +54,7 @@ pub(crate) fn check_token(param: &IssueParam) -> VmResult<()> {
         .token_name
         .as_str()
         .map_err(|_| VmError::TokenInvalidText)?;
-    if !RE_TOKEN_NAME.is_match(name_str) {
+    if !is_valid_token_name(name_str) {
         return Err(VmError::TokenInvalidText.into());
     }
 
@@ -60,7 +62,7 @@ pub(crate) fn check_token(param: &IssueParam) -> VmResult<()> {
         .token_symbol
         .as_str()
         .map_err(|_| VmError::TokenInvalidText)?;
-    if !RE_TOKEN_SYMBOL.is_match(symbol_str) {
+    if !is_valid_token_symbol(symbol_str) {
         return Err(VmError::TokenInvalidText.into());
     }
 
@@ -69,12 +71,12 @@ pub(crate) fn check_token(param: &IssueParam) -> VmResult<()> {
             .token_domain
             .as_str()
             .map_err(|_| VmError::TokenInvalidText)?;
-        if !RE_TOKEN_DOMAIN.is_match(domain_str) {
+        if !is_valid_token_domain(domain_str) {
             return Err(VmError::TokenInvalidText.into());
         }
     }
 
-    if param.token_symbol == "ZNN" || param.token_symbol == "QSR" {
+    if is_reserved_token_symbol(symbol_str) {
         return Err(VmError::TokenInvalidText.into());
     }
 
@@ -83,15 +85,16 @@ pub(crate) fn check_token(param: &IssueParam) -> VmResult<()> {
     }
 
     // 0 or too big
-    if param.max_supply > *TOKEN_MAX_SUPPLY_BIG {
+    let max_supply_cap = I512::from_uint(TOKEN_MAX_SUPPLY_BIG.widen::<8>());
+    if param.max_supply > max_supply_cap {
         return Err(VmError::TokenInvalidAmount.into());
     }
-    if param.max_supply.sign() == Sign::NoSign {
+    if param.max_supply.is_zero() || param.max_supply.is_negative() {
         return Err(VmError::TokenInvalidAmount.into());
     }
 
     // total supply must be <= max supply, and equal for non-mintable tokens
-    if param.max_supply < param.total_supply {
+    if param.total_supply.is_negative() || param.max_supply < param.total_supply {
         return Err(VmError::TokenInvalidAmount.into());
     }
     if !param.is_mintable && param.max_supply != param.total_supply {
@@ -113,7 +116,7 @@ pub struct IssueMethod {
 }
 
 impl IssueMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<IssueParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<IssueParam> {
         let mut vals = ABI_TOKEN
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -137,12 +140,12 @@ impl IssueMethod {
             total_supply: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             max_supply: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             decimals: vals
                 .next()
@@ -169,65 +172,69 @@ impl IssueMethod {
 }
 
 impl EmbeddedMethod for IssueMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         check_token(&param)?;
 
         if block.token_standard != ZNN_TOKEN_STANDARD {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        if block.amount != *TOKEN_ISSUE_AMOUNT {
+        if block.amount != WireInt::from_u256(TOKEN_ISSUE_AMOUNT) {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_TOKEN.pack_method(
-            self.method_name,
-            &[
-                AbiValue::from(&param.token_name),
-                AbiValue::from(&param.token_symbol),
-                AbiValue::from(&param.token_domain),
-                AbiValue::from(&param.total_supply),
-                AbiValue::from(&param.max_supply),
-                param.decimals.into(),
-                param.is_mintable.into(),
-                param.is_burnable.into(),
-                param.is_utility.into(),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_TOKEN
+            .pack_method(
+                self.method_name,
+                &[
+                    AbiValue::from(&param.token_name),
+                    AbiValue::from(&param.token_symbol),
+                    AbiValue::from(&param.token_domain),
+                    AbiValue::from(param.total_supply),
+                    AbiValue::from(param.max_supply),
+                    param.decimals.into(),
+                    param.is_mintable.into(),
+                    param.is_burnable.into(),
+                    param.is_utility.into(),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(self.unpack(&send_block.data));
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
         let token_standard = new_token_id(send_block.hash);
 
-        let storage = context.storage();
-        match definition::get_token_info(&*storage, token_standard) {
+        match definition::get_token_info(&ctx.storage(), token_standard) {
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {}
             Ok(_) => return Err(VmError::IdNotUnique.into()),
-            Err(err) => deal_with_err(Err::<(), _>(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         }
 
+        let total_supply_u256 = i512_to_u256(param.total_supply, "token issue total_supply")?;
         let token_info = TokenInfo {
             owner: send_block.address,
             token_name: param.token_name,
             token_symbol: param.token_symbol,
             token_domain: param.token_domain,
-            total_supply: param.total_supply.clone(),
+            total_supply: param.total_supply,
             max_supply: param.max_supply,
             decimals: param.decimals,
             is_mintable: param.is_mintable,
@@ -236,22 +243,19 @@ impl EmbeddedMethod for IssueMethod {
             token_standard,
         };
 
-        deal_with_err(token_info.save(&*storage));
+        token_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         // Add minted token to TokenContract.
-        context.add_balance(&token_standard, &param.total_supply);
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "token",
-            token = ?token_info,
-            "issued ZTS"
-        );
+        ctx.add_balance(&token_standard, total_supply_u256)?;
+        zdebug!(target: targets::EMBEDDED, &format!("issued ZTS: contract=token token={:?}", token_info));
 
         Ok(vec![AccountBlock {
             address: TOKEN_CONTRACT,
             to_address: send_block.address,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: param.total_supply,
+            amount: WireInt::from_u256(total_supply_u256),
             token_standard,
             data: Vec::new(),
             ..Default::default()
@@ -266,7 +270,7 @@ pub struct MintMethod {
 }
 
 impl MintMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<MintParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<MintParam> {
         let mut vals = ABI_TOKEN
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -280,7 +284,7 @@ impl MintMethod {
             amount: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             receive_address: vals
                 .next()
@@ -292,55 +296,57 @@ impl MintMethod {
 }
 
 impl EmbeddedMethod for MintMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if param.amount.sign() != Sign::Plus {
+        if !param.amount.is_positive() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_TOKEN.pack_method(
-            self.method_name,
-            &[
-                param.token_standard.into(),
-                AbiValue::from(&param.amount),
-                param.receive_address.into(),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_TOKEN
+            .pack_method(
+                self.method_name,
+                &[
+                    param.token_standard.into(),
+                    AbiValue::from(param.amount),
+                    param.receive_address.into(),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(self.unpack(&send_block.data));
-        let storage = context.storage();
-        let mut token_info = match definition::get_token_info(&*storage, param.token_standard) {
-            Ok(info) => info,
-            Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                return Err(VmError::DataNonExistent.into());
-            }
-            Err(err) => deal_with_err(Err::<TokenInfo, _>(err)),
-        };
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
+        let mut token_info = definition::get_token_info(&ctx.storage(), param.token_standard)
+            .map_err(ExecError::from_revert_def)?;
 
         if !token_info.is_mintable {
             return Err(VmError::PermissionDenied.into());
         }
-        if (&token_info.max_supply - &token_info.total_supply) < param.amount {
+        let remaining = token_info
+            .max_supply
+            .checked_sub(token_info.total_supply)
+            .ok_or_else(|| ExecError::vm_panic("token remaining supply underflow"))?;
+        if remaining < param.amount {
             return Err(VmError::TokenInvalidAmount.into());
         }
 
@@ -354,22 +360,23 @@ impl EmbeddedMethod for MintMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        token_info.total_supply += &param.amount;
-        deal_with_err(token_info.save(&*storage));
+        let mint_u256 = i512_to_u256(param.amount, "token mint amount")?;
+        token_info.total_supply = token_info
+            .total_supply
+            .checked_add(param.amount)
+            .ok_or_else(|| ExecError::vm_panic("token total_supply overflow"))?;
+        token_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         // Add minted token to TokenContract.
-        context.add_balance(&param.token_standard, &param.amount);
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "token",
-            token = ?token_info,
-            minted_amount = %param.amount,
-            to_address = %param.receive_address,
-            "minted ZTS"
-        );
+        ctx.add_balance(&param.token_standard, mint_u256)?;
+        zdebug!(target: targets::EMBEDDED, &format!("minted ZTS: contract=token token={:?} minted_amount={} to_address={}", token_info, param.amount, param.receive_address));
 
         let data = if is_embedded_address(param.receive_address) {
-            ABI_COMMON.pack_method(DONATE_METHOD_NAME, &[])?
+            ABI_COMMON
+                .pack_method(DONATE_METHOD_NAME, &[])
+                .map_err(ExecError::from_dwe_abi)?
         } else {
             Vec::new()
         };
@@ -378,7 +385,7 @@ impl EmbeddedMethod for MintMethod {
             address: TOKEN_CONTRACT,
             to_address: param.receive_address,
             block_type: BLOCK_TYPE_CONTRACT_SEND,
-            amount: param.amount,
+            amount: WireInt::from_u256(mint_u256),
             token_standard: param.token_standard,
             data,
             ..Default::default()
@@ -393,66 +400,69 @@ pub struct BurnMethod {
 }
 
 impl EmbeddedMethod for BurnMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_TOKEN
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::Plus {
+        if !block.amount.is_positive() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_TOKEN.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_TOKEN
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let storage = context.storage();
-        let mut token_info = match definition::get_token_info(&*storage, send_block.token_standard)
-        {
-            Ok(info) => info,
-            Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                return Err(VmError::DataNonExistent.into());
-            }
-            Err(err) => deal_with_err(Err::<TokenInfo, _>(err)),
-        };
+        let mut token_info = definition::get_token_info(&ctx.storage(), send_block.token_standard)
+            .map_err(ExecError::from_revert_def)?;
 
         if !token_info.is_burnable && token_info.owner != send_block.address {
             return Err(VmError::PermissionDenied.into());
         }
 
+        let burn_u256 = send_block
+            .amount
+            .as_u256()
+            .ok_or_else(|| ExecError::vm_panic("burn amount exceeds U256"))?;
+        let burn_i512 = I512::from_uint(burn_u256.widen::<8>());
+
         // For non-mintable coins, drop MaxSupply as well.
         if !token_info.is_mintable {
-            token_info.max_supply -= &send_block.amount;
+            token_info.max_supply = token_info
+                .max_supply
+                .checked_sub(burn_i512)
+                .ok_or_else(|| ExecError::vm_panic("token max_supply underflow on burn"))?;
         }
-        token_info.total_supply -= &send_block.amount;
-        deal_with_err(token_info.save(&*storage));
+        token_info.total_supply = token_info
+            .total_supply
+            .checked_sub(burn_i512)
+            .ok_or_else(|| ExecError::vm_panic("token total_supply underflow on burn"))?;
+        token_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         // Remove received token from TokenContract.
-        context.sub_balance(&send_block.token_standard, &send_block.amount);
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "token",
-            token = ?token_info,
-            burned_amount = %send_block.amount,
-            "burned ZTS"
-        );
+        ctx.sub_balance(&send_block.token_standard, burn_u256)?;
+        zdebug!(target: targets::EMBEDDED, &format!("burned ZTS: contract=token token={:?} burned_amount={}", token_info, send_block.amount));
         Ok(Vec::new())
     }
 }
@@ -464,7 +474,7 @@ pub struct UpdateTokenMethod {
 }
 
 impl UpdateTokenMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<UpdateTokenParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<UpdateTokenParam> {
         let mut vals = ABI_TOKEN
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -495,48 +505,46 @@ impl UpdateTokenMethod {
 }
 
 impl EmbeddedMethod for UpdateTokenMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() == Sign::Plus {
+        if block.amount.is_positive() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_TOKEN.pack_method(
-            self.method_name,
-            &[
-                param.token_standard.into(),
-                param.owner.into(),
-                param.is_mintable.into(),
-                param.is_burnable.into(),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_TOKEN
+            .pack_method(
+                self.method_name,
+                &[
+                    param.token_standard.into(),
+                    param.owner.into(),
+                    param.is_mintable.into(),
+                    param.is_burnable.into(),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(self.unpack(&send_block.data));
-        let storage = context.storage();
-        let mut token_info = match definition::get_token_info(&*storage, param.token_standard) {
-            Ok(info) => info,
-            Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                return Err(VmError::DataNonExistent.into());
-            }
-            Err(err) => deal_with_err(Err::<TokenInfo, _>(err)),
-        };
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
+        let mut token_info = definition::get_token_info(&ctx.storage(), param.token_standard)
+            .map_err(ExecError::from_revert_def)?;
 
         if token_info.owner != send_block.address {
             return Err(VmError::PermissionDenied.into());
@@ -546,46 +554,25 @@ impl EmbeddedMethod for UpdateTokenMethod {
             if !token_info.is_mintable {
                 return Err(VmError::ForbiddenParam.into());
             }
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "token",
-                old = token_info.is_mintable,
-                new = param.is_mintable,
-                "updating token IsMintable"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("updating token IsMintable: contract=token old={} new={}", token_info.is_mintable, param.is_mintable));
             token_info.is_mintable = param.is_mintable;
-            token_info.max_supply = token_info.total_supply.clone();
+            token_info.max_supply = token_info.total_supply;
         }
 
         if token_info.owner != param.owner {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "token",
-                old = %token_info.owner,
-                new = %param.owner,
-                "updating token owner"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("updating token owner: contract=token old={} new={}", token_info.owner, param.owner));
             token_info.owner = param.owner;
         }
 
         if token_info.is_burnable != param.is_burnable {
-            tracing::debug!(
-                target: targets::EMBEDDED,
-                contract = "token",
-                old = token_info.is_burnable,
-                new = param.is_burnable,
-                "updating token IsBurnable"
-            );
+            zdebug!(target: targets::EMBEDDED, &format!("updating token IsBurnable: contract=token old={} new={}", token_info.is_burnable, param.is_burnable));
             token_info.is_burnable = param.is_burnable;
         }
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "token",
-            token = ?token_info,
-            "updated ZTS"
-        );
-        deal_with_err(token_info.save(&*storage));
+        zdebug!(target: targets::EMBEDDED, &format!("updated ZTS: contract=token token={:?}", token_info));
+        token_info
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -594,12 +581,10 @@ impl EmbeddedMethod for UpdateTokenMethod {
 mod tests {
     use std::sync::Arc;
 
-    use num_bigint::BigInt;
     use zenon_abi::definition::{
         BURN_METHOD_NAME, ISSUE_METHOD_NAME, MINT_METHOD_NAME, UPDATE_TOKEN_METHOD_NAME,
     };
     use zenon_abi::GoString;
-    use zenon_chain::store::Account;
     use zenon_common::types::{Address, LIQUIDITY_CONTRACT};
 
     use super::*;
@@ -610,8 +595,8 @@ mod tests {
             token_name: GoString::from("token-Nam3"),
             token_symbol: GoString::from("SYMBL"),
             token_domain: GoString::from(""),
-            total_supply: BigInt::ZERO,
-            max_supply: BigInt::from(100),
+            total_supply: I512::ZERO,
+            max_supply: I512::from_u64(100),
             decimals: 0,
             is_mintable: true,
             is_burnable: true,
@@ -625,33 +610,33 @@ mod tests {
         let mut token = default_token();
 
         // too much total supply
-        token.total_supply = BigInt::from(101);
+        token.total_supply = I512::from_u64(101);
         assert!(check_token(&token)
             .unwrap_err()
             .is_vm_error(VmError::TokenInvalidAmount));
 
         // 0 max supply
-        token.total_supply = BigInt::ZERO;
-        token.max_supply = BigInt::ZERO;
+        token.total_supply = I512::ZERO;
+        token.max_supply = I512::ZERO;
         assert!(check_token(&token)
             .unwrap_err()
             .is_vm_error(VmError::TokenInvalidAmount));
 
         // mintable false
         token.is_mintable = false;
-        token.total_supply = BigInt::from(9);
-        token.max_supply = BigInt::from(10);
+        token.total_supply = I512::from_u64(9);
+        token.max_supply = I512::from_u64(10);
         assert!(check_token(&token)
             .unwrap_err()
             .is_vm_error(VmError::TokenInvalidAmount));
 
         // allow inputs bigger than JS's Number.MAX_SAFE_INTEGER
         token.is_mintable = true;
-        token.total_supply = BigInt::ZERO;
-        token.max_supply = BigInt::from(9_007_199_254_740_991i64);
+        token.total_supply = I512::ZERO;
+        token.max_supply = I512::from_i64(9_007_199_254_740_991);
         assert!(check_token(&token).is_ok());
 
-        token.max_supply = BigInt::from(9_007_199_254_740_992i64);
+        token.max_supply = I512::from_i64(9_007_199_254_740_992);
         assert!(check_token(&token).is_ok());
     }
 
@@ -716,38 +701,38 @@ mod tests {
         };
 
         let mut param = default_token();
-        param.total_supply = BigInt::from(50);
-        param.max_supply = BigInt::from(100);
+        param.total_supply = I512::from_u64(50);
+        param.max_supply = I512::from_u64(100);
         let issue_hash = Hash::new(b"issue-tx");
-        let mut issue_blk = AccountBlock {
+        let issue_blk = AccountBlock {
             address: owner,
             to_address: TOKEN_CONTRACT,
             hash: issue_hash,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: TOKEN_ISSUE_AMOUNT.clone(),
+            amount: WireInt::from_u256(TOKEN_ISSUE_AMOUNT),
             data: param.pack().unwrap(),
             ..Default::default()
         };
-        let out = issue.receive_block(&mut ctx, &mut issue_blk).unwrap();
+        let out = issue.receive_block(&mut ctx, &issue_blk).unwrap();
         assert_eq!(out.len(), 1);
         let zts = new_token_id(issue_hash);
         assert_eq!(out[0].token_standard, zts);
-        assert_eq!(out[0].amount, BigInt::from(50));
+        assert_eq!(out[0].amount, WireInt::from_u64(50));
 
         // Mint to embedded contract packs Donate call data.
-        let mut mint_blk = AccountBlock {
+        let mint_blk = AccountBlock {
             address: owner,
             to_address: TOKEN_CONTRACT,
             data: MintParam {
                 token_standard: zts,
-                amount: BigInt::from(20),
+                amount: I512::from_u64(20),
                 receive_address: LIQUIDITY_CONTRACT,
             }
             .pack()
             .unwrap(),
             ..Default::default()
         };
-        let minted = mint.receive_block(&mut ctx, &mut mint_blk).unwrap();
+        let minted = mint.receive_block(&mut ctx, &mint_blk).unwrap();
         assert_eq!(minted.len(), 1);
         assert_eq!(
             minted[0].data,
@@ -755,7 +740,7 @@ mod tests {
         );
 
         // UpdateToken: disable mintable pins max_supply = total_supply (70); re-enabling fails.
-        let mut upd_blk = AccountBlock {
+        let upd_blk = AccountBlock {
             address: owner,
             to_address: TOKEN_CONTRACT,
             data: UpdateTokenParam {
@@ -768,39 +753,39 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        update.receive_block(&mut ctx, &mut upd_blk).unwrap();
-        let info = definition::get_token_info(&*ctx.storage(), zts).unwrap();
+        update.receive_block(&mut ctx, &upd_blk).unwrap();
+        let info = definition::get_token_info(&ctx.storage(), zts).unwrap();
         assert_eq!(info.owner, other);
         assert!(!info.is_mintable);
         assert!(!info.is_burnable);
-        assert_eq!(info.max_supply, BigInt::from(70));
+        assert_eq!(info.max_supply, I512::from_u64(70));
 
         // Burn by non-owner fails when !is_burnable, succeeds by owner and reduces both total & max.
         let burn_data = ABI_TOKEN.pack_method(BURN_METHOD_NAME, &[]).unwrap();
-        let mut bad_burn = AccountBlock {
+        let bad_burn = AccountBlock {
             address: owner,
             to_address: TOKEN_CONTRACT,
             token_standard: zts,
-            amount: BigInt::from(10),
+            amount: WireInt::from_u64(10),
             data: burn_data.clone(),
             ..Default::default()
         };
         assert!(burn
-            .receive_block(&mut ctx, &mut bad_burn)
+            .receive_block(&mut ctx, &bad_burn)
             .unwrap_err()
             .is_vm_error(VmError::PermissionDenied));
 
-        let mut ok_burn = AccountBlock {
+        let ok_burn = AccountBlock {
             address: other,
             to_address: TOKEN_CONTRACT,
             token_standard: zts,
-            amount: BigInt::from(10),
+            amount: WireInt::from_u64(10),
             data: burn_data,
             ..Default::default()
         };
-        burn.receive_block(&mut ctx, &mut ok_burn).unwrap();
-        let info_after = definition::get_token_info(&*ctx.storage(), zts).unwrap();
-        assert_eq!(info_after.total_supply, BigInt::from(60));
-        assert_eq!(info_after.max_supply, BigInt::from(60));
+        burn.receive_block(&mut ctx, &ok_burn).unwrap();
+        let after = definition::get_token_info(&ctx.storage(), zts).unwrap();
+        assert_eq!(after.total_supply, I512::from_u64(60));
+        assert_eq!(after.max_supply, I512::from_u64(60));
     }
 }

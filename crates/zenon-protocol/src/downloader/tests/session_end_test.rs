@@ -3,13 +3,12 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 
 use super::new_idle_downloader;
-use crate::downloader::{
-    BlockPack, HashPack, ERR_NO_SYNC_ACTIVE, ERR_PEER_CLOSED, ERR_UNKNOWN_PEER,
-};
+use crate::downloader::{BlockPack, HashPack};
+use crate::error::ProtocolError;
 
 /// Port of `TestEndSessionReleasesLateDelivery`.
 #[tokio::test(start_paused = true)]
@@ -47,8 +46,8 @@ async fn end_session_releases_late_delivery() {
         .unwrap()
         .unwrap_err();
     assert!(
-        err.is(&ERR_NO_SYNC_ACTIVE),
-        "released delivery returned {}, want ERR_NO_SYNC_ACTIVE",
+        matches!(err, ProtocolError::NoSyncActive),
+        "released delivery returned {}, want NoSyncActive",
         err
     );
     d.inner.synchronising.store(0, Ordering::SeqCst);
@@ -58,7 +57,7 @@ async fn end_session_releases_late_delivery() {
 ///
 /// Uses a multi-thread runtime and a dedicated OS thread holding
 /// `queue.state.write()` while `synchronise` blocks on `queue.size()`,
-/// ensuring no `parking_lot` guard is held across `.await`.
+/// ensuring no synchronous lock guard is held across `.await`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_before_first_session_is_released() {
     for kind in ["hashes", "blocks"] {
@@ -137,16 +136,16 @@ async fn delivery_before_first_session_is_released() {
             .unwrap()
             .unwrap_err();
         assert!(
-            err.is(&ERR_NO_SYNC_ACTIVE),
-            "{}: early delivery returned {}, want ERR_NO_SYNC_ACTIVE",
+            matches!(err, ProtocolError::NoSyncActive),
+            "{}: early delivery returned {}, want NoSyncActive",
             kind,
             err
         );
 
         let sync_err = sync_rx.await.unwrap().unwrap_err();
         assert!(
-            sync_err.is(&ERR_UNKNOWN_PEER),
-            "{}: synchronise returned {}, want ERR_UNKNOWN_PEER",
+            matches!(sync_err, ProtocolError::UnknownPeer),
+            "{}: synchronise returned {}, want UnknownPeer",
             kind,
             sync_err
         );
@@ -163,8 +162,8 @@ async fn synchronise_ends_session_on_return() {
         .await
         .unwrap_err();
     assert!(
-        err.is(&ERR_UNKNOWN_PEER),
-        "synchronise returned {}, want ERR_UNKNOWN_PEER",
+        matches!(err, ProtocolError::UnknownPeer),
+        "synchronise returned {}, want UnknownPeer",
         err
     );
     let cancel = d.inner.cancel_lock.read().cancel.clone();
@@ -234,8 +233,8 @@ async fn delivery_aborts_when_peer_closes() {
             .unwrap()
             .unwrap_err();
         assert!(
-            err.is(&ERR_PEER_CLOSED),
-            "{}: delivery returned {}, want ERR_PEER_CLOSED",
+            matches!(err, ProtocolError::PeerClosed),
+            "{}: delivery returned {}, want PeerClosed",
             kind,
             err
         );

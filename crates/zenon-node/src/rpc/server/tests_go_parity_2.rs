@@ -15,19 +15,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
-use axum::routing::{any, post};
-use axum::Router;
-use futures::future::BoxFuture;
-use futures::{SinkExt, StreamExt};
-use parking_lot::Mutex;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
+use crate::rpc::transport::http::{to_bytes, Body};
+use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
@@ -207,7 +210,7 @@ async fn test_batch_request_limit_websocket() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = validator.clone();
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -216,21 +219,20 @@ async fn test_batch_request_limit_websocket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-        .await
-        .unwrap();
+    let mut ws = ws_connect(&format!("ws://{addr}/ws")).await;
     let elems: Vec<String> = (0..=MAX_BATCH_REQUESTS)
         .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"t.ok","params":[]}}"#))
         .collect();
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        format!("[{}]", elems.join(",")).into(),
-    ))
+    ws.send(crate::rpc::transport::ws::Message::Text(format!(
+        "[{}]",
+        elems.join(",")
+    )))
     .await
     .unwrap();
-    let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let reply = ws_recv_text(&mut ws).await;
     let v: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(v["error"]["code"], json!(INVALID_REQUEST_CODE));
     task.abort();
@@ -637,12 +639,12 @@ async fn test_http_batch_rejects_invalid_response() {
     for (name, reply_fn) in cases {
         let app = Router::new().route(
             "/",
-            post(move |body: axum::body::Bytes| async move {
+            body_handler(move |body: Vec<u8>| async move {
                 let reqs: Vec<Value> = serde_json::from_slice(&body).unwrap();
                 let id0 = reqs[0]["id"].to_string();
                 let id1 = reqs[1]["id"].to_string();
                 let reply = reply_fn(&id0, &id1);
-                axum::response::Response::builder()
+                crate::rpc::transport::http::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(reply))
@@ -652,7 +654,7 @@ async fn test_http_batch_rejects_invalid_response() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = crate::rpc::transport::conn::serve(listener, app).await;
         });
 
         let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
@@ -678,8 +680,8 @@ async fn test_http_batch_rejects_invalid_response() {
 async fn test_http_batch_marks_missing_responses() {
     let app = Router::new().route(
         "/",
-        post(|| async {
-            axum::response::Response::builder()
+        no_args(|| async {
+            crate::rpc::transport::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"[{"jsonrpc":"2.0","id":1,"result":"one"}]"#))
@@ -689,7 +691,7 @@ async fn test_http_batch_marks_missing_responses() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let mut elems = vec![BatchElem::new("a.b", vec![]), BatchElem::new("a.c", vec![])];
@@ -708,8 +710,8 @@ async fn test_http_batch_marks_missing_responses() {
 async fn test_http_batch_accepts_reordered_response() {
     let app = Router::new().route(
         "/",
-        post(|| async {
-            axum::response::Response::builder()
+        no_args(|| async {
+            crate::rpc::transport::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -721,7 +723,7 @@ async fn test_http_batch_accepts_reordered_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let mut elems = vec![BatchElem::new("a.b", vec![]), BatchElem::new("a.c", vec![])];
@@ -736,10 +738,10 @@ async fn test_http_error_body_bounded() {
     let huge = "E".repeat(MAX_HTTP_ERROR_BODY_SIZE + 4096);
     let app = Router::new().route(
         "/",
-        post(move || {
+        no_args(move || {
             let body = huge.clone();
             async move {
-                axum::response::Response::builder()
+                crate::rpc::transport::http::Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .body(Body::from(body))
                     .unwrap()
@@ -749,7 +751,7 @@ async fn test_http_error_body_bounded() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let err = client.call::<Value>("a.b", vec![]).await.unwrap_err();
@@ -764,7 +766,7 @@ async fn test_http_notify_ignores_reply() {
     let s = Arc::clone(&srv);
     let app = Router::new().route(
         "/",
-        post(move |req: Request<Body>| {
+        any(move |req: Request| {
             let s = Arc::clone(&s);
             async move { serve_http(&s, req).await }
         }),
@@ -772,7 +774,7 @@ async fn test_http_notify_ignores_reply() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     client
@@ -805,7 +807,7 @@ async fn test_websocket_plain_encoding_error_does_not_tear_down_connection() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = validator.clone();
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -814,7 +816,7 @@ async fn test_websocket_plain_encoding_error_does_not_tear_down_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
@@ -838,7 +840,7 @@ async fn test_websocket_write_timeout_tears_down_connection() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = validator.clone();
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -847,7 +849,7 @@ async fn test_websocket_write_timeout_tears_down_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
@@ -865,7 +867,7 @@ async fn test_websocket_ping_failure_tears_down_connection() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = validator.clone();
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -874,21 +876,17 @@ async fn test_websocket_ping_failure_tears_down_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+    let mut ws = ws_connect(&format!("ws://{addr}/ws")).await;
+    ws.send(crate::rpc::transport::ws::Message::Ping(vec![1, 2]))
         .await
         .unwrap();
-    ws.send(tokio_tungstenite::tungstenite::Message::Ping(
-        vec![1, 2].into(),
-    ))
-    .await
-    .unwrap();
-    let pong = ws.next().await.unwrap().unwrap();
+    let pong = ws.recv().await.unwrap().unwrap();
     assert!(matches!(
         pong,
-        tokio_tungstenite::tungstenite::Message::Pong(_)
+        crate::rpc::transport::ws::Message::Pong(ref p) if p == &[1, 2]
     ));
     drop(ws);
     srv.stop();
@@ -902,7 +900,7 @@ async fn test_websocket_ping_abort_survives_reentrant_stop() {
     let validator = WsOriginValidator::new(&["*".to_owned()]);
     let app = Router::new().route(
         "/ws",
-        any(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let s = Arc::clone(&srv_ws);
             let v = validator.clone();
             async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
@@ -911,7 +909,7 @@ async fn test_websocket_ping_abort_survives_reentrant_stop() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
@@ -1381,11 +1379,11 @@ fn test_origin_is_allowed_malformed_rule_and_concurrent_checks() {
 fn test_websocket_handler_origin_check_does_not_leak_goroutines() {
     let v = WsOriginValidator::new(&["https://ok.example".to_owned()]);
     let mut headers = HeaderMap::new();
-    headers.insert(header::ORIGIN, "https://ok.example".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://ok.example");
     for _ in 0..64 {
         assert!(v.check_headers(&headers));
     }
-    headers.insert(header::ORIGIN, "https://bad.example".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://bad.example");
     assert!(!v.check_headers(&headers));
 }
 
@@ -1411,7 +1409,7 @@ fn test_origin_rule_admits_any_host() {
     for (rule, origin, open) in cases {
         let validator = WsOriginValidator::new(&[rule.to_owned()]);
         let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(header::ORIGIN, origin);
         assert_eq!(
             validator.check_headers(&headers),
             open,
@@ -1655,27 +1653,17 @@ async fn test_stop_from_registered_method() {
 #[tokio::test]
 async fn test_stop_may_be_reentered_from_log_handler() {
     // 1:1 port of Go `TestStopMayBeReenteredFromLogHandler` (server_test.go:324):
-    // installs a custom tracing subscriber whose `event()` re-enters `srv.stop()`,
-    // verifying `Server::stop()` does not hold its mutex while logging.
-    struct ReenterStopSubscriber {
+    // installs a log sink that re-enters `srv.stop()`, verifying `Server::stop()` does not
+    // hold its mutex while logging (v2 logs through the per-instance `ChannelLogger`).
+    struct ReenterStopSink {
         srv: Arc<Server>,
         reentered: Arc<AtomicBool>,
     }
-    impl tracing::Subscriber for ReenterStopSubscriber {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-        fn event(&self, _event: &tracing::Event<'_>) {
+    impl zenon_common::logs::LogSink for ReenterStopSink {
+        fn on_record(&self, _record: &zenon_common::logs::LogRecord) {
             self.reentered.store(true, Ordering::Release);
             self.srv.stop();
         }
-        fn enter(&self, _span: &tracing::span::Id) {}
-        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     let srv = Server::new();
@@ -1690,17 +1678,24 @@ async fn test_stop_may_be_reentered_from_log_handler() {
     }
 
     let reentered = Arc::new(AtomicBool::new(false));
-    let sub = ReenterStopSubscriber {
+    let sink = Arc::new(ReenterStopSink {
         srv: Arc::clone(&srv),
         reentered: Arc::clone(&reentered),
-    };
+    });
+    let logger = zenon_common::logs::ChannelLogger::with_sink(
+        zenon_common::logs::Level::DEBUG,
+        Arc::new(zenon_common::time::RealClock),
+        sink,
+    );
     let s_stop = Arc::clone(&srv);
     tokio::time::timeout(
         Duration::from_secs(2),
         tokio::task::spawn_blocking(move || {
-            tracing::subscriber::with_default(sub, || {
+            zenon_common::logs::with_logger(Arc::clone(&logger), || {
                 s_stop.stop();
             });
+            // The sink runs on the logger thread; wait until it has re-entered `stop()`.
+            logger.flush();
         }),
     )
     .await

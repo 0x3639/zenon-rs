@@ -1,0 +1,436 @@
+[
+  {
+    "name": "p8a_yamux_window_grant_lossless_when_ctrl_full",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                {\n                    let mut pending = self.pending_grants.lock();\n                    let slot = pending.entry(stream_id).or_insert(0);\n                    *slot = slot.saturating_add(delta);\n                }\n                self.grant_notify.notify_one();",
+    "replace": "                let _ = delta;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_window_grant_is_lossless_when_control_queue_full"
+  },
+  {
+    "name": "p8a_yamux_writer_moves_deferred_fins",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "            shared.wake_data_waiters();\n            shared.flush_deferred_fins();",
+    "replace": "            shared.wake_data_waiters();",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_drop_outside_runtime_defers_fin_without_panic"
+  },
+  {
+    "name": "p8a_yamux_send_window_restored_on_park",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                        let mut inner = this.inner.lock();\n                        inner.send_window = inner.send_window.saturating_add(send_len as u32);\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_send_window_is_restored_when_write_parks"
+  },
+  {
+    "name": "p8a_yamux_open_stream_rechecks_go_away_after_reserve",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        if self.shared.go_away_received.load(Ordering::Acquire) {\n            return Err(YamuxError::GoAway(0));\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "occurrence": 2,
+    "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
+  },
+  {
+    "name": "p8a_yamux_open_stream_rechecks_closed_after_reserve",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        if self.shared.closed.load(Ordering::Acquire) {\n            return Err(YamuxError::Closed);\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "occurrence": 2,
+    "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
+  },
+  {
+    "name": "p8a_yamux_outbound_stream_cap",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        if streams.len() >= MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
+    "replace": "        if streams.len() > MAX_ACTIVE_STREAMS {\n            return Err(YamuxError::TooManyStreams);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"
+  },
+  {
+    "name": "p8a_yamux_close_sends_go_away_after_remote_half_close",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        if !self.writer_task.is_finished()\n            && !self.shared.go_away_queued.swap(true, Ordering::AcqRel)",
+    "replace": "        if !self.writer_task.is_finished()\n            && !self.shared.closed.swap(true, Ordering::AcqRel)\n            && !self.shared.go_away_queued.swap(true, Ordering::AcqRel)",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::half_closed_peer_session_is_closed_cleanly"
+  },
+  {
+    "name": "p8a_router_closes_session_when_accept_ends",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "    session.close().await;\n    shared.remove_session(&session);",
+    "replace": "    shared.remove_session(&session);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::half_closed_peer_session_is_closed_cleanly"
+  },
+  {
+    "name": "p8a_dial_evicts_oldest_displaced_session",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            while list.len() > MAX_SESSIONS_PER_PEER {",
+    "replace": "            while list.len() > MAX_SESSIONS_PER_PEER + 8 {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::dial_enforces_max_peers_and_closes_displaced_session"
+  },
+  {
+    "name": "p8a_inbound_per_ip_cap",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "cur >= shared.config.max_inbound_per_ip",
+    "replace": "cur > shared.config.max_inbound_per_ip",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes"
+  },
+  {
+    "name": "p8a_accept_loop_continues_after_error",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                tokio::time::sleep(Duration::from_millis(50)).await;\n                continue;",
+    "replace": "                tokio::time::sleep(Duration::from_millis(50)).await;\n                break;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::accept_loop_survives_transient_accept_errors"
+  },
+  {
+    "name": "p8a_identify_gates_kad_insertion",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::dht_discovery_connects_indirect_peer"
+  },
+  {
+    "name": "p8a_kad_routing_table_cap",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "self.peers.len() >= MAX_KAD_PEERS",
+    "replace": "self.peers.len() >= MAX_KAD_PEERS + 100",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::kademlia_table_is_capped_at_256_and_find_node_returns_k"
+  },
+  {
+    "name": "p8a_eth_progressive_allocation",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "vec![0u8; target.min(ETH_INITIAL_PAYLOAD_BUFFER)]",
+    "replace": "vec![0u8; target]",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::eth_stream_allocates_progressively_from_64kib_to_10mib"
+  },
+  {
+    "name": "p8a_stream_rw_reset_sends_rst",
+    "file": "crates/zenon-p2p/src/modern/backend/stream_rw.rs",
+    "find": "    fn reset_stream(&mut self) {\n        self.reset();\n    }",
+    "replace": "    fn reset_stream(&mut self) {}",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::stream_rw::tests::reset_over_yamux_sends_rst_not_fin"
+  },
+  {
+    "name": "p8a_stage2_worker_panic_contained",
+    "file": "crates/zenon-protocol/src/pipeline/preverify_stage.rs",
+    "find": "                        let preverified = match outcome {",
+    "replace": "                        let preverified = match Ok::<_, ()>(\n                            outcome.unwrap_or_else(|p| std::panic::resume_unwind(p)),\n                        ) {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage2_worker_panic_is_contained_and_batch_completes_in_order"
+  },
+  {
+    "name": "p8a_stage2_preverify_batch_chunking",
+    "file": "crates/zenon-protocol/src/pipeline/preverify_stage.rs",
+    "find": "        let chunk_size = self.workers.len().max(1) * 2;",
+    "replace": "        let chunk_size = usize::MAX;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage2_preverify_batch_chunks_large_batches_without_deadlock"
+  },
+  {
+    "name": "p8a_idle_tick_synchronising_guard",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "if !self.downloader.synchronising() && !self.downloader.import_pending() {",
+    "replace": "if !self.downloader.import_pending() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::syncer_idle_tick_skips_drain_while_synchronising"
+  },
+  {
+    "name": "p8a_memory_free_refresh_is_detached",
+    "file": "crates/zenon-node/src/os_info.rs",
+    "find": "        let refresh = tokio::spawn(async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        });\n        match refresh.await {",
+    "replace": "        let refresh = async move {\n            let sampled = tokio::task::spawn_blocking(self.query).await;\n            if let Ok(value) = sampled {\n                *slot = Some((Instant::now(), value));\n            }\n            sampled\n        };\n        match Ok::<_, tokio::task::JoinError>(refresh.await) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "os_info::tests::cancelled_callers_never_lose_the_sample_or_refresh_twice"
+  },
+  {
+    "name": "p8a_host_info_query_on_blocking_pool",
+    "file": "crates/zenon-node/src/os_info.rs",
+    "find": "    match tokio::task::spawn_blocking(move || cell.get_or_init(query)).await {",
+    "replace": "    match Ok::<_, tokio::task::JoinError>(cell.get_or_init(query)) {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "os_info::tests::samplers_never_run_on_a_tokio_worker_thread"
+  },
+  {
+    "name": "p8a_http_authority_strips_userinfo",
+    "file": "crates/zenon-node/src/rpc/transport/http.rs",
+    "find": "        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);",
+    "replace": "        let host = full;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
+  },
+  {
+    "name": "p8a_http_rejects_hash_in_authority",
+    "file": "crates/zenon-node/src/rpc/transport/http.rs",
+    "find": "            if full.contains('#') {",
+    "replace": "            if full.contains(\"##\") {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
+  },
+  {
+    "name": "p8a_http_absolute_form_requires_host",
+    "file": "crates/zenon-node/src/node/rpcstack.rs",
+    "find": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {",
+    "replace": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT && false {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
+  },
+  {
+    "name": "p8a_http_duplicate_content_length_textual",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
+    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad(\"bad Content-Length\"))\n            }",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::conn::tests::duplicate_content_length_fields_must_match_textually"
+  },
+  {
+    "name": "p8a_http_chunk_data_crlf",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "            if self.read_exact_body(2).await? != b\"\\r\\n\" {",
+    "replace": "            if self.read_exact_body(2).await?.is_empty() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::conn::tests::chunk_data_must_be_followed_by_crlf"
+  },
+  {
+    "name": "p8a_http_chunk_size_16_digit_cap",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "size.len() > 16",
+    "replace": "size.len() > 17",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::conn::tests::zero_padded_chunk_sizes_are_capped_at_16_digits"
+  },
+  {
+    "name": "p8a_http_chunked_drops_content_length",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        return Ok(BodyPlan::Chunked);",
+    "replace": "        return Ok(BodyPlan::Chunked);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::conn::tests::chunked_requests_drop_content_length_before_the_handler"
+  },
+  {
+    "name": "p8a_http_read_head_resume_offset",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "            scan_from = self.buf.len().saturating_sub(3);",
+    "replace": "            scan_from = self.buf.len() + 1;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::transport::conn::tests::read_head_finds_terminators_split_across_reads"
+  },
+  {
+    "name": "p8a_http_half_closed_client_is_served",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
+    "replace": "                    ClientEnd::HalfClosed => return,",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_p8_half_closed_clients_get_complete_single_and_batch_responses"
+  },
+  {
+    "name": "p8a_zenon_start_attaches_spork_listener",
+    "file": "crates/zenon-node/src/zenon/zenon.rs",
+    "find": "            attach_spork_listener(&self.chain, &listener);",
+    "replace": "            let _ = &listener;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::start_attaches_and_stop_detaches_the_spork_activation_listener"
+  },
+  {
+    "name": "p8a_process_supervised_passes_event_loop_token",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "supervise_slot(&task, deadline, &event_loop.token())",
+    "replace": "supervise_slot(&task, deadline, &zenon_common::cancel::CancellationToken::new())",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel"
+  },
+  {
+    "name": "p8a_process_supervised_passes_slot_deadline",
+    "file": "crates/zenon-pillar/src/manager.rs",
+    "find": "        let deadline = slot_deadline(&*self.params.clock, &e);",
+    "replace": "        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);",
+    "package": "zenon-pillar",
+    "lib": true,
+    "test": "tests::manager_gate_test::test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel"
+  },
+  {
+    "name": "p8b_verifier_already_received_guard",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "        if status {\n            return Err(VerifierError::AbFromBlockAlreadyReceived);",
+    "replace": "        if false && status {\n            return Err(VerifierError::AbFromBlockAlreadyReceived);",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::duplicate_receive_is_rejected_as_already_received"
+  },
+  {
+    "name": "p8b_verifier_receiver_mismatch_guard",
+    "file": "crates/zenon-vm/src/verifier/account_block.rs",
+    "find": "        if self.block.address != send_block.to_address\n            && !receiver_mismatch_tolerated(",
+    "replace": "        if false\n            && self.block.address != send_block.to_address\n            && !receiver_mismatch_tolerated(",
+    "package": "zenon-vm",
+    "lib": true,
+    "test": "verifier::account_block::tests::receive_by_another_account_is_rejected_as_receiver_mismatch"
+  },
+  {
+    "name": "p8c_height_log_first_momentum_cache_disabled",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "        if height != 1 {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
+    "replace": "        if height != 1 || expected_epoch != Some(u64::MAX) {\n            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);\n        }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"
+  },
+  {
+    "name": "p8c_height_log_first_momentum_ignores_epoch",
+    "file": "crates/zenon-store/src/height_log.rs",
+    "find": "            .filter(|(epoch, _)| *epoch == e1)",
+    "replace": "            .filter(|(epoch, _)| *epoch == e1 || *epoch != e1)",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "height_log::tests::first_momentum_is_read_once_per_reorg_epoch"
+  },
+  {
+    "name": "p8c_momentum_before_time_decodes_genesis",
+    "file": "crates/zenon-chain/src/momentum/range.rs",
+    "find": "        if height == 1 && genesis.height == 1 {",
+    "replace": "        if height == 1 && genesis.height == 0 {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::get_momentum_before_time_reads_but_never_decodes_the_genesis_entry"
+  },
+  {
+    "name": "p8c_momentum_before_time_skips_genesis_probe",
+    "file": "crates/zenon-chain/src/momentum/range.rs",
+    "find": "            return Ok(read_entry_by_height(&self.kv, height)?.map(|_| genesis.clone()));",
+    "replace": "            return Ok(Some(genesis.clone()));",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum::ledger_store::tests::get_momentum_before_time_reads_but_never_decodes_the_genesis_entry"
+  },
+  {
+    "name": "p8c_epoch_delegations_end_of_epoch_snapshot",
+    "file": "crates/zenon-consensus/src/election.rs",
+    "find": "            let proof_block = if i + 1 == multiplier {",
+    "replace": "            let proof_block = if true || i + 1 == multiplier {",
+    "package": "zenon-node",
+    "test_target": "pillar_epoch_parity",
+    "test": "consensus_2_mid_epoch_delegation_is_averaged_over_election_ticks"
+  },
+  {
+    "name": "p8d_kad_decode_caps_closer_peers",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "                    if msg.closer_peers.len() < KAD_K_VALUE {\n                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);\n                    }",
+    "replace": "                    msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
+  },
+  {
+    "name": "p8d_kad_decode_caps_addrs_per_peer",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "                    if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {\n                        addrs.push(raw.to_vec());\n                    }",
+    "replace": "                    addrs.push(raw.to_vec());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::kad_decode_and_upsert_cap_peers_and_addrs"
+  },
+  {
+    "name": "p8d_refresh_kad_does_not_leak_identified_addrs",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        let _ = self.server.kad_lookup(&random_kad_key()).await;",
+    "replace": "        let found = self.server.kad_lookup(&random_kad_key()).await;\n        let mut identified = self.identified_addrs.write();\n        for kp in found {\n            let addrs: Vec<Multiaddr> = kp.addrs.iter().filter_map(|raw| Multiaddr::from_bytes(raw).ok()).collect();\n            if !addrs.is_empty() {\n                identified.entry(kp.peer_id).or_insert(addrs);\n            }\n        }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::refresh_kad_does_not_retain_unconnected_peers_in_identified_addrs"
+  },
+  {
+    "name": "p8d_http_fin_cancels_request_context",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
+    "replace": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        fut.await\n                    }",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "rpc::server::tests_phase6::test_http_batch_stops_when_client_is_gone"
+  },
+  {
+    "name": "p8e_late_identified_ignored_when_disconnected",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "        if !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
+    "replace": "        if false && !self.peer_origins.read().contains_key(peer_id) {\n            return false;\n        }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+  },
+  {
+    "name": "p8e_kad_decode_caps_addr_bytes",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "                    if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {\n                        addrs.push(raw.to_vec());\n                    }",
+    "replace": "                    if addrs.len() < MAX_KAD_ADDRS_PER_PEER {\n                        addrs.push(raw.to_vec());\n                    }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::identify_and_kad_decode_cap_addr_bytes_and_protocol_count"
+  },
+  {
+    "name": "p8e_identify_decode_caps_protocols",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "                    if info.protocols.len() < MAX_IDENTIFY_PROTOCOLS {\n                        info.protocols.push(proto.to_owned());\n                    }",
+    "replace": "                    info.protocols.push(proto.to_owned());",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::identify_and_kad_decode_cap_addr_bytes_and_protocol_count"
+  },
+  {
+    "name": "p8f_admit_session_emits_connected_before_eviction_close",
+    "file": "crates/zenon-p2p/src/modern/mod.rs",
+    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }",
+    "replace": "                let _ = first;\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }\n        self.emit(ModernEvent::Connected {\n            peer_id: session.remote_peer_id.clone(),\n            remote_addr: session.remote_addr,\n            local_addr: session.local_addr,\n            inbound: session.inbound,\n            first: false,\n        });",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected"
+  },
+  {
+    "name": "p8f_driver_identified_checks_record_guard",
+    "file": "crates/zenon-p2p/src/modern/backend/server.rs",
+    "find": "                        if !shared.record_identified_addrs(&peer_id, listen) {\n                            continue;\n                        }",
+    "replace": "                        shared.identified_addrs.write().insert(peer_id.clone(), listen);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::backend::server::tests::late_identified_after_disconnected_does_not_leak_identified_addrs"
+  }
+]

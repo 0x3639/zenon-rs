@@ -2,12 +2,13 @@
 //! (`test/bend/{ledger,escrow,plasma,rewards}/`) against the real Rust `zenon-node`
 //! (`MockZenonImpl`, `Chain`, `Consensus`, `Supervisor`, `Verifier`, `Vm`, embedded contracts).
 //!
-//! Driven by `test/bend/run.sh` (Steps 4, 5, and 6) and `test/bend/node_faults.py`.
+//! Driven by `test/bend/run.sh` (Steps 4, 5, and 6) and `test/bend/node_faults.py`, whose
+//! transient source-overlay faults mutate a hardlinked mirror of the workspace (never this tree).
 //! See `docs/BEND_LAWS.md` for the exact test-name, trace, stdout, and fault-injection contract.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -16,11 +17,6 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use num_bigint::BigInt;
-use num_integer::Integer;
-use num_traits::{Signed, ToPrimitive, Zero};
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 
 use zenon_abi::abi::AbiValue;
@@ -45,15 +41,19 @@ use zenon_abi::definition::{
     SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UNDELEGATE_METHOD_NAME, UNLOCK_HTLC_METHOD_NAME,
     UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME, UPDATE_PILLAR_METHOD_NAME,
 };
-use zenon_chain::store::Account as _;
+use zenon_chain::Genesis as _;
 use zenon_common::crypto::hash_bytes as hash_sha3;
+use zenon_common::encoding::hex::encode_hex;
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::rand::WyRand;
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, HTLC_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT,
     PTLC_CONTRACT, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT,
     ZERO_ADDRESS, ZERO_HASH, ZNN_TOKEN_STANDARD,
 };
 use zenon_genesis::mock as g;
+use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES};
 use zenon_node::rpc::api::embedded::{
     HtlcApi, PillarApi, PtlcApi, SentinelApi, SporkApi, StakeApi,
@@ -76,31 +76,54 @@ use zenon_vm::{
     canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor,
     VmExecError,
 };
-use zenon_wallet::KeyPair;
 
 // =============================================================================
 // Shared Infrastructure: Fault Guard, Bend Runner, Env & Exhaustive Utilities
 // =============================================================================
 
-/// Main-thread RAII guard that clears armed faults at test entry and drains
-/// `zenon_vm::bend_faults::take_armed_faults()` on drop (even on panic), printing
-/// `bend-fault-armed: <name>` once per armed fault inside `---- <test> stdout ----`.
-struct BendFaultGuard;
+/// Append-only marker file that the transient source-overlay faults of
+/// `test/bend/node_faults.py` write `bend-fault-armed: <name>` lines into, from whichever
+/// thread runs the mutated code. Unset outside `node_faults.py`, and no production crate reads it.
+const OVERLAY_ARMED_FILE_ENV: &str = "ZENON_OVERLAY_ARMED_FILE";
 
-impl BendFaultGuard {
+/// Prefix of every armed-fault marker line (`docs/BEND_LAWS.md`).
+const ARMED_MARKER_PREFIX: &str = "bend-fault-armed: ";
+
+/// Main-thread RAII guard that, on drop (even on panic), copies every armed-fault marker
+/// appended to `$ZENON_OVERLAY_ARMED_FILE` while the test ran onto the test's own stdout,
+/// once per fault, so libtest `--show-output` prints `bend-fault-armed: <name>` inside
+/// `---- <test> stdout ----` even when the overlay-injected fault ran on a worker thread.
+struct ArmedMarkerGuard {
+    path: Option<PathBuf>,
+    start: usize,
+}
+
+impl ArmedMarkerGuard {
     fn new() -> Self {
-        #[cfg(feature = "bend-faults")]
-        zenon_vm::bend_faults::clear_armed_faults();
-        Self
+        let path = env::var_os(OVERLAY_ARMED_FILE_ENV).map(PathBuf::from);
+        let start = path
+            .as_deref()
+            .and_then(|p| fs::read(p).ok())
+            .map_or(0, |bytes| bytes.len());
+        Self { path, start }
     }
 }
 
-impl Drop for BendFaultGuard {
+impl Drop for ArmedMarkerGuard {
     fn drop(&mut self) {
-        #[cfg(feature = "bend-faults")]
-        {
-            for name in zenon_vm::bend_faults::take_armed_faults() {
-                println!("bend-fault-armed: {name}");
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let tail = bytes.get(self.start..).unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for line in String::from_utf8_lossy(tail).lines() {
+            if let Some(name) = line.strip_prefix(ARMED_MARKER_PREFIX) {
+                if seen.insert(name.to_owned()) {
+                    println!("{ARMED_MARKER_PREFIX}{name}");
+                }
             }
         }
     }
@@ -356,7 +379,7 @@ fn report_exhaustive(
     let (shard, of) = shard_of();
     let mut hasher = Sha256::new();
     hasher.update(names.join("\n").as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = encode_hex(&hasher.finalize());
     println!(
         "exhaustive: test={test_name} shard={shard}/{of} depth={depth} steps={steps} compared={} names={digest} different={different}",
         names.len()
@@ -377,7 +400,73 @@ fn users() -> [&'static KeyPair; 4] {
     [&*g::USER1, &*g::USER2, &*g::USER3, &*g::USER4]
 }
 
-fn bigint_to_u64_checked(v: &BigInt, label: &str) -> u64 {
+/// Seeded deterministic scenario generator (`BEND_SEED`-driven; every generated trace is
+/// replayed against the Bend model, so only per-seed determinism matters).
+struct StdRng(WyRand);
+
+impl StdRng {
+    fn seed_from_u64(seed: u64) -> Self {
+        Self(WyRand::from_seed(seed))
+    }
+
+    fn gen_range<T: RangeSample>(&mut self, range: std::ops::Range<T>) -> T {
+        T::sample(&mut self.0, range)
+    }
+}
+
+trait RangeSample: Sized {
+    fn sample(rng: &mut WyRand, range: std::ops::Range<Self>) -> Self;
+}
+
+macro_rules! range_sample_unsigned {
+    ($($t:ty),*) => {$(
+        impl RangeSample for $t {
+            fn sample(rng: &mut WyRand, range: std::ops::Range<Self>) -> Self {
+                assert!(range.start < range.end, "empty gen_range");
+                rng.range_u64(range.start as u64, range.end as u64 - 1) as $t
+            }
+        }
+    )*};
+}
+range_sample_unsigned!(u32, u64, usize);
+
+macro_rules! range_sample_signed {
+    ($($t:ty),*) => {$(
+        impl RangeSample for $t {
+            fn sample(rng: &mut WyRand, range: std::ops::Range<Self>) -> Self {
+                assert!(range.start < range.end, "empty gen_range");
+                let span = (range.end as i128 - range.start as i128) as u64;
+                (range.start as i128 + rng.range_u64(0, span - 1) as i128) as $t
+            }
+        }
+    )*};
+}
+range_sample_signed!(i32, i64);
+
+/// Checked narrowing of protocol amounts to `u64` (`(*big.Int).IsUint64` + `Uint64`).
+trait ToU64 {
+    fn to_u64(&self) -> Option<u64>;
+}
+
+impl ToU64 for U256 {
+    fn to_u64(&self) -> Option<u64> {
+        (self.bit_len() <= 64).then(|| self.low_u64())
+    }
+}
+
+impl ToU64 for I512 {
+    fn to_u64(&self) -> Option<u64> {
+        (!self.is_negative() && *self <= I512::from(u64::MAX)).then(|| self.low_u64())
+    }
+}
+
+impl ToU64 for WireInt {
+    fn to_u64(&self) -> Option<u64> {
+        self.as_u256().and_then(|u| u.to_u64())
+    }
+}
+
+fn bigint_to_u64_checked<T: ToU64 + fmt::Display>(v: &T, label: &str) -> u64 {
     let u = v
         .to_u64()
         .unwrap_or_else(|| panic!("{label}: balance {v} does not fit u64"));
@@ -709,6 +798,7 @@ impl LedgerNode {
             .chain()
             .get_frontier_account_store(users()[i].address)
             .identifier()
+            .expect("account identifier")
             .height
     }
 
@@ -730,7 +820,8 @@ impl LedgerNode {
             .chain()
             .get_frontier_momentum_store()
             .expect("frontier momentum store")
-            .identifier();
+            .identifier()
+            .expect("frontier identifier");
         let mut b = AccountBlock {
             version: 1,
             chain_identifier: self.z.chain().chain_identifier(),
@@ -738,7 +829,7 @@ impl LedgerNode {
             height,
             momentum_acknowledged: mom_ack,
             fused_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
-            amount: BigInt::zero(),
+            amount: WireInt::zero(),
             ..AccountBlock::default()
         };
         if height > 1 {
@@ -753,7 +844,7 @@ impl LedgerNode {
                 b.block_type = BLOCK_TYPE_USER_SEND;
                 b.to_address = users()[to].address;
                 b.token_standard = ZNN_TOKEN_STANDARD;
-                b.amount = BigInt::from(amount);
+                b.amount = WireInt::from(amount);
             }
             LedgerOp::Receive { id, .. } => {
                 b.block_type = BLOCK_TYPE_USER_RECEIVE;
@@ -1058,7 +1149,7 @@ fn run_ledger_model(results: &[LedgerResult]) -> Vec<String> {
 
 #[test]
 fn ledger_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let mut results = Vec::new();
     for (name, steps) in ledger_scripted() {
         results.push(run_ledger_scenario(name, &steps));
@@ -1095,7 +1186,7 @@ fn ledger_model_matches_node() {
 
 #[test]
 fn replacement_spends_once() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     for round in 0..12u64 {
         let mut n = LedgerNode::new();
         let before = n.balance(0);
@@ -1193,13 +1284,14 @@ fn replacement_spends_once() {
 
 #[test]
 fn rollback_keeps_total() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let mut n = LedgerNode::new();
     let start =
         n.z.chain()
             .get_frontier_momentum_store()
             .expect("frontier store")
-            .identifier();
+            .identifier()
+            .expect("frontier identifier");
     let total = n.balance(0) + n.balance(1);
     const AMOUNT: u64 = 123_456;
 
@@ -1235,7 +1327,8 @@ fn rollback_keeps_total() {
         let received =
             n.z.chain()
                 .get_frontier_account_store(users()[1].address)
-                .is_received(send.hash);
+                .is_received(send.hash)
+                .expect("is_received");
         let in_transit = if sent.is_some() && !received {
             AMOUNT
         } else {
@@ -1256,6 +1349,7 @@ fn rollback_keeps_total() {
         .chain()
         .get_frontier_account_store(users()[1].address)
         .is_received(send.hash)
+        .expect("is_received")
     {
         let mut r2 = n.build_block(LedgerOp::Receive {
             acc: 1,
@@ -1459,7 +1553,7 @@ impl HtlcNode {
             .timestamp_unix as i64
     }
 
-    fn holds(&self) -> BigInt {
+    fn holds(&self) -> U256 {
         self.base
             .z
             .chain()
@@ -1522,7 +1616,7 @@ impl HtlcNode {
             address: kp.address,
             to_address: to,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(amount),
+            amount: WireInt::from(amount),
             data,
             ..AccountBlock::default()
         };
@@ -1598,7 +1692,7 @@ impl HtlcNode {
         }
         let got = &all[c.from];
         let after = held();
-        if got.is_empty() && (&after - &before) == BigInt::from(c.amount) {
+        if got.is_empty() && after.checked_sub(before) == Some(U256::from(c.amount)) {
             let msg = format!(
                 "{what}: refused, and the amount was not given back: the contract held {before} before and {after} after, and no block came back"
             );
@@ -1621,7 +1715,7 @@ impl HtlcNode {
             println!("bend-check: {msg}");
             checks.push(msg);
         }
-        if got.len() != 1 || got[0].block.amount != BigInt::from(c.amount) {
+        if got.len() != 1 || got[0].block.amount != WireInt::from(c.amount) {
             let msg = format!(
                 "{what}: {} block(s) came back, want one carrying the amount",
                 got.len()
@@ -1724,13 +1818,18 @@ impl HtlcNode {
                     checks.push(msg);
                 }
                 if !ok {
-                    let mut back = BigInt::zero();
+                    let mut back = U256::ZERO;
                     for blk in &all[c.from] {
-                        back += &blk.block.amount;
+                        let amount = blk
+                            .block
+                            .amount
+                            .as_u256()
+                            .expect("returned amount is a non-negative u256");
+                        back = back.checked_add(amount).expect("returned amounts fit u256");
                     }
                     let after = self.holds();
-                    let amt = BigInt::from(c.amount);
-                    if all[c.from].is_empty() && (&after - &before) == amt {
+                    let amt = U256::from(c.amount);
+                    if all[c.from].is_empty() && after.checked_sub(before) == Some(amt) {
                         let msg = format!(
                             "{what}: refused, and the amount was not given back: the contract held {before} before and {after} after, and no block came back"
                         );
@@ -2222,13 +2321,13 @@ fn compare_escrow(ptlc: bool, id: &str) {
 
 #[test]
 fn escrow_model_matches_htlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_escrow(false, "BE-1");
 }
 
 #[test]
 fn escrow_model_matches_ptlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_escrow(true, "BE-2");
 }
 
@@ -2332,36 +2431,32 @@ impl LockNode {
         }
     }
 
-    fn left(&self, hash: Hash, owner: usize) -> (BigInt, bool) {
+    fn left(&self, hash: Hash, owner: usize) -> (I512, bool) {
         let (_, ctx) =
             get_frontier_context(&self.base.z.chain(), &self.base.z.params(), self.contract)
                 .expect("get_frontier_context");
         if self.stake {
             match get_stake_info(&*ctx.storage(), hash, users()[owner].address) {
                 Ok(info) => (info.amount, true),
-                Err(err) if err.to_string().contains("data non existent") => {
-                    (BigInt::zero(), false)
-                }
+                Err(err) if err.to_string().contains("data non existent") => (I512::ZERO, false),
                 Err(err) => panic!("left stake: {err}"),
             }
         } else {
             match get_fusion_info(&*ctx.storage(), users()[owner].address, hash) {
                 Ok(info) => (info.amount, true),
-                Err(err) if err.to_string().contains("data non existent") => {
-                    (BigInt::zero(), false)
-                }
+                Err(err) if err.to_string().contains("data non existent") => (I512::ZERO, false),
                 Err(err) => panic!("left fusion: {err}"),
             }
         }
     }
 
-    fn stake_state(&self, hash: Hash, owner: usize) -> (BigInt, i64, bool) {
+    fn stake_state(&self, hash: Hash, owner: usize) -> (I512, i64, bool) {
         let (_, ctx) =
             get_frontier_context(&self.base.z.chain(), &self.base.z.params(), self.contract)
                 .expect("get_frontier_context");
         match get_stake_info(&*ctx.storage(), hash, users()[owner].address) {
             Ok(info) => (info.amount, info.revoke_time, true),
-            Err(err) if err.to_string().contains("data non existent") => (BigInt::zero(), 0, false),
+            Err(err) if err.to_string().contains("data non existent") => (I512::ZERO, 0, false),
             Err(err) => panic!("stake_state: {err}"),
         }
     }
@@ -2373,7 +2468,7 @@ impl LockNode {
             address: kp.address,
             to_address: self.contract,
             token_standard: self.base.token,
-            amount: BigInt::from(amount),
+            amount: WireInt::from(amount),
             data,
             ..AccountBlock::default()
         };
@@ -2843,19 +2938,19 @@ fn compare_lock(stake: bool, after_spork: bool, id: &str) {
 
 #[test]
 fn escrow_model_matches_stake() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(true, false, "BE-3");
 }
 
 #[test]
 fn escrow_model_matches_stake_after_spork() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(true, true, "BE-5");
 }
 
 #[test]
 fn escrow_model_matches_fusion() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(false, false, "BE-4");
 }
 
@@ -2868,10 +2963,10 @@ const DIFF_MODEL_SCALE: u64 = 1_575_000; // 1500 * 1050 so pow_rate = 1
 const PLASMA_POW_SPACE: u64 = 11_712_218_459_498; // floor(2^64 / 1_575_000)
 const PLASMA_HALF_SPACE: u64 = 5_856_109_229_749; // floor(2^63 / 1_575_000)
 
-fn qsr_big_to_model(qsr: &BigInt) -> u64 {
-    let scaled = qsr * 2u32;
-    let unit = BigInt::from(g::ZEXP);
-    let (q, rem) = scaled.div_rem(&unit);
+fn qsr_big_to_model(qsr: &U256) -> u64 {
+    let scaled = qsr.checked_mul_u64(2).expect("QSR amount fits u256");
+    let unit = U256::from(g::ZEXP as u64);
+    let (q, rem) = scaled.div_rem(unit);
     assert!(
         rem.is_zero(),
         "QSR amount {qsr} is not a multiple of 0.5 QSR"
@@ -2879,8 +2974,10 @@ fn qsr_big_to_model(qsr: &BigInt) -> u64 {
     q.to_u64().expect("QSR model fits u64")
 }
 
-fn model_to_qsr_big(m: u64) -> BigInt {
-    BigInt::from(m) * BigInt::from(g::ZEXP / 2)
+fn model_to_qsr_big(m: u64) -> U256 {
+    U256::from(m)
+        .checked_mul_u64((g::ZEXP / 2) as u64)
+        .expect("QSR amount fits u256")
 }
 
 fn snap_contract_receive_status(ledger: &LedgerApi, send_hash: Hash) -> Option<u64> {
@@ -3110,12 +3207,13 @@ impl PlasmaHarness {
                     .get_frontier_account_store(kp.address)
                     .get_chain_plasma()
                     .expect("account chain plasma");
-                let diff = &uncommitted - &committed;
+                let diff = uncommitted.checked_sub(committed);
                 assert!(
-                    !diff.is_negative(),
-                    "negative used plasma for acc {i}: {diff}"
+                    diff.is_some(),
+                    "negative used plasma for acc {i}: {uncommitted} - {committed}"
                 );
-                let (q, rem) = diff.div_rem(&BigInt::from(PLASMA_MODEL_SCALE));
+                let diff = diff.expect("checked above");
+                let (q, rem) = diff.div_rem(U256::from(PLASMA_MODEL_SCALE));
                 assert!(
                     rem.is_zero(),
                     "used plasma {diff} not multiple of {PLASMA_MODEL_SCALE}"
@@ -3216,7 +3314,7 @@ impl PlasmaHarness {
             momentum_acknowledged: fm.identifier(),
             address: kp.address,
             to_address: to,
-            amount: BigInt::zero(),
+            amount: WireInt::zero(),
             token_standard: ZNN_TOKEN_STANDARD,
             data: Vec::new(),
             fused_plasma: fused_real,
@@ -3302,7 +3400,7 @@ impl PlasmaHarness {
             address: kp.address,
             to_address: PLASMA_CONTRACT,
             token_standard: QSR_TOKEN_STANDARD,
-            amount: qsr_amt,
+            amount: WireInt::from_u256(qsr_amt),
             data,
             ..AccountBlock::default()
         };
@@ -3366,7 +3464,7 @@ impl PlasmaHarness {
             address: kp.address,
             to_address: PLASMA_CONTRACT,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::zero(),
+            amount: WireInt::zero(),
             data,
             ..AccountBlock::default()
         };
@@ -3571,7 +3669,7 @@ impl PlasmaHarness {
             address: kp.address,
             to_address: SPORK_CONTRACT,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::zero(),
+            amount: WireInt::zero(),
             data,
             ..AccountBlock::default()
         };
@@ -3654,7 +3752,7 @@ fn setup_post_dp_plasma() -> (PlasmaHarness, String) {
                 address: g::SPORK.address,
                 to_address: PLASMA_CONTRACT,
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: BigInt::from(50 * g::ZEXP),
+                amount: WireInt::from(50 * g::ZEXP),
                 data: ABI_PLASMA
                     .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(ben)])
                     .expect("pack Fuse"),
@@ -3803,7 +3901,7 @@ fn run_plasma_post_spork_pow_cap() -> TraceScenarioResult {
             address: g::SPORK.address,
             to_address: PLASMA_CONTRACT,
             token_standard: QSR_TOKEN_STANDARD,
-            amount: BigInt::from(10 * g::ZEXP),
+            amount: WireInt::from(10 * g::ZEXP),
             data: ABI_PLASMA
                 .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER7.address)])
                 .expect("pack Fuse"),
@@ -3933,7 +4031,7 @@ fn run_plasma_model(tag: &str, results: &[TraceScenarioResult]) -> Vec<String> {
 
 #[test]
 fn plasma_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let results = vec![
         run_plasma_zero_plasma(),
         run_plasma_cancel_no_amplification(),
@@ -3965,8 +4063,8 @@ fn plasma_model_matches_node() {
 
 const ZNN_MODEL_UNIT: i64 = 500 * g::ZEXP;
 
-fn znn_big_to_model(znn: &BigInt) -> u64 {
-    let (q, rem) = znn.div_rem(&BigInt::from(ZNN_MODEL_UNIT));
+fn znn_big_to_model(znn: &U256) -> u64 {
+    let (q, rem) = znn.div_rem(U256::from(ZNN_MODEL_UNIT as u64));
     assert!(rem.is_zero(), "ZNN balance {znn} not a multiple of 500 ZNN");
     q.to_u64().expect("ZNN model fits u64")
 }
@@ -4161,7 +4259,7 @@ impl RewardsHarness {
             address: kp.address,
             to_address: contract,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::zero(),
+            amount: WireInt::zero(),
             data,
             ..AccountBlock::default()
         };
@@ -4397,7 +4495,7 @@ fn run_rewards_double_claim() -> TraceScenarioResult {
                 address: g::USER1.address,
                 to_address: STAKE_CONTRACT,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(ZNN_MODEL_UNIT),
+                amount: WireInt::from(ZNN_MODEL_UNIT),
                 data: ABI_STAKE
                     .pack_method(STAKE_METHOD_NAME, &[AbiValue::Int64(7200)])
                     .expect("pack Stake"),
@@ -4501,7 +4599,7 @@ fn run_rewards_revoked_gets_zero() -> TraceScenarioResult {
                 address: kp.address,
                 to_address: SENTINEL_CONTRACT,
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: SENTINEL_QSR_DEPOSIT_AMOUNT.clone(),
+                amount: WireInt::from_u256(SENTINEL_QSR_DEPOSIT_AMOUNT),
                 data: ABI_SENTINEL
                     .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
                     .expect("pack DepositQsr"),
@@ -4544,7 +4642,7 @@ fn run_rewards_revoked_gets_zero() -> TraceScenarioResult {
                 address: g::PILLAR4.address,
                 to_address: SENTINEL_CONTRACT,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: SENTINEL_ZNN_REGISTER_AMOUNT.clone(),
+                amount: WireInt::from_u256(SENTINEL_ZNN_REGISTER_AMOUNT),
                 data: ABI_SENTINEL
                     .pack_method(REGISTER_SENTINEL_METHOD_NAME, &[])
                     .expect("pack RegisterSentinel"),
@@ -4568,7 +4666,7 @@ fn run_rewards_revoked_gets_zero() -> TraceScenarioResult {
                 address: g::PILLAR5.address,
                 to_address: SENTINEL_CONTRACT,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: SENTINEL_ZNN_REGISTER_AMOUNT.clone(),
+                amount: WireInt::from_u256(SENTINEL_ZNN_REGISTER_AMOUNT),
                 data: ABI_SENTINEL
                     .pack_method(REGISTER_SENTINEL_METHOD_NAME, &[])
                     .expect("pack RegisterSentinel"),
@@ -4672,7 +4770,7 @@ fn run_rewards_epoch_ratchet() -> TraceScenarioResult {
                 address: g::USER1.address,
                 to_address: STAKE_CONTRACT,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(ZNN_MODEL_UNIT),
+                amount: WireInt::from(ZNN_MODEL_UNIT),
                 data: ABI_STAKE
                     .pack_method(STAKE_METHOD_NAME, &[AbiValue::Int64(36_000)])
                     .expect("pack Stake"),
@@ -4738,7 +4836,7 @@ fn run_rewards_model(tag: &str, results: &[TraceScenarioResult]) -> Vec<String> 
 
 #[test]
 fn rewards_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let results = vec![
         run_rewards_delegation_conservation(),
         run_rewards_double_claim(),
@@ -4830,13 +4928,13 @@ fn run_exhaustive_ledger(test_name: &str, before_send: bool, tag: &str) {
 
 #[test]
 fn exhaustive_ledger() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_ledger("exhaustive_ledger", false, "x");
 }
 
 #[test]
 fn exhaustive_ledger_after_send() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_ledger("exhaustive_ledger_after_send", true, "y");
 }
 
@@ -4885,13 +4983,13 @@ fn run_exhaustive_escrow(test_name: &str, ptlc: bool, id: &str) {
 
 #[test]
 fn exhaustive_htlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_escrow("exhaustive_htlc", false, "BX-2");
 }
 
 #[test]
 fn exhaustive_ptlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_escrow("exhaustive_ptlc", true, "BX-3");
 }
 
@@ -4937,19 +5035,19 @@ fn run_exhaustive_lock(test_name: &str, stake: bool, id: &str) {
 
 #[test]
 fn exhaustive_stake() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_lock("exhaustive_stake", true, "BX-4");
 }
 
 #[test]
 fn exhaustive_fusion() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_lock("exhaustive_fusion", false, "BX-5");
 }
 
 #[test]
 fn exhaustive_plasma() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let Some(d) = depth_or_none(0) else {
         return;
     };
@@ -5018,7 +5116,7 @@ fn exhaustive_plasma() {
 
 #[test]
 fn exhaustive_rewards() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let Some(d) = depth_or_none(0) else {
         return;
     };

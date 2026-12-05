@@ -1,25 +1,21 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, SystemTime};
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
-use tempfile::TempDir;
-use zenon_chain::cache::storage::new_cache_db_manager;
-use zenon_chain::store::{Account, Cache, Genesis, Momentum as MomentumStore};
-use zenon_chain::{
-    new_chain_with_params, AccountPool, Chain, ChainCache, ChainDb, ChainError, InsertGuard,
-    MomentumEventListener, MomentumEventManager, MomentumPool, RemovedMomentum,
-    UncommittedSnapshot,
-};
-use zenon_common::db::{new_mem_db, new_mem_db_manager, Patch};
+use zenon_abi::definition::Spork;
+use zenon_chain::{Chain, Genesis, MomentumEventListener};
+use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{FixedTicker, Ticker};
 use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::{
-    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, SPORK_CONTRACT,
+    ZNN_TOKEN_STANDARD,
 };
+use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
     PillarReader,
@@ -27,8 +23,12 @@ use zenon_consensus::{
 use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
-    new_momentum_content, AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum,
-    MomentumContent, MomentumTransaction, BLOCK_TYPE_USER_SEND,
+    new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
+    MomentumTransaction, BLOCK_TYPE_USER_SEND,
+};
+use zenon_store::{
+    FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
+    StoreConfig, StoreError, VersionedStore, WriteBatch,
 };
 use zenon_vm::verifier::{
     new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
@@ -37,16 +37,17 @@ use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, Si
 
 use super::*;
 use crate::clock::SteppedClock;
-use crate::error::Sentinel;
+use crate::error::ProtocolError;
+use crate::handler::ProtocolManager;
 
 // ---------------------------------------------------------------------------
-// Test doubles: AcceptAllConsensus, WrapperChain, RecordingFatalHandler
+// Test doubles: AcceptAllConsensus, RecordingFatalHandler
 // ---------------------------------------------------------------------------
 
 struct NoopPillarReader;
 
 impl PillarReader for NoopPillarReader {
-    fn get_pillar_weights(&self) -> Result<HashMap<String, BigInt>, ConsensusError> {
+    fn get_pillar_weights(&self) -> Result<HashMap<String, I512>, ConsensusError> {
         Ok(HashMap::new())
     }
 
@@ -117,292 +118,160 @@ impl Consensus for AcceptAllConsensus {
 
     fn fixed_pillar_reader_for_store(
         &self,
-        _momentum_store: Option<Arc<dyn MomentumStore>>,
+        _momentum_store: Option<Arc<dyn ConsensusMomentumStore>>,
     ) -> Arc<dyn PillarReader> {
         Arc::new(NoopPillarReader)
-    }
-}
-
-#[derive(Default)]
-struct ChainHooks {
-    rollback_err: Option<String>,
-    cache_rollback_err: Option<String>,
-    add_momentum_err: Option<ChainErrorKind>,
-    update_cache_err: Option<String>,
-    rollback_calls: usize,
-    cache_rollback_calls: usize,
-    update_cache_calls: usize,
-    add_momentum_calls: usize,
-    call_order: Vec<&'static str>,
-}
-
-#[derive(Clone)]
-enum ChainErrorKind {
-    Other(String),
-    Uncertain,
-}
-
-impl ChainErrorKind {
-    fn to_err(&self) -> ChainError {
-        match self {
-            Self::Other(msg) => ChainError::Other(msg.clone()),
-            Self::Uncertain => ChainError::CanonicalStateUncertain {
-                cause: Box::new(ChainError::Other("commit failed".into())),
-                rollback_err: Box::new(ChainError::Other("undo failed".into())),
-            },
-        }
-    }
-}
-
-/// Delegating `Chain` wrapper for counting rollbacks and injecting errors.
-struct WrapperChain {
-    inner: Arc<dyn Chain>,
-    hooks: Mutex<ChainHooks>,
-}
-
-impl WrapperChain {
-    fn new(inner: Arc<dyn Chain>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            hooks: Mutex::new(ChainHooks::default()),
-        })
-    }
-
-    fn rollback_calls(&self) -> usize {
-        self.hooks.lock().rollback_calls
-    }
-
-    fn cache_rollback_calls(&self) -> usize {
-        self.hooks.lock().cache_rollback_calls
-    }
-
-    fn call_order(&self) -> Vec<&'static str> {
-        self.hooks.lock().call_order.clone()
-    }
-}
-
-impl Genesis for WrapperChain {
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_momentum(&self) -> Momentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-}
-
-impl AccountPool for WrapperChain {
-    fn add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner
-            .add_account_block_transaction(insert_guard, transaction)
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner
-            .force_add_account_block_transaction(insert_guard, transaction)
-    }
-    fn get_patch(&self, address: Address, identifier: HashHeight) -> Option<Patch> {
-        self.inner.get_patch(address, identifier)
-    }
-    fn get_account_store(
-        &self,
-        address: Address,
-        identifier: HashHeight,
-    ) -> Option<Arc<dyn Account>> {
-        self.inner.get_account_store(address, identifier)
-    }
-    fn get_frontier_account_store(&self, address: Address) -> Arc<dyn Account> {
-        self.inner.get_frontier_account_store(address)
-    }
-    fn get_new_momentum_content(&self) -> Vec<AccountBlock> {
-        self.inner.get_new_momentum_content()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        self.inner.get_all_uncommitted_account_blocks()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        self.inner
-            .get_uncommitted_account_blocks_by_address(address)
-    }
-    fn snapshot_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        addresses: &[Address],
-    ) -> UncommittedSnapshot {
-        self.inner.snapshot_uncommitted(insert_guard, addresses)
-    }
-    fn restore_uncommitted(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        snapshot: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.inner.restore_uncommitted(insert_guard, snapshot)
-    }
-}
-
-impl MomentumPool for WrapperChain {
-    fn capture_branch_above(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.inner.capture_branch_above(insert_guard, identifier)
-    }
-
-    fn add_momentum_transaction(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        transaction: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        let injected = {
-            let mut h = self.hooks.lock();
-            h.add_momentum_calls += 1;
-            h.call_order.push("add_momentum_transaction");
-            h.add_momentum_err.clone()
-        };
-        if let Some(kind) = injected {
-            return Err(kind.to_err());
-        }
-        self.inner
-            .add_momentum_transaction(insert_guard, transaction)
-    }
-
-    fn rollback_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        let injected = {
-            let mut h = self.hooks.lock();
-            h.rollback_calls += 1;
-            h.call_order.push("rollback_to");
-            h.rollback_err.clone()
-        };
-        if let Some(msg) = injected {
-            return Err(ChainError::Other(msg));
-        }
-        self.inner.rollback_to(insert_guard, identifier)
-    }
-
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_frontier_momentum_store()
-    }
-
-    fn get_momentum_store(&self, identifier: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_momentum_store(identifier)
-    }
-}
-
-impl MomentumEventManager for WrapperChain {
-    fn register(&self, listener: Arc<dyn MomentumEventListener>) {
-        self.inner.register(listener);
-    }
-    fn unregister(&self, listener: &Arc<dyn MomentumEventListener>) {
-        self.inner.unregister(listener);
-    }
-}
-
-impl ChainCache for WrapperChain {
-    fn update_cache(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        detailed: &DetailedMomentum,
-        changes: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        let injected = {
-            let mut h = self.hooks.lock();
-            h.update_cache_calls += 1;
-            h.call_order.push("update_cache");
-            h.update_cache_err.clone()
-        };
-        if let Some(msg) = injected {
-            return Err(ChainError::Other(msg));
-        }
-        self.inner.update_cache(insert_guard, detailed, changes)
-    }
-
-    fn rollback_cache_to(
-        &self,
-        insert_guard: &InsertGuard<'_>,
-        identifier: HashHeight,
-    ) -> Result<(), ChainError> {
-        let injected = {
-            let mut h = self.hooks.lock();
-            h.cache_rollback_calls += 1;
-            h.call_order.push("rollback_cache_to");
-            h.cache_rollback_err.clone()
-        };
-        if let Some(msg) = injected {
-            return Err(ChainError::Other(msg));
-        }
-        self.inner.rollback_cache_to(insert_guard, identifier)
-    }
-
-    fn get_cache_store(&self, identifier: HashHeight) -> Option<Arc<dyn Cache>> {
-        self.inner.get_cache_store(identifier)
-    }
-
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        self.inner.get_frontier_cache_store()
-    }
-}
-
-impl Chain for WrapperChain {
-    fn init(&self) -> Result<(), ChainError> {
-        self.inner.init()
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        self.inner.start()
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        self.inner.stop()
-    }
-    fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(reason)
     }
 }
 
 type FatalLog = Arc<Mutex<Vec<(String, String)>>>;
 
 fn recording_fatal() -> (FatalLog, FatalHandler) {
-    let calls: FatalLog = Arc::new(Mutex::new(Vec::new()));
+    let calls: FatalLog = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
     let c = Arc::clone(&calls);
-    let handler: FatalHandler = Arc::new(move |msg: &str, err: &Error| {
+    let handler: FatalHandler = Arc::new(move |msg: &str, err: &ProtocolError| {
         c.lock().push((msg.to_string(), err.to_string()));
     });
     (calls, handler)
 }
 
-/// Real in-memory chain + fjall cache + verifier + supervisor fixture for
-/// chain-bridge tests (no `zenon/mock` dependency).
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zenon-proto-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RecordingChainListener {
+    insert_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
+}
+
+impl RecordingChainListener {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            insert_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn delete_calls(&self) -> usize {
+        self.delete_calls.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.insert_calls.store(0, Ordering::SeqCst);
+        self.delete_calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl MomentumEventListener for RecordingChainListener {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {
+        self.insert_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct FaultBackend {
+    inner: MemEngine,
+    commit_calls: AtomicUsize,
+    fail_on_call: AtomicUsize,
+    err_msg: Mutex<String>,
+}
+
+impl FaultBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemEngine::new(),
+            commit_calls: AtomicUsize::new(0),
+            fail_on_call: AtomicUsize::new(0),
+            err_msg: Mutex::with_rank("injected backend failure".into(), lock_rank::L6),
+        })
+    }
+
+    fn arm_fail_after(&self, ok_commits: usize, msg: &str) {
+        let cur = self.commit_calls.load(Ordering::SeqCst);
+        *self.err_msg.lock() = msg.to_string();
+        self.fail_on_call
+            .store(cur + ok_commits + 1, Ordering::SeqCst);
+    }
+}
+
+impl StateBackend for FaultBackend {
+    fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+        self.inner.snapshot()
+    }
+
+    fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+        let call = self.commit_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail_at = self.fail_on_call.load(Ordering::SeqCst);
+        if fail_at != 0 && call == fail_at {
+            return Err(StoreError::Io(std::io::Error::other(
+                self.err_msg.lock().clone(),
+            )));
+        }
+        self.inner.commit_batch(batch)
+    }
+}
+
+/// Real in-memory v2 `Chain` + `VersionedStore::open_mem` + verifier + supervisor fixture
+/// for chain-bridge tests (no `zenon/mock` dependency).
 struct BridgeFixture {
-    _dir: TempDir,
+    _dir: TestDir,
     clock: Arc<MockClock>,
-    raw_chain: Arc<dyn Chain>,
-    wrapper: Arc<WrapperChain>,
+    chain: Arc<Chain>,
     supervisor: Arc<Supervisor>,
     bridge: ChainBridgeImpl,
-    fatal_calls: Arc<Mutex<Vec<(String, String)>>>,
+    fatal_calls: FatalLog,
+    listener: Arc<RecordingChainListener>,
 }
 
 impl BridgeFixture {
     fn new() -> Self {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = TestDir::new("bridge");
+        let store = VersionedStore::open_mem(&dir.0, StoreConfig::default()).expect("open_mem");
+        Self::with_store(dir, store)
+    }
+
+    fn with_fault_store() -> (Self, Arc<FaultBackend>) {
+        let dir = TestDir::new("bridge_fault");
+        let backend = FaultBackend::new();
+        let hlog = Arc::new(HeightLog::open_with(&dir.0, HeightLogConfig::default()).unwrap());
+        let cfg = StoreConfig {
+            hot_cache_bytes: 64 * 1024,
+            flush_policy: FlushPolicy {
+                max_count: 1,
+                ..FlushPolicy::default()
+            },
+            ..StoreConfig::default()
+        };
+        let store = VersionedStore::from_parts_in_dir(
+            Arc::clone(&backend) as Arc<dyn StateBackend>,
+            hlog,
+            None,
+            cfg,
+        )
+        .expect("fault store");
+        (Self::with_store(dir, store), backend)
+    }
+
+    fn with_store(dir: TestDir, store: VersionedStore) -> Self {
         let genesis_cfg = embedded_genesis();
         // Start mock wall-clock well after genesis timestamp so generated momentums
         // are always <= wall clock + 10s.
@@ -415,16 +284,12 @@ impl BridgeFixture {
         );
 
         let genesis = new_genesis_with_params(genesis_cfg, Arc::clone(&params));
-        let chain_db = ChainDb::from_mem(new_mem_db_manager(new_mem_db()));
-        let cache_mgr =
-            new_cache_db_manager(dir.path().join("cache")).expect("open cache db manager");
-        let raw_chain: Arc<dyn Chain> =
-            new_chain_with_params(chain_db, cache_mgr, Some(genesis), Arc::clone(&params));
-        raw_chain.init().expect("chain init");
-        raw_chain.start().expect("chain start");
+        let chain = Chain::with_params(store, "mem", false, Some(genesis), Arc::clone(&params));
+        chain.init().expect("chain init");
+        chain.start().expect("chain start");
+        let listener = RecordingChainListener::new();
+        chain.register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
 
-        let wrapper = WrapperChain::new(Arc::clone(&raw_chain));
-        let chain_for_bridge: Arc<dyn Chain> = Arc::clone(&wrapper) as Arc<dyn Chain>;
         let consensus: Arc<dyn Consensus> = Arc::new(AcceptAllConsensus);
 
         let params_for_plasma = Arc::clone(&params);
@@ -436,20 +301,20 @@ impl BridgeFixture {
                 .map_err(|e| VerifierError::Other(e.to_string()))
         });
         let verifier_impl: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-            Arc::clone(&chain_for_bridge),
+            Arc::clone(&chain),
             Some(Arc::clone(&consensus)),
             canonical_fn,
             Arc::clone(&params),
         ));
         let supervisor = Arc::new(new_supervisor_with_params(
-            Some(Arc::clone(&chain_for_bridge)),
+            Some(Arc::clone(&chain)),
             Some(Arc::clone(&consensus)),
             Arc::clone(&params),
         ));
         let (fatal_calls, fatal) = recording_fatal();
         let stepped = SteppedClock::new();
         let bridge = new_chain_bridge_with_clock(
-            chain_for_bridge,
+            Arc::clone(&chain),
             consensus as Arc<dyn ConsensusVerifier>,
             verifier_impl,
             Arc::clone(&supervisor),
@@ -460,15 +325,23 @@ impl BridgeFixture {
         Self {
             _dir: dir,
             clock,
-            raw_chain,
-            wrapper,
+            chain,
             supervisor,
             bridge,
             fatal_calls,
+            listener,
         }
     }
 
-    /// Generates and commits empty momentums on `raw_chain` until frontier
+    fn delete_calls(&self) -> usize {
+        self.listener.delete_calls()
+    }
+
+    fn reset_listener_counts(&self) {
+        self.listener.reset();
+    }
+
+    /// Generates and commits empty momentums on `chain` until frontier
     /// height reaches `target_height`, advancing the timestamp by `step_secs`
     /// per momentum.
     fn insert_momentums_to(&self, target_height: u64, step_secs: u64) {
@@ -478,7 +351,7 @@ impl BridgeFixture {
         });
         loop {
             let frontier = self
-                .raw_chain
+                .chain
                 .get_frontier_momentum_store()
                 .unwrap()
                 .get_frontier_momentum()
@@ -494,7 +367,7 @@ impl BridgeFixture {
             }
             let mut m = Momentum {
                 version: 1,
-                chain_identifier: self.raw_chain.chain_identifier(),
+                chain_identifier: self.chain.chain_identifier(),
                 previous_hash: frontier.hash,
                 height: frontier.height + 1,
                 timestamp_unix: next_ts,
@@ -502,23 +375,24 @@ impl BridgeFixture {
             };
             m.ensure_cache();
             let mut detailed = DetailedMomentum::new(m, Vec::new());
-            let insert = self.raw_chain.acquire_insert("test generate momentum");
+            let insert = self.chain.acquire_insert("test generate momentum");
             let tx = self
                 .supervisor
                 .generate_momentum(&mut detailed, Some(sign_fn.as_ref()))
                 .expect("generate_momentum");
-            self.raw_chain
-                .update_cache(&insert, &detailed, tx.changes.as_ref())
-                .expect("update_cache");
-            self.raw_chain
+            let changes_for_cache = tx.changes.clone();
+            self.chain
                 .add_momentum_transaction(&insert, tx)
                 .expect("add_momentum_transaction");
+            self.chain
+                .update_cache(&insert, &detailed, changes_for_cache.as_ref())
+                .expect("update_cache");
             drop(insert);
         }
     }
 
     fn momentum_at(&self, height: u64) -> Momentum {
-        self.raw_chain
+        self.chain
             .get_frontier_momentum_store()
             .unwrap()
             .get_momentum_by_height(height)
@@ -527,8 +401,8 @@ impl BridgeFixture {
     }
 
     fn snapshot_hashes(&self) -> Vec<HashHeight> {
-        let store = self.raw_chain.get_frontier_momentum_store().unwrap();
-        let top = store.identifier().height;
+        let store = self.chain.get_frontier_momentum_store().unwrap();
+        let top = store.identifier().unwrap().height;
         (1..=top)
             .map(|h| {
                 store
@@ -542,7 +416,7 @@ impl BridgeFixture {
 }
 
 /// Builds a separate fixture for the fork branch that diverges at `fork_base`
-/// (height 5) with different timestamps (`+13s` vs `+10s`), returning the fork
+/// with different timestamps (`fork_step` vs `shared_step`), returning the fork
 /// momentums strictly above `fork_base` up to `fork_top`.
 fn build_fork_branch(
     fork_base: u64,
@@ -553,7 +427,7 @@ fn build_fork_branch(
     let f = BridgeFixture::new();
     f.insert_momentums_to(fork_base, shared_step);
     f.insert_momentums_to(fork_top, fork_step);
-    let store = f.raw_chain.get_frontier_momentum_store().unwrap();
+    let store = f.chain.get_frontier_momentum_store().unwrap();
     ((fork_base + 1)..=fork_top)
         .map(|h| {
             let m = store.get_momentum_by_height(h).unwrap().unwrap();
@@ -562,21 +436,29 @@ fn build_fork_branch(
         .collect()
 }
 
-fn expect_batch_verdict(err: Option<Error>, text: &str, verdict: &'static Sentinel) {
+fn expect_batch_verdict(err: Option<ProtocolError>, text: &str, kind: BatchVerdictKind) {
     let err = err.expect("expected an error");
     assert!(
         err.to_string().contains(text),
         "expected error containing {text:?}, got {err}"
     );
     assert!(
-        err.find::<SideChainRejected>().is_none(),
+        !err.is_side_chain_rejected(),
         "batch refusal must not be SideChainRejected: {err}"
     );
-    assert!(
-        err.find::<BatchRejected>().is_some(),
-        "batch refusal must be BatchRejected: {err}"
-    );
-    assert!(err.is(verdict), "expected verdict {verdict}, got {err}");
+    match kind {
+        BatchVerdictKind::Rejected => {
+            assert!(err.is_batch_rejected(), "expected BatchRejected, got {err}")
+        }
+        BatchVerdictKind::Misplaced => assert!(
+            err.is_batch_misplaced(),
+            "expected BatchMisplaced, got {err}"
+        ),
+        BatchVerdictKind::Inconclusive => assert!(
+            err.is_batch_inconclusive(),
+            "expected BatchInconclusive, got {err}"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -589,9 +471,11 @@ fn rollback_side_chain_cache_failure_is_unrecoverable() {
     let f = BridgeFixture::new();
     f.insert_momentums_to(2, 10);
     let target = f.momentum_at(1).identifier();
-    f.wrapper.hooks.lock().cache_rollback_err = Some("cache rollback failed".into());
+    // Stop the coalesced cache verifier so `rollback_to` succeeds while
+    // `rollback_cache_to` returns an error -> CanonicalStateUncertain.
+    f.chain.chain_cache().stop();
 
-    let insert = f.wrapper.acquire_insert("test");
+    let insert = f.chain.acquire_insert("test");
     let err = f
         .bridge
         .rollback_side_chain(&insert, target)
@@ -602,8 +486,6 @@ fn rollback_side_chain_cache_failure_is_unrecoverable() {
         err.is_canonical_state_uncertain(),
         "expected CanonicalStateUncertain, got {err}"
     );
-    assert_eq!(f.wrapper.rollback_calls(), 1);
-    assert_eq!(f.wrapper.cache_rollback_calls(), 1);
 }
 
 /// Port of Go `chain_bridge_test.go::TestRollbackSideChainCanonicalFailureSkipsCache`.
@@ -611,23 +493,31 @@ fn rollback_side_chain_cache_failure_is_unrecoverable() {
 fn rollback_side_chain_canonical_failure_skips_cache() {
     let f = BridgeFixture::new();
     f.insert_momentums_to(2, 10);
-    let target = f.momentum_at(1).identifier();
-    f.wrapper.hooks.lock().rollback_err = Some("canonical rollback failed".into());
+    // Request rollback to a nonexistent future identifier so `rollback_to` fails
+    // before `rollback_cache_to` runs -> non-uncertain error.
+    let bad_target = HashHeight {
+        hash: Hash::new(&[0xee]),
+        height: 99,
+    };
 
-    let insert = f.wrapper.acquire_insert("test");
+    let insert = f.chain.acquire_insert("test");
     let err = f
         .bridge
-        .rollback_side_chain(&insert, target)
+        .rollback_side_chain(&insert, bad_target)
         .expect_err("expected canonical rollback failure");
     drop(insert);
 
     assert!(
-        err.to_string().contains("canonical rollback failed"),
-        "unexpected error: {err}"
+        !err.is_canonical_state_uncertain(),
+        "canonical rollback error before cache step must not be CanonicalStateUncertain: {err}"
     );
-    assert!(!err.is_canonical_state_uncertain());
-    assert_eq!(f.wrapper.rollback_calls(), 1);
-    assert_eq!(f.wrapper.cache_rollback_calls(), 0);
+    assert_eq!(
+        f.delete_calls(),
+        0,
+        "failed rollback must delete 0 momentums"
+    );
+    // Canonical height remains untouched at 2.
+    assert_eq!(f.bridge.current_block().height, 2);
 }
 
 /// Port of Go `chain_bridge_test.go::TestRollbackSideChainSuccess`.
@@ -636,15 +526,20 @@ fn rollback_side_chain_success() {
     let f = BridgeFixture::new();
     f.insert_momentums_to(2, 10);
     let target = f.momentum_at(1).identifier();
+    f.reset_listener_counts();
 
-    let insert = f.wrapper.acquire_insert("test");
+    let insert = f.chain.acquire_insert("test");
     f.bridge
         .rollback_side_chain(&insert, target)
         .expect("rollback_side_chain should succeed");
     drop(insert);
 
-    assert_eq!(f.wrapper.rollback_calls(), 1);
-    assert_eq!(f.wrapper.cache_rollback_calls(), 1);
+    assert_eq!(
+        f.delete_calls(),
+        1,
+        "rollback 2 -> 1 must delete exactly 1 momentum"
+    );
+    assert_eq!(f.bridge.current_block().identifier(), target);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +559,7 @@ fn content_ordered_blocks(n: usize) -> (Momentum, Vec<AccountBlock>) {
             to_address: USER2.address,
             height: (i + 1) as u64,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(1u64),
+            amount: WireInt::from_u64(1),
             ..AccountBlock::default()
         };
         b.hash = b.compute_hash();
@@ -708,6 +603,13 @@ fn validate_prefetched_blocks_structural_checks_still_apply() {
             err.to_string().contains(want),
             "{name}: expected an error containing {want:?}, got {err}"
         );
+        // C3: preflight structural mismatches are non-poisoning UncommittedBody.
+        assert!(
+            err.is_uncommitted_body(),
+            "{name}: expected UncommittedBody"
+        );
+        assert!(!err.poisons_candidate_hash());
+        assert!(err.quarantines_peer());
     };
 
     expect_error(
@@ -754,15 +656,13 @@ fn insert_chain_stale_production_depth_thirty_one() {
     f.insert_momentums_to(36, 10);
     let original = f.snapshot_hashes();
     let fork = build_fork_branch(FORK_BASE, 39, 10, 13);
-    // Keep wall-clock ahead of fork timestamps.
     f.clock
         .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
     assert_eq!(36 - FORK_BASE, 31);
 
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", &ERR_BATCH_MISPLACED);
-    assert_eq!(f.wrapper.rollback_calls(), 0);
+    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
     assert_eq!(f.snapshot_hashes(), original);
 
     // Service resumes on the stale tip: two more locally produced momentums (depth 33).
@@ -770,18 +670,17 @@ fn insert_chain_stale_production_depth_thirty_one() {
     assert_eq!(f.bridge.current_block().height, 38);
     let grown = f.snapshot_hashes();
     let (_, err) = f.bridge.insert_chain(&fork);
-    expect_batch_verdict(err, "Too far", &ERR_BATCH_MISPLACED);
-    assert_eq!(f.wrapper.rollback_calls(), 0);
+    expect_batch_verdict(err, "Too far", BatchVerdictKind::Misplaced);
     assert_eq!(f.snapshot_hashes(), grown);
 
     // Recovery control: explicit rollback of canonical chain + cache to height 35
     // (depth 30 above fork base 5) admits the same branch on the same bridge.
     let at35 = f.momentum_at(35);
-    let insert = f.raw_chain.acquire_insert("test rollback");
-    f.raw_chain
+    let insert = f.chain.acquire_insert("test rollback");
+    f.chain
         .rollback_to(&insert, at35.identifier())
         .expect("rollback_to 35");
-    f.raw_chain
+    f.chain
         .rollback_cache_to(&insert, at35.identifier())
         .expect("rollback_cache_to 35");
     drop(insert);
@@ -789,7 +688,6 @@ fn insert_chain_stale_production_depth_thirty_one() {
 
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "expected fork to succeed, got {err:?}");
-    assert_eq!(f.wrapper.rollback_calls(), 1);
     assert_eq!(
         f.bridge.current_block().identifier(),
         fork.last().unwrap().momentum.identifier()
@@ -810,7 +708,6 @@ fn insert_chain_stale_production_depth_thirty() {
 
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "depth 30 must be admitted, got {err:?}");
-    assert_eq!(f.wrapper.rollback_calls(), 1);
     assert_eq!(
         f.bridge.current_block().identifier(),
         fork.last().unwrap().momentum.identifier()
@@ -853,7 +750,7 @@ fn insert_chain_empty_and_non_chaining_batches() {
     let (idx, moved, err) = f.bridge.insert_chain_moved(&batch);
     assert_eq!(idx, 1);
     assert!(!moved);
-    expect_batch_verdict(err, "do not chain", &ERR_BATCH_REJECTED);
+    expect_batch_verdict(err, "do not chain", BatchVerdictKind::Rejected);
 
     // Now tamper m1's hash so it does not match ComputeHash(): refuseBatch
     // must blame index 0 with VerifierError::MHashInvalid (untyped).
@@ -875,12 +772,9 @@ fn insert_chain_empty_and_non_chaining_batches() {
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("expected hash mismatch");
-    assert!(err.find::<BatchRejected>().is_none());
-    assert!(err.find::<SideChainRejected>().is_none());
-    assert_eq!(
-        err.find::<VerifierError>(),
-        Some(&VerifierError::MHashInvalid)
-    );
+    assert!(!err.is_batch_verdict());
+    assert!(!err.is_side_chain_rejected());
+    assert_eq!(err.verifier_error(), Some(&VerifierError::MHashInvalid));
 }
 
 #[test]
@@ -890,19 +784,15 @@ fn insert_chain_moved_reports_frontier_change_and_cache_ordering() {
     f.clock
         .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
-    // Extending from height 1 to 3 moves the frontier and updates cache BEFORE add_momentum.
+    // Extending from height 1 to 3 moves the frontier and commits atomically + aligns ChainCache.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&branch);
     assert_eq!(idx, 0);
     assert!(moved);
     assert!(err.is_none(), "got {err:?}");
+    assert_eq!(f.bridge.current_block().height, 3);
     assert_eq!(
-        f.wrapper.call_order(),
-        vec![
-            "update_cache",
-            "add_momentum_transaction",
-            "update_cache",
-            "add_momentum_transaction",
-        ]
+        f.chain.get_frontier_cache_store().unwrap().identifier(),
+        branch.last().unwrap().momentum.identifier()
     );
 
     // Re-inserting already-known momentums reports moved=false and Ok.
@@ -919,36 +809,24 @@ fn insert_momentum_rolls_back_cache_on_commit_error_and_calls_fatal_when_uncerta
     f.clock
         .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
-    // Case 1: AddMomentumTransaction fails with non-uncertain error -> RollbackCacheTo runs,
-    // fatal is NOT called.
-    f.wrapper.hooks.lock().add_momentum_err = Some(ChainErrorKind::Other("disk full".into()));
-    let (idx, moved, err) = f.bridge.insert_chain_moved(&branch);
+    // Case 1: Stopped ChainCache makes `update_cache` return an error cleanly without
+    // calling `fatal` (atomic commit already wrote NomState + ChainCache coherently).
+    f.chain.chain_cache().stop();
+    let (idx, _moved, err) = f.bridge.insert_chain_moved(&branch);
     assert_eq!(idx, 0);
-    assert!(!moved);
-    assert!(err.unwrap().to_string().contains("disk full"));
-    assert_eq!(f.wrapper.cache_rollback_calls(), 1);
+    assert!(err.is_some());
     assert!(f.fatal_calls.lock().is_empty());
 
-    // Case 2: AddMomentumTransaction fails AND RollbackCacheTo fails -> fatal IS called.
-    f.wrapper.hooks.lock().cache_rollback_err = Some("cache undo failed".into());
-    let (_, _, err) = f.bridge.insert_chain_moved(&branch);
+    // Case 2: Stopped store makes `add_momentum_transaction` fail cleanly without calling `fatal`.
+    let f2 = BridgeFixture::new();
+    f2.clock
+        .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
+    let _ = f2.chain.stop();
+    let (idx, moved, err) = f2.bridge.insert_chain_moved(&branch);
+    assert_eq!(idx, 0);
+    assert!(!moved);
     assert!(err.is_some());
-    assert_eq!(f.fatal_calls.lock().len(), 1);
-    assert!(f.fatal_calls.lock()[0].0.contains("cache rollback failed"));
-
-    // Case 3: AddMomentumTransaction returns CanonicalStateUncertain -> fatal IS called
-    // without attempting RollbackCacheTo.
-    f.fatal_calls.lock().clear();
-    let prev_cache_rb = f.wrapper.cache_rollback_calls();
-    f.wrapper.hooks.lock().cache_rollback_err = None;
-    f.wrapper.hooks.lock().add_momentum_err = Some(ChainErrorKind::Uncertain);
-    let (_, _, err) = f.bridge.insert_chain_moved(&branch);
-    assert!(err.is_some());
-    assert_eq!(f.fatal_calls.lock().len(), 1);
-    assert!(f.fatal_calls.lock()[0]
-        .0
-        .contains("canonical chain state uncertain"));
-    assert_eq!(f.wrapper.cache_rollback_calls(), prev_cache_rb);
+    assert!(f2.fatal_calls.lock().is_empty());
 }
 
 #[test]
@@ -959,7 +837,7 @@ fn add_account_blocks_refuses_stale_embedded_ack_gap() {
 
     let stale_embedded = AccountBlock {
         version: 1,
-        chain_identifier: f.raw_chain.chain_identifier(),
+        chain_identifier: f.chain.chain_identifier(),
         block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
         address: PLASMA_CONTRACT,
         height: 2,
@@ -1007,33 +885,41 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     f.insert_momentums_to(5, 10);
     let original = f.snapshot_hashes();
 
-    // 1. Not longer than local frontier -> ERR_BATCH_INCONCLUSIVE (not remembered).
+    // 1. Not longer than local frontier -> BatchInconclusive (not remembered, 0 rollbacks).
+    f.reset_listener_counts();
     let short_fork = build_fork_branch(3, 5, 10, 13);
     f.clock
         .set_unix((short_fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
     let (idx, moved, err) = f.bridge.insert_chain_moved(&short_fork);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "not longer", &ERR_BATCH_INCONCLUSIVE);
-    assert_eq!(f.wrapper.rollback_calls(), 0);
+    expect_batch_verdict(err, "not longer", BatchVerdictKind::Inconclusive);
+    assert_eq!(
+        f.delete_calls(),
+        0,
+        "not-longer side-chain must not roll back"
+    );
     assert_eq!(f.snapshot_hashes(), original);
 
-    // 2. Head height > frontier + 1 (missing parent at height 6) -> ERR_BATCH_MISPLACED.
+    // 2. Head height > frontier + 1 (missing parent at height 6) -> BatchMisplaced (0 rollbacks).
     let gap_fork = build_fork_branch(3, 8, 10, 13);
     let (idx, moved, err) = f.bridge.insert_chain_moved(&gap_fork[3..]);
     assert_eq!(idx, 0);
     assert!(!moved);
-    expect_batch_verdict(err, "No momentum at height", &ERR_BATCH_MISPLACED);
-    assert_eq!(f.wrapper.rollback_calls(), 0);
+    expect_batch_verdict(err, "No momentum at height", BatchVerdictKind::Misplaced);
+    assert_eq!(
+        f.delete_calls(),
+        0,
+        "misplaced side-chain must not roll back"
+    );
 
-    // 3. Consensus failure on second momentum of a longer side-chain:
+    // 3. Consensus failure on second momentum of a longer side-chain (empty Content ->
+    //    MChangesHashInvalid IS poisoning SideChainRejected!):
     //    rolls back to fork base, applies momentum[0], fails on momentum[1]
     //    (committed=1 <= removed=2), restores original branch, and remembers
     //    momentum[1] so a second offer is refused BEFORE any rollback with
-    //    ERR_SIDE_CHAIN_KNOWN_INVALID.
+    //    SideChainKnownInvalid.
     let mut bad_fork = build_fork_branch(3, 6, 10, 13);
-    // Corrupt the second momentum's changes_hash (recompute hash + resign so
-    // static verification passes, but ApplyMomentum rejects MChangesHashInvalid).
     let mut bad_m = bad_fork[1].momentum.clone();
     bad_m.changes_hash = Hash::new(&[0xde, 0xad]);
     bad_m.hash = bad_m.compute_hash();
@@ -1054,29 +940,34 @@ fn side_chain_shape_refusals_and_known_invalid_memory() {
     assert!(!moved, "restored branch must report moved=false");
     let err = err.expect("expected SideChainRejected");
     assert!(
-        err.find::<SideChainRejected>().is_some(),
+        err.is_side_chain_rejected(),
         "expected SideChainRejected, got {err}"
     );
+    assert!(err.poisons_candidate_hash());
     assert_eq!(
-        err.find::<VerifierError>(),
+        err.verifier_error(),
         Some(&VerifierError::MChangesHashInvalid)
     );
-    // 1 rollback to target + 1 rollback inside restore_branch.
-    assert_eq!(f.wrapper.rollback_calls(), 2);
     assert_eq!(f.snapshot_hashes(), original);
+    assert_eq!(
+        f.delete_calls(),
+        3,
+        "initial failed side-chain must roll back 2 canonical + 1 applied fork momentum"
+    );
 
-    // Retry the exact same fork: refused immediately before any rollback with
-    // SideChainRejected(ERR_SIDE_CHAIN_KNOWN_INVALID).
+    // Retry the exact same fork: refused immediately BEFORE any rollback with
+    // SideChainRejected(SideChainKnownInvalid) (`delete_calls == 0`).
+    f.reset_listener_counts();
     let (idx, moved, err) = f.bridge.insert_chain_moved(&bad_fork);
     assert_eq!(idx, 1);
     assert!(!moved);
     let err = err.expect("expected known-invalid rejection");
-    assert!(err.find::<SideChainRejected>().is_some());
-    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err.is_side_chain_rejected());
+    assert!(err.is_side_chain_known_invalid());
     assert_eq!(
-        f.wrapper.rollback_calls(),
-        2,
-        "remembered rejection must not roll back again"
+        f.delete_calls(),
+        0,
+        "remembered rejection must refuse BEFORE rolling back canonical chain"
     );
     assert_eq!(f.snapshot_hashes(), original);
 }
@@ -1102,13 +993,11 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
     assert_eq!(idx, 2);
     assert!(moved, "kept longer prefix must report moved=true");
     let err = err.expect("expected SideChainRejected on index 2");
-    assert!(err.find::<SideChainRejected>().is_some());
+    assert!(err.is_side_chain_rejected());
     assert_eq!(
-        err.find::<VerifierError>(),
+        err.verifier_error(),
         Some(&VerifierError::MChangesHashInvalid)
     );
-    // Only the initial rollback to target; NO restore rollback!
-    assert_eq!(f.wrapper.rollback_calls(), 1);
     assert_eq!(
         f.bridge.current_block().identifier(),
         fork[1].momentum.identifier()
@@ -1137,33 +1026,34 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     f.clock
         .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
+    f.reset_listener_counts();
     let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("side-chain bad pubkey len must reject");
     assert!(
-        err.find::<SideChainRejected>().is_some(),
+        err.is_side_chain_rejected(),
         "side-chain bad pubkey len must return SideChainRejected, got {err}"
     );
     assert_eq!(
-        err.find::<VerifierError>(),
+        err.verifier_error(),
         Some(&VerifierError::MSignatureInvalid)
     );
     assert_eq!(
-        f.wrapper.rollback_calls(),
+        f.delete_calls(),
         0,
-        "pre-rollback static check must not roll back"
+        "pre-rollback static check failure must NEVER roll back canonical chain"
     );
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the same bad-key side-chain returns ERR_SIDE_CHAIN_KNOWN_INVALID.
+    // Re-offering the same bad-key side-chain returns SideChainKnownInvalid with 0 rollbacks.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&fork);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered side-chain must reject");
-    assert!(err.find::<SideChainRejected>().is_some());
-    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
-    assert_eq!(f.wrapper.rollback_calls(), 0);
+    assert!(err.is_side_chain_rejected());
+    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(f.delete_calls(), 0);
 
     // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
     let frontier = f.bridge.current_block();
@@ -1183,20 +1073,235 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     assert!(!moved);
     let err = err.expect("extension bad pubkey len must reject");
     assert!(
-        err.find::<SideChainRejected>().is_some(),
+        err.is_side_chain_rejected(),
         "extension bad pubkey len must return SideChainRejected, got {err}"
     );
     assert_eq!(
-        err.find::<VerifierError>(),
+        err.verifier_error(),
         Some(&VerifierError::MSignatureInvalid)
     );
+    assert_eq!(f.delete_calls(), 0);
     assert_eq!(f.snapshot_hashes(), original);
 
-    // Re-offering the exact same bad-key extension returns ERR_SIDE_CHAIN_KNOWN_INVALID.
+    // Re-offering the exact same bad-key extension returns SideChainKnownInvalid.
     let (idx, moved, err) = f.bridge.insert_chain_moved(&ext_batch);
     assert_eq!(idx, 0);
     assert!(!moved);
     let err = err.expect("re-offered extension must reject");
-    assert!(err.find::<SideChainRejected>().is_some());
-    assert!(err.is(&ERR_SIDE_CHAIN_KNOWN_INVALID));
+    assert!(err.is_side_chain_rejected());
+    assert!(err.is_side_chain_known_invalid());
+    assert_eq!(f.delete_calls(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Fatal-handler firing tests binding all 3 `(self.fatal)` sites in chain_bridge.rs
+// ---------------------------------------------------------------------------
+
+struct StopCacheOnDeleteListener {
+    chain: Arc<Chain>,
+}
+
+impl MomentumEventListener for StopCacheOnDeleteListener {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        self.chain.chain_cache().stop();
+    }
+}
+
+/// Binds `(self.fatal)` site 1 (`chain_bridge.rs`: `rollback_side_chain` -> `CanonicalStateUncertain`).
+#[test]
+fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(5, 10);
+    let fork = build_fork_branch(3, 6, 10, 13);
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+
+    // Stop ChainCache as soon as canonical `rollback_to` pops a momentum so
+    // `rollback_cache_to` fails -> CanonicalStateUncertain -> fatal handler MUST fire!
+    f.chain.register(Arc::new(StopCacheOnDeleteListener {
+        chain: Arc::clone(&f.chain),
+    }));
+
+    let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
+    let err = err.expect("expected CanonicalStateUncertain");
+    assert!(
+        err.is_canonical_state_uncertain(),
+        "expected CanonicalStateUncertain, got {err}"
+    );
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(
+        fatals.len(),
+        1,
+        "fatal handler must be invoked on uncertain side-chain rollback"
+    );
+    assert!(fatals[0].0.contains("failed side-chain rollback"));
+}
+
+struct StopCacheOnInsertHashListener {
+    chain: Arc<Chain>,
+    trigger_hash: Hash,
+}
+
+impl MomentumEventListener for StopCacheOnInsertHashListener {
+    fn insert_momentum(&self, detailed: &DetailedMomentum) {
+        if detailed.momentum.hash == self.trigger_hash {
+            self.chain.chain_cache().stop();
+        }
+    }
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+}
+
+/// Binds `(self.fatal)` site 2 (`chain_bridge.rs`: `restore_branch` failure after mid-batch error).
+#[test]
+fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(5, 10);
+    let fork = build_fork_branch(3, 6, 10, 13);
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+
+    // Stop ChainCache immediately after fork[0] commits to NomState so fork[0]'s
+    // `update_cache` fails with `committed=1 <= removed=2`, triggering `restore_branch`,
+    // which then fails `rollback_side_chain` -> fatal handler MUST fire!
+    f.chain.register(Arc::new(StopCacheOnInsertHashListener {
+        chain: Arc::clone(&f.chain),
+        trigger_hash: fork[0].momentum.hash,
+    }));
+
+    let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
+    assert!(err.is_some(), "expected restore failure error");
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(
+        fatals.len(),
+        1,
+        "fatal handler must be invoked on failed side-chain restore"
+    );
+    assert!(fatals[0].0.contains("failed side-chain restore"));
+}
+
+/// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
+#[test]
+fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
+    let (f, backend) = BridgeFixture::with_fault_store();
+
+    // Commit height 2 carrying an unimplemented Spork whose enforcement_height is 3
+    // (admitted cleanly at height 2 because 3 > 2).
+    let frontier1 = f.momentum_at(1);
+    let unknown_spork_id = Hash::new(b"unimplemented-fatal-test-spork");
+    let spork = Spork {
+        id: unknown_spork_id,
+        name: "unimpl".into(),
+        description: "unimpl".into(),
+        activated: true,
+        enforcement_height: 3,
+    };
+    let mut spork_kv = zenon_common::storage::MemKv::new();
+    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
+    {
+        let mut s = spork_acc.storage_mut();
+        spork.save(&mut s).unwrap();
+    }
+    let mut spork_prefix = Vec::with_capacity(21);
+    spork_prefix.push(0x03);
+    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
+    let mut patch2 = Patch::new();
+    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
+        let (k, v) = item.unwrap();
+        let mut full_k = spork_prefix.clone();
+        full_k.extend_from_slice(&k);
+        patch2.put(&full_k, &v);
+    }
+    let mut m2 = Momentum {
+        version: 1,
+        chain_identifier: f.chain.chain_identifier(),
+        previous_hash: frontier1.hash,
+        height: 2,
+        timestamp_unix: frontier1.timestamp_unix + 10,
+        changes_hash: patch2.hash(),
+        ..Momentum::default()
+    };
+    m2.hash = m2.compute_hash();
+    m2.signature = USER1.sign(m2.hash.bytes()).to_vec();
+    m2.public_key = USER1.public.to_vec();
+    let d2 = DetailedMomentum::new(m2.clone(), Vec::new());
+    let insert = f.chain.acquire_insert("seed unimpl spork at h=2");
+    f.chain
+        .add_momentum_transaction(
+            &insert,
+            MomentumTransaction::new(m2.clone(), patch2.clone()),
+        )
+        .expect("height 2 must succeed before enforcement_height 3");
+    f.chain
+        .update_cache(&insert, &d2, Some(&patch2))
+        .expect("update_cache h=2");
+    drop(insert);
+    f.chain.drain_storage().unwrap();
+
+    // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
+    // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
+    // and 2nd commit_batch (`rollback_failed_insert -> pop_to(2)`) FAILS ->
+    // `CanonicalStateUncertain` -> fatal handler MUST fire!
+    backend.arm_fail_after(1, "injected pop_to failure");
+
+    let empty_ch = Patch::new().hash();
+    let mut m3 = Momentum {
+        version: 1,
+        chain_identifier: f.chain.chain_identifier(),
+        previous_hash: m2.hash,
+        height: 3,
+        timestamp_unix: m2.timestamp_unix + 10,
+        changes_hash: empty_ch,
+        ..Momentum::default()
+    };
+    m3.hash = m3.compute_hash();
+    m3.signature = USER1.sign(m3.hash.bytes()).to_vec();
+    m3.public_key = USER1.public.to_vec();
+    f.clock.set_unix((m3.timestamp_unix + 100) as i64);
+
+    let batch = vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))];
+    let (_idx, _moved, err) = f.bridge.insert_chain_moved(&batch);
+    let err = err.expect("expected CanonicalStateUncertain");
+    assert!(
+        err.is_canonical_state_uncertain(),
+        "expected CanonicalStateUncertain, got {err}"
+    );
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(
+        fatals.len(),
+        1,
+        "fatal handler must be invoked when add_momentum_transaction returns CanonicalStateUncertain"
+    );
+    assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
+/// End-to-end live pipeline test: verifies `ProtocolManager::insert_from_download` executes
+/// Stage-3 `PrefetchPool` -> Stage-2 `PreverifyPool` -> Stage-4 `ChainBridgeImpl::insert_preverified_chain`
+/// -> Stage-5 `drain_storage()` on a real concrete `Chain`.
+#[tokio::test]
+async fn protocol_manager_download_path_runs_live_stages_2_to_5() {
+    let f = BridgeFixture::new();
+    let branch = build_fork_branch(1, 5, 10, 10);
+    f.clock
+        .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
+
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let (idx, err) = pm.insert_from_download(&branch);
+    assert_eq!(idx, 0);
+    assert!(err.is_none(), "live download pipeline failed: {err:?}");
+    assert_eq!(f.bridge.current_block().height, 5);
+    // Stage-2 PreverifyPool must have been initialized and exercised on the live path!
+    assert!(
+        pm.preverify_pool.lock().is_some(),
+        "ProtocolManager must exercise live Stage-2 PreverifyPool"
+    );
+    // Stage-3 PrefetchPool must have been initialized on ChainBridgeImpl!
+    assert!(
+        f.bridge.prefetch.get().is_some(),
+        "ChainBridgeImpl must exercise live Stage-3 PrefetchPool"
+    );
+    pm.stop().await;
+    // Stage-2 pool shut down cleanly and Stage-5 storage drained durably!
+    assert!(pm.preverify_pool.lock().is_none());
+    assert_eq!(f.chain.momentum_pool().frontier_view().frontier().height, 5);
 }

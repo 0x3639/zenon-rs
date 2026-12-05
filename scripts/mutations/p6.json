@@ -1,0 +1,317 @@
+[
+  {
+    "name": "p2p_a_chacha20poly1305_tag_verify",
+    "file": "crates/zenon-p2p/src/modern/chacha20poly1305.rs",
+    "find": "    if !ct_eq_16(&computed_tag, &expected_tag) {",
+    "replace": "    if false && !ct_eq_16(&computed_tag, &expected_tag) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::chacha20poly1305::tests::wycheproof_chacha20_poly1305_vectors_and_tamper_checks"
+  },
+  {
+    "name": "p2p_a_noise_reject_all_zero_x25519_dh",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "        if nonzero == 0 {\n            return Err(NoiseError::InvalidDhOutput);\n        }",
+    "replace": "        if false && nonzero == 0 {\n            return Err(NoiseError::InvalidDhOutput);\n        }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::noise::tests::reject_all_zero_x25519_shared_secret"
+  },
+  {
+    "name": "p2p_a_noise_static_key_sig_prefix",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "const STATIC_KEY_SIG_PREFIX: &[u8] = b\"noise-libp2p-static-key:\";",
+    "replace": "const STATIC_KEY_SIG_PREFIX: &[u8] = b\"noise-libp2p-bad-prefix:\";",
+    "package": "zenon-p2p",
+    "test_target": "oracle_parity",
+    "test": "p2p_a_noise_handshake_payload_matches_go_libp2p"
+  },
+  {
+    "name": "p2p_a_yamux_stream_id_parity",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        let id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);",
+    "replace": "        let id = self.shared.next_stream_id.fetch_add(1, Ordering::Relaxed);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"
+  },
+  {
+    "name": "p2p_a_kad_find_node_msg_type",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "pub const KAD_MSG_FIND_NODE: u64 = 4;",
+    "replace": "pub const KAD_MSG_FIND_NODE: u64 = 5;",
+    "package": "zenon-p2p",
+    "test_target": "oracle_parity",
+    "test": "p2p_a_kademlia_messages_match_go_libp2p_kad_dht"
+  },
+  {
+    "name": "p2p_a_kad_closer_peers_field_tag",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "            encode_bytes_field(8, &sub, &mut out);",
+    "replace": "            encode_bytes_field(9, &sub, &mut out);",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::identify_and_kad_protobuf_roundtrip"
+  },
+  {
+    "name": "protocol_stage2_vk_cache_negative_entry",
+    "file": "crates/zenon-protocol/src/pipeline/preverify_stage.rs",
+    "find": "        let Some(vk) = cached_vk else {\n            return false;\n        };",
+    "replace": "        let Some(vk) = cached_vk else {\n            return true;\n        };",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage2_verifying_key_cache_positive_negative_and_pr350_length_guard"
+  },
+  {
+    "name": "protocol_stage2_preverify_hash_check",
+    "file": "crates/zenon-protocol/src/pipeline/preverify_stage.rs",
+    "find": "        flags = flags.with_hash(block.compute_hash() == block.hash);",
+    "replace": "        flags = flags.with_hash(true);",
+    "package": "zenon-protocol",
+    "test_target": "bend_sync_reorg",
+    "test": "bend_sync_reorg_s1_parallel_preverify_matches_serial"
+  },
+  {
+    "name": "protocol_stage4b_c3_account_block_non_poisoning",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "        ChangesHashKind::AccountBlock { .. } => ProtocolError::uncommitted_body(",
+    "replace": "        ChangesHashKind::AccountBlock { .. } => ProtocolError::side_chain_rejected(",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_stage4b_c3_nonempty_mom_non_poisoning_alt_sig",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "        ChangesHashKind::Momentum { has_content: true } => ProtocolError::uncommitted_body(",
+    "replace": "        ChangesHashKind::Momentum { has_content: true } => ProtocolError::side_chain_rejected(",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_stage4b_c3_empty_mom_poisons",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "        ChangesHashKind::Momentum { has_content: false } => ProtocolError::side_chain_rejected(",
+    "replace": "        ChangesHashKind::Momentum { has_content: false } => ProtocolError::uncommitted_body(",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_stage4b_strict_lt_j_ordering",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "        for (i, (_, _, outcome)) in items.iter().enumerate() {",
+    "replace": "        for (i, (_, _, outcome)) in items.iter().enumerate().rev() {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_stage4b_wait_before_post_changes_hash_err",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "                    if let Some(mismatch) = first_hash_mismatch.get(&i) {\n                        first_failure = Some((i, classify_stage4b_mismatch(mismatch)));\n                    } else {\n                        first_failure = Some((i, err.clone()));\n                    }",
+    "replace": "                    first_failure = Some((i, err.clone()));",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_stage4b_ge_i_rewind_and_index_unwind",
+    "file": "crates/zenon-protocol/src/pipeline/commit_stage.rs",
+    "find": "        if staged_count > committed_prefix {",
+    "replace": "        if false && staged_count > committed_prefix {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::stage4b_strict_ordering_rewind_and_c3_split_disposition"
+  },
+  {
+    "name": "protocol_error_uncommitted_body_never_poisons",
+    "file": "crates/zenon-protocol/src/error.rs",
+    "find": "        if self.is_uncommitted_body()\n            || self.is_vm_run_panic()",
+    "replace": "        if self.is_uncommitted_body() {\n            return true;\n        }\n        if self.is_vm_run_panic()",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "error::tests::error_predicates_and_anti_poisoning_contract"
+  },
+  {
+    "name": "protocol_error_vm_run_panic_never_poisons",
+    "file": "crates/zenon-protocol/src/error.rs",
+    "find": "            || self.is_vm_run_panic()",
+    "replace": "            || false",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "error::tests::error_predicates_and_anti_poisoning_contract"
+  },
+  {
+    "name": "protocol_error_vm_run_panic_never_quarantines",
+    "file": "crates/zenon-protocol/src/error.rs",
+    "find": "        if self.is_vm_run_panic() {\n            return false;\n        }",
+    "replace": "        if false && self.is_vm_run_panic() {\n            return false;\n        }",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "error::tests::error_predicates_and_anti_poisoning_contract"
+  },
+  {
+    "name": "protocol_request_budget_8x_miss_cost",
+    "file": "crates/zenon-protocol/src/request_budget.rs",
+    "find": "pub const REQUEST_MISS_COST: f64 = 8.0;",
+    "replace": "pub const REQUEST_MISS_COST: f64 = 1.0;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "pipeline::tests::request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults"
+  },
+  {
+    "name": "supervisor_in_momentum_strict_pow_false",
+    "file": "crates/zenon-vm/src/supervisor.rs",
+    "find": "            move |b| v.account_block_with_preverified(b, false, preverified),",
+    "replace": "            move |b| v.account_block_with_preverified(b, true, preverified),",
+    "package": "zenon-vm",
+    "test_target": "oracle_parity",
+    "test": "scenario_11_pow_spork_gate_pr346"
+  },
+  {
+    "name": "p2p_a_noise_identity_sig_verify",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "    if !pub_key.verify(&sig_msg, &sig) {\n        return Err(NoiseError::InvalidIdentitySignature);\n    }",
+    "replace": "    if false && !pub_key.verify(&sig_msg, &sig) {\n        return Err(NoiseError::InvalidIdentitySignature);\n    }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::noise::tests::noise_rejects_tampered_identity_signature_and_canonicalizes_peer_id"
+  },
+  {
+    "name": "p2p_a_noise_dial_expected_peer_id",
+    "file": "crates/zenon-p2p/src/modern/noise.rs",
+    "find": "        if expected != &remote_peer_id {\n            return Err(NoiseError::PeerIdMismatch {",
+    "replace": "        if false && expected != &remote_peer_id {\n            return Err(NoiseError::PeerIdMismatch {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::noise::tests::noise_dial_rejects_mismatched_expected_peer_id"
+  },
+  {
+    "name": "p2p_a_yamux_receive_window_enforce",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                        if length > inner.recv_window_remaining {",
+    "replace": "                        if false && length > inner.recv_window_remaining {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds"
+  },
+  {
+    "name": "p2p_a_yamux_inbound_stream_cap",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                        } else if streams.len() >= MAX_ACTIVE_STREAMS {",
+    "replace": "                        } else if false && streams.len() >= MAX_ACTIVE_STREAMS {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds"
+  },
+  {
+    "name": "p2p_a_eth_stream_10mib_cap",
+    "file": "crates/zenon-p2p/src/modern/protocols.rs",
+    "find": "        if size > MAX_ETH_MESSAGE_SIZE {\n            return Err(ProtocolError::MessageTooLarge(size as usize));\n        }",
+    "replace": "        if false && size > MAX_ETH_MESSAGE_SIZE {\n            return Err(ProtocolError::MessageTooLarge(size as usize));\n        }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::protocols::tests::eth_stream_rejects_over_10mib_and_progressive_eof"
+  },
+  {
+    "name": "protocol_chain_bridge_fatal_on_rollback_uncertain",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain rollback, can't continue\",\n                        &proto_err,\n                    );",
+    "replace": "                    let _ = &proto_err;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_rollback_cache_fails"
+  },
+  {
+    "name": "protocol_chain_bridge_fatal_on_restore_failed",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                    (self.fatal)(\n                        \"chain state uncertain after failed side-chain restore, can't continue\",\n                        &restore_err,\n                    );",
+    "replace": "                    let _ = &restore_err;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_side_chain_restore_fails"
+  },
+  {
+    "name": "protocol_chain_bridge_fatal_on_add_uncertain",
+    "file": "crates/zenon-protocol/src/chain_bridge.rs",
+    "find": "                (self.fatal)(\n                    \"canonical chain state uncertain after failed momentum insertion, can't continue\",\n                    &proto_err,\n                );",
+    "replace": "                let _ = &proto_err;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain"
+  },
+  {
+    "name": "protocol_request_budget_reserve_deducts_deficit",
+    "file": "crates/zenon-protocol/src/request_budget.rs",
+    "find": "        let deficit = n - self.tokens;\n        self.tokens -= n;",
+    "replace": "        let deficit = n - self.tokens;",
+    "package": "zenon-protocol",
+    "test_target": "bend_sync_reorg",
+    "test": "bend_sync_reorg_s5_request_budget_8x_miss_penalty"
+  },
+  {
+    "name": "p2p_a_yamux_bounded_queue_lossless_backpressure",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                    Err(mpsc::error::TrySendError::Full(_)) => {\n                        let mut inner = this.inner.lock();\n                        inner.send_window = inner.send_window.saturating_add(send_len as u32);\n                        Poll::Pending\n                    }",
+    "replace": "                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Ready(Ok(send_len)),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  },
+  {
+    "name": "protocol_broadcaster_fatal_on_add_uncertain",
+    "file": "crates/zenon-protocol/src/broadcaster.rs",
+    "find": "                    (self.fatal)(\n                        \"canonical chain state uncertain after failed momentum insertion, can't continue\",\n                        &ProtocolError::from(err),\n                    );",
+    "replace": "                    let _ = &err;",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain"
+  },
+  {
+    "name": "protocol_sync_session_end_drains_storage",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
+    "replace": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || { let _ = cm; Ok::<(), ProtocolError>(()) }).await {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::sync_session_end_calls_drain_storage"
+  },
+  {
+    "name": "protocol_sync_idle_tick_drains_storage",
+    "file": "crates/zenon-protocol/src/sync.rs",
+    "find": "                        if !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
+    "replace": "                        if false && !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
+    "package": "zenon-protocol",
+    "lib": true,
+    "test": "tests::handler_lifecycle_test::syncer_idle_tick_calls_drain_storage"
+  },
+  {
+    "name": "p2p_a_yamux_open_stream_syn_waits_for_capacity",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "        let permit = self\n            .shared\n            .data_tx\n            .reserve()\n            .await\n            .map_err(|_| YamuxError::Closed)?;",
+    "replace": "        let permit = self\n            .shared\n            .data_tx\n            .try_reserve()\n            .map_err(|_| YamuxError::Closed)?;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  },
+  {
+    "name": "p2p_a_yamux_drop_fin_spawns_when_full",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "            } else if let Err(mpsc::error::TrySendError::Full(_)) = self.shared.try_send_data(frame)\n            {\n                self.shared.defer_fin(self.stream_id);\n            }",
+    "replace": "            } else if let Err(mpsc::error::TrySendError::Full(_)) = self.shared.try_send_data(frame)\n            {\n            }",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  },
+  {
+    "name": "p2p_a_yamux_shutdown_fin_parks_when_full",
+    "file": "crates/zenon-p2p/src/modern/yamux.rs",
+    "find": "                        Err(mpsc::error::TrySendError::Full(_)) => return Poll::Pending,",
+    "replace": "                        Err(mpsc::error::TrySendError::Full(_)) => return Poll::Ready(Ok(())),",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"
+  }
+]

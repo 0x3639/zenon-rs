@@ -1,12 +1,15 @@
 //! Producer-slot event types and listener registry (`consensus/events.go` & `consensus/interfaces.go`).
 //!
-//! Follows `OWNERSHIP.tsv`: clones listener `Arc` slice under `parking_lot::RwLock::read()` and
-//! invokes callbacks AFTER releasing the lock so re-entrant register/unregister cannot deadlock.
+//! Concurrency contract (`OWNERSHIP.tsv` & `docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1):
+//! - Stores registered listeners in a copy-on-write `Arc<[Arc<dyn EventListener>]>` slice guarded
+//!   by a strict `L6` leaf [`Mutex`].
+//! - Broadcasts clone the `Arc` pointer in `O(1)`, **DROP the `L6` lock**, and only then invoke
+//!   listener callbacks in registration order (Unlock-Before-Callback Law).
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use parking_lot::RwLock;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Address;
 
 /// One momentum-production slot of an election tick (`consensus.ProducerEvent`):
@@ -25,32 +28,56 @@ pub trait EventListener: Send + Sync {
     fn new_producer_event(&self, event: ProducerEvent);
 }
 
+/// Alias for [`EventListener`] matching v2 naming conventions.
+pub use EventListener as ConsensusEventListener;
+
 /// Registers and unregisters producer-event listeners (`consensus.EventManager`).
 pub trait EventManager: Send + Sync {
     fn register(&self, callback: Arc<dyn EventListener>);
     fn unregister(&self, callback: &Arc<dyn EventListener>);
 }
 
-/// Thread-safe producer event dispatcher (`consensus.eventManager`).
-#[derive(Default)]
+/// Copy-on-write thread-safe producer event dispatcher (`consensus.eventManager`).
 pub struct ConsensusEventManager {
-    listeners: RwLock<Vec<Arc<dyn EventListener>>>,
+    listeners: Mutex<Arc<[Arc<dyn EventListener>]>>,
+}
+
+impl Default for ConsensusEventManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConsensusEventManager {
     /// Creates an empty event manager (`consensus.newEventManager`).
+    #[must_use]
     pub fn new() -> Self {
         Self {
-            listeners: RwLock::new(Vec::new()),
+            listeners: Mutex::with_rank(Arc::from([]), lock_rank::L6),
         }
+    }
+
+    /// Returns the number of currently registered listeners.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.listeners.lock().len()
+    }
+
+    /// Returns `true` if no listeners are registered.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.listeners.lock().is_empty()
     }
 
     /// Broadcasts `event` to all registered listeners in registration order.
     ///
-    /// Clones the listener slice under read lock and drops the lock before invoking callbacks.
+    /// Clones the copy-on-write `Arc` slice in `O(1)` and drops the `L6` lock BEFORE invoking any
+    /// listener callback so re-entrant register/unregister cannot deadlock or invert lock ranks.
     pub fn broadcast_new_producer_event(&self, event: ProducerEvent) {
-        let listeners: Vec<Arc<dyn EventListener>> = self.listeners.read().clone();
-        for listener in listeners {
+        let snapshot = Arc::clone(&*self.listeners.lock());
+        for listener in snapshot.iter() {
             listener.new_producer_event(event.clone());
         }
     }
@@ -58,23 +85,33 @@ impl ConsensusEventManager {
 
 impl EventManager for ConsensusEventManager {
     fn register(&self, callback: Arc<dyn EventListener>) {
-        self.listeners.write().push(callback);
+        let mut guard = self.listeners.lock();
+        let mut next = Vec::with_capacity(guard.len() + 1);
+        next.extend(guard.iter().cloned());
+        next.push(callback);
+        *guard = Arc::from(next);
     }
 
     fn unregister(&self, callback: &Arc<dyn EventListener>) {
-        let mut listeners = self.listeners.write();
-        if let Some(pos) = listeners
-            .iter()
-            .position(|current| Arc::ptr_eq(current, callback))
-        {
-            listeners.remove(pos);
+        let target = arc_data_ptr(callback);
+        let mut guard = self.listeners.lock();
+        if let Some(pos) = guard.iter().position(|cur| arc_data_ptr(cur) == target) {
+            let mut next = Vec::with_capacity(guard.len() - 1);
+            next.extend(guard[..pos].iter().cloned());
+            next.extend(guard[pos + 1..].iter().cloned());
+            *guard = Arc::from(next);
         }
     }
 }
 
+#[inline]
+fn arc_data_ptr(arc: &Arc<dyn EventListener>) -> *const () {
+    Arc::as_ptr(arc) as *const ()
+}
+
 #[cfg(test)]
 mod tests {
-    use parking_lot::Mutex;
+    use zenon_common::sync::Mutex;
     use zenon_common::time::unix_secs_to_system_time;
 
     use super::*;
@@ -100,6 +137,8 @@ mod tests {
     #[test]
     fn register_broadcast_and_unregister() {
         let mgr = ConsensusEventManager::new();
+        assert!(mgr.is_empty());
+
         let l1 = RecordingListener::new();
         let l2 = RecordingListener::new();
         let l1_dyn: Arc<dyn EventListener> = l1.clone();
@@ -107,6 +146,7 @@ mod tests {
 
         mgr.register(l1_dyn.clone());
         mgr.register(l2_dyn.clone());
+        assert_eq!(mgr.len(), 2);
 
         let ev = ProducerEvent {
             start_time: unix_secs_to_system_time(100),
@@ -119,6 +159,7 @@ mod tests {
         assert_eq!(l2.events.lock().len(), 1);
 
         mgr.unregister(&l1_dyn);
+        assert_eq!(mgr.len(), 1);
         mgr.broadcast_new_producer_event(ev);
         assert_eq!(l1.events.lock().len(), 1);
         assert_eq!(l2.events.lock().len(), 2);
@@ -134,6 +175,10 @@ mod tests {
 
         impl EventListener for SelfUnregister {
             fn new_producer_event(&self, _event: ProducerEvent) {
+                // Re-entering `mgr.len()` and `mgr.unregister()` acquires `L6` — would deadlock
+                // or panic on `L6 -> L6` rank inversion if `broadcast_new_producer_event` had not
+                // dropped its `L6` guard before invoking callbacks!
+                let _ = self.mgr.len();
                 *self.calls.lock() += 1;
                 if let Some(me) = self.self_ref.lock().take() {
                     self.mgr.unregister(&me);
@@ -160,5 +205,6 @@ mod tests {
         mgr.broadcast_new_producer_event(ev.clone());
         mgr.broadcast_new_producer_event(ev);
         assert_eq!(*listener.calls.lock(), 1);
+        assert!(mgr.is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Port of Go `pillar/content_selector_proto_budget_test.go`.
 
-use num_bigint::BigInt;
 use zenon_abi::definition::PlasmaVariables;
+use zenon_common::math::WireInt;
 use zenon_common::types::{Address, Hash, HashHeight, ZNN_TOKEN_STANDARD};
 use zenon_nom::{AccountBlock, Momentum, Nonce, BLOCK_TYPE_USER_SEND};
 use zenon_pow::DynamicPlasma;
@@ -35,7 +35,7 @@ fn realistic_empty_data_send(addr: Address, height: u64) -> AccountBlock {
         momentum_acknowledged: HashHeight { hash: h, height: 1 },
         address: addr,
         to_address: addr,
-        amount: BigInt::from(1u64),
+        amount: WireInt::from(1u64),
         token_standard: ZNN_TOKEN_STANDARD,
         fused_plasma: 21000,
         base_plasma: 21000,

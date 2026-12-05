@@ -2,23 +2,22 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{
     get_phase_entry, get_pillar_vote, get_project_entry, get_project_list, get_vote_breakdown,
     DefinitionError, Phase as DefPhase, PillarVote, Project as DefProject, VoteBreakdown,
 };
-use zenon_chain::store::Account;
-use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
-use zenon_common::params::ProtocolParams;
+use zenon_common::math::WireInt;
+
+use zenon_common::bytes::string_to_wire_int;
 use zenon_common::types::{Address, Hash, ACCELERATOR_CONTRACT};
-use zenon_vm::vm_context::AccountVmContext;
 
 use crate::rpc::api::embedded::shared::check_pillar_name;
 use crate::rpc::api::errors::{err_list_param_too_big, err_page_size_param_too_big};
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -35,8 +34,8 @@ pub struct Project {
     pub name: String,
     pub description: String,
     pub url: String,
-    pub znn_funds_needed: BigInt,
-    pub qsr_funds_needed: BigInt,
+    pub znn_funds_needed: WireInt,
+    pub qsr_funds_needed: WireInt,
     pub creation_timestamp: i64,
     pub last_update_timestamp: i64,
     pub status: u8,
@@ -105,8 +104,8 @@ impl<'de> Deserialize<'de> for Project {
             name: aux.name,
             description: aux.description,
             url: aux.url,
-            znn_funds_needed: string_to_big_int(&aux.znn_funds_needed),
-            qsr_funds_needed: string_to_big_int(&aux.qsr_funds_needed),
+            znn_funds_needed: string_to_wire_int(&aux.znn_funds_needed),
+            qsr_funds_needed: string_to_wire_int(&aux.qsr_funds_needed),
             creation_timestamp: aux.creation_timestamp,
             last_update_timestamp: aux.last_update_timestamp,
             status: aux.status,
@@ -131,57 +130,61 @@ pub struct ProjectList {
 /// Implements the `"embedded.accelerator"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct AcceleratorApi {
-    chain: Arc<dyn Chain>,
-    params: Arc<ProtocolParams>,
+    source: Arc<dyn FrontierSource>,
 }
 
 impl AcceleratorApi {
     pub fn new(z: &Arc<dyn Zenon>) -> Self {
         Self {
-            chain: z.chain(),
-            params: z.params(),
+            source: ChainFrontier::new(z.chain(), z.params()),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn from_chain(chain: Arc<dyn Chain>, params: Arc<ProtocolParams>) -> Self {
-        Self { chain, params }
+    pub(super) fn from_source(source: Arc<dyn FrontierSource>) -> Self {
+        Self { source }
     }
 
-    fn to_project(&self, ctx: &dyn AccountVmContext, abi_project: &DefProject) -> Project {
+    fn to_project(
+        &self,
+        ctx: &FrontierContext,
+        abi_project: &DefProject,
+    ) -> Result<Project, RpcCallError> {
         let storage = ctx.storage();
         let mut phases = Vec::with_capacity(abi_project.phase_ids.len());
         for &id in &abi_project.phase_ids {
             match get_phase_entry(&*storage, id) {
                 Ok(phase) => {
-                    let votes = get_vote_breakdown(&*storage, phase.id);
+                    let votes = get_vote_breakdown(&*storage, phase.id)
+                        .map_err(RpcCallError::from_display)?;
                     phases.push(Some(Phase { phase, votes }));
                 }
                 Err(_) => phases.push(None),
             }
         }
-        Project {
+        Ok(Project {
             id: abi_project.id,
             owner: abi_project.owner,
             name: abi_project.name.to_string_lossy().into_owned(),
             description: abi_project.description.to_string_lossy().into_owned(),
             url: abi_project.url.to_string_lossy().into_owned(),
-            znn_funds_needed: abi_project.znn_funds_needed.clone(),
-            qsr_funds_needed: abi_project.qsr_funds_needed.clone(),
+            znn_funds_needed: abi_project.znn_funds_needed.to_wire(),
+            qsr_funds_needed: abi_project.qsr_funds_needed.to_wire(),
             creation_timestamp: abi_project.creation_timestamp,
             last_update_timestamp: abi_project.last_update_timestamp,
             status: abi_project.status,
             phase_ids: abi_project.phase_ids.clone(),
-            votes: get_vote_breakdown(&*storage, abi_project.id),
+            votes: get_vote_breakdown(&*storage, abi_project.id)
+                .map_err(RpcCallError::from_display)?,
             phases,
-        }
+        })
     }
 
     pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<ProjectList, RpcCallError> {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, ACCELERATOR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let mut projects = get_project_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
         // Stable sort descending by last_update_timestamp.
         projects.sort_by_key(|a| std::cmp::Reverse(a.last_update_timestamp));
@@ -191,26 +194,27 @@ impl AcceleratorApi {
         let list = projects[start..end]
             .iter()
             .map(|p| self.to_project(&ctx, p))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ProjectList { count, list })
     }
 
     pub fn get_project_by_id(&self, id: Hash) -> Result<Project, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, ACCELERATOR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let project = get_project_entry(&*ctx.storage(), id).map_err(RpcCallError::from_display)?;
-        Ok(self.to_project(&ctx, &project))
+        self.to_project(&ctx, &project)
     }
 
     pub fn get_phase_by_id(&self, id: Hash) -> Result<Phase, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, ACCELERATOR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let phase = get_phase_entry(&*ctx.storage(), id).map_err(RpcCallError::from_display)?;
-        let votes = get_vote_breakdown(&*ctx.storage(), phase.id);
+        let votes =
+            get_vote_breakdown(&*ctx.storage(), phase.id).map_err(RpcCallError::from_display)?;
         Ok(Phase { phase, votes })
     }
 
     pub fn get_vote_breakdown(&self, id: Hash) -> Result<VoteBreakdown, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, ACCELERATOR_CONTRACT)?;
-        Ok(get_vote_breakdown(&*ctx.storage(), id))
+        let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
+        get_vote_breakdown(&*ctx.storage(), id).map_err(RpcCallError::from_display)
     }
 
     pub fn get_pillar_votes(
@@ -222,7 +226,7 @@ impl AcceleratorApi {
         if hashes.len() > RPC_MAX_PAGE_SIZE as usize {
             return Err(err_list_param_too_big().into());
         }
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, ACCELERATOR_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let storage = ctx.storage();
         let mut result = Vec::with_capacity(hashes.len());
         for &hash in hashes {
@@ -239,7 +243,7 @@ impl AcceleratorApi {
 impl RpcService for AcceleratorApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getAll", move |_ctx, args| {
+        builder.method_inline("getAll", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -247,28 +251,28 @@ impl RpcService for AcceleratorApi {
         });
 
         let api = self.clone();
-        builder.method("getProjectById", move |_ctx, args| {
+        builder.method_inline("getProjectById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_project_by_id(id)?)?)
         });
 
         let api = self.clone();
-        builder.method("getPhaseById", move |_ctx, args| {
+        builder.method_inline("getPhaseById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_phase_by_id(id)?)?)
         });
 
         let api = self.clone();
-        builder.method("getVoteBreakdown", move |_ctx, args| {
+        builder.method_inline("getVoteBreakdown", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_vote_breakdown(id)?)?)
         });
 
         let api = self.clone();
-        builder.method("getPillarVotes", move |_ctx, args| {
+        builder.method_inline("getPillarVotes", move |_ctx, args| {
             check_max_args(&args, 2)?;
             let name: String = decode_arg(&args, 0)?;
             let hashes: Vec<Hash> = decode_arg(&args, 1)?;

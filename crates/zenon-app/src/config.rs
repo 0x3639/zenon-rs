@@ -9,11 +9,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 use zenon_common::logs::{self, targets, LogInitError};
+use zenon_common::{zerror, zinfo, zwarn};
 use zenon_node::node::{default_node_config, Config};
+
+use crate::app_err;
+use crate::error::Result;
 
 use crate::flags::{
     CONFIG_FILE_FLAG, DATA_PATH_FLAG, GENESIS_FILE_FLAG, IDENTITY_FLAG, LISTEN_HOST_FLAG,
@@ -35,14 +38,14 @@ pub(crate) fn to_json_indent_4<T: Serialize>(value: &T) -> serde_json::Result<St
     Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
 }
 
-/// Initializes global file logging under `<data_path>/log`, ignoring
-/// `SetGlobalDefault` if a subscriber is already installed.
+/// Initializes the process-wide file logger under `<data_path>/log`, keeping the first one if
+/// a logger is already installed.
 pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
     match logs::init_logging(Path::new(data_path), log_level) {
-        Ok(_handle) => {}
-        Err(LogInitError::SetGlobalDefault(_)) => {}
+        Ok(_logger) => {}
+        Err(LogInitError::AlreadyInitialized) => {}
         Err(LogInitError::Io(err)) => {
-            tracing::warn!(
+            zwarn!(
                 target: targets::ZENON,
                 data_path = data_path,
                 error = %err,
@@ -95,7 +98,7 @@ fn make_config_inner<W: Write>(
         if let Ok(json_str) = to_json_indent_4(&cfg) {
             let _ = writeln!(out, "Using the following znnd config: {json_str}");
         }
-        tracing::info!(target: targets::ZENON, config = ?cfg, "using znnd config");
+        zinfo!(target: targets::ZENON, config = ?cfg, "using znnd config");
     };
 
     match logging_mode {
@@ -105,12 +108,11 @@ fn make_config_inner<W: Write>(
         }
         #[cfg(test)]
         LoggingMode::ScopedFile => {
-            let (subscriber, handle) =
-                logs::build_logging_subscriber(Path::new(&cfg.data_path), &cfg.log_level)?;
-            tracing::subscriber::with_default(subscriber, || {
-                log_and_print(out);
-            });
-            handle.flush()?;
+            let logger =
+                logs::ChannelLogger::with_files(Path::new(&cfg.data_path), &cfg.log_level, None)
+                    .map_err(|err| app_err!("{err}"))?;
+            logs::with_logger(std::sync::Arc::clone(&logger), || log_and_print(out));
+            logger.flush();
         }
         #[cfg(test)]
         LoggingMode::None => {
@@ -211,22 +213,22 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
     if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {
         let file = file.as_str();
         let json_conf = fs::read(file).map_err(|err| {
-            tracing::error!(
+            zerror!(
                 target: targets::ZENON,
                 configPath = file,
                 error = %err,
                 "Config file given with --config cannot be read"
             );
-            anyhow!("read {file}: {err}")
+            app_err!("read {file}: {err}")
         })?;
         cfg.apply_json_overlay(&json_conf).map_err(|err| {
-            tracing::error!(
+            zerror!(
                 target: targets::ZENON,
                 configPath = file,
                 error = %err,
                 "Config malformed: cannot unmarshal the config file content"
             );
-            anyhow!("parse {file}: {err}")
+            app_err!("parse {file}: {err}")
         })?;
         return Ok(());
     }
@@ -249,7 +251,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             // directory entry itself is present via lstat (`symlink_metadata`).
             match fs::symlink_metadata(&config_path) {
                 Err(lstat_err) if lstat_err.kind() == io::ErrorKind::NotFound => {
-                    tracing::warn!(
+                    zwarn!(
                         target: targets::ZENON,
                         configPath = %config_path_display,
                         "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
@@ -257,11 +259,11 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
                     return Ok(());
                 }
                 _ => {
-                    let wrapped = anyhow!(
+                    let wrapped = app_err!(
                         "config file {} exists but cannot be read (a symlink to a missing target?): {err}",
                         config_path_display
                     );
-                    tracing::error!(
+                    zerror!(
                         target: targets::ZENON,
                         configPath = %config_path_display,
                         error = %wrapped,
@@ -272,23 +274,23 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             }
         }
         Err(err) => {
-            tracing::error!(
+            zerror!(
                 target: targets::ZENON,
                 configPath = %config_path_display,
                 error = %err,
                 "Config file exists but cannot be read"
             );
-            return Err(anyhow!("read {config_path_display}: {err}"));
+            return Err(app_err!("read {config_path_display}: {err}"));
         }
     };
 
     cfg.apply_json_overlay(&json_conf).map_err(|err| {
-        tracing::error!(
+        zerror!(
             target: targets::ZENON,
             error = %err,
             "Config malformed: please check"
         );
-        anyhow!("parse {config_path_display}: {err}")
+        app_err!("parse {config_path_display}: {err}")
     })?;
     Ok(())
 }
@@ -298,8 +300,8 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use tracing_subscriber::layer::SubscriberExt;
-    use zenon_common::logs::SaveLogs;
+    use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::logs::{ChannelLogger, Level, SaveLogs};
     use zenon_common::time::RealClock;
 
     use super::*;
@@ -342,7 +344,7 @@ mod tests {
     fn test_make_config_does_not_reveal_producer_password() {
         const SENTINEL: &str = "sentinel-producer-password-7f3a";
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
         let data_path = dir.path();
         let cfg_path = data_path.join("config.json");
         let file = json!({
@@ -399,9 +401,9 @@ mod tests {
 
     #[test]
     fn test_config_explicit_config_flag_wins() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         write_name_config(&data_dir.path().join("config.json"), "operator");
-        let named_dir = tempfile::tempdir().unwrap();
+        let named_dir = ScratchDir::new("zenon-app-config").unwrap();
         let named = named_dir.path().join("named.json");
         write_name_config(&named, "named");
 
@@ -418,9 +420,9 @@ mod tests {
 
     #[test]
     fn test_config_explicit_missing_config_is_an_error() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         write_name_config(&data_dir.path().join("config.json"), "operator");
-        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_dir = ScratchDir::new("zenon-app-config").unwrap();
         let missing = missing_dir.path().join("missing.json");
 
         let matches = parse_znnd(&[
@@ -433,7 +435,7 @@ mod tests {
         assert!(make_config_inner(&matches, &mut sink, LoggingMode::None).is_err());
 
         // A read error other than absence, deterministically: a directory.
-        let a_dir = tempfile::tempdir().unwrap();
+        let a_dir = ScratchDir::new("zenon-app-config").unwrap();
         let matches = parse_znnd(&[
             "--config",
             a_dir.path().to_str().unwrap(),
@@ -446,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_config_empty_explicit_config_falls_back_to_the_data_path() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         write_name_config(&data_dir.path().join("config.json"), "operator");
 
         let matches = parse_znnd(&["--config=", "--data", data_dir.path().to_str().unwrap()]);
@@ -457,16 +459,18 @@ mod tests {
 
     #[test]
     fn test_config_missing_implicit_config_is_only_a_warning() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-config").unwrap();
         let matches = parse_znnd(&["--data", data_dir.path().to_str().unwrap()]);
 
         let saver = SaveLogs::new(Arc::new(RealClock));
-        let subscriber = tracing_subscriber::registry().with(saver.clone());
+        let logger =
+            ChannelLogger::with_sink(Level::DEBUG, Arc::new(RealClock), Arc::new(saver.clone()));
         let mut sink = Vec::new();
-        let cfg = tracing::subscriber::with_default(subscriber, || {
+        let cfg = logs::with_logger(Arc::clone(&logger), || {
             make_config_inner(&matches, &mut sink, LoggingMode::None)
         })
         .unwrap();
+        logger.flush();
 
         assert_eq!(cfg.name, default_node_config().name);
         let logged = saver.contents();
@@ -490,7 +494,7 @@ mod tests {
     #[test]
     fn test_config_unreadable_implicit_config_is_an_error() {
         // Subcase 1: directory at config.json
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
         fs::create_dir(dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME)).unwrap();
         require_implicit_config_error(dir.path());
 
@@ -498,7 +502,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ScratchDir::new("zenon-app-config").unwrap();
             let path = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
             write_name_config(&path, "from-the-data-path");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -518,7 +522,7 @@ mod tests {
     #[test]
     fn test_config_dangling_symlink_implicit_config_is_an_error() {
         // Missing file falls back to defaults.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
         let matches = parse_znnd(&["--data", dir.path().to_str().unwrap()]);
         let mut sink = Vec::new();
         let cfg = make_config_inner(&matches, &mut sink, LoggingMode::None).unwrap();
@@ -527,8 +531,8 @@ mod tests {
         // Dangling symlink is an error.
         #[cfg(unix)]
         {
-            let dir = tempfile::tempdir().unwrap();
-            let target_dir = tempfile::tempdir().unwrap();
+            let dir = ScratchDir::new("zenon-app-config").unwrap();
+            let target_dir = ScratchDir::new("zenon-app-config").unwrap();
             let target = target_dir.path().join("gone.json");
             std::os::unix::fs::symlink(&target, dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME))
                 .unwrap();
@@ -538,7 +542,7 @@ mod tests {
 
     #[test]
     fn test_config_malformed_explicit_config_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
         let named = dir.path().join("named.json");
         fs::write(&named, r#"{"Name":"#).unwrap();
 

@@ -15,15 +15,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 use serde_json::{json, Value};
+use zenon_app::error::Result;
 use zenon_app::goflag::{FlagError, FlagKind, FlagSet, FlagSpec};
+use zenon_app::{app_bail, app_err};
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::types::Address;
 use zenon_genesis::{check_genesis, decode_genesis_config_json};
 use zenon_p2p::discover::pubkey_id;
-use zenon_p2p::libp2p::peer_id_from_ecdsa;
+use zenon_p2p::modern::backend::peer_id_from_ecdsa;
 use zenon_p2p::{generate_key, load_ecdsa, save_ecdsa};
 use zenon_wallet::{entropy_from_mnemonic, KeyStore};
 
@@ -201,7 +203,8 @@ fn main() -> ExitCode {
 
 fn load_chain_identifier(path: &Path) -> Result<u64> {
     let bytes = fs::read(path)?;
-    let cfg = decode_genesis_config_json(&bytes).map_err(|err| anyhow!("decode genesis: {err}"))?;
+    let cfg =
+        decode_genesis_config_json(&bytes).map_err(|err| app_err!("decode genesis: {err}"))?;
     Ok(cfg.chain_identifier)
 }
 
@@ -212,19 +215,19 @@ fn run(force: bool) -> Result<()> {
 fn run_in(base_dir: &Path, force: bool) -> Result<()> {
     let genesis_path = base_dir.join(GENESIS_FILE);
     let chain_id = load_chain_identifier(&genesis_path)
-        .with_context(|| "load chain identifier".to_string())?;
+        .map_err(|err| app_err!("load chain identifier: {err}"))?;
     println!("ChainIdentifier: {chain_id} (from {GENESIS_FILE})");
 
     let entropy =
-        entropy_from_mnemonic(DEV_MNEMONIC).map_err(|err| anyhow!("decode mnemonic: {err}"))?;
+        entropy_from_mnemonic(DEV_MNEMONIC).map_err(|err| app_err!("decode mnemonic: {err}"))?;
 
-    let ks = keystore_from_entropy(entropy).map_err(|err| anyhow!("derive keystore: {err}"))?;
+    let ks = keystore_from_entropy(entropy).map_err(|err| app_err!("derive keystore: {err}"))?;
 
     let mut addrs = Vec::with_capacity(DERIVATION_COUNT as usize);
     for i in 0..DERIVATION_COUNT {
         let (_, kp) = ks
             .derive_for_index_path(i)
-            .map_err(|err| anyhow!("derive index {i}: {err}"))?;
+            .map_err(|err| app_err!("derive index {i}: {err}"))?;
         addrs.push(kp.address);
     }
 
@@ -249,7 +252,7 @@ fn run_in(base_dir: &Path, force: bool) -> Result<()> {
         if force || !file_exists(&net_key_path) {
             let k = generate_key();
             save_ecdsa(&net_key_path, &k)
-                .map_err(|err| anyhow!("save p2p key for {}: {err}", p.role))?;
+                .map_err(|err| app_err!("save p2p key for {}: {err}", p.role))?;
             println!("wrote network-private-key: {}", net_key_path.display());
         } else {
             println!(
@@ -267,7 +270,7 @@ fn run_in(base_dir: &Path, force: bool) -> Result<()> {
         if force || !file_exists(&net_key_path) {
             let k = generate_key();
             save_ecdsa(&net_key_path, &k)
-                .map_err(|err| anyhow!("save p2p key for {}: {err}", r.role))?;
+                .map_err(|err| app_err!("save p2p key for {}: {err}", r.role))?;
             println!("wrote network-private-key: {}", net_key_path.display());
         } else {
             println!(
@@ -287,14 +290,13 @@ fn run_in(base_dir: &Path, force: bool) -> Result<()> {
 
     for p in PILLARS {
         let k = load_ecdsa(p.dir(base_dir).join("network-private-key"))
-            .map_err(|err| anyhow!("load p2p key for {}: {err}", p.role))?;
-        let pid = peer_id_from_ecdsa(&k)
-            .map_err(|err| anyhow!("derive libp2p peer ID for {}: {err}", p.role))?;
+            .map_err(|err| app_err!("load p2p key for {}: {err}", p.role))?;
+        let pid = peer_id_from_ecdsa(&k);
         let maddr = format!("/ip4/{}/tcp/35995/p2p/{}", p.ip, pid);
         maddrs.insert(p.role, maddr.clone());
 
         let node_id = pubkey_id(k.verifying_key());
-        let enode = format!("enode://{}@{}:35995", hex::encode(node_id.as_bytes()), p.ip);
+        let enode = format!("enode://{}@{}:35995", encode_hex(node_id.as_bytes()), p.ip);
         enodes.insert(p.role, enode.clone());
 
         if p.is_bootstrap {
@@ -306,14 +308,14 @@ fn run_in(base_dir: &Path, force: bool) -> Result<()> {
 
     for r in RELAYS {
         let k = load_ecdsa(r.dir(base_dir).join("network-private-key"))
-            .map_err(|err| anyhow!("load p2p key for {}: {err}", r.role))?;
+            .map_err(|err| app_err!("load p2p key for {}: {err}", r.role))?;
         let node_id = pubkey_id(k.verifying_key());
-        let enode = format!("enode://{}@{}:35995", hex::encode(node_id.as_bytes()), r.ip);
+        let enode = format!("enode://{}@{}:35995", encode_hex(node_id.as_bytes()), r.ip);
         enodes.insert(r.role, enode);
     }
 
     if !has_bootstrap {
-        bail!("no bootstrap pillar configured");
+        app_bail!("no bootstrap pillar configured");
     }
 
     // Pass 3: write per-node configs.
@@ -412,7 +414,7 @@ fn to_json_indent_4<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let formatter = PrettyFormatter::with_indent(b"    ");
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    value.serialize(&mut ser)?;
+    value.serialize(&mut ser).map_err(|err| app_err!("{err}"))?;
     Ok(buf)
 }
 
@@ -439,16 +441,16 @@ fn write_file_mode(path: &Path, bytes: &[u8], _mode: u32) -> std::io::Result<()>
 fn write_keystore(ks: &KeyStore, _producer: Address, dst: &Path) -> Result<()> {
     let kf = ks
         .encrypt(DEV_PASSWORD)
-        .map_err(|err| anyhow!("encrypt keystore: {err}"))?;
-    let bytes = to_json_indent_4(&kf).map_err(|err| anyhow!("marshal keystore: {err}"))?;
-    write_file_mode(dst, &bytes, 0o600).map_err(|err| anyhow!("write keystore: {err}"))?;
+        .map_err(|err| app_err!("encrypt keystore: {err}"))?;
+    let bytes = to_json_indent_4(&kf).map_err(|err| app_err!("marshal keystore: {err}"))?;
+    write_file_mode(dst, &bytes, 0o600).map_err(|err| app_err!("write keystore: {err}"))?;
     Ok(())
 }
 
 /// Builds a [`KeyStore`] directly from raw entropy and seeds `base_address`
 /// from the index-0 derivation, matching Go `wallet/keystore.go:24-44`.
 fn keystore_from_entropy(entropy: Vec<u8>) -> Result<KeyStore> {
-    KeyStore::from_entropy(entropy).map_err(|err| anyhow!("{err}"))
+    KeyStore::from_entropy(entropy).map_err(|err| app_err!("{err}"))
 }
 
 /// Returns `entries` minus any element equal to `self_entry`.
@@ -604,8 +606,9 @@ fn file_exists(p: &Path) -> bool {
 
 fn run_verify_genesis(path: &Path) -> Result<()> {
     let bytes = fs::read(path)?;
-    let cfg = decode_genesis_config_json(&bytes).map_err(|err| anyhow!("decode genesis: {err}"))?;
-    check_genesis(Some(&cfg)).map_err(|err| anyhow!("CheckGenesis: {err}"))?;
+    let cfg =
+        decode_genesis_config_json(&bytes).map_err(|err| app_err!("decode genesis: {err}"))?;
+    check_genesis(Some(&cfg)).map_err(|err| app_err!("CheckGenesis: {err}"))?;
 
     let pillar_count = cfg
         .pillar_config
@@ -613,29 +616,29 @@ fn run_verify_genesis(path: &Path) -> Result<()> {
         .map(|p| p.pillars.len())
         .unwrap_or(0);
     if cfg.pillar_config.is_none() || pillar_count != PILLARS.len() {
-        bail!(
+        app_bail!(
             "expected exactly {} pillars, got {pillar_count}",
             PILLARS.len()
         );
     }
 
     let Some(token_cfg) = cfg.token_config.as_ref() else {
-        bail!("no tokens defined");
+        app_bail!("no tokens defined");
     };
     if token_cfg.tokens.is_empty() {
-        bail!("no tokens defined");
+        app_bail!("no tokens defined");
     }
 
     for token_opt in &token_cfg.tokens {
         let Some(t) = token_opt.as_ref() else {
-            bail!("token entry is null");
+            app_bail!("token entry is null");
         };
         let is_zero = t
             .total_supply
             .as_ref()
             .is_none_or(|supply| supply.to_string() == "0");
         if is_zero {
-            bail!(
+            app_bail!(
                 "token {} has zero TotalSupply (likely JSON tag mismatch)",
                 t.token_name.to_string_lossy()
             );
@@ -654,6 +657,7 @@ fn run_verify_genesis(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_wallet::{Config as WalletConfig, Manager as WalletManager};
 
     fn test_keystore() -> KeyStore {
@@ -676,7 +680,7 @@ mod tests {
         ];
 
         for (name, path_override) in cases {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
             let dst = dir.path().join(want_addr.to_string());
 
             write_keystore(&ks, want_addr, &dst)
@@ -775,7 +779,7 @@ mod tests {
     #[test]
     fn test_verify_genesis_rejects_wrong_pillar_count() {
         // Embedded mainnet genesis has != 3 pillars, so verify-genesis rejects it cleanly.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
         let path = dir.path().join("genesis.json");
         fs::write(&path, zenon_genesis::EMBEDDED_GENESIS_JSON).unwrap();
         let err = run_verify_genesis(&path).unwrap_err();
@@ -787,7 +791,7 @@ mod tests {
 
     #[test]
     fn test_run_in_temp_workspace_generates_keys_and_configs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-devnet-keygen").unwrap();
         let devnet_dir = dir.path().join(DEVNET_DIR);
         fs::create_dir_all(&devnet_dir).unwrap();
         fs::write(

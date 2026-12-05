@@ -1,26 +1,28 @@
 //! Account-block plasma calculation and available-plasma accounting (`vm/plasma.go`).
 //!
-//! 1:1 port of Go `vm/plasma.go`, `vm/plasma_test.go`, and `vm/plasma_embedded_test.go`.
+//! 1:1 port of Go `vm/plasma.go`, `vm/plasma_test.go`, and `vm/plasma_embedded_test.go`,
+//! using stack-only `I512` / `U256` arithmetic (`docs/NUMERIC_BOUNDS.md`, zero `BigInt`).
 
 use std::sync::Arc;
 
-use num_bigint::{BigInt, Sign};
 use zenon_abi::constants::{
     VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, ALPHANET_PLASMA_TABLE,
-    MAX_DATA_LENGTH, MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG,
+    MAX_DATA_LENGTH, MAX_FUSION_PLASMA_FOR_ACCOUNT,
 };
-use zenon_chain::store::{Account, Cache};
+use zenon_chain::account::AccountStore;
+use zenon_chain::store::CacheReader;
 use zenon_chain::Chain;
-use zenon_common::bytes::big_int_to_u64_truncating;
+use zenon_common::math::{I512, U256};
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::KvRead;
 use zenon_common::types::is_embedded_address;
 use zenon_nom::AccountBlock;
 use zenon_pow::dp;
 
 use crate::embedded;
-use crate::error::{VmExecError, VmResult};
+use crate::error::{ExecError, VmExecError, VmResult};
 use crate::verifier::VerifierError;
-use crate::vm_context::{self, AccountVmContext};
+use crate::vm_context::{PlasmaVmCtx, SporkQuery};
 
 /// Byte length of the 4-byte ABI method selector prefixing embedded-contract send data.
 const EMBEDDED_SELECTOR_LENGTH: usize = 4;
@@ -41,60 +43,79 @@ pub const fn difficulty_to_plasma(difficulty: u64) -> u64 {
 /// Pre-Dynamic-Plasma conversion from fused QSR (smallest units) to plasma capacity
 /// (`vm.FussedAmountToPlasma`).
 #[inline]
-pub fn fussed_amount_to_plasma(amount: &BigInt) -> u64 {
+pub fn fussed_amount_to_plasma(amount: &I512) -> u64 {
     dp::pre_dp::fused_amount_to_plasma(amount)
+}
+
+#[inline]
+fn available_plasma_inner<S: KvRead>(
+    cache: &dyn CacheReader,
+    account: &AccountStore<S>,
+    fused_to_plasma: fn(&I512) -> u64,
+    cap: u64,
+) -> VmResult<u64> {
+    let address = account.address();
+    let committed: U256 = cache.get_chain_plasma(address)?;
+    let fused: U256 = cache.get_stake_beneficial_amount(address)?;
+    let uncommitted: U256 = account.get_chain_plasma()?;
+
+    let fused_i512 = I512::from_uint(fused.widen::<8>());
+    let fused_plasma = I512::from_u64(fused_to_plasma(&fused_i512));
+    let committed_i512 = I512::from_uint(committed.widen::<8>());
+    let uncommitted_i512 = I512::from_uint(uncommitted.widen::<8>());
+
+    let answer = fused_plasma
+        .checked_add(committed_i512)
+        .and_then(|s| s.checked_sub(uncommitted_i512))
+        .ok_or_else(|| VmExecError::vm_panic("available plasma arithmetic overflow"))?;
+    if answer.is_negative() {
+        return Err(VmExecError::Other("got negative available plasma".into()));
+    }
+    if answer > I512::from_u64(cap) {
+        Ok(cap)
+    } else {
+        Ok(answer.low_u64())
+    }
 }
 
 /// Returns the total amount of plasma available to `account` pre-`DynamicPlasmaSpork`, taking
 /// into consideration plasma consumed by unconfirmed blocks (`vm.AvailablePlasma`).
-pub fn available_plasma(cache: &dyn Cache, account: &dyn Account) -> VmResult<u64> {
-    let address = account.address();
-    let committed = cache.get_chain_plasma(address)?;
-    let fused = cache.get_stake_beneficial_amount(address)?;
-    let uncommitted = account.get_chain_plasma()?;
-    let fused_plasma = BigInt::from(fussed_amount_to_plasma(&fused));
-
-    let answer = fused_plasma + committed - uncommitted;
-    if answer.sign() == Sign::Minus {
-        return Err(VmExecError::Other("got negative available plasma".into()));
-    }
-    if answer > *MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG {
-        Ok(MAX_FUSION_PLASMA_FOR_ACCOUNT)
-    } else {
-        Ok(big_int_to_u64_truncating(&answer))
-    }
+pub fn available_plasma<S: KvRead>(
+    cache: &dyn CacheReader,
+    account: &AccountStore<S>,
+) -> VmResult<u64> {
+    available_plasma_inner(
+        cache,
+        account,
+        fussed_amount_to_plasma,
+        MAX_FUSION_PLASMA_FOR_ACCOUNT,
+    )
 }
 
 /// Returns the total amount of plasma available to `account` once `DynamicPlasmaSpork` is
 /// enforced (`vm.AvailablePlasmaV2`).
-pub fn available_plasma_v2(cache: &dyn Cache, account: &dyn Account) -> VmResult<u64> {
-    let address = account.address();
-    let committed = cache.get_chain_plasma(address)?;
-    let fused = cache.get_stake_beneficial_amount(address)?;
-    let uncommitted = account.get_chain_plasma()?;
-    let fused_plasma = BigInt::from(dp::fused_amount_to_plasma(&fused));
-
-    let answer = fused_plasma + committed - uncommitted;
-    if answer.sign() == Sign::Minus {
-        return Err(VmExecError::Other("got negative available plasma".into()));
-    }
-    if answer > *dp::MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG {
-        Ok(dp::MAX_FUSION_PLASMA_FOR_ACCOUNT)
-    } else {
-        Ok(big_int_to_u64_truncating(&answer))
-    }
+pub fn available_plasma_v2<S: KvRead>(
+    cache: &dyn CacheReader,
+    account: &AccountStore<S>,
+) -> VmResult<u64> {
+    available_plasma_inner(
+        cache,
+        account,
+        dp::fused_amount_to_plasma,
+        dp::MAX_FUSION_PLASMA_FOR_ACCOUNT,
+    )
 }
 
 /// Recomputes an account block's base plasma from its hash-committed fields using the VM
 /// apply-time cache store at `block.momentum_acknowledged` and default [`ProtocolParams`]
 /// (`vm.CanonicalBasePlasma`).
-pub fn canonical_base_plasma(c: &dyn Chain, block: &AccountBlock) -> VmResult<u64> {
+pub fn canonical_base_plasma(c: &Chain, block: &AccountBlock) -> VmResult<u64> {
     canonical_base_plasma_with_params(c, block, Arc::new(ProtocolParams::default()))
 }
 
 /// Parameterized variant of [`canonical_base_plasma`] threading per-instance [`ProtocolParams`].
 pub fn canonical_base_plasma_with_params(
-    c: &dyn Chain,
+    c: &Chain,
     block: &AccountBlock,
     params: Arc<ProtocolParams>,
 ) -> VmResult<u64> {
@@ -104,14 +125,13 @@ pub fn canonical_base_plasma_with_params(
             block.momentum_acknowledged
         )));
     };
-    let context =
-        vm_context::new_account_context_with_params(None, None, Some(cache_store), None, params);
+    let context = PlasmaVmCtx::new(cache_store, params);
     get_base_plasma_for_account_block(&context, block)
 }
 
 /// Calculates the smallest plasma required for `block` (`vm.GetBasePlasmaForAccountBlock`).
 pub fn get_base_plasma_for_account_block(
-    context: &dyn AccountVmContext,
+    context: &(impl SporkQuery + ?Sized),
     block: &AccountBlock,
 ) -> VmResult<u64> {
     if is_embedded_address(block.address) {
@@ -121,16 +141,16 @@ pub fn get_base_plasma_for_account_block(
         return Ok(ACCOUNT_BLOCK_BASE_PLASMA);
     }
     match embedded::get_embedded_method(context, block.to_address, &block.data) {
-        Err(VmError::NotContractAddress) => {
+        Err(ExecError::Revert(VmError::NotContractAddress)) => {
             if block.data.len() > MAX_DATA_LENGTH {
                 return Err(VmExecError::Verifier(VerifierError::AbDataTooBig));
             }
             Ok((block.data.len() as u64) * AB_BYTE_DATA_PLASMA + ACCOUNT_BLOCK_BASE_PLASMA)
         }
-        Err(err) => Err(VmExecError::Vm(err)),
+        Err(err) => Err(VmExecError::Exec(err)),
         Ok(method) => {
             let tier = method.get_plasma(&ALPHANET_PLASMA_TABLE)?;
-            if context.is_dynamic_plasma_spork_enforced() {
+            if context.is_dynamic_plasma_spork_enforced()? {
                 embedded_send_base_plasma(tier, block.data.len())
             } else {
                 Ok(tier)
@@ -158,6 +178,9 @@ mod tests {
     use zenon_abi::constants::{
         AB_BYTE_DATA_PLASMA, ALPHANET_PLASMA_TABLE, EMBEDDED_SIMPLE_PLASMA, MAX_DATA_LENGTH,
     };
+    use zenon_chain::ChainError;
+    use zenon_common::storage::MemKv;
+    use zenon_common::types::{Address, HashHeight, ImplementedSpork};
 
     use super::*;
 
@@ -209,85 +232,66 @@ mod tests {
     }
 
     struct StubCache {
-        fused: BigInt,
-        committed_plasma: BigInt,
+        fused: U256,
+        committed_plasma: U256,
     }
 
-    impl Cache for StubCache {
-        fn identifier(&self) -> zenon_common::types::HashHeight {
-            zenon_common::types::HashHeight::ZERO
+    impl CacheReader for StubCache {
+        fn identifier(&self) -> HashHeight {
+            HashHeight::ZERO
         }
-        fn get_stake_beneficial_amount(
-            &self,
-            _: zenon_common::types::Address,
-        ) -> Result<BigInt, zenon_chain::ChainError> {
-            Ok(self.fused.clone())
+
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(self.fused)
         }
-        fn get_chain_plasma(
-            &self,
-            _: zenon_common::types::Address,
-        ) -> Result<BigInt, zenon_chain::ChainError> {
-            Ok(self.committed_plasma.clone())
+
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(self.committed_plasma)
         }
-        fn is_spork_active(
-            &self,
-            _: &zenon_common::types::ImplementedSpork,
-        ) -> Result<bool, zenon_chain::ChainError> {
+
+        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
             Ok(false)
-        }
-        fn apply_momentum(
-            &self,
-            _: &zenon_nom::DetailedMomentum,
-            _: &zenon_common::db::Patch,
-        ) -> Result<(), zenon_chain::ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<zenon_common::db::Patch, zenon_chain::ChainError> {
-            Ok(zenon_common::db::Patch::new())
         }
     }
 
     #[test]
     fn available_plasma_v1_and_v2_accounting_and_clamping() {
-        use zenon_chain::account::new_account_store;
-        use zenon_common::db::new_mem_db;
-        use zenon_common::types::Address;
-
         let addr = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
-        let account = new_account_store(addr, new_mem_db());
+        let mut account = AccountStore::new(addr, MemKv::new());
         account.add_chain_plasma(1_000).unwrap();
 
         // 10 QSR = 10 * 10^8 -> pre-DP fused plasma = 21_000
         let cache = StubCache {
-            fused: BigInt::from(10u64 * 100_000_000u64),
-            committed_plasma: BigInt::from(200),
+            fused: U256::from_u64(10u64 * 100_000_000u64),
+            committed_plasma: U256::from_u64(200),
         };
-        assert_eq!(available_plasma(&cache, &*account).unwrap(), 20_200);
+        assert_eq!(available_plasma(&cache, &account).unwrap(), 20_200);
         // V2: 10 QSR -> dp::fused_amount_to_plasma + 200 - 1000
-        let v2_expected = dp::fused_amount_to_plasma(&cache.fused) + 200 - 1_000;
-        assert_eq!(available_plasma_v2(&cache, &*account).unwrap(), v2_expected);
+        let v2_expected =
+            dp::fused_amount_to_plasma(&I512::from_uint(cache.fused.widen::<8>())) + 200 - 1_000;
+        assert_eq!(available_plasma_v2(&cache, &account).unwrap(), v2_expected);
 
         // Huge fused QSR + committed > uncommitted clamps to MAX_FUSION_PLASMA_FOR_ACCOUNT (v1)
         // and dp::MAX_FUSION_PLASMA_FOR_ACCOUNT (v2).
         let huge_cache = StubCache {
-            fused: BigInt::from(1_000_000_000u64) * BigInt::from(100_000_000u64),
-            committed_plasma: BigInt::from(5_000),
+            fused: U256::from_u128(1_000_000_000u128 * 100_000_000u128),
+            committed_plasma: U256::from_u64(5_000),
         };
         assert_eq!(
-            available_plasma(&huge_cache, &*account).unwrap(),
+            available_plasma(&huge_cache, &account).unwrap(),
             MAX_FUSION_PLASMA_FOR_ACCOUNT
         );
         assert_eq!(
-            available_plasma_v2(&huge_cache, &*account).unwrap(),
+            available_plasma_v2(&huge_cache, &account).unwrap(),
             dp::MAX_FUSION_PLASMA_FOR_ACCOUNT
         );
 
         // Uncommitted > fused + committed -> negative available plasma error
         let neg_cache = StubCache {
-            fused: BigInt::ZERO,
-            committed_plasma: BigInt::ZERO,
+            fused: U256::ZERO,
+            committed_plasma: U256::ZERO,
         };
-        assert!(available_plasma(&neg_cache, &*account).is_err());
-        assert!(available_plasma_v2(&neg_cache, &*account).is_err());
+        assert!(available_plasma(&neg_cache, &account).is_err());
+        assert!(available_plasma_v2(&neg_cache, &account).is_err());
     }
 }

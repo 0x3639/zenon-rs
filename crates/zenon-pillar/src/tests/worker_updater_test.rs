@@ -6,21 +6,16 @@ use zenon_abi::constants::{
     VmError, EMBEDDED_SIMPLE_PLASMA, EMBEDDED_W_DOUBLE_RESPONSE, EMBEDDED_W_RESPONSE,
 };
 use zenon_abi::definition::PlasmaVariables;
-use zenon_chain::account::new_account_store;
-use zenon_common::db::new_mem_db;
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM};
 use zenon_common::types::{Address, Hash, HashHeight, PILLAR_CONTRACT};
 use zenon_nom::{AccountBlock, Momentum, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION};
 use zenon_pow::dp::MIN_RESOURCE_PRICE;
 use zenon_pow::DynamicPlasma;
-use zenon_vm::new_supervisor;
-use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
-use crate::tests::stubs::{GateBroadcaster, StubChain, StubMomentumStore};
-use crate::worker::Worker;
+use crate::tests::stubs::{momentum_store_at, RecordingChain, TestChain};
 use crate::worker_updater::{
-    new_update_template, update_fused_plasma, UPDATE_FUSION_PRICE_HEADROOM,
+    new_update_template, price_update, update_fused_plasma, UPDATE_FUSION_PRICE_HEADROOM,
 };
 
 #[test]
@@ -78,28 +73,26 @@ fn test_update_fused_plasma() {
 #[test]
 fn test_price_update_replaced_predecessor_missing() {
     let producer = Address::parse_panic("z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju");
-    let pool = Arc::new(StubChain::new());
-    let w = Worker::new(
-        Arc::clone(&pool) as Arc<dyn zenon_chain::Chain>,
-        Arc::new(new_supervisor(None, None)),
-        Arc::new(GateBroadcaster { ready: true }),
-        Arc::new(ProtocolParams::default()),
-    );
-    w.set_coinbase(Some(Arc::new(KeyPair {
-        address: producer,
-        ..Default::default()
-    })));
+    let params = Arc::new(ProtocolParams::default());
+    let test_chain = TestChain::new(Arc::clone(&params));
+    let pool = RecordingChain::new(&test_chain.chain);
 
-    let mut replaced = new_update_template(producer, PILLAR_CONTRACT);
+    let mut replaced = new_update_template(producer, PILLAR_CONTRACT).expect("update template");
     replaced.height = 3;
     replaced.previous_hash =
         Hash::from_hex_panic("06aac631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb953");
 
-    let mut template = new_update_template(producer, PILLAR_CONTRACT);
-    let ms = StubMomentumStore::with_id(HashHeight::default());
-    let err = w
-        .price_update(&ms, MIN_RESOURCE_PRICE, &mut template, Some(&replaced))
-        .expect_err("expected UpdatePredecessorMissing");
+    let mut template = new_update_template(producer, PILLAR_CONTRACT).expect("update template");
+    let ms = momentum_store_at(HashHeight::default());
+    let err = price_update(
+        &pool,
+        &params,
+        &ms,
+        MIN_RESOURCE_PRICE,
+        &mut template,
+        Some(&replaced),
+    )
+    .expect_err("expected UpdatePredecessorMissing");
     assert!(
         matches!(err, PillarError::UpdatePredecessorMissing),
         "expected UpdatePredecessorMissing, got {err:?}"
@@ -116,29 +109,21 @@ fn test_price_update_replaced_predecessor_missing() {
 #[test]
 fn test_price_update_cache_store_missing() {
     let producer = Address::parse_panic("z1qz8v73ea2vy2rrlq7skssngu8cm8mknjjkr2ju");
-    let frontier = new_account_store(producer, new_mem_db());
-    let pool = Arc::new(StubChain::with_frontier(frontier));
-    let w = Worker::new(
-        Arc::clone(&pool) as Arc<dyn zenon_chain::Chain>,
-        Arc::new(new_supervisor(None, None)),
-        Arc::new(GateBroadcaster { ready: true }),
-        Arc::new(ProtocolParams::default()),
-    );
-    w.set_coinbase(Some(Arc::new(KeyPair {
-        address: producer,
-        ..Default::default()
-    })));
+    let params = Arc::new(ProtocolParams::default());
+    // An empty chain: the producer's frontier account store is valid (and empty), but the
+    // chain cache holds no store at the momentum below.
+    let test_chain = TestChain::new(Arc::clone(&params));
+    let pool = RecordingChain::new(&test_chain.chain);
 
-    let ms = StubMomentumStore::with_id(HashHeight {
+    let ms = momentum_store_at(HashHeight {
         hash: Hash::from_hex_panic(
             "01aab631b44daf47f68810a416bea4ed3695e89c0ab9668a0ab8acb834dfb900",
         ),
         height: 1,
     });
 
-    let mut template = new_update_template(producer, PILLAR_CONTRACT);
-    let err = w
-        .price_update(&ms, MIN_RESOURCE_PRICE, &mut template, None)
+    let mut template = new_update_template(producer, PILLAR_CONTRACT).expect("update template");
+    let err = price_update(&pool, &params, &ms, MIN_RESOURCE_PRICE, &mut template, None)
         .expect_err("expected UpdateCacheStoreMissing");
     assert!(
         matches!(err, PillarError::UpdateCacheStoreMissing),
