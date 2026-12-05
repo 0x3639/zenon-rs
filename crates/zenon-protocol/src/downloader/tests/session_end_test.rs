@@ -57,7 +57,7 @@ async fn end_session_releases_late_delivery() {
 ///
 /// Uses a multi-thread runtime and a dedicated OS thread holding
 /// `queue.state.write()` while `synchronise` blocks on `queue.size()`,
-/// ensuring no `parking_lot` guard is held across `.await`.
+/// ensuring no synchronous lock guard is held across `.await`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_before_first_session_is_released() {
     for kind in ["hashes", "blocks"] {

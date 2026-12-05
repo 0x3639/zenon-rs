@@ -1186,7 +1186,7 @@ fn skipped_test_only() {
     let y = 2;
 }
 
-#[cfg(all(test, feature = "bend-faults"))]
+#[cfg(all(test, feature = "test-hooks"))]
 fn fault_test_only() {
     let x = 1;
 }

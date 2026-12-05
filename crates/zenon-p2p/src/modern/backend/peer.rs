@@ -1,5 +1,5 @@
-//! Libp2p peer session, subprotocol muxing, and single-writer keepalive loop
-//! (`p2p/libp2p/peer.go`).
+//! Zenon peer over a P2P-A `/znn/eth/1` substream: subprotocol muxing and single-writer
+//! keepalive loop (`p2p/libp2p/peer.go`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -7,7 +7,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use libp2p::{Multiaddr, PeerId};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
@@ -23,6 +22,8 @@ use crate::legacy::peer::{
     DISC_MSG, HANDSHAKE_MSG, PING_MSG, PONG_MSG,
 };
 use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgReader, MsgWriter};
+use crate::modern::multiaddr::Multiaddr;
+use crate::modern::noise::ModernPeerId;
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{
     decode_disc_reason_lenient, disc_reason_for_error, encode_disc_reason, DiscReason, P2pError,
@@ -38,15 +39,15 @@ pub const LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE: u32 = BASE_PROTOCOL_MAX_MSG_SIZE;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub type Libp2pProtoHandshake = ProtoHandshake;
+pub type ModernProtoHandshake = ProtoHandshake;
 
-/// Connection state backing a [`Libp2pPeer`] (`libp2p.peerConn`).
+/// Connection state backing a [`ModernPeer`] (`libp2p.peerConn`).
 pub struct PeerConn {
     pub rw: Option<Arc<StreamRw>>,
     pub id: NodeId,
     pub caps: Vec<Cap>,
     pub name: String,
-    pub remote_peer: Option<PeerId>,
+    pub remote_peer: Option<ModernPeerId>,
     pub remote_addr: RemoteAddr,
     pub local_addr: RemoteAddr,
 }
@@ -69,8 +70,9 @@ impl PeerConn {
     }
 }
 
-/// Connected remote peer over libp2p `/znn/eth/1` (`OWNERSHIP.tsv` row 39, `libp2p.Peer`).
-pub struct Libp2pPeer {
+/// Connected remote peer over a P2P-A `/znn/eth/1` substream (`OWNERSHIP.tsv` row 39,
+/// `libp2p.Peer`).
+pub struct ModernPeer {
     rw: PeerConn,
     running: HashMap<String, Arc<ProtoRw>>,
     closed: CancellationToken,
@@ -87,9 +89,9 @@ pub struct Libp2pPeer {
     pub(crate) origin_addr: Option<Multiaddr>,
 }
 
-impl fmt::Debug for Libp2pPeer {
+impl fmt::Debug for ModernPeer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Libp2pPeer")
+        f.debug_struct("ModernPeer")
             .field("id", &self.rw.id)
             .field("name", &self.rw.name)
             .field("remote_peer", &self.rw.remote_peer)
@@ -98,7 +100,7 @@ impl fmt::Debug for Libp2pPeer {
     }
 }
 
-impl fmt::Display for Libp2pPeer {
+impl fmt::Display for ModernPeer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -109,7 +111,7 @@ impl fmt::Display for Libp2pPeer {
     }
 }
 
-impl Libp2pPeer {
+impl ModernPeer {
     /// Creates a synthetic test peer with no live stream (`libp2p.NewPeer`).
     pub fn new_test(id: NodeId, name: impl Into<String>, mut caps: Vec<Cap>) -> Arc<Self> {
         sort_caps_by_name_and_version(&mut caps);
@@ -227,14 +229,15 @@ impl Libp2pPeer {
         })
     }
 
-    pub fn remote_peer_id(&self) -> Option<PeerId> {
-        self.rw.remote_peer
+    pub fn remote_peer_id(&self) -> Option<ModernPeerId> {
+        self.rw.remote_peer.clone()
     }
 
     pub fn remote_peer_id_string(&self) -> String {
         self.rw
             .remote_peer
-            .map(|p| p.to_string())
+            .as_ref()
+            .map(ToString::to_string)
             .unwrap_or_default()
     }
 
@@ -267,25 +270,25 @@ impl Libp2pPeer {
             .lock()
             .await
             .take()
-            .expect("Libp2pPeer::run called twice");
+            .expect("ModernPeer::run called twice");
         let mut proto_err_rx = self
             .proto_err_rx
             .lock()
             .await
             .take()
-            .expect("Libp2pPeer::run called twice");
+            .expect("ModernPeer::run called twice");
         let mut werr_rx = self
             .werr_rx
             .lock()
             .await
             .take()
-            .expect("Libp2pPeer::run called twice");
+            .expect("ModernPeer::run called twice");
         let pong_pending_rx = self
             .pong_pending_rx
             .lock()
             .await
             .take()
-            .expect("Libp2pPeer::run called twice");
+            .expect("ModernPeer::run called twice");
         let ping_rx = self.ping_rx.lock().await.take();
 
         let (read_err_tx, mut read_err_rx) = mpsc::channel::<P2pError>(1);
@@ -484,7 +487,7 @@ impl Libp2pPeer {
     }
 }
 
-impl Peer for Libp2pPeer {
+impl Peer for ModernPeer {
     fn id(&self) -> NodeId {
         self.rw.id
     }
@@ -519,8 +522,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::libp2p::stream_rw::{StreamMeta, TokioCompatStream};
     use crate::message::send;
+    use crate::modern::backend::stream_rw::StreamMeta;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -530,8 +533,8 @@ mod tests {
         // 1. Peer::run waits for protocol handler cleanup before returning, and ProtoRw exposes closed().
         {
             let (c1, c2) = tokio::io::duplex(4096);
-            let rw1 = StreamRw::new(TokioCompatStream(c1), StreamMeta::default());
-            let _rw2 = StreamRw::new(TokioCompatStream(c2), StreamMeta::default());
+            let rw1 = StreamRw::new(c1, StreamMeta::default());
+            let _rw2 = StreamRw::new(c2, StreamMeta::default());
 
             let at_gate = Arc::new(tokio::sync::Notify::new());
             let gate = CancellationToken::new();
@@ -566,7 +569,7 @@ mod tests {
 
             let mut id = [0u8; 64];
             id[0] = 9;
-            let peer = Libp2pPeer::from_stream(
+            let peer = ModernPeer::from_stream(
                 rw1,
                 NodeId(id),
                 vec![Cap::new("zen", 1)],
@@ -604,12 +607,12 @@ mod tests {
         // 2. Clean disconnect sends discMsg over `/znn/eth/1`; incoming pings produce pongMsg.
         {
             let (c1, c2) = tokio::io::duplex(4096);
-            let rw1 = StreamRw::new(TokioCompatStream(c1), StreamMeta::default());
-            let rw2 = StreamRw::new(TokioCompatStream(c2), StreamMeta::default());
+            let rw1 = StreamRw::new(c1, StreamMeta::default());
+            let rw2 = StreamRw::new(c2, StreamMeta::default());
 
             let mut id = [0u8; 64];
             id[0] = 3;
-            let peer = Libp2pPeer::from_stream(
+            let peer = ModernPeer::from_stream(
                 rw1,
                 NodeId(id),
                 vec![],
@@ -648,8 +651,8 @@ mod tests {
 
         // Keep `send` import exercised cleanly
         let (a, b) = tokio::io::duplex(256);
-        let rwa = StreamRw::new(TokioCompatStream(a), StreamMeta::default());
-        let rwb = StreamRw::new(TokioCompatStream(b), StreamMeta::default());
+        let rwa = StreamRw::new(a, StreamMeta::default());
+        let rwb = StreamRw::new(b, StreamMeta::default());
         let (w, r) = tokio::join!(send(&*rwa, 16, &"ok".to_string()), rwb.read_msg());
         w.unwrap();
         let mut m = r.unwrap();
@@ -669,28 +672,29 @@ mod tests {
         }
     }
 
-    impl libp2p::futures::AsyncRead for DropFlagReader {
+    impl tokio::io::AsyncRead for DropFlagReader {
         fn poll_read(
             mut self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
-            out: &mut [u8],
-        ) -> std::task::Poll<io::Result<usize>> {
+            out: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
             if self.pos < self.buf.len() {
-                let n = (self.buf.len() - self.pos).min(out.len());
-                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                let n = (self.buf.len() - self.pos).min(out.remaining());
+                let start = self.pos;
+                out.put_slice(&self.buf[start..start + n]);
                 self.pos += n;
-                return std::task::Poll::Ready(Ok(n));
+                return std::task::Poll::Ready(Ok(()));
             }
             match self.rx.poll_recv(cx) {
                 std::task::Poll::Pending => std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(0)),
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
                 std::task::Poll::Ready(Some(chunk)) => {
                     self.buf = chunk;
                     self.pos = 0;
-                    let n = self.buf.len().min(out.len());
-                    out[..n].copy_from_slice(&self.buf[..n]);
+                    let n = self.buf.len().min(out.remaining());
+                    out.put_slice(&self.buf[..n]);
                     self.pos = n;
-                    std::task::Poll::Ready(Ok(n))
+                    std::task::Poll::Ready(Ok(()))
                 }
             }
         }
@@ -709,7 +713,7 @@ mod tests {
         }
     }
 
-    impl libp2p::futures::AsyncWrite for StalledWriter {
+    impl tokio::io::AsyncWrite for StalledWriter {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
@@ -730,7 +734,7 @@ mod tests {
             std::task::Poll::Ready(Ok(()))
         }
 
-        fn poll_close(
+        fn poll_shutdown(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<io::Result<()>> {
@@ -768,7 +772,7 @@ mod tests {
                 }),
                 StreamMeta::default(),
             );
-            let peer = Libp2pPeer::from_stream(
+            let peer = ModernPeer::from_stream(
                 rw,
                 NodeId([11u8; 64]),
                 vec![],
@@ -830,7 +834,7 @@ mod tests {
                 }),
                 StreamMeta::default(),
             );
-            let peer = Libp2pPeer::from_stream(
+            let peer = ModernPeer::from_stream(
                 rw,
                 NodeId([12u8; 64]),
                 vec![],
@@ -872,7 +876,7 @@ mod tests {
             assert!(w_dropped.load(Ordering::Acquire));
         }
 
-        // 3. Unclean NETWORK_ERROR immediately resets & drops both halves even while Arc<Libp2pPeer> lives.
+        // 3. Unclean NETWORK_ERROR immediately resets & drops both halves even while Arc<ModernPeer> lives.
         {
             let (_tx, rx) = mpsc::channel(4);
             let r_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -893,7 +897,7 @@ mod tests {
                 }),
                 StreamMeta::default(),
             );
-            let peer = Libp2pPeer::from_stream(
+            let peer = ModernPeer::from_stream(
                 rw,
                 NodeId([13u8; 64]),
                 vec![],

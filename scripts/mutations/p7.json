@@ -433,8 +433,8 @@
   {
     "name": "node_http_conflicting_content_length_400",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "        if declared.is_some_and(|d| d != n) {",
-    "replace": "        if declared.is_some_and(|d| d > n) {",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
+    "replace": "            Some(first) if first.len() > s.len() => return Err(ReadErr::Bad(\"bad Content-Length\")),",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_conflicting_content_lengths_are_400_over_tcp"

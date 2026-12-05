@@ -59,7 +59,7 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
         .assert_no_chain_split(phase, &survivors, None)
         .await?;
 
-    // Restart crashed nodes and verify WAL/fjall/LevelDB recovery + convergence!
+    // Restart crashed nodes and verify LevelDB / zenon-store (redb + HeightLog) recovery + convergence!
     cluster.nodes[1].start()?;
     cluster.nodes[4].start()?;
     cluster

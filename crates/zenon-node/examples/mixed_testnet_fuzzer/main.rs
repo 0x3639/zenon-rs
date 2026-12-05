@@ -203,6 +203,22 @@ async fn main() -> Result<()> {
             cluster
                 .wait_ready(&[0, 1, 2, 3, 4, 5], 3, std::time::Duration::from_secs(90))
                 .await?;
+            // Like go-zenon-v1's harness: let every node pass the highest frontier seen at restart
+            // before comparing chains, so forks left by an interrupted partition (Phase 8) can
+            // reorg onto the heavier chain first.
+            let mut max_h = 0;
+            for node in &cluster.nodes {
+                if let Ok(fm) = node.rpc.frontier_momentum().await {
+                    max_h = max_h.max(fm.height);
+                }
+            }
+            cluster
+                .wait_all_height(
+                    &[0, 1, 2, 3, 4, 5],
+                    max_h + 2,
+                    std::time::Duration::from_secs(180),
+                )
+                .await?;
             let h = cluster
                 .assert_no_chain_split("ResumeCheck", &[0, 1, 2, 3, 4, 5], Some(1))
                 .await?;

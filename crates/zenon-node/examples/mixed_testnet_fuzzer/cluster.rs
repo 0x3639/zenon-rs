@@ -22,7 +22,7 @@ use zenon_common::types::{
     LIBP2P_SPORK, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_SPORK, QSR_TOKEN_STANDARD,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_p2p::libp2p::peer_id_from_ecdsa;
+use zenon_p2p::modern::backend::peer_id_from_ecdsa;
 use zenon_vm::embedded::implementation::group_a::swap::pub_key_to_key_id_hash;
 use zenon_wallet::KeyStore;
 
@@ -460,9 +460,7 @@ impl MixedCluster {
 
             let enode_pk = enode_pubkey_hex(&net_sk);
             let enode = format!("enode://{enode_pk}@127.0.0.1:{p2p_port}");
-            let peer_id = peer_id_from_ecdsa(&net_sk)
-                .map_err(|e| anyhow!("derive libp2p peer_id: {e}"))?
-                .to_string();
+            let peer_id = peer_id_from_ecdsa(&net_sk).to_string();
             let multiaddr = format!("/ip4/127.0.0.1/tcp/{p2p_port}/p2p/{peer_id}");
 
             genesis_pillars.push(json!({

@@ -395,3 +395,101 @@ async fn test_event_loop_runs_our_slot_and_stop_joins_it() {
     assert_eq!(consensus.registered.lock().len(), 0);
     assert!(mgr.process(ours).await.is_none());
 }
+
+/// Carry-over: `PillarManager::process_supervised` passes the REAL slot deadline (derived from
+/// the event's `end_time` on the protocol clock) and the REAL event-loop cancel token to
+/// `supervise_slot`: a slot held running (its worker slot lock is taken) ends at the deadline
+/// when nothing cancels it, and ends at once when the event loop is cancelled long before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel() {
+    let clock = Arc::new(MockClock::from_unix(100));
+    let params = Arc::new(ProtocolParams::default().with_clock(clock));
+    let chain = TestChain::new(Arc::clone(&params));
+    let consensus = Arc::new(StubConsensus::new());
+    let broadcaster = Arc::new(GateBroadcaster { ready: true });
+    let mgr = new_pillar_with_params(
+        Arc::clone(&chain.chain),
+        Arc::clone(&consensus) as Arc<dyn zenon_consensus::Consensus>,
+        broadcaster,
+        params,
+    );
+    let kp = Arc::new(KeyPair::from_seed([0x66; 32]));
+    mgr.set_coin_base(Some(Arc::clone(&kp)));
+
+    // 1. Deadline: end_time = now + 1s -> slot deadline = now + 750ms (250ms end margin).
+    {
+        let event = ProducerEvent {
+            start_time: unix_secs_to_system_time(100),
+            end_time: unix_secs_to_system_time(101),
+            producer: kp.address,
+            name: "ours".into(),
+        };
+        let slot_lock = mgr.worker_for_test().hold_working();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let m = Arc::clone(&mgr);
+        let started = tokio::time::Instant::now();
+        let outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+            let end = m.process_supervised(event, &resolver).await;
+            let _ = tx.send(end);
+        });
+        let end = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("slot must end at its deadline")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(end, Some(SlotEnd::Deadline));
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_secs(5),
+            "deadline slot ended after {elapsed:?}"
+        );
+        drop(slot_lock);
+        tokio::time::timeout(Duration::from_secs(10), outer.wait())
+            .await
+            .expect("outer task finished");
+    }
+
+    // 2. Event-loop cancel long before a 1h deadline.
+    {
+        let event = ProducerEvent {
+            start_time: unix_secs_to_system_time(100),
+            end_time: unix_secs_to_system_time(3_700),
+            producer: kp.address,
+            name: "ours".into(),
+        };
+        let slot_lock = mgr.worker_for_test().hold_working();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let m = Arc::clone(&mgr);
+        let outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+            let end = m.process_supervised(event, &resolver).await;
+            let _ = tx.send(end);
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = tokio::time::Instant::now();
+        outer.force_stop();
+        let end = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("slot must end when the event loop is cancelled")
+            .unwrap();
+        assert_eq!(end, Some(SlotEnd::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(slot_lock);
+        tokio::time::timeout(Duration::from_secs(10), outer.wait())
+            .await
+            .expect("outer task finished");
+    }
+
+    // 3. An event that is not ours is not processed at all.
+    let foreign = ProducerEvent {
+        start_time: unix_secs_to_system_time(100),
+        end_time: unix_secs_to_system_time(110),
+        producer: Address::ZERO,
+        name: "other".into(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let m = Arc::clone(&mgr);
+    let _outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+        let _ = tx.send(m.process_supervised(foreign, &resolver).await);
+    });
+    assert_eq!(rx.await.unwrap(), None);
+    mgr.stop().await.expect("stop");
+}

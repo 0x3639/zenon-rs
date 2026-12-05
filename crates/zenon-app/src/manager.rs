@@ -70,7 +70,6 @@ impl Manager {
         flags: &ParsedFlags,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Self> {
-        ensure_no_fault_injection_hooks(zenon_node::BEND_FAULTS_COMPILED_IN)?;
         let node_config = make_config(flags)?;
         Self::with_node(node_config, fatal_policy)
     }
@@ -104,7 +103,6 @@ impl Manager {
         node_config: &mut Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Self> {
-        ensure_no_fault_injection_hooks(zenon_node::BEND_FAULTS_COMPILED_IN)?;
         node_config.make_paths_absolute()?;
         init_process_logging(&node_config.data_path, &node_config.log_level);
         Self::with_node(node_config.clone(), fatal_policy)
@@ -198,24 +196,6 @@ impl Manager {
             node.wait().await;
         }
     }
-}
-
-/// Refuses to build a node when this binary links the test-only `bend-faults` hooks.
-///
-/// Cargo unifies features across a workspace-wide build, so `cargo build --workspace
-/// --all-features` compiles `zenon-vm`'s fault-injection hooks into `znnd` and `libznn`; with
-/// them, `ZENON_BEND_FAULT=<name>` switches off consensus checks such as the balance check.
-/// Release builds with the feature already fail to compile; this also covers debug builds.
-/// Runs before any configuration, data-directory, or logging side effect.
-fn ensure_no_fault_injection_hooks(compiled_in: bool) -> Result<()> {
-    if compiled_in {
-        return Err(app_err!(
-            "refusing to start: this binary was built with the test-only `bend-faults` feature \
-             (for example by `cargo build --workspace --all-features`), which lets \
-             ZENON_BEND_FAULT disable consensus checks; rebuild without it"
-        ));
-    }
-    Ok(())
 }
 
 /// Spawns an OS signal handler listening for SIGINT and SIGTERM (Unix) / Ctrl-C
@@ -319,12 +299,5 @@ mod tests {
             Manager::empty().fatal_policy(),
             NodeFatalPolicy::ReturnError
         );
-    }
-
-    #[test]
-    fn fault_injection_hooks_refuse_to_build_a_node() {
-        let err = ensure_no_fault_injection_hooks(true).unwrap_err();
-        assert!(err.to_string().contains("bend-faults"), "got {err}");
-        assert!(ensure_no_fault_injection_hooks(false).is_ok());
     }
 }

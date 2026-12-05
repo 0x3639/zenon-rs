@@ -25,7 +25,7 @@ use zenon_common::encoding::hex::encode_hex;
 use zenon_common::types::Address;
 use zenon_genesis::{check_genesis, decode_genesis_config_json};
 use zenon_p2p::discover::pubkey_id;
-use zenon_p2p::libp2p::peer_id_from_ecdsa;
+use zenon_p2p::modern::backend::peer_id_from_ecdsa;
 use zenon_p2p::{generate_key, load_ecdsa, save_ecdsa};
 use zenon_wallet::{entropy_from_mnemonic, KeyStore};
 
@@ -291,8 +291,7 @@ fn run_in(base_dir: &Path, force: bool) -> Result<()> {
     for p in PILLARS {
         let k = load_ecdsa(p.dir(base_dir).join("network-private-key"))
             .map_err(|err| app_err!("load p2p key for {}: {err}", p.role))?;
-        let pid = peer_id_from_ecdsa(&k)
-            .map_err(|err| app_err!("derive libp2p peer ID for {}: {err}", p.role))?;
+        let pid = peer_id_from_ecdsa(&k);
         let maddr = format!("/ip4/{}/tcp/35995/p2p/{}", p.ip, pid);
         maddrs.insert(p.role, maddr.clone());
 

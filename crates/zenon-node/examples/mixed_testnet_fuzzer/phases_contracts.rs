@@ -59,11 +59,38 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Waits for `conf_h + 1` on BOTH `go` and `rs` so embedded contract auto-receives generated
 /// after `conf_h` have landed and been applied identically on both nodes.
-async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, conf_h: u64) -> Result<()> {
-    let target = conf_h + 1;
+/// Waits until the embedded contract has received `send` and that receive block (with the
+/// contract's descendant sends) is confirmed on both nodes.
+///
+/// The receive does not always land in the momentum right after the send: a `go-zenon`
+/// producer creates embedded autoreceives only after its own momentum, and a node that gets
+/// such a block before the momentum it acknowledges drops it ("momentum-acknowledged points
+/// to missing momentum") and creates it again after its next momentum, one slot later (seen
+/// in the Phase 8 Gate 5 run, where waiting for `conf_h + 1` let a Token transfer run before
+/// the Mint had paid out).
+async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, send: Hash) -> Result<()> {
+    let start = std::time::Instant::now();
+    let receive = loop {
+        if let Ok(Some(blk)) = go.block_by_hash(send).await {
+            if let Some(h) = blk
+                .pointer("/pairedAccountBlock/hash")
+                .and_then(Value::as_str)
+            {
+                break Hash::from_hex_panic(h);
+            }
+        }
+        if start.elapsed() >= CONFIRM_TIMEOUT {
+            bail!(
+                "{}: contract receive of {send} not found within {}s",
+                go.name,
+                CONFIRM_TIMEOUT.as_secs()
+            );
+        }
+        sleep(Duration::from_millis(500)).await;
+    };
     tokio::try_join!(
-        go.wait_height(target, CONFIRM_TIMEOUT),
-        rs.wait_height(target, CONFIRM_TIMEOUT),
+        go.wait_confirmed(receive, CONFIRM_TIMEOUT),
+        rs.wait_confirmed(receive, CONFIRM_TIMEOUT),
     )?;
     Ok(())
 }
@@ -884,7 +911,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             AbiValue::Bool(true),
         ],
     )?;
-    let (_, issue_h) = u3
+    let (issue_tx, _) = u3
         .send_and_confirm_both(
             &go1,
             &rs1,
@@ -895,7 +922,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, issue_h).await?;
+    wait_contract_settle(&go1, &rs1, issue_tx.hash).await?;
     u3.receive_all_both(&rs1, &go1, CONFIRM_TIMEOUT).await?;
     // Look up the newly issued ZTS from embedded.token.getByOwner on BOTH Go and Rust!
     let go_toks: Value = go1
@@ -926,7 +953,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .ok_or_else(|| anyhow!("issued token {tok_sym} not found: {go_toks}"))?;
     let custom_zts = ZenonTokenStandard::parse(zts_str).map_err(|e| anyhow!("parse zts: {e}"))?;
     // Mint 500 FUZZ to u4
-    let (_, mint_h) = u3
+    let (mint_tx, _) = u3
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -945,7 +972,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, mint_h).await?;
+    wait_contract_settle(&go1, &rs1, mint_tx.hash).await?;
     u4.receive_all_both(&go1, &rs1, CONFIRM_TIMEOUT).await?;
     // Transfer 100 FUZZ from u4 to u5, and Burn 50 FUZZ from u4
     let (_, _) = u4
@@ -1079,7 +1106,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             .as_u64()
             .or_else(|| qsr_cost_val.as_str().and_then(|s| s.parse().ok()))
             .unwrap_or(150_000 * 100_000_000);
-        let (_, dep_h) = u5
+        let (dep_tx, _) = u5
             .send_and_confirm_both(
                 &rs1,
                 &go1,
@@ -1090,7 +1117,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, dep_h).await?;
+        wait_contract_settle(&go1, &rs1, dep_tx.hash).await?;
         let (_, _) = u5
             .send_and_confirm_both(
                 &go1,
@@ -1174,7 +1201,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .await
         .unwrap_or(Value::Null);
     if existing_sentinel.is_null() {
-        let (_, sdep_h) = u6
+        let (sdep_tx, _) = u6
             .send_and_confirm_both(
                 &go1,
                 &rs1,
@@ -1185,7 +1212,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, sdep_h).await?;
+        wait_contract_settle(&go1, &rs1, sdep_tx.hash).await?;
         let (_, _) = u6
             .send_and_confirm_both(
                 &rs1,
@@ -1296,7 +1323,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     );
 
     // --- 6. ACCELERATOR: CreateProject, VoteByName (Go + Rust Pillars -> quorum!), VoteByProdAddress, AddPhase, UpdatePhase, Donate ---
-    let (proj_tx, proj_h) = u3
+    let (proj_tx, _) = u3
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1317,7 +1344,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, proj_h).await?;
+    wait_contract_settle(&go1, &rs1, proj_tx.hash).await?;
     let proj_id = proj_tx.hash;
     // Vote YES from 4 Pillars (2 Go owners via VoteByName + 2 Rust producers via VoteByProdAddress)!
     for idx in [0usize, 1usize] {
@@ -1570,7 +1597,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     }
 
     // 8a. Ed25519 PTLC Create + Unlock!
-    let (ptlc_ed, ptlc_ed_h) = u2
+    let (ptlc_ed, _) = u2
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1590,7 +1617,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_ed_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_ed.hash).await?;
     let unlock_msg =
         get_ptlc_unlock_message(CHAIN_ID, POINT_TYPE_ED25519, ptlc_ed.hash, u3.address);
     let unlock_sig = u3.keypair.sign(&unlock_msg).to_vec();
@@ -1615,7 +1642,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     let bip340_sk = k256::schnorr::SigningKey::from_bytes(&[0x42u8; 32])
         .map_err(|e| anyhow!("bip340 sk: {e}"))?;
     let bip340_pk = bip340_sk.verifying_key().to_bytes().to_vec();
-    let (ptlc_bip, ptlc_bip_h) = u2
+    let (ptlc_bip, _) = u2
         .send_and_confirm_both(
             &go1,
             &rs1,
@@ -1635,7 +1662,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_bip_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_bip.hash).await?;
     let proxy_msg = get_ptlc_unlock_message(CHAIN_ID, POINT_TYPE_BIP340, ptlc_bip.hash, u4.address);
     let proxy_sig = bip340_sk
         .sign_raw(&proxy_msg, &[0x11u8; 32])
@@ -1672,7 +1699,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .to_encoded_point(true)
         .as_bytes()
         .to_vec();
-    let (ptlc_secp, ptlc_secp_h) = u2
+    let (ptlc_secp, _) = u2
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1692,7 +1719,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_secp_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_secp.hash).await?;
     let (_, _) = u3
         .send_and_confirm_both(
             &go1,
@@ -1822,7 +1849,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         let swap_sig =
             sign_retrieve_assets_message(u5.address, &swap0.secp_priv, &swap0.pub_key_b64)
                 .map_err(|e| anyhow!("sign swap retrieve: {e}"))?;
-        let (_, swap_h) = u5
+        let (swap_tx, _) = u5
             .send_and_confirm_both(
                 &rs1,
                 &go1,
@@ -1840,7 +1867,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, swap_h).await?;
+        wait_contract_settle(&go1, &rs1, swap_tx.hash).await?;
         u5.receive_all_both(&go1, &rs1, CONFIRM_TIMEOUT).await?;
     }
     println!("  [OK] 9/12 Swap (RetrieveAssets valid secp256k1 claim + invalid sig refusal).");

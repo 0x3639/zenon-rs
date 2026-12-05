@@ -560,5 +560,56 @@ func runP2PHelper() *P2PVectors {
 		Frames: frames,
 	}
 
+	// 6. Post-Libp2pSpork wire encodings from the real go-libp2p / go-libp2p-kad-dht code
+	//    (run inside go-zenon's p2p/libp2p package, which requires those modules).
+	out.Libp2pWire = libp2pWireVectors(plibp2p.OracleLibp2pWire(newDetSHA3Rand("zenon-p2p-a-libp2p-wire-v1")))
+
+	return out
+}
+
+func libp2pWireVectors(w plibp2p.OracleWire) Libp2pWireVectors {
+	var out Libp2pWireVectors
+	for _, n := range w.Noise {
+		out.NoisePayloads = append(out.NoisePayloads, NoisePayloadVector{
+			Name:           n.Name,
+			KeyType:        n.KeyType,
+			PrivateKeyHex:  toHex(n.PrivRaw),
+			PublicKeyPBHex: toHex(n.PubPB),
+			PeerID:         n.PeerID,
+			StaticPubHex:   toHex(n.StaticPub),
+			PayloadPBHex:   toHex(n.Payload),
+			IdentitySigHex: toHex(n.Sig),
+		})
+	}
+	for _, k := range w.Kad {
+		var closer []KadPeerVector
+		for _, c := range k.Closer {
+			var addrs []string
+			for _, a := range c.Addrs {
+				addrs = append(addrs, toHex(a))
+			}
+			closer = append(closer, KadPeerVector{PeerID: c.PeerID, AddrsHex: addrs, Connection: c.Connection})
+		}
+		out.KadMessages = append(out.KadMessages, KadMessageVector{
+			Name:        k.Name,
+			MsgType:     k.MsgType,
+			KeyHex:      toHex(k.Key),
+			CloserPeers: closer,
+			PBHex:       toHex(k.PB),
+		})
+	}
+	var listen []string
+	for _, a := range w.Identify.ListenAddrs {
+		listen = append(listen, toHex(a))
+	}
+	out.Identify = IdentifyVector{
+		ProtocolVersion: w.Identify.ProtocolVersion,
+		AgentVersion:    w.Identify.AgentVersion,
+		PublicKeyPBHex:  toHex(w.Identify.PubPB),
+		ListenAddrsHex:  listen,
+		ObservedAddrHex: toHex(w.Identify.Observed),
+		Protocols:       w.Identify.Protocols,
+		PBHex:           toHex(w.Identify.PB),
+	}
 	return out
 }

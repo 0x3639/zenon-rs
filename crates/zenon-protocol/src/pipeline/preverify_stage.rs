@@ -124,12 +124,22 @@ pub fn preverify_account_block_cached(
     flags
 }
 
-/// Stateless momentum + account-blocks pre-verification backed by `vk_cache` (NEVER rejects early!).
+/// Stage-2 check results for one momentum (everything in [`PreverifiedMomentum`] except the
+/// momentum itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreverifyChecks {
+    pub mom_hash_valid: bool,
+    pub mom_sig_checked: bool,
+    pub mom_sig_valid: bool,
+    pub block_flags: Vec<PreverifiedFlags>,
+}
+
+/// Computes the stateless Stage-2 checks for `detailed` (hash, Ed25519 seal, per-block flags).
 #[must_use]
-pub fn preverify_momentum_cached(
-    detailed: DetailedMomentum,
+pub fn preverify_checks_cached(
+    detailed: &DetailedMomentum,
     vk_cache: &mut VerifyingKeyCache,
-) -> PreverifiedMomentum {
+) -> PreverifyChecks {
     let mom = &detailed.momentum;
     let mom_hash_valid = mom.compute_hash() == mom.hash;
     let (mom_sig_checked, mom_sig_valid) =
@@ -146,15 +156,52 @@ pub fn preverify_momentum_cached(
         .iter()
         .map(|b| preverify_account_block_cached(b, vk_cache))
         .collect();
-    PreverifiedMomentum {
-        detailed,
-        mom_hash_checked: true,
+    PreverifyChecks {
         mom_hash_valid,
         mom_sig_checked,
         mom_sig_valid,
         block_flags,
     }
 }
+
+/// Stateless momentum + account-blocks pre-verification backed by `vk_cache` (NEVER rejects early!).
+#[must_use]
+pub fn preverify_momentum_cached(
+    detailed: DetailedMomentum,
+    vk_cache: &mut VerifyingKeyCache,
+) -> PreverifiedMomentum {
+    let checks = preverify_checks_cached(&detailed, vk_cache);
+    with_checks(detailed, checks)
+}
+
+fn with_checks(detailed: DetailedMomentum, checks: PreverifyChecks) -> PreverifiedMomentum {
+    PreverifiedMomentum {
+        detailed,
+        mom_hash_checked: true,
+        mom_hash_valid: checks.mom_hash_valid,
+        mom_sig_checked: checks.mom_sig_checked,
+        mom_sig_valid: checks.mom_sig_valid,
+        block_flags: checks.block_flags,
+    }
+}
+
+/// Output for a momentum whose Stage-2 checks panicked: nothing is marked pre-verified, so
+/// Stage 4 recomputes every hash, signature and PoW check itself (Stage 2 never rejects).
+fn unchecked(detailed: DetailedMomentum) -> PreverifiedMomentum {
+    let n = detailed.account_blocks.len();
+    PreverifiedMomentum {
+        detailed,
+        mom_hash_checked: false,
+        mom_hash_valid: false,
+        mom_sig_checked: false,
+        mom_sig_valid: false,
+        block_flags: vec![PreverifiedFlags::empty(); n],
+    }
+}
+
+/// Stage-2 check function run by each worker (injectable in tests).
+pub type PreverifyCheckFn =
+    Arc<dyn Fn(&DetailedMomentum, &mut VerifyingKeyCache) -> PreverifyChecks + Send + Sync>;
 
 /// Output emitted in strict submission order from Stage 2 to Stage 3 / Stage 4.
 #[derive(Debug, Clone)]
@@ -183,6 +230,25 @@ pub struct PreverifyPool {
 impl PreverifyPool {
     /// Spawns `num_threads` dedicated OS threads (`0` = `std::thread::available_parallelism()`).
     pub fn spawn(num_threads: usize, vk_cache_cap: usize, queue_cap: usize) -> Self {
+        Self::spawn_with_checks(
+            num_threads,
+            vk_cache_cap,
+            queue_cap,
+            Arc::new(preverify_checks_cached),
+        )
+    }
+
+    /// Like [`PreverifyPool::spawn`] with an explicit Stage-2 check function.
+    ///
+    /// A panic inside `checks` is contained to its momentum: that item is emitted as
+    /// [`PreverifiedMomentum`] with nothing checked (Stage 4 fully re-verifies it), the worker keeps
+    /// running, and ordered reassembly never waits on a sequence number that will not arrive.
+    pub fn spawn_with_checks(
+        num_threads: usize,
+        vk_cache_cap: usize,
+        queue_cap: usize,
+        checks: PreverifyCheckFn,
+    ) -> Self {
         let threads = if num_threads == 0 {
             thread::available_parallelism()
                 .map(|n| n.get())
@@ -200,6 +266,7 @@ impl PreverifyPool {
         for idx in 0..threads {
             let rx = Arc::clone(&shared_rx);
             let tx = out_tx.clone();
+            let checks = Arc::clone(&checks);
             let handle = thread::Builder::new()
                 .name(format!("zenon-stage2-preverify-{idx}"))
                 .spawn(move || {
@@ -212,7 +279,22 @@ impl PreverifyPool {
                         let Ok(work) = item else {
                             break;
                         };
-                        let preverified = preverify_momentum_cached(work.detailed, &mut vk_cache);
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            checks(&work.detailed, &mut vk_cache)
+                        }));
+                        let preverified = match outcome {
+                            Ok(c) => with_checks(work.detailed, c),
+                            Err(_) => {
+                                // The cache may hold a half-updated entry: start a fresh one.
+                                vk_cache = VerifyingKeyCache::new(vk_cache_cap);
+                                zenon_common::zwarn!(
+                                    target: zenon_common::logs::targets::PROTOCOL,
+                                    seq = work.seq,
+                                    "Stage-2 pre-verification panicked; Stage 4 re-verifies the momentum"
+                                );
+                                unchecked(work.detailed)
+                            }
+                        };
                         if tx
                             .send(Stage2Output {
                                 seq: work.seq,

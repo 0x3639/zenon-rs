@@ -1,11 +1,11 @@
 //! Kademlia-style discovery routing table (`p2p/discover/table.go`).
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
-//! - `state` (`parking_lot::Mutex<TableState>`) protects buckets, nursery, and hooks.
-//! - `bond_state` (`parking_lot::Mutex<BondState>`) protects the in-flight `bonding` map
+//! - `state` (`zenon_common::sync::Mutex<TableState>`) protects buckets, nursery, and hooks.
+//! - `bond_state` (`zenon_common::sync::Mutex<BondState>`) protects the in-flight `bonding` map
 //!   and the `inbound` permit set.
 //! - NEVER hold `state` while acquiring `bond_state` or waiting on `bondslots` / network I/O.
-//! - NEVER hold any `parking_lot` mutex across `.await`.
+//! - NEVER hold either of these synchronous mutexes across `.await`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

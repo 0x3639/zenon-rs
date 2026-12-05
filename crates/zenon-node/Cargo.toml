@@ -5,10 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-default = []
-bend-faults = ["zenon-vm/bend-faults"]
-
 [dependencies]
 k256.workspace = true
 serde.workspace = true

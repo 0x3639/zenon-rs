@@ -3,33 +3,39 @@
 //! ## Cutover Schedule (`ARCHITECTURE_UPGRADE_PLAN.md` §2 & Phase 8)
 //! - **Phase 6–7:** Built, hardened (bounded Yamux queues, canonical PeerId derivation, progressive
 //!   `/znn/eth/1` allocation, `max_peers`/`max_inbound_per_ip`/bounded Kademlia caps), and verified
-//!   in-process against `rust-libp2p` (`tests/p2p_a_interop.rs`). `SwitcherServer` continues serving
-//!   `rust-libp2p` as the active post-`Libp2pSpork` backend through Phase 7 so 3-way live interop
-//!   (`P2P-A <-> rust-libp2p <-> go-zenon`/`go-zenon-v1`) runs in-process before eviction.
-//! - **Phase 8:** `SwitcherServer` cuts over atomically to `P2P-A` as the sole post-`Libp2pSpork`
-//!   backend and `libp2p` + `libp2p-stream` are evicted from the workspace (`-251` lockfile crates).
+//!   in-process against `rust-libp2p`.
+//! - **Phase 8:** `SwitcherServer` cut over to P2P-A as the sole post-`Libp2pSpork` backend
+//!   ([`backend::ModernBackend`], the Zenon-level `p2p/libp2p/server.go` port running on
+//!   [`ModernServer`]); `libp2p` + `libp2p-stream` were evicted from the workspace after live
+//!   3-way interop (`P2P-A <-> rust-libp2p <-> go-zenon`, secp256k1 and Ed25519 identities).
 //!
 //! Submodules:
 //! - `chacha20poly1305`: RFC 8439 ChaCha20-Poly1305 AEAD (verified against RFC 8439 + vendored 325-case Wycheproof suite)
 //! - `multistream`: Multistream-select 1.0 (`/multistream/1.0.0`, `na` fallback)
 //! - `noise`: `Noise_XX_25519_ChaChaPoly_SHA256` (Secp256k1 & Ed25519 canonical PeerIds)
-//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + `WindowUpdate` flow control + `256` stream cap + bounded queues)
+//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` stream cap + bounded queues)
 //! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`, `/znn/eth/1`
-//! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer + inbound substream router.
+//! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
+//! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
+//! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer, identify-on-connect,
+//!   Kademlia lookups and the inbound substream router.
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod chacha20poly1305;
+pub mod multiaddr;
 pub mod multistream;
 pub mod noise;
 pub mod protocols;
 pub mod yamux;
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,13 +52,29 @@ use self::noise::{
 use self::protocols::{
     encode_tcp_multiaddr, request_find_node, request_identify, request_ping, serve_identify,
     serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError,
-    ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_PROTOCOL_ID, PING_PROTOCOL_ID,
-    ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
+    ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID,
+    PING_PROTOCOL_ID, ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
 };
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on the identify-on-connect exchange.
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one Kademlia `FIND_NODE` request (dial + stream + response).
+const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kademlia lookup parallelism (`alpha`).
+pub const KAD_ALPHA: usize = 3;
+
+/// Maximum concurrent sessions kept per remote peer (simultaneous-dial tolerance); the oldest
+/// session is closed cleanly when a newer one would exceed the cap.
+pub const MAX_SESSIONS_PER_PEER: usize = 2;
+
+/// Maximum advertised listen addresses accepted from one Identify payload.
+const MAX_IDENTIFY_LISTEN_ADDRS: usize = 16;
 
 /// Error returned by [`ModernServer`] and [`ModernPeerSession`].
 #[derive(Debug)]
@@ -63,6 +85,10 @@ pub enum ModernError {
     Yamux(YamuxError),
     Protocol(ProtocolError),
     Timeout,
+    /// The local `max_peers` cap refused a new peer session.
+    MaxPeers,
+    /// The server was stopped.
+    Stopped,
 }
 
 impl fmt::Display for ModernError {
@@ -74,6 +100,8 @@ impl fmt::Display for ModernError {
             Self::Yamux(e) => write!(f, "modern p2p yamux error: {e}"),
             Self::Protocol(e) => write!(f, "modern p2p protocol error: {e}"),
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
+            Self::MaxPeers => f.write_str("modern p2p max peers reached"),
+            Self::Stopped => f.write_str("modern p2p server stopped"),
         }
     }
 }
@@ -117,7 +145,7 @@ pub struct ModernConfig {
     pub agent_version: String,
     pub enable_kad: bool,
     pub handshake_timeout: Duration,
-    /// Maximum active authenticated peer sessions (prevents resource exhaustion).
+    /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
     /// Maximum concurrent inbound TCP connections accepted from a single remote IP.
     pub max_inbound_per_ip: usize,
@@ -136,10 +164,31 @@ impl Default for ModernConfig {
     }
 }
 
+/// Connection lifecycle notifications emitted by [`ModernServer::bind_with_events`].
+#[derive(Clone, Debug)]
+pub enum ModernEvent {
+    /// A new authenticated session was established (`first` = the peer had no live session).
+    Connected {
+        peer_id: ModernPeerId,
+        remote_addr: SocketAddr,
+        local_addr: SocketAddr,
+        inbound: bool,
+        first: bool,
+    },
+    /// The peer's last live session ended.
+    Disconnected { peer_id: ModernPeerId },
+    /// The remote answered the identify-on-connect `/ipfs/id/1.0.0` request.
+    Identified {
+        peer_id: ModernPeerId,
+        info: IdentifyInfo,
+    },
+}
+
 /// An incoming `/znn/eth/1` stream accepted by [`ModernServer`].
 pub struct IncomingEthStream {
     pub remote_peer_id: ModernPeerId,
     pub remote_addr: SocketAddr,
+    pub local_addr: SocketAddr,
     pub stream: ModernEthStream<YamuxStream>,
 }
 
@@ -148,6 +197,8 @@ pub struct ModernPeerSession {
     remote_peer_id: ModernPeerId,
     remote_public_key: ModernPublicKey,
     remote_addr: SocketAddr,
+    local_addr: SocketAddr,
+    inbound: bool,
     yamux: Arc<YamuxSession>,
 }
 
@@ -173,11 +224,32 @@ impl ModernPeerSession {
         self.remote_addr
     }
 
+    /// Returns the local TCP socket address of this connection.
+    #[inline]
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns `true` when the remote dialed us.
+    #[inline]
+    #[must_use]
+    pub fn is_inbound(&self) -> bool {
+        self.inbound
+    }
+
     /// Returns a reference to the underlying [`YamuxSession`].
     #[inline]
     #[must_use]
     pub fn yamux(&self) -> &Arc<YamuxSession> {
         &self.yamux
+    }
+
+    /// Returns `true` once the underlying Yamux session closed.
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.yamux.is_closed()
     }
 
     /// Opens a new Yamux substream and negotiates `protocol` via multistream-select 1.0.
@@ -211,9 +283,26 @@ impl ModernPeerSession {
         Ok(ModernEthStream::new(stream))
     }
 
-    /// Gracefully closes the Yamux session.
+    /// Gracefully closes the Yamux session (`GoAway` + flush, then teardown).
     pub async fn close(&self) {
         self.yamux.close().await;
+    }
+}
+
+/// Source of inbound TCP connections for the accept loop (a real [`TcpListener`] in production;
+/// tests inject transient accept errors through it).
+pub trait InboundListener: Send + 'static {
+    /// Accepts the next inbound connection.
+    fn accept_conn(
+        &mut self,
+    ) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_;
+}
+
+impl InboundListener for TcpListener {
+    fn accept_conn(
+        &mut self,
+    ) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_ {
+        TcpListener::accept(self)
     }
 }
 
@@ -223,9 +312,16 @@ struct ServerShared {
     listen_addr: SocketAddr,
     config: ModernConfig,
     kad_table: RwLock<KadRoutingTable>,
-    peers: Mutex<HashMap<ModernPeerId, Arc<ModernPeerSession>, RandomState>>,
-    inbound_by_ip: Mutex<HashMap<std::net::IpAddr, usize, RandomState>>,
+    /// Live sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]).
+    peers: Mutex<HashMap<ModernPeerId, Vec<Arc<ModernPeerSession>>, RandomState>>,
+    inbound_by_ip: Mutex<HashMap<IpAddr, usize, RandomState>>,
+    /// Local interface IPs learned from established connections (used when listening on an
+    /// unspecified address so Identify advertises dialable addresses).
+    interface_ips: RwLock<BTreeSet<IpAddr>>,
+    /// Extra advertised addresses (confirmed observed / NAT-mapped), set by the backend.
+    extra_advertised: RwLock<Vec<Vec<u8>>>,
     eth_tx: mpsc::Sender<IncomingEthStream>,
+    events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
     cancel: CancellationToken,
 }
 
@@ -243,12 +339,48 @@ impl ServerShared {
         }
     }
 
+    fn emit(&self, event: ModernEvent) {
+        if let Some(tx) = &self.events_tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// Addresses advertised in Identify `listenAddrs` (and returned by
+    /// [`ModernServer::advertised_addrs`]).
+    fn advertised_addrs(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let port = self.listen_addr.port();
+        if self.listen_addr.ip().is_unspecified() {
+            let want_v4 = self.listen_addr.is_ipv4();
+            for ip in self.interface_ips.read().iter() {
+                let matches_family = match ip {
+                    IpAddr::V4(_) => true,
+                    IpAddr::V6(_) => !want_v4,
+                };
+                if matches_family {
+                    out.push(encode_tcp_multiaddr(SocketAddr::new(*ip, port)));
+                }
+            }
+        } else {
+            out.push(encode_tcp_multiaddr(self.listen_addr));
+        }
+        for extra in self.extra_advertised.read().iter() {
+            if !out.contains(extra) {
+                out.push(extra.clone());
+            }
+        }
+        if out.is_empty() {
+            out.push(encode_tcp_multiaddr(self.listen_addr));
+        }
+        out
+    }
+
     fn local_identify_info(&self, observed_addr: SocketAddr) -> IdentifyInfo {
         IdentifyInfo {
             protocol_version: self.config.protocol_version.clone(),
             agent_version: self.config.agent_version.clone(),
             public_key_pb: self.identity.public_key().encode_protobuf(),
-            listen_addrs: vec![encode_tcp_multiaddr(self.listen_addr)],
+            listen_addrs: self.advertised_addrs(),
             observed_addr: encode_tcp_multiaddr(observed_addr),
             protocols: self
                 .supported_protocols()
@@ -256,6 +388,89 @@ impl ServerShared {
                 .map(str::to_owned)
                 .collect(),
         }
+    }
+
+    fn distinct_peer_count(&self) -> usize {
+        self.peers.lock().len()
+    }
+
+    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, emitting
+    /// `Connected` while `peers` is held (so event order strictly matches table-transition order
+    /// even when closing an evicted session stalls), and closing evicted sessions outside the lock.
+    async fn admit_session(&self, session: &Arc<ModernPeerSession>) -> Result<(), ModernError> {
+        let admitted: Result<Vec<Arc<ModernPeerSession>>, ModernError> = {
+            let mut peers = self.peers.lock();
+            let known = peers.contains_key(&session.remote_peer_id);
+            if self.cancel.is_cancelled() {
+                Err(ModernError::Stopped)
+            } else if !known && peers.len() >= self.config.max_peers {
+                Err(ModernError::MaxPeers)
+            } else {
+                let list = peers.entry(session.remote_peer_id.clone()).or_default();
+                list.retain(|s| !s.is_closed());
+                let first = list.is_empty();
+                list.push(Arc::clone(session));
+                let mut evicted = Vec::new();
+                while list.len() > MAX_SESSIONS_PER_PEER {
+                    evicted.push(list.remove(0));
+                }
+                self.emit(ModernEvent::Connected {
+                    peer_id: session.remote_peer_id.clone(),
+                    remote_addr: session.remote_addr,
+                    local_addr: session.local_addr,
+                    inbound: session.inbound,
+                    first,
+                });
+                Ok(evicted)
+            }
+        };
+        let evicted = match admitted {
+            Ok(list) => list,
+            Err(err) => {
+                session.close().await;
+                return Err(err);
+            }
+        };
+        if !session.local_addr.ip().is_unspecified() {
+            self.interface_ips.write().insert(session.local_addr.ip());
+        }
+        for old in evicted {
+            old.close().await;
+        }
+        Ok(())
+    }
+
+    /// Removes `session` from the peer table, emitting `Disconnected` while `peers` is still held
+    /// when it was the peer's last live session so `Disconnected` can never overtake a concurrent
+    /// `Connected` for the same peer.
+    fn remove_session(&self, session: &Arc<ModernPeerSession>) {
+        let mut peers = self.peers.lock();
+        let last = match peers.get_mut(&session.remote_peer_id) {
+            Some(list) => {
+                let before = list.len();
+                list.retain(|s| !Arc::ptr_eq(s, session) && !s.is_closed());
+                if list.is_empty() {
+                    peers.remove(&session.remote_peer_id);
+                    before > 0
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if last {
+            self.emit(ModernEvent::Disconnected {
+                peer_id: session.remote_peer_id.clone(),
+            });
+        }
+        drop(peers);
+    }
+
+    fn newest_session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
+        self.peers
+            .lock()
+            .get(peer_id)
+            .and_then(|list| list.iter().rev().find(|s| !s.is_closed()).cloned())
     }
 }
 
@@ -276,6 +491,33 @@ impl ModernServer {
     ) -> Result<Self, ModernError> {
         let listener = TcpListener::bind(listen_addr).await?;
         let actual_addr = listener.local_addr()?;
+        Ok(Self::start(listener, actual_addr, identity, config, None))
+    }
+
+    /// Like [`ModernServer::bind`], additionally returning the [`ModernEvent`] stream (connection
+    /// established / closed, identify results) consumed by the Zenon backend.
+    pub async fn bind_with_events(
+        listen_addr: SocketAddr,
+        identity: ModernIdentity,
+        config: ModernConfig,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ModernEvent>), ModernError> {
+        let listener = TcpListener::bind(listen_addr).await?;
+        let actual_addr = listener.local_addr()?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        Ok((
+            Self::start(listener, actual_addr, identity, config, Some(tx)),
+            rx,
+        ))
+    }
+
+    /// Starts serving on an arbitrary [`InboundListener`] (tests inject accept errors).
+    pub fn start<L: InboundListener>(
+        listener: L,
+        listen_addr: SocketAddr,
+        identity: ModernIdentity,
+        config: ModernConfig,
+        events_tx: Option<mpsc::UnboundedSender<ModernEvent>>,
+    ) -> Self {
         let local_peer_id = identity.peer_id();
         let (eth_tx, eth_rx) = mpsc::channel(256);
         let cancel = CancellationToken::new();
@@ -283,7 +525,7 @@ impl ModernServer {
         let shared = Arc::new(ServerShared {
             identity,
             local_peer_id,
-            listen_addr: actual_addr,
+            listen_addr,
             config,
             kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
@@ -291,7 +533,10 @@ impl ModernServer {
                 HashMap::with_hasher(RandomState::new()),
                 lock_rank::L5,
             ),
+            interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
+            extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
             eth_tx,
+            events_tx,
             cancel,
         });
 
@@ -300,11 +545,11 @@ impl ModernServer {
             run_accept_loop(listener, accept_shared).await;
         });
 
-        Ok(Self {
+        Self {
             shared,
             eth_rx: tokio::sync::Mutex::new(eth_rx),
             accept_task,
-        })
+        }
     }
 
     /// Returns the actual bound TCP socket address.
@@ -321,6 +566,17 @@ impl ModernServer {
         &self.shared.local_peer_id
     }
 
+    /// Returns the binary multiaddrs this server advertises in Identify `listenAddrs`.
+    #[must_use]
+    pub fn advertised_addrs(&self) -> Vec<Vec<u8>> {
+        self.shared.advertised_addrs()
+    }
+
+    /// Replaces the extra advertised addresses (confirmed observed / NAT-mapped external addrs).
+    pub fn set_extra_advertised_addrs(&self, addrs: Vec<Vec<u8>>) {
+        *self.shared.extra_advertised.write() = addrs;
+    }
+
     /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
         self.shared
@@ -329,59 +585,267 @@ impl ModernServer {
             .upsert(peer_id, addrs, KAD_CONN_CONNECTED);
     }
 
+    /// Removes a peer from the Kademlia routing table (e.g. after every address failed).
+    pub fn remove_kad_peer(&self, peer_id: &ModernPeerId) {
+        self.shared.kad_table.write().remove(peer_id);
+    }
+
+    /// Returns every Kademlia routing-table entry.
+    #[must_use]
+    pub fn kad_peers(&self) -> Vec<KadPeer> {
+        let table = self.shared.kad_table.read();
+        table.closest_peers(self.shared.local_peer_id.as_bytes(), usize::MAX)
+    }
+
+    /// Returns up to `limit` routing-table entries closest to `key`.
+    #[must_use]
+    pub fn closest_kad_peers(&self, key: &[u8], limit: usize) -> Vec<KadPeer> {
+        self.shared.kad_table.read().closest_peers(key, limit)
+    }
+
+    /// Returns `true` when at least one live session to `peer_id` exists.
+    #[must_use]
+    pub fn is_connected(&self, peer_id: &ModernPeerId) -> bool {
+        self.shared.newest_session(peer_id).is_some()
+    }
+
+    /// Returns the newest live session to `peer_id`.
+    #[must_use]
+    pub fn session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
+        self.shared.newest_session(peer_id)
+    }
+
+    /// Returns the number of distinct peers with a live session.
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.shared.distinct_peer_count()
+    }
+
+    /// Returns the distinct peers with a live session.
+    #[must_use]
+    pub fn connected_peers(&self) -> Vec<ModernPeerId> {
+        self.shared.peers.lock().keys().cloned().collect()
+    }
+
+    /// Synchronously closes every live session to `peer_id` ([`YamuxSession::begin_close`]):
+    /// once this returns the peer is no longer [`connected`](Self::is_connected), its streams are
+    /// reset and its `GoAway` is queued; each session's stream router finishes the teardown and
+    /// emits `Disconnected`. Callers may hold their own locks across this call.
+    pub fn close_peer_now(&self, peer_id: &ModernPeerId) {
+        let sessions: Vec<Arc<ModernPeerSession>> = self
+            .shared
+            .peers
+            .lock()
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_default();
+        for s in &sessions {
+            s.yamux.begin_close();
+        }
+    }
+
+    /// Closes every live session to `peer_id`.
+    pub async fn close_peer(&self, peer_id: &ModernPeerId) {
+        let sessions: Vec<Arc<ModernPeerSession>> = self
+            .shared
+            .peers
+            .lock()
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_default();
+        for s in &sessions {
+            s.close().await;
+        }
+        for s in &sessions {
+            self.shared.remove_session(s);
+        }
+    }
+
     /// Accepts the next incoming `/znn/eth/1` stream from any connected peer.
     pub async fn accept_eth_stream(&self) -> Option<IncomingEthStream> {
         self.eth_rx.lock().await.recv().await
     }
 
     /// Dials a remote libp2p / P2P-A peer over TCP, completing Multistream -> Noise XX ->
-    /// Multistream -> Yamux v0 and spawning the inbound substream router on the new session.
+    /// Multistream -> Yamux v0, admitting the session under `max_peers` (closing the new session
+    /// cleanly when the cap refuses it and closing any session it displaces), and spawning the
+    /// inbound substream router plus the identify-on-connect exchange.
     pub async fn dial(
         &self,
         addr: SocketAddr,
         expected_peer_id: Option<&ModernPeerId>,
     ) -> Result<Arc<ModernPeerSession>, ModernError> {
+        if self.shared.cancel.is_cancelled() {
+            return Err(ModernError::Stopped);
+        }
+        if let Some(pid) = expected_peer_id {
+            let known = self.shared.peers.lock().contains_key(pid);
+            if !known && self.shared.distinct_peer_count() >= self.shared.config.max_peers {
+                return Err(ModernError::MaxPeers);
+            }
+        }
         let timeout = self.shared.config.handshake_timeout;
         let fut = async {
             let mut tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
+            let local_addr = tcp.local_addr()?;
             let _ = dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
             let hs = handshake_initiator(tcp, &self.shared.identity, expected_peer_id).await?;
             let mut noise_stream = hs.stream;
             let _ = dialer_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
             let (nr, nw) = noise_stream.into_split();
             let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
-            Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux))
+            Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux, local_addr))
         };
 
-        let (remote_peer_id, remote_public_key, yamux) = tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ModernError::Timeout)??;
+        let (remote_peer_id, remote_public_key, yamux, local_addr) =
+            tokio::time::timeout(timeout, fut)
+                .await
+                .map_err(|_| ModernError::Timeout)??;
 
         let session = Arc::new(ModernPeerSession {
-            remote_peer_id: remote_peer_id.clone(),
+            remote_peer_id,
             remote_public_key,
             remote_addr: addr,
-            yamux: Arc::clone(&yamux),
+            local_addr,
+            inbound: false,
+            yamux,
         });
-
-        self.shared
-            .peers
-            .lock()
-            .insert(remote_peer_id.clone(), Arc::clone(&session));
-        self.shared.kad_table.write().upsert(
-            remote_peer_id.clone(),
-            vec![encode_tcp_multiaddr(addr)],
-            KAD_CONN_CONNECTED,
-        );
-
-        let router_shared = Arc::clone(&self.shared);
-        let router_session = Arc::clone(&session);
-        tokio::spawn(async move {
-            run_inbound_stream_router(router_shared, router_session).await;
-        });
-
+        self.shared.admit_session(&session).await?;
+        spawn_session_tasks(&self.shared, &session);
         Ok(session)
+    }
+
+    /// Runs an iterative Kademlia `FIND_NODE` lookup for `target_key` (`alpha` = [`KAD_ALPHA`],
+    /// `k` = [`KAD_K_VALUE`]) starting from the local routing table, dialing peers as needed.
+    /// Every discovered peer with addresses is added to the routing table; returns the `k`
+    /// closest peers found.
+    pub async fn kad_lookup(&self, target_key: &[u8]) -> Vec<KadPeer> {
+        if !self.shared.config.enable_kad {
+            return Vec::new();
+        }
+        let distance = |pid: &ModernPeerId| kad_distance(pid.as_bytes(), target_key);
+        let mut known: HashMap<ModernPeerId, KadPeer, RandomState> =
+            HashMap::with_hasher(RandomState::new());
+        for p in self.closest_kad_peers(target_key, KAD_K_VALUE) {
+            known.insert(p.peer_id.clone(), p);
+        }
+        let mut queried: HashSet<ModernPeerId, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        queried.insert(self.shared.local_peer_id.clone());
+
+        loop {
+            if self.shared.cancel.is_cancelled() {
+                break;
+            }
+            let mut ranked: Vec<&KadPeer> = known.values().collect();
+            ranked.sort_by_key(|p| distance(&p.peer_id));
+            let batch: Vec<KadPeer> = ranked
+                .into_iter()
+                .take(KAD_K_VALUE)
+                .filter(|p| !queried.contains(&p.peer_id))
+                .take(KAD_ALPHA)
+                .cloned()
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            for peer in &batch {
+                queried.insert(peer.peer_id.clone());
+            }
+            // Query up to `KAD_ALPHA` peers concurrently.
+            let mut it = batch.into_iter();
+            let (r1, r2, r3) = tokio::join!(
+                self.find_node_opt(it.next(), target_key),
+                self.find_node_opt(it.next(), target_key),
+                self.find_node_opt(it.next(), target_key),
+            );
+            let mut learned_any = false;
+            for res in [r1, r2, r3] {
+                let Some(Ok(found)) = res else {
+                    continue;
+                };
+                for kp in found {
+                    if kp.peer_id == self.shared.local_peer_id || kp.addrs.is_empty() {
+                        continue;
+                    }
+                    if !known.contains_key(&kp.peer_id) {
+                        learned_any = true;
+                    }
+                    self.shared.kad_table.write().upsert(
+                        kp.peer_id.clone(),
+                        kp.addrs.clone(),
+                        protocols::KAD_CONN_NOT_CONNECTED,
+                    );
+                    known.insert(kp.peer_id.clone(), kp);
+                }
+            }
+            if !learned_any
+                && known
+                    .values()
+                    .all(|p| queried.contains(&p.peer_id) || p.addrs.is_empty())
+            {
+                break;
+            }
+        }
+        let mut out: Vec<KadPeer> = known.into_values().collect();
+        out.sort_by_key(|p| distance(&p.peer_id));
+        out.truncate(KAD_K_VALUE);
+        out
+    }
+
+    async fn find_node_opt(
+        &self,
+        peer: Option<KadPeer>,
+        target: &[u8],
+    ) -> Option<Result<Vec<KadPeer>, ModernError>> {
+        match peer {
+            Some(p) => Some(self.find_node_via(p, target).await),
+            None => None,
+        }
+    }
+
+    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing its first dialable
+    /// TCP address.
+    async fn find_node_via(
+        &self,
+        peer: KadPeer,
+        target: &[u8],
+    ) -> Result<Vec<KadPeer>, ModernError> {
+        {
+            let fut = async {
+                let session = match self.session(&peer.peer_id) {
+                    Some(s) => s,
+                    None => {
+                        let mut last_err = ModernError::Timeout;
+                        let mut dialed = None;
+                        for raw in peer.addrs.iter().take(protocols::MAX_KAD_ADDRS_PER_PEER) {
+                            let Some(sa) = protocols::decode_tcp_multiaddr(raw) else {
+                                continue;
+                            };
+                            match self.dial(sa, Some(&peer.peer_id)).await {
+                                Ok(s) => {
+                                    dialed = Some(s);
+                                    break;
+                                }
+                                Err(e) => last_err = e,
+                            }
+                        }
+                        match dialed {
+                            Some(s) => s,
+                            None => {
+                                self.remove_kad_peer(&peer.peer_id);
+                                return Err(last_err);
+                            }
+                        }
+                    }
+                };
+                session.find_node(target).await
+            };
+            tokio::time::timeout(KAD_REQUEST_TIMEOUT, fut)
+                .await
+                .map_err(|_| ModernError::Timeout)?
+        }
     }
 
     /// Stops accepting new connections and closes all active peer sessions.
@@ -390,7 +854,7 @@ impl ModernServer {
         self.accept_task.abort();
         let active: Vec<Arc<ModernPeerSession>> = {
             let mut guard = self.shared.peers.lock();
-            guard.drain().map(|(_, s)| s).collect()
+            guard.drain().flat_map(|(_, s)| s).collect()
         };
         for s in active {
             s.close().await;
@@ -405,12 +869,64 @@ impl Drop for ModernServer {
     }
 }
 
-async fn run_accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
+/// XOR distance between the SHA-256 images of two Kademlia keys.
+fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let ha: [u8; 32] = Sha256::digest(a).into();
+    let hb: [u8; 32] = Sha256::digest(b).into();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = ha[i] ^ hb[i];
+    }
+    out
+}
+
+/// Spawns the per-session inbound substream router and the identify-on-connect exchange.
+fn spawn_session_tasks(shared: &Arc<ServerShared>, session: &Arc<ModernPeerSession>) {
+    let router_shared = Arc::clone(shared);
+    let router_session = Arc::clone(session);
+    tokio::spawn(async move {
+        run_inbound_stream_router(router_shared, router_session).await;
+    });
+
+    let id_shared = Arc::clone(shared);
+    let id_session = Arc::clone(session);
+    tokio::spawn(async move {
+        let res = tokio::time::timeout(IDENTIFY_TIMEOUT, id_session.identify()).await;
+        let Ok(Ok(mut info)) = res else {
+            return;
+        };
+        // The advertised key must match the authenticated Noise identity.
+        let Ok(pk) = info.decode_public_key() else {
+            return;
+        };
+        if pk.to_peer_id() != id_session.remote_peer_id {
+            return;
+        }
+        info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
+        if id_shared.config.enable_kad
+            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)
+            && !info.listen_addrs.is_empty()
+        {
+            id_shared.kad_table.write().upsert(
+                id_session.remote_peer_id.clone(),
+                info.listen_addrs.clone(),
+                KAD_CONN_CONNECTED,
+            );
+        }
+        id_shared.emit(ModernEvent::Identified {
+            peer_id: id_session.remote_peer_id.clone(),
+            info,
+        });
+    });
+}
+
+async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<ServerShared>) {
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = shared.cancel.cancelled() => break,
-            res = listener.accept() => res,
+            () = shared.cancel.cancelled() => break,
+            res = listener.accept_conn() => res,
         };
         let (tcp, remote_addr) = match accepted {
             Ok(pair) => pair,
@@ -423,7 +939,7 @@ async fn run_accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
         // Enforce global peer cap and per-IP inbound connection cap BEFORE spawning handshake.
         let ip = remote_addr.ip();
         let admitted = {
-            let peers_len = shared.peers.lock().len();
+            let peers_len = shared.distinct_peer_count();
             let mut by_ip = shared.inbound_by_ip.lock();
             let cur = by_ip.get(&ip).copied().unwrap_or(0);
             if peers_len >= shared.config.max_peers || cur >= shared.config.max_inbound_per_ip {
@@ -458,6 +974,7 @@ async fn handle_inbound_connection(
     shared: Arc<ServerShared>,
 ) -> Result<(), ModernError> {
     let timeout = shared.config.handshake_timeout;
+    let local_addr = tcp.local_addr()?;
     let fut = async {
         let _ = listener_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
         let hs = handshake_responder(tcp, &shared.identity).await?;
@@ -473,32 +990,19 @@ async fn handle_inbound_connection(
         .map_err(|_| ModernError::Timeout)??;
 
     let session = Arc::new(ModernPeerSession {
-        remote_peer_id: remote_peer_id.clone(),
+        remote_peer_id,
         remote_public_key,
         remote_addr,
+        local_addr,
+        inbound: true,
         yamux,
     });
 
-    let (admitted, replaced) = {
-        let mut peers = shared.peers.lock();
-        if !peers.contains_key(&remote_peer_id) && peers.len() >= shared.config.max_peers {
-            (false, None)
-        } else {
-            let prev = peers.insert(remote_peer_id, Arc::clone(&session));
-            (true, prev)
-        }
-    };
-    if !admitted {
-        session.close().await;
-        return Ok(());
-    }
-    if let Some(old_session) = replaced {
-        old_session.close().await;
-    }
-    // Note: do NOT insert the inbound ephemeral TCP port into `kad_table`; only dialled
-    // listen addresses or explicitly advertised Identify/bootstrap addresses belong in Kademlia.
-
-    run_inbound_stream_router(shared, session).await;
+    // `admit_session` closes the session itself when `max_peers` refuses it.
+    shared.admit_session(&session).await?;
+    // Note: the inbound ephemeral TCP port never enters `kad_table`; only Identify-advertised
+    // listen addresses of Kademlia-capable peers (or explicit seeds) do.
+    spawn_session_tasks(&shared, &session);
     Ok(())
 }
 
@@ -533,6 +1037,7 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                     let _ = s_shared.eth_tx.try_send(IncomingEthStream {
                         remote_peer_id: s_session.remote_peer_id.clone(),
                         remote_addr: s_session.remote_addr,
+                        local_addr: s_session.local_addr,
                         stream: ModernEthStream::new(stream),
                     });
                 }
@@ -540,91 +1045,13 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
             }
         });
     }
-    let mut peers = shared.peers.lock();
-    if peers
-        .get(&session.remote_peer_id)
-        .is_some_and(|cur| Arc::ptr_eq(cur, &session))
-    {
-        peers.remove(&session.remote_peer_id);
-    }
+    // `accept_stream()` returned `None` (remote half-closed or reset the transport, sent a
+    // terminating `GoAway`, or the session was closed locally) or the server is stopping: close
+    // the session cleanly so its writer task (possibly parked writing to a stalled peer) is torn
+    // down instead of lingering, then drop it from the peer table.
+    session.close().await;
+    shared.remove_session(&session);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn modern_server_full_loopback_secp256k1_and_ed25519() {
-        let srv_id = ModernIdentity::generate_secp256k1().unwrap();
-        let cli_id = ModernIdentity::generate_ed25519().unwrap();
-        let kad_seed_peer = ModernIdentity::generate_secp256k1().unwrap().peer_id();
-        let kad_seed_addr = encode_tcp_multiaddr("127.0.0.1:44444".parse().unwrap());
-
-        let server = ModernServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            srv_id.clone(),
-            ModernConfig::default(),
-        )
-        .await
-        .unwrap();
-        server.add_kad_peer(kad_seed_peer.clone(), vec![kad_seed_addr]);
-
-        let client = ModernServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            cli_id.clone(),
-            ModernConfig::default(),
-        )
-        .await
-        .unwrap();
-
-        let session = client
-            .dial(server.listen_addr(), Some(server.local_peer_id()))
-            .await
-            .unwrap();
-        assert_eq!(session.remote_peer_id(), server.local_peer_id());
-
-        // 1. Identify
-        let id_info = session.identify().await.unwrap();
-        assert_eq!(id_info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
-        assert_eq!(id_info.agent_version, ZENON_P2P_A_AGENT_VERSION);
-        assert_eq!(
-            id_info.decode_public_key().unwrap().to_peer_id(),
-            *server.local_peer_id()
-        );
-
-        // 2. Ping
-        let rtt = session.ping().await.unwrap();
-        assert!(rtt < Duration::from_secs(5));
-
-        // 3. Kademlia FIND_NODE
-        let found = session.find_node(kad_seed_peer.as_bytes()).await.unwrap();
-        assert!(found.iter().any(|p| p.peer_id == kad_seed_peer));
-
-        // 4. `/znn/eth/1` > 256 KiB payload roundtrip (proves Yamux WindowUpdate + eth framing).
-        let big_payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i * 17 + 3) as u8).collect();
-        let expected_big = big_payload.clone();
-
-        let eth_srv = tokio::spawn(async move {
-            let mut inc = server.accept_eth_stream().await.expect("inbound eth");
-            assert_eq!(inc.remote_peer_id, cli_id.peer_id());
-            let (code, data) = inc.stream.read_msg().await.unwrap();
-            assert_eq!(code, 0x07);
-            assert_eq!(data, expected_big);
-            inc.stream.write_msg(0x08, &data).await.unwrap();
-            inc.stream.shutdown().await.unwrap();
-            server
-        });
-
-        let mut eth_cli = session.open_eth_stream().await.unwrap();
-        eth_cli.write_msg(0x07, &big_payload).await.unwrap();
-        let (reply_code, reply_data) = eth_cli.read_msg().await.unwrap();
-        assert_eq!(reply_code, 0x08);
-        assert_eq!(reply_data, big_payload);
-        eth_cli.shutdown().await.unwrap();
-
-        let server = eth_srv.await.unwrap();
-        session.close().await;
-        client.stop().await;
-        server.stop().await;
-    }
-}
+mod tests;

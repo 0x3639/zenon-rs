@@ -477,3 +477,120 @@ Executed on the reference host (**Apple M5 Max, 18 cores [6P + 12E], 48 GiB RAM*
 - **Raw 3-run timings (`--threads 18`):** `tier2a_alpha`: `2.432s / 2.436s / 2.438s` (`<0.25%` spread); `tier2b_dense`: `0.488s / 0.453s / 0.456s`.
 - **Stage-2 pipelining gain:** `+46.2%` overall on Tier 2a (`+88.2%` on Seg 1), `+32.9%` on Tier 2b.
 - **Phase 6/8 Performance Path:** Tier 2a is already within `18%` of the Phase 8 `15,000 mom/s` floor (Seg 2 within `2.8%` of `10,000 mom/s`); Phase 6 (`zenon-protocol` IBD fast-path bypassing `AccountPool` + Stage-4 allocation/verify trimming) targets closing the remaining gap to the Phase 8 Tier 2a (`>= 15,000 mom/s`) and Tier 2b (`>= 8,000 mom/s`) release gates.
+
+---
+
+## 8. Phase 8 Wave B2 — Final v2 Release Gate Results (Gates 3, 4, 5)
+
+Measured on the reference host (§1: Apple M5 Max, 18 cores, 48 GiB, macOS 26.5.1, `rustc 1.100.1`, `go1.27.1`) on 2026-12-04/05 against the Phase 8 working tree on `8e689e3` (Waves A + B1 + B2, final code including the `RS-27` fix). All Rust binaries are `--release`. Raw logs and JSON results stayed out of the repository; the scratch tools are described next to each table so every number can be regenerated. Another unrelated 6-node Go fuzzer was running on the host (idle devnet nodes, `< 1%` CPU) during all measurements, and so were the interleaved A/B runs below.
+
+> [!IMPORTANT]
+> **Gate summary**
+> - **Gate 3** (`BEND_MODE=native DEPTH=4 SHARDS=6 test/bend/run.sh`): Steps 0–5 PASS, Step 6 FAILS in 1 of 8 exhaustive tests. `bend 2.0.40`; `11/11` suites `ALL PROOFS CHECK` with `--check-only` and with the Lean 4.34.0 `--verdict` kernel (`302` laws); `208/208` witnessed mutants caught; `10/10` `bend_laws` node tests + `13/13` layer-local runners; `48/48` source-overlay faults caught with the working tree unchanged. Step 6: `70,308` sequences over 7 alphabets agree with the models; `exhaustive_rewards` differs on `28` of `4,680` sequences, every one containing `Undelegate -> AdvanceEpoch -> SettlePillar` in that order (shortest `x-3.4.5`, depth 3; CI runs `DEPTH=2`). The `rewards` model deviates from go-zenon here, not the node (§8.1).
+> - **Gate 4:** Tier 2a PASS (`15,303.6 mom/s >= 15,000`), Tier 2b FAIL (`1,981.7 mom/s < 8,000`), `0 / 0` hash diffs on both archives; `SIGKILL` chaos PASS (`17` kill/restart cycles on release `znnd`, `0` lost committed momentums).
+> - **Gate 5:** 6-node mixed fuzzers in §8.4 — all 10 phases ran across the two harnesses with `0` chain splits; open: a transient read of a rejected momentum on `rs1` at the unknown-spork boundary (harness `CRITICAL`, no split) and go-zenon-side liveness timeouts in the harnesses. Tier 3 local sync (§8.5) `12,239 mom/s` median over P2P-A with 2 seeds (`>= 10,000` floor met); DevP2P reaches `11,190 mom/s` only when both seeds are connected before the sync starts (2-seed median `8,538 mom/s`); `0` hash diffs, `0` stalls.
+> - **Fixed in Wave B2:** `RS-27` (`docs/BUG_CATALOG.md`), a cold `znnd` sync that stalled 22–24 s at Alphanet `h = 27,070` re-reading and decoding the genesis momentum (fix in `zenon-store` `HeightLog` + `zenon-chain` `momentum/range.rs`, 2 regression tests, 4 mutations); also lifts Tier 2a from `~11.4k` to `~15.4k mom/s`. A harness race in `mixed_testnet_fuzzer` Phase 3 (`wait_contract_settle` assumed the embedded receive always lands in `conf_h + 1`) was fixed to wait for the confirmed paired receive.
+
+### 8.1 Gate 3 — `exhaustive_rewards` at Depth >= 3: Model Gap, Not a Node Regression
+
+- **What differs:** after `Undelegate` early in epoch `e`, then `AdvanceEpoch` and `SettlePillar`, the node pays the undelegated backer a share of epoch `e`'s delegation reward and the model pays `0` (`x-3.4.5`: that backer's deposit is `8,774,400,000` on the node and `6,854,400,000` in the model; the other backers receive correspondingly more in the model).
+- **Why:** `test/bend/rewards/rewards.bend` settles epoch `e` from one end-of-epoch snapshot taken at `AdvanceEpoch` (law `settle_uses_epoch_snapshot`). go-zenon `consensus/api.go` `GetPillarDelegationsByEpoch` samples the delegations at **every election tick** of the epoch (12 ticks of 300 s per 1-hour epoch; tick `t` uses the last momentum before the end of tick `t - 2`), merges them and divides by the tick count. A change made in the first tick of epoch `e` is therefore counted by 10 of its 12 ticks, which is what the node computes.
+- **Evidence that the node matches go-zenon:** (1) go-zenon's golden `TestConsensus_2` (`vm/embedded/tests/pillar_test.go`) records epoch-1 weights `1.7e12 / 0.6e12` for a delegation made at height 541 (4 of 12 ticks), not the end-of-epoch `0.9e12 / 1.4e12`. (2) The new `crates/zenon-node/tests/pillar_epoch_parity.rs` ports `TestConsensus_1` and `TestConsensus_2` under the Go test package's `init()` constants and asserts every `PillarEpochHistory` tuple **and** the uncollected pillar rewards of all 8 genesis accounts. Those values were obtained by running the same scenarios on go-zenon `175f3056` (overlay test, checkout unchanged), e.g. User1 `27,590,400,000`, and the node reproduces them exactly. Mutation `p8c_epoch_delegations_end_of_epoch_snapshot` (the model's semantics put into the node) is caught. (3) v1 (`b2ffbd0`) fails `x-3.4.5` with byte-identical node and model lines, so this is not a v2 regression; these sequences had simply never been run at depth >= 3.
+- **Status: open.** Correcting the model means re-modelling per-tick averaging in `rewards.bend`, restating `settle_uses_epoch_snapshot` and re-proving the laws built on `EpochSnap` (`83` references in `PROOF.bend`). That is a Bend change in its own right that needs its own review, so it was not attempted here. `DEPTH=2` (CI) stays green.
+
+### 8.2 Gate 4 — Tier 2a / Tier 2b Offline Replay (`headless_replay`, Final Code)
+
+`target/release/examples/headless_replay --data-dir test/.scratch/v1-baseline --only all --threads 18 --repeats 3` (and `--threads 1 --repeats 1`). Wall clock includes `consensus.stop()` + `chain.stop()` `fdatasync`, as in §7.
+
+| Benchmark | Parity (`Hash` / `ChangesHash` diffs) | Go `175f3056` | Rust v1 `b2ffbd0` | **Phase 8 v2 `--threads 18` (3-run median)** | v2 `--threads 1` | Speedup vs Go / v1 | Floor | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Tier 2a Alphanet (`2..=30,000`, 29,999m / 16,278b)** | **0 / 0** (tip `c38cb76d…`) | `400.4` | `728.7` | **`15,303.6 mom/s`** (`1.960 s`, `65.3 µs/m`, `stop_flush` `79–83 ms`) | `9,401.9` (`3.191 s`) | **`38.2x` / `21.0x`** | `>= 15,000` | **PASS** |
+| — Seg 1 (`2..=10,001`) | **0 / 0** | `1,702.4` | `3,105.9` | `24,455.4` | — | `14.4x` / `7.9x` | `>= 30,000` | FAIL |
+| — Seg 2 (`10,002..=30,000`) | **0 / 0** | `289.6` | `527.0` | `12,891.3` | — | `44.5x` / `24.5x` | `>= 10,000` | PASS |
+| **Tier 2b Dense (`2..=1,001`, 1,000m / 10,019b)** | **0 / 0** (tip `aed06d33…`) | `250.9` | `712.6` | **`1,981.7 mom/s`** (`0.505 s`, `504.6 µs/m`, **`19,855 blk/s`**, `stop_flush` `53–55 ms`) | `1,487.8` (`0.672 s`) | **`7.9x` / `2.78x`** | `>= 8,000` | **FAIL** |
+
+- Raw `--threads 18` timings: `tier2a_alpha` `1.964 / 1.960 / 1.953 s`; `tier2b_dense` `0.520 / 0.502 / 0.505 s`.
+- **Interleaved A/B in identical conditions** (each binary 2 x 3 runs, medians): Phase 5 `0e26d2a` Tier 2a `11,344.9 / 11,420.2`, Tier 2b `1,969.0 / 2,017.5`; Wave B1 (pre-`RS-27`) Tier 2a `11,378.5 / 11,418.1`, Tier 2b `1,921.4 / 1,988.1`; final Tier 2a `15,417.8 / 15,433.8`, Tier 2b `1,967.8 / 1,986.6`. So `RS-27` accounts for the Tier 2a gain (`+35%`; Seg 2 `~8.97k -> ~12.98k`), and Tier 2b is unchanged since Phase 5. The §7 Phase 5 figures (`12,313.8` / `2,194.1`) were measured under other host conditions; in the same conditions as above the Phase 5 binary gives `~11.35k` / `~2.01k`.
+- Profile of the pre-fix Tier 2a replay (`sample`): `658` of `1,297` samples in `apply_and_commit_preverified` were under `UpdatePillar -> compute_detailed_pillar_reward -> ElectionManager::epoch_delegations_at -> get_momentum_before_time`, and `630` of those in `deserialize_momentum` of the genesis momentum.
+- The `>= 2.0x go-zenon-v1` clause of the Tier 2a floor was not measured: go-zenon-v1 has no `ZNNA0001` archive replayer, and its only published figure is the public-sync `~5,800 mom/s` (§4.4), which is not comparable with an offline replay.
+- The Phase 1 `tip_scale_gate` was not re-run. The only `zenon-store` change since §6.6 is the read-side `HeightLog` height-1 momentum cache of `RS-27`.
+
+### 8.3 Gate 4 — Subprocess `SIGKILL` Chaos on Release `znnd`
+
+A brand-new release `znnd` cold-syncs `alphanet_archive.bin` (`1..=30,000`, Alphanet genesis, mainnet params) over loopback from a release `znnd` seed (§8.5). The driver polls `ledger.getFrontierMomentum` every 5 ms and sends `kill -9` once the observed frontier passes each target. It then clones the killed data dir (APFS `cp -c`) and opens the clone exactly as `znnd` does: `VersionedStore::open_redb` crash recovery, `Chain::init` index bootstrap + `ChainCache::verify_aligned`, `ConsensusImpl::init`. Then it restarts `znnd` on the original killed directory, so `znnd` performs its own recovery, and continues. At the end all 30,000 momentum hashes are compared with the archive.
+
+| Run | Cycles | Observed RPC frontier at each kill | Recovered (durable) frontier | Durable age at kill | Restart -> RPC | Final |
+|---|---:|---|---|---:|---:|---|
+| DevP2P | `10` | `2,074 / 6,007 / 10,056 / 14,122 / 18,150 / 20,560 / 22,004 / 24,060 / 26,019 / 28,096` | `1 / 4,097 / 8,193 / 12,289 / 16,385 / 19,922 / 20,802 / 22,612 / 25,172 / 27,071` | `0.084–0.209 s` (first kill: before the first flush) | `0.167–0.263 s` | `h = 30,000`, tip `c38cb76d…`, `0 / 30,000` hash diffs |
+| P2P-A (`P2PBackend: libp2p`) | `7` | `3,105 / 9,120 / 15,036 / 19,500 / 21,046 / 23,069 / 27,018` | `1 / 7,170 / 11,266 / 15,362 / 20,281 / 21,561 / 24,065` | `0.160–0.333 s` (first kill: before the first flush) | `0.175–0.264 s` | `h = 30,000`, tip `c38cb76d…`, `0 / 30,000` hash diffs |
+
+- **Every recovery** reopened the store cleanly. The frontier height and hash were equal across nom, `ChainCache`, `DelegationIndex`, `SporkIndex` and `TimestampIndex`; the recovered frontier hash equals the archive hash at that height; and the first RPC answer after restart is the recovered frontier. No momentum the RPC had shown more than `0.34 s` before the kill was lost, which matches the Stage-5 `max_age = 250 ms` trigger plus flush latency. The count trigger shows as exact `4,096`-momentum batch boundaries (`4,097`, `8,193`, `12,289`, `16,385`; `7,170`, `11,266`, `15,362` over P2P-A). Momentums that were staged in memory but not yet flushed (`638–4,138` per kill after the first) were re-synced from the seed, as designed (B3).
+- Producing-validator `SIGKILL` recovery is covered by Phase 7A of both fuzzers (§8.4).
+
+### 8.4 Gate 5 — 6-Node Mixed-Validator Fuzzers
+
+Both harnesses were run with the final release `znnd` (`znnd-rs-v2-final4`), `go-zenon/dev` `175f3056` and `go-zenon-v1` `124b4ce` built with `GOTOOLCHAIN=local go build -o /tmp/zenon-gate5/…` (both Go checkouts' `git status` unchanged), seed `1337`. Each was resumed with `--start-phase N` on the same work dir when a liveness timeout stopped it (below), so every phase ran on one continuous chain per harness.
+
+**A. In-tree harness, 3 `go-zenon/dev` + 3 `zenon-rs` v2** (`crates/zenon-node/examples/mixed_testnet_fuzzer`, `--abi-fuzz-rounds 240`; this one does the Go-vs-Rust accept/reject differentials):
+
+| Phase | Result |
+|---|---|
+| 1 Bootstrap (DevP2P) | PASS — 6 nodes peered, `h = 10` identical, pre-DP/pre-PTLC/non-spork refusals identical |
+| 2 Spork ladder | PASS — live `Libp2pSpork` cutover at `h = 20` (DevP2P -> P2P-A/go-libp2p), DP `v1 -> v2` exact at `31 -> 32`, S-7/S-7b, PR #174/#179/#339/#346, all 8 sporks enforced |
+| 3 All 12 contracts + WS | PASS — 12/12 (with the `wait_contract_settle` race fixed, §8 summary), WebSocket parity |
+| 4 Regressions / ABI / RPC | PASS — `27/27` verifier cases, `240/240` ABI mutations identical (`222` both-rejected, `18` both-accepted), 500-call batches `200`/`200`; `accountPool` miss probe `rs1` RSS `+4.7 MiB` over `1,500 x 3` unseen-address RPCs (`<= 30 MiB` threshold) |
+| 5 Chaos | PASS — `15/15` simultaneous Go-vs-Rust double-spends converged on one winner, duplicate-token race clean, congestion burst `46/72` confirmed with `nextFusionPrice 1000 -> 1100`, `0` splits |
+| 6 Rogue P2P-A peer | `0` panics, `0` splits; 2 `MEDIUM` harness findings: against **both** `go1` and `rs1` the rogue session was established but cut after `3` frames (`7` failed writes) before either node requested its bad-pubkey blocks, so PR #350 coverage was incomplete on both implementations alike |
+| 7 SIGKILL / halt / quorum | PASS — `rs2` + `go2` `SIGKILL`ed mid-flight, all 6 converged at `h = 222`; full halt + staggered restart; 4-node stop/rejoin converged at `h = 229` |
+| 8 3v3 partition | 8A built true competing forks from `h = 230` (Go island vs Rust island). The harness's 210 s wait timed out because go-zenon's election schedule gave the Go island few slots (e.g. 6 consecutive Rust-pillar slots). On heal (resume, now waiting for convergence) **`rs1`/`rs2`/`rs3` rolled back their 7-momentum fork (`230..236`) and converged onto the Go chain**; all 6 verified `1..242`. The re-run partition then failed the harness's 60 s peer check on the **Go** island (go-libp2p re-peering), so 8B (Go reorgs onto Rust) did not run in this harness; it did in harness B |
+| 9 Cold cross-implementation sync | PASS — `rs-cold <- go1` and `go-cold <- rs1` synced `1..248` bit-for-bit (all sporks + reorged history) |
+| 10 Unknown spork halt | PASS — all 6 halted at `h = 255` (`enforcementHeight = 256`), S-4c restart refusal on Go and Rust |
+
+Production: Go `135`, Rust `112` momentums.
+
+**B. go-zenon-v1's harness in 3-way mode, 2 `go-zenon/dev` + 2 `go-zenon-v1` + 2 `zenon-rs` v2** (`cmd/mixed-testnet-fuzzer --ref-znnd --v1-znnd --rs-znnd`; its accept/reject differentials and embedded-state dumps compare `ref1` with `v1_1`, so `rs1`/`rs2` are covered by the all-node per-height `Hash`/`ChangesHash` agreement checks, by producing, by being `SIGKILL`ed and by the partitions):
+
+| Phase | Result |
+|---|---|
+| 1–2 | PASS — DevP2P bootstrap, live `Libp2pSpork` cutover at `h = 22` with all 6 peered on libp2p (go-libp2p + P2P-A), DP exact at `33 -> 34`, all 8 sporks |
+| 3 | PASS — 12/12 contracts (all 32 Bridge/Liquidity methods), WebSocket parity |
+| 4 | PASS — `28/28` verifier rules, `360/360` ABI mutations (`338`/`22`), `72` RPC probes (`0` error-class diffs) |
+| 5 | **Not completed** — stopped twice by the harness's 45 s "next height" wait (`h = 237`, `h = 246`) with all 6 nodes on the same tip: the slots belong to the Phase 3 7th pillar, which no node runs, and once `ref2` (go-zenon) skipped its own slot (`"current time is before start time"`, its timer fired a few ms early). go-zenon-v1's harness cannot be changed here (read-only), so Phase 5 was skipped on resume; the double-spend/congestion coverage comes from harness A |
+| 6 | PASS — 0 panics, 0 splits (rogue go-libp2p peer served the bad-pubkey blocks to `v1_1`/`ref1` and was dropped) |
+| 7 | PASS — `ref2` + **`rs1` `SIGKILL`ed** mid-flight, all 6 converged at `h = 255`; full halt + staggered restart; 4-node stop/rejoin at `h = 263` |
+| 8 | PASS (second attempt; the first failed the harness's 60 s peer check on the go-zenon island) — 8A: island B (`v1_2`, `rs1`, `rs2`) reorged off its fork at `h = 270` onto island A (`ref1`, `ref2`, `v1_1`), converged at `h = 279`; 8B: island A reorged onto island B's chain at `h = 281`, converged at `h = 290` |
+| 9 | PASS — `v1-cold <- ref1` and `ref-cold <- v1_1` synced `1..292` bit-for-bit (chain co-produced by `rs1`/`rs2`) |
+| 10 | **CRITICAL finding (harness), not a consensus split** — see below |
+
+Production: ref `95`, v1 `95`, rs `101` momentums; `0` chain splits and `0` state divergences in every phase.
+
+**Phase 10 finding (open).** The unknown spork was enforced at `h = 300`; every node stopped at `299`, but `rs1` was the scheduled producer for that slot. It built momentum `300`, and its momentum pool rejected it ("can't insert momentum … detected unimplemented spork(s)") twice (`08:26:50`, `08:27:20`). One of the harness's 250 ms frontier polls still saw `300` on `rs1` during one of those attempts, so it recorded "crossed unknown spork height". `rs1` never committed `300`: no `Momentum inserted` line, the harness's own 15 s re-check saw `<= 299`, and a restart reopens at `h = 299` (`751bf1b4…`, the common tip). Cause: like go-zenon, `MomentumPool::add_momentum_transaction` writes first and checks sporks after, rolling back on failure. go-zenon commits to LevelDB and rolls back within a millisecond or so. v2 stages the momentum (visible to readers through `AtomicView<PinnedStagedView>`), and its rollback `VersionedStore::pop_to` first `drain()`s Stage 5, so the rejected momentum is flushed and visible for that fsync-bound window before it is popped. No consensus effect (peers apply the same check and nothing is broadcast), but readers can briefly see a momentum that is never committed. Suggested fix (storage layer, needs the `storage_overlay` suite): discard an unflushed staged tail instead of drain-then-pop, or run the spork gate before staging while keeping go-zenon's error precedence.
+
+### 8.5 Gate 5 — Tier 3 Local Deterministic Loopback Sync
+
+The seed's `nom/` is written by a copy of `headless_replay` that keeps its store directory: Alphanet `1..=30,000`, `0 / 0` diffs, opened by release `znnd` as is. The second seed is an APFS clone with its own network key. A fresh release `znnd` with `MinConnectedPeers = 1` and `Seeders`/`BootstrapPeers` pointing at the seed(s) syncs to `h = 30,000`. The driver polls the frontier every 10 ms, captures stacks with `sample` on any stall over 2 s, and finally compares all 30,000 hashes with the archive. 3 runs per configuration (final code):
+
+| Transport | Seeds | Sync rate, first progress -> tip (3 runs) | Median | Process start -> tip | Start -> first progress | Hash diffs | Stalls > 1 s |
+|---|---:|---|---:|---|---:|---:|---:|
+| DevP2P (legacy RLPx `/eth/61`) | 1 | `8,395.1 / 8,478.7 / 8,522.5 mom/s` | `8,478.7` | `8.04–8.12 s` | `4.52–4.54 s` | `0 / 90,000` | `0` |
+| DevP2P | 2 | `8,300.7 / 11,189.7 / 8,538.1 mom/s` (runs 1 and 3 synced from one peer: the second seed connected after the sync started) | `8,538.1` | `7.21–8.13 s` | `4.52–4.55 s` | `0 / 90,000` | `0` |
+| P2P-A (`/znn/eth/1`, Noise XX + Yamux) | 1 | `8,459.8 / 8,481.8 / 8,495.3 mom/s` | `8,481.8` | `8.05–8.07 s` | `4.51–4.54 s` | `0 / 90,000` | `0` |
+| **P2P-A** | **2** | **`12,398.0 / 12,238.5 / 12,236.8 mom/s`** | **`12,238.5`** | `2.99–6.96 s` | `0.54–4.54 s` | `0 / 90,000` | `0` |
+
+- **Floor** (`>= 10,000 mom/s` sustained over the full archive with 2 local seeds, `0` diffs, `0` stalls): met over P2P-A (`12,239 mom/s`, every run). DevP2P reaches `11,190 mom/s` when both seeds are connected before the sync starts, but the sync runs at the single-peer `~8.4–8.5k` when the second seed connects after it started (2 of 3 runs), so the DevP2P 2-seed median is `8,538 mom/s`. Counting from process start, whole runs are `3,688–4,312 mom/s` when the sync trigger takes `~4.5 s` (store open, peer handshake and the downloader's sync trigger), and `10,016 mom/s` in the one run where the sync started `0.54 s` after launch. Single-peer 1-second windows dip to `~6.1–6.3k mom/s` in the densest Alphanet stretch (`19k–21k`, which holds `~5,900` of the `16,278` blocks).
+- **Bug found (`RS-27`):** before the fix every cold sync stalled 22–24 s at `h = 27,070`, deterministically (`22.3 s` with `sample` attached: `1,349` of `1,453` samples in `HeightLog::read_record_at_epoch` reading the 16 MiB genesis record under `UpdatePillar -> ... -> get_momentum_before_time`). The pre-fix DevP2P single-seed sync rate was `1,054 mom/s` (first progress -> tip `28.5 s`).
+- **Public Alphanet genesis-to-tip** (reported, not gated) was not run in this wave.
+
+### 8.6 Gates 1–3 Re-Verification on the Final Code
+
+After the last Wave B2 code change (`RS-27` fix, `HeightLog::pin_epoch`, `pillar_epoch_parity.rs`, harness fix):
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `grep -rn "bend-faults\|bend_faults\|BEND_FAULTS" crates/` | clean / `0` hits |
+| `python3 scripts/check_dag.py --phase 8` + `--self-test` | PASS: `16` crates, `15` direct deps, `Cargo.lock` `73` external, `0` duplicates, `37` SHA-pinned actions |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `BEND_MODE=native cargo test --locked --workspace --all-targets` + `--doc` | `2,044` passed, `0` failed, `0` ignored (`59` binaries) + `1` doctest |
+| `python3 test/bend/node_faults.py --check` | `48` faults, every anchor unique |
+| `scripts/mutate_check.py` | `p8` `48/48`, `p6` `35/35`, `p7` `60/60`, `p1a` `26/26`, `p1b` `10/10`, `p1c` `13/13`, `p2a` `10/10`, `p2b` `19/19`, `p3` `20/20` caught (`316/316` across all 13 specs) |
+| `BEND_MODE=native DEPTH=4 SHARDS=6 test/bend/run.sh` (`29 min 8 s`; first run `31 min 34 s`) | identical to §8 summary: `22/22` `ALL PROOFS CHECK` (11 `--check-only` + 11 `--verdict`), `208/208` mutants, `10/10` + `13/13` node runners, `48/48` faults with the tree unchanged; Step 6 `70,308` sequences clean, `exhaustive_rewards` the same `28` sequences (§8.1) |

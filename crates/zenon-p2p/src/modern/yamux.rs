@@ -12,6 +12,14 @@
 //! - Independent `reader_task` and `writer_task` over split `(R, W)` halves.
 //! - Separate high-priority control queue (`WindowUpdate`, `Ping`, `FIN`, `RST`, `GoAway`) so
 //!   incoming `WindowUpdate` grants and `Ping(ACK)` replies NEVER stall behind outbound `Data`.
+//! - Lossless flow control: a `WindowUpdate` grant that does not fit in the bounded control queue
+//!   is coalesced into a per-stream pending-grant map (at most one entry per live stream) that the
+//!   writer drains with top priority, so a saturated control queue can never silently drop a
+//!   grant and deadlock the remote sender.
+//! - Lossless `FIN` on `Drop`: a `FIN` that does not fit in the bounded data queue is parked in a
+//!   deferred FIFO that the writer (and every later dropper) moves into the data queue as soon as a
+//!   slot frees, keeping it behind the stream's earlier `Data` frames. No Tokio runtime is needed,
+//!   so dropping a stream from a non-runtime thread never panics and never loses its `FIN`.
 //! - Peer-keyed stream map uses explicit `std::collections::hash_map::RandomState` (C6).
 
 #![forbid(unsafe_code)]
@@ -165,10 +173,18 @@ struct SessionShared {
     streams: Mutex<HashMap<u32, Arc<Mutex<StreamInner>>, RandomState>>,
     pings: Mutex<HashMap<u32, oneshot::Sender<()>, RandomState>>,
     data_waiters: Mutex<Vec<Waker>>,
+    /// Coalesced `WindowUpdate` grants that did not fit in `ctrl_tx` (`stream_id -> delta`).
+    pending_grants: Mutex<HashMap<u32, u32, RandomState>>,
+    /// Stream IDs whose `Drop` `FIN` did not fit in `data_tx` (FIFO, drained into `data_tx`).
+    deferred_fins: Mutex<VecDeque<u32>>,
+    /// Wakes the writer when `pending_grants` gains an entry.
+    grant_notify: tokio::sync::Notify,
     ctrl_tx: mpsc::Sender<YamuxFrame>,
     data_tx: mpsc::Sender<YamuxFrame>,
     closed: AtomicBool,
     go_away_received: AtomicBool,
+    /// Set once a local `GoAway` was enqueued (so `close()` waits for the writer to flush it).
+    go_away_queued: AtomicBool,
     next_stream_id: AtomicU32,
 }
 
@@ -190,6 +206,95 @@ impl SessionShared {
         let waiters: Vec<Waker> = std::mem::take(&mut *self.data_waiters.lock());
         for w in waiters {
             w.wake();
+        }
+    }
+
+    /// Enqueues `GoAway(code)` (once per session) without blocking; returns `true` if it was
+    /// queued by this call.
+    fn queue_go_away(&self, code: u32) -> bool {
+        if self.go_away_queued.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let ok = self
+            .ctrl_tx
+            .try_send(YamuxFrame {
+                frame_type: TYPE_GO_AWAY,
+                flags: 0,
+                stream_id: 0,
+                length: code,
+                payload: Vec::new(),
+            })
+            .is_ok();
+        if !ok {
+            self.go_away_queued.store(false, Ordering::Release);
+        }
+        ok
+    }
+
+    /// Queues a `WindowUpdate(delta)` for `stream_id` without ever dropping it: the bounded
+    /// control queue is tried first; when it is full the grant is coalesced into
+    /// `pending_grants` (one entry per stream) and the writer is woken to emit it.
+    fn queue_window_grant(&self, stream_id: u32, delta: u32) {
+        if delta == 0 || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        match self.ctrl_tx.try_send(YamuxFrame {
+            frame_type: TYPE_WINDOW_UPDATE,
+            flags: 0,
+            stream_id,
+            length: delta,
+            payload: Vec::new(),
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                {
+                    let mut pending = self.pending_grants.lock();
+                    let slot = pending.entry(stream_id).or_insert(0);
+                    *slot = slot.saturating_add(delta);
+                }
+                self.grant_notify.notify_one();
+            }
+        }
+    }
+
+    /// Takes every coalesced pending grant (drained by the writer with top priority).
+    fn take_pending_grants(&self) -> Vec<(u32, u32)> {
+        let mut pending = self.pending_grants.lock();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        pending.drain().collect()
+    }
+
+    /// Parks a `Drop` `FIN` for `stream_id` that did not fit in `data_tx`, then immediately tries
+    /// to move parked FINs into `data_tx` (closing the race with a writer that just emptied it).
+    fn defer_fin(&self, stream_id: u32) {
+        self.deferred_fins.lock().push_back(stream_id);
+        self.flush_deferred_fins();
+    }
+
+    /// Moves parked FINs (oldest first) into `data_tx` while it has free slots. Because `data_tx`
+    /// is FIFO and a FIN is parked only after its stream's last `Data` frame was enqueued, a moved
+    /// FIN always reaches the wire after that stream's data.
+    fn flush_deferred_fins(&self) {
+        let mut deferred = self.deferred_fins.lock();
+        while let Some(&stream_id) = deferred.front() {
+            match self.data_tx.try_send(YamuxFrame {
+                frame_type: TYPE_DATA,
+                flags: FLAG_FIN,
+                stream_id,
+                length: 0,
+                payload: Vec::new(),
+            }) {
+                Ok(()) => {
+                    deferred.pop_front();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    deferred.clear();
+                    break;
+                }
+            }
         }
     }
 
@@ -242,10 +347,17 @@ impl YamuxSession {
             streams: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             pings: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             data_waiters: Mutex::with_rank(Vec::new(), lock_rank::L6),
+            pending_grants: Mutex::with_rank(
+                HashMap::with_hasher(RandomState::new()),
+                lock_rank::L6,
+            ),
+            deferred_fins: Mutex::with_rank(VecDeque::new(), lock_rank::L6),
+            grant_notify: tokio::sync::Notify::new(),
             ctrl_tx,
             data_tx,
             closed: AtomicBool::new(false),
             go_away_received: AtomicBool::new(false),
+            go_away_queued: AtomicBool::new(false),
             next_stream_id: AtomicU32::new(first_id),
         });
 
@@ -319,6 +431,21 @@ impl YamuxSession {
         })
     }
 
+    /// Returns `true` once the session is closed (locally, by `GoAway`-driven teardown, or because
+    /// the remote half-closed / reset the underlying transport).
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once the remote peer sent `GoAway`.
+    #[inline]
+    #[must_use]
+    pub fn go_away_received(&self) -> bool {
+        self.shared.go_away_received.load(Ordering::Acquire)
+    }
+
     /// Accepts the next inbound peer-opened Yamux stream, returning `None` when the session closes.
     pub async fn accept_stream(&self) -> Option<YamuxStream> {
         self.incoming_rx.lock().await.recv().await
@@ -346,11 +473,29 @@ impl YamuxSession {
         Ok(started.elapsed())
     }
 
+    /// Synchronously starts closing the session: marks it closed (new streams fail, every live
+    /// stream is reset, `accept_stream` drains to `None`), enqueues `GoAway(0)` without blocking
+    /// and stops the reader. The writer keeps running just long enough to flush the `GoAway`;
+    /// [`YamuxSession::close`] (run afterwards, e.g. by the server's stream router) bounds that.
+    pub fn begin_close(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+        if !self.writer_task.is_finished() {
+            let _ = self.shared.queue_go_away(0);
+        }
+        self.shared.mark_all_closed();
+        self.reader_task.abort();
+    }
+
     /// Sends `GoAway(0)`, allows a brief flush window so `GoAway` reaches the wire, then
     /// terminates the session background tasks.
     pub async fn close(&self) {
-        if !self.shared.closed.swap(true, Ordering::AcqRel) {
-            let _ = self
+        self.shared.closed.store(true, Ordering::Release);
+        // Send `GoAway(0)` unless one is already queued or the writer is gone: also when the
+        // session already ended because the remote half-closed its side (our write side is still
+        // open, so the remote learns we are going away before the teardown).
+        if !self.writer_task.is_finished()
+            && !self.shared.go_away_queued.swap(true, Ordering::AcqRel)
+            && self
                 .shared
                 .ctrl_tx
                 .send_timeout(
@@ -363,7 +508,12 @@ impl YamuxSession {
                     },
                     Duration::from_millis(25),
                 )
-                .await;
+                .await
+                .is_err()
+        {
+            self.shared.go_away_queued.store(false, Ordering::Release);
+        }
+        if self.shared.go_away_queued.load(Ordering::Acquire) {
             // Give writer_task a brief slice to flush GoAway before aborting.
             let deadline = Instant::now() + Duration::from_millis(50);
             while !self.writer_task.is_finished() && Instant::now() < deadline {
@@ -390,11 +540,27 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     mut data_rx: mpsc::Receiver<YamuxFrame>,
     shared: Arc<SessionShared>,
 ) {
-    loop {
+    'outer: loop {
+        // Lossless coalesced `WindowUpdate` grants first (they overflowed `ctrl_tx`).
+        for (stream_id, delta) in shared.take_pending_grants() {
+            let hdr = YamuxFrame {
+                frame_type: TYPE_WINDOW_UPDATE,
+                flags: 0,
+                stream_id,
+                length: delta,
+                payload: Vec::new(),
+            }
+            .encode_header();
+            if writer.write_all(&hdr).await.is_err() {
+                break 'outer;
+            }
+        }
+
         // Biased select: always prioritize control frames (`WindowUpdate`, `Ping`, `RST`, `FIN`,
         // `GoAway`) so receive-window grants are NEVER starved behind outbound bulk data.
         let (frame, from_data) = tokio::select! {
             biased;
+            () = shared.grant_notify.notified() => continue,
             ctrl = ctrl_rx.recv() => match ctrl {
                 Some(f) => (f, false),
                 None => break,
@@ -406,6 +572,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         };
         if from_data {
             shared.wake_data_waiters();
+            shared.flush_deferred_fins();
         }
         let is_go_away = frame.frame_type == TYPE_GO_AWAY;
 
@@ -417,7 +584,10 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             break;
         }
         // Flush immediately on GoAway or when no further queued frames are waiting.
-        if (is_go_away || (ctrl_rx.is_empty() && data_rx.is_empty()))
+        if (is_go_away
+            || (ctrl_rx.is_empty()
+                && data_rx.is_empty()
+                && shared.pending_grants.lock().is_empty()))
             && writer.flush().await.is_err()
         {
             break;
@@ -442,13 +612,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
         }
         let version = hdr[0];
         if version != YAMUX_VERSION {
-            let _ = shared.send_ctrl(YamuxFrame {
-                frame_type: TYPE_GO_AWAY,
-                flags: 0,
-                stream_id: 0,
-                length: 1,
-                payload: Vec::new(),
-            });
+            let _ = shared.queue_go_away(1);
             break;
         }
         let frame_type = hdr[1];
@@ -487,13 +651,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                 if frame_type == TYPE_DATA && length > 0 {
                     if length > INITIAL_WINDOW_SIZE * 4 {
                         // Remote violated any sane window bound.
-                        let _ = shared.send_ctrl(YamuxFrame {
-                            frame_type: TYPE_GO_AWAY,
-                            flags: 0,
-                            stream_id: 0,
-                            length: 1,
-                            payload: Vec::new(),
-                        });
+                        let _ = shared.queue_go_away(1);
                         break;
                     }
                     payload.resize(length as usize, 0);
@@ -509,13 +667,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                         YamuxRole::Server => stream_id % 2 == 1,
                     };
                     if !valid_remote_parity {
-                        let _ = shared.send_ctrl(YamuxFrame {
-                            frame_type: TYPE_GO_AWAY,
-                            flags: 0,
-                            stream_id: 0,
-                            length: 1,
-                            payload: Vec::new(),
-                        });
+                        let _ = shared.queue_go_away(1);
                         break;
                     }
 
@@ -651,13 +803,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                 }
             }
             _ => {
-                let _ = shared.send_ctrl(YamuxFrame {
-                    frame_type: TYPE_GO_AWAY,
-                    flags: 0,
-                    stream_id: 0,
-                    length: 1,
-                    payload: Vec::new(),
-                });
+                let _ = shared.queue_go_away(1);
                 break;
             }
         }
@@ -726,16 +872,16 @@ impl Drop for YamuxStream {
             (fin, SessionShared::is_closed_inner(&inner))
         };
         if let Some(frame) = fin_to_send {
-            if let Err(mpsc::error::TrySendError::Full(frame)) = self.shared.try_send_data(frame) {
-                // Bounded data queue is temporarily full: hand FIN to a tiny async task
-                // (bounded by MAX_ACTIVE_STREAMS = 256) so FIN is strictly delivered after all
-                // previously queued Data frames instead of being silently dropped.
-                let tx = self.shared.data_tx.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = tx.send(frame).await;
-                    });
-                }
+            // Non-blocking `try_send` first (works inside or outside a Tokio runtime). When the
+            // bounded data queue is full the FIN is parked in the writer-drained deferred FIFO
+            // (at most one entry per stream), which needs no runtime handle and never drops it.
+            let pending_earlier = !self.shared.deferred_fins.lock().is_empty();
+            if pending_earlier {
+                // Keep FIN order behind FINs parked earlier.
+                self.shared.defer_fin(self.stream_id);
+            } else if let Err(mpsc::error::TrySendError::Full(_)) = self.shared.try_send_data(frame)
+            {
+                self.shared.defer_fin(self.stream_id);
             }
         }
         if should_remove {
@@ -795,13 +941,7 @@ impl AsyncRead for YamuxStream {
         };
 
         if window_grant > 0 {
-            let _ = this.shared.send_ctrl(YamuxFrame {
-                frame_type: TYPE_WINDOW_UPDATE,
-                flags: 0,
-                stream_id: this.stream_id,
-                length: window_grant,
-                payload: Vec::new(),
-            });
+            this.shared.queue_window_grant(this.stream_id, window_grant);
         }
         poll_res
     }
@@ -860,7 +1000,8 @@ impl AsyncWrite for YamuxStream {
                 match this.shared.try_send_data(frame) {
                     Ok(()) => Poll::Ready(Ok(send_len)),
                     Err(mpsc::error::TrySendError::Full(_)) => {
-                        this.inner.lock().send_window += send_len as u32;
+                        let mut inner = this.inner.lock();
+                        inner.send_window = inner.send_window.saturating_add(send_len as u32);
                         Poll::Pending
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
@@ -1265,5 +1406,384 @@ mod tests {
         })
         .await
         .expect("bounded Yamux backpressure test timed out (lost wake-up or dropped SYN/FIN)");
+    }
+
+    fn go_away_header(code: u32) -> [u8; 12] {
+        YamuxFrame {
+            frame_type: TYPE_GO_AWAY,
+            flags: 0,
+            stream_id: 0,
+            length: code,
+            payload: Vec::new(),
+        }
+        .encode_header()
+    }
+
+    /// Saturates `data_tx` of a client session whose raw remote does not read yet, returning
+    /// the filling writer task (which keeps its stream alive in its output, so no `Drop` of the
+    /// filling stream flushes anything behind the test's back).
+    async fn saturate(client: &Arc<YamuxSession>) -> tokio::task::JoinHandle<YamuxStream> {
+        let mut s_fill = client.open_stream().await.expect("open s_fill");
+        let fill = tokio::spawn(async move {
+            for _ in 0..600 {
+                if s_fill.write_all(&[0x5a; 64]).await.is_err() {
+                    break;
+                }
+            }
+            s_fill
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.shared.data_tx.capacity() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("data_tx did not saturate");
+        fill
+    }
+
+    /// Carry-over: `open_stream` parked in `reserve()` must re-check `GoAway` and `closed` once
+    /// the permit arrives instead of opening a stream on a dying session.
+    #[tokio::test]
+    async fn yamux_open_stream_rechecks_go_away_and_closed_after_reserve() {
+        // GoAway received while parked.
+        {
+            let (cli_io, mut raw) = tokio::io::duplex(256);
+            let (cr, cw) = tokio::io::split(cli_io);
+            let client = Arc::new(YamuxSession::new(cr, cw, YamuxRole::Client));
+            let _fill = saturate(&client).await;
+            let c2 = Arc::clone(&client);
+            let opener = tokio::spawn(async move { c2.open_stream().await.map(|s| s.id()) });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !opener.is_finished(),
+                "open_stream must park on a full queue"
+            );
+            raw.write_all(&go_away_header(0)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !client.go_away_received() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("GoAway not observed");
+            let drain = tokio::spawn(async move {
+                let mut sink = vec![0u8; 4096];
+                while raw.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
+            });
+            let res = tokio::time::timeout(Duration::from_secs(2), opener)
+                .await
+                .expect("parked open_stream never resolved")
+                .unwrap();
+            assert!(
+                matches!(res, Err(YamuxError::GoAway(_))),
+                "open_stream after GoAway must fail, got {res:?}"
+            );
+            client.close().await;
+            drain.abort();
+        }
+        // Remote half-closed (session closed) while parked.
+        {
+            let (cli_io, mut raw) = tokio::io::duplex(256);
+            let (cr, cw) = tokio::io::split(cli_io);
+            let client = Arc::new(YamuxSession::new(cr, cw, YamuxRole::Client));
+            let _fill = saturate(&client).await;
+            let c2 = Arc::clone(&client);
+            let opener = tokio::spawn(async move { c2.open_stream().await.map(|s| s.id()) });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!opener.is_finished());
+            raw.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !client.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("remote EOF did not close the session");
+            let drain = tokio::spawn(async move {
+                let mut sink = vec![0u8; 4096];
+                while raw.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
+            });
+            let res = tokio::time::timeout(Duration::from_secs(2), opener)
+                .await
+                .expect("parked open_stream never resolved")
+                .unwrap();
+            assert!(
+                matches!(res, Err(YamuxError::Closed)),
+                "open_stream on a closed session must fail, got {res:?}"
+            );
+            assert!(
+                client.shared.streams.lock().len() <= 1,
+                "no stream may be inserted into a closed session"
+            );
+            client.close().await;
+            drain.abort();
+        }
+    }
+
+    /// Carry-over: the outbound side enforces the `256`-stream cap.
+    #[tokio::test]
+    async fn yamux_outbound_stream_cap_is_256() {
+        let (cli_io, mut raw) = tokio::io::duplex(1024 * 1024);
+        let (cr, cw) = tokio::io::split(cli_io);
+        let client = YamuxSession::new(cr, cw, YamuxRole::Client);
+        let drain = tokio::spawn(async move {
+            let mut sink = vec![0u8; 4096];
+            while raw.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
+        });
+        let mut held = Vec::with_capacity(MAX_ACTIVE_STREAMS);
+        for i in 0..MAX_ACTIVE_STREAMS {
+            let s = client.open_stream().await.expect("open within cap");
+            assert_eq!(
+                s.id(),
+                (i as u32) * 2 + 1,
+                "client stream ids are odd and sequential"
+            );
+            held.push(s);
+        }
+        assert!(matches!(
+            client.open_stream().await,
+            Err(YamuxError::TooManyStreams)
+        ));
+        drop(held);
+        client.close().await;
+        drain.abort();
+    }
+
+    /// Carry-over: a `poll_write` that parks on a full data queue must give its reserved send
+    /// window back, or a stream writing exactly one full window stalls forever (the raw remote
+    /// here never grants more window).
+    #[tokio::test]
+    async fn yamux_send_window_is_restored_when_write_parks() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cli_io, mut raw) = tokio::io::duplex(256);
+            let (cr, cw) = tokio::io::split(cli_io);
+            let client = Arc::new(YamuxSession::new(cr, cw, YamuxRole::Client));
+            let mut s = client.open_stream().await.unwrap();
+            let sid = s.id();
+            let payload: Vec<u8> = (0..INITIAL_WINDOW_SIZE as usize)
+                .map(|i| (i * 7 + 1) as u8)
+                .collect();
+            let expected = payload.clone();
+            let writer = tokio::spawn(async move {
+                for chunk in payload.chunks(64) {
+                    s.write_all(chunk).await.expect("write within the window");
+                }
+                s
+            });
+            // Hold the remote until the queue is full so parked writes definitely occur.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.shared.data_tx.capacity() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("data_tx did not saturate");
+            let mut got = Vec::with_capacity(expected.len());
+            while got.len() < expected.len() {
+                let mut hdr = [0u8; 12];
+                raw.read_exact(&mut hdr).await.unwrap();
+                let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+                let fsid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                if hdr[1] == TYPE_DATA && len > 0 {
+                    let mut body = vec![0u8; len];
+                    raw.read_exact(&mut body).await.unwrap();
+                    assert_eq!(fsid, sid);
+                    got.extend_from_slice(&body);
+                }
+            }
+            assert_eq!(got, expected);
+            let _s = writer.await.unwrap();
+            client.close().await;
+        })
+        .await
+        .expect("full-window write stalled: send window leaked while parked");
+    }
+
+    /// Carry-over: a remote that half-closes its write side (EOF) while never reading ends the
+    /// session: `accept_stream` returns `None` and the session reports closed.
+    #[tokio::test]
+    async fn yamux_half_closed_stalled_remote_ends_session() {
+        let (srv_io, mut raw) = tokio::io::duplex(64);
+        let (sr, sw) = tokio::io::split(srv_io);
+        let server = YamuxSession::new(sr, sw, YamuxRole::Server);
+        raw.shutdown().await.unwrap(); // half-close; `raw` never reads
+        let accepted = tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
+            .await
+            .expect("accept_stream hung on a half-closed remote");
+        assert!(accepted.is_none());
+        assert!(server.is_closed());
+        server.close().await;
+        assert!(
+            server.writer_task.is_finished() || {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                server.writer_task.is_finished()
+            }
+        );
+    }
+
+    /// Carry-over: a `WindowUpdate` grant produced while the control queue is full is coalesced
+    /// and delivered once the writer drains, never dropped.
+    #[tokio::test]
+    async fn yamux_window_grant_is_lossless_when_control_queue_full() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (srv_io, mut raw) = tokio::io::duplex(64);
+            let (sr, sw) = tokio::io::split(srv_io);
+            let server = YamuxSession::new(sr, sw, YamuxRole::Server);
+            // Remote opens stream 1 (the ACK fits in the empty control queue).
+            let syn = YamuxFrame {
+                frame_type: TYPE_WINDOW_UPDATE,
+                flags: FLAG_SYN,
+                stream_id: 1,
+                length: 0,
+                payload: Vec::new(),
+            };
+            raw.write_all(&syn.encode_header()).await.unwrap();
+            let mut s = server.accept_stream().await.expect("stream 1");
+            // Saturate the control queue while the remote reads nothing. First let the writer
+            // pop frames until it is parked writing into the full 64-byte pipe, so it cannot
+            // free any queue slot later; then fill every remaining slot.
+            let mut fillers = 0u32;
+            for _ in 0..16 {
+                let _ = server.shared.ctrl_tx.try_send(YamuxFrame {
+                    frame_type: TYPE_PING,
+                    flags: FLAG_ACK,
+                    stream_id: 0,
+                    length: fillers,
+                    payload: Vec::new(),
+                });
+                fillers += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            while server
+                .shared
+                .ctrl_tx
+                .try_send(YamuxFrame {
+                    frame_type: TYPE_PING,
+                    flags: FLAG_ACK,
+                    stream_id: 0,
+                    length: fillers,
+                    payload: Vec::new(),
+                })
+                .is_ok()
+            {
+                fillers += 1;
+            }
+            assert_eq!(server.shared.ctrl_tx.capacity(), 0);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                server.shared.ctrl_tx.capacity(),
+                0,
+                "the parked writer must not free control slots"
+            );
+            // Remote sends one threshold's worth of data; reading it produces a grant.
+            let data = vec![0x7bu8; WINDOW_UPDATE_THRESHOLD as usize];
+            let hdr = YamuxFrame {
+                frame_type: TYPE_DATA,
+                flags: 0,
+                stream_id: 1,
+                length: data.len() as u32,
+                payload: Vec::new(),
+            }
+            .encode_header();
+            let (mut raw_r, mut raw_w) = tokio::io::split(raw);
+            let feeder = tokio::spawn(async move {
+                raw_w.write_all(&hdr).await.unwrap();
+                raw_w.write_all(&data).await.unwrap();
+                raw_w
+            });
+            let mut buf = vec![0u8; WINDOW_UPDATE_THRESHOLD as usize];
+            s.read_exact(&mut buf).await.unwrap();
+            let _raw_w = feeder.await.unwrap();
+            assert!(
+                server
+                    .shared
+                    .pending_grants
+                    .lock()
+                    .get(&1)
+                    .copied()
+                    .unwrap_or(0)
+                    >= WINDOW_UPDATE_THRESHOLD,
+                "a grant produced while the control queue is full must be parked, not dropped"
+            );
+            // Now drain the remote side and look for the stream-1 grant.
+            let mut granted = 0u32;
+            while granted < WINDOW_UPDATE_THRESHOLD {
+                let mut fh = [0u8; 12];
+                raw_r.read_exact(&mut fh).await.unwrap();
+                let flags = u16::from_be_bytes([fh[2], fh[3]]);
+                let fsid = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+                let len = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+                if fh[1] == TYPE_DATA && len > 0 {
+                    let mut skip = vec![0u8; len as usize];
+                    raw_r.read_exact(&mut skip).await.unwrap();
+                }
+                if fh[1] == TYPE_WINDOW_UPDATE && fsid == 1 && flags & (FLAG_SYN | FLAG_ACK) == 0 {
+                    granted = granted.saturating_add(len);
+                }
+            }
+            assert!(granted >= WINDOW_UPDATE_THRESHOLD);
+            assert!(server.shared.pending_grants.lock().is_empty());
+            drop(s);
+            server.close().await;
+        })
+        .await
+        .expect("WindowUpdate grant was dropped while the control queue was full");
+    }
+
+    /// Carry-over: dropping a stream on a thread without a Tokio runtime while the data queue is
+    /// full must neither panic nor lose its `FIN`.
+    #[test]
+    fn yamux_drop_outside_runtime_defers_fin_without_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client, mut raw, victim, victim_id, fill) = rt.block_on(async {
+            let (cli_io, raw) = tokio::io::duplex(256);
+            let (cr, cw) = tokio::io::split(cli_io);
+            let client = Arc::new(YamuxSession::new(cr, cw, YamuxRole::Client));
+            let victim = client.open_stream().await.unwrap();
+            let victim_id = victim.id();
+            let fill = saturate(&client).await;
+            assert_eq!(client.shared.data_tx.capacity(), 0);
+            (client, raw, victim, victim_id, fill)
+        });
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            drop(victim);
+        })
+        .join()
+        .expect("dropping a YamuxStream outside a Tokio runtime panicked");
+        assert!(
+            client.shared.deferred_fins.lock().contains(&victim_id),
+            "full-queue FIN must be parked in the deferred FIFO"
+        );
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut hdr = [0u8; 12];
+                    raw.read_exact(&mut hdr).await.unwrap();
+                    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+                    let sid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                    let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                    if hdr[1] == TYPE_DATA && len > 0 {
+                        let mut skip = vec![0u8; len as usize];
+                        raw.read_exact(&mut skip).await.unwrap();
+                    }
+                    if sid == victim_id && flags & FLAG_FIN != 0 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("FIN of the stream dropped outside the runtime never reached the wire");
+            // The filling stream stayed alive the whole time (still writing, or held in the
+            // un-awaited task output), so no other `Drop` could have flushed the parked FIN:
+            // only the writer's drain moved it.
+            client.close().await;
+            drop(fill);
+        });
     }
 }

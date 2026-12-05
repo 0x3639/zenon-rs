@@ -44,14 +44,20 @@ zenon-protocol = { path = "crates/zenon-protocol" }
 zenon-pillar = { path = "crates/zenon-pillar" }
 zenon-node = { path = "crates/zenon-node" }
 
-# External crates (Phase 7 budget: 17; `libp2p` + `libp2p-stream` leave in Phase 8)
+# External crates (Phase 8 locked manifest: 15; `libp2p` + `libp2p-stream` evicted after live
+# 3-way P2P-A <-> rust-libp2p <-> go-zenon interop sign-off)
 # Cryptography
 sha3 = { version = "0.10", features = ["asm"] }
 sha2 = "0.10"
 hmac = "0.12"
-ed25519-dalek = "2"
-curve25519-dalek = "4"
-k256 = { version = "0.13", features = ["ecdsa", "schnorr", "ecdh", "arithmetic"] }
+# `std` is deliberately off on `ed25519-dalek` / `k256`: their `std` features enable
+# `rand_core/std` -> `getrandom 0.2`, a duplicate of the workspace's `getrandom 0.3`
+# (Phase 8 lockfile gate: 0 duplicate versions). Randomness comes from `getrandom 0.3`.
+# `k256/precomputed-tables` needs `k256/std` (or `critical-section`) for its lazy table, so it is
+# off too: only generator multiplication (signing / key derivation) uses it; verification does not.
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "schnorr", "ecdh", "arithmetic"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 aes = "0.8"
 ctr = "0.9"
@@ -65,5 +71,3 @@ redb = "5"
 
 # Async runtime & networking
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] }
-libp2p = { version = "0.54", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "autonat", "upnp", "secp256k1", "dns", "macros"] }
-libp2p-stream = "0.2.0-alpha"

@@ -74,6 +74,11 @@ pub struct ConnInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyOverflow;
 
+/// Request extension: cancelled as soon as the client's read half reaches EOF (`FIN` — either
+/// plain close or half-close) or resets (`RST`), matching Go `net/http`'s request context.
+#[derive(Debug, Clone)]
+pub struct ClientCancel(pub CancellationToken);
+
 /// Parsed request head passed to [`Handler::admit`] before the body is read.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestHead<'a> {
@@ -459,23 +464,28 @@ fn take_transfer_encoding(head: &mut Head) -> Result<bool, ReadErr> {
 }
 
 /// Go `fixLength` for requests: every `Content-Length` field must be a plain decimal and all
-/// fields must agree (`400` otherwise, even alongside `Transfer-Encoding: chunked`); a chunked
-/// request then drops `Content-Length` and is read chunked.
+/// fields must be the SAME string once trimmed (Go compares `textproto.TrimString` values, so
+/// `59` and `059` conflict even though they parse equal) — `400` otherwise, even alongside
+/// `Transfer-Encoding: chunked`; a chunked request then drops `Content-Length` and is read
+/// chunked.
 fn body_plan(head: &mut Head, max_body: usize) -> Result<BodyPlan, ReadErr> {
     let chunked = take_transfer_encoding(head)?;
     let mut declared: Option<u64> = None;
+    let mut first_raw: Option<String> = None;
     for v in head.headers.get_all(header::CONTENT_LENGTH).iter() {
         let s = v
             .to_str()
             .map_err(|_| ReadErr::Bad("bad Content-Length"))?
-            .trim();
+            .trim_matches([' ', '\t']);
+        match &first_raw {
+            Some(first) if first != s => return Err(ReadErr::Bad("bad Content-Length")),
+            Some(_) => {}
+            None => first_raw = Some(s.to_owned()),
+        }
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ReadErr::Bad("bad Content-Length"));
         }
         let n: u64 = s.parse().map_err(|_| ReadErr::Bad("bad Content-Length"))?;
-        if declared.is_some_and(|d| d != n) {
-            return Err(ReadErr::Bad("bad Content-Length"));
-        }
         declared = Some(n);
     }
     if chunked {
@@ -563,6 +573,14 @@ fn plain_error(status: StatusCode, msg: &str) -> Vec<u8> {
         msg
     )
     .into_bytes()
+}
+
+/// How the client side of a connection ended while a request was in flight.
+enum ClientEnd {
+    /// Clean `FIN`: the client finished sending but may still read the response.
+    HalfClosed,
+    /// Read error (`RST`): nothing can be delivered.
+    Reset,
 }
 
 impl<I: Io + 'static> Conn<I> {
@@ -679,16 +697,18 @@ impl<I: Io + 'static> Conn<I> {
         }
     }
 
-    /// Reads (and buffers) further client bytes until EOF/error; used to notice a client
-    /// disconnecting while its request is being handled.
-    async fn watch_client_gone(&mut self) {
+    /// Reads (and buffers) further client bytes while a request is being handled, reporting
+    /// how the client side ended: a clean `FIN` (half-close after a complete request) or a
+    /// read error (reset).
+    async fn watch_client_gone(&mut self) -> ClientEnd {
         let cap = self.cfg.max_header_bytes.saturating_add(4096);
         loop {
             if self.buf.len() >= cap {
                 std::future::pending::<()>().await;
             }
             match self.fill().await {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return ClientEnd::HalfClosed,
+                Err(_) => return ClientEnd::Reset,
                 Ok(_) => {}
             }
         }
@@ -886,11 +906,31 @@ impl<I: Io + 'static> Conn<I> {
             if overflow {
                 req.extensions_mut().insert(BodyOverflow);
             }
+            let client_cancel = CancellationToken::new();
+            req.extensions_mut()
+                .insert(ClientCancel(client_cancel.clone()));
 
             let fut = handler.call(req, info);
+            tokio::pin!(fut);
             let mut resp = tokio::select! {
-                resp = fut => resp,
-                () = self.watch_client_gone() => return,
+                resp = &mut fut => resp,
+                end = self.watch_client_gone() => match end {
+                    // Matching Go `net/http`: a client EOF (`FIN`, whether plain close or
+                    // half-close) cancels the request context so multi-item batches stop starting
+                    // further calls and release admission slots promptly, while still awaiting
+                    // the handler and writing whatever response it produced (complete single-call
+                    // reply or partial batch array) before closing the connection.
+                    ClientEnd::HalfClosed => {
+                        close = true;
+                        client_cancel.cancel();
+                        fut.await
+                    }
+                    // A reset client cannot read a response: cancel context and abandon.
+                    ClientEnd::Reset => {
+                        client_cancel.cancel();
+                        return;
+                    }
+                },
             };
             resp.set_version(version);
 
@@ -1274,5 +1314,211 @@ mod tests {
             out.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"),
             "{out}"
         );
+    }
+
+    /// Serves one connection with a handler that echoes the request body and whether a
+    /// `Content-Length` header reached it; returns the raw response.
+    async fn roundtrip_cl(raw: &[u8]) -> String {
+        let (client, server) = duplex(1 << 20);
+        let handler: Arc<dyn Handler> = Arc::new(|req: Request, _info: ConnInfo| async move {
+            Response::new(format!(
+                "cl={:?} body={}",
+                req.headers().get_str(header::CONTENT_LENGTH),
+                String::from_utf8_lossy(req.body().as_bytes())
+            ))
+        });
+        let never = CancellationToken::new();
+        tokio::spawn(serve_connection(
+            server,
+            info(),
+            handler,
+            ConnConfig::default(),
+            never.clone(),
+            never,
+        ));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        wr.write_all(raw).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(300), rd.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Carry-over: the 2 bytes after chunk data must be exactly CRLF. With any other pair the
+    /// request is `400` (a server skipping the check would accept `hiXX` and answer `200`).
+    #[tokio::test]
+    async fn chunk_data_must_be_followed_by_crlf() {
+        for bad in [&b"hiXX"[..], b"hi\r\r", b"hi\n\n", b"hiX\n"] {
+            let mut raw =
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n".to_vec();
+            raw.extend_from_slice(bad);
+            raw.extend_from_slice(b"0\r\n\r\n");
+            let out = roundtrip(&raw, ConnConfig::default()).await;
+            assert!(
+                out.starts_with("HTTP/1.1 400 Bad Request"),
+                "{:?}: {out}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(!out.contains("200 OK"), "{out}");
+        }
+        let ok = roundtrip(
+            b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+            ConnConfig::default(),
+        )
+        .await;
+        assert!(ok.contains("POST /c hi overflow=false"), "{ok}");
+    }
+
+    /// Carry-over: Go `parseHexUint` caps the chunk-size token at 16 hex digits even when they
+    /// are leading zeros (`00000000000000004`, 17 digits, parses as 4 but is rejected).
+    #[tokio::test]
+    async fn zero_padded_chunk_sizes_are_capped_at_16_digits() {
+        assert_eq!(parse_chunk_size(b"0000000000000004").ok(), Some(4));
+        assert!(parse_chunk_size(b"00000000000000004").is_err());
+        let ok = roundtrip(
+            b"POST /z HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0000000000000004\r\nabcd\r\n0\r\n\r\n",
+            ConnConfig::default(),
+        )
+        .await;
+        assert!(ok.contains("POST /z abcd overflow=false"), "{ok}");
+        let bad = roundtrip(
+            b"POST /z HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000004\r\nabcd\r\n0\r\n\r\n",
+            ConnConfig::default(),
+        )
+        .await;
+        assert!(bad.starts_with("HTTP/1.1 400 Bad Request"), "{bad}");
+    }
+
+    /// Carry-over: a chunked HTTP/1.1 request reaches the handler WITHOUT its `Content-Length`
+    /// header (Go `fixLength` deletes it), while a plain request keeps it.
+    #[tokio::test]
+    async fn chunked_requests_drop_content_length_before_the_handler() {
+        let out = roundtrip_cl(
+            b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(out.ends_with("cl=None body=hi"), "{out}");
+        let out = roundtrip_cl(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi").await;
+        assert!(out.ends_with("cl=Some(\"2\") body=hi"), "{out}");
+    }
+
+    /// Carry-over: duplicate `Content-Length` fields must be the same string (Go compares the
+    /// trimmed raw values): `59` + `059` is `400` even though both parse to 59, while two equal
+    /// fields are accepted.
+    #[tokio::test]
+    async fn duplicate_content_length_fields_must_match_textually() {
+        let body = b"0123456789";
+        let mut raw =
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nContent-Length: 010\r\n\r\n"
+                .to_vec();
+        raw.extend_from_slice(body);
+        let out = roundtrip(&raw, ConnConfig::default()).await;
+        assert!(out.starts_with("HTTP/1.1 400 Bad Request"), "{out}");
+        let mut raw =
+            b"POST /d HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nContent-Length:  10 \r\n\r\n"
+                .to_vec();
+        raw.extend_from_slice(body);
+        let out = roundtrip(&raw, ConnConfig::default()).await;
+        assert!(out.contains("POST /d 0123456789 overflow=false"), "{out}");
+    }
+
+    /// Carry-over: `read_head` resumes its terminator scan inside bytes it already buffered, so
+    /// a head whose final `\n` (or any byte) arrives in a separate read is still found.
+    #[tokio::test]
+    async fn read_head_finds_terminators_split_across_reads() {
+        let heads: [&[u8]; 3] = [
+            b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /a HTTP/1.1\nHost: x\n\n",
+            b"GET /a HTTP/1.1\r\nHost: x\n\r\n",
+        ];
+        for head in heads {
+            // (a) every byte in its own read, (b) only the final byte separately.
+            for split in [1usize, head.len() - 1] {
+                let (client, server) = duplex(1 << 16);
+                let handler: Arc<dyn Handler> =
+                    Arc::new(|req: Request, _info: ConnInfo| async move {
+                        Response::new(format!("path={}", req.uri().path()))
+                    });
+                let never = CancellationToken::new();
+                tokio::spawn(serve_connection(
+                    server,
+                    info(),
+                    handler,
+                    ConnConfig::default(),
+                    never.clone(),
+                    never,
+                ));
+                let (mut rd, mut wr) = tokio::io::split(client);
+                let writer = tokio::spawn(async move {
+                    if split == 1 {
+                        for b in head {
+                            wr.write_all(std::slice::from_ref(b)).await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    } else {
+                        wr.write_all(&head[..split]).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        wr.write_all(&head[split..]).await.unwrap();
+                    }
+                    wr
+                });
+                let mut got = Vec::new();
+                let mut buf = [0u8; 1024];
+                let res = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let n = rd.read(&mut buf).await.unwrap();
+                        assert!(n > 0, "connection closed without a response");
+                        got.extend_from_slice(&buf[..n]);
+                        if String::from_utf8_lossy(&got).contains("path=/a") {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                let _wr = writer.await.unwrap();
+                assert!(
+                    res.is_ok(),
+                    "head {:?} split at {split} was never parsed: {}",
+                    String::from_utf8_lossy(head),
+                    String::from_utf8_lossy(&got)
+                );
+            }
+        }
+    }
+
+    /// Carry-over: a client that half-closes (`FIN`) right after a complete request still gets
+    /// the complete response (the handler is not abandoned), and the connection then closes.
+    #[tokio::test]
+    async fn half_closed_client_still_receives_the_full_response() {
+        let (client, server) = duplex(1 << 16);
+        let handler: Arc<dyn Handler> = Arc::new(|req: Request, _info: ConnInfo| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Response::new(format!(
+                "late {}",
+                String::from_utf8_lossy(req.body().as_bytes())
+            ))
+        });
+        let never = CancellationToken::new();
+        tokio::spawn(serve_connection(
+            server,
+            info(),
+            handler,
+            ConnConfig::default(),
+            never.clone(),
+            never,
+        ));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        wr.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        wr.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), rd.read_to_end(&mut out))
+            .await
+            .expect("half-closed client must get the response and then EOF")
+            .unwrap();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+        assert!(out.ends_with("late abc"), "{out}");
+        assert!(out.contains("Connection: close"), "{out}");
     }
 }

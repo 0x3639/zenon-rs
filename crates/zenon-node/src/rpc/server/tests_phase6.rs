@@ -131,14 +131,18 @@ async fn test_http_batch_stops_when_client_is_gone() {
 
     let url = format!("http://{addr}/");
 
-    // Launch a 5-call batch whose 1st call blocks until server-side ctx cancels.
+    // Launch a 5-call batch whose 1st call blocks until server-side ctx cancels. Dropping the
+    // client socket below sends an ordinary TCP FIN, matching Go's `TestHTTPBatchStopsWhenClientIsGone`.
     let batch_body = step_batch_body(5);
-    let req_task = {
-        let url = url.clone();
-        tokio::spawn(async move {
-            let _ = http_post(&url, &[], batch_body.as_bytes(), None).await;
-        })
-    };
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let raw = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch_body}",
+            batch_body.len()
+        );
+        client.write_all(raw.as_bytes()).await.unwrap();
+    }
 
     // Wait until call #1 is running and holding the single admission slot.
     tokio::time::timeout(Duration::from_secs(3), svc.first_started.notified())
@@ -156,9 +160,9 @@ async fn test_http_batch_stops_when_client_is_gone() {
     .unwrap();
     assert_eq!(overloaded.status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Abort the client HTTP request (closes TCP connection).
-    req_task.abort();
-    let _ = req_task.await;
+    // Ordinary client disconnect (TCP FIN): cancels the request context so call #1 unblocks,
+    // no further batch call starts, and the admission slot is released promptly.
+    drop(client);
 
     // Wait for admission slot to be released without any 2nd call starting.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

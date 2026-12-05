@@ -235,7 +235,7 @@ async fn run_producer_loop(
         let Some(manager) = manager.upgrade() else {
             break;
         };
-        manager.process_supervised(event, &resolver).await;
+        let _ = manager.process_supervised(event, &resolver).await;
     }
 }
 
@@ -256,9 +256,20 @@ impl PillarManager {
         )
     }
 
+    /// The worker (tests hold its slot lock to keep a slot running).
+    #[cfg(test)]
+    pub(crate) fn worker_for_test(&self) -> &Arc<Worker> {
+        &self.worker
+    }
+
     /// Runs one producer slot for `e` if it is ours, ending it at the slot deadline or when the
-    /// event loop is cancelled (`manager.processSupervised`).
-    async fn process_supervised(&self, e: ProducerEvent, event_loop: &TaskResolver) {
+    /// event loop is cancelled (`manager.processSupervised`). Returns how the slot ended, or
+    /// `None` when the event was not processed.
+    pub(crate) async fn process_supervised(
+        &self,
+        e: ProducerEvent,
+        event_loop: &TaskResolver,
+    ) -> Option<SlotEnd> {
         if let Err(err) = self.should_process(&e) {
             zinfo!(
                 target: targets::PILLAR,
@@ -267,7 +278,7 @@ impl PillarManager {
                 reason = %err,
                 "do not process current event"
             );
-            return;
+            return None;
         }
 
         zinfo!(
@@ -278,9 +289,10 @@ impl PillarManager {
         );
 
         let deadline = slot_deadline(&*self.params.clock, &e);
-        if let Some(task) = self.worker.process(e.clone()) {
-            supervise_slot(&task, deadline, &event_loop.token()).await;
-        }
+        let end = match self.worker.process(e.clone()) {
+            Some(task) => Some(supervise_slot(&task, deadline, &event_loop.token()).await),
+            None => None,
+        };
 
         zinfo!(
             target: targets::PILLAR,
@@ -288,6 +300,7 @@ impl PillarManager {
             event = ?e,
             "momentum producer trigger finished"
         );
+        end
     }
 }
 

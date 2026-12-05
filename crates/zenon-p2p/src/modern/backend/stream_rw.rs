@@ -1,9 +1,9 @@
 //! Length-prefixed `/znn/eth/1` stream framing (`[be_u32(code) || be_u32(len) || RLP]`)
-//! (`p2p/libp2p/stream_rw.go`).
+//! (`p2p/libp2p/stream_rw.go`) over P2P-A Yamux substreams.
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 39):
 //! - Separate `tokio::sync::Mutex` for reader (`rmu`) and writer (`wmu`) halves.
-//! - `parking_lot::Mutex` `dmu` orders write-deadline updates (`wlimit`).
+//! - Synchronous `zenon_common::sync::Mutex` `dmu` orders write-deadline updates (`wlimit`).
 //! - **STRICT LOCK ORDER**: `wmu -> dmu` (`write_msg` reads `wlimit` while holding `wmu`).
 //! - `limit_write_deadline` acquires ONLY `dmu` (never `wmu` or `rmu`) and broadcasts
 //!   the tightened deadline via `watch::Sender` so an active stalled write holding `wmu`
@@ -16,8 +16,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use libp2p::futures::io::{AsyncRead as FutAsyncRead, AsyncWrite as FutAsyncWrite};
-use libp2p::{Multiaddr, PeerId};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 use zenon_common::cancel::CancellationToken;
@@ -25,6 +24,9 @@ use zenon_common::sync::Mutex as SyncMutex;
 
 use super::server::{FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
 use crate::message::{BoxFuture, Msg, MsgPayload, MsgReadWriter, MsgReader, MsgWriter};
+use crate::modern::multiaddr::Multiaddr;
+use crate::modern::noise::ModernPeerId;
+use crate::modern::yamux::YamuxStream;
 use crate::peer_error::P2pError;
 
 /// Maximum payload size accepted in a single `/znn/eth/1` frame (10 MiB).
@@ -36,30 +38,49 @@ pub const INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
 /// Stream metadata carried alongside a `/znn/eth/1` connection.
 #[derive(Clone, Debug, Default)]
 pub struct StreamMeta {
-    pub remote_peer: Option<PeerId>,
+    pub remote_peer: Option<ModernPeerId>,
     pub remote_addr: Option<Multiaddr>,
     pub local_addr: Option<Multiaddr>,
 }
 
-type BoxReader = Box<dyn FutAsyncRead + Unpin + Send + 'static>;
-type BoxWriter = Box<dyn FutAsyncWrite + Unpin + Send + 'static>;
+pub type BoxReader = Box<dyn AsyncRead + Unpin + Send + 'static>;
+pub type BoxWriter = Box<dyn AsyncWrite + Unpin + Send + 'static>;
 
-struct SplitCompatStream {
+/// Byte stream carrying one `/znn/eth/1` substream.
+///
+/// [`EthStreamIo::reset_stream`] aborts the substream on the wire (`stream.Reset()`, a Yamux
+/// `RST`); in-memory pipes keep the default no-op and are simply dropped.
+pub trait EthStreamIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// Aborts the substream (called right before the driver drops it on reset).
+    fn reset_stream(&mut self) {}
+}
+
+impl EthStreamIo for YamuxStream {
+    fn reset_stream(&mut self) {
+        self.reset();
+    }
+}
+
+impl EthStreamIo for tokio::io::DuplexStream {}
+
+impl EthStreamIo for tokio::net::TcpStream {}
+
+struct SplitIo {
     reader: BoxReader,
     writer: BoxWriter,
 }
 
-impl FutAsyncRead for SplitCompatStream {
+impl AsyncRead for SplitIo {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.reader).poll_read(cx, buf)
     }
 }
 
-impl FutAsyncWrite for SplitCompatStream {
+impl AsyncWrite for SplitIo {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -72,8 +93,24 @@ impl FutAsyncWrite for SplitCompatStream {
         Pin::new(&mut *self.writer).poll_flush(cx)
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.writer).poll_close(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.writer).poll_shutdown(cx)
+    }
+}
+
+impl EthStreamIo for SplitIo {}
+
+/// `poll_read` into a plain slice, returning the number of bytes read (`0` = EOF).
+fn poll_read_slice<S: AsyncRead + Unpin>(
+    s: &mut S,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+) -> Poll<io::Result<usize>> {
+    let mut rb = ReadBuf::new(buf);
+    match Pin::new(s).poll_read(cx, &mut rb) {
+        Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        Poll::Pending => Poll::Pending,
     }
 }
 
@@ -117,11 +154,8 @@ struct ActiveWrite {
     reply: oneshot::Sender<Result<(), P2pError>>,
 }
 
-/// Single-task full-duplex driver owning the underlying `libp2p::Stream` without `split()`.
-///
-/// Driving both `poll_read` and `poll_write` from ONE task waker eliminates the lost wake-up
-/// in `rust-yamux 0.13.10` where `poll_read` and `poll_write` contend on the same 10-slot
-/// internal channel waker slot.
+/// Single-task full-duplex driver owning the underlying substream without `split()`, so read
+/// and write progress share one task waker.
 struct StreamDriver<S> {
     stream: Option<S>,
     read_rx: mpsc::Receiver<ReadReq>,
@@ -137,7 +171,7 @@ struct StreamDriver<S> {
     done_tx: watch::Sender<bool>,
 }
 
-impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> StreamDriver<S> {
+impl<S: EthStreamIo> StreamDriver<S> {
     fn new(
         stream: S,
         read_rx: mpsc::Receiver<ReadReq>,
@@ -167,7 +201,9 @@ impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> StreamDriver<S> {
     }
 
     fn finish_with_reset(&mut self) {
-        self.stream = None;
+        if let Some(mut s) = self.stream.take() {
+            s.reset_stream();
+        }
         if let Some(ar) = self.active_read.take() {
             let _ = ar.reply.send(Err(P2pError::Io(io::Error::new(
                 io::ErrorKind::ConnectionReset,
@@ -187,7 +223,7 @@ impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> StreamDriver<S> {
     }
 }
 
-impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> Future for StreamDriver<S> {
+impl<S: EthStreamIo> Future for StreamDriver<S> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -213,7 +249,7 @@ impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> Future for Stream
 
         if this.closing.is_some() {
             if let Some(ref mut s) = this.stream {
-                match Pin::new(s).poll_close(cx) {
+                match Pin::new(s).poll_shutdown(cx) {
                     Poll::Ready(_) => {
                         this.stream = None;
                         if let Some(reply) = this.closing.take() {
@@ -332,7 +368,7 @@ impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> Future for Stream
                     match &mut ar.phase {
                         ReadPhase::Header { buf, pos } => {
                             if *pos < 8 {
-                                match Pin::new(&mut *s).poll_read(cx, &mut buf[*pos..]) {
+                                match poll_read_slice(&mut *s, cx, &mut buf[*pos..]) {
                                     Poll::Ready(Ok(0)) => {
                                         done = Some(Err(if *pos == 0 {
                                             P2pError::Other("EOF".into())
@@ -396,7 +432,7 @@ impl<S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static> Future for Stream
                                 buf.resize(next_cap, 0);
                             }
                             if *pos < *size {
-                                match Pin::new(&mut *s).poll_read(cx, &mut buf[*pos..]) {
+                                match poll_read_slice(&mut *s, cx, &mut buf[*pos..]) {
                                     Poll::Ready(Ok(0)) => {
                                         done = Some(Err(if *pos == 0 {
                                             P2pError::Other("EOF".into())
@@ -475,12 +511,11 @@ pub struct StreamRw {
 }
 
 impl StreamRw {
-    /// Creates a [`StreamRw`] from any `futures::AsyncRead + futures::AsyncWrite + Unpin + Send`
-    /// stream (including `libp2p::Stream`), driven in a single task so read & write share one
-    /// waker (eliminating `rust-yamux 0.13.10` split-stream lost wake-ups).
+    /// Creates a [`StreamRw`] from any [`EthStreamIo`] substream (a P2P-A [`YamuxStream`] in
+    /// production), driven in a single task so read & write share one waker.
     pub fn new<S>(stream: S, meta: StreamMeta) -> Arc<Self>
     where
-        S: FutAsyncRead + FutAsyncWrite + Unpin + Send + 'static,
+        S: EthStreamIo,
     {
         let (read_tx, read_rx) = mpsc::channel(4);
         let (write_tx, write_rx) = mpsc::channel(4);
@@ -517,7 +552,7 @@ impl StreamRw {
 
     /// Creates a [`StreamRw`] from already-split reader and writer halves.
     pub fn from_parts(reader: BoxReader, writer: BoxWriter, meta: StreamMeta) -> Arc<Self> {
-        Self::new(SplitCompatStream { reader, writer }, meta)
+        Self::new(SplitIo { reader, writer }, meta)
     }
 
     pub fn meta(&self) -> &StreamMeta {
@@ -764,43 +799,6 @@ impl MsgWriter for StreamRw {
 
 impl MsgReadWriter for StreamRw {}
 
-/// Adapter converting a `tokio::io::{AsyncRead, AsyncWrite}` stream (like `DuplexStream` or
-/// `TcpStream`) into `futures::io::{AsyncRead, AsyncWrite}` for tests and in-memory pipes.
-pub struct TokioCompatStream<S>(pub S);
-
-impl<S: tokio::io::AsyncRead + Unpin> FutAsyncRead for TokioCompatStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let mut rb = tokio::io::ReadBuf::new(buf);
-        match Pin::new(&mut self.0).poll_read(cx, &mut rb) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> FutAsyncWrite for TokioCompatStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,28 +810,28 @@ mod tests {
         max_chunk: usize,
     }
 
-    impl FutAsyncRead for MemBufReader {
+    impl AsyncRead for MemBufReader {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            buf: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
             let g = self.data.lock();
             let rem = g.len() - self.pos;
             if rem == 0 {
-                return Poll::Ready(Ok(0));
+                return Poll::Ready(Ok(()));
             }
-            let n = rem.min(buf.len()).min(self.max_chunk);
-            buf[..n].copy_from_slice(&g[self.pos..self.pos + n]);
+            let n = rem.min(buf.remaining()).min(self.max_chunk);
+            buf.put_slice(&g[self.pos..self.pos + n]);
             drop(g);
             self.pos += n;
-            Poll::Ready(Ok(n))
+            Poll::Ready(Ok(()))
         }
     }
 
     struct MemBufWriter(Arc<SyncMutex<Vec<u8>>>);
 
-    impl FutAsyncWrite for MemBufWriter {
+    impl AsyncWrite for MemBufWriter {
         fn poll_write(
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -847,7 +845,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -970,8 +968,8 @@ mod tests {
 
         // 7. Full-duplex roundtrip over Tokio duplex
         let (c1, c2) = tokio::io::duplex(4096);
-        let rw1 = StreamRw::new(TokioCompatStream(c1), StreamMeta::default());
-        let rw2 = StreamRw::new(TokioCompatStream(c2), StreamMeta::default());
+        let rw1 = StreamRw::new(c1, StreamMeta::default());
+        let rw2 = StreamRw::new(c2, StreamMeta::default());
         let mut enc = Vec::new();
         99u64.rlp_encode(&mut enc);
         let (wres, rres) = tokio::join!(rw1.write_msg(Msg::from_bytes(7, enc)), rw2.read_msg());
@@ -985,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn limit_write_deadline_cuts_short_stalled_write() {
         struct StalledWriter;
-        impl FutAsyncWrite for StalledWriter {
+        impl AsyncWrite for StalledWriter {
             fn poll_write(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
@@ -996,17 +994,17 @@ mod tests {
             fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Pending
             }
-            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
         struct EmptyReader;
-        impl FutAsyncRead for EmptyReader {
+        impl AsyncRead for EmptyReader {
             fn poll_read(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
-                _buf: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
                 Poll::Pending
             }
         }
@@ -1033,15 +1031,15 @@ mod tests {
         assert!(matches!(err, P2pError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
     }
 
-    /// Regression for F1 (`rust-yamux 0.13.10` lost wake-up when read & write halves ran on
-    /// separate tasks): verifies back-to-back burst writes while a concurrent reader is active on
-    /// the same `StreamRw` never stall or lose wake-ups.
+    /// Regression for F1 (lost wake-up when read & write halves ran on separate tasks): verifies
+    /// back-to-back burst writes while a concurrent reader is active on the same `StreamRw` never
+    /// stall or lose wake-ups.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn burst_write_while_reading_does_not_lose_wakeup() {
         // Small duplex buffer forces repeated Poll::Pending backpressure on both directions.
         let (a, b) = tokio::io::duplex(256);
-        let rw_a = StreamRw::new(TokioCompatStream(a), StreamMeta::default());
-        let rw_b = StreamRw::new(TokioCompatStream(b), StreamMeta::default());
+        let rw_a = StreamRw::new(a, StreamMeta::default());
+        let rw_b = StreamRw::new(b, StreamMeta::default());
 
         const COUNT: usize = 24;
         let payload = vec![0x5au8; 512];
@@ -1093,5 +1091,36 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), fut)
             .await
             .expect("concurrent burst write while reading stalled (lost wake-up)");
+    }
+
+    /// `StreamRw::reset` over a real P2P-A Yamux substream aborts it on the wire (`RST`): the
+    /// remote reader sees `ConnectionReset`, never a clean EOF (`stream.Reset()` parity).
+    #[tokio::test]
+    async fn reset_over_yamux_sends_rst_not_fin() {
+        use crate::modern::yamux::{YamuxRole, YamuxSession};
+        use tokio::io::AsyncReadExt as _;
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        let client = YamuxSession::new(ar, aw, YamuxRole::Client);
+        let server = YamuxSession::new(br, bw, YamuxRole::Server);
+        let local = client.open_stream().await.unwrap();
+        let rw = StreamRw::new(local, StreamMeta::default());
+        rw.write_msg(Msg::from_bytes(3, b"x".as_slice()))
+            .await
+            .unwrap();
+        let mut remote = server.accept_stream().await.expect("remote stream");
+        let mut frame = [0u8; 9];
+        remote.read_exact(&mut frame).await.unwrap();
+        rw.reset_and_drop().await;
+        let mut buf = [0u8; 8];
+        let err = tokio::time::timeout(Duration::from_secs(2), remote.read(&mut buf))
+            .await
+            .expect("remote read must end")
+            .expect_err("a reset must not look like a clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        client.close().await;
+        server.close().await;
     }
 }

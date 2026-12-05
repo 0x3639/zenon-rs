@@ -1,12 +1,11 @@
-//! Peer-to-peer networking stack: legacy devp2p/RLPx, UDP discovery, libp2p, and
-//! spork-gated dual-stack switcher (`p2p/`).
+//! Peer-to-peer networking stack: legacy devp2p/RLPx, UDP discovery, the hand-rolled P2P-A
+//! libp2p-protocol stack (`modern`), and the spork-gated dual-stack switcher (`p2p/`).
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod discover;
 pub mod legacy;
-pub mod libp2p;
 pub mod message;
 pub mod modern;
 pub mod peer;

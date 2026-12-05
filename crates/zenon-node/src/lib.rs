@@ -15,8 +15,3 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// Re-export of the mock node harness (`zenon/mock`) at crate root per `PORTING.md`.
 pub use zenon::mock;
-
-/// Whether this build links the test-only `bend-faults` fault-injection hooks of `zenon-vm`
-/// ([`zenon_vm::bend_faults::COMPILED_IN`]). Production entry points must refuse to run a node
-/// when this is `true`.
-pub const BEND_FAULTS_COMPILED_IN: bool = zenon_vm::bend_faults::COMPILED_IN;

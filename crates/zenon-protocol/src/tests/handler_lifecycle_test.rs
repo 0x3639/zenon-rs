@@ -1348,6 +1348,50 @@ async fn sync_session_end_calls_drain_storage() {
     pm.stop().await;
 }
 
+/// Carry-over: the idle `force_sync` tick must NOT drain Stage-5 storage while a download
+/// session is synchronising (the `synchronising()` guard in `sync.rs`), and drains once idle.
+#[tokio::test(start_paused = true)]
+async fn syncer_idle_tick_skips_drain_while_synchronising() {
+    let clock = SteppedClock::new();
+    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    pm.downloader.inner.synchronising.store(1, Ordering::SeqCst);
+    assert!(pm.downloader.synchronising());
+    pm.start();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..3 {
+        tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        bridge.drain_calls.load(Ordering::SeqCst),
+        0,
+        "force_sync tick must not drain while a session is synchronising"
+    );
+
+    pm.downloader.inner.synchronising.store(0, Ordering::SeqCst);
+    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
+    for _ in 0..64 {
+        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
+        "idle force_sync tick must drain once the session ended"
+    );
+    pm.stop().await;
+}
+
 /// Binds Stage-5 `drain_storage()` on idle `force_sync` ticks (`sync.rs`).
 #[tokio::test(start_paused = true)]
 async fn syncer_idle_tick_calls_drain_storage() {

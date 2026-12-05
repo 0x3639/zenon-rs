@@ -705,6 +705,42 @@ mod tests {
         }
     }
 
+    /// Carry-over: `ZenonImpl::start` really attaches the `Libp2pSpork` activation listener
+    /// installed by `set_libp2p_switcher` to the chain (so an already-active spork wakes the
+    /// switcher at start and later momentums reach it), and `stop` detaches it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_attaches_and_stop_detaches_the_spork_activation_listener() {
+        use zenon_chain::MomentumEventListener;
+        use zenon_p2p::switcher::{SwitcherConfig, SwitcherServer};
+
+        let dir = ScratchDir::new("zenon-node-spork-listener").expect("tempdir");
+        let cfg = ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            genesis_config: genesis(),
+            ..ZenonConfig::default()
+        };
+        let z = new_zenon(cfg).expect("open");
+        let switcher = SwitcherServer::new(SwitcherConfig::default());
+        z.set_libp2p_switcher(&switcher);
+        let listener: Arc<dyn MomentumEventListener> =
+            z.spork_activation_listener().expect("listener installed");
+        Zenon::init(&*z).expect("init");
+        assert!(
+            !z.chain.is_registered(&listener),
+            "the listener is only attached by start"
+        );
+        Zenon::start(&*z).expect("start");
+        assert!(
+            z.chain.is_registered(&listener),
+            "Zenon::start must attach the spork activation listener"
+        );
+        Zenon::stop(&*z).await.expect("stop");
+        assert!(
+            !z.chain.is_registered(&listener),
+            "Zenon::stop must detach the spork activation listener"
+        );
+    }
+
     // `NodeFatalPolicy::ReturnError` (libznn, tests): a fatal canonical-state failure is
     // recorded (first failure wins) and halts the node through `FatalState::halted`; the
     // handler returns instead of exiting the process.

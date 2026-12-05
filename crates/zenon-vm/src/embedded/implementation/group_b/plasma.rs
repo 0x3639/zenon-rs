@@ -1,8 +1,6 @@
 //! Plasma embedded-contract implementation (`Fuse`, `CancelFuse`, `SetVariables`).
 //!
-//! 1:1 port of Go `vm/embedded/implementation/plasma.go`, including Bend fault-injection hooks
-//! `fusion-cancel-keeps-entry` and `plasma-cancel-keeps-fused` strictly gated behind
-//! `#[cfg(feature = "bend-faults")]`.
+//! 1:1 port of Go `vm/embedded/implementation/plasma.go`.
 
 use zenon_abi::constants::{PlasmaTable, VmError, COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT};
 use zenon_abi::definition::{
@@ -19,7 +17,6 @@ use zenon_common::types::{Address, Hash, PLASMA_CONTRACT, QSR_TOKEN_STANDARD};
 use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::group_b::wire_int_to_i512;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
@@ -218,30 +215,26 @@ impl EmbeddedMethod for CancelFuseMethod {
 
         let mut fused = definition::get_fused_amount(&ctx.storage(), fusion_info.beneficiary)
             .map_err(ExecError::from_dwe_def)?;
-        if !bend_faults::is_fault_armed(bend_faults::PLASMA_CANCEL_KEEPS_FUSED) {
-            fused.amount = fused
-                .amount
-                .checked_sub(fusion_info.amount)
-                .ok_or_else(|| ExecError::vm_panic("fused amount underflow"))?;
+        fused.amount = fused
+            .amount
+            .checked_sub(fusion_info.amount)
+            .ok_or_else(|| ExecError::vm_panic("fused amount underflow"))?;
 
-            zdebug!(target: targets::EMBEDDED, &format!("canceled fusion entry: contract=plasma id={} beneficiary={} remaining={}", fusion_info.id, fused.beneficiary, fused.amount));
+        zdebug!(target: targets::EMBEDDED, &format!("canceled fusion entry: contract=plasma id={} beneficiary={} remaining={}", fusion_info.id, fused.beneficiary, fused.amount));
 
-            if fused.amount.is_zero() {
-                fused
-                    .delete(&mut ctx.storage_mut())
-                    .map_err(ExecError::from_dwe_def)?;
-            } else {
-                fused
-                    .save(&mut ctx.storage_mut())
-                    .map_err(ExecError::from_dwe_def)?;
-            }
-        }
-
-        if !bend_faults::is_fault_armed(bend_faults::FUSION_CANCEL_KEEPS_ENTRY) {
-            fusion_info
+        if fused.amount.is_zero() {
+            fused
                 .delete(&mut ctx.storage_mut())
                 .map_err(ExecError::from_dwe_def)?;
+        } else {
+            fused
+                .save(&mut ctx.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
+
+        fusion_info
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         Ok(vec![AccountBlock {
             address: PLASMA_CONTRACT,

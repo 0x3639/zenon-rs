@@ -23,8 +23,8 @@
     "find": "const STATIC_KEY_SIG_PREFIX: &[u8] = b\"noise-libp2p-static-key:\";",
     "replace": "const STATIC_KEY_SIG_PREFIX: &[u8] = b\"noise-libp2p-bad-prefix:\";",
     "package": "zenon-p2p",
-    "test_target": "p2p_a_interop",
-    "test": "p2p_a_dials_rust_libp2p_secp256k1"
+    "test_target": "oracle_parity",
+    "test": "p2p_a_noise_handshake_payload_matches_go_libp2p"
   },
   {
     "name": "p2p_a_yamux_stream_id_parity",
@@ -32,8 +32,8 @@
     "find": "        let id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);",
     "replace": "        let id = self.shared.next_stream_id.fetch_add(1, Ordering::Relaxed);",
     "package": "zenon-p2p",
-    "test_target": "p2p_a_interop",
-    "test": "p2p_a_dials_rust_libp2p_ed25519"
+    "lib": true,
+    "test": "modern::yamux::tests::yamux_outbound_stream_cap_is_256"
   },
   {
     "name": "p2p_a_kad_find_node_msg_type",
@@ -41,8 +41,8 @@
     "find": "pub const KAD_MSG_FIND_NODE: u64 = 4;",
     "replace": "pub const KAD_MSG_FIND_NODE: u64 = 5;",
     "package": "zenon-p2p",
-    "test_target": "p2p_a_interop",
-    "test": "rust_libp2p_dials_p2p_a_secp256k1"
+    "test_target": "oracle_parity",
+    "test": "p2p_a_kademlia_messages_match_go_libp2p_kad_dht"
   },
   {
     "name": "p2p_a_kad_closer_peers_field_tag",
@@ -254,7 +254,7 @@
   {
     "name": "p2p_a_yamux_bounded_queue_lossless_backpressure",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                    Err(mpsc::error::TrySendError::Full(_)) => {\n                        this.inner.lock().send_window += send_len as u32;\n                        Poll::Pending\n                    }",
+    "find": "                    Err(mpsc::error::TrySendError::Full(_)) => {\n                        let mut inner = this.inner.lock();\n                        inner.send_window = inner.send_window.saturating_add(send_len as u32);\n                        Poll::Pending\n                    }",
     "replace": "                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Ready(Ok(send_len)),",
     "package": "zenon-p2p",
     "lib": true,
@@ -299,8 +299,8 @@
   {
     "name": "p2p_a_yamux_drop_fin_spawns_when_full",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                let tx = self.shared.data_tx.clone();\n                if let Ok(handle) = tokio::runtime::Handle::try_current() {\n                    handle.spawn(async move {\n                        let _ = tx.send(frame).await;\n                    });\n                }",
-    "replace": "                let _ = frame;",
+    "find": "            } else if let Err(mpsc::error::TrySendError::Full(_)) = self.shared.try_send_data(frame)\n            {\n                self.shared.defer_fin(self.stream_id);\n            }",
+    "replace": "            } else if let Err(mpsc::error::TrySendError::Full(_)) = self.shared.try_send_data(frame)\n            {\n            }",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_bounded_queue_backpressure_preserves_syn_data_and_fin"

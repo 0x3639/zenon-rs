@@ -624,6 +624,81 @@ mod tests {
         );
     }
 
+    /// Counts reads of the height-1 entry and serves bytes that do not decode, so a test fails
+    /// if `get_momentum_before_time` decodes the stored genesis momentum or stops reading it.
+    struct UndecodableGenesisKv<S> {
+        inner: S,
+        genesis_reads: Arc<AtomicUsize>,
+    }
+
+    impl<S: KvRead> KvRead for UndecodableGenesisKv<S> {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            if key == zenon_store::entry_by_height_key(1).as_slice() {
+                self.genesis_reads.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(vec![0xff, 0xfe, 0xfd]));
+            }
+            self.inner.get(key)
+        }
+
+        fn iter_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+            self.inner.iter_prefix(prefix)
+        }
+    }
+
+    /// `RS-27` (Phase 8 Gate 5 / Tier 3): with 10-second momentums the Go estimate (one height
+    /// per second) lands on height 1 for every target older than `frontier.height` seconds, and
+    /// epoch reward computations call this per election tick, so decoding the large Alphanet
+    /// genesis momentum each time dominated Stage 4. Height 1 must be answered with the
+    /// configured genesis while its stored entry is still read (so a stale pinned view keeps
+    /// failing closed); every answer must equal a direct lookup.
+    #[test]
+    fn get_momentum_before_time_reads_but_never_decodes_the_genesis_entry() {
+        let count = 400u64;
+        let genesis_unix = 1_700_000_000u64;
+        let at = |height: u64, delta_secs: i64| -> SystemTime {
+            let secs = (genesis_unix + (height - 1) * 10) as i64 + delta_secs;
+            UNIX_EPOCH + Duration::from_secs(secs as u64)
+        };
+        // (target, expected height, whether the estimate lands on height 1)
+        let cases = [
+            (at(1, 0), None, false),
+            (at(1, 1), Some(1), true),
+            (at(2, 0), Some(1), true),
+            (at(2, 1), Some(2), true),
+            (at(3, 0), Some(2), true),
+            (at(20, 0), Some(19), true),
+            (at(20, 1), Some(20), true),
+            (at(200, -1), Some(199), true),
+            (at(count - 1, 5), Some(count - 1), false),
+            (at(count, 0), Some(count - 1), false),
+        ];
+        let reference = timed_chain(count, genesis_unix, &[]);
+        for (target, want, lands_on_genesis) in cases {
+            let expected = want.map(|h| reference.get_momentum_by_height(h).unwrap().unwrap());
+            let base = timed_chain(count, genesis_unix, &[]);
+            let genesis_reads = Arc::new(AtomicUsize::new(0));
+            let store = MomentumStore::new(
+                base.genesis().cloned(),
+                UndecodableGenesisKv {
+                    inner: base.into_inner(),
+                    genesis_reads: Arc::clone(&genesis_reads),
+                },
+            );
+            let got = store.get_momentum_before_time(target).unwrap();
+            assert_eq!(
+                got.as_ref().map(|m| (m.height, m.hash)),
+                expected.as_ref().map(|m| (m.height, m.hash)),
+                "target {target:?}"
+            );
+            if lands_on_genesis {
+                assert!(
+                    genesis_reads.load(Ordering::SeqCst) > 0,
+                    "target {target:?}: the stored genesis entry was not read"
+                );
+            }
+        }
+    }
+
     #[test]
     fn is_spork_active_height_one_always_false() {
         let mut ms = MomentumStore::new(None, MemKv::new());

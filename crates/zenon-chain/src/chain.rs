@@ -201,6 +201,12 @@ impl Chain {
         self.momentum_events.unregister(listener);
     }
 
+    /// Whether `listener` (by pointer identity) is registered for momentum events.
+    #[must_use]
+    pub fn is_registered(&self, listener: &Arc<dyn MomentumEventListener>) -> bool {
+        self.momentum_events.contains(listener)
+    }
+
     // === MomentumPool delegation ===
 
     /// Returns a lock-free [`MomentumStore`] over the current staged frontier (`B_staging ->

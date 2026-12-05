@@ -2,12 +2,13 @@
 //! (`test/bend/{ledger,escrow,plasma,rewards}/`) against the real Rust `zenon-node`
 //! (`MockZenonImpl`, `Chain`, `Consensus`, `Supervisor`, `Verifier`, `Vm`, embedded contracts).
 //!
-//! Driven by `test/bend/run.sh` (Steps 4, 5, and 6) and `test/bend/node_faults.py`.
+//! Driven by `test/bend/run.sh` (Steps 4, 5, and 6) and `test/bend/node_faults.py`, whose
+//! transient source-overlay faults mutate a hardlinked mirror of the workspace (never this tree).
 //! See `docs/BEND_LAWS.md` for the exact test-name, trace, stdout, and fault-injection contract.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -80,25 +81,49 @@ use zenon_vm::{
 // Shared Infrastructure: Fault Guard, Bend Runner, Env & Exhaustive Utilities
 // =============================================================================
 
-/// Main-thread RAII guard that clears armed faults at test entry and drains
-/// `zenon_vm::bend_faults::take_armed_faults()` on drop (even on panic), printing
-/// `bend-fault-armed: <name>` once per armed fault inside `---- <test> stdout ----`.
-struct BendFaultGuard;
+/// Append-only marker file that the transient source-overlay faults of
+/// `test/bend/node_faults.py` write `bend-fault-armed: <name>` lines into, from whichever
+/// thread runs the mutated code. Unset outside `node_faults.py`, and no production crate reads it.
+const OVERLAY_ARMED_FILE_ENV: &str = "ZENON_OVERLAY_ARMED_FILE";
 
-impl BendFaultGuard {
+/// Prefix of every armed-fault marker line (`docs/BEND_LAWS.md`).
+const ARMED_MARKER_PREFIX: &str = "bend-fault-armed: ";
+
+/// Main-thread RAII guard that, on drop (even on panic), copies every armed-fault marker
+/// appended to `$ZENON_OVERLAY_ARMED_FILE` while the test ran onto the test's own stdout,
+/// once per fault, so libtest `--show-output` prints `bend-fault-armed: <name>` inside
+/// `---- <test> stdout ----` even when the overlay-injected fault ran on a worker thread.
+struct ArmedMarkerGuard {
+    path: Option<PathBuf>,
+    start: usize,
+}
+
+impl ArmedMarkerGuard {
     fn new() -> Self {
-        #[cfg(feature = "bend-faults")]
-        zenon_vm::bend_faults::clear_armed_faults();
-        Self
+        let path = env::var_os(OVERLAY_ARMED_FILE_ENV).map(PathBuf::from);
+        let start = path
+            .as_deref()
+            .and_then(|p| fs::read(p).ok())
+            .map_or(0, |bytes| bytes.len());
+        Self { path, start }
     }
 }
 
-impl Drop for BendFaultGuard {
+impl Drop for ArmedMarkerGuard {
     fn drop(&mut self) {
-        #[cfg(feature = "bend-faults")]
-        {
-            for name in zenon_vm::bend_faults::take_armed_faults() {
-                println!("bend-fault-armed: {name}");
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let tail = bytes.get(self.start..).unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for line in String::from_utf8_lossy(tail).lines() {
+            if let Some(name) = line.strip_prefix(ARMED_MARKER_PREFIX) {
+                if seen.insert(name.to_owned()) {
+                    println!("{ARMED_MARKER_PREFIX}{name}");
+                }
             }
         }
     }
@@ -1124,7 +1149,7 @@ fn run_ledger_model(results: &[LedgerResult]) -> Vec<String> {
 
 #[test]
 fn ledger_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let mut results = Vec::new();
     for (name, steps) in ledger_scripted() {
         results.push(run_ledger_scenario(name, &steps));
@@ -1161,7 +1186,7 @@ fn ledger_model_matches_node() {
 
 #[test]
 fn replacement_spends_once() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     for round in 0..12u64 {
         let mut n = LedgerNode::new();
         let before = n.balance(0);
@@ -1259,7 +1284,7 @@ fn replacement_spends_once() {
 
 #[test]
 fn rollback_keeps_total() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let mut n = LedgerNode::new();
     let start =
         n.z.chain()
@@ -2296,13 +2321,13 @@ fn compare_escrow(ptlc: bool, id: &str) {
 
 #[test]
 fn escrow_model_matches_htlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_escrow(false, "BE-1");
 }
 
 #[test]
 fn escrow_model_matches_ptlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_escrow(true, "BE-2");
 }
 
@@ -2913,19 +2938,19 @@ fn compare_lock(stake: bool, after_spork: bool, id: &str) {
 
 #[test]
 fn escrow_model_matches_stake() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(true, false, "BE-3");
 }
 
 #[test]
 fn escrow_model_matches_stake_after_spork() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(true, true, "BE-5");
 }
 
 #[test]
 fn escrow_model_matches_fusion() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     compare_lock(false, false, "BE-4");
 }
 
@@ -4006,7 +4031,7 @@ fn run_plasma_model(tag: &str, results: &[TraceScenarioResult]) -> Vec<String> {
 
 #[test]
 fn plasma_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let results = vec![
         run_plasma_zero_plasma(),
         run_plasma_cancel_no_amplification(),
@@ -4811,7 +4836,7 @@ fn run_rewards_model(tag: &str, results: &[TraceScenarioResult]) -> Vec<String> 
 
 #[test]
 fn rewards_model_matches_node() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let results = vec![
         run_rewards_delegation_conservation(),
         run_rewards_double_claim(),
@@ -4903,13 +4928,13 @@ fn run_exhaustive_ledger(test_name: &str, before_send: bool, tag: &str) {
 
 #[test]
 fn exhaustive_ledger() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_ledger("exhaustive_ledger", false, "x");
 }
 
 #[test]
 fn exhaustive_ledger_after_send() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_ledger("exhaustive_ledger_after_send", true, "y");
 }
 
@@ -4958,13 +4983,13 @@ fn run_exhaustive_escrow(test_name: &str, ptlc: bool, id: &str) {
 
 #[test]
 fn exhaustive_htlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_escrow("exhaustive_htlc", false, "BX-2");
 }
 
 #[test]
 fn exhaustive_ptlc() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_escrow("exhaustive_ptlc", true, "BX-3");
 }
 
@@ -5010,19 +5035,19 @@ fn run_exhaustive_lock(test_name: &str, stake: bool, id: &str) {
 
 #[test]
 fn exhaustive_stake() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_lock("exhaustive_stake", true, "BX-4");
 }
 
 #[test]
 fn exhaustive_fusion() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     run_exhaustive_lock("exhaustive_fusion", false, "BX-5");
 }
 
 #[test]
 fn exhaustive_plasma() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let Some(d) = depth_or_none(0) else {
         return;
     };
@@ -5091,7 +5116,7 @@ fn exhaustive_plasma() {
 
 #[test]
 fn exhaustive_rewards() {
-    let _fault_guard = BendFaultGuard::new();
+    let _fault_guard = ArmedMarkerGuard::new();
     let Some(d) = depth_or_none(0) else {
         return;
     };

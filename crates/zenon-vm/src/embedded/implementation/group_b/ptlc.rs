@@ -3,9 +3,6 @@
 //!
 //! 1:1 port of Go `vm/embedded/implementation/ptlc.go` plus all unit tests from `ptlc_test.go`,
 //! `ptlc_point_test.go`, `ptlc_hardening_test.go`, and `ptlc_reclaim_test.go`.
-//!
-//! Includes Bend fault-injection hook `ptlc-unlock-keeps-entry` strictly gated behind
-//! `#[cfg(feature = "bend-faults")]`.
 
 use zenon_abi::constants::{PlasmaTable, VmError};
 use zenon_abi::definition::{
@@ -25,7 +22,6 @@ use zenon_common::types::{Address, Hash, PTLC_CONTRACT, USER_ADDR_BYTE};
 use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::group_b::wire_int_to_i512;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
@@ -499,11 +495,9 @@ pub(crate) fn unlock_ptlc(
         return Err(err);
     }
 
-    if !bend_faults::is_fault_armed(bend_faults::PTLC_UNLOCK_KEEPS_ENTRY) {
-        ptlc_info
-            .delete(&mut ctx.storage_mut())
-            .map_err(ExecError::from_dwe_def)?;
-    }
+    ptlc_info
+        .delete(&mut ctx.storage_mut())
+        .map_err(ExecError::from_dwe_def)?;
     delete_ptlc_reclaim_lock(ctx, id)?;
     zdebug!(target: targets::EMBEDDED, &format!("unlocked: contract=ptlc ptlc_info={} destination={} witness_hash={}", ptlc_info, destination, signature_hash_for_log(witness)));
 

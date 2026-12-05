@@ -22,7 +22,7 @@ use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
 use zenon_common::{zerror, zinfo, zwarn};
-use zenon_p2p::libp2p::parse_bootstrap_peers;
+use zenon_p2p::modern::backend::parse_bootstrap_peers;
 use zenon_p2p::switcher::{SporkOracle, SwitcherConfig, SwitcherServer, SwitcherServerHandle};
 use zenon_p2p::Server as P2pServer;
 use zenon_wallet::Manager as WalletManager;

@@ -133,8 +133,21 @@ impl fmt::Debug for ModernPeerId {
 }
 
 impl fmt::Display for ModernPeerId {
+    /// Canonical libp2p text form: base58btc of the multihash bytes (`16Uiu2...` for secp256k1,
+    /// `12D3KooW...` for Ed25519), identical to `go-libp2p` `peer.ID.String()`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&zenon_common::encoding::hex::encode_hex(&self.0))
+        f.write_str(&super::multiaddr::base58_encode(&self.0))
+    }
+}
+
+impl std::str::FromStr for ModernPeerId {
+    type Err = NoiseError;
+
+    /// Parses the base58btc text form (`peer.Decode` for legacy multihash-encoded IDs).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let raw = super::multiaddr::base58_decode(s)
+            .map_err(|e| NoiseError::InvalidIdentityKey(e.to_string()))?;
+        Self::from_bytes(raw)
     }
 }
 
@@ -158,12 +171,27 @@ impl ModernPeerId {
         }
     }
 
-    /// Wraps raw multihash PeerId bytes (validated non-empty).
+    /// Wraps raw multihash PeerId bytes, accepting exactly the multihashes libp2p PeerIds use:
+    /// an identity multihash (`0x00 || len || key`, `len <= 42`) or a sha2-256 multihash
+    /// (`0x12 || 0x20 || digest`), with the declared length matching the payload.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, NoiseError> {
         if bytes.len() < 2 {
             return Err(NoiseError::InvalidIdentityKey(
                 "peer id multihash too short".into(),
             ));
+        }
+        let code = bytes[0];
+        let len = bytes[1] as usize;
+        let ok = match code {
+            MULTIHASH_IDENTITY_CODE => len <= MAX_INLINE_KEY_LEN && bytes.len() == 2 + len,
+            MULTIHASH_SHA2_256_CODE => len == 32 && bytes.len() == 34,
+            _ => false,
+        };
+        if !ok {
+            return Err(NoiseError::InvalidIdentityKey(format!(
+                "unsupported peer id multihash (code {code:#04x}, len {len}, total {})",
+                bytes.len()
+            )));
         }
         Ok(Self(bytes))
     }
@@ -386,7 +414,8 @@ impl ModernIdentity {
 }
 
 /// Encodes a libp2p `NoiseHandshakePayload` signing `"noise-libp2p-static-key:" || static_dh_pub`.
-fn build_handshake_payload(identity: &ModernIdentity, static_dh_pub: &[u8; 32]) -> Vec<u8> {
+#[must_use]
+pub fn build_handshake_payload(identity: &ModernIdentity, static_dh_pub: &[u8; 32]) -> Vec<u8> {
     let mut sig_msg = Vec::with_capacity(STATIC_KEY_SIG_PREFIX.len() + 32);
     sig_msg.extend_from_slice(STATIC_KEY_SIG_PREFIX);
     sig_msg.extend_from_slice(static_dh_pub);
@@ -401,7 +430,7 @@ fn build_handshake_payload(identity: &ModernIdentity, static_dh_pub: &[u8; 32]) 
 
 /// Verifies a remote `NoiseHandshakePayload` against `remote_static_dh_pub` and returns the
 /// authenticated `(ModernPublicKey, ModernPeerId)`.
-fn verify_handshake_payload(
+pub fn verify_handshake_payload(
     mut payload: &[u8],
     remote_static_dh_pub: &[u8; 32],
 ) -> Result<(ModernPublicKey, ModernPeerId), NoiseError> {

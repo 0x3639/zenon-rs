@@ -3,9 +3,8 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use libp2p::Multiaddr;
-
 use crate::discover::NodeId;
+use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::peer_error::DiscReason;
 use crate::protocol::Cap;
 
@@ -32,8 +31,8 @@ impl RemoteAddr {
             Self::Multiaddr(ma) => {
                 for proto in ma.iter() {
                     match proto {
-                        libp2p::multiaddr::Protocol::Ip4(ip) => return Some(IpAddr::V4(ip)),
-                        libp2p::multiaddr::Protocol::Ip6(ip) => return Some(IpAddr::V6(ip)),
+                        MaProtocol::Ip4(ip) => return Some(IpAddr::V4(ip)),
+                        MaProtocol::Ip6(ip) => return Some(IpAddr::V6(ip)),
                         _ => {}
                     }
                 }
@@ -52,7 +51,7 @@ impl RemoteAddr {
             Self::Tcp(sa) => Some(sa.port()),
             Self::Multiaddr(ma) => {
                 for proto in ma.iter() {
-                    if let libp2p::multiaddr::Protocol::Tcp(p) = proto {
+                    if let MaProtocol::Tcp(p) = proto {
                         return Some(p);
                     }
                 }
@@ -84,7 +83,7 @@ pub struct PeerInfo {
 
 /// Application-level view of a remote node (`p2p.Peer`).
 ///
-/// Both `legacy::Peer` and `libp2p::Peer` implement this trait so `zenon-protocol`
+/// Both `legacy::Peer` and `modern::backend::ModernPeer` implement this trait so `zenon-protocol`
 /// and RPC handlers are transport-agnostic.
 pub trait Peer: Send + Sync + fmt::Debug + fmt::Display {
     /// Returns the peer's Zenon node identity (64-byte uncompressed secp256k1 pubkey).

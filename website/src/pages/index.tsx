@@ -21,15 +21,15 @@ const CARDS: DocCard[] = [
   },
   {
     index: '02 · DAG',
-    title: '14-Crate Workspace Architecture',
-    desc: 'Explore the strictly acyclic Layer 0–9 crate hierarchy mapping all 56 go-zenon/dev packages into pure Rust.',
+    title: '16-Crate Workspace Architecture',
+    desc: 'Explore the strictly acyclic Layer -1–9.5 hierarchy (15 production crates + dev-only zenon-testkit, 15 direct dependencies) mapping all 56 go-zenon/dev packages into pure Rust.',
     to: '/docs/architecture/workspace-dag',
     cta: 'View architecture →',
   },
   {
     index: '03 · PARITY',
     title: 'Storage, Wire & P2P Sporks',
-    desc: 'Pure-Rust fjall LSM storage, goleveldb Batch.Dump PatchHash parity, stack-safe Protobuf/RLP, and live DevP2P → libp2p cutover.',
+    desc: 'Purpose-built zenon-store (redb + HeightLog), goleveldb Batch.Dump PatchHash parity, stack-safe Protobuf/RLP, and live DevP2P → P2P-A cutover at Libp2pSpork.',
     to: '/docs/architecture/storage-and-wire',
     cta: 'Inspect specs →',
   },
@@ -43,7 +43,7 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Verification',
-    desc: '160 machine-checked protocol laws across ledger, escrow, plasma, and rewards, 101 witnessed mutants, and 21 fault hooks.',
+    desc: '302 machine-checked protocol laws across 11 suites, 208 witnessed mutants, and 48 transient source-overlay node faults.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -69,9 +69,9 @@ export default function Home(): ReactNode {
               <span className="znn-dot" />
               EARLY BETA · go-zenon/dev 175f305 PARITY
             </span>
-            <span className="znn-chip znn-chip-wait">PURE RUST · FJALL LSM</span>
+            <span className="znn-chip znn-chip-wait">PURE RUST · REDB + HEIGHTLOG</span>
             <span className="znn-chip znn-chip-pink">
-              160 BEND PROOFS · LEAN VERIFIED
+              302 BEND LAWS · LEAN VERIFIED
             </span>
           </div>
 
@@ -83,7 +83,7 @@ export default function Home(): ReactNode {
               </h1>
               <p className={styles.heroSub}>
                 <strong>zenon-rs</strong> is a 1:1 behavioral port of{' '}
-                <code>go-zenon</code> into a strictly acyclic 14-crate Rust
+                <code>go-zenon</code> into a strictly acyclic 16-crate Rust
                 workspace—delivering byte-identical wire, storage-hash, VM, and
                 spork parity with zero <code>unsafe</code> in the node core.
               </p>
@@ -120,7 +120,7 @@ export default function Home(): ReactNode {
                   <span className={styles.termPrompt}>$ </span>
                   cd zenon-rs &amp;&amp; cargo build --release --locked{'\n\n'}
                   <span className={styles.termComment}>
-                    # Sync Zenon mainnet in an isolated fjall data dir
+                    # Sync Zenon mainnet in an isolated zenon-store data dir
                   </span>
                   {'\n'}
                   <span className={styles.termPrompt}>$ </span>
@@ -144,23 +144,23 @@ export default function Home(): ReactNode {
           <div className={styles.stat}>
             <span className={styles.statLabel}>Workspace</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              14 Crates
+              16 Crates
             </span>
           </div>
           <div className={styles.stat}>
-            <span className={styles.statLabel}>Mainnet Verified</span>
+            <span className={styles.statLabel}>Mainnet Verified (v1)</span>
             <span className={styles.statValue}>10.83M+</span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Formal Laws</span>
             <span className={`${styles.statValue} ${styles.statQsr}`}>
-              160 Proofs
+              302 Laws
             </span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants Caught</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              101 / 101
+              208 / 208
             </span>
           </div>
           <div className={styles.stat}>
@@ -208,8 +208,8 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Live Mainnet Parity</td>
                 <td>
-                  Genesis-to-tip sync (14.76M+ momentums) differentially hashed
-                  against <code>go-zenon</code>
+                  v1 genesis-to-tip sync (14.76M+ momentums) differentially
+                  hashed against <code>go-zenon</code>
                 </td>
                 <td className={styles.mono}>10,835,383 verified · 0 diffs</td>
                 <td>
@@ -230,11 +230,11 @@ export default function Home(): ReactNode {
               <tr>
                 <td>Bend 2.0.40 + Lean 4.34.0</td>
                 <td>
-                  4 protocol rule suites (ledger, escrow, plasma, rewards) +
-                  fault hooks
+                  11 protocol rule suites + transient source-overlay node
+                  faults
                 </td>
                 <td className={styles.mono}>
-                  160 proofs · 101 mutants · 21 hooks
+                  302 laws · 208 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>

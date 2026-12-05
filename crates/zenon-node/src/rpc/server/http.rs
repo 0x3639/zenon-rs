@@ -300,7 +300,12 @@ pub async fn serve_admitted_http(server: &Server, req: Request) -> Response {
             .expect("valid 204");
     }
 
-    let mut ctx = RpcContext::new(CancellationToken::new());
+    let cancel = req
+        .extensions()
+        .get::<crate::rpc::transport::conn::ClientCancel>()
+        .map(|c| c.0.child_token())
+        .unwrap_or_default();
+    let mut ctx = RpcContext::new(cancel);
     ctx.scheme = Some(format!("{:?}", req.version()));
     ctx.local = headers
         .get(header::HOST)

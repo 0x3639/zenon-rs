@@ -1,7 +1,6 @@
 //! Sentinel embedded-contract implementation (`Register`, `Revoke`, `Update`).
 //!
-//! 1:1 port of Go `vm/embedded/implementation/sentinel.go`, including Bend fault-injection hook
-//! `rewards-revoked-earns` strictly gated behind `#[cfg(feature = "bend-faults")]`.
+//! 1:1 port of Go `vm/embedded/implementation/sentinel.go`.
 
 use zenon_abi::constants::{
     sentinel_reward_for_epoch, PlasmaTable, VmError, SENTINEL_QSR_DEPOSIT_AMOUNT,
@@ -16,7 +15,6 @@ use zenon_common::types::{Address, QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, ZNN_TO
 use zenon_common::{zdebug, zerror};
 use zenon_nom::{AccountBlock, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::common::{
     add_reward, check_and_consume_qsr, check_and_perform_update, check_and_perform_update_epoch,
 };
@@ -296,9 +294,7 @@ impl EmbeddedMethod for UpdateEmbeddedSentinelMethod {
 pub(crate) fn get_weighted_sentinel(info: &SentinelInfo, start_time: i64, end_time: i64) -> U256 {
     let epoch_duration = i128::from(end_time) - i128::from(start_time);
     let start = start_time.max(info.registration_timestamp);
-    let end = if info.revoke_timestamp != 0
-        && !bend_faults::is_fault_armed(bend_faults::REWARDS_REVOKED_EARNS)
-    {
+    let end = if info.revoke_timestamp != 0 {
         end_time.min(info.revoke_timestamp)
     } else {
         end_time

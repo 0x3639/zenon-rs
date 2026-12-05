@@ -2,8 +2,7 @@
 //!
 //! 1:1 port of Go `verifier/momentum.go`, `verifier/momentum_test.go`,
 //! `verifier/momentum_content_bound_test.go`, and `verifier/momentum_dp_verdicts_test.go`,
-//! including the `plasma-dp-price-skipped` bend-fault hook gated strictly behind
-//! `#[cfg(feature = "bend-faults")]`, concrete [`SealVerifier`] static seal delegation,
+//! including concrete [`SealVerifier`] static seal delegation,
 //! zero-allocation `proto_encoded_len()` byte-bound checking, and optional Stage-2
 //! [`PreverifiedMomentum`] consultation.
 
@@ -27,8 +26,6 @@ use zenon_consensus::Consensus;
 use zenon_nom::{AccountBlock, DetailedMomentum, Momentum as NomMomentum, MomentumTransaction};
 use zenon_pow::dp;
 use zenon_store::Patch;
-
-use crate::bend_faults;
 
 use super::errors::{internal_error, VerifierError};
 use super::PreverifiedMomentum;
@@ -466,9 +463,7 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
                     let canonical = (self.canonical_base_plasma)(self.chain, block)?;
                     let mut priced = block.clone();
                     priced.base_plasma = canonical;
-                    if !plasma.valid_price(&priced)
-                        && !bend_faults::is_fault_armed(bend_faults::PLASMA_DP_PRICE_SKIPPED)
-                    {
+                    if !plasma.valid_price(&priced) {
                         return Err(VerifierError::MBlockPriceTooSmall);
                     }
                     base_plasma.add(plasma.compute_base_plasma(&priced));

@@ -57,6 +57,18 @@ pub const MAX_KAD_PEERS: usize = 256;
 /// Maximum closer peers returned in a Kademlia `FIND_NODE` response (`K = 20`).
 pub const KAD_K_VALUE: usize = 20;
 
+/// Maximum multiaddrs retained per peer in Kademlia protobuf decode, routing table, and
+/// Identify listen-address storage (bounds memory and outbound dial fan-out from hostile peers).
+pub const MAX_KAD_ADDRS_PER_PEER: usize = 16;
+
+/// Maximum encoded byte length of a single multiaddr retained from Identify or Kademlia wire
+/// messages (guarantees a `KAD_K_VALUE × MAX_KAD_ADDRS_PER_PEER` `FIND_NODE` response fits well
+/// inside `MAX_PROTO_FRAME_LEN` = 256 KiB).
+pub const MAX_MULTIADDR_BYTES: usize = 512;
+
+/// Maximum protocol strings retained from an `/ipfs/id/1.0.0` Identify payload.
+pub const MAX_IDENTIFY_PROTOCOLS: usize = 64;
+
 /// Kademlia `MessageType::FIND_NODE` enum value (`dht.pb.Message.MessageType`).
 pub const KAD_MSG_FIND_NODE: u64 = 4;
 
@@ -237,18 +249,20 @@ impl IdentifyInfo {
                         .to_vec();
                 }
                 (2, WireType::Bytes) => {
-                    info.listen_addrs.push(
-                        decode_bytes(&mut input)
-                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                            .to_vec(),
-                    );
+                    let raw = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if info.listen_addrs.len() < MAX_KAD_ADDRS_PER_PEER
+                        && raw.len() <= MAX_MULTIADDR_BYTES
+                    {
+                        info.listen_addrs.push(raw.to_vec());
+                    }
                 }
                 (3, WireType::Bytes) => {
-                    info.protocols.push(
-                        decode_string(&mut input)
-                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                            .to_owned(),
-                    );
+                    let proto = decode_string(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if info.protocols.len() < MAX_IDENTIFY_PROTOCOLS {
+                        info.protocols.push(proto.to_owned());
+                    }
                 }
                 (4, WireType::Bytes) => {
                     info.observed_addr = decode_bytes(&mut input)
@@ -374,11 +388,11 @@ impl KadPeer {
                     );
                 }
                 (2, WireType::Bytes) => {
-                    addrs.push(
-                        decode_bytes(&mut input)
-                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
-                            .to_vec(),
-                    );
+                    let raw = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {
+                        addrs.push(raw.to_vec());
+                    }
                 }
                 (3, WireType::Varint) => {
                     connection = decode_varint(&mut input)
@@ -446,7 +460,9 @@ impl KadMessage {
                 (8, WireType::Bytes) => {
                     let sub = decode_bytes(&mut input)
                         .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
-                    msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
+                    if msg.closer_peers.len() < KAD_K_VALUE {
+                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
+                    }
                 }
                 _ => {
                     skip_field_iterative(wire_type, field_num, &mut input)
@@ -481,8 +497,11 @@ impl KadRoutingTable {
     }
 
     /// Inserts or updates a peer's advertised multiaddrs in the routing table, enforcing
-    /// [`MAX_KAD_PEERS`] so adversarial announcements cannot grow the table without bound.
-    pub fn upsert(&mut self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>, connection: u64) {
+    /// [`MAX_KAD_PEERS`], [`MAX_KAD_ADDRS_PER_PEER`], and [`MAX_MULTIADDR_BYTES`] so adversarial
+    /// announcements cannot grow the table without bound or push `FIND_NODE` replies over 256 KiB.
+    pub fn upsert(&mut self, peer_id: ModernPeerId, mut addrs: Vec<Vec<u8>>, connection: u64) {
+        addrs.retain(|raw| raw.len() <= MAX_MULTIADDR_BYTES);
+        addrs.truncate(MAX_KAD_ADDRS_PER_PEER);
         if !self.peers.contains_key(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
             if let Some(evict) = self.peers.keys().next().cloned() {
                 self.peers.remove(&evict);
@@ -754,5 +773,119 @@ mod tests {
             eth2.read_msg().await,
             Err(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn kad_decode_and_upsert_cap_peers_and_addrs() {
+        let mut peers = Vec::new();
+        for i in 0..(KAD_K_VALUE + 15) {
+            let mut raw_id = vec![0x12, 0x20];
+            raw_id.extend_from_slice(&[i as u8; 32]);
+            let peer_id = ModernPeerId::from_bytes(raw_id).unwrap();
+            let addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 24))
+                .map(|p| {
+                    encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 10_000 + p as u16)))
+                })
+                .collect();
+            peers.push(KadPeer {
+                peer_id,
+                addrs,
+                connection: KAD_CONN_CAN_CONNECT,
+            });
+        }
+        let encoded = KadMessage {
+            msg_type: KAD_MSG_FIND_NODE,
+            key: vec![0x12, 0x20, 0xAA],
+            closer_peers: peers,
+        }
+        .encode_protobuf();
+
+        let decoded = KadMessage::decode_protobuf(&encoded).unwrap();
+        assert_eq!(decoded.closer_peers.len(), KAD_K_VALUE);
+        for peer in &decoded.closer_peers {
+            assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+        }
+
+        let mut rt = KadRoutingTable::new();
+        let pid = decoded.closer_peers[0].peer_id.clone();
+        let many_addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 10))
+            .map(|p| encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 20_000 + p as u16))))
+            .collect();
+        rt.upsert(pid.clone(), many_addrs, KAD_CONN_CONNECTED);
+        let stored = rt.closest_peers(pid.as_bytes(), 1);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+    }
+
+    #[test]
+    fn identify_and_kad_decode_cap_addr_bytes_and_protocol_count() {
+        const {
+            assert!(
+                KAD_K_VALUE * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES <= MAX_PROTO_FRAME_LEN,
+                "worst-case FIND_NODE payload must fit inside MAX_PROTO_FRAME_LEN"
+            );
+        }
+        let small = encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 35995)));
+        let exact = vec![0x42u8; MAX_MULTIADDR_BYTES];
+        let huge = vec![0x41u8; MAX_MULTIADDR_BYTES + 1];
+
+        // 1. Identify caps listen_addrs count, accepts exact MAX_MULTIADDR_BYTES, drops > MAX_MULTIADDR_BYTES, and caps protocols.
+        let mut listen_addrs = vec![huge.clone(), exact.clone()];
+        for p in 0..(MAX_KAD_ADDRS_PER_PEER + 10) {
+            listen_addrs.push(encode_tcp_multiaddr(SocketAddr::from((
+                [127, 0, 0, 1],
+                30_000 + p as u16,
+            ))));
+        }
+        let protocols: Vec<String> = (0..(MAX_IDENTIFY_PROTOCOLS + 200))
+            .map(|i| format!("/p/{i}"))
+            .collect();
+        let enc_id = IdentifyInfo {
+            protocol_version: "/znn/id/1.0.0".into(),
+            agent_version: "test".into(),
+            public_key_pb: Vec::new(),
+            listen_addrs,
+            observed_addr: small.clone(),
+            protocols,
+        }
+        .encode_protobuf();
+        let dec_id = IdentifyInfo::decode_protobuf(&enc_id).unwrap();
+        assert_eq!(dec_id.listen_addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+        assert_eq!(dec_id.listen_addrs[0], exact);
+        assert!(dec_id
+            .listen_addrs
+            .iter()
+            .all(|a| a.len() <= MAX_MULTIADDR_BYTES));
+        assert_eq!(dec_id.protocols.len(), MAX_IDENTIFY_PROTOCOLS);
+
+        // 2. KadPeer decode & KadRoutingTable::upsert both accept exact MAX_MULTIADDR_BYTES and drop > MAX_MULTIADDR_BYTES.
+        let mut raw_id = vec![0x12, 0x20];
+        raw_id.extend_from_slice(&[0x77u8; 32]);
+        let pid = ModernPeerId::from_bytes(raw_id).unwrap();
+        let enc_kad = KadMessage {
+            msg_type: KAD_MSG_FIND_NODE,
+            key: vec![0x12, 0x20, 1],
+            closer_peers: vec![KadPeer {
+                peer_id: pid.clone(),
+                addrs: vec![huge.clone(), exact.clone(), small.clone()],
+                connection: KAD_CONN_CAN_CONNECT,
+            }],
+        }
+        .encode_protobuf();
+        let dec_kad = KadMessage::decode_protobuf(&enc_kad).unwrap();
+        assert_eq!(dec_kad.closer_peers.len(), 1);
+        assert_eq!(
+            dec_kad.closer_peers[0].addrs,
+            vec![exact.clone(), small.clone()]
+        );
+
+        let mut rt = KadRoutingTable::new();
+        rt.upsert(
+            pid.clone(),
+            vec![huge, exact.clone(), small.clone()],
+            KAD_CONN_CONNECTED,
+        );
+        let stored = rt.closest_peers(pid.as_bytes(), 1);
+        assert_eq!(stored[0].addrs, vec![exact, small]);
     }
 }

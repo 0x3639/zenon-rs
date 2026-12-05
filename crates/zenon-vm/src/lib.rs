@@ -1,12 +1,11 @@
 //! Block/momentum verifier, typestate VM execution contexts, embedded contract dispatch &
-//! implementations, plasma accounting, Bend fault-injection hooks, and Supervisor.
+//! implementations, plasma accounting, and Supervisor.
 //!
 //! 1:1 port of Go packages `verifier/`, `vm/vm_context/`, `vm/embedded/`,
 //! `vm/embedded/implementation/`, and `vm/`.
 
 #![forbid(unsafe_code)]
 
-pub mod bend_faults;
 pub mod embedded;
 pub mod error;
 pub mod plasma;

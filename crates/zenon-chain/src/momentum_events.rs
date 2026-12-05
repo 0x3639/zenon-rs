@@ -54,6 +54,16 @@ impl MomentumEventHub {
         }
     }
 
+    /// Returns `true` if `listener` (by pointer identity) is currently registered.
+    #[must_use]
+    pub fn contains(&self, listener: &Arc<dyn MomentumEventListener>) -> bool {
+        let target = arc_data_ptr(listener);
+        self.listeners
+            .lock()
+            .iter()
+            .any(|cur| arc_data_ptr(cur) == target)
+    }
+
     /// Returns the number of currently registered listeners.
     #[inline]
     #[must_use]

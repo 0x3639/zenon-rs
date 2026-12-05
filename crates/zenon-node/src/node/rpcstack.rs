@@ -334,12 +334,12 @@ fn valid_host_byte(b: u8) -> bool {
 
 /// Go `net/http` server request-level `Host` validation performed before any handler runs
 /// (`server.go` `readRequest`): an HTTP/1.1 request needs exactly one `Host` header whose value
-/// passes `httpguts.ValidHostHeader`. Violations are answered with `400 Bad Request` and the
+/// passes `httpguts.ValidHostHeader` — also when its target is absolute-form (Go checks the
+/// header, not `URL.Host`). Violations are answered with `400 Bad Request` and the
 /// connection is closed, exactly like Go's `badRequestError`.
 pub(crate) fn go_server_host_precheck(
     method: &Method,
     version: Version,
-    uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<(), Box<Response>> {
     let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
@@ -347,11 +347,8 @@ pub(crate) fn go_server_host_precheck(
         Some("too many Host headers")
     } else if hosts.len() == 1 && !hosts[0].as_bytes().iter().copied().all(valid_host_byte) {
         Some("malformed Host header")
-    } else if hosts.is_empty()
-        && version == Version::HTTP_11
-        && *method != Method::CONNECT
-        && uri.authority().is_none()
-    {
+    } else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {
+        // Go requires the `Host` header on every HTTP/1.1 request, absolute-form included.
         Some("missing required Host header")
     } else {
         None
@@ -1129,8 +1126,7 @@ impl Handler for ServerRouter {
         _info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
         // Go `net/http` rejects malformed/duplicate/missing Host headers before any handler.
-        go_server_host_precheck(head.method, head.version, head.uri, head.headers)
-            .map_err(|bad| *bad)?;
+        go_server_host_precheck(head.method, head.version, head.headers).map_err(|bad| *bad)?;
         let Some(server) = self.server.upgrade() else {
             return Ok(None);
         };

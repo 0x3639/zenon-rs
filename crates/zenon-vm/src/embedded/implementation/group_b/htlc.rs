@@ -3,9 +3,6 @@
 //!
 //! 1:1 port of Go `vm/embedded/implementation/htlc.go` and `htlc_test.go`, including:
 //! - `UnlockHtlcMethod::validate_send_block_dynamic_plasma` (`CheckUnlockPreimageLength`)
-//! - All 4 Bend fault-injection hooks (`htlc-unlock-keeps-entry`, `htlc-expired-unlock-succeeds`,
-//!   `htlc-reclaim-before-expiry`, `htlc-reclaim-by-anyone`) strictly gated behind
-//!   `#[cfg(feature = "bend-faults")]`.
 
 use zenon_abi::constants::{PlasmaTable, VmError, HTLC_PREIMAGE_MAX_LENGTH};
 use zenon_abi::definition::{
@@ -22,7 +19,6 @@ use zenon_common::types::{Address, Hash, HTLC_CONTRACT};
 use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::group_b::wire_int_to_i512;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
@@ -201,9 +197,7 @@ impl EmbeddedMethod for ReclaimHtlcMethod {
         };
 
         // Only timeLocked can reclaim.
-        if htlc_info.time_locked != send_block.address
-            && !bend_faults::is_fault_armed(bend_faults::HTLC_RECLAIM_BY_ANYONE)
-        {
+        if htlc_info.time_locked != send_block.address {
             zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - permission denied: contract=htlc id={} address={}", htlc_info.id, send_block.address));
             return Err(VmError::PermissionDenied.into());
         }
@@ -214,9 +208,7 @@ impl EmbeddedMethod for ReclaimHtlcMethod {
         let now = system_time_to_unix_secs(momentum.timestamp_time());
 
         // Can only reclaim at or after expiration.
-        if now < htlc_info.expiration_time
-            && !bend_faults::is_fault_armed(bend_faults::HTLC_RECLAIM_BEFORE_EXPIRY)
-        {
+        if now < htlc_info.expiration_time {
             zdebug!(target: targets::EMBEDDED, &format!("invalid reclaim - entry not expired: contract=htlc id={} address={} time={} expiration_time={}", htlc_info.id, send_block.address, now, htlc_info.expiration_time));
             return Err(VmError::ReclaimNotDue.into());
         }
@@ -308,9 +300,6 @@ impl EmbeddedMethod for UnlockHtlcMethod {
         // Can only unlock strictly before expiration time.
         if now >= htlc_info.expiration_time {
             zdebug!(target: targets::EMBEDDED, &format!("invalid unlock - entry is expired: contract=htlc id={} address={} time={} expiration_time={}", htlc_info.id, send_block.address, now, htlc_info.expiration_time));
-            if bend_faults::is_fault_armed(bend_faults::HTLC_EXPIRED_UNLOCK_SUCCEEDS) {
-                return Ok(Vec::new());
-            }
             return Err(VmError::Expired.into());
         }
 
@@ -333,11 +322,9 @@ impl EmbeddedMethod for UnlockHtlcMethod {
             return Err(VmError::InvalidPreimage.into());
         }
 
-        if !bend_faults::is_fault_armed(bend_faults::HTLC_UNLOCK_KEEPS_ENTRY) {
-            htlc_info
-                .delete(&mut ctx.storage_mut())
-                .map_err(ExecError::from_dwe_def)?;
-        }
+        htlc_info
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         zdebug!(target: targets::EMBEDDED, &format!("unlocked: contract=htlc htlc_info={} preimage={}", htlc_info, encode_hex(&param.preimage)));
 
         Ok(vec![AccountBlock {

@@ -214,10 +214,18 @@ pub fn host_info() -> &'static HostInfo {
 
 /// [`host_info`] for async callers: the one-time query runs on Tokio's blocking pool.
 pub async fn host_info_async() -> &'static HostInfo {
-    if let Some(info) = HOST_INFO.get() {
+    host_info_async_with(&HOST_INFO, query_host_info).await
+}
+
+/// [`host_info_async`] over an explicit cell and query (tests inject a recording query).
+async fn host_info_async_with(
+    cell: &'static OnceLock<HostInfo>,
+    query: fn() -> HostInfo,
+) -> &'static HostInfo {
+    if let Some(info) = cell.get() {
         return info;
     }
-    match tokio::task::spawn_blocking(host_info).await {
+    match tokio::task::spawn_blocking(move || cell.get_or_init(query)).await {
         Ok(info) => info,
         Err(join) => std::panic::resume_unwind(join.into_panic()),
     }
@@ -239,8 +247,11 @@ fn query_memory_available() -> u64 {
 
 /// A sampled value refreshed at most once per `ttl`, single-flight, on Tokio's blocking pool.
 ///
-/// Callers serialize on an async mutex: the first caller after expiry runs `query` with
-/// `spawn_blocking` while the others wait for (and then reuse) its sample.
+/// Callers serialize on an async mutex: the first caller after expiry hands the mutex guard to a
+/// detached refresh task (`tokio::spawn` wrapping `spawn_blocking(query)`) and waits for it,
+/// while the others wait for (and then reuse) its sample. Because the detached task owns the
+/// guard and stores the sample itself, a caller that is cancelled mid-refresh (an RPC client
+/// that disconnects) never loses the sample or causes a second refresh in the same window.
 pub(crate) struct SampleCache {
     ttl: Duration,
     query: fn() -> u64,
@@ -258,7 +269,7 @@ impl SampleCache {
         }
     }
 
-    pub(crate) async fn get(&self) -> u64 {
+    pub(crate) async fn get(&'static self) -> u64 {
         let mut slot = self.slot.lock().await;
         if let Some((sampled_at, value)) = *slot {
             if sampled_at.elapsed() < self.ttl {
@@ -266,12 +277,17 @@ impl SampleCache {
             }
         }
         self.refreshes.fetch_add(1, Ordering::Relaxed);
-        let value = match tokio::task::spawn_blocking(self.query).await {
-            Ok(value) => value,
-            Err(join) => std::panic::resume_unwind(join.into_panic()),
-        };
-        *slot = Some((Instant::now(), value));
-        value
+        let refresh = tokio::spawn(async move {
+            let sampled = tokio::task::spawn_blocking(self.query).await;
+            if let Ok(value) = sampled {
+                *slot = Some((Instant::now(), value));
+            }
+            sampled
+        });
+        match refresh.await {
+            Ok(Ok(value)) => value,
+            Ok(Err(join)) | Err(join) => std::panic::resume_unwind(join.into_panic()),
+        }
     }
 
     /// Number of samples taken so far.
@@ -354,6 +370,15 @@ mod tests {
         assert_eq!(SW_VERS, "/usr/bin/sw_vers");
     }
 
+    /// Whether this Linux host's `/etc/os-release` carries `VERSION_ID` (rolling releases such
+    /// as Arch Linux omit it, and gopsutil then reports an empty `platformVersion`).
+    fn linux_os_release_has_version_id() -> bool {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|rel| os_release_field(&rel, "VERSION_ID"))
+            .is_some_and(|v| !v.is_empty())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_host_info_is_populated_on_supported_platforms() {
         let info = host_info_async().await;
@@ -363,10 +388,119 @@ mod tests {
         if matches!(go_os(), "linux" | "darwin") {
             assert!(info.memory_total > 0, "{info:?}");
             assert!(!info.kernel_version.is_empty(), "{info:?}");
-            assert!(!info.platform_version.is_empty(), "{info:?}");
+            let version_expected = go_os() == "darwin" || linux_os_release_has_version_id();
+            assert_eq!(
+                !info.platform_version.is_empty(),
+                version_expected,
+                "{info:?}"
+            );
             let free = memory_free().await;
             assert!(free > 0 && free <= info.memory_total, "{free} of {info:?}");
         }
+    }
+
+    /// An `/etc/os-release` without `VERSION_ID` (Arch Linux) yields an empty platform version
+    /// rather than an error, like gopsutil.
+    #[test]
+    fn os_release_without_version_id_yields_empty_version() {
+        let arch = "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n";
+        assert_eq!(os_release_field(arch, "ID").as_deref(), Some("arch"));
+        assert_eq!(os_release_field(arch, "VERSION_ID"), None);
+        assert_eq!(linux_family("arch", ""), "arch");
+    }
+
+    static SAMPLER_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn recording_memory_query() -> u64 {
+        SAMPLER_THREADS
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        7
+    }
+
+    fn recording_host_query() -> HostInfo {
+        SAMPLER_THREADS
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        HostInfo {
+            os: "test".to_owned(),
+            ..HostInfo::default()
+        }
+    }
+
+    /// The blocking samplers behind `memoryFree` and `host_info_async` never run on a Tokio
+    /// worker: on a `current_thread` runtime the only worker is the test thread, and both
+    /// samplers must have run on another (blocking-pool) thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn samplers_never_run_on_a_tokio_worker_thread() {
+        static CACHE: SampleCache =
+            SampleCache::new(Duration::from_secs(60), recording_memory_query);
+        static INFO: OnceLock<HostInfo> = OnceLock::new();
+        let worker = std::thread::current().id();
+        assert_eq!(CACHE.get().await, 7);
+        assert_eq!(
+            host_info_async_with(&INFO, recording_host_query).await.os,
+            "test"
+        );
+        let threads = SAMPLER_THREADS.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2, "each sampler runs exactly once");
+        for t in threads {
+            assert_ne!(
+                t, worker,
+                "a blocking sampler ran on the Tokio worker thread"
+            );
+        }
+        // Cached afterwards: no further sampling.
+        assert_eq!(CACHE.get().await, 7);
+        assert_eq!(
+            host_info_async_with(&INFO, recording_host_query).await.os,
+            "test"
+        );
+        assert_eq!(SAMPLER_THREADS.lock().unwrap().len(), 2);
+    }
+
+    static SLOW_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn slow_counting_query() -> u64 {
+        SLOW_QUERIES.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        99
+    }
+
+    /// Many callers cancelled while the refresh is in flight cause at most ONE refresh per TTL
+    /// window, and the refreshed sample is cached for the next caller (no sample loss).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_callers_never_lose_the_sample_or_refresh_twice() {
+        static CACHE: SampleCache = SampleCache::new(Duration::from_secs(30), slow_counting_query);
+        let cancelled: Vec<_> = (0..200)
+            .map(|_| {
+                tokio::spawn(async {
+                    tokio::time::timeout(Duration::from_millis(5), CACHE.get()).await
+                })
+            })
+            .collect();
+        for c in cancelled {
+            assert!(c.await.unwrap().is_err(), "caller must have been cancelled");
+        }
+        // Every caller gave up; the detached refresh still completes and stores its sample.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while CACHE.slot.try_lock().map_or(true, |s| s.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "sample never stored");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(SLOW_QUERIES.load(Ordering::SeqCst), 1);
+        assert_eq!(CACHE.refreshes(), 1);
+        let started = std::time::Instant::now();
+        assert_eq!(CACHE.get().await, 99);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "served from cache"
+        );
+        assert_eq!(SLOW_QUERIES.load(Ordering::SeqCst), 1);
+        assert_eq!(CACHE.refreshes(), 1);
     }
 
     static QUERIES: AtomicUsize = AtomicUsize::new(0);

@@ -6,8 +6,6 @@
 //! - `EpochRewardTermsSpork` scheduling, pruning, and settlement (`PillarEpochTerms` BE keys)
 //! - `PillarEpochHistory` (LE epoch keys)
 //! - Legacy secp256k1 swap signature verification & key-id derivation (`RegisterLegacy`)
-//! - Bend fault-injection hook `rewards-undelegate-keeps-del` strictly gated behind
-//!   `#[cfg(feature = "bend-faults")]`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -37,7 +35,6 @@ use zenon_common::{zdebug, zerror, zinfo};
 use zenon_consensus::EpochStats;
 use zenon_nom::{AccountBlock, Momentum as NomMomentum, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::common::{
     add_reward, check_and_consume_qsr, check_and_perform_update, check_and_perform_update_epoch,
 };
@@ -1103,11 +1100,9 @@ impl EmbeddedMethod for UndelegateMethod {
 
         match definition::get_delegation_info(&ctx.storage(), send_block.address) {
             Ok(delegation) => {
-                if !bend_faults::is_fault_armed(bend_faults::REWARDS_UNDELEGATE_KEEPS_DEL) {
-                    delegation
-                        .delete(&mut ctx.storage_mut())
-                        .map_err(ExecError::from_dwe_def)?;
-                }
+                delegation
+                    .delete(&mut ctx.storage_mut())
+                    .map_err(ExecError::from_dwe_def)?;
                 let momentum = ctx
                     .get_frontier_momentum()?
                     .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;

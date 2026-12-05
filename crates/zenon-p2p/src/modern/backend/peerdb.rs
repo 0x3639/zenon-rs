@@ -1,4 +1,4 @@
-//! Persistent Zenon-owned libp2p peer database (`p2p/libp2p/peerdb.go`).
+//! Persistent Zenon-owned peer database for the P2P-A backend (`p2p/libp2p/peerdb.go`).
 //!
 //! Backed by [`zenon_store::AtomicSnapFile`] + [`zenon_common::fs_lock::DirLock`] with exact JSON
 //! record schema, observed-origin diversity grouping, round-robin seed selection, and two-tier
@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libp2p::multiaddr::Protocol as MaProtocol;
-use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as _, Sha3_256};
 
@@ -23,6 +21,8 @@ use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::bootstrap::AddrInfo;
+use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
+use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
 
 pub const PEER_DB_VERSION: i32 = 1;
@@ -308,8 +308,13 @@ impl PeerDb {
     }
 
     /// Upserts a peer that completed a Zenon handshake (`peerDB.recordConnected`).
-    pub fn record_connected(&self, id: &PeerId, addrs: &[Multiaddr], origin: Option<&Multiaddr>) {
-        self.record_connected_raw(&id.to_bytes(), addrs, origin);
+    pub fn record_connected(
+        &self,
+        id: &ModernPeerId,
+        addrs: &[Multiaddr],
+        origin: Option<&Multiaddr>,
+    ) {
+        self.record_connected_raw(id.as_bytes(), addrs, origin);
     }
 
     pub(crate) fn record_connected_raw(
@@ -352,9 +357,9 @@ impl PeerDb {
     }
 
     /// Increments the consecutive dial-failure counter for a known peer (`peerDB.recordDialFail`).
-    pub fn record_dial_fail(&self, id: &PeerId) {
+    pub fn record_dial_fail(&self, id: &ModernPeerId) {
         let mut inner = self.mu.lock();
-        let key = id.to_bytes();
+        let key = id.as_bytes().to_vec();
         if let Some(mut rec) = inner.get_raw(&key) {
             rec.fail_count += 1;
             inner.put_raw(&key, &rec);
@@ -389,7 +394,7 @@ impl PeerDb {
             {
                 continue;
             }
-            let Ok(pid) = PeerId::from_bytes(k) else {
+            let Ok(pid) = ModernPeerId::from_bytes(k.clone()) else {
                 bad_keys.push(k.clone());
                 continue;
             };
@@ -589,9 +594,9 @@ impl PeerDb {
         }
     }
 
-    pub fn record(&self, id: &PeerId) -> Option<PeerDbRecord> {
+    pub fn record(&self, id: &ModernPeerId) -> Option<PeerDbRecord> {
         let inner = self.mu.lock();
-        inner.get_raw(&id.to_bytes())
+        inner.get_raw(id.as_bytes())
     }
 
     #[cfg(test)]
@@ -713,14 +718,14 @@ mod tests {
 
     use super::*;
     use crate::config::generate_key;
-    use crate::libp2p::identity::peer_id_from_ecdsa;
+    use crate::modern::backend::identity::peer_id_from_ecdsa;
 
     fn must_addr(s: &str) -> Multiaddr {
         s.parse().unwrap()
     }
 
-    fn rand_peer_id() -> PeerId {
-        peer_id_from_ecdsa(&generate_key()).unwrap()
+    fn rand_peer_id() -> ModernPeerId {
+        peer_id_from_ecdsa(&generate_key())
     }
 
     fn syn_key(group: usize, n: usize) -> Vec<u8> {
@@ -1027,13 +1032,13 @@ mod tests {
         let go_json = format!(
             r#"{{"v":1,"addrs":null,"lastSeen":{now},"failCount":0,"firstSeen":{now},"origin":"198.51.100.7"}}"#
         );
-        let pid = PeerId::random();
-        d.put_raw_bytes(&pid.to_bytes(), go_json.as_bytes());
+        let pid = rand_peer_id();
+        d.put_raw_bytes(pid.as_bytes(), go_json.as_bytes());
 
         // Expire & seeds must NOT delete the valid Go-written record.
         d.expire();
         let rec = d
-            .record_raw(&pid.to_bytes())
+            .record_raw(pid.as_bytes())
             .expect("Go record with addrs:null must not be wiped");
         assert_eq!(rec.version, 1);
         assert!(rec.addrs.is_empty());

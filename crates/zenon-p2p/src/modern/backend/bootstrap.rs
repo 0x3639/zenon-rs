@@ -1,16 +1,16 @@
-//! Libp2p bootstrap multiaddr parsing (`p2p/libp2p/bootstrap.go`).
+//! Bootstrap multiaddr parsing (`p2p/libp2p/bootstrap.go`).
 
-use libp2p::multiaddr::Protocol as MaProtocol;
-use libp2p::{Multiaddr, PeerId};
 use zenon_common::logs::targets;
 use zenon_common::zwarn;
 
+use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
+use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
 
 /// Parsed peer identity and dialable multiaddrs (`peer.AddrInfo` equivalent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddrInfo {
-    pub id: PeerId,
+    pub id: ModernPeerId,
     pub addrs: Vec<Multiaddr>,
 }
 

@@ -3336,8 +3336,31 @@ async fn test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_10
     h.stop().await;
 }
 
-/// `Zenon` stub recording the shutdown order and whether the node's HTTP RPC listener was
-/// still accepting at each step, with an injectable fatal-halt token.
+/// Whether the node's HTTP JSON-RPC endpoint at `addr` answers a full `probe.ping` round trip
+/// (`200` + `"pong"`). A bare TCP connect is not enough: a just-stopped listener's backlog (or
+/// a socket not yet released) can still accept the SYN under load, which made the stop-order
+/// tests flaky; an RPC answer requires the server to actually be serving.
+async fn rpc_round_trip_ok(addr: &str) -> bool {
+    match http_post(
+        &format!("http://{addr}/"),
+        &[("Content-Type", "application/json")],
+        PING_REQ.as_bytes(),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    {
+        Ok(resp) => {
+            resp.status.as_u16() == 200
+                && serde_json::from_slice::<Value>(&resp.body)
+                    .map(|v| v["result"] == "pong")
+                    .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+/// `Zenon` stub recording the shutdown order and whether the node's HTTP RPC endpoint still
+/// answered an RPC round trip at each step, with an injectable fatal-halt token.
 struct LifecycleStubZenon {
     halted: zenon_common::cancel::CancellationToken,
     events: std::sync::Mutex<Vec<(&'static str, bool)>>,
@@ -3355,7 +3378,7 @@ impl LifecycleStubZenon {
 
     async fn record(&self, step: &'static str) {
         let rpc_up = match self.rpc_addr.get() {
-            Some(addr) => TcpStream::connect(addr).await.is_ok(),
+            Some(addr) => rpc_round_trip_ok(addr).await,
             None => false,
         };
         self.events.lock().unwrap().push((step, rpc_up));
@@ -3448,7 +3471,10 @@ async fn test_p7_fatal_watcher_stops_return_error_node() {
     let n = lifecycle_node(&z, &dir);
     n.start().await.unwrap();
     let addr = n.http.listen_addr();
-    assert!(TcpStream::connect(&addr).await.is_ok());
+    assert!(
+        rpc_round_trip_ok(&addr).await,
+        "RPC must answer while running"
+    );
     assert!(n.fatal_error().is_none());
 
     z.halted.cancel();
@@ -3457,7 +3483,7 @@ async fn test_p7_fatal_watcher_stops_return_error_node() {
         .expect("the fatal watcher must stop the node");
     let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
     assert_eq!(steps, ["producer", "core+storage"]);
-    assert!(TcpStream::connect(&addr).await.is_err(), "RPC still up");
+    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
     assert_eq!(
         n.fatal_error().as_deref(),
         Some("canonical state uncertain: injected")
@@ -3480,6 +3506,269 @@ async fn test_p7_stop_order_producer_then_rpc_then_storage() {
     assert_eq!(
         z.events(),
         [("producer", true), ("core+storage", false)],
-        "(step, RPC listener still accepting)"
+        "(step, RPC endpoint still answering a round trip)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 Wave A: Go `net/http` request-target / framing parity and half-closed clients
+// ---------------------------------------------------------------------------
+
+/// Sends `raw` on a fresh connection, optionally half-closing the write side right after, and
+/// reads the response until EOF. Returns `(status, full response text)`.
+async fn raw_exchange_hc(addr: &str, raw: &[u8], half_close: bool) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw).await.unwrap();
+    if half_close {
+        stream.shutdown().await.unwrap();
+    }
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("response timeout")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+fn post_raw(target: &str, host: Option<&str>, extra: &str, body: &str) -> Vec<u8> {
+    let mut raw = format!("POST {target} HTTP/1.1\r\n");
+    if let Some(h) = host {
+        raw.push_str(&format!("Host: {h}\r\n"));
+    }
+    raw.push_str("Content-Type: application/json\r\nConnection: close\r\n");
+    raw.push_str(extra);
+    if !extra.contains("Content-Length") {
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("\r\n");
+    raw.push_str(body);
+    raw.into_bytes()
+}
+
+/// Carry-over (Go `net/http` parity): absolute-form request targets are vhost-checked against
+/// Go's `Request.Host` (userinfo stripped), a `#` inside the authority or a missing `Host`
+/// header on HTTP/1.1 is `400`, and textually different duplicate `Content-Length` fields are
+/// `400`.
+#[tokio::test]
+async fn test_p8_request_target_and_framing_match_go_net_http() {
+    let (h, addr) = start_probe_server(false).await;
+    let ok_target = format!("http://localhost:{}/", addr.rsplit(':').next().unwrap());
+
+    // Baseline: an allowed absolute-form host is served.
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw(&ok_target, Some("localhost"), "", PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{text}");
+    assert!(text.contains("\"pong\""), "{text}");
+
+    // Userinfo naming an allowed host must not bypass the vhost check.
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw(
+            "http://localhost:8545@evil.example/",
+            Some("localhost"),
+            "",
+            PING_REQ,
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 403, "{text}");
+    assert!(text.contains("invalid host specified"), "{text}");
+
+    // `#` inside an absolute-form authority is an invalid host byte.
+    for target in ["http://localhost#@evil.example/", "http://localhost:8545#/"] {
+        let (st, text) = raw_exchange_hc(
+            &addr,
+            &post_raw(target, Some("localhost"), "", PING_REQ),
+            false,
+        )
+        .await;
+        assert_eq!(st, 400, "{target}: {text}");
+    }
+
+    // HTTP/1.1 absolute-form without a Host header.
+    let (st, text) = raw_exchange_hc(&addr, &post_raw(&ok_target, None, "", PING_REQ), false).await;
+    assert_eq!(st, 400, "{text}");
+    assert!(text.contains("missing required Host header"), "{text}");
+
+    // Duplicate Content-Length fields that differ textually (`59` vs `059`).
+    let extra = format!(
+        "Content-Length: {}\r\nContent-Length: 0{}\r\n",
+        PING_REQ.len(),
+        PING_REQ.len()
+    );
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw("/", Some("localhost"), &extra, PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 400, "{text}");
+    // Identical duplicates are fine.
+    let extra = format!(
+        "Content-Length: {}\r\nContent-Length: {}\r\n",
+        PING_REQ.len(),
+        PING_REQ.len()
+    );
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw("/", Some("localhost"), &extra, PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{text}");
+    h.stop().await;
+}
+
+struct SlowProbe {
+    batch_started: Arc<tokio::sync::Notify>,
+    batch_release: Arc<tokio::sync::Notify>,
+    batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RpcService for SlowProbe {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        builder.method_async("slow", |_ctx, args| {
+            let echo: Value = args
+                .get(0)
+                .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(serde_json::json!({ "echo": [echo] }))
+            }
+        });
+        let started = Arc::clone(&self.batch_started);
+        let release = Arc::clone(&self.batch_release);
+        let calls = Arc::clone(&self.batch_calls);
+        builder.method_async("gated", move |_ctx, args| {
+            let echo: Value = args
+                .get(0)
+                .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let calls = Arc::clone(&calls);
+            async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                if n == 1 {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(serde_json::json!({ "echo": [echo] }))
+            }
+        });
+    }
+}
+
+/// Matches Go `net/http` on client half-close (`FIN`):
+/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive their full 200 JSON reply.
+/// 2. A half-closed 3-call batch cancels its request context on `FIN`: call #1 finishes and
+///    is returned as a 1-answer JSON array, while calls #2 and #3 never start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_p8_half_closed_clients_get_complete_single_and_batch_responses() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let svc = Arc::new(SlowProbe {
+        batch_started: Arc::new(tokio::sync::Notify::new()),
+        batch_release: Arc::new(tokio::sync::Notify::new()),
+        batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    let apis = vec![Api {
+        namespace: "probe".to_owned(),
+        version: "1.0".to_owned(),
+        service: Arc::clone(&svc) as Arc<dyn RpcService>,
+        public: true,
+    }];
+    h.enable_rpc(
+        &apis,
+        HttpConfig {
+            modules: vec!["probe".to_owned()],
+            vhosts: vec!["localhost".to_owned()],
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    h.start().await.unwrap();
+    let addr = h.listen_addr();
+
+    // 1. 50 half-closed single requests: every one receives the complete JSON reply.
+    let mut tasks = Vec::new();
+    for i in 0..50u64 {
+        let addr1 = addr.clone();
+        tasks.push(tokio::spawn(async move {
+            let body =
+                serde_json::json!({"jsonrpc":"2.0","id":i,"method":"probe.slow","params":[i]})
+                    .to_string();
+            let (st, text) =
+                raw_exchange_hc(&addr1, &post_raw("/", Some("localhost"), "", &body), true).await;
+            assert_eq!(st, 200, "single {i}: {text}");
+            let json_body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+            let v: Value = serde_json::from_str(json_body)
+                .unwrap_or_else(|e| panic!("single {i} truncated ({e}): {text}"));
+            assert_eq!(v["id"], i);
+            assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+        }));
+    }
+    let mut answered = 0;
+    for t in tasks {
+        t.await
+            .expect("half-closed single request was not answered completely");
+        answered += 1;
+    }
+    assert_eq!(answered, 50);
+
+    // 2. Half-closed 3-call batch (Go `net/http` parity): FIN cancels the request context while
+    // call #1 is running, so call #1 finishes and returns a 1-answer array and calls #2–#3 never start.
+    let batch: Vec<Value> = (0..3u64)
+        .map(
+            |j| serde_json::json!({"jsonrpc":"2.0","id":j + 1,"method":"probe.gated","params":[j]}),
+        )
+        .collect();
+    let body = Value::Array(batch).to_string();
+    let raw = post_raw("/", Some("localhost"), "", &body);
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    stream.write_all(&raw).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), svc.batch_started.notified())
+        .await
+        .expect("call #1 started");
+    // Half-close write side while still reading the response.
+    stream.shutdown().await.unwrap();
+    // Give the server's `watch_client_gone()` a moment to observe FIN and cancel ctx, then release call #1.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    svc.batch_release.notify_one();
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp_bytes))
+        .await
+        .expect("half-closed batch must write partial reply and close")
+        .unwrap();
+    let text = String::from_utf8_lossy(&resp_bytes);
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    let json_body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    let v: Vec<Value> = serde_json::from_str(json_body)
+        .unwrap_or_else(|e| panic!("half-closed batch body invalid JSON ({e}): {text}"));
+    assert_eq!(v.len(), 1, "FIN must stop batch after call #1: {text}");
+    assert_eq!(v[0]["id"], 1);
+    assert_eq!(v[0]["result"]["echo"], serde_json::json!([0]));
+    assert_eq!(
+        svc.batch_calls.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "calls #2 and #3 must never start after FIN"
+    );
+
+    h.stop().await;
 }

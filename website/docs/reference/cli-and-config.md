@@ -49,7 +49,9 @@ znnd [FLAGS] [SUBCOMMAND]
 `zenon-app` builds both an `rlib` and a `cdylib` (`libzenon_app.so` / `libzenon_app.dylib` / `zenon_app.dll`, packaged as `libznn-*` in release archives) exposing the embedded node C ABI:
 
 ```c
-int RunNodeWithConfig(const char* config_json);
+void RunNode(void);                             // start from process arguments
+int  RunNodeWithConfig(const char* config_json); // 0 = started, 1 = error
+void StopNode(void);                            // no-op if no node is running
 ```
 
-This matches `go-zenon/cmd/libznn` for embedding an in-process Zenon node in desktop/mobile wallet clients such as Syrius.
+This matches `go-zenon/cmd/libznn` for embedding an in-process Zenon node in desktop/mobile wallet clients such as Syrius. The embedded node runs with `NodeFatalPolicy::ReturnError`, so a fatal halt (for example an unimplemented active spork) is reported to the host instead of calling `std::process::exit`, and every entry point catches Rust panics so they never unwind across `extern "C"`. This module is the only place in the workspace where `unsafe` code is allowed.

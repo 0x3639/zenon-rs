@@ -226,6 +226,12 @@ pub struct HeightLog {
     /// all live views and prevent stale reads across in-process reopens.
     closed: AtomicBool,
     writer: Mutex<Writer>,
+    /// Momentum bytes of height 1, kept after a CRC-verified read together with the
+    /// `reorg_epoch` they were read at (see [`Self::read_momentum_at_epoch`]).
+    first_momentum: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
+    /// Full-record reads, counted for the unit tests only.
+    #[cfg(test)]
+    record_reads: AtomicU64,
 }
 
 fn seg_path(dir: &Path, id: u16) -> PathBuf {
@@ -286,6 +292,9 @@ impl HeightLog {
                 buf: Vec::new(),
                 idx_buf: Vec::new(),
             }),
+            first_momentum: Mutex::new(None),
+            #[cfg(test)]
+            record_reads: AtomicU64::new(0),
         };
 
         // Trim ONLY a partial (< 16B) torn index tail; never silently drop complete entries
@@ -361,6 +370,8 @@ impl HeightLog {
     }
 
     fn read_record_unchecked(&self, height: u64) -> Result<HeightRecord, StoreError> {
+        #[cfg(test)]
+        self.record_reads.fetch_add(1, Ordering::Relaxed);
         let e = self.read_entry(height)?;
         let seg = self
             .segments
@@ -402,6 +413,20 @@ impl HeightLog {
         })
     }
 
+    /// Opens a SeqLock read: fails with [`StoreError::Closed`] once closed, or with
+    /// [`StoreError::StaleSnapshot`] while a reorg is in progress or when `expected_epoch` is
+    /// set and differs; otherwise returns the epoch the read must still observe at its end.
+    fn pin_epoch(&self, expected_epoch: Option<u64>) -> Result<u64, StoreError> {
+        if self.is_closed() {
+            return Err(StoreError::Closed);
+        }
+        let e1 = self.reorg_epoch.load(Ordering::Acquire);
+        if (e1 & 1) == 1 || expected_epoch.is_some_and(|exp| exp != e1) {
+            return Err(StoreError::StaleSnapshot);
+        }
+        Ok(e1)
+    }
+
     /// Reads and CRC-verifies `height` via lock-free SeqLock positional reads.
     ///
     /// Returns [`StoreError::Closed`] if [`Self::close`] has been called, or
@@ -412,13 +437,7 @@ impl HeightLog {
         height: u64,
         expected_epoch: Option<u64>,
     ) -> Result<HeightRecord, StoreError> {
-        if self.is_closed() {
-            return Err(StoreError::Closed);
-        }
-        let e1 = self.reorg_epoch.load(Ordering::Acquire);
-        if (e1 & 1) == 1 || expected_epoch.is_some_and(|exp| exp != e1) {
-            return Err(StoreError::StaleSnapshot);
-        }
+        let e1 = self.pin_epoch(expected_epoch)?;
         let res = if height == 0 || height > self.tip_height() {
             Err(StoreError::NotFound)
         } else {
@@ -439,12 +458,46 @@ impl HeightLog {
         res
     }
 
+    /// Reads the momentum bytes of `height` with the SeqLock checks of
+    /// [`Self::read_record_at_epoch`].
+    ///
+    /// Height 1's record also carries the whole genesis state patch (16 MiB on Alphanet) and is
+    /// read by every `GetMomentumBeforeTime` estimate that lands on it (one height per second of
+    /// distance), so its momentum bytes are kept after the first CRC-verified read, tagged with the
+    /// `reorg_epoch` of that read. Every call still fails with [`StoreError::Closed`] or
+    /// [`StoreError::StaleSnapshot`] exactly as an uncached read would, and any `pop_above`,
+    /// `reconcile_to` or `close` moves the epoch, so the next call reads the record again.
     pub fn read_momentum_at_epoch(
         &self,
         height: u64,
         expected_epoch: Option<u64>,
     ) -> Result<Vec<u8>, StoreError> {
-        Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum)
+        if height != 1 {
+            return Ok(self.read_record_at_epoch(height, expected_epoch)?.momentum);
+        }
+        let e1 = self.pin_epoch(expected_epoch)?;
+        let cached = self
+            .first_momentum
+            .lock()
+            .expect("first momentum lock")
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == e1)
+            .map(|(_, momentum)| Arc::clone(momentum));
+        if let Some(momentum) = cached {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.is_closed() {
+                return Err(StoreError::Closed);
+            }
+            if self.reorg_epoch.load(Ordering::Acquire) != e1 {
+                return Err(StoreError::StaleSnapshot);
+            }
+            return Ok(momentum.as_ref().clone());
+        }
+        // `Some(e1)`: the record is only cached if no reorg or close overlapped the read.
+        let record = self.read_record_at_epoch(1, Some(e1))?;
+        *self.first_momentum.lock().expect("first momentum lock") =
+            Some((e1, Arc::new(record.momentum.clone())));
+        Ok(record.momentum)
     }
 
     pub fn read_patch_at_epoch(
@@ -911,6 +964,63 @@ mod tests {
         log.reconcile_to(4).unwrap();
         append(&log, &[rec(5, 1)]).unwrap();
         assert_eq!(log.read_record(5).unwrap(), rec(5, 1));
+    }
+
+    /// Phase 8 Gate 5 / Tier 3 regression (`RS-27`): a cold `znnd` sync stalled 22 s at Alphanet
+    /// height 27,070 re-reading the 16 MiB genesis record for every `GetMomentumBeforeTime`
+    /// estimate. Height 1's momentum is read once per `reorg_epoch`; stale pins, reorgs that
+    /// replace height 1 and `close` behave exactly as for an uncached read.
+    #[test]
+    fn first_momentum_is_read_once_per_reorg_epoch() {
+        let dir = ScratchDir::new("zenon_store_hlog_first").unwrap();
+        let log = HeightLog::open(dir.path()).unwrap();
+        let mut genesis = rec(1, 3);
+        genesis.patch = vec![0x5a; 1 << 20];
+        let fork_a = [genesis.clone(), rec(2, 3), rec(3, 3)];
+        append(&log, &fork_a).unwrap();
+        let reads = |log: &HeightLog| log.record_reads.load(Ordering::Relaxed);
+
+        let epoch_a = log.reorg_epoch();
+        for _ in 0..100 {
+            assert_eq!(log.read_momentum(1).unwrap(), genesis.momentum);
+            assert_eq!(
+                log.read_momentum_at_epoch(1, Some(epoch_a)).unwrap(),
+                genesis.momentum
+            );
+        }
+        assert_eq!(reads(&log), 1, "height 1 must be read once per epoch");
+        // Other heights and the full record are never served from the cache.
+        assert_eq!(log.read_momentum(2).unwrap(), fork_a[1].momentum);
+        assert_eq!(log.read_record(1).unwrap(), genesis);
+        assert_eq!(reads(&log), 3);
+
+        // A reorg above height 1 moves the epoch: stale pins fail closed even though the bytes
+        // are cached, and the next read goes back to the record.
+        log.pop_above(1).unwrap();
+        let epoch_b = log.reorg_epoch();
+        assert_ne!(epoch_b, epoch_a);
+        assert!(matches!(
+            log.read_momentum_at_epoch(1, Some(epoch_a)),
+            Err(StoreError::StaleSnapshot)
+        ));
+        assert_eq!(
+            log.read_momentum_at_epoch(1, Some(epoch_b)).unwrap(),
+            genesis.momentum
+        );
+        assert_eq!(reads(&log), 4);
+
+        // A reorg that replaces height 1 itself never serves the old bytes.
+        log.pop_above(0).unwrap();
+        assert!(matches!(log.read_momentum(1), Err(StoreError::NotFound)));
+        let other = rec(1, 9);
+        assert_ne!(other.momentum, genesis.momentum);
+        append(&log, std::slice::from_ref(&other)).unwrap();
+        assert_eq!(log.read_momentum(1).unwrap(), other.momentum);
+        assert_eq!(log.read_momentum(1).unwrap(), other.momentum);
+        assert_eq!(reads(&log), 5);
+
+        log.close();
+        assert!(matches!(log.read_momentum(1), Err(StoreError::Closed)));
     }
 
     #[test]

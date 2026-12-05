@@ -1,440 +1,336 @@
-//! Live loopback in-process 2-way interop tests between hand-rolled `P2P-A`
-//! (`zenon_p2p::modern`) and `rust-libp2p` (`libp2p 0.54` + `libp2p-stream`).
+//! Live loopback interop tests for the hand-rolled P2P-A stack (`zenon_p2p::modern`), the sole
+//! post-`Libp2pSpork` network since Phase 8.
 //!
-//! Verifies in BOTH directions (P2P-A -> rust-libp2p AND rust-libp2p -> P2P-A):
-//! - Secp256k1 AND Ed25519 Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) peer identities
-//! - Exact multihash `PeerId` parity (`ModernPeerId::as_bytes() == libp2p::PeerId::to_bytes()`)
-//! - `/ipfs/id/1.0.0` Identify exchange
+//! The `rust-libp2p` reference these tests ran against through Phase 7 was evicted in Phase 8
+//! (`ARCHITECTURE_UPGRADE_PLAN.md` §7.2) after live 3-way interop sign-off
+//! (`P2P-A <-> rust-libp2p <-> go-zenon`, secp256k1 and Ed25519 identities; recorded in
+//! `docs/TEST_MIGRATION_LEDGER.md` §11). The wire behaviour they pinned is kept here between two
+//! independent P2P-A endpoints, across every identity pairing and both dial directions:
+//! - Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) with canonical secp256k1 / Ed25519 PeerIds
+//! - `/ipfs/id/1.0.0` Identify (both directions, identify-on-connect Kademlia gating)
 //! - `/ipfs/ping/1.0.0` 32-byte echo ping
-//! - `/znn/kad/1.0.0` Kademlia `FIND_NODE` RPC
-//! - `/znn/eth/1` Zenon `[be_u32(code) || be_u32(len) || RLP]` transfer with `> 256 KiB` (`512 KiB`)
-//!   bidirectional payloads proving Yamux `WindowUpdate` flow control avoids the `256 KiB` deadlock.
+//! - `/znn/kad/1.0.0` Kademlia `FIND_NODE`
+//! - `/znn/eth/1` `[be_u32(code) || be_u32(len) || RLP]` `512 KiB > 256 KiB` payloads (Yamux
+//!   `WindowUpdate` flow control), and the Zenon-level backend exchanging all 9 Go-oracle eth/61
+//!   messages (StatusMsg ... NewBlockMsg) in both directions.
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use libp2p::futures::{AsyncReadExt as _, AsyncWriteExt as _, StreamExt as _};
-use libp2p::identity::Keypair as Libp2pKeypair;
-use libp2p::multiaddr::Protocol as MaProto;
-use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{
-    identify, kad, noise, ping, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
-};
+use serde::Deserialize;
+use tokio::sync::mpsc;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::decode_hex;
 use zenon_common::rlp;
-use zenon_p2p::modern::noise::{ModernIdentity, ModernPeerId};
+use zenon_p2p::config::generate_key;
+use zenon_p2p::message::Msg;
+use zenon_p2p::modern::backend::{
+    parse_bootstrap_peers, pubkey_to_node_id, ModernBackend, ModernBackendConfig,
+};
+use zenon_p2p::modern::noise::ModernIdentity;
 use zenon_p2p::modern::protocols::{
-    encode_tcp_multiaddr, ETH_PROTOCOL_ID, KAD_PROTOCOL_ID, ZENON_IDENTIFY_PROTOCOL_VERSION,
-    ZENON_P2P_A_AGENT_VERSION,
+    encode_tcp_multiaddr, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_PROTOCOL_ID, PING_PROTOCOL_ID,
+    ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
 };
 use zenon_p2p::modern::{ModernConfig, ModernServer};
+use zenon_p2p::protocol::Protocol;
 
-#[derive(NetworkBehaviour)]
-struct InteropBehaviour {
-    stream: libp2p_stream::Behaviour,
-    identify: identify::Behaviour,
-    ping: ping::Behaviour,
-    kad: kad::Behaviour<kad::store::MemoryStore>,
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Secp256k1,
+    Ed25519,
 }
 
-fn build_libp2p_swarm(keypair: Libp2pKeypair) -> libp2p::Swarm<InteropBehaviour> {
-    let local_peer_id = PeerId::from(keypair.public());
-    SwarmBuilder::with_existing_identity(keypair)
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default().nodelay(true),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .expect("build tcp/noise/yamux transport")
-        .with_behaviour(|key| {
-            let stream = libp2p_stream::Behaviour::new();
-            let identify = identify::Behaviour::new(
-                identify::Config::new(ZENON_IDENTIFY_PROTOCOL_VERSION.to_owned(), key.public())
-                    .with_agent_version("rust-libp2p-ref".to_owned()),
-            );
-            let ping =
-                ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_millis(200)));
-            let mut kcfg = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL_ID));
-            kcfg.set_kbucket_inserts(kad::BucketInserts::OnConnected);
-            let store = kad::store::MemoryStore::new(local_peer_id);
-            let mut kad = kad::Behaviour::with_config(local_peer_id, store, kcfg);
-            kad.set_mode(Some(kad::Mode::Server));
-            InteropBehaviour {
-                stream,
-                identify,
-                ping,
-                kad,
-            }
-        })
-        .expect("build behaviour")
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
-        .build()
-}
-
-fn multiaddr_to_socket_addr(ma: &Multiaddr) -> Option<SocketAddr> {
-    let mut ip = None;
-    let mut port = None;
-    for proto in ma.iter() {
-        match proto {
-            MaProto::Ip4(v4) => ip = Some(std::net::IpAddr::V4(v4)),
-            MaProto::Ip6(v6) => ip = Some(std::net::IpAddr::V6(v6)),
-            MaProto::Tcp(p) => port = Some(p),
-            _ => {}
-        }
+fn identity(kind: Kind) -> ModernIdentity {
+    match kind {
+        Kind::Secp256k1 => ModernIdentity::generate_secp256k1().unwrap(),
+        Kind::Ed25519 => ModernIdentity::generate_ed25519().unwrap(),
     }
-    Some(SocketAddr::new(ip?, port?))
 }
 
-fn socket_addr_to_multiaddr(addr: SocketAddr) -> Multiaddr {
-    let mut ma = Multiaddr::empty();
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) => ma.push(MaProto::Ip4(v4)),
-        std::net::IpAddr::V6(v6) => ma.push(MaProto::Ip6(v6)),
-    }
-    ma.push(MaProto::Tcp(addr.port()));
-    ma
+fn rlp_512k(seed: usize) -> (Vec<u8>, Vec<u8>) {
+    let raw: Vec<u8> = (0..(512 * 1024)).map(|i| (i * seed + 11) as u8).collect();
+    let mut enc = Vec::with_capacity(raw.len() + 8);
+    rlp::encode_bytes(&raw, &mut enc);
+    assert!(enc.len() > 256 * 1024);
+    (raw, enc)
 }
 
-async fn write_eth_frame_fut<W: libp2p::futures::AsyncWrite + Unpin>(
-    w: &mut W,
-    code: u32,
-    payload: &[u8],
-) {
-    let mut hdr = [0u8; 8];
-    hdr[0..4].copy_from_slice(&code.to_be_bytes());
-    hdr[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    w.write_all(&hdr).await.unwrap();
-    w.write_all(payload).await.unwrap();
-    w.flush().await.unwrap();
-}
-
-async fn read_eth_frame_fut<R: libp2p::futures::AsyncRead + Unpin>(r: &mut R) -> (u32, Vec<u8>) {
-    let mut hdr = [0u8; 8];
-    r.read_exact(&mut hdr).await.unwrap();
-    let code = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await.unwrap();
-    (code, buf)
-}
-
-/// Runs full `P2P-A (dialer)` -> `rust-libp2p (listener)` interop for a given identity pair.
-async fn run_p2p_a_dials_rust_libp2p(
-    p2p_a_identity: ModernIdentity,
-    libp2p_keypair: Libp2pKeypair,
-) {
-    let mut swarm = build_libp2p_swarm(libp2p_keypair.clone());
-    let libp2p_peer_id = *swarm.local_peer_id();
-    let expected_remote_pid = ModernPeerId::from_bytes(libp2p_peer_id.to_bytes()).unwrap();
-
-    // Seed a known peer in rust-libp2p's Kademlia routing table for FIND_NODE verification.
-    let seeded_peer_id = Libp2pKeypair::generate_ed25519().public().to_peer_id();
-    let seeded_ma: Multiaddr = "/ip4/127.0.0.1/tcp/45123".parse().unwrap();
-    swarm
-        .behaviour_mut()
-        .kad
-        .add_address(&seeded_peer_id, seeded_ma);
-
-    let mut incoming_eth = swarm
-        .behaviour_mut()
-        .stream
-        .new_control()
-        .accept(StreamProtocol::new(ETH_PROTOCOL_ID))
-        .expect("accept /znn/eth/1");
-
-    swarm
-        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
-        .expect("listen");
-
-    // Wait for listen address.
-    let listen_addr = loop {
-        if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
-            if let Some(sa) = multiaddr_to_socket_addr(&address) {
-                break sa;
-            }
-        }
-    };
-
-    // Drive rust-libp2p Swarm in background.
-    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
-    let swarm_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut done_rx => break,
-                _ = swarm.select_next_some() => {}
-            }
-        }
-    });
-
-    // Echo handler on rust-libp2p `/znn/eth/1` verifying >256 KiB payload arrival & echo.
-    let eth_echo_task = tokio::spawn(async move {
-        let (_peer, mut stream) = incoming_eth
-            .next()
-            .await
-            .expect("rust-libp2p accepted /znn/eth/1 stream");
-        let (code, payload) = read_eth_frame_fut(&mut stream).await;
-        assert_eq!(code, 0x11);
-        write_eth_frame_fut(&mut stream, 0x12, &payload).await;
-        stream.close().await.unwrap();
-    });
-
-    let client = ModernServer::bind(
+/// Full transport-level exchange: `dialer` dials `listener`, both identify each other, the
+/// dialer pings and runs `FIND_NODE`, and a `512 KiB` RLP payload makes a `/znn/eth/1` round trip.
+async fn run_transport(dialer_kind: Kind, listener_kind: Kind) {
+    let listener = ModernServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        p2p_a_identity,
+        identity(listener_kind),
+        ModernConfig::default(),
+    )
+    .await
+    .unwrap();
+    let dialer = ModernServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        identity(dialer_kind),
         ModernConfig::default(),
     )
     .await
     .unwrap();
 
-    // 1. Multistream + Noise XX + Yamux dial.
-    let session = client
-        .dial(listen_addr, Some(&expected_remote_pid))
-        .await
-        .expect("P2P-A dial rust-libp2p");
-    assert_eq!(
-        session.remote_peer_id().as_bytes(),
-        libp2p_peer_id.to_bytes()
-    );
-
-    // 2. `/ipfs/id/1.0.0` Identify.
-    let id_info = tokio::time::timeout(Duration::from_secs(5), session.identify())
-        .await
-        .expect("identify timeout")
-        .expect("identify ok");
-    assert_eq!(id_info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
-    assert_eq!(id_info.agent_version, "rust-libp2p-ref");
-    assert_eq!(
-        id_info.decode_public_key().unwrap().to_peer_id(),
-        expected_remote_pid
-    );
-    assert!(id_info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID));
-    assert!(id_info.protocols.iter().any(|p| p == ETH_PROTOCOL_ID));
-
-    // 3. `/ipfs/ping/1.0.0` Ping.
-    let rtt = tokio::time::timeout(Duration::from_secs(5), session.ping())
-        .await
-        .expect("ping timeout")
-        .expect("ping ok");
-    assert!(rtt < Duration::from_secs(5));
-
-    // 4. `/znn/kad/1.0.0` FIND_NODE.
-    let closer = tokio::time::timeout(
-        Duration::from_secs(5),
-        session.find_node(&seeded_peer_id.to_bytes()),
+    // A real third P2P-A node seeded in the listener's Kademlia table.
+    let seeded = ModernServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        identity(Kind::Secp256k1),
+        ModernConfig::default(),
     )
     .await
-    .expect("kad timeout")
-    .expect("kad find_node ok");
-    let expected_seeded_pid = ModernPeerId::from_bytes(seeded_peer_id.to_bytes()).unwrap();
-    assert!(
-        closer.iter().any(|p| p.peer_id == expected_seeded_pid),
-        "rust-libp2p FIND_NODE response did not include seeded peer"
+    .unwrap();
+    listener.add_kad_peer(
+        seeded.local_peer_id().clone(),
+        vec![encode_tcp_multiaddr(seeded.listen_addr())],
     );
 
-    // 5. `/znn/eth/1` > 256 KiB (512 KiB RLP-encoded bytes) bidirectional roundtrip proving
-    // Yamux WindowUpdate flow control interop with rust-libp2p.
-    let raw_512k: Vec<u8> = (0..(512 * 1024)).map(|i| (i * 29 + 11) as u8).collect();
-    let mut rlp_payload = Vec::with_capacity(raw_512k.len() + 8);
-    rlp::encode_bytes(&raw_512k, &mut rlp_payload);
-    assert!(rlp_payload.len() > 256 * 1024);
+    let listener_pid = listener.local_peer_id().clone();
+    let dialer_pid = dialer.local_peer_id().clone();
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        dialer.dial(listener.listen_addr(), Some(&listener_pid)),
+    )
+    .await
+    .expect("dial timeout")
+    .expect("dial");
+    assert_eq!(session.remote_peer_id(), &listener_pid);
 
-    let mut eth = session.open_eth_stream().await.expect("open /znn/eth/1");
+    // 1. Identify, dialer -> listener.
+    let info = session.identify().await.expect("identify");
+    assert_eq!(info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
+    assert_eq!(info.agent_version, ZENON_P2P_A_AGENT_VERSION);
+    assert_eq!(info.decode_public_key().unwrap().to_peer_id(), listener_pid);
+    for p in [
+        IDENTIFY_PROTOCOL_ID,
+        PING_PROTOCOL_ID,
+        KAD_PROTOCOL_ID,
+        ETH_PROTOCOL_ID,
+    ] {
+        assert!(info.protocols.iter().any(|x| x == p), "missing {p}");
+    }
+
+    // 2. Identify, listener -> dialer, and identify-on-connect Kademlia insertion of the
+    //    Kademlia-capable dialer into the listener's routing table.
+    let back = listener
+        .session(&dialer_pid)
+        .expect("listener-side session");
+    let back_info = back.identify().await.expect("reverse identify");
+    assert_eq!(
+        back_info.decode_public_key().unwrap().to_peer_id(),
+        dialer_pid
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !listener.kad_peers().iter().any(|p| p.peer_id == dialer_pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener Kademlia table did not learn the dialer via identify-on-connect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. Ping.
+    let rtt = session.ping().await.expect("ping");
+    assert!(rtt < Duration::from_secs(5));
+
+    // 4. FIND_NODE.
+    let closer = session
+        .find_node(seeded.local_peer_id().as_bytes())
+        .await
+        .expect("find_node");
+    let hit = closer
+        .iter()
+        .find(|p| &p.peer_id == seeded.local_peer_id())
+        .expect("FIND_NODE response must contain the seeded peer");
+    assert_eq!(hit.addrs, vec![encode_tcp_multiaddr(seeded.listen_addr())]);
+
+    // 5. `/znn/eth/1` 512 KiB RLP round trip.
+    let (raw, enc) = rlp_512k(29);
+    let expected = enc.clone();
+    let echo = tokio::spawn(async move {
+        let mut inc = listener.accept_eth_stream().await.expect("eth stream");
+        let (code, data) = inc.stream.read_msg().await.unwrap();
+        assert_eq!(code, 0x11);
+        assert_eq!(data, expected);
+        inc.stream.write_msg(0x12, &data).await.unwrap();
+        inc.stream.shutdown().await.unwrap();
+        listener
+    });
+    let mut eth = session.open_eth_stream().await.expect("open eth");
     tokio::time::timeout(Duration::from_secs(10), async {
-        eth.write_msg(0x11, &rlp_payload).await.unwrap();
-        let (reply_code, reply_payload) = eth.read_msg().await.unwrap();
-        assert_eq!(reply_code, 0x12);
-        assert_eq!(reply_payload, rlp_payload);
-        let mut slice = reply_payload.as_slice();
-        let decoded = rlp::decode_bytes(&mut slice).unwrap();
-        assert_eq!(decoded, raw_512k.as_slice());
+        eth.write_msg(0x11, &enc).await.unwrap();
+        let (code, data) = eth.read_msg().await.unwrap();
+        assert_eq!(code, 0x12);
+        let mut slice = data.as_slice();
+        assert_eq!(rlp::decode_bytes(&mut slice).unwrap(), raw.as_slice());
         eth.shutdown().await.unwrap();
     })
     .await
-    .expect("/znn/eth/1 >256 KiB roundtrip timeout");
+    .expect("/znn/eth/1 512 KiB round trip timed out");
 
-    eth_echo_task.await.unwrap();
+    let listener = echo.await.unwrap();
     session.close().await;
-    client.stop().await;
-    let _ = done_tx.send(());
-    let _ = swarm_task.await;
+    dialer.stop().await;
+    listener.stop().await;
+    seeded.stop().await;
 }
 
-/// Runs full `rust-libp2p (dialer)` -> `P2P-A (listener)` interop for a given identity pair.
-async fn run_rust_libp2p_dials_p2p_a(
-    p2p_a_identity: ModernIdentity,
-    libp2p_keypair: Libp2pKeypair,
-) {
-    let server = ModernServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        p2p_a_identity,
-        ModernConfig::default(),
-    )
-    .await
-    .unwrap();
-    let p2p_a_peer_id = PeerId::from_bytes(server.local_peer_id().as_bytes())
-        .expect("P2P-A ModernPeerId must decode as canonical libp2p::PeerId");
+#[tokio::test]
+async fn p2p_a_secp256k1_dials_p2p_a_secp256k1() {
+    run_transport(Kind::Secp256k1, Kind::Secp256k1).await;
+}
 
-    // Bind a real second P2P-A node and seed it inside server #1's Kademlia routing table so
-    // rust-libp2p discovers it via FIND_NODE, dials it, and returns it in GetClosestPeersOk!
-    let seeded_id = ModernIdentity::generate_secp256k1().unwrap();
-    let seeded_server = ModernServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        seeded_id,
-        ModernConfig::default(),
-    )
-    .await
-    .unwrap();
-    let seeded_pid = seeded_server.local_peer_id().clone();
-    let seeded_lp2p_pid = PeerId::from_bytes(seeded_pid.as_bytes()).unwrap();
-    server.add_kad_peer(
-        seeded_pid.clone(),
-        vec![encode_tcp_multiaddr(seeded_server.listen_addr())],
-    );
+#[tokio::test]
+async fn p2p_a_ed25519_dials_p2p_a_ed25519() {
+    run_transport(Kind::Ed25519, Kind::Ed25519).await;
+}
 
-    let mut swarm = build_libp2p_swarm(libp2p_keypair);
-    let stream_ctrl = swarm.behaviour_mut().stream.new_control();
+#[tokio::test]
+async fn p2p_a_secp256k1_dials_p2p_a_ed25519() {
+    run_transport(Kind::Secp256k1, Kind::Ed25519).await;
+}
 
-    let dial_ma = socket_addr_to_multiaddr(server.listen_addr());
-    swarm.dial(dial_ma).expect("rust-libp2p dial P2P-A");
+#[tokio::test]
+async fn p2p_a_ed25519_dials_p2p_a_secp256k1() {
+    run_transport(Kind::Ed25519, Kind::Secp256k1).await;
+}
 
-    // Echo handler on P2P-A `/znn/eth/1` verifying >256 KiB bidirectional Yamux flow control.
-    let raw_512k: Vec<u8> = (0..(512 * 1024)).map(|i| (i * 37 + 19) as u8).collect();
-    let mut rlp_payload = Vec::with_capacity(raw_512k.len() + 8);
-    rlp::encode_bytes(&raw_512k, &mut rlp_payload);
-    let expected_rlp = rlp_payload.clone();
+// ---------------------------------------------------------------------------
+// Zenon level: two `ModernBackend`s exchange all 9 Go-oracle eth/61 messages both ways.
+// ---------------------------------------------------------------------------
 
-    let eth_server_task = tokio::spawn(async move {
-        let mut inc = server
-            .accept_eth_stream()
-            .await
-            .expect("P2P-A accepted /znn/eth/1 from rust-libp2p");
-        let (code, data) = inc.stream.read_msg().await.unwrap();
-        assert_eq!(code, 0x21);
-        assert_eq!(data, expected_rlp);
-        inc.stream.write_msg(0x22, &data).await.unwrap();
-        inc.stream.shutdown().await.unwrap();
-        server
-    });
+#[derive(Deserialize)]
+struct RlpOracleFile {
+    p2p_eth61_messages: Vec<V>,
+}
 
-    let mut got_identify = false;
-    let mut got_ping = false;
-    let mut got_kad = false;
-    let mut kad_started = false;
-    let mut eth_started = false;
-    let (eth_done_tx, mut eth_done_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut eth_done = false;
-    let mut eth_done_tx_opt = Some(eth_done_tx);
+#[derive(Clone, Deserialize)]
+struct V {
+    name: String,
+    code: u64,
+    rlp_hex: String,
+}
 
-    let res = tokio::time::timeout(Duration::from_secs(5), async {
-        while !(got_identify && got_ping && got_kad && eth_done) {
-            tokio::select! {
-                _ = &mut eth_done_rx, if !eth_done => {
-                    eth_done = true;
-                }
-                ev = swarm.select_next_some() => {
-                    match ev {
-                        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                            assert!(
-                                peer_id == p2p_a_peer_id || peer_id == seeded_lp2p_pid,
-                                "unexpected peer connected: {peer_id}"
-                            );
-                            if peer_id == p2p_a_peer_id && !eth_started {
-                                eth_started = true;
-                                let mut ctrl = stream_ctrl.clone();
-                                let payload_out = rlp_payload.clone();
-                                let tx = eth_done_tx_opt.take().unwrap();
-                                tokio::spawn(async move {
-                                    let mut stream = ctrl
-                                        .open_stream(peer_id, StreamProtocol::new(ETH_PROTOCOL_ID))
-                                        .await
-                                        .expect("rust-libp2p open /znn/eth/1 to P2P-A");
-                                    write_eth_frame_fut(&mut stream, 0x21, &payload_out).await;
-                                    let (rc, rdata) = read_eth_frame_fut(&mut stream).await;
-                                    assert_eq!(rc, 0x22);
-                                    assert_eq!(rdata, payload_out);
-                                    stream.close().await.unwrap();
-                                    let _ = tx.send(());
-                                });
-                            }
-                        }
-                        SwarmEvent::Behaviour(InteropBehaviourEvent::Identify(
-                            identify::Event::Received { peer_id, info, .. },
-                        )) => {
-                            if peer_id == p2p_a_peer_id {
-                                assert_eq!(info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
-                                assert_eq!(info.agent_version, ZENON_P2P_A_AGENT_VERSION);
-                                got_identify = true;
-                                if !kad_started {
-                                    kad_started = true;
-                                    swarm.behaviour_mut().kad.add_address(
-                                        &p2p_a_peer_id,
-                                        socket_addr_to_multiaddr(
-                                            multiaddr_to_socket_addr(&info.listen_addrs[0])
-                                                .unwrap(),
-                                        ),
-                                    );
-                                    swarm.behaviour_mut().kad.get_closest_peers(seeded_lp2p_pid);
-                                }
-                            }
-                        }
-                        SwarmEvent::Behaviour(InteropBehaviourEvent::Ping(ping::Event {
-                            peer,
-                            result: Ok(_),
-                            ..
-                        })) if peer == p2p_a_peer_id => {
-                            got_ping = true;
-                        }
-                        SwarmEvent::Behaviour(InteropBehaviourEvent::Kad(
-                            kad::Event::OutboundQueryProgressed {
-                                result: kad::QueryResult::GetClosestPeers(Ok(ok)),
-                                ..
-                            },
-                        )) if ok.peers.iter().any(|p| p.peer_id == seeded_lp2p_pid) => {
-                            got_kad = true;
-                        }
-                        _ => {}
+fn vectors() -> Vec<V> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vectors/rlp.json");
+    let f: RlpOracleFile = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(f.p2p_eth61_messages.len(), 9);
+    f.p2p_eth61_messages
+}
+
+/// eth/61 subprotocol sending all 9 oracle messages and reporting everything it receives.
+fn oracle_proto(
+    vecs: Vec<V>,
+    recv_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    done: CancellationToken,
+) -> Protocol {
+    Protocol {
+        name: "znn".to_owned(),
+        version: 61,
+        length: 9,
+        run: Arc::new(move |_peer, rw| {
+            let vecs = vecs.clone();
+            let recv_tx = recv_tx.clone();
+            let done = done.clone();
+            Box::pin(async move {
+                let rw2 = Arc::clone(&rw);
+                let n = vecs.len();
+                let reader = tokio::spawn(async move {
+                    for _ in 0..n {
+                        let Ok(mut msg) = rw2.read_msg().await else {
+                            return;
+                        };
+                        let _ = recv_tx.send((msg.code, msg.read_all().to_vec()));
                     }
+                });
+                for v in &vecs {
+                    rw.write_msg(Msg::from_bytes(v.code, decode_hex(&v.rlp_hex).unwrap()))
+                        .await?;
                 }
-            }
-        }
-    })
-    .await;
-    assert!(
-        res.is_ok(),
-        "rust-libp2p -> P2P-A timed out: got_identify={got_identify} got_ping={got_ping} got_kad={got_kad} eth_done={eth_done}"
+                let _ = reader.await;
+                done.cancelled().await;
+                Ok(())
+            })
+        }),
+    }
+}
+
+async fn expect_all(rx: &mut mpsc::UnboundedReceiver<(u64, Vec<u8>)>, vecs: &[V], who: &str) {
+    for v in vecs {
+        let (code, payload) = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{who}: timeout waiting for {}", v.name))
+            .expect("channel");
+        assert_eq!(code, v.code, "{who}: code mismatch for {}", v.name);
+        assert_eq!(
+            payload,
+            decode_hex(&v.rlp_hex).unwrap(),
+            "{who}: payload mismatch for {}",
+            v.name
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zenon_backends_exchange_all_9_oracle_messages_both_directions() {
+    let vecs = vectors();
+    let done = CancellationToken::new();
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let key_a = generate_key();
+    let key_b = generate_key();
+
+    let srv_a = ModernBackend::new(ModernBackendConfig {
+        private_key: Some(key_a.clone()),
+        name: "p2p-a-node-a".to_owned(),
+        max_peers: 8,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        no_dial: true,
+        discovery: true,
+        protocols: vec![oracle_proto(vecs.clone(), a_tx, done.clone())],
+        ..Default::default()
+    });
+    srv_a.start_server().await.expect("start A");
+    let ma = format!(
+        "{}/p2p/{}",
+        srv_a.listen_multiaddrs()[0],
+        srv_a.local_peer_id().unwrap()
     );
+    let srv_b = ModernBackend::new(ModernBackendConfig {
+        private_key: Some(key_b.clone()),
+        name: "p2p-a-node-b".to_owned(),
+        max_peers: 8,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        discovery: true,
+        bootstrap_peers: parse_bootstrap_peers(&[ma]).unwrap(),
+        protocols: vec![oracle_proto(vecs.clone(), b_tx, done.clone())],
+        ..Default::default()
+    });
+    srv_b.start_server().await.expect("start B");
 
-    let server = eth_server_task.await.unwrap();
-    server.stop().await;
-    seeded_server.stop().await;
-}
+    expect_all(&mut a_rx, &vecs, "A received from B").await;
+    expect_all(&mut b_rx, &vecs, "B received from A").await;
+    assert_eq!(
+        srv_a.peers()[0].id(),
+        pubkey_to_node_id(key_b.verifying_key())
+    );
+    assert_eq!(
+        srv_b.peers()[0].id(),
+        pubkey_to_node_id(key_a.verifying_key())
+    );
+    assert_eq!(srv_a.peers()[0].name(), "p2p-a-node-b");
+    assert_eq!(srv_b.peers()[0].name(), "p2p-a-node-a");
 
-#[tokio::test]
-async fn p2p_a_dials_rust_libp2p_secp256k1() {
-    let p2p_a_id = ModernIdentity::generate_secp256k1().unwrap();
-    let lp2p_kp = Libp2pKeypair::generate_secp256k1();
-    run_p2p_a_dials_rust_libp2p(p2p_a_id, lp2p_kp).await;
-}
-
-#[tokio::test]
-async fn p2p_a_dials_rust_libp2p_ed25519() {
-    let p2p_a_id = ModernIdentity::generate_ed25519().unwrap();
-    let lp2p_kp = Libp2pKeypair::generate_ed25519();
-    run_p2p_a_dials_rust_libp2p(p2p_a_id, lp2p_kp).await;
-}
-
-#[tokio::test]
-async fn rust_libp2p_dials_p2p_a_secp256k1() {
-    let p2p_a_id = ModernIdentity::generate_secp256k1().unwrap();
-    let lp2p_kp = Libp2pKeypair::generate_secp256k1();
-    run_rust_libp2p_dials_p2p_a(p2p_a_id, lp2p_kp).await;
-}
-
-#[tokio::test]
-async fn rust_libp2p_dials_p2p_a_ed25519() {
-    let p2p_a_id = ModernIdentity::generate_ed25519().unwrap();
-    let lp2p_kp = Libp2pKeypair::generate_ed25519();
-    run_rust_libp2p_dials_p2p_a(p2p_a_id, lp2p_kp).await;
+    done.cancel();
+    tokio::time::timeout(Duration::from_secs(10), srv_b.stop_server())
+        .await
+        .expect("stop B");
+    tokio::time::timeout(Duration::from_secs(10), srv_a.stop_server())
+        .await
+        .expect("stop A");
 }

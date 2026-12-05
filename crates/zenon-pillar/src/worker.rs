@@ -189,6 +189,13 @@ impl Worker {
     /// `closed` (Go checks it after `working.Lock()`), so a slot queued behind a stopping
     /// worker never produces. The returned handle is also tracked by the worker, so dropping it
     /// does not cancel production; use [`Task::force_stop`] to end the slot early.
+    /// Holds the slot lock (`working`) so a test can keep a producer slot from running until
+    /// it is force-stopped.
+    #[cfg(test)]
+    pub(crate) fn hold_working(&self) -> zenon_common::sync::MutexGuard<'_, ()> {
+        self.working.lock()
+    }
+
     pub(crate) fn process(self: &Arc<Self>, e: ProducerEvent) -> Option<Arc<Task>> {
         let mut state = self.state.lock();
         if state

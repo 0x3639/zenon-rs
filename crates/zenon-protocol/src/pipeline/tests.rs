@@ -336,6 +336,90 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
     pool.shutdown();
 }
 
+/// Carry-over: `preverify_batch` chunks submissions below the bounded channel capacity, so a
+/// batch far larger than `work + out` capacity completes in input order instead of deadlocking.
+#[test]
+fn stage2_preverify_batch_chunks_large_batches_without_deadlock() {
+    // 2 workers, queue_cap 4 -> both channels hold 4 items; 300 items >> 4 + 2 + 4 in flight.
+    let batch: Vec<(String, DetailedMomentum)> = (2..302u64)
+        .map(|h| {
+            let m = make_signed_momentum(h, Hash::ZERO);
+            (format!("peer-{h}"), DetailedMomentum::new(m, Vec::new()))
+        })
+        .collect();
+    let expected_peers: Vec<String> = batch.iter().map(|(p, _)| p.clone()).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut pool = PreverifyPool::spawn(2, 64, 4);
+        let out = pool.preverify_batch(batch);
+        pool.shutdown();
+        let _ = tx.send(out);
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("preverify_batch deadlocked on a batch larger than the channel capacity");
+    worker.join().unwrap();
+    assert_eq!(out.len(), expected_peers.len());
+    for (i, (o, want)) in out.iter().zip(&expected_peers).enumerate() {
+        assert_eq!(
+            o.seq, i as u64,
+            "results must come back in submission order"
+        );
+        assert_eq!(&o.source_peer, want);
+        assert!(o.preverified.mom_hash_checked && o.preverified.mom_hash_valid);
+    }
+}
+
+/// Carry-over: a panic inside a Stage-2 worker's checks is contained to that momentum (emitted
+/// unchecked so Stage 4 re-verifies it), the worker survives, and ordered reassembly completes.
+#[test]
+fn stage2_worker_panic_is_contained_and_batch_completes_in_order() {
+    let poison_height = 7u64;
+    let checks: crate::pipeline::preverify_stage::PreverifyCheckFn = Arc::new(
+        move |dm: &DetailedMomentum, cache: &mut VerifyingKeyCache| {
+            assert!(
+                dm.momentum.height != poison_height,
+                "injected Stage-2 panic at height {poison_height}"
+            );
+            crate::pipeline::preverify_stage::preverify_checks_cached(dm, cache)
+        },
+    );
+    let batch: Vec<(String, DetailedMomentum)> = (2..40u64)
+        .map(|h| {
+            let m = make_signed_momentum(h, Hash::ZERO);
+            let ab = make_signed_user_block(h);
+            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+        })
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // A single worker thread proves the same worker keeps serving after the panic.
+        let mut pool = PreverifyPool::spawn_with_checks(1, 64, 4, checks);
+        let out = pool.preverify_batch(batch);
+        pool.shutdown();
+        let _ = tx.send(out);
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("preverify_batch hung after a Stage-2 worker panic");
+    worker.join().expect("pool owner thread must not panic");
+    assert_eq!(out.len(), 38);
+    for (i, o) in out.iter().enumerate() {
+        let height = o.preverified.detailed.momentum.height;
+        assert_eq!(height, 2 + i as u64, "order preserved");
+        if height == poison_height {
+            assert_eq!(o.preverified.momentum_hash_result(), None);
+            assert_eq!(o.preverified.momentum_sig_result(), None);
+            assert_eq!(o.preverified.block_flags.len(), 1);
+            assert_eq!(o.preverified.block_flags[0].hash_result(), None);
+            assert_eq!(o.preverified.block_flags[0].ed25519_sig_result(), None);
+        } else {
+            assert_eq!(o.preverified.momentum_hash_result(), Some(true));
+            assert_eq!(o.preverified.momentum_sig_result(), Some(true));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3: MVCC snapshot prefetch + C1 HotStateCache snap_tx_id coherence
 // ---------------------------------------------------------------------------

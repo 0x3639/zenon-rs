@@ -359,7 +359,7 @@ pub trait MsgWriter: Send + Sync {
 pub trait MsgReadWriter: MsgReader + MsgWriter {
     /// Optional cancellation token cancelled when the underlying peer closes.
     ///
-    /// Implemented by `ProtoRw` in both `legacy` and `libp2p` backends so protocol
+    /// Implemented by `ProtoRw` in both the `legacy` and `modern::backend` peers so protocol
     /// handlers can terminate non-connection waits when a peer disconnects.
     fn closed(&self) -> Option<CancellationToken> {
         None

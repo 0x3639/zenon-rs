@@ -9,8 +9,6 @@
 //! - PR #346 unsigned vs legacy PoW target & cap verification.
 //! - `EmbeddedRefundSpork` recovery height check.
 //! - Optional Stage-2 [`PreverifiedFlags`] consultation preserving exact Go sentinel order.
-//! - Bend fault hooks (`no-received-check`, `no-recipient-rule`, `plasma-post-spork-no-pow-cap`)
-//!   strictly gated behind `#[cfg(feature = "bend-faults")]`.
 
 use std::sync::Arc;
 
@@ -34,8 +32,6 @@ use zenon_nom::{
 };
 use zenon_pow::{dp, pow};
 use zenon_store::PinnedStagedView;
-
-use crate::bend_faults;
 
 use super::embedded_refund::{
     canonical_cache_stores_with, embedded_refund_recovery_height_with_spork,
@@ -446,10 +442,7 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
             if is_embedded_address(self.block.address) {
                 return Err(VerifierError::AbPowInvalid);
             }
-            if self.strict_pow
-                && self.block.difficulty > dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK
-                && !bend_faults::is_fault_armed(bend_faults::PLASMA_POST_SPORK_NO_POW_CAP)
-            {
+            if self.strict_pow && self.block.difficulty > dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK {
                 return Err(VerifierError::AbPowInvalid);
             }
             if self.block.difficulty < (1u64 << 63) {
@@ -628,7 +621,6 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
                 frontier_height,
                 self.params.receiver_mismatch_enforcement_height,
             )
-            && !bend_faults::is_fault_armed(bend_faults::NO_RECIPIENT_RULE)
         {
             return Err(VerifierError::AbFromBlockReceiverMismatch);
         }
@@ -638,7 +630,7 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
             .expect("account store missing")
             .is_received(self.block.from_block_hash)
             .map_err(internal_error)?;
-        if status && !bend_faults::is_fault_armed(bend_faults::NO_RECEIVED_CHECK) {
+        if status {
             return Err(VerifierError::AbFromBlockAlreadyReceived);
         }
 
@@ -719,13 +711,11 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
         if self.block.difficulty <= dp::MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK {
             return Ok(());
         }
-        if self.strict_pow
-            && !bend_faults::is_fault_armed(bend_faults::PLASMA_POST_SPORK_NO_POW_CAP)
-        {
+        if self.strict_pow {
             return Err(VerifierError::AbPowInvalid);
         }
         let active = self.is_dynamic_plasma_active_at_ma()?;
-        if active && !bend_faults::is_fault_armed(bend_faults::PLASMA_POST_SPORK_NO_POW_CAP) {
+        if active {
             return Err(VerifierError::AbPowInvalid);
         }
         if self.block.difficulty >= (1u64 << 63) && !pow::check_pow_nonce_legacy(self.block) {
@@ -950,9 +940,7 @@ mod tests {
     use std::sync::Arc;
 
     use zenon_abi::definition::{Spork, SPORK_INFO_PREFIX};
-    use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
-    #[cfg(feature = "bend-faults")]
-    use zenon_chain::account::{RECEIVED, RECEIVED_BLOCK_PREFIX};
+    use zenon_chain::account::{AccountStore, RECEIVED, RECEIVED_BLOCK_PREFIX, STORAGE_KEY_PREFIX};
     use zenon_chain::momentum::{
         MomentumStore, ACCOUNT_HEADER_BY_HASH_PREFIX, ACCOUNT_STORE_PREFIX,
         BLOCK_CONFIRMATION_HEIGHT_PREFIX,
@@ -1966,7 +1954,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bend-faults")]
     fn confirm_send_patch(
         send: &AccountBlock,
         confirm_height: u64,
@@ -2003,9 +1990,10 @@ mod tests {
         patch
     }
 
-    #[cfg(feature = "bend-faults")]
+    /// `verifier/account_block.go` `fromBlock()`: a receive of a send the account has already
+    /// received is refused with `ErrABFromBlockAlreadyReceived`.
     #[test]
-    fn bend_fault_no_received_check_bypasses_duplicate_receive() {
+    fn duplicate_receive_is_rejected_as_already_received() {
         let sender = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
         let receiver = Address::parse("z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").unwrap();
         let params = Arc::new(ProtocolParams::default());
@@ -2035,29 +2023,18 @@ mod tests {
             ..Default::default()
         };
 
-        // Baseline unarmed: duplicate receive MUST be rejected and record no fault.
-        bend_faults::with_test_fault(None, || {
-            assert_eq!(
-                v.account_block(&recv),
-                Err(VerifierError::AbFromBlockAlreadyReceived)
-            );
-            assert!(bend_faults::take_armed_faults().is_empty());
-        });
-
-        // Fault armed: `no-received-check` bypasses rejection and records activation.
-        bend_faults::with_test_fault(Some(bend_faults::NO_RECEIVED_CHECK), || {
-            assert_eq!(v.account_block(&recv), Ok(()));
-            assert_eq!(
-                bend_faults::take_armed_faults(),
-                vec![bend_faults::NO_RECEIVED_CHECK]
-            );
-        });
+        assert_eq!(
+            v.account_block(&recv),
+            Err(VerifierError::AbFromBlockAlreadyReceived)
+        );
         chain.stop().unwrap();
     }
 
-    #[cfg(feature = "bend-faults")]
+    /// `verifier/account_block.go` `fromBlock()`: once the receiver-mismatch rule is enforced, a
+    /// receive by an account other than the send's `ToAddress` is refused with
+    /// `ErrABFromBlockReceiverMismatch` (on a non-mainnet chain and on mainnet past its gate).
     #[test]
-    fn bend_fault_no_recipient_rule_bypasses_receiver_mismatch() {
+    fn receive_by_another_account_is_rejected_as_receiver_mismatch() {
         let sender = Address::parse("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt").unwrap();
         let intended = Address::parse("z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f").unwrap();
         let wrong_receiver = Address::parse("z1qzal6c5s9rjnnxd2z7dvdhjxpmmj4fmw56a0mz").unwrap();
@@ -2097,23 +2074,10 @@ mod tests {
                 ..Default::default()
             };
 
-            // Baseline unarmed: mismatched recipient MUST be rejected and record no fault.
-            bend_faults::with_test_fault(None, || {
-                assert_eq!(
-                    v.account_block(&recv),
-                    Err(VerifierError::AbFromBlockReceiverMismatch)
-                );
-                assert!(bend_faults::take_armed_faults().is_empty());
-            });
-
-            // Fault armed: `no-recipient-rule` bypasses rejection and records activation.
-            bend_faults::with_test_fault(Some(bend_faults::NO_RECIPIENT_RULE), || {
-                assert_eq!(v.account_block(&recv), Ok(()));
-                assert_eq!(
-                    bend_faults::take_armed_faults(),
-                    vec![bend_faults::NO_RECIPIENT_RULE]
-                );
-            });
+            assert_eq!(
+                v.account_block(&recv),
+                Err(VerifierError::AbFromBlockReceiverMismatch)
+            );
             chain.stop().unwrap();
         }
     }

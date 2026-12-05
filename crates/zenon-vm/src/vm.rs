@@ -2,8 +2,7 @@
 //!
 //! 1:1 port of Go `vm/vm.go` and `vm/rollback_before_save_test.go` onto v2 typestate contexts,
 //! 3-way [`ExecError`], stack `U256`/`I512`/`WireInt`, non-allocating canonical [`CalldataCheck`], and
-//! `ChannelLogger`, including all 4 VM bend-fault hooks (`overspend-accepted`, `refund-missing`,
-//! `refund-doubled`, `plasma-zero-accepted`) strictly gated behind `#[cfg(feature = "bend-faults")]`.
+//! `ChannelLogger`.
 
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{AccountPool, Chain};
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::logs::targets;
-use zenon_common::math::{WireInt, I512, U256};
+use zenon_common::math::{WireInt, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight, ZenonTokenStandard};
@@ -24,7 +23,6 @@ use zenon_nom::{
 use zenon_pow::dp;
 use zenon_store::Patch;
 
-use crate::bend_faults;
 use crate::embedded::{self, CalldataCheck, EmbeddedMethod};
 use crate::error::{
     AutoReceiveFailedGenerationMismatchError, AutoReceiveMismatchError, ExecError, ExecResult,
@@ -115,9 +113,6 @@ impl<'a, C: AccountExecCtx + ?Sized> Vm<'a, C> {
     /// Debits `block.amount` from the sending account (`vm.applyTransfer`).
     pub(crate) fn apply_transfer(&mut self, block: &AccountBlock) -> VmResult<()> {
         if !enough_funds(self.context, block)? {
-            if bend_faults::is_fault_armed(bend_faults::OVERSPEND_ACCEPTED) {
-                return Ok(());
-            }
             return Err(VmError::InsufficientBalance.into());
         }
 
@@ -345,27 +340,12 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
         self.context.add_balance(&send_block.token_standard, amt)?;
         let mut descendant_blocks = Vec::with_capacity(1);
 
-        if send_block.amount.is_positive()
-            && !bend_faults::is_fault_armed(bend_faults::REFUND_MISSING)
-        {
-            let refund_amount = if bend_faults::is_fault_armed(bend_faults::REFUND_DOUBLED) {
-                let amt = send_block
-                    .amount
-                    .as_u256()
-                    .ok_or_else(|| VmExecError::vm_panic("refund amount outside U256"))?;
-                let doubled = I512::from_uint(amt.widen::<8>())
-                    .checked_add(I512::from_uint(amt.widen::<8>()))
-                    .ok_or_else(|| VmExecError::vm_panic("doubled refund overflow"))?;
-                WireInt::from_i512(doubled)
-            } else {
-                send_block.amount.clone()
-            };
-
+        if send_block.amount.is_positive() {
             let mut d_block = AccountBlock {
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
                 address: send_block.to_address,
                 to_address: send_block.address,
-                amount: refund_amount,
+                amount: send_block.amount.clone(),
                 token_standard: send_block.token_standard,
                 ..Default::default()
             };
@@ -555,9 +535,7 @@ pub fn enough_plasma(
     let base_plasma = get_base_plasma_for_account_block(context, block)?;
     block.base_plasma = base_plasma;
 
-    if block.total_plasma < block.base_plasma
-        && !bend_faults::is_fault_armed(bend_faults::PLASMA_ZERO_ACCEPTED)
-    {
+    if block.total_plasma < block.base_plasma {
         return Err(VmError::NotEnoughTotalPlasma.into());
     }
 
@@ -659,6 +637,7 @@ mod tests {
     use zenon_chain::store::{CacheReader, Genesis};
     use zenon_chain::ChainError;
     use zenon_common::bytes::bytes_to_uint64;
+    use zenon_common::math::I512;
     use zenon_common::storage::{KvError, KvIter, KvRead, KvWrite, MemKv};
     use zenon_common::ticker::{new_ticker, Ticker};
     use zenon_common::time::unix_secs_to_system_time;

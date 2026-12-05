@@ -1,8 +1,6 @@
 //! Stake embedded-contract implementation (`Stake`, `Cancel`, `Update`).
 //!
-//! 1:1 port of Go `vm/embedded/implementation/stake.go`, including Bend fault-injection hooks
-//! `stake-cancel-keeps-amount` and `stake-cancel-twice-after-spork` strictly gated behind
-//! `#[cfg(feature = "bend-faults")]`.
+//! 1:1 port of Go `vm/embedded/implementation/stake.go`.
 
 use zenon_abi::constants::{stake_qsr_reward_per_epoch, PlasmaTable, VmError, STAKE_MIN_AMOUNT};
 use zenon_abi::definition::{self, DefinitionError, RewardDeposit, StakeInfo, ABI_STAKE};
@@ -14,7 +12,6 @@ use zenon_common::types::{Hash, STAKE_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_common::{zdebug, zerror};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::implementation::common::{
     add_reward, check_and_perform_update, check_and_perform_update_epoch,
 };
@@ -200,10 +197,7 @@ impl EmbeddedMethod for CancelStakeMethod {
                 Err(err) => return Err(ExecError::from_dwe_def(err)),
             };
 
-        if stake_info.revoke_time != 0
-            && ctx.is_dynamic_plasma_spork_enforced()?
-            && !bend_faults::is_fault_armed(bend_faults::STAKE_CANCEL_TWICE_AFTER_SPORK)
-        {
+        if stake_info.revoke_time != 0 && ctx.is_dynamic_plasma_spork_enforced()? {
             return Err(VmError::StakeAlreadyRevoked.into());
         }
 
@@ -219,9 +213,7 @@ impl EmbeddedMethod for CancelStakeMethod {
         let amount = stake_info.amount;
         stake_info.revoke_time = now;
         // Signal that the amount has been received, to future-proof.
-        if !bend_faults::is_fault_armed(bend_faults::STAKE_CANCEL_KEEPS_AMOUNT) {
-            stake_info.amount = I512::ZERO;
-        }
+        stake_info.amount = I512::ZERO;
         stake_info
             .save(&mut ctx.storage_mut())
             .map_err(ExecError::from_dwe_def)?;

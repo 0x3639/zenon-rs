@@ -8,6 +8,7 @@ use zenon_common::time::system_time_to_unix_secs;
 use zenon_nom::Momentum;
 
 use crate::error::ChainError;
+use crate::store::read_entry_by_height;
 
 use super::ledger_store::MomentumStore;
 
@@ -62,7 +63,7 @@ impl<S: KvRead> MomentumStore<S> {
 
         while high_boundary.is_none() || low_boundary.is_none() {
             let block = self
-                .get_momentum_by_height(estimate_height)
+                .momentum_or_genesis(estimate_height, &genesis)
                 .map_err(|err| {
                     ChainError::Other(format!(
                         "GetMomentumByHeight failed; reason: {err}; height: {estimate_height}"
@@ -121,6 +122,22 @@ impl<S: KvRead> MomentumStore<S> {
             })
     }
 
+    /// `GetMomentumByHeight(height)`, except that height 1 (the genesis momentum, pinned to the
+    /// configured genesis hash by `Chain::init`) is answered with `genesis` once its stored entry
+    /// has been read: the read keeps a stale pinned view failing closed, and skipping the decode
+    /// matters because the estimate above lands on height 1 for every target older than
+    /// `frontier.height` seconds and the Alphanet genesis momentum is large (`RS-27`).
+    fn momentum_or_genesis(
+        &self,
+        height: u64,
+        genesis: &Momentum,
+    ) -> Result<Option<Momentum>, ChainError> {
+        if height == 1 && genesis.height == 1 {
+            return Ok(read_entry_by_height(&self.kv, height)?.map(|_| genesis.clone()));
+        }
+        self.get_momentum_by_height(height)
+    }
+
     pub(crate) fn binary_search_before_time(
         &self,
         start: &Momentum,
@@ -143,7 +160,7 @@ impl<S: KvRead> MomentumStore<S> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let height = start.height + mid as u64;
-            let Some(block) = self.get_momentum_by_height(height)? else {
+            let Some(block) = self.momentum_or_genesis(height, start)? else {
                 return Err(ChainError::Other(
                     "GetMomentumByHeight failed; reason: block is nill".into(),
                 ));

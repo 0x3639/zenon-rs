@@ -495,13 +495,37 @@ pub struct Uri {
 
 impl Uri {
     /// Wraps a raw request target (`/path?query`, `http://host/path`, `host:port` or `*`).
+    ///
+    /// For an absolute-form target the authority is validated like Go `url.ParseRequestURI`
+    /// (request URIs carry no fragment, so `#` is NOT a delimiter there): a `#` inside the
+    /// authority is an invalid host byte, and userinfo (`user:pass@`) must consist of Go
+    /// `validUserinfo` bytes. Both are `400 Bad Request` in Go `net/http`.
     pub fn from_target(raw: &str) -> Result<Self, HttpError> {
         if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(HttpError("invalid request target".to_owned()));
         }
-        Ok(Self {
+        let uri = Self {
             raw: raw.to_owned(),
-        })
+        };
+        if let Some(full) = uri.raw_authority() {
+            if full.contains('#') {
+                return Err(HttpError("invalid character in host name".to_owned()));
+            }
+            if let Some((userinfo, _)) = full.rsplit_once('@') {
+                if !userinfo.bytes().all(is_userinfo_byte) {
+                    return Err(HttpError("invalid userinfo".to_owned()));
+                }
+            }
+        }
+        Ok(uri)
+    }
+
+    /// The raw absolute-form authority including any userinfo (between `scheme://` and the
+    /// first `/` or `?`).
+    fn raw_authority(&self) -> Option<&str> {
+        let rest = &self.raw[self.authority_start()?..];
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        Some(&rest[..end])
     }
 
     /// Byte offset just past `scheme://` when the target is absolute-form, else `None`.
@@ -529,13 +553,14 @@ impl Uri {
         }
     }
 
-    /// The absolute-form authority (`host:port` of `http://host:port/path`), if any.
+    /// The absolute-form host (`host:port` of `http://user@host:port/path`), if any: userinfo is
+    /// stripped at the last `@` exactly like Go `url.parseAuthority`, so a virtual-host check sees
+    /// the host Go's `Request.Host` would (`http://localhost:8545@evil.example/` -> `evil.example`).
     #[must_use]
     pub fn authority(&self) -> Option<&str> {
-        let rest = &self.raw[self.authority_start()?..];
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..end];
-        (!authority.is_empty()).then_some(authority)
+        let full = self.raw_authority()?;
+        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);
+        (!host.is_empty()).then_some(host)
     }
 
     /// Path component (`/` for an absolute-form target without a path).
@@ -574,6 +599,32 @@ impl fmt::Display for Uri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.raw)
     }
+}
+
+/// Go `url.validUserinfo` byte set (RFC 3986 userinfo plus `@`, since the host is split at the
+/// LAST `@`).
+fn is_userinfo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b':'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+                | b'@'
+        )
 }
 
 /// RFC 3986 `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
@@ -1032,6 +1083,34 @@ mod tests {
             assert_eq!(u.authority(), Some(authority), "{target}");
             assert_eq!(u.path(), path, "{target}");
         }
+    }
+
+    /// Carry-over: absolute-form userinfo is stripped (Go `Request.Host` is the part after the
+    /// last `@`), invalid userinfo bytes and a `#` inside the authority are rejected (Go
+    /// `url.ParseRequestURI` errors -> `400`).
+    #[test]
+    fn absolute_form_userinfo_and_fragment_bytes() {
+        for (target, host) in [
+            ("http://localhost:8545@evil.example/", "evil.example"),
+            ("http://user:pa%20ss@h:1/x", "h:1"),
+            ("http://a@b@c.example/", "c.example"),
+            ("http://localhost:8545@evil.example?q=1", "evil.example"),
+        ] {
+            let u = Uri::from_target(target).unwrap();
+            assert_eq!(u.authority(), Some(host), "{target}");
+        }
+        for target in [
+            "http://localhost#@evil.example/",
+            "http://localhost:8545#/",
+            "http://local<host@evil.example/",
+            "http://a\"b@evil.example/",
+        ] {
+            assert!(Uri::from_target(target).is_err(), "{target}");
+        }
+        // Origin-form targets keep `#` and `@` as ordinary path/query bytes.
+        let u = Uri::from_target("/a@b?x=#y").unwrap();
+        assert_eq!(u.authority(), None);
+        assert_eq!(u.path(), "/a@b");
     }
 
     #[test]

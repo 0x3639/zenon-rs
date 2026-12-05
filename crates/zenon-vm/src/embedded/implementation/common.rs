@@ -2,10 +2,9 @@
 //!
 //! 1:1 port of Go `vm/embedded/implementation/common.go`:
 //! - Update throttle (`can_perform_update`, `check_and_perform_update`)
-//! - Epoch ratchet (`can_perform_epoch_update`, `check_and_perform_update_epoch`) with
-//!   `rewards-epoch-resettled` bend-fault hook
+//! - Epoch ratchet (`can_perform_epoch_update`, `check_and_perform_update_epoch`)
 //! - Reward bookkeeping (`add_reward`, [`CollectRewardMethod`]) with little-endian
-//!   `RewardDepositHistory` keys and `rewards-double-claim` bend-fault hook
+//!   `RewardDepositHistory` keys
 //! - Registration QSR deposits (`check_and_consume_qsr`, [`DepositQsrMethod`],
 //!   [`WithdrawQsrMethod`])
 //! - Donations ([`DonateMethod`])
@@ -31,7 +30,6 @@ use zenon_common::types::{Address, Hash, QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZNN
 use zenon_common::{zdebug, zinfo};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::bend_faults;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
 use crate::vm_context::EmbeddedVmCtx;
@@ -103,10 +101,7 @@ pub fn can_perform_epoch_update(
         .unwrap_or(frontier_momentum.timestamp_unix as i64);
     let end_unix = system_time_to_unix_secs(current_epoch_end_time);
 
-    if frontier_unix < end_unix.saturating_add(ctx.params().reward_time_limit)
-        && !(bend_faults::is_fault_armed(bend_faults::REWARDS_EPOCH_RESETTLED)
-            && ctx.is_dynamic_plasma_spork_enforced()?)
-    {
+    if frontier_unix < end_unix.saturating_add(ctx.params().reward_time_limit) {
         return Err(VmError::EpochUpdateTooRecent.into());
     }
     Ok(())
@@ -257,11 +252,9 @@ impl EmbeddedMethod for CollectRewardMethod {
             });
         }
 
-        if !bend_faults::is_fault_armed(bend_faults::REWARDS_DOUBLE_CLAIM) {
-            deposit
-                .delete(&mut ctx.storage_mut())
-                .map_err(ExecError::from_dwe_def)?;
-        }
+        deposit
+            .delete(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         Ok(result)
     }

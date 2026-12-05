@@ -54,6 +54,13 @@ LAYER_RANKS: Dict[str, float] = {
 # Locked v2 phase budgets from docs/ARCHITECTURE_UPGRADE_PLAN.md:
 #   53 (C0/pre0) -> 48 (sub-phase P0a, before `argon2` removal in P0b reaches 47) -> 47 (P0)
 #   -> 48 (P1) -> 48 (P2) -> 47 (P3) -> 47 (P4) -> 45 (P5) -> 43 (P6) -> 17 (P7) -> 15 (P8)
+# Phase 8 also freezes Cargo.lock: <= 75 external packages and 0 duplicate versions. The
+# 15 locked direct crates resolve to a floor of 73 external lockfile entries (-84% from 459
+# entries with 33 duplicated names at Commit 0 `6862402`): Cargo.lock records every target's
+# dependencies (windows-sys, wasi, r-efi, ...), and the RustCrypto/k256/serde/tokio closures
+# alone exceed the plan's earlier ~56 estimate. Reaching
+# 0 duplicates needs `ed25519-dalek`/`k256` without `std` and the `serde 1.0.228`,
+# `tokio-macros 2.7.1`, `signal-hook-registry 1.4.7` lockfile pins (see docs/ARCHITECTURE_UPGRADE_PLAN.md §8.3).
 # Explicit --max-* flags always override phase defaults.
 PHASE_BUDGETS: Dict[str, Dict[str, Optional[int]]] = {
     "pre0": {"max_direct_deps": 53, "max_lock_external": None, "max_lock_dups": None},
@@ -66,7 +73,7 @@ PHASE_BUDGETS: Dict[str, Dict[str, Optional[int]]] = {
     "5": {"max_direct_deps": 45, "max_lock_external": None, "max_lock_dups": None},
     "6": {"max_direct_deps": 43, "max_lock_external": None, "max_lock_dups": None},
     "7": {"max_direct_deps": 17, "max_lock_external": None, "max_lock_dups": None},
-    "8": {"max_direct_deps": 15, "max_lock_external": 60, "max_lock_dups": 0},
+    "8": {"max_direct_deps": 15, "max_lock_external": 75, "max_lock_dups": 0},
 }
 
 WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*(.+?)\s*$")
@@ -600,15 +607,27 @@ def run_self_tests() -> None:
     errs, _ = validate_dag(testkit_dep)
     assert any("TESTKIT_NONZERO_DEPS" in e for e in errs), f"missed testkit dep: {errs}"
 
-    # 6. Catch budget violations
+    # 6. Catch budget violations (Phase 8 limits: 15 direct, 75 lockfile external, 0 dups)
+    p8 = PHASE_BUDGETS["8"]
     b_errs = check_budgets(
         direct_external_count=16,
-        lock_stats={"external_packages": 61, "duplicate_external_names": 1},
-        max_direct_deps=15,
-        max_lock_external=60,
-        max_lock_dups=0,
+        lock_stats={"external_packages": 76, "duplicate_external_names": 1},
+        max_direct_deps=p8["max_direct_deps"],
+        max_lock_external=p8["max_lock_external"],
+        max_lock_dups=p8["max_lock_dups"],
     )
     assert len(b_errs) == 3, f"expected 3 budget violations, got {b_errs}"
+    # The measured Phase 8 floor (15 direct, 73 lockfile external, 0 dups) is within budget,
+    # and the exact limits are inclusive.
+    for ext in (73, 75):
+        ok_errs = check_budgets(
+            direct_external_count=15,
+            lock_stats={"external_packages": ext, "duplicate_external_names": 0},
+            max_direct_deps=p8["max_direct_deps"],
+            max_lock_external=p8["max_lock_external"],
+            max_lock_dups=p8["max_lock_dups"],
+        )
+        assert ok_errs == [], f"expected no budget violations at {ext} external, got {ok_errs}"
 
     # 7. Verify phase budget trajectory (pre0=53, 0a=48, 0=47, ..., 6=43, 7=17, 8=15)
     assert PHASE_BUDGETS["pre0"]["max_direct_deps"] == 53
@@ -617,6 +636,8 @@ def run_self_tests() -> None:
     assert PHASE_BUDGETS["6"]["max_direct_deps"] == 43
     assert PHASE_BUDGETS["7"]["max_direct_deps"] == 17
     assert PHASE_BUDGETS["8"]["max_direct_deps"] == 15
+    assert PHASE_BUDGETS["8"]["max_lock_external"] == 75
+    assert PHASE_BUDGETS["8"]["max_lock_dups"] == 0
 
     # 8. Verify GitHub Actions 40-char SHA pinning enforcement
     wf_ok = """

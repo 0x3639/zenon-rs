@@ -137,8 +137,8 @@
   {
     "name": "verifier_momentum_dp_valid_price_enforced",
     "file": "crates/zenon-vm/src/verifier/momentum.rs",
-    "find": "                    if !plasma.valid_price(&priced)\n                        && !bend_faults::is_fault_armed(bend_faults::PLASMA_DP_PRICE_SKIPPED)",
-    "replace": "                    if false && !plasma.valid_price(&priced)\n                        && !bend_faults::is_fault_armed(bend_faults::PLASMA_DP_PRICE_SKIPPED)",
+    "find": "                    if !plasma.valid_price(&priced) {\n                        return Err(VerifierError::MBlockPriceTooSmall);",
+    "replace": "                    if false && !plasma.valid_price(&priced) {\n                        return Err(VerifierError::MBlockPriceTooSmall);",
     "package": "zenon-vm",
     "lib": true,
     "test": "verifier::momentum::tests::dp_verdicts_classification"
