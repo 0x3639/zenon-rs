@@ -145,7 +145,6 @@ fn run_storage_overlay_queries(name: &str, batches: &[Vec<String>]) -> Vec<Strin
                 "-w",
                 "/work",
                 &image,
-                "bend",
                 "run.bend",
             ])
             .output()
