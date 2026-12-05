@@ -4,54 +4,32 @@
 
 use std::sync::LazyLock;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use zenon_common::bytes::join_bytes;
-use zenon_common::db::Db;
+use zenon_common::math::I512;
 use zenon_common::params::{
     ProtocolParams, DEFAULT_FUSED_PLASMA_TARGET, DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM,
     DEFAULT_MAX_PRICE_CHANGE_PERCENT, DEFAULT_POW_PLASMA_TARGET, DEFAULT_PRICE_CHANGE_DENOMINATOR,
 };
-use zenon_common::types::{Address, Hash, ADDRESS_SIZE};
+use zenon_common::storage::{KvRead, KvWrite};
+use zenon_common::types::{Address, Hash};
 
-use crate::abi::{AbiContract, AbiValue};
-use crate::constants::VmError;
+use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
+use super::macros::{
+    decode_var_values, get_or_empty, iterate_skip_nonexistent, key_with_prefix,
+    or_default_if_nonexistent, unmarshal_prefixed_addr, unmarshal_prefixed_addr_hash,
+};
 use super::serde_helpers::bigint_number;
 
-pub const JSON_PLASMA: &str = r#"
-	[
-		{"type":"function","name":"Fuse", "inputs":[
-			{"name":"address","type":"address"}
-		]},
-		{"type":"function","name":"CancelFuse","inputs":[
-			{"name":"id","type":"hash"}
-		]},
-		{"type":"function","name":"SetVariables", "inputs":[
-			{"name":"maxBasePlasmaInMomentum","type":"uint64"},
-			{"name":"fusedPlasmaTarget","type":"uint64"},
-			{"name":"powPlasmaTarget","type":"uint64"},
-			{"name":"maxPriceChangePercent","type":"uint8"},
-			{"name":"priceChangeDenominator","type":"uint8"}
-		]},
-
-		{"type":"variable","name":"fusionInfo","inputs":[
-			{"name":"amount","type":"uint256"},
-			{"name":"expirationHeight","type":"uint64"},
-			{"name":"beneficiary","type":"address"}
-		]},
-		{"type":"variable","name":"fusedAmount","inputs":[
-			{"name":"amount","type":"uint256"}
-		]},
-		{"type":"variable","name":"plasmaVariables","inputs":[
-			{"name":"maxBasePlasmaInMomentum","type":"uint64"},
-			{"name":"fusedPlasmaTarget","type":"uint64"},
-			{"name":"powPlasmaTarget","type":"uint64"},
-			{"name":"maxPriceChangePercent","type":"uint8"},
-			{"name":"priceChangeDenominator","type":"uint8"}
-		]}
-	]"#;
+pub const JSON_PLASMA: &str = r#"[
+	{"type":"function","name":"Fuse","inputs":[{"name":"address","type":"address"}]},
+	{"type":"function","name":"CancelFuse","inputs":[{"name":"id","type":"hash"}]},
+	{"type":"function","name":"SetVariables","inputs":[{"name":"maxBasePlasmaInMomentum","type":"uint64"},{"name":"fusedPlasmaTarget","type":"uint64"},{"name":"powPlasmaTarget","type":"uint64"},{"name":"maxPriceChangePercent","type":"uint8"},{"name":"priceChangeDenominator","type":"uint8"}]},
+	{"type":"variable","name":"fusionInfo","inputs":[{"name":"amount","type":"uint256"},{"name":"expirationHeight","type":"uint64"},{"name":"beneficiary","type":"address"}]},
+	{"type":"variable","name":"fusedAmount","inputs":[{"name":"amount","type":"uint256"}]},
+	{"type":"variable","name":"plasmaVariables","inputs":[{"name":"maxBasePlasmaInMomentum","type":"uint64"},{"name":"fusedPlasmaTarget","type":"uint64"},{"name":"powPlasmaTarget","type":"uint64"},{"name":"maxPriceChangePercent","type":"uint8"},{"name":"priceChangeDenominator","type":"uint8"}]}
+]"#;
 
 pub const FUSE_METHOD_NAME: &str = "Fuse";
 pub const CANCEL_FUSE_METHOD_NAME: &str = "CancelFuse";
@@ -75,9 +53,8 @@ pub const DEFAULT_POW_TARGET: u64 = DEFAULT_POW_PLASMA_TARGET;
 pub const DEFAULT_MAX_PRICE_CHANGE_PCT: u8 = DEFAULT_MAX_PRICE_CHANGE_PERCENT;
 pub const DEFAULT_PRICE_CHANGE_DENOM: u8 = DEFAULT_PRICE_CHANGE_DENOMINATOR;
 
-/// Parsed ABI of the plasma embedded contract (`definition.ABIPlasma`).
 pub static ABI_PLASMA: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_PLASMA));
+    LazyLock::new(|| AbiContract::from_json(JSON_PLASMA).expect("valid static embedded ABI JSON"));
 
 pub const FUSION_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const FUSED_AMOUNT_KEY_PREFIX: [u8; 1] = [2];
@@ -90,7 +67,7 @@ pub struct FusionInfo {
     #[serde(rename = "id")]
     pub id: Hash,
     #[serde(rename = "amount", with = "bigint_number")]
-    pub amount: BigInt,
+    pub amount: I512,
     #[serde(rename = "withdrawHeight")]
     pub expiration_height: u64,
     #[serde(rename = "beneficiaryAddress")]
@@ -98,55 +75,35 @@ pub struct FusionInfo {
 }
 
 impl FusionInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(
             VARIABLE_NAME_FUSION_INFO,
-            &[
-                AbiValue::from(&self.amount),
-                self.expiration_height.into(),
-                self.beneficiary.into(),
-            ],
+            abi_vals![self.amount, self.expiration_height, self.beneficiary],
         )?;
         db.put(&get_fusion_info_key(self.owner, self.id), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_fusion_info_key(self.owner, self.id))?;
         Ok(())
     }
 }
 
 pub fn get_fusion_info_key(addr: Address, hash: Hash) -> Vec<u8> {
-    join_bytes(&[&FUSION_INFO_KEY_PREFIX, addr.bytes(), hash.bytes()])
-}
-
-fn is_fusion_info_key(key: &[u8]) -> bool {
-    key.len() > 1 + ADDRESS_SIZE && key[0] == FUSION_INFO_KEY_PREFIX[0]
-}
-
-fn unmarshal_fusion_info_key(key: &[u8]) -> Result<(Hash, Address), DefinitionError> {
-    if !is_fusion_info_key(key) {
-        return Err(DefinitionError::InvalidKey(
-            "invalid key! Not fusion info key".to_owned(),
-        ));
-    }
-    let id = Hash::from_bytes(&key[1 + ADDRESS_SIZE..])?;
-    let owner = Address::from_bytes(&key[1..1 + ADDRESS_SIZE])?;
-    Ok((id, owner))
+    key_with_prefix(FUSION_INFO_KEY_PREFIX[0], &[addr.bytes(), hash.bytes()])
 }
 
 fn parse_fusion_info(key: &[u8], data: &[u8]) -> Result<FusionInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_PLASMA
-        .unpack_variable(VARIABLE_NAME_FUSION_INFO, data)?
-        .into_iter();
-    let amount = vals.next().unwrap().into_big_int()?;
-    let expiration_height = vals.next().unwrap().into_u64()?;
-    let beneficiary = vals.next().unwrap().into_address()?;
-    let (id, owner) = unmarshal_fusion_info_key(key)?;
+    let mut vals = decode_var_values(&ABI_PLASMA, VARIABLE_NAME_FUSION_INFO, data)?;
+    let amount = abi_next!(vals);
+    let expiration_height = abi_next!(vals);
+    let beneficiary = abi_next!(vals);
+    let (id, owner) = unmarshal_prefixed_addr_hash(
+        key,
+        FUSION_INFO_KEY_PREFIX[0],
+        "invalid key! Not fusion info key",
+    )?;
     Ok(FusionInfo {
         owner,
         id,
@@ -157,47 +114,28 @@ fn parse_fusion_info(key: &[u8], data: &[u8]) -> Result<FusionInfo, DefinitionEr
 }
 
 pub fn get_fusion_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     owner: Address,
     id: Hash,
 ) -> Result<FusionInfo, DefinitionError> {
     let key = get_fusion_info_key(owner, id);
-    let data = db.get(&key)?;
-    parse_fusion_info(&key, &data)
+    parse_fusion_info(&key, &get_or_empty(db, &key)?)
 }
 
 pub fn get_fusion_info_list_by_owner(
-    db: &dyn Db,
+    db: &dyn KvRead,
     owner: Address,
-) -> Result<(Vec<FusionInfo>, BigInt), DefinitionError> {
-    let mut fused_amount = BigInt::ZERO;
-    let prefix = join_bytes(&[&FUSION_INFO_KEY_PREFIX, owner.bytes()]);
-    let mut iterator = db.new_iterator(&prefix);
+) -> Result<(Vec<FusionInfo>, I512), DefinitionError> {
+    let mut fused_amount = I512::ZERO;
     let mut list = Vec::new();
-    loop {
-        if !iterator.next() {
-            if let Some(err) = iterator.error() {
-                let msg = err.to_string();
-                iterator.release();
-                return Err(DefinitionError::Db(zenon_common::db::DbError::Other(msg)));
-            }
-            break;
-        }
-        let key = iterator.key().unwrap_or(&[]);
-        let val = iterator.value().unwrap_or(&[]);
-        match parse_fusion_info(key, val) {
-            Ok(info) => {
-                fused_amount += &info.amount;
-                list.push(info);
-            }
-            Err(DefinitionError::Vm(VmError::DataNonExistent)) => continue,
-            Err(e) => {
-                iterator.release();
-                return Err(e);
-            }
-        }
-    }
-    iterator.release();
+    let prefix = key_with_prefix(FUSION_INFO_KEY_PREFIX[0], &[owner.bytes()]);
+    iterate_skip_nonexistent(db, &prefix, parse_fusion_info, |info| {
+        fused_amount = fused_amount
+            .checked_add(info.amount)
+            .ok_or_else(|| DefinitionError::Other("fused amount overflow".to_owned()))?;
+        list.push(info);
+        Ok(())
+    })?;
     Ok((list, fused_amount))
 }
 
@@ -206,65 +144,50 @@ pub fn get_fusion_info_list_by_owner(
 pub struct FusedAmount {
     pub beneficiary: Address,
     #[serde(with = "bigint_number")]
-    pub amount: BigInt,
+    pub amount: I512,
 }
 
 impl FusedAmount {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
-        let data = ABI_PLASMA
-            .pack_variable(VARIABLE_NAME_FUSED_AMOUNT, &[AbiValue::from(&self.amount)])?;
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        let data = ABI_PLASMA.pack_variable(VARIABLE_NAME_FUSED_AMOUNT, abi_vals![self.amount])?;
         db.put(&get_fused_amount_key(self.beneficiary), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_fused_amount_key(self.beneficiary))?;
         Ok(())
     }
 }
 
 pub fn get_fused_amount_key(beneficiary: Address) -> Vec<u8> {
-    join_bytes(&[&FUSED_AMOUNT_KEY_PREFIX, beneficiary.bytes()])
-}
-
-fn is_fused_amount_key(key: &[u8]) -> bool {
-    key.first() == Some(&FUSED_AMOUNT_KEY_PREFIX[0])
-}
-
-fn unmarshal_fused_amount_key(key: &[u8]) -> Result<Address, DefinitionError> {
-    if !is_fused_amount_key(key) {
-        return Err(DefinitionError::InvalidKey(
-            "invalid key! Not fused amount key".to_owned(),
-        ));
-    }
-    Ok(Address::from_bytes(&key[1..])?)
+    key_with_prefix(FUSED_AMOUNT_KEY_PREFIX[0], &[beneficiary.bytes()])
 }
 
 fn parse_fused_amount(key: &[u8], data: &[u8]) -> Result<FusedAmount, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_PLASMA
-        .unpack_variable(VARIABLE_NAME_FUSED_AMOUNT, data)?
-        .into_iter();
-    let amount = vals.next().unwrap().into_big_int()?;
-    let beneficiary = unmarshal_fused_amount_key(key)?;
+    let mut vals = decode_var_values(&ABI_PLASMA, VARIABLE_NAME_FUSED_AMOUNT, data)?;
+    let amount = abi_next!(vals);
+    let beneficiary = unmarshal_prefixed_addr(
+        key,
+        FUSED_AMOUNT_KEY_PREFIX[0],
+        "invalid key! Not fused amount key",
+    )?;
     Ok(FusedAmount {
         beneficiary,
         amount,
     })
 }
 
-pub fn get_fused_amount(db: &dyn Db, beneficiary: Address) -> Result<FusedAmount, DefinitionError> {
+pub fn get_fused_amount(
+    db: &dyn KvRead,
+    beneficiary: Address,
+) -> Result<FusedAmount, DefinitionError> {
     let key = get_fused_amount_key(beneficiary);
-    let data = db.get(&key)?;
-    match parse_fused_amount(&key, &data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(FusedAmount {
-            beneficiary,
-            amount: BigInt::ZERO,
-        }),
-        other => other,
-    }
+    let data = get_or_empty(db, &key)?;
+    or_default_if_nonexistent(parse_fused_amount(&key, &data), || FusedAmount {
+        beneficiary,
+        amount: I512::ZERO,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,15 +221,15 @@ impl PlasmaVariables {
         }
     }
 
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_PLASMA.pack_variable(
             VARIABLE_NAME_PLASMA_VARIABLES,
-            &[
-                self.max_base_plasma_in_momentum.into(),
-                self.fused_plasma_target.into(),
-                self.pow_plasma_target.into(),
-                self.max_price_change_percent.into(),
-                self.price_change_denominator.into(),
+            abi_vals![
+                self.max_base_plasma_in_momentum,
+                self.fused_plasma_target,
+                self.pow_plasma_target,
+                self.max_price_change_percent,
+                self.price_change_denominator
             ],
         )?;
         db.put(&VARIABLES_KEY_PREFIX, &data)?;
@@ -321,43 +244,29 @@ impl Default for PlasmaVariables {
 }
 
 fn parse_plasma_variables(data: &[u8]) -> Result<PlasmaVariables, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_PLASMA
-        .unpack_variable(VARIABLE_NAME_PLASMA_VARIABLES, data)?
-        .into_iter();
-    let max_base_plasma_in_momentum = vals.next().unwrap().into_u64()?;
-    let fused_plasma_target = vals.next().unwrap().into_u64()?;
-    let pow_plasma_target = vals.next().unwrap().into_u64()?;
-    let max_price_change_percent = vals.next().unwrap().into_u8()?;
-    let price_change_denominator = vals.next().unwrap().into_u8()?;
+    let mut vals = decode_var_values(&ABI_PLASMA, VARIABLE_NAME_PLASMA_VARIABLES, data)?;
     Ok(PlasmaVariables {
-        max_base_plasma_in_momentum,
-        fused_plasma_target,
-        pow_plasma_target,
-        max_price_change_percent,
-        price_change_denominator,
+        max_base_plasma_in_momentum: abi_next!(vals),
+        fused_plasma_target: abi_next!(vals),
+        pow_plasma_target: abi_next!(vals),
+        max_price_change_percent: abi_next!(vals),
+        price_change_denominator: abi_next!(vals),
     })
 }
 
-pub fn get_plasma_variables(db: &dyn Db) -> Result<PlasmaVariables, DefinitionError> {
-    let data = db.get(&VARIABLES_KEY_PREFIX)?;
-    match parse_plasma_variables(&data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => Ok(PlasmaVariables::defaults()),
-        other => other,
-    }
+pub fn get_plasma_variables(db: &dyn KvRead) -> Result<PlasmaVariables, DefinitionError> {
+    or_default_if_nonexistent(
+        parse_plasma_variables(&get_or_empty(db, &VARIABLES_KEY_PREFIX)?),
+        PlasmaVariables::defaults,
+    )
 }
 
 pub fn get_plasma_variables_with_params(
-    db: &dyn Db,
+    db: &dyn KvRead,
     params: &ProtocolParams,
 ) -> Result<PlasmaVariables, DefinitionError> {
-    let data = db.get(&VARIABLES_KEY_PREFIX)?;
-    match parse_plasma_variables(&data) {
-        Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-            Ok(PlasmaVariables::defaults_from_params(params))
-        }
-        other => other,
-    }
+    or_default_if_nonexistent(
+        parse_plasma_variables(&get_or_empty(db, &VARIABLES_KEY_PREFIX)?),
+        || PlasmaVariables::defaults_from_params(params),
+    )
 }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sysinfo::System;
 use zenon_common::metadata;
 use zenon_p2p::{discover::Node as DiscoverNode, Peer as P2pPeer, RemoteAddr, Server as P2pServer};
 use zenon_protocol::SyncInfo;
@@ -132,22 +131,21 @@ impl StatsApi {
         Self { z, p2p }
     }
 
-    /// `stats.osInfo`
-    pub fn os_info(&self) -> OsInfoResponse {
-        let mut sys = System::new();
-        sys.refresh_memory();
+    /// `stats.osInfo`: static host facts cached once per process plus a `memoryFree` sample at
+    /// most `MEMORY_FREE_TTL` old; any query runs on the blocking pool, never on this task.
+    pub async fn os_info() -> OsInfoResponse {
+        let host = crate::os_info::host_info_async().await;
+        let memory_free = crate::os_info::memory_free().await;
         OsInfoResponse {
-            os: std::env::consts::OS.to_owned(),
-            platform: System::name().unwrap_or_default(),
-            platform_family: System::distribution_id(),
-            platform_version: System::os_version().unwrap_or_default(),
-            kernel_version: System::kernel_version().unwrap_or_default(),
-            memory_total: sys.total_memory(),
-            memory_free: sys.available_memory(),
-            num_cpu: std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1),
-            num_goroutine: 1,
+            os: host.os.clone(),
+            platform: host.platform.clone(),
+            platform_family: host.platform_family.clone(),
+            platform_version: host.platform_version.clone(),
+            kernel_version: host.kernel_version.clone(),
+            memory_total: host.memory_total,
+            memory_free,
+            num_cpu: host.num_cpu,
+            num_goroutine: crate::os_info::num_tasks(),
         }
     }
 
@@ -182,17 +180,14 @@ impl StatsApi {
 
 impl RpcService for StatsApi {
     fn register(&self, builder: &mut ServiceBuilder) {
-        let z = Arc::clone(&self.z);
-        let p2p = self.p2p.clone();
-        builder.method("osInfo", move |_ctx, args| {
+        builder.method_async("osInfo", move |_ctx, args| async move {
             check_max_args(&args, 0)?;
-            let api = StatsApi::new(Arc::clone(&z), p2p.clone());
-            Ok(serde_json::to_value(api.os_info())?)
+            Ok(serde_json::to_value(StatsApi::os_info().await)?)
         });
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method("processInfo", move |_ctx, args| {
+        builder.method_inline("processInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             Ok(serde_json::to_value(api.process_info())?)
@@ -200,7 +195,7 @@ impl RpcService for StatsApi {
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method("networkInfo", move |_ctx, args| {
+        builder.method_inline("networkInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             Ok(serde_json::to_value(api.network_info()?)?)
@@ -208,7 +203,7 @@ impl RpcService for StatsApi {
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method("syncInfo", move |_ctx, args| {
+        builder.method_inline("syncInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             let wire: SyncInfoWire = api.sync_info().into();

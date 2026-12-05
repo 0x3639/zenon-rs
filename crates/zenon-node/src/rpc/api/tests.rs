@@ -6,31 +6,22 @@
 //! - `stats_test.go` (1) + `NetworkInfoResponse` `"self"` wire check
 //! - `utils_test.go` (1)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
-use zenon_abi::definition::{PillarInfo, PlasmaVariables, Spork, TokenInfo};
-use zenon_chain::account_pool::UncommittedSnapshot;
-use zenon_chain::momentum_pool::RemovedMomentum;
-use zenon_chain::store::{Account, AccountMailbox, Cache, Genesis, Momentum as MomentumStore};
-use zenon_chain::{
-    AccountPool, Chain, ChainCache, ChainError, InsertGuard, MomentumEventListener,
-    MomentumEventManager, MomentumPool,
-};
-use zenon_common::db::{new_mem_db, Db, Patch};
-use zenon_common::types::{
-    AccountHeader, Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail,
-    ZenonTokenStandard, ZNN_TOKEN_STANDARD,
-};
+use zenon_abi::definition::TokenInfo;
+use zenon_chain::account::AccountStore;
+use zenon_chain::{Chain, ChainError};
+use zenon_common::math::WireInt;
+use zenon_common::storage::MemKv;
+use zenon_common::sync::Mutex;
+use zenon_common::types::{AccountHeader, Address, Hash, ZenonTokenStandard, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock as g;
 use zenon_nom::{
-    AccountBlock as NomAccountBlock, AccountBlockTransaction,
-    DetailedMomentum as NomDetailedMomentum, Momentum as NomMomentum, MomentumTransaction,
-    BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_AMOUNT_DIGITS,
+    AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
+    Momentum as NomMomentum, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_AMOUNT_DIGITS,
 };
 use zenon_p2p::RemoteAddr;
 
@@ -38,14 +29,15 @@ use crate::rpc::api::errors::{
     err_detailed_momentum_too_large, err_page_index_param_too_big, err_page_size_param_too_big,
 };
 use crate::rpc::api::ledger::{
-    LedgerApi, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
+    LedgerApi, ReceivedLookup, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
 };
 use crate::rpc::api::ledger_types::{
-    detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
+    detailed_momentums_by_height_with, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentum, DetailedMomentumList,
-    MomentumList,
+    LedgerReads, MomentumList,
 };
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
+use crate::rpc::api::utils::FrontierStore;
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, MockZenon, MockZenonImpl,
@@ -140,7 +132,7 @@ fn test_balance_info_unmarshal_json_null_token() {
     let data = r#"{"token":null,"balance":"100"}"#;
     let bi: BalanceInfo = serde_json::from_str(data).unwrap();
     assert!(bi.token_info.is_none());
-    assert_eq!(bi.balance, BigInt::from(100));
+    assert_eq!(bi.balance, WireInt::from_u64(100));
 }
 
 #[test]
@@ -148,7 +140,7 @@ fn test_balance_info_unmarshal_json_missing_token() {
     let data = r#"{"balance":"100"}"#;
     let bi: BalanceInfo = serde_json::from_str(data).unwrap();
     assert!(bi.token_info.is_none());
-    assert_eq!(bi.balance, BigInt::from(100));
+    assert_eq!(bi.balance, WireInt::from_u64(100));
 }
 
 #[test]
@@ -188,7 +180,7 @@ fn test_account_block_list_unmarshal_json_mixed_null_and_valid() {
             block_type: 0,
             address: addr,
             to_address: addr,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             token_standard: ZNN_TOKEN_STANDARD,
             ..Default::default()
         },
@@ -507,82 +499,19 @@ struct BudgetCounts {
     prefetched: usize,
 }
 
-struct CountingMomentumStore {
-    inner: Arc<dyn MomentumStore>,
+/// [`LedgerReads`] decorator counting the reads `detailed_momentums_by_height` performs
+/// (Go `countingMomentumStore`).
+struct CountingReads {
+    inner: FrontierStore,
     counts: Arc<Mutex<BudgetCounts>>,
 }
 
-impl Genesis for CountingMomentumStore {
-    fn get_genesis_momentum(&self) -> NomMomentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-
-impl MomentumStore for CountingMomentumStore {
-    fn identifier(&self) -> HashHeight {
-        self.inner.identifier()
-    }
+impl LedgerReads for CountingReads {
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_frontier_momentum()
-    }
-    fn get_momentum_by_hash(&self, hash: Hash) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_by_hash(hash)
+        LedgerReads::get_frontier_momentum(&self.inner)
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_by_height(height)
-    }
-    fn get_account_block(
-        &self,
-        header: AccountHeader,
-    ) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.counts.lock().read += 1;
-        self.inner.get_account_block(header)
-    }
-    fn get_frontier_account_block(
-        &self,
-        address: Address,
-    ) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.get_frontier_account_block(address)
-    }
-    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.counts.lock().paired += 1;
-        self.inner.get_account_block_by_hash(hash)
-    }
-    fn get_account_block_by_height(
-        &self,
-        address: Address,
-        height: u64,
-    ) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.get_account_block_by_height(address, height)
-    }
-    fn get_account_blocks_by_height(
-        &self,
-        address: Address,
-        height: u64,
-        count: u64,
-    ) -> Result<Vec<NomAccountBlock>, ChainError> {
-        self.inner
-            .get_account_blocks_by_height(address, height, count)
-    }
-    fn get_momentums_by_hash(
-        &self,
-        block_hash: Hash,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.inner.get_momentums_by_hash(block_hash, higher, count)
+        LedgerReads::get_momentum_by_height(&self.inner, height)
     }
     fn get_momentums_by_height(
         &self,
@@ -593,214 +522,67 @@ impl MomentumStore for CountingMomentumStore {
         if count > 1 {
             self.counts.lock().bulk += 1;
         }
-        let list = self.inner.get_momentums_by_height(height, higher, count)?;
+        let list = LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)?;
         self.counts.lock().momentums += list.len();
         Ok(list)
     }
-    fn get_momentum_before_time(
+    fn get_account_block(
         &self,
-        timestamp: SystemTime,
-    ) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_before_time(timestamp)
+        header: AccountHeader,
+    ) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.counts.lock().read += 1;
+        LedgerReads::get_account_block(&self.inner, header)
     }
-    fn prefetch_momentum(&self, momentum: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
-        self.counts.lock().prefetched += 1;
-        self.inner.prefetch_momentum(momentum)
+    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.counts.lock().paired += 1;
+        LedgerReads::get_account_block_by_hash(&self.inner, hash)
     }
     fn get_block_which_receives(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
         self.counts.lock().paired += 1;
-        self.inner.get_block_which_receives(hash)
+        LedgerReads::get_block_which_receives(&self.inner, hash)
     }
     fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
-        self.inner.get_block_confirmation_height(hash)
-    }
-    fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-        self.inner.get_all_defined_sporks()
-    }
-    fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-        self.inner.get_active_pillars()
-    }
-    fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError> {
-        self.inner.is_spork_active(implemented)
-    }
-    fn get_stake_beneficial_amount(&self, addr: Address) -> Result<BigInt, ChainError> {
-        self.inner.get_stake_beneficial_amount(addr)
-    }
-    fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-        self.inner.get_plasma_variables()
+        LedgerReads::get_block_confirmation_height(&self.inner, hash)
     }
     fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-        self.inner.get_token_info_by_ts(ts)
+        LedgerReads::get_token_info_by_ts(&self.inner, ts)
     }
-    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-        self.inner.compute_pillar_delegations()
+    fn prefetch_momentum(&self, momentum: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
+        self.counts.lock().prefetched += 1;
+        LedgerReads::prefetch_momentum(&self.inner, momentum)
     }
-    fn get_account_store(&self, address: Address) -> Arc<dyn Account> {
-        self.inner.get_account_store(address)
-    }
-    fn get_account_db(&self, address: Address) -> Arc<dyn Db> {
-        self.inner.get_account_db(address)
-    }
-    fn get_account_mailbox(&self, address: Address) -> Arc<dyn AccountMailbox> {
-        self.inner.get_account_mailbox(address)
-    }
-    fn snapshot(&self) -> Arc<dyn MomentumStore> {
-        self.inner.snapshot()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        self.inner.changes()
-    }
-    fn add_account_block_transaction(
+    fn for_each_unreceived(
         &self,
-        header: AccountHeader,
-        patch: Option<&Patch>,
+        address: Address,
+        f: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
     ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(header, patch)
+        LedgerReads::for_each_unreceived(&self.inner, address, f)
     }
 }
 
-struct BudgetCountingChain {
-    inner: Arc<dyn Chain>,
-    counts: Arc<Mutex<BudgetCounts>>,
+/// Counting reads over `chain`'s current frontier store.
+fn counting_reads(chain: &Arc<Chain>, counts: &Arc<Mutex<BudgetCounts>>) -> CountingReads {
+    CountingReads {
+        inner: chain.get_frontier_momentum_store().expect("frontier store"),
+        counts: Arc::clone(counts),
+    }
 }
 
-impl Genesis for BudgetCountingChain {
-    fn get_genesis_momentum(&self) -> NomMomentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, hash: Hash) -> bool {
-        self.inner.is_genesis_momentum(hash)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-impl MomentumEventManager for BudgetCountingChain {
-    fn register(&self, l: Arc<dyn MomentumEventListener>) {
-        self.inner.register(l);
-    }
-    fn unregister(&self, l: &Arc<dyn MomentumEventListener>) {
-        self.inner.unregister(l);
-    }
-}
-impl MomentumPool for BudgetCountingChain {
-    fn capture_branch_above(
-        &self,
-        g: &InsertGuard<'_>,
-        id: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.inner.capture_branch_above(g, id)
-    }
-    fn add_momentum_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_momentum_transaction(g, tx)
-    }
-    fn rollback_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_to(g, id)
-    }
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_frontier_momentum_store().map(|s| {
-            Arc::new(CountingMomentumStore {
-                inner: s,
-                counts: Arc::clone(&self.counts),
-            }) as Arc<dyn MomentumStore>
-        })
-    }
-    fn get_momentum_store(&self, id: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_momentum_store(id)
-    }
-}
-impl AccountPool for BudgetCountingChain {
-    fn add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(g, tx)
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.force_add_account_block_transaction(g, tx)
-    }
-    fn get_patch(&self, a: Address, id: HashHeight) -> Option<Patch> {
-        self.inner.get_patch(a, id)
-    }
-    fn get_account_store(&self, a: Address, id: HashHeight) -> Option<Arc<dyn Account>> {
-        self.inner.get_account_store(a, id)
-    }
-    fn get_frontier_account_store(&self, a: Address) -> Arc<dyn Account> {
-        self.inner.get_frontier_account_store(a)
-    }
-    fn get_new_momentum_content(&self) -> Vec<NomAccountBlock> {
-        self.inner.get_new_momentum_content()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<NomAccountBlock> {
-        self.inner.get_all_uncommitted_account_blocks()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, a: Address) -> Vec<NomAccountBlock> {
-        self.inner.get_uncommitted_account_blocks_by_address(a)
-    }
-    fn snapshot_uncommitted(&self, g: &InsertGuard<'_>, a: &[Address]) -> UncommittedSnapshot {
-        self.inner.snapshot_uncommitted(g, a)
-    }
-    fn restore_uncommitted(
-        &self,
-        g: &InsertGuard<'_>,
-        s: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.inner.restore_uncommitted(g, s)
-    }
-}
-impl ChainCache for BudgetCountingChain {
-    fn update_cache(
-        &self,
-        g: &InsertGuard<'_>,
-        d: &NomDetailedMomentum,
-        p: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.update_cache(g, d, p)
-    }
-    fn rollback_cache_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_cache_to(g, id)
-    }
-    fn get_cache_store(&self, id: HashHeight) -> Option<Arc<dyn Cache>> {
-        self.inner.get_cache_store(id)
-    }
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        self.inner.get_frontier_cache_store()
-    }
-}
-impl Chain for BudgetCountingChain {
-    fn init(&self) -> Result<(), ChainError> {
-        self.inner.init()
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        self.inner.start()
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        self.inner.stop()
-    }
-    fn acquire_insert(&self, r: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(r)
-    }
+/// `detailed_momentums_by_height` over counting reads (Go: through `countingChain`).
+fn counted_detailed_momentums(
+    chain: &Arc<Chain>,
+    counts: &Arc<Mutex<BudgetCounts>>,
+    height: u64,
+    count: u64,
+    budget: usize,
+) -> Result<DetailedMomentumList, crate::rpc::server::RpcCallError> {
+    detailed_momentums_by_height_with(chain, &counting_reads(chain, counts), height, count, budget)
 }
 
 fn new_budget_fixture() -> (
     Arc<MockZenonImpl>,
     LedgerApi,
-    Arc<dyn Chain>,
+    Arc<Chain>,
     Arc<Mutex<BudgetCounts>>,
 ) {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
@@ -815,7 +597,7 @@ fn new_budget_fixture() -> (
                         address: g::USER1.address,
                         to_address: g::USER2.address,
                         token_standard: ZNN_TOKEN_STANDARD,
-                        amount: BigInt::from(1),
+                        amount: WireInt::from_u64(1),
                         data,
                         ..Default::default()
                     },
@@ -836,17 +618,14 @@ fn new_budget_fixture() -> (
     mock.insert_new_momentum();
 
     let counts = Arc::new(Mutex::new(BudgetCounts::default()));
-    let counting_chain: Arc<dyn Chain> = Arc::new(BudgetCountingChain {
-        inner: mock.chain(),
-        counts: Arc::clone(&counts),
-    });
+    let chain = mock.chain();
     let z: Arc<dyn Zenon> = mock.clone();
-    let api = LedgerApi::new(z).with_chain(Arc::clone(&counting_chain));
-    (mock, api, counting_chain, counts)
+    let api = LedgerApi::new(z);
+    (mock, api, chain, counts)
 }
 
 fn unbudgeted_reference(
-    chain: &Arc<dyn Chain>,
+    chain: &Arc<Chain>,
     api: &LedgerApi,
     height: u64,
     count: u64,
@@ -929,7 +708,7 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
         }
         for (budget, want) in cases {
             *counts.lock() = BudgetCounts::default();
-            let got = detailed_momentums_by_height(&chain, height, count, budget).unwrap();
+            let got = counted_detailed_momentums(&chain, &counts, height, count, budget).unwrap();
             assert_eq!(got.list.len(), want, "budget={budget}");
             assert!(got.more, "budget={budget}");
             let c = counts.lock();
@@ -945,8 +724,9 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
 
     // Whole range at exact budget is complete.
     *counts.lock() = BudgetCounts::default();
-    let got = detailed_momentums_by_height(
+    let got = counted_detailed_momentums(
         &chain,
+        &counts,
         height,
         count,
         encoded_list_size(&sizes, BUDGET_FIXTURE_MOMENTUMS),
@@ -977,7 +757,8 @@ fn test_detailed_momentums_by_height_oversized_first_momentum_is_an_error() {
 
     for h in [2u64, RECEIVE_MOMENTUM_HEIGHT] {
         *counts.lock() = BudgetCounts::default();
-        let err = detailed_momentums_by_height(&chain, h, RPC_MAX_COUNT_SIZE, 1).unwrap_err();
+        let err =
+            counted_detailed_momentums(&chain, &counts, h, RPC_MAX_COUNT_SIZE, 1).unwrap_err();
         assert_eq!(err.message(), err_detailed_momentum_too_large().message());
         let c = counts.lock();
         assert_eq!(c.momentums, 1);
@@ -994,7 +775,8 @@ fn test_detailed_momentums_by_height_oversized_first_momentum_is_an_error() {
     .len();
     let budget = 2 + shell + serde_json::to_vec(&receives[0]).unwrap().len();
     *counts.lock() = BudgetCounts::default();
-    let err = detailed_momentums_by_height(&chain, RECEIVE_MOMENTUM_HEIGHT, 1, budget).unwrap_err();
+    let err = counted_detailed_momentums(&chain, &counts, RECEIVE_MOMENTUM_HEIGHT, 1, budget)
+        .unwrap_err();
     assert_eq!(err.message(), err_detailed_momentum_too_large().message());
     assert_eq!(counts.lock().read, 2);
 
@@ -1003,6 +785,7 @@ fn test_detailed_momentums_by_height_oversized_first_momentum_is_an_error() {
     let tight = LedgerApi::new(Arc::clone(&z))
         .with_chain(Arc::clone(&chain))
         .with_detailed_budget(sizes[0]);
+    let _ = &counts;
     let err = tight
         .get_detailed_momentums_by_height(RECEIVE_MOMENTUM_HEIGHT, 1)
         .unwrap_err();
@@ -1076,414 +859,91 @@ struct UnreceivedFixture {
     momentum_pins: Arc<AtomicUsize>,
     account_pins: Arc<AtomicUsize>,
     tombstones: Arc<Mutex<HashSet<Hash>>>,
+    blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
 }
 
-struct UnreceivedMailbox {
-    addr: Address,
+/// Momentum reads serving the recipient's mailbox from `pending` (skipping `tombstones`,
+/// counting every advance) and its send blocks from `blocks` (counting reads); everything else
+/// is read from the real frontier store (Go `unreceivedMomentumStore` + `unreceivedMailbox`).
+struct UnreceivedReads {
+    inner: FrontierStore,
+    recipient: Address,
     pending: Vec<Hash>,
     tombstones: Arc<Mutex<HashSet<Hash>>>,
     next_advances: Arc<AtomicUsize>,
+    blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
+    block_reads: Arc<AtomicUsize>,
 }
 
-impl AccountMailbox for UnreceivedMailbox {
-    fn address(&self) -> Address {
-        self.addr
+impl LedgerReads for UnreceivedReads {
+    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
+        LedgerReads::get_frontier_momentum(&self.inner)
     }
-    fn snapshot(&self) -> Arc<dyn AccountMailbox> {
-        Arc::new(Self {
-            addr: self.addr,
-            pending: self.pending.clone(),
-            tombstones: Arc::clone(&self.tombstones),
-            next_advances: Arc::clone(&self.next_advances),
-        })
+    fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        LedgerReads::get_momentum_by_height(&self.inner, height)
     }
-    fn mark_as_unreceived(&self, _: Hash) -> Result<(), ChainError> {
-        Ok(())
+    fn get_momentums_by_height(
+        &self,
+        height: u64,
+        higher: bool,
+        count: u64,
+    ) -> Result<Vec<NomMomentum>, ChainError> {
+        LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)
     }
-    fn mark_as_received(&self, h: Hash) -> Result<(), ChainError> {
-        self.tombstones.lock().insert(h);
-        Ok(())
+    fn get_account_block(
+        &self,
+        header: AccountHeader,
+    ) -> Result<Option<NomAccountBlock>, ChainError> {
+        LedgerReads::get_account_block(&self.inner, header)
     }
-    fn mark_block_that_receives(&self, _: Hash, _: AccountHeader) -> Result<(), ChainError> {
-        Ok(())
+    fn get_account_block_by_hash(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.block_reads.fetch_add(1, Ordering::AcqRel);
+        Ok(self.blocks.get(&hash).cloned())
     }
-    fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountHeader>, ChainError> {
+    fn get_block_which_receives(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
         Ok(None)
     }
-    fn get_unreceived_account_block_hashes(&self, at_most: u64) -> Result<Vec<Hash>, ChainError> {
-        let mut out = Vec::new();
-        self.for_each_unreceived_account_block_hash(&mut |h| {
-            out.push(h);
-            Ok((out.len() as u64) < at_most)
-        })?;
-        Ok(out)
+    fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
+        Ok(0)
     }
-    fn for_each_unreceived_account_block_hash(
+    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
+        LedgerReads::get_token_info_by_ts(&self.inner, ts)
+    }
+    fn prefetch_momentum(&self, momentum: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
+        LedgerReads::prefetch_momentum(&self.inner, momentum)
+    }
+    fn for_each_unreceived(
         &self,
-        fn_cb: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
+        address: Address,
+        f: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
     ) -> Result<(), ChainError> {
+        assert_eq!(address, self.recipient, "mailbox of an unexpected address");
         let tombs = self.tombstones.lock().clone();
         for &h in &self.pending {
             self.next_advances.fetch_add(1, Ordering::AcqRel);
             if tombs.contains(&h) {
                 continue;
             }
-            if !fn_cb(h)? {
+            if !f(h)? {
                 break;
             }
         }
         Ok(())
     }
-    fn sequencer_push_back(&self, _: AccountHeader) {}
-    fn sequencer_size(&self) -> Result<u64, ChainError> {
-        Ok(0)
-    }
-    fn sequencer_by_height(&self, _: u64) -> Result<Option<AccountHeader>, ChainError> {
-        Ok(None)
-    }
 }
 
+/// Recipient account answering `is_received` from a fixed set, counting lookups (Go
+/// `unreceivedAccount`); everything else lives in an empty in-memory account store.
 struct UnreceivedAccount {
-    inner: Arc<dyn Account>,
+    _inner: AccountStore<MemKv>,
     received: HashSet<Hash>,
     lookups: Arc<AtomicUsize>,
 }
 
-impl Account for UnreceivedAccount {
-    fn identifier(&self) -> HashHeight {
-        self.inner.identifier()
-    }
-    fn address(&self) -> Address {
-        self.inner.address()
-    }
-    fn storage(&self) -> Arc<dyn Db> {
-        self.inner.storage()
-    }
-    fn frontier(&self) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.frontier()
-    }
-    fn by_hash(&self, h: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.by_hash(h)
-    }
-    fn by_height(&self, h: u64) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.by_height(h)
-    }
-    fn more_by_height(&self, h: u64, c: u64) -> Result<Vec<NomAccountBlock>, ChainError> {
-        self.inner.more_by_height(h, c)
-    }
-    fn get_balance(&self, z: ZenonTokenStandard) -> Result<BigInt, ChainError> {
-        self.inner.get_balance(z)
-    }
-    fn set_balance(&self, z: ZenonTokenStandard, b: &BigInt) -> Result<(), ChainError> {
-        self.inner.set_balance(z, b)
-    }
-    fn get_balance_map(&self) -> Result<HashMap<ZenonTokenStandard, BigInt>, ChainError> {
-        self.inner.get_balance_map()
-    }
-    fn get_chain_plasma(&self) -> Result<BigInt, ChainError> {
-        self.inner.get_chain_plasma()
-    }
-    fn add_chain_plasma(&self, a: u64) -> Result<(), ChainError> {
-        self.inner.add_chain_plasma(a)
-    }
-    fn mark_as_received(&self, h: Hash) -> Result<(), ChainError> {
-        self.inner.mark_as_received(h)
-    }
-    fn is_received(&self, h: Hash) -> bool {
+impl ReceivedLookup for UnreceivedAccount {
+    fn is_received(&self, h: Hash) -> Result<bool, ChainError> {
         self.lookups.fetch_add(1, Ordering::AcqRel);
-        self.received.contains(&h)
-    }
-    fn sequencer_front(&self, m: &dyn AccountMailbox) -> Result<Option<AccountHeader>, ChainError> {
-        self.inner.sequencer_front(m)
-    }
-    fn sequencer_pop_front(&self) {
-        self.inner.sequencer_pop_front();
-    }
-    fn apply(&self, p: &Patch) -> Result<(), ChainError> {
-        self.inner.apply(p)
-    }
-    fn snapshot(&self) -> Arc<dyn Account> {
-        self.inner.snapshot()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        self.inner.changes()
-    }
-}
-
-struct UnreceivedMomentumStore {
-    inner: Arc<dyn MomentumStore>,
-    mailbox: Arc<UnreceivedMailbox>,
-    blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
-    block_reads: Arc<AtomicUsize>,
-}
-
-impl Genesis for UnreceivedMomentumStore {
-    fn get_genesis_momentum(&self) -> NomMomentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, h: Hash) -> bool {
-        self.inner.is_genesis_momentum(h)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-
-impl MomentumStore for UnreceivedMomentumStore {
-    fn identifier(&self) -> HashHeight {
-        self.inner.identifier()
-    }
-    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_frontier_momentum()
-    }
-    fn get_momentum_by_hash(&self, h: Hash) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_by_hash(h)
-    }
-    fn get_momentum_by_height(&self, h: u64) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_by_height(h)
-    }
-    fn get_account_block(&self, h: AccountHeader) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.get_account_block(h)
-    }
-    fn get_frontier_account_block(
-        &self,
-        a: Address,
-    ) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.get_frontier_account_block(a)
-    }
-    fn get_account_block_by_hash(&self, h: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.block_reads.fetch_add(1, Ordering::AcqRel);
-        Ok(self.blocks.get(&h).cloned())
-    }
-    fn get_account_block_by_height(
-        &self,
-        a: Address,
-        h: u64,
-    ) -> Result<Option<NomAccountBlock>, ChainError> {
-        self.inner.get_account_block_by_height(a, h)
-    }
-    fn get_account_blocks_by_height(
-        &self,
-        a: Address,
-        h: u64,
-        c: u64,
-    ) -> Result<Vec<NomAccountBlock>, ChainError> {
-        self.inner.get_account_blocks_by_height(a, h, c)
-    }
-    fn get_momentums_by_hash(
-        &self,
-        h: Hash,
-        hi: bool,
-        c: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.inner.get_momentums_by_hash(h, hi, c)
-    }
-    fn get_momentums_by_height(
-        &self,
-        h: u64,
-        hi: bool,
-        c: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.inner.get_momentums_by_height(h, hi, c)
-    }
-    fn get_momentum_before_time(&self, t: SystemTime) -> Result<Option<NomMomentum>, ChainError> {
-        self.inner.get_momentum_before_time(t)
-    }
-    fn prefetch_momentum(&self, m: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
-        self.inner.prefetch_momentum(m)
-    }
-    fn get_block_which_receives(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
-        Ok(None)
-    }
-    fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
-        Ok(1)
-    }
-    fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-        self.inner.get_all_defined_sporks()
-    }
-    fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-        self.inner.get_active_pillars()
-    }
-    fn is_spork_active(&self, i: &ImplementedSpork) -> Result<bool, ChainError> {
-        self.inner.is_spork_active(i)
-    }
-    fn get_stake_beneficial_amount(&self, a: Address) -> Result<BigInt, ChainError> {
-        self.inner.get_stake_beneficial_amount(a)
-    }
-    fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-        self.inner.get_plasma_variables()
-    }
-    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-        self.inner.get_token_info_by_ts(ts)
-    }
-    fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-        self.inner.compute_pillar_delegations()
-    }
-    fn get_account_store(&self, a: Address) -> Arc<dyn Account> {
-        self.inner.get_account_store(a)
-    }
-    fn get_account_db(&self, a: Address) -> Arc<dyn Db> {
-        self.inner.get_account_db(a)
-    }
-    fn get_account_mailbox(&self, _: Address) -> Arc<dyn AccountMailbox> {
-        Arc::clone(&self.mailbox) as Arc<dyn AccountMailbox>
-    }
-    fn snapshot(&self) -> Arc<dyn MomentumStore> {
-        self.inner.snapshot()
-    }
-    fn changes(&self) -> Result<Patch, ChainError> {
-        self.inner.changes()
-    }
-    fn add_account_block_transaction(
-        &self,
-        h: AccountHeader,
-        p: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(h, p)
-    }
-}
-
-struct UnreceivedChain {
-    inner: Arc<dyn Chain>,
-    momentum: Arc<UnreceivedMomentumStore>,
-    account: Arc<UnreceivedAccount>,
-    momentum_pins: Arc<AtomicUsize>,
-    account_pins: Arc<AtomicUsize>,
-}
-
-impl Genesis for UnreceivedChain {
-    fn get_genesis_momentum(&self) -> NomMomentum {
-        self.inner.get_genesis_momentum()
-    }
-    fn is_genesis_momentum(&self, h: Hash) -> bool {
-        self.inner.is_genesis_momentum(h)
-    }
-    fn get_genesis_transaction(&self) -> MomentumTransaction {
-        self.inner.get_genesis_transaction()
-    }
-    fn get_spork_address(&self) -> Option<Address> {
-        self.inner.get_spork_address()
-    }
-    fn chain_identifier(&self) -> u64 {
-        self.inner.chain_identifier()
-    }
-}
-impl MomentumEventManager for UnreceivedChain {
-    fn register(&self, l: Arc<dyn MomentumEventListener>) {
-        self.inner.register(l);
-    }
-    fn unregister(&self, l: &Arc<dyn MomentumEventListener>) {
-        self.inner.unregister(l);
-    }
-}
-impl MomentumPool for UnreceivedChain {
-    fn capture_branch_above(
-        &self,
-        g: &InsertGuard<'_>,
-        id: HashHeight,
-    ) -> Result<Vec<RemovedMomentum>, ChainError> {
-        self.inner.capture_branch_above(g, id)
-    }
-    fn add_momentum_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: MomentumTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_momentum_transaction(g, tx)
-    }
-    fn rollback_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_to(g, id)
-    }
-    fn get_frontier_momentum_store(&self) -> Option<Arc<dyn MomentumStore>> {
-        self.momentum_pins.fetch_add(1, Ordering::AcqRel);
-        Some(Arc::clone(&self.momentum) as Arc<dyn MomentumStore>)
-    }
-    fn get_momentum_store(&self, id: HashHeight) -> Option<Arc<dyn MomentumStore>> {
-        self.inner.get_momentum_store(id)
-    }
-}
-impl AccountPool for UnreceivedChain {
-    fn add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.add_account_block_transaction(g, tx)
-    }
-    fn force_add_account_block_transaction(
-        &self,
-        g: &InsertGuard<'_>,
-        tx: AccountBlockTransaction,
-    ) -> Result<(), ChainError> {
-        self.inner.force_add_account_block_transaction(g, tx)
-    }
-    fn get_patch(&self, a: Address, id: HashHeight) -> Option<Patch> {
-        self.inner.get_patch(a, id)
-    }
-    fn get_account_store(&self, a: Address, id: HashHeight) -> Option<Arc<dyn Account>> {
-        self.inner.get_account_store(a, id)
-    }
-    fn get_frontier_account_store(&self, _: Address) -> Arc<dyn Account> {
-        self.account_pins.fetch_add(1, Ordering::AcqRel);
-        Arc::clone(&self.account) as Arc<dyn Account>
-    }
-    fn get_new_momentum_content(&self) -> Vec<NomAccountBlock> {
-        self.inner.get_new_momentum_content()
-    }
-    fn get_all_uncommitted_account_blocks(&self) -> Vec<NomAccountBlock> {
-        self.inner.get_all_uncommitted_account_blocks()
-    }
-    fn get_uncommitted_account_blocks_by_address(&self, a: Address) -> Vec<NomAccountBlock> {
-        self.inner.get_uncommitted_account_blocks_by_address(a)
-    }
-    fn snapshot_uncommitted(&self, g: &InsertGuard<'_>, a: &[Address]) -> UncommittedSnapshot {
-        self.inner.snapshot_uncommitted(g, a)
-    }
-    fn restore_uncommitted(
-        &self,
-        g: &InsertGuard<'_>,
-        s: Option<UncommittedSnapshot>,
-    ) -> Result<(), ChainError> {
-        self.inner.restore_uncommitted(g, s)
-    }
-}
-impl ChainCache for UnreceivedChain {
-    fn update_cache(
-        &self,
-        g: &InsertGuard<'_>,
-        d: &NomDetailedMomentum,
-        p: Option<&Patch>,
-    ) -> Result<(), ChainError> {
-        self.inner.update_cache(g, d, p)
-    }
-    fn rollback_cache_to(&self, g: &InsertGuard<'_>, id: HashHeight) -> Result<(), ChainError> {
-        self.inner.rollback_cache_to(g, id)
-    }
-    fn get_cache_store(&self, id: HashHeight) -> Option<Arc<dyn Cache>> {
-        self.inner.get_cache_store(id)
-    }
-    fn get_frontier_cache_store(&self) -> Option<Arc<dyn Cache>> {
-        self.inner.get_frontier_cache_store()
-    }
-}
-impl Chain for UnreceivedChain {
-    fn init(&self) -> Result<(), ChainError> {
-        self.inner.init()
-    }
-    fn start(&self) -> Result<(), ChainError> {
-        self.inner.start()
-    }
-    fn stop(&self) -> Result<(), ChainError> {
-        self.inner.stop()
-    }
-    fn acquire_insert(&self, r: &str) -> InsertGuard<'_> {
-        self.inner.acquire_insert(r)
+        Ok(self.received.contains(&h))
     }
 }
 
@@ -1520,52 +980,56 @@ impl UnreceivedFixture {
             }
         }
 
-        let account_lookups = Arc::new(AtomicUsize::new(0));
-        let next_advances = Arc::new(AtomicUsize::new(0));
-        let block_reads = Arc::new(AtomicUsize::new(0));
-        let momentum_pins = Arc::new(AtomicUsize::new(0));
-        let account_pins = Arc::new(AtomicUsize::new(0));
-        let tombstones = Arc::new(Mutex::new(HashSet::new()));
-
-        let mailbox = Arc::new(UnreceivedMailbox {
-            addr: recipient,
-            pending: pending.clone(),
-            tombstones: Arc::clone(&tombstones),
-            next_advances: Arc::clone(&next_advances),
-        });
-        let momentum = Arc::new(UnreceivedMomentumStore {
-            inner: mock.chain().get_frontier_momentum_store().unwrap(),
-            mailbox,
-            blocks: Arc::new(blocks),
-            block_reads: Arc::clone(&block_reads),
-        });
-        let account = Arc::new(UnreceivedAccount {
-            inner: zenon_chain::account::new_account_store(recipient, new_mem_db()),
-            received: received.clone(),
-            lookups: Arc::clone(&account_lookups),
-        });
-        let chain: Arc<dyn Chain> = Arc::new(UnreceivedChain {
-            inner: mock.chain(),
-            momentum,
-            account,
-            momentum_pins: Arc::clone(&momentum_pins),
-            account_pins: Arc::clone(&account_pins),
-        });
         let z: Arc<dyn Zenon> = mock.clone();
-        let api = LedgerApi::new(z).with_chain(chain);
+        let api = LedgerApi::new(z);
         Self {
             mock,
             api,
             pending,
             received,
             recipient,
-            account_lookups,
-            next_advances,
-            block_reads,
-            momentum_pins,
-            account_pins,
-            tombstones,
+            account_lookups: Arc::new(AtomicUsize::new(0)),
+            next_advances: Arc::new(AtomicUsize::new(0)),
+            block_reads: Arc::new(AtomicUsize::new(0)),
+            momentum_pins: Arc::new(AtomicUsize::new(0)),
+            account_pins: Arc::new(AtomicUsize::new(0)),
+            tombstones: Arc::new(Mutex::new(HashSet::new())),
+            blocks: Arc::new(blocks),
         }
+    }
+
+    /// `ledger.getUnreceivedBlocksByAddress` over the fixture's counted stores.
+    fn query(
+        &self,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<AccountBlockList, crate::rpc::server::RpcCallError> {
+        let chain = self.mock.chain();
+        self.api.get_unreceived_blocks_by_address_with(
+            self.recipient,
+            page_index,
+            page_size,
+            || {
+                self.account_pins.fetch_add(1, Ordering::AcqRel);
+                UnreceivedAccount {
+                    _inner: AccountStore::new(self.recipient, MemKv::default()),
+                    received: self.received.clone(),
+                    lookups: Arc::clone(&self.account_lookups),
+                }
+            },
+            || {
+                self.momentum_pins.fetch_add(1, Ordering::AcqRel);
+                Ok(UnreceivedReads {
+                    inner: chain.get_frontier_momentum_store().expect("frontier store"),
+                    recipient: self.recipient,
+                    pending: self.pending.clone(),
+                    tombstones: Arc::clone(&self.tombstones),
+                    next_advances: Arc::clone(&self.next_advances),
+                    blocks: Arc::clone(&self.blocks),
+                    block_reads: Arc::clone(&self.block_reads),
+                })
+            },
+        )
     }
 
     fn reset_counters(&self) {
@@ -1586,9 +1050,7 @@ impl UnreceivedFixture {
 
     fn get(&self, page_index: u32, page_size: u32) -> AccountBlockList {
         self.reset_counters();
-        self.api
-            .get_unreceived_blocks_by_address(self.recipient, page_index, page_size)
-            .unwrap()
+        self.query(page_index, page_size).unwrap()
     }
 
     fn walk(&self, page_size: u32) -> (Vec<Hash>, AccountBlockList) {
@@ -1694,10 +1156,7 @@ fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
         want[24..25]
     );
 
-    let err = f
-        .api
-        .get_unreceived_blocks_by_address(f.recipient, 0, UNRECEIVED_MAX_PAGE_SIZE + 1)
-        .unwrap_err();
+    let err = f.query(0, UNRECEIVED_MAX_PAGE_SIZE + 1).unwrap_err();
     assert_eq!(err.message(), err_page_size_param_too_big().message());
     f.mock.stop_panic();
 
@@ -1751,28 +1210,19 @@ fn test_get_unreceived_blocks_by_address_scan_bound() {
     );
 
     f.reset_counters();
-    let err = f
-        .api
-        .get_unreceived_blocks_by_address(f.recipient, 198, 50)
-        .unwrap_err();
+    let err = f.query(198, 50).unwrap_err();
     assert_eq!(err.message(), err_page_index_param_too_big().message());
     assert!(f.account_lookups.load(Ordering::Acquire) <= UNRECEIVED_MAX_SCAN as usize);
     assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
 
     // Page whose offset alone is past the bound is rejected before touching any store.
     f.reset_counters();
-    let err = f
-        .api
-        .get_unreceived_blocks_by_address(f.recipient, (UNRECEIVED_MAX_SCAN / 50) as u32, 50)
-        .unwrap_err();
+    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
     assert_eq!(err.message(), err_page_index_param_too_big().message());
     assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
     assert_eq!(f.account_pins.load(Ordering::Acquire), 0);
 
-    let err = f
-        .api
-        .get_unreceived_blocks_by_address(f.recipient, u32::MAX, UNRECEIVED_MAX_PAGE_SIZE)
-        .unwrap_err();
+    let err = f.query(u32::MAX, UNRECEIVED_MAX_PAGE_SIZE).unwrap_err();
     assert_eq!(err.message(), err_page_index_param_too_big().message());
     f.mock.stop_panic();
 }
@@ -1788,10 +1238,7 @@ fn test_get_unreceived_blocks_by_address_exactly_at_scan_bound() {
     assert_eq!(last.count, UNRECEIVED_MAX_SCAN as usize);
     assert!(last.more);
 
-    let err = f
-        .api
-        .get_unreceived_blocks_by_address(f.recipient, (UNRECEIVED_MAX_SCAN / 50) as u32, 50)
-        .unwrap_err();
+    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
     assert_eq!(err.message(), err_page_index_param_too_big().message());
     f.mock.stop_panic();
 }

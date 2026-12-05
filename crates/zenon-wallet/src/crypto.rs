@@ -4,9 +4,7 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use rand::rngs::OsRng;
-use rand::RngCore;
-use zenon_common::crypto::ed25519_verify;
+use zenon_common::crypto::{ed25519_verify, fill_random_bytes};
 
 use crate::errors::WalletError;
 
@@ -28,17 +26,9 @@ pub const ED25519_SEED_SIZE: usize = 32;
 /// Byte length of an Ed25519 signature (`ed25519.SignatureSize`).
 pub const ED25519_SIGNATURE_SIZE: usize = 64;
 
-/// Seals `in_text` under `key` with AES-256-GCM, a fresh 12-byte OS CSPRNG nonce, and AAD `"zenon"`.
-pub(crate) fn aes_gcm_encrypt(
-    key: &[u8],
-    in_text: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), WalletError> {
-    let nonce = get_entropy_csprng(GCM_NONCE_SIZE);
-    let out_text = aes_gcm_encrypt_with_nonce(key, in_text, &nonce)?;
-    Ok((out_text, nonce))
-}
-
 /// Seals `in_text` under `key` and explicit `nonce` with AES-256-GCM and AAD `"zenon"`.
+///
+/// `KeyStore::encrypt` draws the fresh 12-byte CSPRNG nonce (Go `aesGCMEncrypt`) before calling this.
 pub(crate) fn aes_gcm_encrypt_with_nonce(
     key: &[u8],
     in_text: &[u8],
@@ -49,10 +39,9 @@ pub(crate) fn aes_gcm_encrypt_with_nonce(
     let nonce_arr: [u8; GCM_NONCE_SIZE] = nonce
         .try_into()
         .map_err(|_| WalletError::KeyFileInvalidNonce)?;
-    let gcm_nonce = Nonce::from(nonce_arr);
     cipher
         .encrypt(
-            &gcm_nonce,
+            &Nonce::from(nonce_arr),
             Payload {
                 msg: in_text,
                 aad: GCM_ADDITION_DATA,
@@ -75,10 +64,9 @@ pub(crate) fn aes_gcm_decrypt(
     let nonce_arr: [u8; GCM_NONCE_SIZE] = nonce
         .try_into()
         .map_err(|_| WalletError::KeyFileInvalidNonce)?;
-    let gcm_nonce = Nonce::from(nonce_arr);
     cipher
         .decrypt(
-            &gcm_nonce,
+            &Nonce::from(nonce_arr),
             Payload {
                 msg: cipher_text,
                 aad: GCM_ADDITION_DATA,
@@ -93,7 +81,7 @@ pub(crate) fn aes_gcm_decrypt(
 /// proceeding with weak randomness would be unsafe.
 pub fn get_entropy_csprng(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
-    if let Err(err) = OsRng.try_fill_bytes(&mut buf) {
+    if let Err(err) = fill_random_bytes(&mut buf) {
         panic!("reading from OS CSPRNG failed: {err}");
     }
     buf

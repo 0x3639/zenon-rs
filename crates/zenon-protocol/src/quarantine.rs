@@ -1,13 +1,16 @@
 //! Peer quarantine after a served side-chain is rejected on a consensus check
 //! (`protocol/quarantine.go`).
+//!
+//! Uses `std::collections::hash_map::RandomState` (SipHash-1-3, C6 HashDoS protection) on all
+//! peer-keyed state.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 
-use parking_lot::Mutex;
 use tokio::time::{Duration, Instant};
+use zenon_common::sync::{lock_rank, Mutex};
 
 use crate::clock::NowFn;
-use crate::error::Sentinel;
 
 /// How long a peer that served a side-chain rejected on a consensus check is
 /// refused after the rejection (`peerQuarantinePeriod`).
@@ -17,17 +20,13 @@ pub const PEER_QUARANTINE_PERIOD: Duration = Duration::from_secs(3600);
 /// (`peerQuarantineCap`).
 pub const PEER_QUARANTINE_CAP: usize = 1024;
 
-/// `errPeerQuarantined`.
-pub static ERR_PEER_QUARANTINED: Sentinel =
-    Sentinel::new("peer is quarantined after serving a rejected side-chain");
-
 /// Remembers peer ids to refuse, each until an expiry read from the
-/// instance clock (`peerQuarantine`). `mu` is a leaf lock.
+/// instance clock (`peerQuarantine`). `until` is a leaf `L6` lock.
 pub struct PeerQuarantine {
     ttl: Duration,
     cap: usize,
     now: NowFn,
-    until: Mutex<HashMap<String, Instant>>,
+    until: Mutex<HashMap<String, Instant, RandomState>>,
 }
 
 impl PeerQuarantine {
@@ -37,7 +36,7 @@ impl PeerQuarantine {
             ttl,
             cap,
             now,
-            until: Mutex::new(HashMap::new()),
+            until: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
         }
     }
 

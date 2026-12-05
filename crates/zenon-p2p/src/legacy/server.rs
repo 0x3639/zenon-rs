@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::future::BoxFuture;
 use k256::ecdsa::SigningKey;
-use parking_lot::RwLock;
-use socket2::{Domain, Protocol as SockProtocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
-use tokio_util::sync::CancellationToken;
+
+use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
+use zenon_common::sync::RwLock;
+use zenon_common::{zdebug, zinfo, zwarn};
 
 use super::dial::{CompletedTask, DialState, DialTask, LOOKUP_INTERVAL};
 use super::metrics::{MeteredStream, TrafficMeters};
@@ -33,7 +34,7 @@ use crate::discover::node::normalize_ip;
 use crate::discover::table::TaskCounter;
 use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
 use crate::discover::{listen_udp, privkey_id, Node, NodeId, Table};
-use crate::message::MsgReadWriter;
+use crate::message::{BoxFuture, MsgReadWriter};
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{DiscReason, P2pError};
 use crate::protocol::{sort_caps_by_name_and_version, Protocol};
@@ -244,7 +245,7 @@ impl LegacyServer {
         };
 
         self.running.store(true, Ordering::Release);
-        tracing::info!("Starting legacy devp2p Server");
+        zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
         let mut ntab: Option<Arc<Table>> = None;
         if self.cfg.discovery {
@@ -710,7 +711,7 @@ impl LegacyServer {
 
             tokio::select! {
                 _ = state.quit.cancelled() => {
-                    tracing::debug!("legacy server run loop spinning down");
+                    zdebug!(target: targets::P2P, "legacy server run loop spinning down");
                     break;
                 }
                 Some(n) = addstatic_rx.recv() => {
@@ -750,7 +751,7 @@ impl LegacyServer {
                                 hook(Arc::clone(&peer)).await;
                             }
                             let reason = peer.run().await;
-                            tracing::debug!(peer = %peer, %reason, "Removed legacy peer");
+                            zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed legacy peer");
                             let _ = del_tx.send(peer);
                         });
 
@@ -844,7 +845,7 @@ impl LegacyServer {
         if let Some(st) = self.active.read().as_ref() {
             let _ = st.addstatic_tx.send(node);
         } else {
-            tracing::warn!(%node, "AddPeer called on stopped legacy server; ignoring");
+            zwarn!(target: targets::P2P, node = %node, "AddPeer called on stopped legacy server; ignoring");
         }
     }
 
@@ -926,16 +927,11 @@ impl Server for LegacyServerHandle {
 }
 
 fn try_bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
-    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(SockProtocol::TCP))?;
-    sock.set_only_v6(false)?;
-    #[cfg(unix)]
-    sock.set_reuse_address(true)?;
-    sock.set_nonblocking(true)?;
+    let sock = tokio::net::TcpSocket::new_v6()?;
+    sock.set_reuseaddr(true)?;
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    sock.bind(&SockAddr::from(addr))?;
-    sock.listen(1024)?;
-    let std_listener: std::net::TcpListener = sock.into();
-    TcpListener::from_std(std_listener)
+    sock.bind(addr)?;
+    sock.listen(1024)
 }
 
 async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
@@ -957,9 +953,10 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU32;
 
-    use rand::rngs::OsRng;
+    use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::legacy::peer::{DISC_MSG, PING_MSG, PONG_MSG};
     use crate::legacy::rlpx::{make_proto_handshake, new_rlpx_tcp};
     use crate::message::{Msg, MsgReader, MsgWriter};
@@ -992,7 +989,7 @@ mod tests {
         let addr = occupied.local_addr().unwrap();
 
         let srv = LegacyServer::new(LegacyServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             name: "start-cleanup-test".into(),
             max_peers: 1,
             discovery: true,
@@ -1019,8 +1016,8 @@ mod tests {
     /// Port of Go `TestSetupConnPromotesFrameLimit` (`p2p/legacy/rlpx_test.go`).
     #[tokio::test]
     async fn setup_conn_promotes_frame_limit() {
-        let srv_key = SigningKey::random(&mut OsRng);
-        let cli_key = SigningKey::random(&mut OsRng);
+        let srv_key = generate_key();
+        let cli_key = generate_key();
         let added = Arc::new(tokio::sync::Notify::new());
         let added_c = Arc::clone(&added);
 
@@ -1075,8 +1072,8 @@ mod tests {
     /// (`p2p/legacy/shutdown_test.go`).
     #[tokio::test]
     async fn stop_waits_for_gated_run_peer_and_is_idempotent_concurrent() {
-        let srv_key = SigningKey::random(&mut OsRng);
-        let cli_key = SigningKey::random(&mut OsRng);
+        let srv_key = generate_key();
+        let cli_key = generate_key();
         let entered = Arc::new(tokio::sync::Notify::new());
         let gate = CancellationToken::new();
 
@@ -1139,10 +1136,9 @@ mod tests {
     /// Port of Go `TestSameIdentityReconnectDuringGatedCleanup` (`p2p/legacy/shutdown_test.go`).
     #[tokio::test]
     async fn same_identity_reconnect_during_gated_cleanup() {
-        let srv_key = SigningKey::random(&mut OsRng);
-        let cli_key = SigningKey::random(&mut OsRng);
-        let registry: Arc<parking_lot::Mutex<HashSet<NodeId>>> =
-            Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        let srv_key = generate_key();
+        let cli_key = generate_key();
+        let registry: Arc<SyncMutex<HashSet<NodeId>>> = Arc::new(SyncMutex::new(HashSet::new()));
         let stale = Arc::new(AtomicU32::new(0));
         let runs = Arc::new(AtomicU32::new(0));
         let gate = CancellationToken::new();
@@ -1249,7 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn wait_expire_task_returns_on_quit() {
         let srv = LegacyServer::new(LegacyServerConfig {
-            private_key: Some(SigningKey::random(&mut OsRng)),
+            private_key: Some(generate_key()),
             listen_addr: "127.0.0.1:0".into(),
             no_dial: true,
             ..Default::default()
@@ -1271,7 +1267,7 @@ mod tests {
     async fn stop_does_not_strand_run_loop_on_checkpoint() {
         for stage in ["posthandshake", "addpeer"] {
             let srv = LegacyServer::new(LegacyServerConfig {
-                private_key: Some(SigningKey::random(&mut OsRng)),
+                private_key: Some(generate_key()),
                 max_peers: 0,
                 listen_addr: "127.0.0.1:0".into(),
                 no_dial: true,
@@ -1321,7 +1317,7 @@ mod tests {
     /// `@[::]:port`, and sorts negotiated `peer.caps()` in place.
     #[tokio::test]
     async fn wildcard_tcp_listener_dual_stack_and_sorts_peer_caps() {
-        let srv_key = SigningKey::random(&mut OsRng);
+        let srv_key = generate_key();
         let srv = LegacyServer::new(LegacyServerConfig {
             private_key: Some(srv_key.clone()),
             name: "dual-stack-legacy".into(),
@@ -1335,7 +1331,7 @@ mod tests {
         assert_ne!(port, 0);
 
         let connect_and_handshake = |addr: SocketAddr, srv_key: SigningKey, caps: Vec<Cap>| async move {
-            let cli_key = SigningKey::random(&mut OsRng);
+            let cli_key = generate_key();
             let stream = TcpStream::connect(addr).await.unwrap();
             let rlpx = crate::legacy::rlpx::new_rlpx_tcp(stream);
             let target = Node::new(privkey_id(&srv_key), addr.ip(), 0, addr.port());

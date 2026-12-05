@@ -4,7 +4,36 @@ use std::fmt;
 
 use zenon_common::types::TypeError;
 
-/// Check failure in a descendant block, located by `path` (list indices from the root's
+const ELIDED_PATH_SHOWN: usize = 8;
+
+/// Formats a descendant index path with middle elision when `path.len() > 8` so error messages
+/// stay compact and O(1) stack regardless of nesting depth.
+fn fmt_elided_path(
+    f: &mut fmt::Formatter<'_>,
+    label: &str,
+    path: &[usize],
+    leaf: &dyn fmt::Display,
+) -> fmt::Result {
+    let tail: &[usize] = if path.len() > ELIDED_PATH_SHOWN {
+        for &index in &path[..ELIDED_PATH_SHOWN / 2] {
+            write!(f, "{label} at index {index}: ")?;
+        }
+        write!(
+            f,
+            "{} more levels: ",
+            path.len() - ELIDED_PATH_SHOWN / 2 - 1
+        )?;
+        &path[path.len() - 1..]
+    } else {
+        path
+    };
+    for &index in tail {
+        write!(f, "{label} at index {index}: ")?;
+    }
+    write!(f, "{leaf}")
+}
+
+/// Check failure in a descendant block, located once by `path` (list indices from the root's
 /// `descendant_blocks` down to the offending block).
 ///
 /// Mirrors Go's `nom.DescendantError`: names every level of a short path (`<= 8` levels)
@@ -32,20 +61,7 @@ impl DescendantError {
 
 impl fmt::Display for DescendantError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const SHOWN: usize = 8;
-        let tail: &[usize] = if self.path.len() > SHOWN {
-            for &index in &self.path[..SHOWN / 2] {
-                write!(f, "descendant block at index {index}: ")?;
-            }
-            write!(f, "{} more levels: ", self.path.len() - SHOWN / 2 - 1)?;
-            &self.path[self.path.len() - 1..]
-        } else {
-            &self.path
-        };
-        for &index in tail {
-            write!(f, "descendant block at index {index}: ")?;
-        }
-        write!(f, "{}", self.err)
+        fmt_elided_path(f, "descendant block", &self.path, self.err.as_ref())
     }
 }
 
@@ -55,105 +71,45 @@ impl std::error::Error for DescendantError {
     }
 }
 
-/// Iterative, allocation-free `Display` formatter for [`NomError::InvalidDescendantPath`].
-///
-/// Prints every level verbatim (`"invalid descendant block at index {i}: ..."`) for short
-/// paths (`<= 8` levels), matching Go's `DeProtoAccountBlock` error text, and elides the
-/// middle on deep paths so formatting remains compact and O(1) stack.
-struct InvalidDescendantPathDisplay<'a> {
-    path: &'a [usize],
-    source: &'a NomError,
-}
-
-impl fmt::Display for InvalidDescendantPathDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const SHOWN: usize = 8;
-        let tail: &[usize] = if self.path.len() > SHOWN {
-            for &index in &self.path[..SHOWN / 2] {
-                write!(f, "invalid descendant block at index {index}: ")?;
-            }
-            write!(f, "{} more levels: ", self.path.len() - SHOWN / 2 - 1)?;
-            &self.path[self.path.len() - 1..]
-        } else {
-            self.path
-        };
-        for &index in tail {
-            write!(f, "invalid descendant block at index {index}: ")?;
-        }
-        write!(f, "{}", self.source)
-    }
-}
-
 /// Errors returned by `zenon-nom` Protobuf, JSON, RLP, nonce, and signature operations.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NomError {
-    #[error("failed to decode nonce:{0}")]
     NonceHexDecode(String),
-
-    #[error("invalid nonce length")]
     InvalidNonceTextLength,
-
-    #[error("invalid nonce length {got} (expect 8)")]
-    InvalidNonceBytesLength { got: usize },
-
-    #[error("invalid DeProto - nil {0} proto")]
+    InvalidNonceBytesLength {
+        got: usize,
+    },
     DeProtoNil(&'static str),
-
-    #[error("invalid {field}: {source}")]
     DeProtoField {
         field: &'static str,
-        #[source]
         source: Box<TypeError>,
     },
-
-    #[error("invalid nonce: {0}")]
     DeProtoNonce(Box<NomError>),
-
-    #[error("invalid content: {0}")]
     DeProtoContent(Box<NomError>),
-
-    #[error("invalid momentum content at index {index}: {source}")]
     InvalidMomentumContentAt {
         index: usize,
-        #[source]
         source: Box<TypeError>,
     },
-
-    #[error("{}", InvalidDescendantPathDisplay { path: path.as_slice(), source: source.as_ref() })]
     InvalidDescendantPath {
         path: Vec<usize>,
-        #[source]
         source: Box<NomError>,
     },
-
-    #[error("amount string has {len} characters, more than the {max} of the largest valid amount")]
-    AmountTooLong { len: usize, max: usize },
-
-    #[error("descendant blocks nested deeper than {max} levels")]
-    DescendantDepthExceeded { max: usize },
-
-    #[error("descendant block at index {index} is null")]
-    NullDescendant { index: usize },
-
-    #[error("{0}")]
-    Descendant(#[from] DescendantError),
-
-    #[error("protobuf decode error: {0}")]
+    AmountTooLong {
+        len: usize,
+        max: usize,
+    },
+    DescendantDepthExceeded {
+        max: usize,
+    },
+    NullDescendant {
+        index: usize,
+    },
+    Descendant(DescendantError),
     ProtobufDecode(String),
-
-    #[error("protobuf recursion depth exceeded: {0}")]
     ProtobufRecursionDepth(String),
-
-    #[error("json error: {0}")]
     Json(String),
-
-    #[error("rlp: cannot encode negative big.Int")]
     RlpNegativeAmount,
-
-    #[error("rlp decode error: {0}")]
     RlpDecode(String),
-
-    #[error("ed25519: bad public key length; length={0}")]
     BadPublicKeyLength(usize),
 }
 
@@ -162,6 +118,69 @@ impl NomError {
     pub fn as_descendant_error(&self) -> Option<&DescendantError> {
         match self {
             Self::Descendant(de) => Some(de),
+            _ => None,
+        }
+    }
+}
+
+impl From<DescendantError> for NomError {
+    #[inline]
+    fn from(err: DescendantError) -> Self {
+        Self::Descendant(err)
+    }
+}
+
+impl fmt::Display for NomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonceHexDecode(msg) => write!(f, "failed to decode nonce:{msg}"),
+            Self::InvalidNonceTextLength => f.write_str("invalid nonce length"),
+            Self::InvalidNonceBytesLength { got } => {
+                write!(f, "invalid nonce length {got} (expect 8)")
+            }
+            Self::DeProtoNil(kind) => write!(f, "invalid DeProto - nil {kind} proto"),
+            Self::DeProtoField { field, source } => write!(f, "invalid {field}: {source}"),
+            Self::DeProtoNonce(err) => write!(f, "invalid nonce: {err}"),
+            Self::DeProtoContent(err) => write!(f, "invalid content: {err}"),
+            Self::InvalidMomentumContentAt { index, source } => {
+                write!(f, "invalid momentum content at index {index}: {source}")
+            }
+            Self::InvalidDescendantPath { path, source } => {
+                fmt_elided_path(f, "invalid descendant block", path, source.as_ref())
+            }
+            Self::AmountTooLong { len, max } => write!(
+                f,
+                "amount string has {len} characters, more than the {max} of the largest valid amount"
+            ),
+            Self::DescendantDepthExceeded { max } => {
+                write!(f, "descendant blocks nested deeper than {max} levels")
+            }
+            Self::NullDescendant { index } => {
+                write!(f, "descendant block at index {index} is null")
+            }
+            Self::Descendant(err) => write!(f, "{err}"),
+            Self::ProtobufDecode(msg) => write!(f, "protobuf decode error: {msg}"),
+            Self::ProtobufRecursionDepth(msg) => {
+                write!(f, "protobuf recursion depth exceeded: {msg}")
+            }
+            Self::Json(msg) => write!(f, "json error: {msg}"),
+            Self::RlpNegativeAmount => f.write_str("rlp: cannot encode negative big.Int"),
+            Self::RlpDecode(msg) => write!(f, "rlp decode error: {msg}"),
+            Self::BadPublicKeyLength(len) => {
+                write!(f, "ed25519: bad public key length; length={len}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NomError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DeProtoField { source, .. } | Self::InvalidMomentumContentAt { source, .. } => {
+                Some(source.as_ref())
+            }
+            Self::InvalidDescendantPath { source, .. } => Some(source.as_ref()),
+            Self::Descendant(err) => Some(err),
             _ => None,
         }
     }

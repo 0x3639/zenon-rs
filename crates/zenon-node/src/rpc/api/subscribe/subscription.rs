@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use zenon_common::types::Address;
 
 use crate::rpc::server::{Notifier, Subscription as RpcSubscription};
+use zenon_common::zinfo;
 
 /// Queue depth per subscription between the broadcast worker and the delivery task.
 /// Must exceed `rpc::server::MAX_PENDING_NOTIFICATIONS` (`128`) so pre-activation
@@ -84,7 +85,7 @@ pub struct Subscription {
     pub notifier: Arc<Notifier>,
     closed_latch: AtomicBool,
     pub deliver_tx: mpsc::Sender<Value>,
-    deliver_rx: parking_lot::Mutex<Option<mpsc::Receiver<Value>>>,
+    deliver_rx: zenon_common::sync::Mutex<Option<mpsc::Receiver<Value>>>,
 }
 
 impl Subscription {
@@ -97,7 +98,7 @@ impl Subscription {
             notifier,
             closed_latch: AtomicBool::new(false),
             deliver_tx,
-            deliver_rx: parking_lot::Mutex::new(Some(deliver_rx)),
+            deliver_rx: zenon_common::sync::Mutex::new(Some(deliver_rx)),
         })
     }
 
@@ -112,20 +113,12 @@ impl Subscription {
             return true;
         }
         if let Some(res) = self.rpc.poll_err() {
-            tracing::info!(
-                id = %self.rpc.id,
-                reason = ?res,
-                "unsubscribing due to rpc-sub"
-            );
+            zinfo!(target: zenon_common::logs::targets::RPC, id = %self.rpc.id, reason = ?res, "unsubscribing due to rpc-sub");
             self.closed_latch.store(true, Ordering::Release);
             return true;
         }
         if self.notifier.closed().is_cancelled() {
-            tracing::info!(
-                id = %self.rpc.id,
-                reason = "notifier-closed",
-                "unsubscribing"
-            );
+            zinfo!(target: zenon_common::logs::targets::RPC, id = %self.rpc.id, reason = "notifier-closed", "unsubscribing");
             self.closed_latch.store(true, Ordering::Release);
             return true;
         }

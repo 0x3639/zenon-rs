@@ -1,75 +1,86 @@
 //! Error types and sentinel predicates for `zenon-chain`.
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use zenon_abi::definition::DefinitionError;
-use zenon_common::db::DbError;
+use zenon_common::storage::KvError;
 use zenon_common::types::{Hash, TypeError};
 use zenon_nom::NomError;
+use zenon_store::StoreError;
 
-use crate::cache::storage::CacheStorageError;
+/// Newtype formatting multiple joined [`ChainError`]s separated by `\n` (matching Go `errors.Join`).
+#[derive(Debug)]
+pub struct JoinedErrors(pub Vec<ChainError>);
 
-/// Unified error type across `zenon-chain` (`store`, `account`, `momentum`, `cache`, pools,
-/// acknowledgement recency, and `Chain` lifecycle).
-#[derive(Debug, thiserror::Error)]
+impl Deref for JoinedErrors {
+    type Target = [ChainError];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Display for JoinedErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, err) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{err}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Unified error type across `zenon-chain` (`store`, `indexes`, `account`, `momentum`, `cache`,
+/// pools, acknowledgement recency, and `Chain` lifecycle).
+#[derive(Debug)]
 pub enum ChainError {
     /// Returned when a failed canonical insertion cannot be rolled back or a multi-step
-    /// rollback stops after already mutating the canonical chain (`chain.ErrCanonicalStateUncertain`).
-    #[error("canonical chain state uncertain: operation failed ({cause}); recovery failed ({rollback_err})")]
+    /// rollback stops after already mutating the canonical chain
+    /// (`chain.ErrCanonicalStateUncertain`).
     CanonicalStateUncertain {
-        #[source]
         cause: Box<ChainError>,
         rollback_err: Box<ChainError>,
     },
 
     /// Returned by `Chain::init` when the genesis config names a different spork address than
     /// the one recorded in the chain database metadata (`chain.ErrSporkAddressMismatch`).
-    #[error(
-        "the genesis spork address differs from the one this database was initialized with: {0}"
-    )]
     SporkAddressMismatch(String),
 
     /// Wraps structural insertion failures in `AccountPool`
     /// (`chain.ErrFailedToAddAccountBlockTransaction`).
-    #[error("failed to insert account-block-transaction {0}")]
     FailedToAddAccountBlockTransaction(String),
 
     /// Rejects a forking account block whose `TotalPlasma / BasePlasma` ratio is lower than
     /// the unconfirmed block it would replace (`chain.ErrPlasmaRatioIsWorse`).
-    #[error("plasma ratio is smaller for current block")]
     PlasmaRatioIsWorse,
 
     /// Rejects a forking account block that ties on price/ratio but does not have the strictly
     /// smaller hash (`chain.ErrHashTieBreak`).
-    #[error("hash tie-break is worse for current block")]
     HashTieBreak,
 
     /// Rejects a forking account block whose Dynamic Plasma price is strictly worse than the
     /// competing block (`dp.ErrBlockPriceWorse`).
-    #[error("block price is smaller for current block")]
     BlockPriceWorse,
 
     /// Reports a request for a height with no unconfirmed block cached in an account manager
     /// (`chain.ErrBlockHeightNotFound`).
-    #[error("block height does not exist in account manager")]
     BlockHeightNotFound,
 
     /// Rejects a user account block whose `MomentumAcknowledged` predates a spork enforced at
     /// the parent momentum (`chain.ErrStaleMomentumAcknowledged`).
-    #[error(
-        "account-block momentum-acknowledged predates a spork enforced at the parent momentum: {0}"
-    )]
     StaleMomentumAcknowledged(String),
 
     /// Rejects a user account block whose `MomentumAcknowledged` is not canonical at or below
     /// the parent momentum (`chain.ErrMomentumAcknowledgedNotCanonical`).
-    #[error("account-block momentum-acknowledged is not canonical at the parent momentum: {0}")]
     MomentumAcknowledgedNotCanonical(String),
 
     /// Active unimplemented spork(s) encountered during `Chain::init` or
     /// `MomentumPool::add_momentum_transaction`.
-    #[error("{message}")]
     UnimplementedSporks {
         hash: Hash,
         height: u64,
@@ -77,52 +88,136 @@ pub enum ChainError {
         message: String,
     },
 
-    /// Cache storage layer error (`cache::storage::CacheStorageError`).
-    #[error(transparent)]
-    CacheStorage(#[from] CacheStorageError),
+    /// Chain cache has been stopped (`storage.ErrCacheStopped`).
+    CacheStopped(String),
 
-    /// Underlying versioned database error (`common/db`).
-    #[error(transparent)]
-    Db(#[from] DbError),
+    /// Underlying v2 storage engine error (`zenon-store`).
+    Store(StoreError),
 
-    /// Wire/model deserialization error (`chain/nom`).
-    #[error(transparent)]
-    Nom(#[from] NomError),
+    /// Backend-agnostic KV trait error (`zenon_common::storage::KvError`).
+    Kv(KvError),
 
-    /// Core type decoding error (`common/types`).
-    #[error(transparent)]
-    Type(#[from] TypeError),
+    /// Wire/model deserialization error (`zenon-nom`).
+    Nom(NomError),
 
-    /// Embedded contract definition decoding error (`vm/embedded/definition`).
-    #[error(transparent)]
-    Definition(#[from] DefinitionError),
+    /// Core type decoding error (`zenon_common::types`).
+    Type(TypeError),
+
+    /// Embedded contract definition decoding error (`zenon-abi`).
+    Definition(DefinitionError),
 
     /// Shared cached error (used by `AcknowledgementRequirement` per-`HashHeight` memoization).
-    #[error("{0}")]
     Shared(Arc<ChainError>),
 
     /// Multiple joined errors (matching Go's `errors.Join` in `Chain::stop`).
-    #[error("{}", format_joined(.0))]
-    Multiple(Vec<ChainError>),
+    Multiple(JoinedErrors),
 
     /// General chain error with diagnostic context.
-    #[error("{0}")]
     Other(String),
 }
 
-fn format_joined(errors: &[ChainError]) -> String {
-    let mut out = String::new();
-    for (i, err) in errors.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
+impl fmt::Display for ChainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CanonicalStateUncertain {
+                cause,
+                rollback_err,
+            } => write!(
+                f,
+                "canonical chain state uncertain: operation failed ({cause}); recovery failed ({rollback_err})"
+            ),
+            Self::SporkAddressMismatch(msg) => write!(
+                f,
+                "the genesis spork address differs from the one this database was initialized with: {msg}"
+            ),
+            Self::FailedToAddAccountBlockTransaction(msg) => {
+                write!(f, "failed to insert account-block-transaction {msg}")
+            }
+            Self::PlasmaRatioIsWorse => f.write_str("plasma ratio is smaller for current block"),
+            Self::HashTieBreak => f.write_str("hash tie-break is worse for current block"),
+            Self::BlockPriceWorse => f.write_str("block price is smaller for current block"),
+            Self::BlockHeightNotFound => {
+                f.write_str("block height does not exist in account manager")
+            }
+            Self::StaleMomentumAcknowledged(msg) => write!(
+                f,
+                "account-block momentum-acknowledged predates a spork enforced at the parent momentum: {msg}"
+            ),
+            Self::MomentumAcknowledgedNotCanonical(msg) => write!(
+                f,
+                "account-block momentum-acknowledged is not canonical at the parent momentum: {msg}"
+            ),
+            Self::UnimplementedSporks { message, .. } => f.write_str(message),
+            Self::CacheStopped(msg) => write!(f, "cache manager is stopped{msg}"),
+            Self::Store(err) => fmt::Display::fmt(err, f),
+            Self::Kv(err) => fmt::Display::fmt(err, f),
+            Self::Nom(err) => fmt::Display::fmt(err, f),
+            Self::Type(err) => fmt::Display::fmt(err, f),
+            Self::Definition(err) => fmt::Display::fmt(err, f),
+            Self::Shared(err) => fmt::Display::fmt(err, f),
+            Self::Multiple(errs) => fmt::Display::fmt(errs, f),
+            Self::Other(msg) => f.write_str(msg),
         }
-        use fmt::Write as _;
-        let _ = write!(out, "{err}");
     }
-    out
+}
+
+impl std::error::Error for ChainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CanonicalStateUncertain { cause, .. } => Some(&**cause),
+            Self::Store(err) => Some(err),
+            Self::Kv(err) => Some(err),
+            Self::Nom(err) => Some(err),
+            Self::Type(err) => Some(err),
+            Self::Definition(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for ChainError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<KvError> for ChainError {
+    fn from(err: KvError) -> Self {
+        Self::Kv(err)
+    }
+}
+
+impl From<NomError> for ChainError {
+    fn from(err: NomError) -> Self {
+        Self::Nom(err)
+    }
+}
+
+impl From<TypeError> for ChainError {
+    fn from(err: TypeError) -> Self {
+        Self::Type(err)
+    }
+}
+
+impl From<DefinitionError> for ChainError {
+    fn from(err: DefinitionError) -> Self {
+        Self::Definition(err)
+    }
 }
 
 impl ChainError {
+    /// Creates a stopped-cache sentinel error with no extra suffix (`"cache manager is stopped"`).
+    #[inline]
+    pub fn cache_stopped() -> Self {
+        Self::CacheStopped(String::new())
+    }
+
+    /// Creates a stopped-cache sentinel error with a diagnostic cause suffix.
+    #[inline]
+    pub fn cache_stopped_with(detail: impl fmt::Display) -> Self {
+        Self::CacheStopped(format!(": {detail}"))
+    }
+
     /// Reports whether this error represents an acknowledgement recency rule rejection
     /// (`ErrStaleMomentumAcknowledged` or `ErrMomentumAcknowledgedNotCanonical`), as opposed to
     /// a read/infrastructure failure (`chain.IsAcknowledgementRejection`).
@@ -167,21 +262,31 @@ impl ChainError {
         matches!(self, Self::FailedToAddAccountBlockTransaction(_))
     }
 
-    /// Reports whether this error wraps `CacheStorageError::Stopped`.
+    /// Reports whether this error is `CacheStopped`.
     pub fn is_cache_stopped(&self) -> bool {
         match self {
-            Self::CacheStorage(e) => e.is_stopped(),
+            Self::CacheStopped(_) => true,
             Self::Shared(inner) => inner.is_cache_stopped(),
             _ => false,
         }
     }
 
-    /// Reports whether this error wraps a closed database (`DbError::Closed`).
+    /// Reports whether this error wraps a closed storage handle (`StoreError::Closed` or
+    /// `KvError::Closed`).
     pub fn is_closed(&self) -> bool {
         match self {
-            Self::Db(e) => e.is_closed(),
-            Self::CacheStorage(e) => e.is_closed(),
+            Self::Store(StoreError::Closed) | Self::Kv(KvError::Closed) => true,
             Self::Shared(inner) => inner.is_closed(),
+            _ => false,
+        }
+    }
+
+    /// Reports whether this error wraps a fatal disk/corruption failure (`FatalStore`).
+    pub fn is_fatal_io_or_corrupt(&self) -> bool {
+        match self {
+            Self::Store(e) => e.is_fatal_io_or_corrupt(),
+            Self::Kv(e) => e.is_fatal_io_or_corrupt(),
+            Self::Shared(inner) => inner.is_fatal_io_or_corrupt(),
             _ => false,
         }
     }
@@ -191,14 +296,14 @@ impl ChainError {
         let mut flat = Vec::new();
         for err in errors {
             match err {
-                Self::Multiple(sub) => flat.extend(sub),
+                Self::Multiple(sub) => flat.extend(sub.0),
                 other => flat.push(other),
             }
         }
         match flat.len() {
             0 => Ok(()),
-            1 => Err(flat.pop().unwrap()),
-            _ => Err(Self::Multiple(flat)),
+            1 => Err(flat.pop().expect("single error")),
+            _ => Err(Self::Multiple(JoinedErrors(flat))),
         }
     }
 }
@@ -207,20 +312,4 @@ impl ChainError {
 #[inline]
 pub fn is_acknowledgement_rejection(err: &ChainError) -> bool {
     err.is_acknowledgement_rejection()
-}
-
-/// Clones a [`DbError`] reference while preserving sentinel variants (`Closed`, `NotFound`,
-/// `ReverseIterationNotSupported`, `InvalidPatchDump`, `Unsupported`) so callers such as
-/// [`ChainError::is_closed`] observe exact Go `errors.Is(err, leveldb.ErrClosed)` parity
-/// across iterator error paths.
-pub(crate) fn clone_db_error(err: &DbError) -> DbError {
-    match err {
-        DbError::NotFound => DbError::NotFound,
-        DbError::Closed => DbError::Closed,
-        DbError::InvalidPatchDump(msg) => DbError::InvalidPatchDump(msg.clone()),
-        DbError::ReverseIterationNotSupported => DbError::ReverseIterationNotSupported,
-        DbError::Unsupported(msg) => DbError::Unsupported(msg.clone()),
-        DbError::Fjall(inner) => DbError::Other(format!("fjall error: {inner}")),
-        DbError::Other(msg) => DbError::Other(msg.clone()),
-    }
 }

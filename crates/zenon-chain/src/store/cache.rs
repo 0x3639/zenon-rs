@@ -1,32 +1,27 @@
-//! Derived chain-cache store interface (`store.Cache`).
+//! Read-only derived chain-cache view interface (`CacheReader`, `CacheStoreAt`).
 //!
-//! 1:1 port of Go `chain/store/cache.go`.
+//! Retained as a thin trait so `AcknowledgementRequirement` unit tests can inject mock cache
+//! views without spinning up a full `VersionedStore`.
 
-use num_bigint::BigInt;
-use zenon_common::db::Patch;
+use std::sync::Arc;
+
+use zenon_common::math::U256;
 use zenon_common::types::{Address, HashHeight, ImplementedSpork};
-use zenon_nom::DetailedMomentum;
 
 use crate::error::ChainError;
 
-/// Read/write view of the derived chain cache as of [`Cache::identifier`] (`store.Cache`).
-pub trait Cache: Send + Sync {
+/// Read-only view of the derived chain cache anchored at [`CacheReader::identifier`].
+pub trait CacheReader: Send + Sync {
     /// Momentum identifier at which reads through this view are anchored.
     fn identifier(&self) -> HashHeight;
     /// Fused QSR amount backing `address`'s plasma as of [`Self::identifier`].
-    fn get_stake_beneficial_amount(&self, address: Address) -> Result<BigInt, ChainError>;
+    fn get_stake_beneficial_amount(&self, address: Address) -> Result<U256, ChainError>;
     /// Cumulative chain plasma consumed by `address` as of [`Self::identifier`].
-    fn get_chain_plasma(&self, address: Address) -> Result<BigInt, ChainError>;
+    fn get_chain_plasma(&self, address: Address) -> Result<U256, ChainError>;
     /// Whether `implemented` is active as of [`Self::identifier`] (always `false` at height 1).
     fn is_spork_active(&self, implemented: &ImplementedSpork) -> Result<bool, ChainError>;
-
-    /// Folds `detailed`'s ledger state `changes` into this view's in-memory change set and prunes
-    /// superseded per-account history entries.
-    fn apply_momentum(
-        &self,
-        detailed: &DetailedMomentum,
-        changes: &Patch,
-    ) -> Result<(), ChainError>;
-    /// Exports the accumulated cache writes as a [`Patch`].
-    fn changes(&self) -> Result<Patch, ChainError>;
 }
+
+/// Callback returning a read-only cache view anchored at a committed momentum, or `None` if
+/// unavailable (`chain.CacheStoreAt`).
+pub type CacheStoreAt = Arc<dyn Fn(HashHeight) -> Option<Arc<dyn CacheReader>> + Send + Sync>;

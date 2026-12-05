@@ -1,22 +1,31 @@
 name: Test
 
-# Runs workspace lint, format, feature-gate, test, golden-vector, security
-# audit, and release-script checks.
+# Runs workspace lint, format, fault-hook-free source, test, golden-vector,
+# security audit, and release-script checks.
 #
 # NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
-# builds. Only PRs and pushes to `main`, `testnet`, and `release/**` (plus
-# manual workflow_dispatch) trigger CI.
+# builds. PRs and pushes to `main`, `testnet`, `release/**`, and `refactor/**`
+# (plus manual workflow_dispatch) trigger CI.
+# On `main`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
+# On `refactor/**` during Phases 0-6, `PHASE_CRATES` below named the migrated
+# crate prefix (e.g. "zenon-testkit zenon-common zenon-abi zenon-nom zenon-wallet");
+# it is empty at Commit 0 and from Phase 7 on (all 16 crates migrated), so every
+# branch runs the full `--workspace` checks. Phase 8 deleted the `bend-faults` Cargo
+# feature: no crate carries fault-injection hooks, and the Bend node faults are
+# transient source-overlay mutations run by .github/workflows/bend.yml.
 on:
   pull_request:
     branches:
       - main
       - testnet
       - "release/**"
+      - "refactor/**"
   push:
     branches:
       - main
       - testnet
       - "release/**"
+      - "refactor/**"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +38,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
+  # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
+  # Phase 7 migrated the last crates (zenon-pillar, zenon-node, zenon-app): full workspace.
+  PHASE_CRATES: ""
+  # Dependency budget phase enforced unconditionally by scripts/check_dag.py:
+  # "pre0" at Commit 0 (53), "0a" at Commit P0a (48), "0".."8" across Phases 0-8 ("7" = 17 direct, "8" = 15 direct / <=75 lock / 0 dups).
+  PHASE_NUM: "8"
 
 jobs:
   harden_security:
@@ -62,14 +78,71 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Verify acyclic workspace metadata
-        run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
-      - name: Check workspace all targets
-        run: cargo check --locked --workspace --all-targets
-      - name: Check bend-faults feature build
-        run: cargo check --locked --package zenon-node --features bend-faults --all-targets
+      - name: Verify acyclic workspace DAG, workflow SHA pins & LOC audit
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --locked --format-version 1 > /dev/null
+          python3 scripts/check_dag.py --phase "${PHASE_NUM}"
+          python3 scripts/loc_audit.py --self-test
+      - name: Check workspace / phase-prefix targets
+        run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            pkg_args=()
+            for pkg in $PHASE_CRATES; do
+              pkg_args+=(-p "$pkg")
+            done
+            cargo check --locked "${pkg_args[@]}" --all-targets
+          else
+            cargo check --locked --workspace --all-targets
+          fi
+      - name: Verify crates/** carry no fault-injection hooks & the overlay fault catalog
+        # Phase 8 (docs/ARCHITECTURE_UPGRADE_PLAN.md §8.2): the 48 Bend node faults live only in
+        # test/bend/node_faults.py as transient source-overlay mutations; `--check` verifies the
+        # catalog (48 faults, per-suite counts, every anchor present exactly once) without building.
+        run: |
+          set -euo pipefail
+          if grep -rn -E "bend-faults|bend_faults|BEND_FAULTS" crates/; then
+            echo "crates/** must not contain bend-faults hooks (Phase 8 source-overlay cutover)" >&2
+            exit 1
+          fi
+          python3 test/bend/node_faults.py --check
+      - name: Check zenon-chain test-hooks stays dev-only
+        # `test-hooks` (Chain call counters / fault injectors) is enabled only by zenon-node's
+        # [dev-dependencies]; it must build on its own and must never reach the znnd/libznn
+        # binaries in zenon-app.
+        run: |
+          set -euo pipefail
+          cargo check --locked -p zenon-chain --features test-hooks --all-targets
+          cargo tree --locked -p zenon-app -e features > "$RUNNER_TEMP/zenon-app-features.txt"
+          if grep -n "test-hooks" "$RUNNER_TEMP/zenon-app-features.txt"; then
+            echo "zenon-app enables zenon-chain/test-hooks (must stay dev-only)" >&2
+            exit 1
+          fi
       - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            pkg_args=()
+            for pkg in $PHASE_CRATES; do
+              pkg_args+=(-p "$pkg")
+            done
+            cargo clippy --locked "${pkg_args[@]}" --all-targets -- -D warnings
+          else
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+          fi
 
   test:
     name: Workspace & Golden-Vector Tests
@@ -87,17 +160,53 @@ jobs:
           toolchain: stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+      - name: Run workspace / phase-prefix test suite (excluding bend_* covered by bend.yml)
         run: |
           set -euo pipefail
-          cargo test --locked --workspace --exclude zenon-node
-          cargo test --locked -p zenon-node --lib
-          cargo test --locked -p zenon-node --doc
-          for t in crates/zenon-node/tests/*.rs; do
-            name="$(basename "$t" .rs)"
-            [ "$name" = "bend_laws" ] && continue
-            cargo test --locked -p zenon-node --test "$name"
-          done
+          run_pkg_without_bend_tests() {
+            local pkg="$1"
+            cargo test --locked -p "$pkg" --lib
+            cargo test --locked -p "$pkg" --doc
+            for t in "crates/$pkg/tests/"*.rs; do
+              [ -f "$t" ] || continue
+              name="$(basename "$t" .rs)"
+              case "$name" in
+                bend_*) continue ;;
+              esac
+              cargo test --locked -p "$pkg" --test "$name"
+            done
+          }
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            for pkg in $PHASE_CRATES; do
+              case "$pkg" in
+                zenon-common|zenon-store|zenon-abi|zenon-chain|zenon-consensus|zenon-vm|zenon-protocol|zenon-pillar|zenon-node)
+                  run_pkg_without_bend_tests "$pkg"
+                  ;;
+                *)
+                  cargo test --locked -p "$pkg"
+                  ;;
+              esac
+            done
+          else
+            cargo test --locked --workspace --exclude zenon-common --exclude zenon-store --exclude zenon-abi --exclude zenon-chain --exclude zenon-consensus --exclude zenon-vm --exclude zenon-protocol --exclude zenon-pillar --exclude zenon-node
+            run_pkg_without_bend_tests zenon-common
+            run_pkg_without_bend_tests zenon-store
+            run_pkg_without_bend_tests zenon-abi
+            run_pkg_without_bend_tests zenon-chain
+            run_pkg_without_bend_tests zenon-consensus
+            run_pkg_without_bend_tests zenon-vm
+            run_pkg_without_bend_tests zenon-protocol
+            run_pkg_without_bend_tests zenon-pillar
+            run_pkg_without_bend_tests zenon-node
+          fi
+      - name: Verify source-overlay mutation harness (mutate_check.py)
+        run: python3 scripts/mutate_check.py --self-test
 
   security_audit:
     name: RustSec Advisory Audit

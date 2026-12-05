@@ -8,14 +8,11 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
-use futures::StreamExt as _;
-use num_bigint::BigInt;
+use crate::shim::Result;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sha3::Sha3_256;
 use tokio::time::sleep;
-use tokio_tungstenite::connect_async;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::definition::{
     get_ptlc_reclaim_message, get_ptlc_unlock_message, PtlcInfo, ABI_ACCELERATOR, ABI_BRIDGE,
@@ -40,14 +37,19 @@ use zenon_abi::definition::{
     UPDATE_PILLAR_METHOD_NAME, UPDATE_TOKEN_METHOD_NAME, VOTE_BY_NAME_METHOD_NAME,
     VOTE_BY_PROD_ADDRESS_METHOD_NAME, WITHDRAW_QSR_METHOD_NAME, WRAP_TOKEN_METHOD_NAME,
 };
+use zenon_common::math::I512;
 use zenon_common::types::{
     Address, Hash, HashHeight, ZenonTokenStandard, ACCELERATOR_CONTRACT, BRIDGE_CONTRACT,
     DYNAMIC_PLASMA_SPORK, EMBEDDED_REFUND_SPORK, EPOCH_REWARD_TERMS_SPORK, HTLC_CONTRACT,
     LIBP2P_SPORK, LIQUIDITY_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT, PTLC_SPORK,
     SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT,
 };
+use zenon_node::rpc::transport::ws;
 use zenon_nom::{BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND};
 use zenon_vm::embedded::implementation::group_a::swap::sign_retrieve_assets_message;
+
+/// Largest WebSocket message accepted by the subscription probes.
+const WS_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 use crate::cluster::{MixedCluster, CHAIN_ID};
 use crate::rpc_client::{coins, publish_differential, qsr, znn, BlockMutator, RpcClient};
@@ -57,11 +59,38 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Waits for `conf_h + 1` on BOTH `go` and `rs` so embedded contract auto-receives generated
 /// after `conf_h` have landed and been applied identically on both nodes.
-async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, conf_h: u64) -> Result<()> {
-    let target = conf_h + 1;
+/// Waits until the embedded contract has received `send` and that receive block (with the
+/// contract's descendant sends) is confirmed on both nodes.
+///
+/// The receive does not always land in the momentum right after the send: a `go-zenon`
+/// producer creates embedded autoreceives only after its own momentum, and a node that gets
+/// such a block before the momentum it acknowledges drops it ("momentum-acknowledged points
+/// to missing momentum") and creates it again after its next momentum, one slot later (seen
+/// in the Phase 8 Gate 5 run, where waiting for `conf_h + 1` let a Token transfer run before
+/// the Mint had paid out).
+async fn wait_contract_settle(go: &RpcClient, rs: &RpcClient, send: Hash) -> Result<()> {
+    let start = std::time::Instant::now();
+    let receive = loop {
+        if let Ok(Some(blk)) = go.block_by_hash(send).await {
+            if let Some(h) = blk
+                .pointer("/pairedAccountBlock/hash")
+                .and_then(Value::as_str)
+            {
+                break Hash::from_hex_panic(h);
+            }
+        }
+        if start.elapsed() >= CONFIRM_TIMEOUT {
+            bail!(
+                "{}: contract receive of {send} not found within {}s",
+                go.name,
+                CONFIRM_TIMEOUT.as_secs()
+            );
+        }
+        sleep(Duration::from_millis(500)).await;
+    };
     tokio::try_join!(
-        go.wait_height(target, CONFIRM_TIMEOUT),
-        rs.wait_height(target, CONFIRM_TIMEOUT),
+        go.wait_confirmed(receive, CONFIRM_TIMEOUT),
+        rs.wait_confirmed(receive, CONFIRM_TIMEOUT),
     )?;
     Ok(())
 }
@@ -211,7 +240,7 @@ pub async fn run_phase_1(cluster: &mut MixedCluster) -> Result<()> {
             BLOCK_TYPE_USER_SEND,
             SPORK_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_SPORK,
                 SPORK_ACTIVATE_METHOD_NAME,
@@ -268,7 +297,7 @@ async fn activate_spork_live(
             submit_rpc,
             SPORK_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             data,
             CONFIRM_TIMEOUT,
         )
@@ -438,7 +467,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
             BLOCK_TYPE_USER_RECEIVE,
             Address::ZERO,
             zenon_common::types::ZenonTokenStandard::ZERO,
-            BigInt::ZERO,
+            I512::ZERO,
             Vec::new(),
             fund_tx.hash,
             Some(BlockMutator {
@@ -481,7 +510,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
             BLOCK_TYPE_USER_RECEIVE,
             Address::ZERO,
             ZenonTokenStandard::ZERO,
-            BigInt::ZERO,
+            I512::ZERO,
             vec![0x01],
             s_blk.hash,
             None,
@@ -516,7 +545,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
             BLOCK_TYPE_USER_SEND,
             PLASMA_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             set_vars_data.clone(),
             Hash::ZERO,
             None,
@@ -536,7 +565,7 @@ pub async fn run_phase_2(cluster: &mut MixedCluster) -> Result<u64> {
             &go1,
             PLASMA_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             set_vars_data,
             CONFIRM_TIMEOUT,
         )
@@ -697,14 +726,13 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     let ws_task = tokio::spawn(async move {
         let mut go_moms = Vec::<String>::new();
         let mut rs_moms = Vec::<String>::new();
-        let (Ok((mut ws_g, _)), Ok((mut ws_r, _))) = (
-            connect_async(&ws_go_url).await,
-            connect_async(&ws_rs_url).await,
+        let (Ok(mut ws_g), Ok(mut ws_r)) = (
+            ws::connect(&ws_go_url, &[], WS_MAX_MESSAGE_SIZE).await,
+            ws::connect(&ws_rs_url, &[], WS_MAX_MESSAGE_SIZE).await,
         ) else {
             return Err(anyhow!("WS connect failed"));
         };
-        use futures::SinkExt as _;
-        use tokio_tungstenite::tungstenite::Message;
+        use zenon_node::rpc::transport::ws::Message;
         let sub_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -712,13 +740,13 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "params": ["momentums"]
         })
         .to_string();
-        ws_g.send(Message::Text(sub_req.clone().into())).await?;
-        ws_r.send(Message::Text(sub_req.into())).await?;
+        ws_g.send(Message::Text(sub_req.clone())).await?;
+        ws_r.send(Message::Text(sub_req)).await?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         while tokio::time::Instant::now() < deadline && (go_moms.len() < 2 || rs_moms.len() < 2) {
             tokio::select! {
-                Some(Ok(Message::Text(txt))) = ws_g.next() => {
+                Some(Ok(Message::Text(txt))) = ws_g.recv() => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                         if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
                             for m in arr {
@@ -729,7 +757,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                         }
                     }
                 }
-                Some(Ok(Message::Text(txt))) = ws_r.next() => {
+                Some(Ok(Message::Text(txt))) = ws_r.recv() => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                         if let Some(arr) = v.pointer("/params/result").and_then(Value::as_array) {
                             for m in arr {
@@ -795,7 +823,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             PLASMA_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PLASMA,
                 CANCEL_FUSE_METHOD_NAME,
@@ -817,7 +845,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PLASMA_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PLASMA,
                 CANCEL_FUSE_METHOD_NAME,
@@ -883,7 +911,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             AbiValue::Bool(true),
         ],
     )?;
-    let (_, issue_h) = u3
+    let (issue_tx, _) = u3
         .send_and_confirm_both(
             &go1,
             &rs1,
@@ -894,7 +922,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, issue_h).await?;
+    wait_contract_settle(&go1, &rs1, issue_tx.hash).await?;
     u3.receive_all_both(&rs1, &go1, CONFIRM_TIMEOUT).await?;
     // Look up the newly issued ZTS from embedded.token.getByOwner on BOTH Go and Rust!
     let go_toks: Value = go1
@@ -925,13 +953,13 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .ok_or_else(|| anyhow!("issued token {tok_sym} not found: {go_toks}"))?;
     let custom_zts = ZenonTokenStandard::parse(zts_str).map_err(|e| anyhow!("parse zts: {e}"))?;
     // Mint 500 FUZZ to u4
-    let (_, mint_h) = u3
+    let (mint_tx, _) = u3
         .send_and_confirm_both(
             &rs1,
             &go1,
             TOKEN_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_TOKEN,
                 MINT_METHOD_NAME,
@@ -944,7 +972,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, mint_h).await?;
+    wait_contract_settle(&go1, &rs1, mint_tx.hash).await?;
     u4.receive_all_both(&go1, &rs1, CONFIRM_TIMEOUT).await?;
     // Transfer 100 FUZZ from u4 to u5, and Burn 50 FUZZ from u4
     let (_, _) = u4
@@ -977,7 +1005,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             TOKEN_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_TOKEN,
                 UPDATE_TOKEN_METHOD_NAME,
@@ -1002,7 +1030,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PILLARS,
                 DELEGATE_METHOD_NAME,
@@ -1017,7 +1045,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PILLARS,
                 DELEGATE_METHOD_NAME,
@@ -1032,7 +1060,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_PILLARS, UNDELEGATE_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1046,7 +1074,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PILLARS,
                 UPDATE_PILLAR_METHOD_NAME,
@@ -1078,18 +1106,18 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             .as_u64()
             .or_else(|| qsr_cost_val.as_str().and_then(|s| s.parse().ok()))
             .unwrap_or(150_000 * 100_000_000);
-        let (_, dep_h) = u5
+        let (dep_tx, _) = u5
             .send_and_confirm_both(
                 &rs1,
                 &go1,
                 PILLAR_CONTRACT,
                 qsr(),
-                BigInt::from(qsr_cost),
+                I512::from(qsr_cost),
                 pack(&ABI_COMMON, DEPOSIT_QSR_METHOD_NAME, &[])?,
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, dep_h).await?;
+        wait_contract_settle(&go1, &rs1, dep_tx.hash).await?;
         let (_, _) = u5
             .send_and_confirm_both(
                 &go1,
@@ -1130,7 +1158,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_COMMON, WITHDRAW_QSR_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1142,7 +1170,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PILLARS,
                 REVOKE_METHOD_NAME,
@@ -1157,7 +1185,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PILLAR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_COMMON, COLLECT_REWARD_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1173,7 +1201,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .await
         .unwrap_or(Value::Null);
     if existing_sentinel.is_null() {
-        let (_, sdep_h) = u6
+        let (sdep_tx, _) = u6
             .send_and_confirm_both(
                 &go1,
                 &rs1,
@@ -1184,7 +1212,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, sdep_h).await?;
+        wait_contract_settle(&go1, &rs1, sdep_tx.hash).await?;
         let (_, _) = u6
             .send_and_confirm_both(
                 &rs1,
@@ -1203,7 +1231,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             SENTINEL_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_SENTINEL, REVOKE_SENTINEL_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1214,7 +1242,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             SENTINEL_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_COMMON, COLLECT_REWARD_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1270,7 +1298,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             STAKE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_STAKE,
                 CANCEL_STAKE_METHOD_NAME,
@@ -1285,7 +1313,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             STAKE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_COMMON, COLLECT_REWARD_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1295,7 +1323,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     );
 
     // --- 6. ACCELERATOR: CreateProject, VoteByName (Go + Rust Pillars -> quorum!), VoteByProdAddress, AddPhase, UpdatePhase, Donate ---
-    let (proj_tx, proj_h) = u3
+    let (proj_tx, _) = u3
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1316,7 +1344,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, proj_h).await?;
+    wait_contract_settle(&go1, &rs1, proj_tx.hash).await?;
     let proj_id = proj_tx.hash;
     // Vote YES from 4 Pillars (2 Go owners via VoteByName + 2 Rust producers via VoteByProdAddress)!
     for idx in [0usize, 1usize] {
@@ -1329,7 +1357,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 if idx % 2 == 0 { &rs1 } else { &go1 },
                 ACCELERATOR_CONTRACT,
                 znn(),
-                BigInt::ZERO,
+                I512::ZERO,
                 pack(
                     &ABI_ACCELERATOR,
                     VOTE_BY_NAME_METHOD_NAME,
@@ -1352,7 +1380,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 if idx % 2 == 0 { &rs1 } else { &go1 },
                 ACCELERATOR_CONTRACT,
                 znn(),
-                BigInt::ZERO,
+                I512::ZERO,
                 pack(
                     &ABI_ACCELERATOR,
                     VOTE_BY_PROD_ADDRESS_METHOD_NAME,
@@ -1380,7 +1408,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             ACCELERATOR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_ACCELERATOR,
                 ADD_PHASE_METHOD_NAME,
@@ -1402,7 +1430,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             ACCELERATOR_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_ACCELERATOR,
                 UPDATE_PHASE_METHOD_NAME,
@@ -1452,7 +1480,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             HTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_HTLC, DENY_HTLC_PROXY_UNLOCK_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1463,7 +1491,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             HTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_HTLC, ALLOW_HTLC_PROXY_UNLOCK_METHOD_NAME, &[])?,
             CONFIRM_TIMEOUT,
         )
@@ -1474,7 +1502,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             HTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_HTLC,
                 UNLOCK_HTLC_METHOD_NAME,
@@ -1521,7 +1549,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             HTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_HTLC,
                 RECLAIM_HTLC_METHOD_NAME,
@@ -1569,7 +1597,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     }
 
     // 8a. Ed25519 PTLC Create + Unlock!
-    let (ptlc_ed, ptlc_ed_h) = u2
+    let (ptlc_ed, _) = u2
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1589,7 +1617,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_ed_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_ed.hash).await?;
     let unlock_msg =
         get_ptlc_unlock_message(CHAIN_ID, POINT_TYPE_ED25519, ptlc_ed.hash, u3.address);
     let unlock_sig = u3.keypair.sign(&unlock_msg).to_vec();
@@ -1599,7 +1627,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             PTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PTLC,
                 UNLOCK_PTLC_METHOD_NAME,
@@ -1614,7 +1642,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     let bip340_sk = k256::schnorr::SigningKey::from_bytes(&[0x42u8; 32])
         .map_err(|e| anyhow!("bip340 sk: {e}"))?;
     let bip340_pk = bip340_sk.verifying_key().to_bytes().to_vec();
-    let (ptlc_bip, ptlc_bip_h) = u2
+    let (ptlc_bip, _) = u2
         .send_and_confirm_both(
             &go1,
             &rs1,
@@ -1634,7 +1662,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_bip_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_bip.hash).await?;
     let proxy_msg = get_ptlc_unlock_message(CHAIN_ID, POINT_TYPE_BIP340, ptlc_bip.hash, u4.address);
     let proxy_sig = bip340_sk
         .sign_raw(&proxy_msg, &[0x11u8; 32])
@@ -1647,7 +1675,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PTLC,
                 PROXY_UNLOCK_PTLC_METHOD_NAME,
@@ -1671,7 +1699,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         .to_encoded_point(true)
         .as_bytes()
         .to_vec();
-    let (ptlc_secp, ptlc_secp_h) = u2
+    let (ptlc_secp, _) = u2
         .send_and_confirm_both(
             &rs1,
             &go1,
@@ -1691,14 +1719,14 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             CONFIRM_TIMEOUT,
         )
         .await?;
-    wait_contract_settle(&go1, &rs1, ptlc_secp_h).await?;
+    wait_contract_settle(&go1, &rs1, ptlc_secp.hash).await?;
     let (_, _) = u3
         .send_and_confirm_both(
             &go1,
             &rs1,
             PTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PTLC,
                 UNLOCK_PTLC_METHOD_NAME,
@@ -1761,7 +1789,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             PTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PTLC,
                 RECLAIM_PTLC_METHOD_NAME,
@@ -1776,7 +1804,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             PTLC_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_PTLC,
                 RECLAIM_WITH_SIGNATURE_PTLC_METHOD_NAME,
@@ -1796,7 +1824,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             BLOCK_TYPE_USER_SEND,
             SWAP_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_SWAP,
                 RETRIEVE_ASSETS_METHOD_NAME,
@@ -1821,13 +1849,13 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
         let swap_sig =
             sign_retrieve_assets_message(u5.address, &swap0.secp_priv, &swap0.pub_key_b64)
                 .map_err(|e| anyhow!("sign swap retrieve: {e}"))?;
-        let (_, swap_h) = u5
+        let (swap_tx, _) = u5
             .send_and_confirm_both(
                 &rs1,
                 &go1,
                 SWAP_CONTRACT,
                 znn(),
-                BigInt::ZERO,
+                I512::ZERO,
                 pack(
                     &ABI_SWAP,
                     RETRIEVE_ASSETS_METHOD_NAME,
@@ -1839,7 +1867,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
                 CONFIRM_TIMEOUT,
             )
             .await?;
-        wait_contract_settle(&go1, &rs1, swap_h).await?;
+        wait_contract_settle(&go1, &rs1, swap_tx.hash).await?;
         u5.receive_all_both(&go1, &rs1, CONFIRM_TIMEOUT).await?;
     }
     println!("  [OK] 9/12 Swap (RetrieveAssets valid secp256k1 claim + invalid sig refusal).");
@@ -1866,7 +1894,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             BLOCK_TYPE_USER_SEND,
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_BRIDGE,
                 CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
@@ -1894,7 +1922,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             BLOCK_TYPE_USER_SEND,
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 SET_TOKEN_TUPLE_METHOD_NAME,
@@ -1918,7 +1946,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
     .await?;
 
     // Exercise additional Bridge & Liquidity methods (non-admin/not-configured refusals verified differentially!)
-    let bridge_liq_probes: Vec<(&str, Address, ZenonTokenStandard, BigInt, Vec<u8>)> = vec![
+    let bridge_liq_probes: Vec<(&str, Address, ZenonTokenStandard, I512, Vec<u8>)> = vec![
         (
             "Bridge.WrapToken",
             BRIDGE_CONTRACT,
@@ -1938,7 +1966,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Bridge.SetNetwork non-admin",
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_BRIDGE,
                 SET_NETWORK_METHOD_NAME,
@@ -1955,28 +1983,28 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Bridge.Halt",
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_BRIDGE, HALT_METHOD_NAME, &[AbiValue::from("")])?,
         ),
         (
             "Bridge.Unhalt non-admin",
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_BRIDGE, UNHALT_METHOD_NAME, &[])?,
         ),
         (
             "Bridge.Emergency non-admin",
             BRIDGE_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(&ABI_BRIDGE, EMERGENCY_METHOD_NAME, &[])?,
         ),
         (
             "Liquidity.Fund non-spork",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 FUND_METHOD_NAME,
@@ -1987,7 +2015,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.BurnZnn non-spork",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 BURN_ZNN_METHOD_NAME,
@@ -1998,7 +2026,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.SetIsHalted non-admin",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 SET_IS_HALTED_METHOD_NAME,
@@ -2009,7 +2037,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.SetAdditionalReward non-admin",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 SET_ADDITIONAL_REWARD_METHOD_NAME,
@@ -2020,7 +2048,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.NominateGuardians non-admin",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 NOMINATE_GUARDIANS_METHOD_NAME,
@@ -2031,7 +2059,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.ProposeAdministrator non-admin",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 PROPOSE_ADMINISTRATOR_METHOD_NAME,
@@ -2042,7 +2070,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.ChangeAdministrator non-admin",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 CHANGE_ADMINISTRATOR_METHOD_NAME,
@@ -2064,7 +2092,7 @@ pub async fn run_phase_3(cluster: &mut MixedCluster) -> Result<()> {
             "Liquidity.CancelLiquidityStake unknown id",
             LIQUIDITY_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             pack(
                 &ABI_LIQUIDITY,
                 CANCEL_LIQUIDITY_STAKE_METHOD_NAME,

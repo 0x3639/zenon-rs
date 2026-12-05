@@ -8,12 +8,22 @@ sidebar_position: 4
 
 ## Dual-Stack P2P Architecture
 
-`zenon-p2p` implements both Zenon P2P stacks and the live transport switcher required to cross `Libp2pSpork` seamlessly without restarting:
+`zenon-p2p` implements both Zenon P2P stacks and the live transport switcher (`SwitcherServer`) required to cross `Libp2pSpork` without restarting:
 
 | Transport | Protocol / Framing | Discovery | Status |
 |---|---|---|---|
-| **Legacy DevP2P** | RLPx encrypted TCP framing (`zenon-p2p::legacy`) | UDP v4 Kademlia (`enode://` seeders) | Active pre-`Libp2pSpork` |
-| **libp2p** | Noise + Yamux + raw stream **`/znn/eth/1`** (`[be_u32(code) \|\| be_u32(len) \|\| RLP]`) | Kademlia DHT **`/znn/kad/1.0.0`**, Identify, Ping, AutoNAT, UPnP | Active post-`Libp2pSpork` (or immediately when `"P2PBackend": "libp2p"`) |
+| **Legacy DevP2P** | RLPx encrypted TCP framing (`zenon_p2p::legacy`) | UDP v4 Kademlia (`enode://` seeders) | Active pre-`Libp2pSpork` |
+| **P2P-A** (in-tree libp2p protocols, `zenon_p2p::modern`) | TCP + `/multistream/1.0.0` + Noise XX + `/yamux/1.0.0`, raw stream **`/znn/eth/1`** (`[be_u32(code) \|\| be_u32(len) \|\| RLP]`) | Kademlia **`/znn/kad/1.0.0`** (`FIND_NODE`), Identify (`/ipfs/id/1.0.0`), Ping (`/ipfs/ping/1.0.0`), UPnP / NAT-PMP port mapping | Active post-`Libp2pSpork` (or immediately when `"P2PBackend": "libp2p"`) |
+
+### P2P-A (Post-`Libp2pSpork` Backend)
+
+When `Libp2pSpork` activates, `SwitcherServer` stops the legacy server and starts `modern::backend::ModernBackend` (the port of Go's `p2p/libp2p` server, peer, stream, `peerDB`, bootstrap and identity logic) on top of `modern::ModernServer`. It is the only post-spork backend; the `rust-libp2p` crates (`libp2p`, `libp2p-stream`) were removed from the workspace in Phase 8.
+
+- **Noise XX** (`Noise_XX_25519_ChaChaPoly_SHA256`) accepts both secp256k1 and Ed25519 remote peer identities and derives canonical libp2p PeerIds.
+- **ChaCha20-Poly1305** is implemented in-tree and checked against RFC 8439 and a vendored 325-case Wycheproof file (`testdata/vectors/wycheproof_chacha20_poly1305.json`).
+- **Yamux** uses `256 KiB` initial stream windows with `WindowUpdate` flow control and caps a session at `256` active streams.
+- **Kademlia** uses the Zenon protocol ID `/znn/kad/1.0.0` with `alpha = 3` iterative `FIND_NODE` lookups.
+- **Interop:** before `rust-libp2p` was removed, P2P-A was signed off live against `rust-libp2p` and against `go-zenon` running real `go-libp2p` (secp256k1 and Ed25519 identities, both dial directions). The go-libp2p wire is now pinned by the `libp2p_wire` golden vectors in `testdata/vectors/p2p.json`.
 
 ### Peer Quarantine & Validation Classification
 
@@ -28,7 +38,7 @@ All eight implemented protocol sporks match `go-zenon/dev` activation heights, d
 | 1 | `AcceleratorSpork` | Enables Accelerator-Z project creation, Pillar voting, phase funding, and donations |
 | 2 | `HtlcSpork` | Enables SHA3-256 and SHA-256 Hash Time-Locked Contracts + proxy unlock controls |
 | 3 | `BridgeAndLiquiditySpork` | Enables Bridge & Liquidity embedded contracts, TSS key rotation, and LP staking rewards |
-| 4 | `Libp2pSpork` | Triggers live P2P switchover from legacy DevP2P/RLPx to libp2p (`/znn/eth/1`) |
+| 4 | `Libp2pSpork` | Triggers live P2P switchover from legacy DevP2P/RLPx to P2P-A (`/znn/eth/1`, `/znn/kad/1.0.0`) |
 | 5 | `DynamicPlasmaSpork` | Transitions momentums `v1 → v2` with Euclidean `nextFusionPrice`/`nextWorkPrice`, enforces ack-recency (S-7), forbids `UserReceive` data (PR `#179`), caps multi-epoch settlement loops, activates PR `#339`/`#346` |
 | 6 | `PTLCSpork` | Enables Point Time-Locked Contracts (Ed25519, BIP-340 Schnorr proxy unlock, secp256k1 scalar, reclaim locks) |
 | 7 | `EmbeddedRefundSpork` | Refunds user funds automatically when an embedded contract call fails validation on receive |

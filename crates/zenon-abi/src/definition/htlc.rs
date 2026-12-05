@@ -5,54 +5,30 @@
 use std::fmt;
 use std::sync::LazyLock;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use zenon_common::bytes::join_bytes;
-use zenon_common::crypto::encode_base64_std;
-use zenon_common::db::Db;
+use zenon_common::encoding::base64::encode_base64_std;
+use zenon_common::math::I512;
+use zenon_common::storage::{KvRead, KvWrite};
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
 
-use crate::abi::{AbiContract, AbiValue};
-use crate::constants::VmError;
+use crate::abi::AbiContract;
 
 use super::error::DefinitionError;
+use super::macros::{
+    decode_var_values, get_or_empty, key_with_prefix, unmarshal_prefixed_addr,
+    unmarshal_prefixed_hash,
+};
 use super::serde_helpers::{bigint_string, bytes_base64};
 
-pub const JSON_HTLC: &str = r#"
-	[
-		{"type":"function","name":"Create", "inputs":[
-			{"name":"hashLocked","type":"address"},
-			{"name":"expirationTime","type":"int64"},
-			{"name":"hashType","type":"uint8"},
-			{"name":"keyMaxSize","type":"uint8"},
-			{"name":"hashLock","type":"bytes"}
-		]},
-		{"type":"function","name":"Reclaim","inputs":[
-			{"name":"id","type":"hash"}
-		]},
-		{"type":"function","name":"Unlock","inputs":[
-			{"name":"id","type":"hash"},
-			{"name":"preimage","type":"bytes"}
-		]},
-
-		{"type":"variable","name":"htlcInfo","inputs":[
-			{"name":"timeLocked","type":"address"},
-			{"name":"hashLocked","type":"address"},
-			{"name":"tokenStandard","type":"tokenStandard"},
-			{"name":"amount","type":"uint256"},
-			{"name":"expirationTime", "type":"int64"},
-			{"name":"hashType","type":"uint8"},
-			{"name":"keyMaxSize","type":"uint8"},
-			{"name":"hashLock","type":"bytes"}
-		]},
-
-		{"type":"function","name":"DenyProxyUnlock","inputs":[]},
-		{"type":"function","name":"AllowProxyUnlock","inputs":[]},
-
-		{"type":"variable","name":"htlcProxyUnlockInfo","inputs":[
-			{"name":"allowed","type":"bool"}
-		]}
-	]"#;
+pub const JSON_HTLC: &str = r#"[
+	{"type":"function","name":"Create","inputs":[{"name":"hashLocked","type":"address"},{"name":"expirationTime","type":"int64"},{"name":"hashType","type":"uint8"},{"name":"keyMaxSize","type":"uint8"},{"name":"hashLock","type":"bytes"}]},
+	{"type":"function","name":"Reclaim","inputs":[{"name":"id","type":"hash"}]},
+	{"type":"function","name":"Unlock","inputs":[{"name":"id","type":"hash"},{"name":"preimage","type":"bytes"}]},
+	{"type":"variable","name":"htlcInfo","inputs":[{"name":"timeLocked","type":"address"},{"name":"hashLocked","type":"address"},{"name":"tokenStandard","type":"tokenStandard"},{"name":"amount","type":"uint256"},{"name":"expirationTime","type":"int64"},{"name":"hashType","type":"uint8"},{"name":"keyMaxSize","type":"uint8"},{"name":"hashLock","type":"bytes"}]},
+	{"type":"function","name":"DenyProxyUnlock","inputs":[]},
+	{"type":"function","name":"AllowProxyUnlock","inputs":[]},
+	{"type":"variable","name":"htlcProxyUnlockInfo","inputs":[{"name":"allowed","type":"bool"}]}
+]"#;
 
 pub const CREATE_HTLC_METHOD_NAME: &str = "Create";
 pub const RECLAIM_HTLC_METHOD_NAME: &str = "Reclaim";
@@ -66,7 +42,6 @@ pub const VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO: &str = "htlcProxyUnlockInfo";
 pub const HASH_TYPE_SHA3: u8 = 0;
 pub const HASH_TYPE_SHA256: u8 = 1;
 
-/// Returns the digest size in bytes for a valid HTLC hash type (`32` for SHA3/SHA256).
 #[inline]
 pub const fn hash_type_digest_size(hash_type: u8) -> Option<u8> {
     match hash_type {
@@ -75,99 +50,50 @@ pub const fn hash_type_digest_size(hash_type: u8) -> Option<u8> {
     }
 }
 
-/// Parsed ABI of the HTLC embedded contract (`definition.ABIHtlc`).
 pub static ABI_HTLC: LazyLock<AbiContract> =
-    LazyLock::new(|| AbiContract::from_json_panic(JSON_HTLC));
+    LazyLock::new(|| AbiContract::from_json(JSON_HTLC).expect("valid static embedded ABI JSON"));
 
 pub const HTLC_INFO_KEY_PREFIX: [u8; 1] = [1];
 pub const HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX: [u8; 1] = [2];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateHtlcParam {
-    #[serde(rename = "hashLocked")]
-    pub hash_locked: Address,
-    #[serde(rename = "expirationTime")]
-    pub expiration_time: i64,
-    #[serde(rename = "hashType")]
-    pub hash_type: u8,
-    #[serde(rename = "keyMaxSize")]
-    pub key_max_size: u8,
-    #[serde(rename = "hashLock", with = "bytes_base64")]
-    pub hash_lock: Vec<u8>,
-}
-
-impl CreateHtlcParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_HTLC
-            .unpack_method(CREATE_HTLC_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            hash_locked: vals.next().unwrap().into_address()?,
-            expiration_time: vals.next().unwrap().into_i64()?,
-            hash_type: vals.next().unwrap().into_u8()?,
-            key_max_size: vals.next().unwrap().into_u8()?,
-            hash_lock: vals.next().unwrap().into_bytes()?,
-        })
+abi_params!(
+    ABI_HTLC,
+    CREATE_HTLC_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CreateHtlcParam {
+        pub hash_locked: Address,
+        pub expiration_time: i64,
+        pub hash_type: u8,
+        pub key_max_size: u8,
+        #[serde(with = "bytes_base64")]
+        pub hash_lock: Vec<u8>,
     }
+);
 
-    pub fn pack(&self) -> Result<Vec<u8>, DefinitionError> {
-        Ok(ABI_HTLC.pack_method(
-            CREATE_HTLC_METHOD_NAME,
-            &[
-                self.hash_locked.into(),
-                self.expiration_time.into(),
-                self.hash_type.into(),
-                self.key_max_size.into(),
-                AbiValue::Bytes(self.hash_lock.clone()),
-            ],
-        )?)
+abi_params!(
+    ABI_HTLC,
+    UNLOCK_HTLC_METHOD_NAME,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UnlockHtlcParam {
+        pub id: Hash,
+        pub preimage: Vec<u8>,
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnlockHtlcParam {
-    pub id: Hash,
-    pub preimage: Vec<u8>,
-}
-
-impl UnlockHtlcParam {
-    pub fn unpack(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut vals = ABI_HTLC
-            .unpack_method(UNLOCK_HTLC_METHOD_NAME, input)?
-            .into_iter();
-        Ok(Self {
-            id: vals.next().unwrap().into_hash()?,
-            preimage: vals.next().unwrap().into_bytes()?,
-        })
-    }
-
-    pub fn pack(&self) -> Result<Vec<u8>, DefinitionError> {
-        Ok(ABI_HTLC.pack_method(
-            UNLOCK_HTLC_METHOD_NAME,
-            &[self.id.into(), AbiValue::Bytes(self.preimage.clone())],
-        )?)
-    }
-}
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HtlcInfo {
-    #[serde(rename = "id")]
     pub id: Hash,
-    #[serde(rename = "timeLocked")]
     pub time_locked: Address,
-    #[serde(rename = "hashLocked")]
     pub hash_locked: Address,
-    #[serde(rename = "tokenStandard")]
     pub token_standard: ZenonTokenStandard,
-    #[serde(rename = "amount", with = "bigint_string")]
-    pub amount: BigInt,
-    #[serde(rename = "expirationTime")]
+    #[serde(with = "bigint_string")]
+    pub amount: I512,
     pub expiration_time: i64,
-    #[serde(rename = "hashType")]
     pub hash_type: u8,
-    #[serde(rename = "keyMaxSize")]
     pub key_max_size: u8,
-    #[serde(rename = "hashLock", with = "bytes_base64")]
+    #[serde(with = "bytes_base64")]
     pub hash_lock: Vec<u8>,
 }
 
@@ -190,76 +116,52 @@ impl fmt::Display for HtlcInfo {
 }
 
 impl HtlcInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         let data = ABI_HTLC.pack_variable(
             VARIABLE_NAME_HTLC_INFO,
-            &[
-                self.time_locked.into(),
-                self.hash_locked.into(),
-                self.token_standard.into(),
-                AbiValue::from(&self.amount),
-                self.expiration_time.into(),
-                self.hash_type.into(),
-                self.key_max_size.into(),
-                AbiValue::Bytes(self.hash_lock.clone()),
+            abi_vals![
+                self.time_locked,
+                self.hash_locked,
+                self.token_standard,
+                self.amount,
+                self.expiration_time,
+                self.hash_type,
+                self.key_max_size,
+                self.hash_lock
             ],
         )?;
         db.put(&get_htlc_info_key(self.id), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_htlc_info_key(self.id))?;
         Ok(())
     }
 }
 
 pub fn get_htlc_info_key(hash: Hash) -> Vec<u8> {
-    join_bytes(&[&HTLC_INFO_KEY_PREFIX, hash.bytes()])
+    key_with_prefix(HTLC_INFO_KEY_PREFIX[0], &[hash.bytes()])
 }
 
-fn unmarshal_htlc_info_key(key: &[u8]) -> Result<Hash, DefinitionError> {
-    if key.first() != Some(&HTLC_INFO_KEY_PREFIX[0]) {
-        return Err(DefinitionError::InvalidKey(
-            "invalid key! Not htlc info key".to_owned(),
-        ));
-    }
-    Ok(Hash::from_bytes(&key[1..])?)
-}
-
-fn parse_htlc_info(key: &[u8], data: &[u8]) -> Result<HtlcInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_HTLC
-        .unpack_variable(VARIABLE_NAME_HTLC_INFO, data)?
-        .into_iter();
-    let time_locked = vals.next().unwrap().into_address()?;
-    let hash_locked = vals.next().unwrap().into_address()?;
-    let token_standard = vals.next().unwrap().into_token_standard()?;
-    let amount = vals.next().unwrap().into_big_int()?;
-    let expiration_time = vals.next().unwrap().into_i64()?;
-    let hash_type = vals.next().unwrap().into_u8()?;
-    let key_max_size = vals.next().unwrap().into_u8()?;
-    let hash_lock = vals.next().unwrap().into_bytes()?;
-    let id = unmarshal_htlc_info_key(key)?;
-    Ok(HtlcInfo {
-        id,
-        time_locked,
-        hash_locked,
-        token_standard,
-        amount,
-        expiration_time,
-        hash_type,
-        key_max_size,
-        hash_lock,
-    })
-}
-
-pub fn get_htlc_info(db: &dyn Db, id: Hash) -> Result<HtlcInfo, DefinitionError> {
+pub fn get_htlc_info(db: &dyn KvRead, id: Hash) -> Result<HtlcInfo, DefinitionError> {
     let key = get_htlc_info_key(id);
-    let data = db.get(&key)?;
-    parse_htlc_info(&key, &data)
+    let mut vals = decode_var_values(&ABI_HTLC, VARIABLE_NAME_HTLC_INFO, &get_or_empty(db, &key)?)?;
+    Ok(HtlcInfo {
+        time_locked: abi_next!(vals),
+        hash_locked: abi_next!(vals),
+        token_standard: abi_next!(vals),
+        amount: abi_next!(vals),
+        expiration_time: abi_next!(vals),
+        hash_type: abi_next!(vals),
+        key_max_size: abi_next!(vals),
+        hash_lock: abi_next!(vals),
+        id: unmarshal_prefixed_hash(
+            &key,
+            HTLC_INFO_KEY_PREFIX[0],
+            "invalid key! Not htlc info key",
+        )?,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,52 +171,41 @@ pub struct HtlcProxyUnlockInfo {
 }
 
 impl HtlcProxyUnlockInfo {
-    pub fn save(&self, db: &dyn Db) -> Result<(), DefinitionError> {
-        let data =
-            ABI_HTLC.pack_variable(VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO, &[self.allowed.into()])?;
+    pub fn save(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
+        let data = ABI_HTLC.pack_variable(
+            VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO,
+            abi_vals![self.allowed],
+        )?;
         db.put(&get_htlc_proxy_unlock_info_key(self.address), &data)?;
         Ok(())
     }
 
-    pub fn delete(&self, db: &dyn Db) -> Result<(), DefinitionError> {
+    pub fn delete(&self, db: &mut dyn KvWrite) -> Result<(), DefinitionError> {
         db.delete(&get_htlc_proxy_unlock_info_key(self.address))?;
         Ok(())
     }
 }
 
 pub fn get_htlc_proxy_unlock_info_key(address: Address) -> Vec<u8> {
-    join_bytes(&[&HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX, address.bytes()])
-}
-
-fn unmarshal_htlc_proxy_unlock_info_key(key: &[u8]) -> Result<Address, DefinitionError> {
-    if key.first() != Some(&HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX[0]) {
-        return Err(DefinitionError::InvalidKey(
-            "invalid key! Not htlc proxy-unlock info key".to_owned(),
-        ));
-    }
-    Ok(Address::from_bytes(&key[1..])?)
-}
-
-fn parse_htlc_proxy_unlock_info(
-    key: &[u8],
-    data: &[u8],
-) -> Result<HtlcProxyUnlockInfo, DefinitionError> {
-    if data.is_empty() {
-        return Err(VmError::DataNonExistent.into());
-    }
-    let mut vals = ABI_HTLC
-        .unpack_variable(VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO, data)?
-        .into_iter();
-    let allowed = vals.next().unwrap().into_bool()?;
-    let address = unmarshal_htlc_proxy_unlock_info_key(key)?;
-    Ok(HtlcProxyUnlockInfo { address, allowed })
+    key_with_prefix(HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX[0], &[address.bytes()])
 }
 
 pub fn get_htlc_proxy_unlock_info(
-    db: &dyn Db,
+    db: &dyn KvRead,
     address: Address,
 ) -> Result<HtlcProxyUnlockInfo, DefinitionError> {
     let key = get_htlc_proxy_unlock_info_key(address);
-    let data = db.get(&key)?;
-    parse_htlc_proxy_unlock_info(&key, &data)
+    let mut vals = decode_var_values(
+        &ABI_HTLC,
+        VARIABLE_NAME_HTLC_PROXY_UNLOCK_INFO,
+        &get_or_empty(db, &key)?,
+    )?;
+    Ok(HtlcProxyUnlockInfo {
+        allowed: abi_next!(vals),
+        address: unmarshal_prefixed_addr(
+            &key,
+            HTLC_PROXY_UNLOCK_INFO_KEY_PREFIX[0],
+            "invalid key! Not htlc proxy-unlock info key",
+        )?,
+    })
 }

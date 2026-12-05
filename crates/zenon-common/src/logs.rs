@@ -1,28 +1,28 @@
-//! Subsystem logging targets, log15-compatible logfmt formatting, rotating file logging setup,
-//! and per-instance deterministic `tracing_subscriber::Layer` test log capture (`SaveLogs`).
+//! Zero-`unsafe` bounded-channel logger (`ChannelLogger`), log15-compatible logfmt
+//! formatting, rotating file writer, and per-instance test [`LogSink`] / [`SaveLogs`].
 //!
-//! 1:1 port of Go `common/logs.go` using `tracing` + `tracing-subscriber`.
+//! Replaces `tracing` and `tracing-subscriber` with a `4,096`-slot
+//! `std::sync::mpsc::sync_channel` drained by one background OS thread.
 
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
 use std::fmt::{self, Write as FmtWrite};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use parking_lot::Mutex;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Record};
-use tracing::{Event, Id, Level, Subscriber};
-use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::layer::{Context, SubscriberExt};
-use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
-
 use crate::errors::Expecter;
+use crate::sync::Mutex;
 use crate::time::{system_time_to_unix_secs, Clock, RealClock};
 
-/// Per-subsystem tracing target names mirroring Go's `common.*Logger` module tags.
+/// Per-subsystem target names mirroring Go's `common.*Logger` module tags.
 pub mod targets {
     pub const CHAIN: &str = "zenon::chain";
     pub const CONSENSUS: &str = "zenon::consensus";
@@ -42,27 +42,81 @@ pub mod targets {
 }
 
 /// Default log rotation constants matching Go `defaultLogger` (`lumberjack.Logger`).
-pub const DEFAULT_MAX_LOG_SIZE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+pub const DEFAULT_MAX_LOG_SIZE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 pub const DEFAULT_MAX_BACKUPS: usize = 14;
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 14;
 
-/// Errors returned by [`init_logging`].
-#[derive(Debug, thiserror::Error)]
+/// Bounded capacity of [`ChannelLogger`]'s `mpsc::sync_channel`.
+pub const CHANNEL_LOGGER_CAPACITY: usize = 4_096;
+
+const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
+const LOG_AUTO_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Severity level ordered from lowest (`Trace`) to highest (`Error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Trace = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+impl Level {
+    pub const TRACE: Self = Self::Trace;
+    pub const DEBUG: Self = Self::Debug;
+    pub const INFO: Self = Self::Info;
+    pub const WARN: Self = Self::Warn;
+    pub const ERROR: Self = Self::Error;
+
+    /// Returns the log15 4-char lowercase level tag matching `log15.Lvl.String()`.
+    #[must_use]
+    pub const fn as_log15_str(self) -> &'static str {
+        log15_level_str(self)
+    }
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_log15_str())
+    }
+}
+
+/// Errors returned by [`init_logging`] / [`ChannelLogger::with_files`].
+#[derive(Debug)]
 pub enum LogInitError {
-    #[error("log file I/O error: {0}")]
-    Io(#[from] io::Error),
-    #[error("failed to install global tracing subscriber: {0}")]
-    SetGlobalDefault(String),
+    Io(io::Error),
+    AlreadyInitialized,
+}
+
+impl fmt::Display for LogInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "log file I/O error: {e}"),
+            Self::AlreadyInitialized => f.write_str("global logger already initialized"),
+        }
+    }
+}
+
+impl std::error::Error for LogInitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::AlreadyInitialized => None,
+        }
+    }
+}
+
+impl From<io::Error> for LogInitError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 /// Parses a Go `log15.LvlFromString` level name (case-insensitive, matching
 /// `github.com/inconshreveable/log15/logger.go:61-75`).
-///
-/// Recognizes `"dbug"`, `"debug"`, `"info"`, `"warn"`, `"eror"`, `"error"`, and `"crit"`
-/// in any letter case (e.g. `"WARN"`, `"Debug"`, `"ERROR"`). Rejects `"warning"`,
-/// `"trace"`, and other unknown strings (returning `None`).
 pub fn parse_log_level_strict(level: &str) -> Option<Level> {
-    match level.to_lowercase().as_str() {
+    match level.to_ascii_lowercase().as_str() {
         "dbug" | "debug" => Some(Level::DEBUG),
         "info" => Some(Level::INFO),
         "warn" => Some(Level::WARN),
@@ -80,18 +134,15 @@ pub fn parse_log_level(level: &str) -> Level {
 /// Returns the log15 4-char lowercase level tag matching `log15.Lvl.String()`.
 pub const fn log15_level_str(level: Level) -> &'static str {
     match level {
-        Level::TRACE => "trce",
-        Level::DEBUG => "dbug",
-        Level::INFO => "info",
-        Level::WARN => "warn",
-        Level::ERROR => "eror",
+        Level::Trace => "trce",
+        Level::Debug => "dbug",
+        Level::Info => "info",
+        Level::Warn => "warn",
+        Level::Error => "eror",
     }
 }
 
 /// Formats a UTC `SystemTime` as Go log15's `2006-01-02T15:04:05+0000` timestamp.
-///
-/// Handles both post-epoch and pre-epoch timestamps cleanly via Howard Hinnant's civil
-/// calendar conversion.
 pub fn format_log15_utc_timestamp(t: SystemTime) -> String {
     let unix_secs = system_time_to_unix_secs(t);
     let days = unix_secs.div_euclid(86_400);
@@ -100,28 +151,22 @@ pub fn format_log15_utc_timestamp(t: SystemTime) -> String {
     let minute = (secs_of_day % 3_600) / 60;
     let second = secs_of_day % 60;
 
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    // Howard Hinnant civil calendar conversion from days since 1970-01-01.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+0000")
 }
 
-/// Escapes a string value matching pinned Go `log15` `format.go:242` (`escapeString`) verbatim:
-/// - `needs_quotes` when any rune satisfies `r <= ' ' || r == '=' || r == '"'`.
-/// - `needs_escape` when any rune is `'\\'`, `'"'`, `'\n'`, `'\r'`, or `'\t'`.
-/// - Empty string (`""`) has neither flag set and is emitted unquoted (empty).
-/// - DEL (`0x7f`) is emitted raw unquoted; other control chars (`<= ' '`) trigger quotes and
-///   are emitted raw (except `\n`, `\r`, `\t`, which are escaped as `\n`, `\r`, `\t`).
-/// - Backslashes are escaped as `\\` (without outer quotes if `needs_quotes == false`).
+/// Escapes a string value matching pinned Go `log15` `format.go:242` (`escapeString`) verbatim.
 pub fn format_log15_value(value: &str) -> String {
     let mut needs_quotes = false;
     let mut needs_escape = false;
@@ -186,17 +231,18 @@ pub fn run_log_dir(data_path: &Path) -> PathBuf {
     data_path.join("log")
 }
 
-/// Size- and age-rotating log file writer mirroring Go's `lumberjack.Logger` configuration
-/// (100 MB rotation, up to 14 backups, up to 14 days retention).
+fn backup_path(path: &Path, ts_nanos: u128) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("zenon");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("log");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    dir.join(format!("{stem}-{ts_nanos}.{ext}"))
+}
+
+/// Size- and age-rotating log file writer mirroring Go's `lumberjack.Logger` configuration.
 #[derive(Clone)]
 pub struct RotatingFileWriter {
     inner: Arc<Mutex<RotatingFileState>>,
 }
-
-/// Buffer capacity for [`RotatingFileWriter`] (batches per-line log writes to cut `write(2)` syscalls).
-const LOG_BUFFER_CAPACITY: usize = 64 * 1024;
-/// Maximum time buffered log lines wait before flushing automatically so `tail -f` stays live.
-const LOG_AUTO_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 struct RotatingFileState {
     path: PathBuf,
@@ -244,6 +290,12 @@ impl RotatingFileWriter {
         })
     }
 
+    /// Writes `buf` to the rotating log file, flushing immediately when `force_flush` is true.
+    pub fn write_all(&self, buf: &[u8], force_flush: bool) -> io::Result<()> {
+        let mut st = self.inner.lock();
+        st.write_all_bytes(buf, force_flush)
+    }
+
     /// Flushes the underlying buffered file handle.
     pub fn flush(&self) -> io::Result<()> {
         let mut st = self.inner.lock();
@@ -256,7 +308,7 @@ impl RotatingFileWriter {
 }
 
 impl RotatingFileState {
-    fn write_bytes(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write_all_bytes(&mut self, buf: &[u8], force_flush: bool) -> io::Result<()> {
         if self.max_size_bytes > 0 && self.current_size + buf.len() as u64 > self.max_size_bytes {
             self.rotate()?;
         }
@@ -269,13 +321,13 @@ impl RotatingFileState {
             self.file = Some(BufWriter::with_capacity(LOG_BUFFER_CAPACITY, f));
         }
         let f = self.file.as_mut().expect("file opened above");
-        let n = f.write(buf)?;
-        self.current_size += n as u64;
-        if self.last_flush.elapsed() >= LOG_AUTO_FLUSH_INTERVAL {
+        f.write_all(buf)?;
+        self.current_size += buf.len() as u64;
+        if force_flush || self.last_flush.elapsed() >= LOG_AUTO_FLUSH_INTERVAL {
             f.flush()?;
             self.last_flush = Instant::now();
         }
-        Ok(n)
+        Ok(())
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -305,343 +357,548 @@ impl RotatingFileState {
         let Some(parent) = self.path.parent() else {
             return;
         };
-        let Some(stem) = self.path.file_stem().and_then(|s| s.to_str()) else {
-            return;
-        };
-        let ext = self.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("zenon");
+        let ext = self
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("log");
         let prefix = format!("{stem}-");
-        let suffix = if ext.is_empty() {
-            String::new()
-        } else {
-            format!(".{ext}")
-        };
-
+        let suffix = format!(".{ext}");
         let Ok(entries) = fs::read_dir(parent) else {
             return;
         };
         let now = SystemTime::now();
         let mut backups: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with(&prefix) || !name.ends_with(&suffix) {
+            let p = entry.path();
+            if p == self.path {
                 continue;
             }
-            let modified = entry
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !(name.starts_with(&prefix) && name.ends_with(&suffix)) {
+                continue;
+            }
+            let mtime = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            if !self.max_age.is_zero()
-                && now.duration_since(modified).unwrap_or_default() > self.max_age
-            {
-                let _ = fs::remove_file(&path);
-            } else {
-                backups.push((modified, path));
-            }
-        }
-        // Keep newest `max_backups`
-        backups.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, old) in backups.into_iter().skip(self.max_backups) {
-            let _ = fs::remove_file(old);
-        }
-    }
-}
-
-fn backup_path(base: &Path, stamp: u128) -> PathBuf {
-    let parent = base.parent().unwrap_or_else(|| Path::new("."));
-    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("zenon");
-    match base.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => parent.join(format!("{stem}-{stamp}.{ext}")),
-        _ => parent.join(format!("{stem}-{stamp}")),
-    }
-}
-
-/// Guard returned by [`RotatingFileWriter::make_writer`].
-pub struct RotatingFileGuard {
-    inner: Arc<Mutex<RotatingFileState>>,
-}
-
-impl Write for RotatingFileGuard {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.lock().write_bytes(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let mut st = self.inner.lock();
-        if let Some(ref mut f) = st.file {
-            f.flush()?;
-        }
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for RotatingFileWriter {
-    type Writer = RotatingFileGuard;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        RotatingFileGuard {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-// ============================================================================
-// Log15 logfmt `tracing_subscriber::Layer` (shared by `init_logging` & `SaveLogs`)
-// ============================================================================
-
-#[derive(Default)]
-struct LogfmtVisitor {
-    message: Option<String>,
-    fields: Vec<(String, String)>,
-}
-
-impl LogfmtVisitor {
-    fn push_field(&mut self, field: &Field, value: String) {
-        if field.name() == "message" {
-            self.message = Some(value);
-        } else {
-            self.fields.push((field.name().to_string(), value));
-        }
-    }
-}
-
-impl Visit for LogfmtVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_i128(&mut self, field: &Field, value: i128) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_u128(&mut self, field: &Field, value: u128) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        // Matches pinned Go `log15` `format.go`: `strconv.FormatFloat(v, 'f', 3, 64)`.
-        if value.is_nan() {
-            self.push_field(field, "NaN".to_string());
-        } else if value.is_infinite() {
-            self.push_field(
-                field,
-                if value.is_sign_negative() {
-                    "-Inf".to_string()
-                } else {
-                    "+Inf".to_string()
-                },
-            );
-        } else {
-            self.push_field(field, format!("{value:.3}"));
-        }
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.push_field(field, value.to_string());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.push_field(field, format!("{value:?}"));
-    }
-}
-
-#[derive(Default)]
-struct SpanFields(Vec<(String, String)>);
-
-/// Idempotently populates `SpanFields` on `span` so stacking multiple log15 layers
-/// (`LogfmtWriterLayer` + `LogfmtWriterLayer`, or multiple `SaveLogs` layers) on the same
-/// `tracing_subscriber::Registry` never panics in `ExtensionsMut::insert`.
-fn ensure_span_fields<S>(attrs: &Attributes<'_>, id: &Id, ctx: &Context<'_, S>)
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    if let Some(span) = ctx.span(id) {
-        let mut exts = span.extensions_mut();
-        if exts.get_mut::<SpanFields>().is_none() {
-            let mut visitor = LogfmtVisitor::default();
-            attrs.record(&mut visitor);
-            exts.insert(SpanFields(visitor.fields));
-        }
-    }
-}
-
-/// Idempotently records updated span fields (upserting by key) so multiple stacked log15
-/// layers never duplicate dynamically recorded keys.
-fn record_span_fields<S>(id: &Id, values: &Record<'_>, ctx: &Context<'_, S>)
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    if let Some(span) = ctx.span(id) {
-        let mut visitor = LogfmtVisitor::default();
-        values.record(&mut visitor);
-        let mut exts = span.extensions_mut();
-        if let Some(sf) = exts.get_mut::<SpanFields>() {
-            for (k, v) in visitor.fields {
-                if let Some(existing) = sf.0.iter_mut().find(|(ek, _)| *ek == k) {
-                    existing.1 = v;
-                } else {
-                    sf.0.push((k, v));
+            if !self.max_age.is_zero() {
+                if let Ok(age) = now.duration_since(mtime) {
+                    if age > self.max_age {
+                        let _ = fs::remove_file(&p);
+                        continue;
+                    }
                 }
             }
-        } else {
-            exts.insert(SpanFields(visitor.fields));
+            backups.push((mtime, p));
         }
-    }
-}
-
-fn collect_event_logfmt<S>(clock: &dyn Clock, event: &Event<'_>, ctx: &Context<'_, S>) -> String
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    let mut fields: Vec<(String, String)> = Vec::new();
-    if let Some(scope) = ctx.event_scope(event) {
-        for span in scope.from_root() {
-            if let Some(sf) = span.extensions().get::<SpanFields>() {
-                fields.extend(sf.0.iter().cloned());
+        backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if self.max_backups > 0 && backups.len() > self.max_backups {
+            for (_, old) in backups.into_iter().skip(self.max_backups) {
+                let _ = fs::remove_file(old);
             }
         }
     }
-    let mut visitor = LogfmtVisitor::default();
-    event.record(&mut visitor);
-    fields.extend(visitor.fields);
-
-    let msg = visitor.message.unwrap_or_default();
-    let lvl = log15_level_str(*event.metadata().level());
-    format_log15_line(clock.now(), lvl, &msg, &fields)
 }
 
-/// `tracing_subscriber::Layer` emitting Go log15 logfmt records to any `MakeWriter`.
+/// Structured log event delivered to [`LogSink`] implementations and formatted by [`ChannelLogger`].
+#[derive(Debug, Clone)]
+pub struct LogRecord {
+    pub timestamp: SystemTime,
+    pub level: Level,
+    pub target: &'static str,
+    pub message: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl LogRecord {
+    /// Renders this record as a single log15 logfmt line (including trailing `\n`).
+    #[must_use]
+    pub fn format_log15(&self) -> String {
+        format_log15_line(
+            self.timestamp,
+            self.level.as_log15_str(),
+            &self.message,
+            &self.fields,
+        )
+    }
+}
+
+/// Per-instance log event observer (used in tests and embedded hosts without global subscribers).
+pub trait LogSink: Send + Sync {
+    fn on_record(&self, record: &LogRecord);
+}
+
+enum LogMsg {
+    Record(LogRecord),
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+/// Zero-`unsafe` bounded-channel background logger over `std::sync::mpsc::sync_channel(4096)`.
 ///
-/// Filters **events only** against `max_level` (never spans), so enclosing spans such as
-/// `info_span!(module = "chain", contract = "spork")` are always captured and inherited by
-/// higher-severity events (e.g. `error!` in `zenon.error.log`).
-pub struct LogfmtWriterLayer<W> {
+/// - `Debug`/`Info` events use non-blocking `try_send` so validator hot paths never stall on
+///   disk I/O (burst drops are tracked in [`ChannelLogger::dropped_count`]).
+/// - `Warn`/`Error` events NEVER drop: they block on `send` and flush immediately on the writer thread.
+/// - Buffered non-urgent records flush periodically every 250 ms via `recv_timeout`.
+/// - `Drop` flushes pending events and joins the background thread cleanly.
+pub struct ChannelLogger {
+    min_level: Level,
     clock: Arc<dyn Clock>,
-    writer: W,
-    max_level: Level,
+    tx: SyncSender<LogMsg>,
+    dropped: AtomicU64,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl<W> LogfmtWriterLayer<W> {
-    /// Creates a writer layer accepting all event levels (`Level::TRACE` and above).
-    pub fn new(clock: Arc<dyn Clock>, writer: W) -> Self {
-        Self::with_level(clock, writer, Level::TRACE)
+const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+impl ChannelLogger {
+    /// Creates a logger writing log15 lines to `<data_path>/log/zenon.log` and
+    /// `<data_path>/log/error/zenon.error.log` (matching Go `common.InitLogging`).
+    pub fn with_files(
+        data_path: &Path,
+        level_str: &str,
+        sink: Option<Arc<dyn LogSink>>,
+    ) -> Result<Arc<Self>, LogInitError> {
+        let log_dir = run_log_dir(data_path);
+        let main_writer = RotatingFileWriter::new(log_dir.join("zenon.log"))?;
+        let err_writer = RotatingFileWriter::new(log_dir.join("error").join("zenon.error.log"))?;
+        let sinks = sink.into_iter().collect();
+        Ok(Self::spawn(
+            parse_log_level(level_str),
+            Arc::new(RealClock),
+            Some(main_writer),
+            Some(err_writer),
+            sinks,
+        ))
     }
 
-    /// Creates a writer layer filtering events (not spans) to `max_level` and higher severity.
-    pub fn with_level(clock: Arc<dyn Clock>, writer: W, max_level: Level) -> Self {
-        Self {
+    /// Creates an in-memory logger delivering records solely to `sink` with a custom `clock`.
+    pub fn with_sink(min_level: Level, clock: Arc<dyn Clock>, sink: Arc<dyn LogSink>) -> Arc<Self> {
+        Self::spawn(min_level, clock, None, None, vec![sink])
+    }
+
+    /// Creates an in-memory logger fanning out every record to multiple `sinks`.
+    pub fn with_sinks(
+        min_level: Level,
+        clock: Arc<dyn Clock>,
+        sinks: Vec<Arc<dyn LogSink>>,
+    ) -> Arc<Self> {
+        Self::spawn(min_level, clock, None, None, sinks)
+    }
+
+    fn spawn(
+        min_level: Level,
+        clock: Arc<dyn Clock>,
+        main_writer: Option<RotatingFileWriter>,
+        err_writer: Option<RotatingFileWriter>,
+        sinks: Vec<Arc<dyn LogSink>>,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(CHANNEL_LOGGER_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("zenon-logger".to_owned())
+            .spawn(move || {
+                let mut dirty = false;
+                let mut last_flush = Instant::now();
+                loop {
+                    match rx.recv_timeout(PERIODIC_FLUSH_INTERVAL) {
+                        Ok(LogMsg::Record(rec)) => {
+                            let force_flush = rec.level >= Level::WARN
+                                || last_flush.elapsed() >= PERIODIC_FLUSH_INTERVAL;
+                            let formatted = rec.format_log15();
+                            if let Some(ref w) = main_writer {
+                                let _ = w.write_all(formatted.as_bytes(), force_flush);
+                                if force_flush {
+                                    dirty = false;
+                                    last_flush = Instant::now();
+                                } else {
+                                    dirty = true;
+                                }
+                            }
+                            if rec.level >= Level::ERROR {
+                                if let Some(ref ew) = err_writer {
+                                    let _ = ew.write_all(formatted.as_bytes(), true);
+                                }
+                            }
+                            for s in &sinks {
+                                s.on_record(&rec);
+                            }
+                        }
+                        Ok(LogMsg::Flush(ack)) => {
+                            if let Some(ref w) = main_writer {
+                                let _ = w.flush();
+                            }
+                            if let Some(ref ew) = err_writer {
+                                let _ = ew.flush();
+                            }
+                            dirty = false;
+                            last_flush = Instant::now();
+                            let _ = ack.send(());
+                        }
+                        Ok(LogMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                            if let Some(ref w) = main_writer {
+                                let _ = w.flush();
+                            }
+                            if let Some(ref ew) = err_writer {
+                                let _ = ew.flush();
+                            }
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if dirty {
+                                if let Some(ref w) = main_writer {
+                                    let _ = w.flush();
+                                }
+                                if let Some(ref ew) = err_writer {
+                                    let _ = ew.flush();
+                                }
+                                dirty = false;
+                                last_flush = Instant::now();
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn zenon-logger thread");
+
+        Arc::new(Self {
+            min_level,
             clock,
-            writer,
-            max_level,
-        }
-    }
-}
-
-impl<S, W> Layer<S> for LogfmtWriterLayer<W>
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    W: for<'a> MakeWriter<'a> + 'static,
-{
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        ensure_span_fields(attrs, id, &ctx);
+            tx,
+            dropped: AtomicU64::new(0),
+            worker: Mutex::new(Some(handle)),
+        })
     }
 
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        record_span_fields(id, values, &ctx);
+    /// Returns the configured minimum severity level.
+    #[inline]
+    #[must_use]
+    pub fn min_level(&self) -> Level {
+        self.min_level
     }
 
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        // Filter events strictly per-layer here (not in `enabled` or `with_filter`), so
-        // stacked layers with different thresholds (e.g. `main_layer` + `error_layer`)
-        // never block sibling layers or drop lower-severity enclosing spans.
-        if *event.metadata().level() > self.max_level {
+    /// Returns the count of low-priority log records dropped due to channel backpressure.
+    #[inline]
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Submits a log record to the channel.
+    ///
+    /// `WARN` and `ERROR` records block if the channel is momentarily full rather than
+    /// dropping; `DEBUG` and `INFO` records drop under backpressure to protect hot paths.
+    pub fn log(
+        &self,
+        level: Level,
+        target: &'static str,
+        message: impl Into<String>,
+        fields: Vec<(String, String)>,
+    ) {
+        if level < self.min_level {
             return;
         }
-        let line = collect_event_logfmt(&*self.clock, event, &ctx);
-        let mut w = self.writer.make_writer();
-        let _ = w.write_all(line.as_bytes());
-        if *event.metadata().level() <= Level::WARN {
-            let _ = w.flush();
+        let rec = LogRecord {
+            timestamp: self.clock.now(),
+            level,
+            target,
+            message: message.into(),
+            fields,
+        };
+        if level >= Level::WARN {
+            let _ = self.tx.send(LogMsg::Record(rec));
+        } else {
+            match self.tx.try_send(LogMsg::Record(rec)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Waits until all previously submitted records have been written and flushed.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
         }
     }
 }
 
-/// Handle returned by [`init_logging`] exposing the active log writers for flushing.
-pub struct LogHandle {
-    pub main_writer: RotatingFileWriter,
-    pub error_writer: RotatingFileWriter,
-}
-
-impl LogHandle {
-    /// Flushes both the main and error log files.
-    pub fn flush(&self) -> io::Result<()> {
-        self.main_writer.flush()?;
-        self.error_writer.flush()?;
-        Ok(())
+impl Drop for ChannelLogger {
+    fn drop(&mut self) {
+        let _ = self.tx.send(LogMsg::Shutdown);
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
     }
 }
 
-/// Builds the logfmt dual-file subscriber (main log at `log_level_str` and above, error log
-/// at `ERROR` and above) without installing it globally.
-pub fn build_logging_subscriber(
-    data_path: &Path,
-    log_level_str: &str,
-) -> io::Result<(impl Subscriber + Send + Sync, LogHandle)> {
-    let log_dir = run_log_dir(data_path);
-    let level = parse_log_level(log_level_str);
-    let main_writer = RotatingFileWriter::new(log_dir.join("zenon.log"))?;
-    let error_writer = RotatingFileWriter::new(log_dir.join("error").join("zenon.error.log"))?;
-    let clock: Arc<dyn Clock> = Arc::new(RealClock);
+static GLOBAL_LOGGER: OnceLock<Arc<ChannelLogger>> = OnceLock::new();
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-    // Filter events only (inside LogfmtWriterLayer), never spans, so span context from
-    // info_span!/debug_span! is preserved in both zenon.log and zenon.error.log.
-    let main_layer = LogfmtWriterLayer::with_level(Arc::clone(&clock), main_writer.clone(), level);
-    let error_layer = LogfmtWriterLayer::with_level(clock, error_writer.clone(), Level::ERROR);
+type ScopedFrame = (u64, Vec<(String, String)>);
 
-    let subscriber = tracing_subscriber::registry()
-        .with(main_layer)
-        .with(error_layer);
-
-    Ok((
-        subscriber,
-        LogHandle {
-            main_writer,
-            error_writer,
-        },
-    ))
+thread_local! {
+    static SCOPED_LOGGER: RefCell<Option<Arc<ChannelLogger>>> = const { RefCell::new(None) };
+    static SCOPED_FIELDS: RefCell<Vec<ScopedFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Initializes rotating logfmt file logging under `<data_path>/log/zenon.log` (at `log_level_str`
-/// and above) and `<data_path>/log/error/zenon.error.log` (errors and above).
+/// Thread-local (`!Send`, `!Sync`) RAII logging context attaching inherited structured fields
+/// (e.g. `module`, `contract`) to every log emitted on the current thread while the guard is alive.
 ///
-/// Matches Go's `common.InitLogging` logfmt format and returns [`LogInitError::SetGlobalDefault`]
-/// if a global tracing subscriber is already installed instead of silently swallowing the error.
-pub fn init_logging(data_path: &Path, log_level_str: &str) -> Result<LogHandle, LogInitError> {
-    let (subscriber, handle) = build_logging_subscriber(data_path, log_level_str)?;
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| LogInitError::SetGlobalDefault(e.to_string()))?;
-    Ok(handle)
+/// Each scope carries a unique monotonic ID so non-LIFO drop ordering removes only its own frame
+/// and never truncates or corrupts another live scope.
+pub struct LogScope {
+    id: u64,
+    _not_send: PhantomData<*const ()>,
 }
 
-/// Per-instance deterministic `tracing_subscriber::Layer` capturing log15 logfmt records
-/// stamped with an injected [`Clock`], mirroring Go's `common.LogSaver` / `common.SaveLogs`.
+impl LogScope {
+    /// Pushes a new structured field scope onto the current thread's context stack.
+    #[must_use]
+    pub fn enter(fields: &[(&str, &str)]) -> Self {
+        let id = NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
+        let owned: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        SCOPED_FIELDS.with(|cell| {
+            cell.borrow_mut().push((id, owned));
+        });
+        Self {
+            id,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Records or updates a structured field on this scope (matching `span.record(...)`).
+    pub fn record(&self, key: &str, value: impl fmt::Display) {
+        let val = value.to_string();
+        SCOPED_FIELDS.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if let Some((_, frame)) = stack.iter_mut().find(|(fid, _)| *fid == self.id) {
+                if let Some(entry) = frame.iter_mut().find(|(k, _)| k == key) {
+                    entry.1 = val;
+                } else {
+                    frame.push((key.to_owned(), val));
+                }
+            }
+        });
+    }
+}
+
+impl Drop for LogScope {
+    fn drop(&mut self) {
+        SCOPED_FIELDS.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            stack.retain(|(fid, _)| *fid != self.id);
+        });
+    }
+}
+
+/// Runs `f` with inherited log15 context fields active on the current thread.
+pub fn with_log_fields<F, R>(fields: &[(&str, &str)], f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _scope = LogScope::enter(fields);
+    f()
+}
+
+/// Internal autoref-dispatch wrapper implementing Go `log15` `%.3f` float formatting for
+/// `f32`/`f64` while accepting any `Display` value without moving it.
+#[doc(hidden)]
+pub struct LogFmtWrap<T>(pub T);
+
+#[doc(hidden)]
+pub trait FormatLogFloat {
+    fn fmt_log_val(self) -> String;
+}
+
+impl FormatLogFloat for &LogFmtWrap<&f64> {
+    #[inline]
+    fn fmt_log_val(self) -> String {
+        format!("{:.3}", self.0)
+    }
+}
+
+impl FormatLogFloat for &LogFmtWrap<&&f64> {
+    #[inline]
+    fn fmt_log_val(self) -> String {
+        format!("{:.3}", self.0)
+    }
+}
+
+impl FormatLogFloat for &LogFmtWrap<&f32> {
+    #[inline]
+    fn fmt_log_val(self) -> String {
+        format!("{:.3}", self.0)
+    }
+}
+
+impl FormatLogFloat for &LogFmtWrap<&&f32> {
+    #[inline]
+    fn fmt_log_val(self) -> String {
+        format!("{:.3}", self.0)
+    }
+}
+
+#[doc(hidden)]
+pub trait FormatLogDisplay {
+    fn fmt_log_val(&self) -> String;
+}
+
+impl<T: fmt::Display> FormatLogDisplay for &LogFmtWrap<T> {
+    #[inline]
+    fn fmt_log_val(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+/// Installs the process-wide global [`ChannelLogger`] (idempotent for first caller).
+pub fn init_logging(data_path: &Path, level_str: &str) -> Result<Arc<ChannelLogger>, LogInitError> {
+    let logger = ChannelLogger::with_files(data_path, level_str, None)?;
+    GLOBAL_LOGGER
+        .set(Arc::clone(&logger))
+        .map_err(|_| LogInitError::AlreadyInitialized)?;
+    Ok(logger)
+}
+
+/// Runs `f` with `logger` active on the current thread (parallel-test safe; touches no globals).
+pub fn with_logger<F, R>(logger: Arc<ChannelLogger>, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    struct ResetGuard(Option<Arc<ChannelLogger>>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SCOPED_LOGGER.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = SCOPED_LOGGER.with(|cell| cell.borrow_mut().replace(logger));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+/// Returns `true` if the active thread-scoped or global logger will record events at `level`.
 ///
-/// Install per-test via `tracing::subscriber::with_default(tracing_subscriber::registry().with(saver.clone()), ...)`
-/// so parallel tests remain completely isolated without mutating global logging state.
+/// Checked by [`zlog!`] BEFORE evaluating or formatting any structured field expressions.
+#[inline]
+#[must_use]
+pub fn is_enabled(level: Level) -> bool {
+    SCOPED_LOGGER.with(|cell| {
+        if let Some(ref logger) = *cell.borrow() {
+            return level >= logger.min_level();
+        }
+        GLOBAL_LOGGER
+            .get()
+            .is_some_and(|logger| level >= logger.min_level())
+    })
+}
+
+/// Emits a structured log record to the active thread-scoped or global [`ChannelLogger`],
+/// prepending any active thread-local [`LogScope`] context fields.
+pub fn emit(level: Level, target: &'static str, message: &str, fields: &[(&str, &str)]) {
+    let maybe_logger = SCOPED_LOGGER
+        .with(|cell| cell.borrow().clone())
+        .or_else(|| GLOBAL_LOGGER.get().cloned());
+    if let Some(logger) = maybe_logger {
+        if level < logger.min_level() {
+            return;
+        }
+        let mut owned: Vec<(String, String)> = SCOPED_FIELDS.with(|cell| {
+            let stack = cell.borrow();
+            let total: usize = stack.iter().map(|(_, f)| f.len()).sum();
+            let mut acc = Vec::with_capacity(total + fields.len());
+            for (_, frame) in stack.iter() {
+                acc.extend(frame.iter().cloned());
+            }
+            acc
+        });
+        owned.extend(
+            fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        logger.log(level, target, message, owned);
+    }
+}
+
+/// Structured logging macros targeting [`ChannelLogger`] (`zdebug!`, `zinfo!`, `zwarn!`, `zerror!`).
+///
+/// Checks [`is_enabled`] BEFORE evaluating or formatting any field expressions, supports
+/// `k = ?v` (`Debug`), `k = %v` (`Display`), and `k = v` (`log15` `%.3f` for `f32`/`f64`,
+/// `Display` for all other types).
+#[macro_export]
+macro_rules! zlog {
+    ($level:expr, target: $target:expr, $($rest:tt)+) => {{
+        if $crate::logs::is_enabled($level) {
+            $crate::zlog!(@parse $level, $target, [], $($rest)+);
+        }
+    }};
+    ($level:expr, $fmt:literal $( , $arg:expr )* $(,)?) => {{
+        if $crate::logs::is_enabled($level) {
+            let msg = format!($fmt $( , $arg )*);
+            $crate::logs::emit($level, module_path!(), &msg, &[]);
+        }
+    }};
+    (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $nk:ident = ?$nv:expr, $($rest:tt)+) => {
+        $crate::zlog!(@parse $level, $target, [$(($k, $v))* ($nk, format!("{:?}", $nv))], $($rest)+)
+    };
+    (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $nk:ident = %$nv:expr, $($rest:tt)+) => {
+        $crate::zlog!(@parse $level, $target, [$(($k, $v))* ($nk, format!("{}", $nv))], $($rest)+)
+    };
+    (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $nk:ident = $nv:expr, $($rest:tt)+) => {
+        $crate::zlog!(
+            @parse $level,
+            $target,
+            [$(($k, $v))* ($nk, {
+                #[allow(unused_imports)]
+                use $crate::logs::{FormatLogDisplay as _, FormatLogFloat as _, LogFmtWrap};
+                (&LogFmtWrap(&$nv)).fmt_log_val()
+            })],
+            $($rest)+
+        )
+    };
+    (@parse $level:expr, $target:expr, [$(($k:ident, $v:expr))*], $msg:expr $(,)?) => {{
+        let fields: &[(&str, String)] = &[ $( (stringify!($k), $v) ),* ];
+        let refs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        $crate::logs::emit($level, $target, $msg, &refs);
+    }};
+}
+
+#[macro_export]
+macro_rules! zdebug {
+    ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::DEBUG, $($tt)+) };
+}
+
+#[macro_export]
+macro_rules! zinfo {
+    ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::INFO, $($tt)+) };
+}
+
+#[macro_export]
+macro_rules! zwarn {
+    ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::WARN, $($tt)+) };
+}
+
+#[macro_export]
+macro_rules! zerror {
+    ($($tt:tt)+) => { $crate::zlog!($crate::logs::Level::ERROR, $($tt)+) };
+}
+
+/// Per-instance deterministic test log sink mirroring Go's `common.SaveLogs`.
 #[derive(Clone)]
 pub struct SaveLogs {
     clock: Arc<dyn Clock>,
@@ -653,7 +910,7 @@ pub struct SaveLogs {
 pub type LogSaver = SaveLogs;
 
 impl SaveLogs {
-    /// Creates a new `SaveLogs` layer capturing all targets using `clock` for deterministic timestamps.
+    /// Creates a `SaveLogs` sink capturing all targets using `clock`.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -662,8 +919,7 @@ impl SaveLogs {
         }
     }
 
-    /// Creates a new `SaveLogs` layer capturing only events whose `target` matches or starts
-    /// with `target_prefix` (e.g., `targets::EMBEDDED`).
+    /// Creates a `SaveLogs` sink capturing only events whose target matches `target_prefix`.
     pub fn with_target(clock: Arc<dyn Clock>, target_prefix: impl Into<String>) -> Self {
         Self {
             clock,
@@ -701,23 +957,17 @@ impl SaveLogs {
     }
 }
 
-impl<S> Layer<S> for SaveLogs
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        ensure_span_fields(attrs, id, &ctx);
-    }
-
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        record_span_fields(id, values, &ctx);
-    }
-
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if !self.matches_target(event.metadata().target()) {
+impl LogSink for SaveLogs {
+    fn on_record(&self, record: &LogRecord) {
+        if !self.matches_target(record.target) {
             return;
         }
-        let line = collect_event_logfmt(&*self.clock, event, &ctx);
+        let line = format_log15_line(
+            record.timestamp,
+            record.level.as_log15_str(),
+            &record.message,
+            &record.fields,
+        );
         self.buffer.lock().push_str(&line);
     }
 }
@@ -725,6 +975,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_lock::ScratchDir;
     use crate::time::MockClock;
 
     #[test]
@@ -737,7 +988,6 @@ mod tests {
         assert_eq!(parse_log_level_strict("error"), Some(Level::ERROR));
         assert_eq!(parse_log_level_strict("crit"), Some(Level::ERROR));
 
-        // N4: Match pinned Go `log15.LvlFromString` (`logger.go:61-75`) case-insensitive fallback.
         assert_eq!(parse_log_level_strict("WARN"), Some(Level::WARN));
         assert_eq!(parse_log_level_strict("DEBUG"), Some(Level::DEBUG));
         assert_eq!(parse_log_level_strict("Debug"), Some(Level::DEBUG));
@@ -747,14 +997,12 @@ mod tests {
         assert_eq!(parse_log_level_strict("EROR"), Some(Level::ERROR));
         assert_eq!(parse_log_level_strict("CRIT"), Some(Level::ERROR));
 
-        // Still reject "warning", "trace", empty, and unknown names.
         assert_eq!(parse_log_level_strict("warning"), None);
         assert_eq!(parse_log_level_strict("WARNING"), None);
         assert_eq!(parse_log_level_strict("trace"), None);
         assert_eq!(parse_log_level_strict(""), None);
         assert_eq!(parse_log_level_strict("verbose"), None);
 
-        // Fallback helper maps rejected strings to INFO (matching Go InitLogging).
         assert_eq!(parse_log_level("warning"), Level::INFO);
         assert_eq!(parse_log_level("WARN"), Level::WARN);
         assert_eq!(parse_log_level("DEBUG"), Level::DEBUG);
@@ -765,15 +1013,15 @@ mod tests {
 
     #[test]
     fn rotating_file_writer_rotates_and_prunes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon_log_rot").unwrap();
         let path = dir.path().join("zenon.log");
         let writer =
             RotatingFileWriter::with_limits(path.clone(), 32, 2, Duration::from_secs(86_400))
                 .unwrap();
 
         for i in 0..5 {
-            let mut g = writer.make_writer();
-            writeln!(g, "log-entry-number-{i:04}-padding").unwrap();
+            let msg = format!("log-entry-number-{i:04}-padding\n");
+            writer.write_all(msg.as_bytes(), false).unwrap();
             std::thread::sleep(Duration::from_millis(2));
         }
         writer.flush().unwrap();
@@ -783,45 +1031,37 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .collect();
-        // Active file + at most 2 backups
         assert!(entries.len() <= 3, "got {} files", entries.len());
     }
 
     #[test]
     fn format_log15_value_matches_go_log15_escape_string() {
-        // N3: Exact pinned Go log15 `format.go:242` `escapeString` parity:
-        // empty -> unquoted empty
         assert_eq!(format_log15_value(""), "");
-        // plain token -> unquoted
         assert_eq!(format_log15_value("hello"), "hello");
-        // backslash without quote triggers -> escaped WITHOUT outer quotes
         assert_eq!(format_log15_value(r"a\b"), r"a\\b");
-        // backslash with space/equals/quote -> escaped WITH outer quotes
         assert_eq!(format_log15_value("a\\ b"), "\"a\\\\ b\"");
-        // newline/cr/tab trigger both quotes and escapes
         assert_eq!(format_log15_value("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
-        // other control chars <= ' ' trigger quotes and remain raw (not \uXXXX)
         assert_eq!(format_log15_value("a\x01b"), "\"a\x01b\"");
-        // DEL (0x7f) is > ' ' and remains raw unquoted
         assert_eq!(format_log15_value("a\x7fb"), "a\x7fb");
     }
 
     #[test]
-    fn save_logs_tracing_layer_logfmt_and_quoting() {
+    fn channel_logger_sink_filters_targets_and_formats_log15() {
         // 2001-09-09T01:46:50+0000 == Unix 1_000_000_010
         let clock = Arc::new(MockClock::from_unix(1_000_000_010));
-        let saver = SaveLogs::with_target(clock.clone(), targets::EMBEDDED);
+        let saver = Arc::new(SaveLogs::with_target(clock.clone(), targets::EMBEDDED));
         let exp = saver.expecter();
-        let subscriber = tracing_subscriber::registry().with(saver.clone());
+        let logger = ChannelLogger::with_sink(Level::DEBUG, clock.clone(), saver.clone());
 
-        tracing::subscriber::with_default(subscriber, || {
+        with_logger(Arc::clone(&logger), || {
             // Different target should be ignored by target filter.
-            tracing::info!(target: targets::CHAIN, "ignored");
+            zinfo!(target: targets::CHAIN, "ignored");
 
-            // Matching target with unquoted msg, span fields, float formatting, and exact log15 quoting.
-            let span = tracing::info_span!("ctx", module = "embedded", contract = "spork");
-            let _enter = span.enter();
-            tracing::debug!(
+            // Matching target with unquoted msg, inherited scope fields across BOTH events,
+            // exact v1 field order (`spork, empty, slash, ratio`), `%.3f` float formatting,
+            // and exact log15 quoting.
+            let _scope = LogScope::enter(&[("module", "embedded"), ("contract", "spork")]);
+            zdebug!(
                 target: targets::EMBEDDED,
                 spork = "&{Name:spork-1 Desc:\"a=b\"}",
                 empty = "",
@@ -830,12 +1070,13 @@ mod tests {
                 "created"
             );
             clock.advance(Duration::from_secs(40));
-            tracing::info!(
+            zinfo!(
                 target: targets::EMBEDDED,
                 height = 5u64,
                 "generated embedded-block"
             );
         });
+        logger.flush();
 
         exp.equals(
             "t=2001-09-09T01:46:50+0000 lvl=dbug msg=created module=embedded contract=spork spork=\"&{Name:spork-1 Desc:\\\"a=b\\\"}\" empty= slash=a\\\\b ratio=1.500\n\
@@ -844,23 +1085,50 @@ mod tests {
     }
 
     #[test]
-    fn stacked_layers_do_not_panic_or_duplicate_span_fields() {
-        // N1 regression: two SaveLogs layers on one registry (including dynamic `span.record`)
-        // must neither panic in `extensions_mut().insert` nor duplicate recorded keys.
-        let clock = Arc::new(MockClock::from_unix(1_000_000_010));
-        let saver_a = SaveLogs::with_target(clock.clone(), targets::CHAIN);
-        let saver_b = SaveLogs::new(clock);
-        let subscriber = tracing_subscriber::registry()
-            .with(saver_a.clone())
-            .with(saver_b.clone());
-
-        tracing::subscriber::with_default(subscriber, || {
-            let span =
-                tracing::error_span!("block", module = "chain", height = tracing::field::Empty);
-            let _enter = span.enter();
-            span.record("height", 42u64);
-            tracing::error!(target: targets::CHAIN, "boom");
+    fn channel_logger_writes_main_and_error_files_with_level_filtering() {
+        let dir = ScratchDir::new("zenon_log_files").unwrap();
+        let logger = ChannelLogger::with_files(dir.path(), "dbug", None).unwrap();
+        with_logger(Arc::clone(&logger), || {
+            zdebug!(target: targets::CHAIN, height = 1u64, "synced");
+            zwarn!(target: targets::CHAIN, peer = "p1", "slow");
+            zerror!(target: targets::CHAIN, reason = "bad hash", "rejected");
         });
+        logger.flush();
+        drop(logger);
+
+        let main_log = fs::read_to_string(dir.path().join("log/zenon.log")).unwrap();
+        let err_log = fs::read_to_string(dir.path().join("log/error/zenon.error.log")).unwrap();
+        assert!(
+            main_log.contains("lvl=dbug msg=synced height=1"),
+            "{main_log}"
+        );
+        assert!(main_log.contains("lvl=warn msg=slow peer=p1"), "{main_log}");
+        assert!(
+            main_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
+            "{main_log}"
+        );
+        assert!(!err_log.contains("lvl=dbug"), "{err_log}");
+        assert!(!err_log.contains("lvl=warn"), "{err_log}");
+        assert!(
+            err_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
+            "{err_log}"
+        );
+    }
+
+    #[test]
+    fn multiple_save_logs_sinks_receive_identical_logfmt() {
+        let clock = Arc::new(MockClock::from_unix(1_000_000_010));
+        let saver_a = Arc::new(SaveLogs::with_target(clock.clone(), targets::CHAIN));
+        let saver_b = Arc::new(SaveLogs::new(clock.clone()));
+        let logger =
+            ChannelLogger::with_sinks(Level::DEBUG, clock, vec![saver_a.clone(), saver_b.clone()]);
+
+        with_logger(Arc::clone(&logger), || {
+            let scope = LogScope::enter(&[("module", "chain")]);
+            scope.record("height", 42u64);
+            zerror!(target: targets::CHAIN, "boom");
+        });
+        logger.flush();
 
         let expected = "t=2001-09-09T01:46:50+0000 lvl=eror msg=boom module=chain height=42\n";
         assert_eq!(saver_a.contents(), expected);
@@ -868,40 +1136,27 @@ mod tests {
     }
 
     #[test]
-    fn build_logging_subscriber_preserves_span_context_and_no_panic_on_error_span() {
-        // N1 + N2 regression:
-        // 1. `error_span!` on `build_logging_subscriber` (which stacks two `LogfmtWriterLayer`s)
-        //    must not panic in `extensions_mut().insert`.
-        // 2. `error!` inside `info_span!(module = "chain", contract = "spork")` MUST preserve
-        //    `module=chain contract=spork` in BOTH `zenon.log` and `zenon.error.log` even when
-        //    main log level is `warn` (higher severity than `info_span!`).
-        let dir = tempfile::tempdir().unwrap();
-        let (subscriber, handle) = build_logging_subscriber(dir.path(), "warn").unwrap();
-        tracing::subscriber::with_default(subscriber, || {
-            let info_s = tracing::info_span!(
-                "ctx",
-                module = "chain",
-                contract = "spork",
-                extra = tracing::field::Empty
-            );
+    fn channel_logger_warn_level_filters_info_and_routes_error_with_fields() {
+        let dir = ScratchDir::new("zenon_log_warn").unwrap();
+        let logger = ChannelLogger::with_files(dir.path(), "warn", None).unwrap();
+        with_logger(Arc::clone(&logger), || {
             {
-                let _e1 = info_s.enter();
-                info_s.record("extra", "recorded");
-                tracing::info!(target: targets::CHAIN, "suppressed-info");
-                tracing::warn!(target: targets::CHAIN, height = 7u64, "warn-event");
-                tracing::error!(target: targets::CHAIN, reason = "bad hash", "rejected");
+                let scope = LogScope::enter(&[("module", "chain"), ("contract", "spork")]);
+                scope.record("extra", "recorded");
+                zinfo!(target: targets::CHAIN, "suppressed-info");
+                zwarn!(target: targets::CHAIN, height = 7u64, "warn-event");
+                zerror!(target: targets::CHAIN, reason = "bad hash", "rejected");
             }
-
-            let err_s = tracing::error_span!("err_ctx", subsystem = "vm");
-            let _e2 = err_s.enter();
-            tracing::error!(target: targets::VM, "vm-failure");
+            with_log_fields(&[("subsystem", "vm")], || {
+                zerror!(target: targets::VM, "vm-failure");
+            });
         });
-        handle.flush().unwrap();
+        logger.flush();
+        drop(logger);
 
         let main_log = fs::read_to_string(dir.path().join("log/zenon.log")).unwrap();
         let err_log = fs::read_to_string(dir.path().join("log/error/zenon.error.log")).unwrap();
 
-        // Main log (warn+): suppressed info is absent; warn & error both carry full info_span context once.
         assert!(!main_log.contains("suppressed-info"), "{main_log}");
         assert!(
             main_log.contains(
@@ -910,7 +1165,9 @@ mod tests {
             "{main_log}"
         );
         assert!(
-            main_log.contains("lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""),
+            main_log.contains(
+                "lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""
+            ),
             "{main_log}"
         );
         assert!(
@@ -918,11 +1175,12 @@ mod tests {
             "{main_log}"
         );
 
-        // Error log (error+): warn is absent; error inside info_span preserves full span context!
         assert!(!err_log.contains("suppressed-info"), "{err_log}");
         assert!(!err_log.contains("warn-event"), "{err_log}");
         assert!(
-            err_log.contains("lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""),
+            err_log.contains(
+                "lvl=eror msg=rejected module=chain contract=spork extra=recorded reason=\"bad hash\""
+            ),
             "{err_log}"
         );
         assert!(
@@ -932,29 +1190,59 @@ mod tests {
     }
 
     #[test]
-    fn build_logging_subscriber_writes_logfmt_to_main_and_error_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let (subscriber, handle) = build_logging_subscriber(dir.path(), "dbug").unwrap();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: targets::CHAIN, height = 1u64, "synced");
-            tracing::error!(target: targets::CHAIN, reason = "bad hash", "rejected");
-        });
-        handle.flush().unwrap();
+    fn zlog_skips_field_evaluation_when_level_suppressed() {
+        let clock = Arc::new(MockClock::from_unix(1_000_000_010));
+        let saver = Arc::new(SaveLogs::new(clock.clone()));
+        let logger = ChannelLogger::with_sink(Level::WARN, clock, saver.clone());
+        let eval_count = AtomicU64::new(0);
 
-        let main_log = fs::read_to_string(dir.path().join("log/zenon.log")).unwrap();
-        let err_log = fs::read_to_string(dir.path().join("log/error/zenon.error.log")).unwrap();
-        assert!(
-            main_log.contains("lvl=dbug msg=synced height=1"),
-            "{main_log}"
-        );
-        assert!(
-            main_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
-            "{main_log}"
-        );
-        assert!(!err_log.contains("lvl=dbug"), "{err_log}");
-        assert!(
-            err_log.contains("lvl=eror msg=rejected reason=\"bad hash\""),
-            "{err_log}"
+        with_logger(Arc::clone(&logger), || {
+            zdebug!(
+                target: targets::CHAIN,
+                val = {
+                    eval_count.fetch_add(1, Ordering::Relaxed);
+                    1.25_f32
+                },
+                "suppressed"
+            );
+            zwarn!(
+                target: targets::CHAIN,
+                val = {
+                    eval_count.fetch_add(1, Ordering::Relaxed);
+                    1.25_f32
+                },
+                "emitted"
+            );
+        });
+        logger.flush();
+
+        assert_eq!(eval_count.load(Ordering::Relaxed), 1);
+        assert!(saver.contents().contains("lvl=warn msg=emitted val=1.250"));
+    }
+
+    #[test]
+    fn log_scope_non_lifo_drop_preserves_remaining_scope() {
+        let clock = Arc::new(MockClock::from_unix(1_000_000_010));
+        let saver = Arc::new(SaveLogs::new(clock.clone()));
+        let logger = ChannelLogger::with_sink(Level::INFO, clock, saver.clone());
+
+        with_logger(Arc::clone(&logger), || {
+            let s1 = LogScope::enter(&[("a", "1")]);
+            let s2 = LogScope::enter(&[("b", "2")]);
+            // Drop outer scope FIRST (non-LIFO): inner scope `s2` MUST stay intact.
+            drop(s1);
+            s2.record("c", 3u64);
+            zinfo!(target: targets::CHAIN, "after-non-lifo");
+            drop(s2);
+            zinfo!(target: targets::CHAIN, "clean");
+        });
+        logger.flush();
+
+        let out = saver.contents();
+        assert_eq!(
+            out,
+            "t=2001-09-09T01:46:50+0000 lvl=info msg=after-non-lifo b=2 c=3\n\
+             t=2001-09-09T01:46:50+0000 lvl=info msg=clean\n"
         );
     }
 }

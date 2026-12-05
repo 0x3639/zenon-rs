@@ -1,27 +1,92 @@
 //! Embedded-contract auto-receive generation (`pillar/worker_contract_generator.go`).
 
-use zenon_chain::store::Momentum as MomentumStore;
+use std::sync::Arc;
+
+use zenon_chain::momentum::MomentumStore;
 use zenon_common::logs::targets;
-use zenon_common::types::Address;
+use zenon_common::storage::KvRead;
+use zenon_common::types::{Address, Hash};
+use zenon_common::zinfo;
 use zenon_nom::AccountBlockTransaction;
+use zenon_vm::{ContractExecution, ExecError, VmError, VmExecError};
 
 use crate::errors::PillarError;
 use crate::worker::Worker;
 
+/// Typed outcome of one embedded-contract auto-receive: the confirmed send it answers, the
+/// generated `ContractReceive` block, and the protocol sentinel the contract method returned.
+///
+/// `vm_error` carries the [`VmError`] of a deterministic contract rejection
+/// ([`ExecError::Revert`]); a successful method, a non-sentinel revert message or a VM abort
+/// carry `None`. `receive_hash` is `None` when no receive block was produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionReceipt {
+    pub send_hash: Hash,
+    pub receive_hash: Option<Hash>,
+    pub vm_error: Option<VmError>,
+}
+
+impl ExecutionReceipt {
+    /// Builds the receipt of `execution`, the auto-receive generated for the send `send_hash`.
+    #[must_use]
+    pub fn from_contract_execution(send_hash: Hash, execution: &ContractExecution) -> Self {
+        Self {
+            send_hash,
+            receive_hash: Some(execution.transaction.block.hash),
+            vm_error: execution
+                .returned_error
+                .as_ref()
+                .and_then(returned_vm_error),
+        }
+    }
+}
+
+/// Observer of every embedded-contract auto-receive a producer slot generates.
+///
+/// Called once per generated `ContractReceive`, right after the single VM execution in
+/// `generate_next` and before the block is handed to the broadcaster, with the typed
+/// [`ExecutionReceipt`] and the contract method's returned error (`None` on success). It runs
+/// on the producer thread with no lock held, so it may take its own leaf locks but must not
+/// block on chain or producer work.
+pub type ReceiptListener = Arc<dyn Fn(&ExecutionReceipt, Option<&VmExecError>) + Send + Sync>;
+
+/// Returns the protocol sentinel of a contract method error, if it is a deterministic revert.
+fn returned_vm_error(err: &VmExecError) -> Option<VmError> {
+    match err {
+        VmExecError::Exec(ExecError::Revert(vm_err)) => Some(*vm_err),
+        _ => None,
+    }
+}
+
 impl Worker {
     /// Generates the contract-receive block for the head of `embedded`'s sequencer queue while
-    /// holding the chain insert lock (`worker.generateNext`).
+    /// holding the chain insert lock (`worker.generateNext`), together with its
+    /// [`ExecutionReceipt`], and reports both to the [`ReceiptListener`] (if any) after the
+    /// insert lock is released.
     ///
     /// Returns [`PillarError::NothingToGenerate`] when the queue is empty.
-    pub(crate) fn generate_next(
+    pub(crate) fn generate_next<S: KvRead>(
         &self,
-        momentum_store: &dyn MomentumStore,
+        momentum_store: &MomentumStore<S>,
         embedded: Address,
-    ) -> Result<AccountBlockTransaction, PillarError> {
+    ) -> Result<(AccountBlockTransaction, ExecutionReceipt), PillarError> {
+        let (execution, receipt) = self.execute_next(momentum_store, embedded)?;
+        if let Some(listener) = self.receipt_listener() {
+            listener(&receipt, execution.returned_error.as_ref());
+        }
+        Ok((execution.transaction, receipt))
+    }
+
+    /// The single VM execution behind [`Self::generate_next`], under the chain insert lock.
+    fn execute_next<S: KvRead>(
+        &self,
+        momentum_store: &MomentumStore<S>,
+        embedded: Address,
+    ) -> Result<(ContractExecution, ExecutionReceipt), PillarError> {
         let _insert = self.chain.acquire_insert("contract-generator");
 
         let store = self.chain.get_frontier_account_store(embedded);
-        let to_receive = store.sequencer_front(&*momentum_store.get_account_mailbox(embedded))?;
+        let to_receive = store.sequencer_front(&momentum_store.account_mailbox(embedded))?;
 
         let Some(to_receive) = to_receive else {
             return Err(PillarError::NothingToGenerate);
@@ -42,8 +107,9 @@ impl Worker {
             // check for internal errors
             .map_err(|err| PillarError::GenerateBlock(Box::new(err)))?;
 
+        let receipt = ExecutionReceipt::from_contract_execution(send_block.hash, &execution_result);
         let block = &execution_result.transaction.block;
-        tracing::info!(
+        zinfo!(
             target: targets::PILLAR,
             submodule = "worker",
             send_block_header = ?send_block.header(),
@@ -52,6 +118,6 @@ impl Worker {
             returned_error = ?execution_result.returned_error,
             "generated embedded-block"
         );
-        Ok(execution_result.transaction)
+        Ok((execution_result, receipt))
     }
 }

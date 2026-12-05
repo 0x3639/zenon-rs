@@ -190,6 +190,9 @@ pub struct GoRand {
     vec: [i64; RNG_LEN],
 }
 
+/// Alias for [`GoRand`] emphasizing Go `math/rand` v1 607-tap PRNG semantics.
+pub type GoRandV1 = GoRand;
+
 impl GoRand {
     /// Creates a new Go `math/rand` v1 generator seeded with `seed`.
     pub fn new(seed: i64) -> Self {

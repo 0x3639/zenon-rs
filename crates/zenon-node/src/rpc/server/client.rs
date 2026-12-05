@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::handler::{Handler, RequestOp, MAX_CONCURRENT_CALLS_PER_CONN};
@@ -29,7 +29,7 @@ use crate::rpc::server::subscription::{
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
 };
 use crate::rpc::server::types::{CodecReadError, ServerCodec};
-use crate::rpc::server::websocket::TungsteniteWebsocketCodec;
+use crate::rpc::server::websocket::WebsocketCodec;
 
 pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,9 +77,7 @@ impl BatchElem {
 /// Async factory invoked by a reconnectable `Client` to establish its initial
 /// `ServerCodec` and to reconnect after a write failure (`rpc/server/client.go:579-614`).
 pub type ReconnectFn = Arc<
-    dyn Fn() -> futures::future::BoxFuture<'static, Result<Arc<dyn ServerCodec>, RpcCallError>>
-        + Send
-        + Sync,
+    dyn Fn() -> crate::BoxFuture<'static, Result<Arc<dyn ServerCodec>, RpcCallError>> + Send + Sync,
 >;
 
 #[derive(Default)]
@@ -119,9 +117,13 @@ pub struct Client {
 impl Client {
     /// Connects to an RPC server given a URL (`http`, `https`, `ws`, `wss`, `stdio`).
     pub async fn dial(raw_url: &str) -> Result<Arc<Self>, RpcCallError> {
-        let parsed =
-            url::Url::parse(raw_url).map_err(|e| RpcCallError::Transport(e.to_string()))?;
-        match parsed.scheme() {
+        let scheme = raw_url
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .ok_or_else(|| {
+                RpcCallError::Transport(format!("invalid URL {raw_url:?}: missing scheme"))
+            })?;
+        match scheme.as_str() {
             "http" | "https" => Self::dial_http(raw_url),
             "ws" | "wss" => Self::dial_websocket(raw_url, "").await,
             "stdio" => Ok(crate::rpc::server::stdio::dial_stdio()),
@@ -131,17 +133,9 @@ impl Client {
         }
     }
 
-    /// Creates an HTTP JSON-RPC client with a default `reqwest::Client`.
+    /// Creates an HTTP JSON-RPC client (one connection per request).
     pub fn dial_http(endpoint: &str) -> Result<Arc<Self>, RpcCallError> {
-        Self::dial_http_with_client(endpoint, reqwest::Client::new())
-    }
-
-    /// Creates an HTTP JSON-RPC client using a custom `reqwest::Client`.
-    pub fn dial_http_with_client(
-        endpoint: &str,
-        http_client: reqwest::Client,
-    ) -> Result<Arc<Self>, RpcCallError> {
-        let transport = HttpTransport::new(endpoint.to_owned(), http_client)?;
+        let transport = HttpTransport::new(endpoint.to_owned())?;
         Ok(Arc::new(Self {
             id_counter: AtomicU32::new(0),
             services: Arc::new(ServiceRegistry::new()),
@@ -157,7 +151,7 @@ impl Client {
             let ep = ep.clone();
             let orig = orig.clone();
             Box::pin(async move {
-                let codec = TungsteniteWebsocketCodec::connect(&ep, &orig).await?;
+                let codec = WebsocketCodec::connect(&ep, &orig).await?;
                 Ok(codec as Arc<dyn ServerCodec>)
             })
         });

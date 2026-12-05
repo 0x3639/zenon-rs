@@ -17,9 +17,16 @@
 #   3. mutants   each deliberate fault put into a copy of the model (mutants.py) must make
 #                the proofs fail AND flip its witness from True to False
 #   4. node      cargo test --package zenon-node --test bend_laws: the Bend models and the
-#                real Rust chain, verifier, and VM must agree on the same blocks/actions
-#   5. faults    each deliberate fault armed in zenon-rs via --features bend-faults +
-#                ZENON_BEND_FAULT=<name> (node_faults.py) must make step 4 fail
+#                real Rust chain, verifier, and VM must agree on the same blocks/actions;
+#                then every layer-local Bend runner (LAYER_TESTS: arith_abi in zenon-common
+#                and zenon-abi, storage_overlay, plasma_dp, pool_recency, elections_index,
+#                ledger, escrow, rewards, bridge_swap, sync_reorg, selector_rpc in zenon-pillar
+#                and zenon-node) must pass
+#   5. faults    each of the 48 deliberate faults (all 11 suites) is written into a
+#                transient hardlinked mirror of the workspace (node_faults.py: unlink +
+#                fresh copy + mtime bump, never through a hardlink, working-tree SHA-256
+#                checked after every fault) and must make its Bend comparison test fail with
+#                the pinned evidence; crates/** contain no fault hooks
 #   6. exhaust   every sequence of up to DEPTH steps from each rule's alphabet on node and model
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -80,14 +87,16 @@ case "$BEND_MODE" in
 esac
 
 VERDICT="${VERDICT:-1}"
-# All four rules have complete witnesses in witness.bend (step 3).
-WITNESSED="ledger escrow plasma rewards"
+# All eleven rules have complete witnesses in witness.bend (step 3).
+WITNESSED="ledger escrow plasma rewards arith_abi storage_overlay pool_recency elections_index bridge_swap sync_reorg selector_rpc"
 # Expected top-level Rust integration tests in crates/zenon-node/tests/bend_laws.rs (steps 4 & 6).
 NODE_TESTS="ledger_model_matches_node replacement_spends_once rollback_keeps_total escrow_model_matches_htlc escrow_model_matches_ptlc escrow_model_matches_stake escrow_model_matches_stake_after_spork escrow_model_matches_fusion plasma_model_matches_node rewards_model_matches_node"
+# Layer-local Bend trace runners (step 4): <package>:<test binary>.
+LAYER_TESTS="zenon-common:bend_arith_abi zenon-abi:bend_arith_abi zenon-store:bend_storage_overlay zenon-pow:bend_plasma_dp zenon-chain:bend_pool_recency zenon-consensus:bend_elections_index zenon-vm:bend_ledger zenon-vm:bend_escrow zenon-vm:bend_rewards zenon-vm:bend_bridge_swap zenon-protocol:bend_sync_reorg zenon-pillar:bend_selector_rpc zenon-node:bend_selector_rpc"
 # Exhaustive tests: <rust_test_name>:<alphabet_len>:<extra_depth>:<tag_prefix>
 EXHAUSTIVE_TESTS="exhaustive_ledger:11:0:x exhaustive_ledger_after_send:11:0:y exhaustive_htlc:9:0:x exhaustive_ptlc:9:0:x exhaustive_stake:6:1:x exhaustive_fusion:6:1:x exhaustive_plasma:8:0:x exhaustive_rewards:8:0:x"
 
-RULES="${RULES:-ledger escrow plasma rewards}"
+RULES="${RULES:-ledger escrow plasma rewards arith_abi storage_overlay pool_recency elections_index bridge_swap sync_reorg selector_rpc}"
 # Deduplicate rules while preserving order.
 RULES="$(printf '%s\n' $RULES | awk '!seen[$0]++' | tr '\n' ' ')"
 SCRATCH="$HERE/.scratch"
@@ -364,6 +373,25 @@ else
     cp "$RUN/node-full.log" "$OUT/node.log"; cat "$OUT/node.log"; echo "FAIL: node"; fail=1
   fi
 fi
+if [ "${NODE:-1}" != 0 ]; then
+  layer_ok=0; layer_n=0
+  for spec in $LAYER_TESTS; do
+    pkg="${spec%%:*}"; bin="${spec#*:}"; layer_n=$((layer_n + 1))
+    merge=1
+    if await cargo test --locked --manifest-path "$ROOT/Cargo.toml" --package "$pkg" --test "$bin" > "$RUN/layer.log"; then
+      summary="$(grep -E '^test result:' "$RUN/layer.log" | tail -1)"
+      case "$summary" in
+        "test result: ok. 0 passed;"*) echo "FAIL: node ($pkg --test $bin ran no test)"; fail=1 ;;
+        "test result: ok."*) layer_ok=$((layer_ok + 1)); echo "layer   $pkg --test $bin: $summary" ;;
+        *) echo "FAIL: node ($pkg --test $bin: no test result)"; fail=1 ;;
+      esac
+    else
+      echo "FAIL: node ($pkg --test $bin)"; fail=1
+    fi
+    { echo "=== $pkg --test $bin"; cat "$RUN/layer.log"; } >> "$OUT/node.log"
+  done
+  [ "$layer_ok" = "$layer_n" ] || { echo "FAIL: node ($layer_ok of $layer_n layer-local Bend runners passed)"; fail=1; }
+fi
 
 echo
 echo "== 5. node faults"
@@ -371,14 +399,15 @@ if [ "${FAULTS:-1}" = 0 ]; then
   echo "skipped (FAULTS=0)" | tee "$OUT/node-faults.log"
 else
   rm -f "$OUT/node-faults.log"
+  python3 "$HERE/node_faults.py" --check || { echo "FAIL: node faults (the fault catalog does not match the working tree)"; fail=1; }
   await python3 "$HERE/node_faults.py" --run "$OUT" || { echo "FAIL: node faults"; fail=1; }
   if python3 "$HERE/node_faults.py" --list > "$RUN/faults.tsv" && [ -s "$RUN/faults.tsv" ]; then
     cut -f1 "$RUN/faults.tsv" | sort > "$RUN/faults.want"
     touch "$OUT/node-faults.log"
-    sed -n 's/^caught   \([a-z0-9-]*\): the node .*/\1/p' "$OUT/node-faults.log" | sort > "$RUN/faults.have"
-    lines="$(grep -c '' "$OUT/node-faults.log" || true)"
-    if ! cmp -s "$RUN/faults.have" "$RUN/faults.want" || [ "$lines" != "$(grep -c '' "$RUN/faults.want")" ]; then
-      echo "FAIL: node faults (caught: $(tr '\n' ' ' < "$RUN/faults.have"); the faults are: $(tr '\n' ' ' < "$RUN/faults.want"); lines in the log: $lines)"; fail=1
+    sed -n 's/^caught   \([a-z0-9-]*\) \[[a-z_]*\]: .*/\1/p' "$OUT/node-faults.log" | sort > "$RUN/faults.have"
+    verdicts="$(grep -c -E '^(caught|MISSED|STALE|ERROR) ' "$OUT/node-faults.log" || true)"
+    if ! cmp -s "$RUN/faults.have" "$RUN/faults.want" || [ "$verdicts" != "$(grep -c '' "$RUN/faults.want")" ]; then
+      echo "FAIL: node faults (caught: $(tr '\n' ' ' < "$RUN/faults.have"); the faults are: $(tr '\n' ' ' < "$RUN/faults.want"); verdict lines in the log: $verdicts)"; fail=1
     fi
   else
     echo "FAIL: node faults (the faults could not be listed)"; fail=1

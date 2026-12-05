@@ -3,6 +3,9 @@
 //! 1:1 behavioral port of Go `wallet/` (`crypto.go`, `derivation.go`, `errors.go`, `keyfile.go`,
 //! `keypair.go`, `keystore.go`, `manager.go`, `password.go`).
 
+#![forbid(unsafe_code)]
+
+pub mod bip39;
 pub mod crypto;
 pub mod derivation;
 pub mod errors;
@@ -14,13 +17,14 @@ pub mod password;
 #[cfg(test)]
 mod tests;
 
+pub use bip39::{Entropy, Mnemonic, Seed};
 pub use crypto::{
     get_entropy_csprng, verify_signature, ED25519_PRIVATE_KEY_SIZE, ED25519_PUBLIC_KEY_SIZE,
     ED25519_SEED_SIZE, ED25519_SIGNATURE_SIZE, GCM_ADDITION_DATA, GCM_NONCE_SIZE,
 };
 pub use derivation::{
-    derive_for_path, derive_with_index, format_account_path, is_valid_path, FIRST_HARDENED_INDEX,
-    ZENON_ACCOUNT_PATH_FORMAT,
+    derive_for_path, derive_with_index, format_account_path, is_valid_path, parse_account_path,
+    FIRST_HARDENED_INDEX, ZENON_ACCOUNT_PATH_FORMAT,
 };
 pub use errors::{WalletError, ERR_KEY_FILE_NOT_DURABLE_MSG};
 pub use keyfile::{

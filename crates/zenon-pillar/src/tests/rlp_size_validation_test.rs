@@ -1,7 +1,7 @@
 //! Port of Go `pillar/rlp_size_validation_test.go`.
 
-use num_bigint::BigInt;
 use zenon_abi::definition::PlasmaVariables;
+use zenon_common::math::WireInt;
 use zenon_common::types::{AccountHeader, Address, Hash, HashHeight};
 use zenon_nom::{
     encode_detailed_momentum, encode_momentum, AccountBlock, DetailedMomentum, Momentum,
@@ -224,7 +224,7 @@ fn test_content_byte_budget_unencodable_block_rejected() {
         height: 1,
         address: addr,
         data: vec![0u8; 100],
-        amount: BigInt::from(-1i64),
+        amount: WireInt::from(-1i64),
         fused_plasma: 21000,
         base_plasma: 21000,
         total_plasma: 21000,

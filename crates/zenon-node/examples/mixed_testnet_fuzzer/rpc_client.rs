@@ -4,24 +4,34 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
-use num_bigint::BigInt;
+use crate::shim::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::sleep;
+use zenon_common::math::{WireInt, I512};
 use zenon_common::types::{
     Address, Hash, HashHeight, ZenonTokenStandard, QSR_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
 };
+use zenon_node::rpc::transport::client as http_client;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND};
 use zenon_pow::pow::{get_account_block_hash, get_pow_nonce};
 use zenon_wallet::KeyPair;
 
 pub const ONE_COIN: u64 = 100_000_000;
 
-pub fn coins(n: u64) -> BigInt {
-    BigInt::from(n) * BigInt::from(ONE_COIN)
+pub fn coins(n: u64) -> I512 {
+    I512::from(n)
+        .checked_mul(I512::from(ONE_COIN))
+        .expect("coin amount fits i512")
 }
+
+/// Checked `a + b` for harness amounts.
+pub fn add_amounts(a: I512, b: I512) -> I512 {
+    a.checked_add(b).expect("amount sum fits i512")
+}
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn znn() -> ZenonTokenStandard {
     ZNN_TOKEN_STANDARD
@@ -36,7 +46,6 @@ pub struct RpcClient {
     pub name: String,
     pub http_url: String,
     pub ws_url: String,
-    http: reqwest::Client,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -121,16 +130,10 @@ pub struct RpcPowResponse {
 
 impl RpcClient {
     pub fn new(name: impl Into<String>, http_port: u16, ws_port: u16) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(16)
-            .build()
-            .expect("build reqwest client");
         Self {
             name: name.into(),
             http_url: format!("http://127.0.0.1:{http_port}"),
             ws_url: format!("ws://127.0.0.1:{ws_port}"),
-            http,
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -147,24 +150,17 @@ impl RpcClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(&self.http_url)
-            .json(&body)
-            .send()
+        let body = serde_json::to_vec(&body)?;
+        let (status, text) = self
+            .post_json(&body)
             .await
             .with_context(|| format!("{} HTTP POST {method}", self.name))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .with_context(|| format!("{} read body {method}", self.name))?;
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
                 if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
                     let rpc_err: RpcErrorObj =
                         serde_json::from_value(err.clone()).unwrap_or_else(|_| RpcErrorObj {
-                            code: status.as_u16() as i64,
+                            code: i64::from(status),
                             message: err.to_string(),
                         });
                     return Ok(Err(rpc_err));
@@ -203,17 +199,24 @@ impl RpcClient {
     }
 
     pub async fn post_raw_body(&self, raw_body: &str) -> Result<(u16, String)> {
-        let resp = self
-            .http
-            .post(&self.http_url)
-            .header("Content-Type", "application/json")
-            .body(raw_body.to_owned())
-            .send()
+        self.post_json(raw_body.as_bytes())
             .await
-            .with_context(|| format!("{} raw POST", self.name))?;
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        Ok((status, text))
+            .with_context(|| format!("{} raw POST", self.name))
+    }
+
+    /// `POST`s a JSON body to the node's HTTP endpoint, returning `(status, body text)`.
+    async fn post_json(&self, body: &[u8]) -> Result<(u16, String)> {
+        let resp = http_client::post(
+            &self.http_url,
+            &[("Content-Type".to_owned(), "application/json".to_owned())],
+            body,
+            Some(HTTP_TIMEOUT),
+        )
+        .await?;
+        Ok((
+            resp.status.as_u16(),
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        ))
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
@@ -260,15 +263,16 @@ impl RpcClient {
     }
 
     #[allow(dead_code)]
-    pub async fn balance(&self, addr: Address, zts: ZenonTokenStandard) -> Result<BigInt> {
+    pub async fn balance(&self, addr: Address, zts: ZenonTokenStandard) -> Result<I512> {
         let info = self.account_info(addr).await?;
         let key = zts.to_string();
         let bal_str = info
             .pointer(&format!("/balanceInfoMap/{key}/balance"))
             .and_then(Value::as_str)
             .unwrap_or("0");
-        BigInt::parse_bytes(bal_str.as_bytes(), 10)
-            .ok_or_else(|| anyhow!("invalid balance string {bal_str:?}"))
+        bal_str
+            .parse::<I512>()
+            .map_err(|_| anyhow!("invalid balance string {bal_str:?}"))
     }
 
     pub async fn frontier_account_block(&self, addr: Address) -> Result<Option<Value>> {
@@ -333,8 +337,7 @@ impl RpcClient {
         to_addr: Address,
         data: &[u8],
     ) -> Result<RpcPowResponse> {
-        use base64::Engine as _;
-        let data_b64 = base64::engine::general_purpose::STANDARD.encode(data);
+        let data_b64 = zenon_common::encoding::base64::encode_base64_std(data);
         let mut param = json!({
             "address": addr.to_string(),
             "blockType": block_type,
@@ -500,7 +503,7 @@ impl TestAccount {
         block_type: u64,
         to_address: Address,
         zts: ZenonTokenStandard,
-        amount: BigInt,
+        amount: I512,
         data: Vec<u8>,
         from_block_hash: Hash,
         mutator: Option<BlockMutator<'_>>,
@@ -517,7 +520,7 @@ impl TestAccount {
             block_type,
             address: self.address,
             to_address,
-            amount,
+            amount: WireInt::from_i512(amount),
             token_standard: zts,
             from_block_hash,
             height,
@@ -595,7 +598,7 @@ impl TestAccount {
         rpc: &RpcClient,
         to: Address,
         zts: ZenonTokenStandard,
-        amount: BigInt,
+        amount: I512,
         data: Vec<u8>,
     ) -> Result<AccountBlock> {
         let blk = self
@@ -621,7 +624,7 @@ impl TestAccount {
         rpc: &RpcClient,
         to: Address,
         zts: ZenonTokenStandard,
-        amount: BigInt,
+        amount: I512,
         data: Vec<u8>,
         timeout: Duration,
     ) -> Result<(AccountBlock, u64)> {
@@ -637,7 +640,7 @@ impl TestAccount {
         peer: &RpcClient,
         to: Address,
         zts: ZenonTokenStandard,
-        amount: BigInt,
+        amount: I512,
         data: Vec<u8>,
         timeout: Duration,
     ) -> Result<(AccountBlock, u64)> {
@@ -684,7 +687,7 @@ impl TestAccount {
                 BLOCK_TYPE_USER_RECEIVE,
                 Address::ZERO,
                 ZenonTokenStandard::ZERO,
-                BigInt::ZERO,
+                I512::ZERO,
                 Vec::new(),
                 from_hash,
                 mutator,

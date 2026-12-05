@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use zenon_abi::constants::{VmError, MAX_GUARDIANS};
 use zenon_abi::definition::{
     self, BridgeInfoVariable, LiquidityInfo, SecurityInfoVariable, ABI_BRIDGE, ABI_LIQUIDITY,
     NOMINATE_GUARDIANS_METHOD_NAME, PROPOSE_ADMINISTRATOR_METHOD_NAME,
 };
 use zenon_abi::GoString;
-use zenon_chain::store::Account;
+use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     Address, ADDRESS_SIZE, BRIDGE_CONTRACT, LIQUIDITY_CONTRACT, USER_ADDR_BYTE,
@@ -29,7 +28,7 @@ use crate::embedded::implementation::group_a::liquidity::{
 };
 use crate::embedded::implementation::group_a::test_support::{make_test_env, TestMomentumStore};
 use crate::embedded::EmbeddedMethod;
-use crate::vm_context::AccountVmContextImpl;
+use crate::vm_context::EmbeddedVmCtx;
 
 fn make_guardian_address(i: usize) -> Address {
     let mut b = [0u8; ADDRESS_SIZE];
@@ -42,13 +41,13 @@ fn make_guardian_address(i: usize) -> Address {
 fn new_contract_ctx(
     contract: Address,
     dp_spork: bool,
-) -> (AccountVmContextImpl, Arc<TestMomentumStore>) {
+) -> (EmbeddedVmCtx<'static>, Arc<TestMomentumStore>) {
     let params = Arc::new(ProtocolParams::alphanet());
     let (ctx, m_store, _) = make_test_env(contract, 10, 1_000_000_000, 0, dp_spork, params);
     (ctx, m_store)
 }
 
-fn setup_active_bridge(ctx: &AccountVmContextImpl, admin: Address, guardians: &[Address]) {
+fn setup_active_bridge(ctx: &mut EmbeddedVmCtx<'_>, admin: Address, guardians: &[Address]) {
     BridgeInfoVariable {
         administrator: admin,
         compressed_tss_ecdsa_pub_key: GoString::new(),
@@ -60,7 +59,7 @@ fn setup_active_bridge(ctx: &AccountVmContextImpl, admin: Address, guardians: &[
         tss_nonce: 0,
         metadata: GoString::new(),
     }
-    .save(&*ctx.storage())
+    .save(&mut ctx.storage_mut())
     .unwrap();
 
     SecurityInfoVariable {
@@ -69,21 +68,21 @@ fn setup_active_bridge(ctx: &AccountVmContextImpl, admin: Address, guardians: &[
         administrator_delay: 10,
         soft_delay: 10,
     }
-    .save(&*ctx.storage())
+    .save(&mut ctx.storage_mut())
     .unwrap();
 }
 
-fn setup_active_liquidity(ctx: &AccountVmContextImpl, admin: Address, guardians: &[Address]) {
+fn setup_active_liquidity(ctx: &mut EmbeddedVmCtx<'_>, admin: Address, guardians: &[Address]) {
     let liq_info = LiquidityInfo {
         administrator: admin,
         is_halted: false,
-        znn_reward: BigInt::ZERO,
-        qsr_reward: BigInt::ZERO,
+        znn_reward: I512::ZERO,
+        qsr_reward: I512::ZERO,
         token_tuples: Vec::new(),
     };
     definition::encode_liquidity_info(&liq_info)
         .unwrap()
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
 
     SecurityInfoVariable {
@@ -92,15 +91,15 @@ fn setup_active_liquidity(ctx: &AccountVmContextImpl, admin: Address, guardians:
         administrator_delay: 10,
         soft_delay: 10,
     }
-    .save(&*ctx.storage())
+    .save(&mut ctx.storage_mut())
     .unwrap();
 }
 
-fn setup_emergency_bridge(ctx: &AccountVmContextImpl, guardians: &[Address]) {
+fn setup_emergency_bridge(ctx: &mut EmbeddedVmCtx<'_>, guardians: &[Address]) {
     setup_active_bridge(ctx, Address::ZERO, guardians);
 }
 
-fn setup_emergency_liquidity(ctx: &AccountVmContextImpl, guardians: &[Address]) {
+fn setup_emergency_liquidity(ctx: &mut EmbeddedVmCtx<'_>, guardians: &[Address]) {
     setup_active_liquidity(ctx, Address::ZERO, guardians);
 }
 
@@ -150,60 +149,60 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
     // --- Bridge Pre-Spork ---
     {
         let (mut ctx, m_store) = new_contract_ctx(BRIDGE_CONTRACT, false);
-        setup_active_bridge(&ctx, admin, &initial_guardians);
+        setup_active_bridge(&mut ctx, admin, &initial_guardians);
         let method = NominateGuardiansMethod {
             method_name: NOMINATE_GUARDIANS_METHOD_NAME,
         };
 
-        let mut send_dup = AccountBlock {
+        let send_dup = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_dup.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
-        method.receive_block(&mut ctx, &mut send_dup).unwrap();
+        method.receive_block(&mut ctx, &send_dup).unwrap();
         m_store.set_height(21);
-        method.receive_block(&mut ctx, &mut send_dup).unwrap();
-        let sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+        method.receive_block(&mut ctx, &send_dup).unwrap();
+        let sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
         assert_eq!(sec.guardians.len(), guardians_dup.len());
 
-        let mut send_over = AccountBlock {
+        let send_over = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_oversized.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
-        method.receive_block(&mut ctx, &mut send_over).unwrap();
+        method.receive_block(&mut ctx, &send_over).unwrap();
         m_store.set_height(32);
-        method.receive_block(&mut ctx, &mut send_over).unwrap();
-        let sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+        method.receive_block(&mut ctx, &send_over).unwrap();
+        let sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
         assert_eq!(sec.guardians.len(), guardians_oversized.len());
     }
 
     // --- Bridge Post-Spork ---
     {
         let (mut ctx, _) = new_contract_ctx(BRIDGE_CONTRACT, true);
-        setup_active_bridge(&ctx, admin, &initial_guardians);
+        setup_active_bridge(&mut ctx, admin, &initial_guardians);
         let method = NominateGuardiansMethod {
             method_name: NOMINATE_GUARDIANS_METHOD_NAME,
         };
 
-        let mut send_dup = AccountBlock {
+        let send_dup = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_dup.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         assert!(method
@@ -211,31 +210,31 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert!(method
-            .receive_block(&mut ctx, &mut send_dup)
+            .receive_block(&mut ctx, &send_dup)
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert_eq!(
-            definition::get_security_info_variable(&*ctx.storage())
+            definition::get_security_info_variable(&ctx.storage())
                 .unwrap()
                 .guardians
                 .len(),
             initial_guardians.len()
         );
         assert!(definition::get_time_challenge_info_variable(
-            &*ctx.storage(),
+            &ctx.storage(),
             NOMINATE_GUARDIANS_METHOD_NAME
         )
         .unwrap()
         .is_none());
 
-        let mut send_over = AccountBlock {
+        let send_over = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_oversized.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         assert!(method
@@ -243,18 +242,18 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert!(method
-            .receive_block(&mut ctx, &mut send_over)
+            .receive_block(&mut ctx, &send_over)
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert_eq!(
-            definition::get_security_info_variable(&*ctx.storage())
+            definition::get_security_info_variable(&ctx.storage())
                 .unwrap()
                 .guardians
                 .len(),
             initial_guardians.len()
         );
         assert!(definition::get_time_challenge_info_variable(
-            &*ctx.storage(),
+            &ctx.storage(),
             NOMINATE_GUARDIANS_METHOD_NAME
         )
         .unwrap()
@@ -264,60 +263,60 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
     // --- Liquidity Pre-Spork ---
     {
         let (mut ctx, m_store) = new_contract_ctx(LIQUIDITY_CONTRACT, false);
-        setup_active_liquidity(&ctx, admin, &initial_guardians);
+        setup_active_liquidity(&mut ctx, admin, &initial_guardians);
         let method = NominateGuardiansLiquidity {
             method_name: NOMINATE_GUARDIANS_METHOD_NAME,
         };
 
-        let mut send_dup = AccountBlock {
+        let send_dup = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_dup.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
-        method.receive_block(&mut ctx, &mut send_dup).unwrap();
+        method.receive_block(&mut ctx, &send_dup).unwrap();
         m_store.set_height(21);
-        method.receive_block(&mut ctx, &mut send_dup).unwrap();
-        let sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+        method.receive_block(&mut ctx, &send_dup).unwrap();
+        let sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
         assert_eq!(sec.guardians.len(), guardians_dup.len());
 
-        let mut send_over = AccountBlock {
+        let send_over = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_oversized.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
-        method.receive_block(&mut ctx, &mut send_over).unwrap();
+        method.receive_block(&mut ctx, &send_over).unwrap();
         m_store.set_height(32);
-        method.receive_block(&mut ctx, &mut send_over).unwrap();
-        let sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+        method.receive_block(&mut ctx, &send_over).unwrap();
+        let sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
         assert_eq!(sec.guardians.len(), guardians_oversized.len());
     }
 
     // --- Liquidity Post-Spork ---
     {
         let (mut ctx, _) = new_contract_ctx(LIQUIDITY_CONTRACT, true);
-        setup_active_liquidity(&ctx, admin, &initial_guardians);
+        setup_active_liquidity(&mut ctx, admin, &initial_guardians);
         let method = NominateGuardiansLiquidity {
             method_name: NOMINATE_GUARDIANS_METHOD_NAME,
         };
 
-        let mut send_dup = AccountBlock {
+        let send_dup = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_dup.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         assert!(method
@@ -325,31 +324,31 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert!(method
-            .receive_block(&mut ctx, &mut send_dup)
+            .receive_block(&mut ctx, &send_dup)
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert_eq!(
-            definition::get_security_info_variable(&*ctx.storage())
+            definition::get_security_info_variable(&ctx.storage())
                 .unwrap()
                 .guardians
                 .len(),
             initial_guardians.len()
         );
         assert!(definition::get_time_challenge_info_variable(
-            &*ctx.storage(),
+            &ctx.storage(),
             NOMINATE_GUARDIANS_METHOD_NAME
         )
         .unwrap()
         .is_none());
 
-        let mut send_over = AccountBlock {
+        let send_over = AccountBlock {
             address: admin,
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY.pack_method_panic(
                 NOMINATE_GUARDIANS_METHOD_NAME,
                 &[guardians_oversized.as_slice().into()],
             ),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         assert!(method
@@ -357,18 +356,18 @@ fn test_guardian_nominate_guardians_receive_block_spork_gating() {
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert!(method
-            .receive_block(&mut ctx, &mut send_over)
+            .receive_block(&mut ctx, &send_over)
             .unwrap_err()
             .is_vm_error(VmError::InvalidGuardians));
         assert_eq!(
-            definition::get_security_info_variable(&*ctx.storage())
+            definition::get_security_info_variable(&ctx.storage())
                 .unwrap()
                 .guardians
                 .len(),
             initial_guardians.len()
         );
         assert!(definition::get_time_challenge_info_variable(
-            &*ctx.storage(),
+            &ctx.storage(),
             NOMINATE_GUARDIANS_METHOD_NAME
         )
         .unwrap()
@@ -389,7 +388,7 @@ fn test_guardian_propose_administrator_thresholds_post_spork() {
         // Bridge
         {
             let (mut ctx, _) = new_contract_ctx(BRIDGE_CONTRACT, true);
-            setup_emergency_bridge(&ctx, &guardians);
+            setup_emergency_bridge(&mut ctx, &guardians);
             let method = ProposeAdministratorMethod {
                 method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
             };
@@ -397,33 +396,33 @@ fn test_guardian_propose_administrator_thresholds_post_spork() {
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]);
 
             for &g in &guardians[..threshold] {
-                let mut blk = AccountBlock {
+                let blk = AccountBlock {
                     address: g,
                     to_address: BRIDGE_CONTRACT,
                     data: data.clone(),
-                    amount: BigInt::ZERO,
+                    amount: WireInt::ZERO,
                     ..Default::default()
                 };
-                method.receive_block(&mut ctx, &mut blk).unwrap();
+                method.receive_block(&mut ctx, &blk).unwrap();
             }
             assert!(
-                definition::get_bridge_info_variable(&*ctx.storage())
+                definition::get_bridge_info_variable(&ctx.storage())
                     .unwrap()
                     .administrator
                     .is_zero(),
                 "bridge size {size}: elected prematurely at threshold {threshold}"
             );
 
-            let mut elect = AccountBlock {
+            let elect = AccountBlock {
                 address: guardians[threshold],
                 to_address: BRIDGE_CONTRACT,
                 data,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
-            method.receive_block(&mut ctx, &mut elect).unwrap();
+            method.receive_block(&mut ctx, &elect).unwrap();
             assert_eq!(
-                definition::get_bridge_info_variable(&*ctx.storage())
+                definition::get_bridge_info_variable(&ctx.storage())
                     .unwrap()
                     .administrator,
                 new_admin,
@@ -434,7 +433,7 @@ fn test_guardian_propose_administrator_thresholds_post_spork() {
         // Liquidity
         {
             let (mut ctx, _) = new_contract_ctx(LIQUIDITY_CONTRACT, true);
-            setup_emergency_liquidity(&ctx, &guardians);
+            setup_emergency_liquidity(&mut ctx, &guardians);
             let method = ProposeAdministratorLiquidity {
                 method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
             };
@@ -442,33 +441,33 @@ fn test_guardian_propose_administrator_thresholds_post_spork() {
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]);
 
             for &g in &guardians[..threshold] {
-                let mut blk = AccountBlock {
+                let blk = AccountBlock {
                     address: g,
                     to_address: LIQUIDITY_CONTRACT,
                     data: data.clone(),
-                    amount: BigInt::ZERO,
+                    amount: WireInt::ZERO,
                     ..Default::default()
                 };
-                method.receive_block(&mut ctx, &mut blk).unwrap();
+                method.receive_block(&mut ctx, &blk).unwrap();
             }
             assert!(
-                definition::get_liquidity_info(&*ctx.storage())
+                definition::get_liquidity_info(&ctx.storage())
                     .unwrap()
                     .administrator
                     .is_zero(),
                 "liquidity size {size}: elected prematurely at threshold {threshold}"
             );
 
-            let mut elect = AccountBlock {
+            let elect = AccountBlock {
                 address: guardians[threshold],
                 to_address: LIQUIDITY_CONTRACT,
                 data,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
-            method.receive_block(&mut ctx, &mut elect).unwrap();
+            method.receive_block(&mut ctx, &elect).unwrap();
             assert_eq!(
-                definition::get_liquidity_info(&*ctx.storage())
+                definition::get_liquidity_info(&ctx.storage())
                     .unwrap()
                     .administrator,
                 new_admin,
@@ -489,29 +488,29 @@ fn test_guardian_propose_administrator_pre_spork_truncation() {
         let method = ProposeAdministratorMethod {
             method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
         };
-        let mut send1 = AccountBlock {
+        let send1 = AccountBlock {
             address: guardians[0],
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
 
         let (mut ctx_pre, _) = new_contract_ctx(BRIDGE_CONTRACT, false);
-        setup_emergency_bridge(&ctx_pre, &guardians);
-        method.receive_block(&mut ctx_pre, &mut send1).unwrap();
+        setup_emergency_bridge(&mut ctx_pre, &guardians);
+        method.receive_block(&mut ctx_pre, &send1).unwrap();
         assert_eq!(
-            definition::get_bridge_info_variable(&*ctx_pre.storage())
+            definition::get_bridge_info_variable(&ctx_pre.storage())
                 .unwrap()
                 .administrator,
             new_admin
         );
 
         let (mut ctx_post, _) = new_contract_ctx(BRIDGE_CONTRACT, true);
-        setup_emergency_bridge(&ctx_post, &guardians);
-        method.receive_block(&mut ctx_post, &mut send1).unwrap();
-        assert!(definition::get_bridge_info_variable(&*ctx_post.storage())
+        setup_emergency_bridge(&mut ctx_post, &guardians);
+        method.receive_block(&mut ctx_post, &send1).unwrap();
+        assert!(definition::get_bridge_info_variable(&ctx_post.storage())
             .unwrap()
             .administrator
             .is_zero());
@@ -522,29 +521,29 @@ fn test_guardian_propose_administrator_pre_spork_truncation() {
         let method = ProposeAdministratorLiquidity {
             method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
         };
-        let mut send1 = AccountBlock {
+        let send1 = AccountBlock {
             address: guardians[0],
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
 
         let (mut ctx_pre, _) = new_contract_ctx(LIQUIDITY_CONTRACT, false);
-        setup_emergency_liquidity(&ctx_pre, &guardians);
-        method.receive_block(&mut ctx_pre, &mut send1).unwrap();
+        setup_emergency_liquidity(&mut ctx_pre, &guardians);
+        method.receive_block(&mut ctx_pre, &send1).unwrap();
         assert_eq!(
-            definition::get_liquidity_info(&*ctx_pre.storage())
+            definition::get_liquidity_info(&ctx_pre.storage())
                 .unwrap()
                 .administrator,
             new_admin
         );
 
         let (mut ctx_post, _) = new_contract_ctx(LIQUIDITY_CONTRACT, true);
-        setup_emergency_liquidity(&ctx_post, &guardians);
-        method.receive_block(&mut ctx_post, &mut send1).unwrap();
-        assert!(definition::get_liquidity_info(&*ctx_post.storage())
+        setup_emergency_liquidity(&mut ctx_post, &guardians);
+        method.receive_block(&mut ctx_post, &send1).unwrap();
+        assert!(definition::get_liquidity_info(&ctx_post.storage())
             .unwrap()
             .administrator
             .is_zero());
@@ -560,22 +559,22 @@ fn test_guardian_propose_administrator_repeat_vote_counts_once() {
     // Bridge
     {
         let (mut ctx, _) = new_contract_ctx(BRIDGE_CONTRACT, true);
-        setup_emergency_bridge(&ctx, &guardians);
+        setup_emergency_bridge(&mut ctx, &guardians);
         let method = ProposeAdministratorMethod {
             method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
         };
-        let mut send = AccountBlock {
+        let send = AccountBlock {
             address: guardians[0],
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[candidate.into()]),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         for _ in 0..10 {
-            method.receive_block(&mut ctx, &mut send).unwrap();
+            method.receive_block(&mut ctx, &send).unwrap();
         }
-        assert!(definition::get_bridge_info_variable(&*ctx.storage())
+        assert!(definition::get_bridge_info_variable(&ctx.storage())
             .unwrap()
             .administrator
             .is_zero());
@@ -584,22 +583,22 @@ fn test_guardian_propose_administrator_repeat_vote_counts_once() {
     // Liquidity
     {
         let (mut ctx, _) = new_contract_ctx(LIQUIDITY_CONTRACT, true);
-        setup_emergency_liquidity(&ctx, &guardians);
+        setup_emergency_liquidity(&mut ctx, &guardians);
         let method = ProposeAdministratorLiquidity {
             method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
         };
-        let mut send = AccountBlock {
+        let send = AccountBlock {
             address: guardians[0],
             to_address: LIQUIDITY_CONTRACT,
             data: ABI_LIQUIDITY
                 .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[candidate.into()]),
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             ..Default::default()
         };
         for _ in 0..10 {
-            method.receive_block(&mut ctx, &mut send).unwrap();
+            method.receive_block(&mut ctx, &send).unwrap();
         }
-        assert!(definition::get_liquidity_info(&*ctx.storage())
+        assert!(definition::get_liquidity_info(&ctx.storage())
             .unwrap()
             .administrator
             .is_zero());
@@ -620,64 +619,64 @@ fn test_guardian_propose_administrator_final_vote_decisive() {
         // Bridge
         {
             let (mut ctx, _) = new_contract_ctx(BRIDGE_CONTRACT, true);
-            setup_emergency_bridge(&ctx, &guardians);
-            let mut sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+            setup_emergency_bridge(&mut ctx, &guardians);
+            let mut sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
             sec.guardians_votes[..threshold].fill(new_admin);
             sec.guardians_votes[threshold..last].fill(other_candidate);
-            sec.save(&*ctx.storage()).unwrap();
+            sec.save(&mut ctx.storage_mut()).unwrap();
 
             let method = ProposeAdministratorMethod {
                 method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
             };
-            let mut send_final = AccountBlock {
+            let send_final = AccountBlock {
                 address: guardians[last],
                 to_address: BRIDGE_CONTRACT,
                 data: ABI_BRIDGE
                     .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]),
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
-            method.receive_block(&mut ctx, &mut send_final).unwrap();
+            method.receive_block(&mut ctx, &send_final).unwrap();
 
             assert_eq!(
-                definition::get_bridge_info_variable(&*ctx.storage())
+                definition::get_bridge_info_variable(&ctx.storage())
                     .unwrap()
                     .administrator,
                 new_admin
             );
-            let sec_after = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+            let sec_after = definition::get_security_info_variable(&ctx.storage()).unwrap();
             assert!(sec_after.guardians_votes.iter().all(|v| v.is_zero()));
         }
 
         // Liquidity
         {
             let (mut ctx, _) = new_contract_ctx(LIQUIDITY_CONTRACT, true);
-            setup_emergency_liquidity(&ctx, &guardians);
-            let mut sec = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+            setup_emergency_liquidity(&mut ctx, &guardians);
+            let mut sec = definition::get_security_info_variable(&ctx.storage()).unwrap();
             sec.guardians_votes[..threshold].fill(new_admin);
             sec.guardians_votes[threshold..last].fill(other_candidate);
-            sec.save(&*ctx.storage()).unwrap();
+            sec.save(&mut ctx.storage_mut()).unwrap();
 
             let method = ProposeAdministratorLiquidity {
                 method_name: PROPOSE_ADMINISTRATOR_METHOD_NAME,
             };
-            let mut send_final = AccountBlock {
+            let send_final = AccountBlock {
                 address: guardians[last],
                 to_address: LIQUIDITY_CONTRACT,
                 data: ABI_LIQUIDITY
                     .pack_method_panic(PROPOSE_ADMINISTRATOR_METHOD_NAME, &[new_admin.into()]),
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 ..Default::default()
             };
-            method.receive_block(&mut ctx, &mut send_final).unwrap();
+            method.receive_block(&mut ctx, &send_final).unwrap();
 
             assert_eq!(
-                definition::get_liquidity_info(&*ctx.storage())
+                definition::get_liquidity_info(&ctx.storage())
                     .unwrap()
                     .administrator,
                 new_admin
             );
-            let sec_after = definition::get_security_info_variable(&*ctx.storage()).unwrap();
+            let sec_after = definition::get_security_info_variable(&ctx.storage()).unwrap();
             assert!(sec_after.guardians_votes.iter().all(|v| v.is_zero()));
         }
     }

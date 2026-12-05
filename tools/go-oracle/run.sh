@@ -22,7 +22,8 @@ Options:
   --go-zenon-dir <path>  Path to go-zenon/dev checkout (or set GO_ZENON_DIR env var)
   --vet                  Run 'go vet ./...' instead of generating vectors
   --check-repro          Generate into two temp dirs and verify 0 diff between runs
-                         and against ${DEFAULT_OUT}
+                         and against ${DEFAULT_OUT} (vendored wycheproof_*.json files,
+                         which go-oracle does not generate, are excluded)
   --verify-faults        Run Bend plasma/rewards scenarios and all 8 real go run -overlay
                          fault injections, printing exact observed node vs model lines
   -h, --help             Show this help message
@@ -156,8 +157,15 @@ case "${MODE}" in
     diff -ru "${RUN1}" "${RUN2}"
     echo "go-oracle: reproducibility check passed (run1 == run2, 0 diff)"
     if [[ -d "${DEFAULT_OUT}" ]]; then
-      diff -ru "${DEFAULT_OUT}" "${RUN1}"
-      echo "go-oracle: checked-in vectors match fresh generation (${DEFAULT_OUT} == run1, 0 diff)"
+      # `testdata/vectors/wycheproof_*.json` are vendored upstream Wycheproof suites
+      # (e.g. the 325-case ChaCha20-Poly1305 set used by zenon-p2p's Noise tests), not
+      # go-zenon outputs, so they are absent from every fresh generation by design.
+      if compgen -G "${RUN1}/wycheproof_*.json" >/dev/null; then
+        echo "error: go-oracle generated a wycheproof_*.json file; those names are reserved for vendored suites" >&2
+        exit 1
+      fi
+      diff -ru -x 'wycheproof_*.json' "${DEFAULT_OUT}" "${RUN1}"
+      echo "go-oracle: checked-in vectors match fresh generation (${DEFAULT_OUT} == run1, 0 diff; vendored wycheproof_*.json excluded)"
     fi
     ;;
 esac

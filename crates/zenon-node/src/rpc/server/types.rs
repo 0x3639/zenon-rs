@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use crate::BoxFuture;
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 
 use crate::rpc::server::errors::RpcCallError;

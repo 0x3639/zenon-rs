@@ -6,8 +6,6 @@
 //! `NominateGuardians`, and `ChangeTssECDSAPubKey`, time challenges, and guardian majority
 //! governance).
 
-use num_bigint::{BigInt, Sign};
-use num_integer::Integer;
 use zenon_abi::abi::{go_strings_to_lower, AbiValue, Argument, Arguments};
 use zenon_abi::constants::{
     PlasmaTable, VmError, COMPRESSED_ECDSA_PUB_KEY_LENGTH, DECOMPRESSED_ECDSA_PUB_KEY_LENGTH,
@@ -26,22 +24,33 @@ use zenon_common::crypto::{
     self, decode_base64_go_std, encode_base64_std, secp256k1_decompress_pubkey,
     secp256k1_decompress_pubkey_minimal_coords, secp256k1_recover_pubkey,
 };
-use zenon_common::errors::deal_with_err;
+use zenon_common::encoding::decode_hex;
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512, U256, U512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     Address, ZenonTokenStandard, BRIDGE_CONTRACT, QSR_TOKEN_STANDARD, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
+use zenon_common::zerror;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
 use crate::embedded::implementation::common::{
     check_nominated_guardians, check_security_initialized, time_challenge,
 };
 use crate::embedded::implementation::group_a::liquidity::tally_guardian_majority;
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
+
+/// Converts a big-endian byte slice into the `I512` value that Go's
+/// `abi.Pack([uint256], [new(big.Int).SetBytes(bytes)])` encodes (low 32 bytes, unsigned).
+#[inline]
+fn be_bytes_to_uint256_i512(bytes: &[u8]) -> I512 {
+    let tail = &bytes[bytes.len().saturating_sub(32)..];
+    let val = U256::from_be_slice(tail).unwrap_or(U256::ZERO);
+    I512::from_uint(val.widen::<8>())
+}
 
 /// Checks whether `s` is a valid 20-byte Ethereum hex address (40 hex chars with optional `0x`/`0X`
 /// prefix), matching `go-ethereum/common.IsHexAddress`.
@@ -59,7 +68,10 @@ pub fn evm_hex_to_address(s: &[u8]) -> [u8; 20] {
         padded.push(b'0');
     }
     padded.extend_from_slice(body);
-    let raw = hex::decode(&padded).unwrap_or_default();
+    let raw = std::str::from_utf8(&padded)
+        .ok()
+        .and_then(|hex_str| decode_hex(hex_str).ok())
+        .unwrap_or_default();
     let mut out = [0u8; 20];
     if raw.len() >= 20 {
         out.copy_from_slice(&raw[raw.len() - 20..]);
@@ -554,7 +566,7 @@ pub fn check_ecdsa_signature(
     message: &[u8],
     pub_key_str: &str,
     signature_str: &str,
-) -> VmResult<bool> {
+) -> ExecResult<bool> {
     let pub_key = decode_base64_go_std(pub_key_str).map_err(|_| VmError::InvalidB64Decode)?;
     if pub_key.len() != DECOMPRESSED_ECDSA_PUB_KEY_LENGTH {
         return Err(VmError::InvalidDecompressedEcdsaPubKeyLength.into());
@@ -566,7 +578,7 @@ pub fn check_ecdsa_signature(
     }
 
     let rec_pub_key = secp256k1_recover_pubkey(message, &signature)
-        .map_err(|e| VmExecError::Other(e.to_string()))?;
+        .map_err(|_| VmError::InvalidEcdsaSignature)?;
     if pub_key.as_slice() != rec_pub_key.as_slice() {
         return Err(VmError::InvalidEcdsaSignature.into());
     }
@@ -577,7 +589,7 @@ pub fn check_ecdsa_signature(
 /// Dynamic-Plasma-spork send rule for `UpdateWrapRequest` and `UnwrapToken`: rejects signature
 /// strings longer than [`ECDSA_SIGNATURE_STRING_MAX_LENGTH`] (`88` bytes)
 /// (`implementation.CheckSignatureStringLength`).
-pub fn check_signature_string_length(signature: &[u8]) -> VmResult<()> {
+pub fn check_signature_string_length(signature: &[u8]) -> ExecResult<()> {
     if signature.len() > ECDSA_SIGNATURE_STRING_MAX_LENGTH {
         return Err(VmError::InvalidEcdsaSignature.into());
     }
@@ -587,7 +599,7 @@ pub fn check_signature_string_length(signature: &[u8]) -> VmResult<()> {
 /// Dynamic-Plasma-spork send rule for `ChangeTssECDSAPubKey` (PR #347): rejects base64 payloads
 /// that fail to decode to 33 bytes or do not decompress to a point on secp256k1
 /// (`implementation.CheckCompressedECDSAPubKey`).
-pub fn check_compressed_ecdsa_pub_key(pub_key_b64: &str) -> VmResult<()> {
+pub fn check_compressed_ecdsa_pub_key(pub_key_b64: &str) -> ExecResult<()> {
     let pub_key = decode_base64_go_std(pub_key_b64).map_err(|_| VmError::InvalidB64Decode)?;
     if pub_key.len() != COMPRESSED_ECDSA_PUB_KEY_LENGTH {
         return Err(VmError::InvalidCompressedEcdsaPubKeyLength.into());
@@ -599,8 +611,8 @@ pub fn check_compressed_ecdsa_pub_key(pub_key_b64: &str) -> VmResult<()> {
 /// Combined readiness gate in front of every token-moving bridge call (`WrapToken`,
 /// `UpdateWrapRequest`, `UnwrapToken`, `Redeem`) (`implementation.CanPerformAction`).
 pub fn can_perform_action(
-    context: &dyn AccountVmContext,
-) -> VmResult<(BridgeInfoVariable, OrchestratorInfo)> {
+    context: &EmbeddedVmCtx<'_>,
+) -> ExecResult<(BridgeInfoVariable, OrchestratorInfo)> {
     let bridge_info = check_bridge_initialized(context)?;
     check_security_initialized(context)?;
     check_bridge_halted(&bridge_info, context)?;
@@ -610,9 +622,10 @@ pub fn can_perform_action(
 
 /// Returns the bridge state, failing with [`VmError::BridgeNotInitialized`] while no TSS public
 /// key is installed or the administrator is zero (`implementation.CheckBridgeInitialized`).
-pub fn check_bridge_initialized(context: &dyn AccountVmContext) -> VmResult<BridgeInfoVariable> {
+pub fn check_bridge_initialized(context: &EmbeddedVmCtx<'_>) -> ExecResult<BridgeInfoVariable> {
     let bridge_info =
-        definition::get_bridge_info_variable_with_params(&*context.storage(), context.params())?;
+        definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+            .map_err(ExecError::from_revert_def)?;
     if bridge_info.compressed_tss_ecdsa_pub_key.is_empty() || bridge_info.administrator.is_zero() {
         return Err(VmError::BridgeNotInitialized.into());
     }
@@ -623,9 +636,10 @@ pub fn check_bridge_initialized(context: &dyn AccountVmContext) -> VmResult<Brid
 /// while any of the four required parameters is zero
 /// (`implementation.CheckOrchestratorInfoInitialized`).
 pub fn check_orchestrator_info_initialized(
-    context: &dyn AccountVmContext,
-) -> VmResult<OrchestratorInfo> {
-    let info = definition::get_orchestrator_info_variable(&*context.storage())?;
+    context: &EmbeddedVmCtx<'_>,
+) -> ExecResult<OrchestratorInfo> {
+    let info = definition::get_orchestrator_info_variable(&context.storage())
+        .map_err(ExecError::from_revert_def)?;
     if info.window_size == 0
         || info.key_gen_threshold == 0
         || info.confirmations_to_finality == 0
@@ -640,11 +654,11 @@ pub fn check_orchestrator_info_initialized(
 /// cooldown window (`implementation.CheckBridgeHalted`).
 pub fn check_bridge_halted(
     bridge_info: &BridgeInfoVariable,
-    context: &dyn AccountVmContext,
-) -> VmResult<()> {
+    context: &EmbeddedVmCtx<'_>,
+) -> ExecResult<()> {
     let momentum = context
         .get_frontier_momentum()?
-        .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
     if bridge_info.halted {
         return Err(VmError::BridgeHalted.into());
     }
@@ -661,13 +675,14 @@ pub fn check_bridge_halted(
 /// Looks up a token pair on `(network_class, chain_id)` matching either a ZTS string or an EVM
 /// token address (`implementation.CheckNetworkAndPairExist`).
 pub fn check_network_and_pair_exist(
-    context: &dyn AccountVmContext,
+    context: &EmbeddedVmCtx<'_>,
     network_class: u32,
     chain_id: u32,
     zts_or_token: &str,
-) -> VmResult<TokenPair> {
+) -> ExecResult<TokenPair> {
     let network =
-        definition::get_network_info_variable(&*context.storage(), network_class, chain_id)?;
+        definition::get_network_info_variable(&context.storage(), network_class, chain_id)
+            .map_err(ExecError::from_revert_def)?;
     if network.name.is_empty() {
         return Err(VmError::UnknownNetwork.into());
     }
@@ -682,9 +697,9 @@ pub fn check_network_and_pair_exist(
 
 /// Wraps a 32-byte digest in the Ethereum personal-sign envelope and hashes it with legacy
 /// Keccak-256 (`implementation.GetMessageToSignEvm`).
-pub fn get_message_to_sign_evm(data: &[u8]) -> VmResult<[u8; 32]> {
+pub fn get_message_to_sign_evm(data: &[u8]) -> ExecResult<[u8; 32]> {
     if data.len() != 32 {
-        return Err(VmExecError::Other("data len is not 32".into()));
+        return Err(ExecError::revert_msg("data len is not 32"));
     }
     Ok(crypto::keccak256(&[
         b"\x19Ethereum Signed Message:\n32",
@@ -696,11 +711,11 @@ pub fn get_message_to_sign_evm(data: &[u8]) -> VmResult<[u8; 32]> {
 /// (`implementation.HashByNetworkClass`):
 /// - `NOM_CLASS (1)`: FIPS-202 SHA3-256
 /// - `EVM_CLASS (2)`: `GetMessageToSignEvm(Keccak256(data))`
-pub fn hash_by_network_class(data: &[u8], network_class: u32) -> VmResult<[u8; 32]> {
+pub fn hash_by_network_class(data: &[u8], network_class: u32) -> ExecResult<[u8; 32]> {
     match network_class {
         NOM_CLASS => Ok(crypto::hash_bytes(data)),
         EVM_CLASS => get_message_to_sign_evm(&crypto::keccak256_bytes(data)),
-        _ => Err(VmExecError::Other("network type not supported".into())),
+        _ => Err(ExecError::revert_msg("network type not supported")),
     }
 }
 
@@ -708,7 +723,7 @@ pub fn hash_by_network_class(data: &[u8], network_class: u32) -> VmResult<[u8; 3
 pub fn get_wrap_token_request_message(
     request: &WrapTokenRequest,
     contract_address: &[u8; 20],
-) -> VmResult<[u8; 32]> {
+) -> ExecResult<[u8; 32]> {
     let args = Arguments::new(vec![
         Argument::new("", UINT256_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
@@ -718,24 +733,29 @@ pub fn get_wrap_token_request_message(
         Argument::new("", ADDRESS_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
     ]);
-    let net_amount = &request.amount - &request.fee;
-    let message_bytes = args.pack(&[
-        AbiValue::BigInt(BigInt::from(request.network_class)),
-        AbiValue::BigInt(BigInt::from(request.chain_id)),
-        AbiValue::Address(Address(*contract_address)),
-        AbiValue::BigInt(BigInt::from_bytes_be(Sign::Plus, request.id.bytes())),
-        AbiValue::Address(Address(evm_hex_to_address(request.to_address.as_bytes()))),
-        AbiValue::Address(Address(evm_hex_to_address(
-            request.token_address.as_bytes(),
-        ))),
-        AbiValue::BigInt(net_amount),
-    ])?;
+    let net_amount = request
+        .amount
+        .checked_sub(request.fee)
+        .ok_or_else(|| ExecError::vm_panic("wrap net_amount overflow"))?;
+    let message_bytes = args
+        .pack(&[
+            AbiValue::from(I512::from_u64(u64::from(request.network_class))),
+            AbiValue::from(I512::from_u64(u64::from(request.chain_id))),
+            AbiValue::Address(Address(*contract_address)),
+            AbiValue::from(be_bytes_to_uint256_i512(request.id.bytes())),
+            AbiValue::Address(Address(evm_hex_to_address(request.to_address.as_bytes()))),
+            AbiValue::Address(Address(evm_hex_to_address(
+                request.token_address.as_bytes(),
+            ))),
+            AbiValue::from(net_amount),
+        ])
+        .map_err(ExecError::from_dwe_abi)?;
     hash_by_network_class(&message_bytes, request.network_class)
 }
 
 /// Builds the TSS signing digest for an unwrap request
 /// (`implementation.GetUnwrapTokenRequestMessage`).
-pub fn get_unwrap_token_request_message(param: &UnwrapTokenParam) -> VmResult<[u8; 32]> {
+pub fn get_unwrap_token_request_message(param: &UnwrapTokenParam) -> ExecResult<[u8; 32]> {
     let args = Arguments::new(vec![
         Argument::new("", UINT256_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
@@ -745,18 +765,17 @@ pub fn get_unwrap_token_request_message(param: &UnwrapTokenParam) -> VmResult<[u
         Argument::new("", ADDRESS_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
     ]);
-    let message_bytes = args.pack(&[
-        AbiValue::BigInt(BigInt::from(param.network_class)),
-        AbiValue::BigInt(BigInt::from(param.chain_id)),
-        AbiValue::BigInt(BigInt::from_bytes_be(
-            Sign::Plus,
-            param.transaction_hash.bytes(),
-        )),
-        AbiValue::BigInt(BigInt::from(param.log_index)),
-        AbiValue::BigInt(BigInt::from_bytes_be(Sign::Plus, param.to_address.bytes())),
-        AbiValue::Address(Address(evm_hex_to_address(param.token_address.as_bytes()))),
-        AbiValue::BigInt(param.amount.clone()),
-    ])?;
+    let message_bytes = args
+        .pack(&[
+            AbiValue::from(I512::from_u64(u64::from(param.network_class))),
+            AbiValue::from(I512::from_u64(u64::from(param.chain_id))),
+            AbiValue::from(be_bytes_to_uint256_i512(param.transaction_hash.bytes())),
+            AbiValue::from(I512::from_u64(u64::from(param.log_index))),
+            AbiValue::from(be_bytes_to_uint256_i512(param.to_address.bytes())),
+            AbiValue::Address(Address(evm_hex_to_address(param.token_address.as_bytes()))),
+            AbiValue::from(param.amount),
+        ])
+        .map_err(ExecError::from_dwe_abi)?;
     hash_by_network_class(&message_bytes, param.network_class)
 }
 
@@ -767,19 +786,21 @@ pub fn get_basic_method_message(
     tss_nonce: u64,
     network_class: u32,
     chain_id: u64,
-) -> VmResult<[u8; 32]> {
+) -> ExecResult<[u8; 32]> {
     let args = Arguments::new(vec![
         Argument::new("", STRING_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
     ]);
-    let message_bytes = args.pack(&[
-        AbiValue::String(method_name.to_owned()),
-        AbiValue::BigInt(BigInt::from(network_class)),
-        AbiValue::BigInt(BigInt::from(chain_id)),
-        AbiValue::BigInt(BigInt::from(tss_nonce)),
-    ])?;
+    let message_bytes = args
+        .pack(&[
+            AbiValue::String(method_name.to_owned()),
+            AbiValue::from(I512::from_u64(u64::from(network_class))),
+            AbiValue::from(I512::from_u64(chain_id)),
+            AbiValue::from(I512::from_u64(tss_nonce)),
+        ])
+        .map_err(ExecError::from_dwe_abi)?;
     hash_by_network_class(&message_bytes, network_class)
 }
 
@@ -791,7 +812,7 @@ pub fn get_change_pub_key_message(
     chain_id: u64,
     tss_nonce: u64,
     pub_key: &str,
-) -> VmResult<[u8; 32]> {
+) -> ExecResult<[u8; 32]> {
     let args = Arguments::new(vec![
         Argument::new("", STRING_TY.clone()),
         Argument::new("", UINT256_TY.clone()),
@@ -800,30 +821,26 @@ pub fn get_change_pub_key_message(
         Argument::new("", UINT256_TY.clone()),
     ]);
     let pub_key_bytes =
-        decode_base64_go_std(pub_key).map_err(|e| VmExecError::Other(e.to_string()))?;
+        decode_base64_go_std(pub_key).map_err(|e| ExecError::revert_msg(e.to_string()))?;
 
     let mut values = vec![
         AbiValue::String(method_name.to_owned()),
-        AbiValue::BigInt(BigInt::from(network_class)),
-        AbiValue::BigInt(BigInt::from(chain_id)),
-        AbiValue::BigInt(BigInt::from(tss_nonce)),
+        AbiValue::from(I512::from_u64(u64::from(network_class))),
+        AbiValue::from(I512::from_u64(chain_id)),
+        AbiValue::from(I512::from_u64(tss_nonce)),
     ];
     if method_name == CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME {
         if pub_key_bytes.is_empty() {
             return Err(VmError::InvalidCompressedEcdsaPubKeyLength.into());
         }
-        values.push(AbiValue::BigInt(BigInt::from_bytes_be(
-            Sign::Plus,
+        values.push(AbiValue::from(be_bytes_to_uint256_i512(
             &pub_key_bytes[1..],
         )));
     } else if method_name == CHANGE_ADMINISTRATOR_METHOD_NAME {
-        values.push(AbiValue::BigInt(BigInt::from_bytes_be(
-            Sign::Plus,
-            &pub_key_bytes,
-        )));
+        values.push(AbiValue::from(be_bytes_to_uint256_i512(&pub_key_bytes)));
     }
 
-    let message_bytes = args.pack(&values)?;
+    let message_bytes = args.pack(&values).map_err(ExecError::from_dwe_abi)?;
     Ok(crypto::hash_bytes(&message_bytes))
 }
 
@@ -838,7 +855,7 @@ pub struct WrapTokenMethod {
 }
 
 impl WrapTokenMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<WrapTokenParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<WrapTokenParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -864,38 +881,40 @@ impl WrapTokenMethod {
 }
 
 impl EmbeddedMethod for WrapTokenMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         if !is_evm_hex_address(param.to_address.as_bytes()) {
             return Err(VmError::ForbiddenParam.into());
         }
-        if block.amount.sign() != Sign::Plus {
+        if !block.amount.is_positive() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.network_class.into(),
-                param.chain_id.into(),
-                AbiValue::from(&param.to_address),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.network_class.into(),
+                    param.chain_id.into(),
+                    AbiValue::from(&param.to_address),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
@@ -910,15 +929,29 @@ impl EmbeddedMethod for WrapTokenMethod {
         if !token_pair.bridgeable {
             return Err(VmError::TokenNotBridgeable.into());
         }
-        if send_block.amount < token_pair.min_amount {
+        let sent_u256 = send_block
+            .amount
+            .as_u256()
+            .ok_or_else(|| ExecError::vm_panic("wrap amount exceeds U256"))?;
+        let sent_i512 = I512::from_uint(sent_u256.widen::<8>());
+        if sent_i512 < token_pair.min_amount {
             return Err(VmError::InvalidMinAmount.into());
         }
 
-        let frontier_momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let frontier_momentum = context
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
 
-        let fee = (&send_block.amount * BigInt::from(token_pair.fee_percentage))
-            .div_floor(&BigInt::from(MAXIMUM_FEE));
+        let fee_u512 = sent_u256
+            .widen::<8>()
+            .checked_mul(U512::from_u64(u64::from(token_pair.fee_percentage)))
+            .ok_or_else(|| ExecError::vm_panic("wrap fee overflow"))?
+            .div_rem_u64(u64::from(MAXIMUM_FEE))
+            .0;
+        let fee_u256 = fee_u512
+            .try_narrow::<4>()
+            .ok_or_else(|| ExecError::vm_panic("wrap fee exceeds U256"))?;
+        let fee_i512 = I512::from_uint(fee_u256.widen::<8>());
         let request = WrapTokenRequest {
             network_class: param.network_class,
             chain_id: param.chain_id,
@@ -926,27 +959,39 @@ impl EmbeddedMethod for WrapTokenMethod {
             to_address: GoString::from(go_strings_to_lower(&param.to_address.to_string_lossy())),
             token_standard: send_block.token_standard,
             token_address: token_pair.token_address,
-            amount: send_block.amount.clone(),
-            fee,
+            amount: sent_i512,
+            fee: fee_i512,
             signature: GoString::new(),
             creation_momentum_height: frontier_momentum.height,
         };
 
-        let storage = context.storage();
         let mut zts_fees_info =
-            definition::get_zts_fees_info_variable(&*storage, send_block.token_standard)?;
-        zts_fees_info.accumulated_fee += &request.fee;
-        deal_with_err(zts_fees_info.save(&*storage));
-        deal_with_err(request.save(&*storage));
+            definition::get_zts_fees_info_variable(&context.storage(), send_block.token_standard)
+                .map_err(ExecError::from_revert_def)?;
+        zts_fees_info.accumulated_fee = zts_fees_info
+            .accumulated_fee
+            .checked_add(request.fee)
+            .ok_or_else(|| ExecError::vm_panic("accumulated_fee overflow"))?;
+        zts_fees_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
+        request
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         if token_pair.owned {
+            let burn_u256 = sent_u256
+                .checked_sub(fee_u256)
+                .ok_or_else(|| ExecError::vm_panic("wrap burn underflow"))?;
             return Ok(vec![AccountBlock {
                 address: BRIDGE_CONTRACT,
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
-                amount: &request.amount - &request.fee,
+                amount: WireInt::from_u256(burn_u256),
                 token_standard: request.token_standard,
-                data: ABI_TOKEN.pack_method_panic(BURN_METHOD_NAME, &[]),
+                data: ABI_TOKEN
+                    .pack_method(BURN_METHOD_NAME, &[])
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             }]);
         }
@@ -965,7 +1010,7 @@ pub struct UpdateWrapRequestMethod {
 }
 
 impl UpdateWrapRequestMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<UpdateWrapRequestParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<UpdateWrapRequestParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -986,53 +1031,56 @@ impl UpdateWrapRequestMethod {
 }
 
 impl EmbeddedMethod for UpdateWrapRequestMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         // Exact Go parity (`bridge.go:413`): ErrTokenInvalidAmount, not ErrInvalidTokenOrAmount.
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::TokenInvalidAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[param.id.into(), AbiValue::from(&param.signature)],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[param.id.into(), AbiValue::from(&param.signature)],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let param = self.unpack(&block.data)?;
         check_signature_string_length(param.signature.as_bytes())
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
         let (bridge_info, _) = can_perform_action(context)?;
-        let storage = context.storage();
 
-        let mut request = definition::get_wrap_token_request_by_id(&*storage, param.id)?;
+        let mut request = definition::get_wrap_token_request_by_id(&context.storage(), param.id)
+            .map_err(ExecError::from_revert_def)?;
         let network_info = definition::get_network_info_variable(
-            &*storage,
+            &context.storage(),
             request.network_class,
             request.chain_id,
-        )?;
+        )
+        .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
@@ -1060,7 +1108,9 @@ impl EmbeddedMethod for UpdateWrapRequestMethod {
         }
 
         request.signature = param.signature;
-        deal_with_err(request.save(&*storage));
+        request
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1069,11 +1119,11 @@ impl EmbeddedMethod for UpdateWrapRequestMethod {
 // 3. UnwrapTokenMethod
 // =========================================================================
 
-fn check_unwrap_metadata_static(param: &UnwrapTokenParam) -> VmResult<()> {
+fn check_unwrap_metadata_static(param: &UnwrapTokenParam) -> ExecResult<()> {
     if !is_evm_hex_address(param.token_address.as_bytes()) {
         return Err(VmError::InvalidToAddress.into());
     }
-    if param.amount.sign() != Sign::Plus {
+    if !param.amount.is_positive() {
         return Err(VmError::InvalidTokenOrAmount.into());
     }
     Ok(())
@@ -1086,7 +1136,7 @@ pub struct UnwrapTokenMethod {
 }
 
 impl UnwrapTokenMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<UnwrapTokenParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<UnwrapTokenParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1125,7 +1175,7 @@ impl UnwrapTokenMethod {
             amount: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             signature: vals
                 .next()
@@ -1137,67 +1187,72 @@ impl UnwrapTokenMethod {
 }
 
 impl EmbeddedMethod for UnwrapTokenMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         check_unwrap_metadata_static(&param)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.network_class.into(),
-                param.chain_id.into(),
-                param.transaction_hash.into(),
-                param.log_index.into(),
-                param.to_address.into(),
-                AbiValue::from(&param.token_address),
-                AbiValue::from(&param.amount),
-                AbiValue::from(&param.signature),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.network_class.into(),
+                    param.chain_id.into(),
+                    param.transaction_hash.into(),
+                    param.log_index.into(),
+                    param.to_address.into(),
+                    AbiValue::from(&param.token_address),
+                    AbiValue::from(param.amount),
+                    AbiValue::from(&param.signature),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let param = self.unpack(&block.data)?;
         check_signature_string_length(param.signature.as_bytes())
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let (bridge_info, _) = can_perform_action(context)?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         match definition::get_unwrap_token_request_by_tx_hash_and_log(
-            &*storage,
+            &context.storage(),
             param.transaction_hash,
             param.log_index,
         ) {
             Ok(_) => return Err(VmError::InvalidTransactionHash.into()),
             Err(DefinitionError::Vm(VmError::DataNonExistent)) => {}
-            Err(err) => deal_with_err(Err::<(), _>(err)),
+            Err(err) => return Err(ExecError::from_dwe_def(err)),
         }
 
-        let network_info =
-            definition::get_network_info_variable(&*storage, param.network_class, param.chain_id)?;
+        let network_info = definition::get_network_info_variable(
+            &context.storage(),
+            param.network_class,
+            param.chain_id,
+        )
+        .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
@@ -1222,7 +1277,7 @@ impl EmbeddedMethod for UnwrapTokenMethod {
             _ => false,
         };
         if !sig_ok {
-            tracing::error!(
+            zerror!(
                 target: targets::EMBEDDED,
                 contract = "bridge",
                 signature = %param.signature,
@@ -1233,7 +1288,7 @@ impl EmbeddedMethod for UnwrapTokenMethod {
 
         let momentum = context
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
 
         let request = UnwrapTokenRequest {
             registration_momentum_height: momentum.height,
@@ -1249,7 +1304,9 @@ impl EmbeddedMethod for UnwrapTokenMethod {
             redeemed: 0,
             revoked: 0,
         };
-        deal_with_err(request.save(&*storage));
+        request
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1265,7 +1322,7 @@ pub struct SetNetworkMethod {
 }
 
 impl SetNetworkMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<NetworkInfoParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<NetworkInfoParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1301,17 +1358,17 @@ impl SetNetworkMethod {
 }
 
 impl EmbeddedMethod for SetNetworkMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if param.name.len() < 3 || param.name.len() > 32 {
@@ -1326,36 +1383,42 @@ impl EmbeddedMethod for SetNetworkMethod {
         if !is_json(param.metadata.as_bytes()) {
             return Err(VmError::InvalidJsonContent.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.network_class.into(),
-                param.chain_id.into(),
-                AbiValue::from(&param.name),
-                AbiValue::from(&param.contract_address),
-                AbiValue::from(&param.metadata),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.network_class.into(),
+                    param.chain_id.into(),
+                    AbiValue::from(&param.name),
+                    AbiValue::from(&param.contract_address),
+                    AbiValue::from(&param.metadata),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info =
-            definition::get_network_info_variable(&*storage, param.network_class, param.chain_id)?;
+        let mut network_info = definition::get_network_info_variable(
+            &context.storage(),
+            param.network_class,
+            param.chain_id,
+        )
+        .map_err(ExecError::from_revert_def)?;
         network_info.network_class = param.network_class;
         network_info.id = param.chain_id;
         network_info.name = param.name;
@@ -1363,8 +1426,11 @@ impl EmbeddedMethod for SetNetworkMethod {
         network_info.metadata = param.metadata;
         network_info.token_pairs = Some(Vec::new());
 
-        let network_info_variable = definition::encode_network_info(&network_info)?;
-        deal_with_err(network_info_variable.save(&*storage));
+        let network_info_variable =
+            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
+        network_info_variable
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1380,7 +1446,7 @@ pub struct RemoveNetworkMethod {
 }
 
 impl RemoveNetworkMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<(u32, u32)> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<(u32, u32)> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1400,47 +1466,52 @@ impl RemoveNetworkMethod {
 }
 
 impl EmbeddedMethod for RemoveNetworkMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let (network_class, chain_id) = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data =
-            ABI_BRIDGE.pack_method(self.method_name, &[network_class.into(), chain_id.into()])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[network_class.into(), chain_id.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let (network_class, chain_id) = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         let network_info =
-            definition::get_network_info_variable(&*storage, network_class, chain_id)?;
+            definition::get_network_info_variable(&context.storage(), network_class, chain_id)
+                .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
 
-        let network_info_variable = definition::encode_network_info(&network_info)?;
-        deal_with_err(network_info_variable.delete(&*storage));
+        let network_info_variable =
+            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
+        network_info_variable
+            .delete(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1456,7 +1527,7 @@ pub struct SetNetworkMetadataMethod {
 }
 
 impl SetNetworkMetadataMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<SetNetworkMetadataParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<SetNetworkMetadataParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1482,57 +1553,66 @@ impl SetNetworkMetadataMethod {
 }
 
 impl EmbeddedMethod for SetNetworkMetadataMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if !is_json(param.metadata.as_bytes()) {
             return Err(VmError::InvalidJsonContent.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.network_class.into(),
-                param.chain_id.into(),
-                AbiValue::from(&param.metadata),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.network_class.into(),
+                    param.chain_id.into(),
+                    AbiValue::from(&param.metadata),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info =
-            definition::get_network_info_variable(&*storage, param.network_class, param.chain_id)?;
+        let mut network_info = definition::get_network_info_variable(
+            &context.storage(),
+            param.network_class,
+            param.chain_id,
+        )
+        .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
 
         network_info.metadata = param.metadata;
-        let network_info_variable = definition::encode_network_info(&network_info)?;
-        deal_with_err(network_info_variable.save(&*storage));
+        let network_info_variable =
+            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
+        network_info_variable
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1548,7 +1628,7 @@ pub struct SetTokenPairMethod {
 }
 
 impl SetTokenPairMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<TokenPairParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<TokenPairParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1592,7 +1672,7 @@ impl SetTokenPairMethod {
             min_amount: vals
                 .next()
                 .ok_or(VmError::UnpackError)?
-                .into_big_int()
+                .into_i512()
                 .map_err(|_| VmError::UnpackError)?,
             fee_percentage: vals
                 .next()
@@ -1614,17 +1694,17 @@ impl SetTokenPairMethod {
 }
 
 impl EmbeddedMethod for SetTokenPairMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if (param.token_standard == ZNN_TOKEN_STANDARD
@@ -1649,48 +1729,57 @@ impl EmbeddedMethod for SetTokenPairMethod {
             return Err(VmError::InvalidJsonContent.into());
         }
 
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.network_class.into(),
-                param.chain_id.into(),
-                param.token_standard.into(),
-                AbiValue::from(&param.token_address),
-                param.bridgeable.into(),
-                param.redeemable.into(),
-                param.owned.into(),
-                AbiValue::from(&param.min_amount),
-                param.fee_percentage.into(),
-                param.redeem_delay.into(),
-                AbiValue::from(&param.metadata),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.network_class.into(),
+                    param.chain_id.into(),
+                    param.token_standard.into(),
+                    AbiValue::from(&param.token_address),
+                    param.bridgeable.into(),
+                    param.redeemable.into(),
+                    param.owned.into(),
+                    AbiValue::from(param.min_amount),
+                    param.fee_percentage.into(),
+                    param.redeem_delay.into(),
+                    AbiValue::from(&param.metadata),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut network_info =
-            definition::get_network_info_variable(&*storage, param.network_class, param.chain_id)?;
+        let mut network_info = definition::get_network_info_variable(
+            &context.storage(),
+            param.network_class,
+            param.chain_id,
+        )
+        .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
 
-        let security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+        let security_info = definition::get_security_info_variable_with_params(
+            &context.storage(),
+            context.params(),
+        )
+        .map_err(ExecError::from_revert_def)?;
         let params_hash = param.hash();
         let tc = time_challenge(
             context,
@@ -1733,8 +1822,11 @@ impl EmbeddedMethod for SetTokenPairMethod {
             pairs.push(token_pair);
         }
 
-        let network_info_variable = definition::encode_network_info(&network_info)?;
-        deal_with_err(network_info_variable.save(&*storage));
+        let network_info_variable =
+            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
+        network_info_variable
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1750,7 +1842,7 @@ pub struct RemoveTokenPairMethod {
 }
 
 impl RemoveTokenPairMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<(u32, u32, ZenonTokenStandard, GoString)> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<(u32, u32, ZenonTokenStandard, GoString)> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1780,52 +1872,55 @@ impl RemoveTokenPairMethod {
 }
 
 impl EmbeddedMethod for RemoveTokenPairMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let (network_class, chain_id, token_standard, token_address) = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if !is_evm_hex_address(token_address.as_bytes()) {
             return Err(VmError::ForbiddenParam.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                network_class.into(),
-                chain_id.into(),
-                token_standard.into(),
-                AbiValue::from(&token_address),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    network_class.into(),
+                    chain_id.into(),
+                    token_standard.into(),
+                    AbiValue::from(&token_address),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let (network_class, chain_id, token_standard, token_address) =
             self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         let mut network_info =
-            definition::get_network_info_variable(&*storage, network_class, chain_id)?;
+            definition::get_network_info_variable(&context.storage(), network_class, chain_id)
+                .map_err(ExecError::from_revert_def)?;
         if network_info.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
@@ -1839,8 +1934,11 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         };
         pairs.remove(pos);
 
-        let network_info_variable = definition::encode_network_info(&network_info)?;
-        deal_with_err(network_info_variable.save(&*storage));
+        let network_info_variable =
+            definition::encode_network_info(&network_info).map_err(ExecError::from_revert_def)?;
+        network_info_variable
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1856,7 +1954,7 @@ pub struct HaltMethod {
 }
 
 impl HaltMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<GoString> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<GoString> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -1871,41 +1969,44 @@ impl HaltMethod {
 }
 
 impl EmbeddedMethod for HaltMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let signature = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[AbiValue::from(&signature)])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[AbiValue::from(&signature)])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let signature = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if bridge_info.halted {
             return Err(VmError::BridgeHalted.into());
         }
 
         if send_block.address != bridge_info.administrator {
-            let momentum = deal_with_err(context.get_frontier_momentum())
-                .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            let momentum = context
+                .get_frontier_momentum()?
+                .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
             let message = get_basic_method_message(
                 self.method_name,
                 bridge_info.tss_nonce,
@@ -1920,7 +2021,7 @@ impl EmbeddedMethod for HaltMethod {
                 _ => false,
             };
             if !sig_ok {
-                tracing::error!(
+                zerror!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "Halt-ErrInvalidSignature"
@@ -1931,7 +2032,9 @@ impl EmbeddedMethod for HaltMethod {
         }
 
         bridge_info.halted = true;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -1947,39 +2050,43 @@ pub struct UnhaltMethod {
 }
 
 impl EmbeddedMethod for UnhaltMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_BRIDGE
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
-        ABI_BRIDGE.unpack_empty_method(self.method_name, &send_block.data)?;
+        ABI_BRIDGE
+            .unpack_empty_method(self.method_name, &send_block.data)
+            .map_err(|_| VmError::UnpackError)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if !bridge_info.halted {
             return Err(VmError::BridgeNotHalted.into());
         }
@@ -1987,11 +2094,14 @@ impl EmbeddedMethod for UnhaltMethod {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let momentum = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+        let momentum = context
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         bridge_info.unhalted_at = momentum.height;
         bridge_info.halted = false;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2007,39 +2117,43 @@ pub struct EmergencyMethod {
 }
 
 impl EmbeddedMethod for EmergencyMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         if ABI_BRIDGE
             .unpack_empty_method(self.method_name, &block.data)
             .is_err()
         {
             return Err(VmError::UnpackError.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
-        ABI_BRIDGE.unpack_empty_method(self.method_name, &send_block.data)?;
+        ABI_BRIDGE
+            .unpack_empty_method(self.method_name, &send_block.data)
+            .map_err(|_| VmError::UnpackError)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         check_security_initialized(context)?;
 
         if send_block.address != bridge_info.administrator {
@@ -2050,7 +2164,9 @@ impl EmbeddedMethod for EmergencyMethod {
         bridge_info.compressed_tss_ecdsa_pub_key = GoString::new();
         bridge_info.decompressed_tss_ecdsa_pub_key = GoString::new();
         bridge_info.halted = true;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2066,7 +2182,7 @@ pub struct ChangeTssECDSAPubKeyMethod {
 }
 
 impl ChangeTssECDSAPubKeyMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<ChangeEcdsaPubKeyParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<ChangeEcdsaPubKeyParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2092,15 +2208,15 @@ impl ChangeTssECDSAPubKeyMethod {
 }
 
 impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         let pk_str = param
             .pub_key
@@ -2110,25 +2226,27 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
         if pub_key.len() != COMPRESSED_ECDSA_PUB_KEY_LENGTH {
             return Err(VmError::InvalidCompressedEcdsaPubKeyLength.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                AbiValue::from(&param.pub_key),
-                AbiValue::from(&param.old_pub_key_signature),
-                AbiValue::from(&param.new_pub_key_signature),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    AbiValue::from(&param.pub_key),
+                    AbiValue::from(&param.old_pub_key_signature),
+                    AbiValue::from(&param.new_pub_key_signature),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let param = self.unpack(&block.data)?;
         let pk_str = param
             .pub_key
@@ -2139,9 +2257,9 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
@@ -2158,14 +2276,14 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
         check_security_initialized(context)?;
         check_orchestrator_info_initialized(context)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
 
         // PR #347: Post-DynamicPlasmaSpork always emits 65-byte padded [0x04 || X(32) || Y(32)];
         // pre-DynamicPlasmaSpork preserves minimal-width X.Bytes() || Y.Bytes() for historical
         // TimeChallenge hash and stored base64 parity.
-        let d_pub_key_bytes: Vec<u8> = if context.is_dynamic_plasma_spork_enforced() {
+        let d_pub_key_bytes: Vec<u8> = if context.is_dynamic_plasma_spork_enforced()? {
             full_uncompressed.to_vec()
         } else {
             secp256k1_decompress_pubkey_minimal_coords(&pub_key)
@@ -2177,8 +2295,9 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
             if !bridge_info.allow_key_gen {
                 return Err(VmError::NotAllowedToChangeTss.into());
             }
-            let momentum = deal_with_err(context.get_frontier_momentum())
-                .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            let momentum = context
+                .get_frontier_momentum()?
+                .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
             let message = get_change_pub_key_message(
                 self.method_name,
                 NOM_CLASS,
@@ -2197,7 +2316,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 _ => false,
             };
             if !old_ok {
-                tracing::error!(
+                zerror!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidOldKeySignature"
@@ -2212,7 +2331,7 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
                 Err(_) => false,
             };
             if !new_ok {
-                tracing::error!(
+                zerror!(
                     target: targets::EMBEDDED,
                     contract = "bridge",
                     "ChangeTssECDSAPubKey-ErrInvalidNewKeySignature"
@@ -2222,8 +2341,11 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
 
             bridge_info.tss_nonce = bridge_info.tss_nonce.wrapping_add(1);
         } else {
-            let security_info =
-                definition::get_security_info_variable_with_params(&*storage, context.params())?;
+            let security_info = definition::get_security_info_variable_with_params(
+                &context.storage(),
+                context.params(),
+            )
+            .map_err(ExecError::from_revert_def)?;
             let params_hash = crypto::hash_bytes(&d_pub_key_bytes);
             let tc = time_challenge(
                 context,
@@ -2239,7 +2361,9 @@ impl EmbeddedMethod for ChangeTssECDSAPubKeyMethod {
         bridge_info.compressed_tss_ecdsa_pub_key = param.pub_key;
         bridge_info.decompressed_tss_ecdsa_pub_key = GoString::from(new_decompressed_pub_key);
         bridge_info.allow_key_gen = false;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2255,7 +2379,7 @@ pub struct ChangeAdministratorMethod {
 }
 
 impl ChangeAdministratorMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<Address> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Address> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2270,38 +2394,41 @@ impl ChangeAdministratorMethod {
 }
 
 impl EmbeddedMethod for ChangeAdministratorMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let address = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        let parsed = Address::parse(&address.to_string())?;
+        let parsed =
+            Address::parse(&address.to_string()).map_err(|e| ExecError::vm_panic(e.to_string()))?;
         if parsed.is_zero() {
             return Err(VmError::ForbiddenParam.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[address.into()])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[address.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let address = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
@@ -2319,7 +2446,9 @@ impl EmbeddedMethod for ChangeAdministratorMethod {
         }
 
         bridge_info.administrator = address;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2335,7 +2464,7 @@ pub struct SetAllowKeygenMethod {
 }
 
 impl SetAllowKeygenMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<bool> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<bool> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2350,34 +2479,36 @@ impl SetAllowKeygenMethod {
 }
 
 impl EmbeddedMethod for SetAllowKeygenMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let allow = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[allow.into()])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[allow.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let allow = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         check_security_initialized(context)?;
         check_bridge_halted(&bridge_info, context)?;
         let mut orchestrator_info = check_orchestrator_info_initialized(context)?;
@@ -2387,14 +2518,18 @@ impl EmbeddedMethod for SetAllowKeygenMethod {
         }
 
         bridge_info.allow_key_gen = allow;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         if allow {
             let momentum = context
                 .get_frontier_momentum()?
-                .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+                .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
             orchestrator_info.allow_key_gen_height = momentum.height;
-            deal_with_err(orchestrator_info.save(&*storage));
+            orchestrator_info
+                .save(&mut context.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
         }
 
         Ok(Vec::new())
@@ -2412,7 +2547,7 @@ pub struct SetOrchestratorInfoMethod {
 }
 
 impl SetOrchestratorInfoMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<OrchestratorInfoParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<OrchestratorInfoParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2443,15 +2578,15 @@ impl SetOrchestratorInfoMethod {
 }
 
 impl EmbeddedMethod for SetOrchestratorInfoMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         if param.key_gen_threshold == 0
             || param.confirmations_to_finality == 0
@@ -2460,42 +2595,47 @@ impl EmbeddedMethod for SetOrchestratorInfoMethod {
         {
             return Err(VmError::ForbiddenParam.into());
         }
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[
-                param.window_size.into(),
-                param.key_gen_threshold.into(),
-                param.confirmations_to_finality.into(),
-                param.estimated_momentum_time.into(),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[
+                    param.window_size.into(),
+                    param.key_gen_threshold.into(),
+                    param.confirmations_to_finality.into(),
+                    param.estimated_momentum_time.into(),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut orchestrator_info = definition::get_orchestrator_info_variable(&*storage)?;
+        let mut orchestrator_info = definition::get_orchestrator_info_variable(&context.storage())
+            .map_err(ExecError::from_revert_def)?;
         orchestrator_info.window_size = param.window_size;
         orchestrator_info.key_gen_threshold = param.key_gen_threshold;
         orchestrator_info.confirmations_to_finality = param.confirmations_to_finality;
         orchestrator_info.estimated_momentum_time = param.estimated_momentum_time;
-        deal_with_err(orchestrator_info.save(&*storage));
+        orchestrator_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2511,7 +2651,7 @@ pub struct SetBridgeMetadataMethod {
 }
 
 impl SetBridgeMetadataMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<GoString> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<GoString> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2526,43 +2666,47 @@ impl SetBridgeMetadataMethod {
 }
 
 impl EmbeddedMethod for SetBridgeMetadataMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let metadata = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if !is_json(metadata.as_bytes()) {
             return Err(VmError::InvalidJsonContent.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[AbiValue::from(&metadata)])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[AbiValue::from(&metadata)])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let metadata = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         bridge_info.metadata = metadata;
-        deal_with_err(bridge_info.save(&*storage));
+        bridge_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2578,7 +2722,7 @@ pub struct RevokeUnwrapRequestMethod {
 }
 
 impl RevokeUnwrapRequestMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<RevokeUnwrapParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<RevokeUnwrapParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2599,48 +2743,53 @@ impl RevokeUnwrapRequestMethod {
 }
 
 impl EmbeddedMethod for RevokeUnwrapRequestMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[param.transaction_hash.into(), param.log_index.into()],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[param.transaction_hash.into(), param.log_index.into()],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         let mut request = definition::get_unwrap_token_request_by_tx_hash_and_log(
-            &*storage,
+            &context.storage(),
             param.transaction_hash,
             param.log_index,
-        )?;
+        )
+        .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
         request.revoked = 1;
-        deal_with_err(request.save(&*storage));
+        request
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2656,7 +2805,7 @@ pub struct RedeemMethod {
 }
 
 impl RedeemMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<RedeemParam> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<RedeemParam> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2677,51 +2826,54 @@ impl RedeemMethod {
 }
 
 impl EmbeddedMethod for RedeemMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        block.data = ABI_BRIDGE.pack_method(
-            self.method_name,
-            &[param.transaction_hash.into(), param.log_index.into()],
-        )?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(
+                self.method_name,
+                &[param.transaction_hash.into(), param.log_index.into()],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let param = self.unpack(&send_block.data)?;
 
         can_perform_action(context)?;
 
-        let storage = context.storage();
         let mut request = definition::get_unwrap_token_request_by_tx_hash_and_log(
-            &*storage,
+            &context.storage(),
             param.transaction_hash,
             param.log_index,
-        )?;
+        )
+        .map_err(ExecError::from_revert_def)?;
         if request.redeemed > 0 || request.revoked > 0 {
             return Err(VmError::InvalidRedeemRequest.into());
         }
 
         let network = definition::get_network_info_variable(
-            &*storage,
+            &context.storage(),
             request.network_class,
             request.chain_id,
-        )?;
+        )
+        .map_err(ExecError::from_revert_def)?;
         if network.name.is_empty() {
             return Err(VmError::UnknownNetwork.into());
         }
@@ -2734,7 +2886,7 @@ impl EmbeddedMethod for RedeemMethod {
 
         let momentum = context
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
         if momentum
             .height
             .wrapping_sub(request.registration_momentum_height)
@@ -2744,35 +2896,45 @@ impl EmbeddedMethod for RedeemMethod {
         }
 
         request.redeemed = 1;
-        deal_with_err(request.save(&*storage));
+        request
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         let block = if pair.owned {
             AccountBlock {
                 address: BRIDGE_CONTRACT,
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 token_standard: pair.token_standard,
-                data: ABI_TOKEN.pack_method_panic(
-                    MINT_METHOD_NAME,
-                    &[
-                        pair.token_standard.into(),
-                        AbiValue::from(&request.amount),
-                        request.to_address.into(),
-                    ],
-                ),
+                data: ABI_TOKEN
+                    .pack_method(
+                        MINT_METHOD_NAME,
+                        &[
+                            pair.token_standard.into(),
+                            AbiValue::from(request.amount),
+                            request.to_address.into(),
+                        ],
+                    )
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             }
         } else {
-            let balance = context.get_balance(pair.token_standard)?;
+            let balance = I512::from_uint(context.get_balance(pair.token_standard)?.widen::<8>());
             if balance < request.amount {
                 return Err(VmError::InsufficientBalance.into());
             }
+            let payout_u256 = if request.amount.is_negative() {
+                None
+            } else {
+                request.amount.mag.try_narrow::<4>()
+            }
+            .ok_or_else(|| ExecError::vm_panic("redeem amount out of U256 range"))?;
             AccountBlock {
                 address: BRIDGE_CONTRACT,
                 to_address: request.to_address,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
-                amount: request.amount,
+                amount: WireInt::from_u256(payout_u256),
                 token_standard: pair.token_standard,
                 data: Vec::new(),
                 ..Default::default()
@@ -2794,7 +2956,7 @@ pub struct NominateGuardiansMethod {
 }
 
 impl NominateGuardiansMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<Vec<Address>> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Vec<Address>> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2809,62 +2971,68 @@ impl NominateGuardiansMethod {
 }
 
 impl EmbeddedMethod for NominateGuardiansMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let guardians = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
         if guardians.len() < params.min_guardians {
             return Err(VmError::InvalidGuardians.into());
         }
         for &address in &guardians {
-            let parsed = Address::parse(&address.to_string())?;
+            let parsed = Address::parse(&address.to_string())
+                .map_err(|e| ExecError::vm_panic(e.to_string()))?;
             if parsed.is_zero() {
                 return Err(VmError::ForbiddenParam.into());
             }
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[guardians.as_slice().into()])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[guardians.as_slice().into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn validate_send_block_dynamic_plasma(
         &self,
         block: &AccountBlock,
         params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<()> {
         let guardians = self.unpack(&block.data)?;
         check_nominated_guardians(&guardians, params)
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let mut guardians = self.unpack(&send_block.data)?;
 
-        if context.is_dynamic_plasma_spork_enforced() {
+        if context.is_dynamic_plasma_spork_enforced()? {
             check_nominated_guardians(&guardians, context.params())?;
         }
 
-        let storage = context.storage();
         let bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if send_block.address != bridge_info.administrator {
             return Err(VmError::PermissionDenied.into());
         }
 
-        let mut security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+        let mut security_info = definition::get_security_info_variable_with_params(
+            &context.storage(),
+            context.params(),
+        )
+        .map_err(ExecError::from_revert_def)?;
 
         guardians.sort_by_key(ToString::to_string);
 
@@ -2885,7 +3053,9 @@ impl EmbeddedMethod for NominateGuardiansMethod {
 
         security_info.guardians_votes = vec![Address::ZERO; guardians.len()];
         security_info.guardians = guardians;
-        deal_with_err(security_info.save(&*storage));
+        security_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2902,7 +3072,7 @@ pub struct ProposeAdministratorMethod {
 }
 
 impl ProposeAdministratorMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<Address> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<Address> {
         let mut vals = ABI_BRIDGE
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -2917,44 +3087,50 @@ impl ProposeAdministratorMethod {
 }
 
 impl EmbeddedMethod for ProposeAdministratorMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_simple)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let address = self.unpack(&block.data)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
-        let parsed = Address::parse(&address.to_string())?;
+        let parsed =
+            Address::parse(&address.to_string()).map_err(|e| ExecError::vm_panic(e.to_string()))?;
         if parsed.is_zero() {
             return Err(VmError::ForbiddenParam.into());
         }
-        block.data = ABI_BRIDGE.pack_method(self.method_name, &[address.into()])?;
-        Ok(())
+        let packed = ABI_BRIDGE
+            .pack_method(self.method_name, &[address.into()])
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
+        context: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
         self.validate_send_block(send_block, context.params())?;
         let proposed_address = self.unpack(&send_block.data)?;
 
-        let storage = context.storage();
         let mut bridge_info =
-            definition::get_bridge_info_variable_with_params(&*storage, context.params())?;
+            definition::get_bridge_info_variable_with_params(&context.storage(), context.params())
+                .map_err(ExecError::from_revert_def)?;
         if !bridge_info.administrator.is_zero() {
             return Err(VmError::NotEmergency.into());
         }
 
-        let mut security_info =
-            definition::get_security_info_variable_with_params(&*storage, context.params())?;
+        let mut security_info = definition::get_security_info_variable_with_params(
+            &context.storage(),
+            context.params(),
+        )
+        .map_err(ExecError::from_revert_def)?;
 
         let mut found = false;
         for (idx, guardian) in security_info.guardians.iter().enumerate() {
@@ -2973,16 +3149,20 @@ impl EmbeddedMethod for ProposeAdministratorMethod {
         let elected = tally_guardian_majority(
             &security_info.guardians_votes,
             security_info.guardians.len(),
-            context.is_dynamic_plasma_spork_enforced(),
+            context.is_dynamic_plasma_spork_enforced()?,
         )?;
 
         if let Some(voted_address) = elected {
             bridge_info.administrator = voted_address;
-            deal_with_err(bridge_info.save(&*storage));
+            bridge_info
+                .save(&mut context.storage_mut())
+                .map_err(ExecError::from_dwe_def)?;
             security_info.guardians_votes.fill(Address::ZERO);
         }
 
-        deal_with_err(security_info.save(&*storage));
+        security_info
+            .save(&mut context.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
         Ok(Vec::new())
     }
 }
@@ -2991,13 +3171,16 @@ impl EmbeddedMethod for ProposeAdministratorMethod {
 mod tests {
     use std::sync::Arc;
 
-    use k256::ecdsa::SigningKey as SecpSigningKey;
     use zenon_abi::definition::{
         SecurityInfoVariable, HALT_METHOD_NAME, REDEEM_UNWRAP_METHOD_NAME, SET_NETWORK_METHOD_NAME,
         SET_TOKEN_PAIR_METHOD, UNHALT_METHOD_NAME, UNWRAP_TOKEN_METHOD_NAME,
         UPDATE_WRAP_REQUEST_METHOD_NAME, WRAP_TOKEN_METHOD_NAME,
     };
-    use zenon_chain::store::Account;
+    use zenon_common::crypto::{
+        secp256k1_pubkey_compressed, secp256k1_pubkey_uncompressed,
+        secp256k1_sign_prehash_recoverable,
+    };
+    use zenon_common::encoding::encode_hex;
     use zenon_common::types::{Hash, PILLAR_CONTRACT};
 
     use super::*;
@@ -3011,7 +3194,7 @@ mod tests {
             address: PILLAR_CONTRACT,
             to_address: BRIDGE_CONTRACT,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::ZERO,
+            amount: WireInt::ZERO,
             data: ABI_BRIDGE.pack_method_panic(
                 CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
                 &[
@@ -3061,8 +3244,8 @@ mod tests {
         ];
 
         for (name, pk, expected) in cases {
-            let mut block = change_tss_pub_key_block(pk);
-            let res = method.validate_send_block(&mut block, &params);
+            let block = change_tss_pub_key_block(pk);
+            let res = method.validate_send_block(&block, &params);
             match expected {
                 None => assert!(res.is_ok(), "{name}: expected Ok, got {res:?}"),
                 Some(err) => assert!(
@@ -3148,16 +3331,31 @@ mod tests {
             method_name: CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
         };
         let off_curve = encode_base64_std(&[0u8; COMPRESSED_ECDSA_PUB_KEY_LENGTH]);
-        let mut block = change_tss_pub_key_block(&off_curve);
-        let err = method.receive_block(&mut ctx, &mut block).unwrap_err();
+        let block = change_tss_pub_key_block(&off_curve);
+        let err = method.receive_block(&mut ctx, &block).unwrap_err();
         assert!(err.is_vm_error(VmError::InvalidCompressedEcdsaPubKey));
     }
 
-    fn sign_ecdsa_b64(sk: &SecpSigningKey, msg: &[u8; 32]) -> String {
-        let (sig, recid) = sk.sign_prehash_recoverable(msg).unwrap();
-        let mut raw = [0u8; 65];
-        raw[..64].copy_from_slice(&sig.to_bytes());
-        raw[64] = recid.to_byte();
+    #[test]
+    fn get_change_pub_key_message_invalid_base64_returns_revert_msg() {
+        let err = get_change_pub_key_message(
+            CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
+            NOM_CLASS,
+            100,
+            0,
+            "!!!not-base64!!!",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecError::RevertMsg(_)),
+            "expected RevertMsg, got {err:?}"
+        );
+        assert!(err.is_revert());
+        assert!(!err.is_vm_run_panic());
+    }
+
+    fn sign_ecdsa_b64(prv: &[u8; 32], msg: &[u8; 32]) -> String {
+        let raw = secp256k1_sign_prehash_recoverable(prv, msg).unwrap();
         encode_base64_std(&raw)
     }
 
@@ -3165,11 +3363,8 @@ mod tests {
     fn bridge_wrap_update_unwrap_redeem_and_dp_sig_length_rules() {
         let mut prv = [0u8; 32];
         prv[31] = 9;
-        let sk = SecpSigningKey::from_slice(&prv).unwrap();
-        let compressed_b64 =
-            encode_base64_std(sk.verifying_key().to_encoded_point(true).as_bytes());
-        let decompressed_b64 =
-            encode_base64_std(sk.verifying_key().to_encoded_point(false).as_bytes());
+        let compressed_b64 = encode_base64_std(&secp256k1_pubkey_compressed(&prv).unwrap());
+        let decompressed_b64 = encode_base64_std(&secp256k1_pubkey_uncompressed(&prv).unwrap());
 
         let admin = Address::parse_panic("z1qph8dkja68pg3g6j4spwk9re0kjdkul0amwqnt");
         let user = Address::parse_panic("z1qzuej4d8292sstg38qpnca9tfpfmglqjryffpv");
@@ -3193,7 +3388,7 @@ mod tests {
             tss_nonce: 0,
             metadata: GoString::from("{}"),
         }
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
 
         let guardians: Vec<Address> = (1u8..=5)
@@ -3209,7 +3404,7 @@ mod tests {
             administrator_delay: 10,
             soft_delay: 10,
         }
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
 
         OrchestratorInfo {
@@ -3219,7 +3414,7 @@ mod tests {
             estimated_momentum_time: 10,
             allow_key_gen_height: 0,
         }
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
 
         let contract_hex = "0x1111111111111111111111111111111111111111";
@@ -3229,7 +3424,7 @@ mod tests {
         let set_net = SetNetworkMethod {
             method_name: SET_NETWORK_METHOD_NAME,
         };
-        let mut net_blk = AccountBlock {
+        let net_blk = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
@@ -3244,12 +3439,12 @@ mod tests {
             ),
             ..Default::default()
         };
-        set_net.receive_block(&mut ctx, &mut net_blk).unwrap();
+        set_net.receive_block(&mut ctx, &net_blk).unwrap();
 
         let set_pair = SetTokenPairMethod {
             method_name: SET_TOKEN_PAIR_METHOD,
         };
-        let mut pair_blk = AccountBlock {
+        let pair_blk = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
@@ -3262,7 +3457,7 @@ mod tests {
                     true.into(),
                     true.into(),
                     false.into(),
-                    AbiValue::BigInt(BigInt::from(100)),
+                    AbiValue::from(I512::from_u64(100)),
                     100u32.into(), // 1% fee
                     5u32.into(),   // 5 momentums redeem delay
                     AbiValue::from("{}"),
@@ -3271,48 +3466,44 @@ mod tests {
             ..Default::default()
         };
         // First call starts soft-delay time challenge.
-        set_pair.receive_block(&mut ctx, &mut pair_blk).unwrap();
+        set_pair.receive_block(&mut ctx, &pair_blk).unwrap();
         // Calling before delay elapses fails with TimeChallengeNotDue.
         m_store.set_height(110);
         assert!(set_pair
-            .receive_block(&mut ctx, &mut pair_blk)
+            .receive_block(&mut ctx, &pair_blk)
             .unwrap_err()
             .is_vm_error(VmError::TimeChallengeNotDue));
         // After height > 100 + 10, challenge succeeds.
         m_store.set_height(111);
-        set_pair.receive_block(&mut ctx, &mut pair_blk).unwrap();
+        set_pair.receive_block(&mut ctx, &pair_blk).unwrap();
 
         // WrapToken stores request with lowercased to_address and 1% fee.
         let wrap = WrapTokenMethod {
             method_name: WRAP_TOKEN_METHOD_NAME,
         };
         let wrap_id = Hash::new(b"wrap-1");
-        let mut wrap_blk = AccountBlock {
+        let wrap_blk = AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
             hash: wrap_id,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(10_000),
+            amount: WireInt::from_u64(10_000),
             data: ABI_BRIDGE.pack_method_panic(
                 WRAP_TOKEN_METHOD_NAME,
                 &[EVM_CLASS.into(), 1u32.into(), AbiValue::from(dest_hex)],
             ),
             ..Default::default()
         };
-        assert!(wrap
-            .receive_block(&mut ctx, &mut wrap_blk)
-            .unwrap()
-            .is_empty());
+        assert!(wrap.receive_block(&mut ctx, &wrap_blk).unwrap().is_empty());
 
-        let stored_req =
-            definition::get_wrap_token_request_by_id(&*ctx.storage(), wrap_id).unwrap();
+        let stored_req = definition::get_wrap_token_request_by_id(&ctx.storage(), wrap_id).unwrap();
         assert_eq!(stored_req.to_address, dest_hex.to_ascii_lowercase());
-        assert_eq!(stored_req.fee, BigInt::from(100));
+        assert_eq!(stored_req.fee, I512::from_u64(100));
 
         // Sign wrap request & verify UpdateWrapRequest + DP signature length cap.
         let contract_20 = evm_hex_to_address(contract_hex.as_bytes());
         let wrap_msg = get_wrap_token_request_message(&stored_req, &contract_20).unwrap();
-        let wrap_sig = sign_ecdsa_b64(&sk, &wrap_msg);
+        let wrap_sig = sign_ecdsa_b64(&prv, &wrap_msg);
         assert_eq!(wrap_sig.len(), ECDSA_SIGNATURE_STRING_MAX_LENGTH);
 
         let upd_wrap = UpdateWrapRequestMethod {
@@ -3334,7 +3525,7 @@ mod tests {
             .unwrap_err()
             .is_vm_error(VmError::InvalidEcdsaSignature));
 
-        let mut upd_blk = AccountBlock {
+        let upd_blk = AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
@@ -3346,9 +3537,9 @@ mod tests {
         assert!(upd_wrap
             .validate_send_block_dynamic_plasma(&upd_blk, &params)
             .is_ok());
-        upd_wrap.receive_block(&mut ctx, &mut upd_blk).unwrap();
+        upd_wrap.receive_block(&mut ctx, &upd_blk).unwrap();
         assert_eq!(
-            definition::get_wrap_token_request_by_id(&*ctx.storage(), wrap_id)
+            definition::get_wrap_token_request_by_id(&ctx.storage(), wrap_id)
                 .unwrap()
                 .signature,
             wrap_sig
@@ -3363,16 +3554,16 @@ mod tests {
             log_index: 3,
             to_address: user,
             token_address: GoString::from(token_hex),
-            amount: BigInt::from(500),
+            amount: I512::from_u64(500),
             signature: GoString::new(),
         };
         let unwrap_msg = get_unwrap_token_request_message(&unwrap_param).unwrap();
-        let unwrap_sig = sign_ecdsa_b64(&sk, &unwrap_msg);
+        let unwrap_sig = sign_ecdsa_b64(&prv, &unwrap_msg);
 
         let unwrap = UnwrapTokenMethod {
             method_name: UNWRAP_TOKEN_METHOD_NAME,
         };
-        let mut unwrap_blk = AccountBlock {
+        let unwrap_blk = AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(
@@ -3384,21 +3575,21 @@ mod tests {
                     3u32.into(),
                     user.into(),
                     AbiValue::from(token_hex),
-                    AbiValue::BigInt(BigInt::from(500)),
+                    AbiValue::from(I512::from_u64(500)),
                     AbiValue::from(unwrap_sig.as_str()),
                 ],
             ),
             ..Default::default()
         };
-        unwrap.receive_block(&mut ctx, &mut unwrap_blk).unwrap();
+        unwrap.receive_block(&mut ctx, &unwrap_blk).unwrap();
 
         // Redeem fails before delay, succeeds after delay with bridge balance.
-        ctx.set_balance(ZNN_TOKEN_STANDARD, &BigInt::from(1000))
+        ctx.set_balance(ZNN_TOKEN_STANDARD, U256::from_u64(1000))
             .unwrap();
         let redeem = RedeemMethod {
             method_name: REDEEM_UNWRAP_METHOD_NAME,
         };
-        let mut redeem_blk = AccountBlock {
+        let redeem_blk = AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE
@@ -3406,15 +3597,15 @@ mod tests {
             ..Default::default()
         };
         assert!(redeem
-            .receive_block(&mut ctx, &mut redeem_blk)
+            .receive_block(&mut ctx, &redeem_blk)
             .unwrap_err()
             .is_vm_error(VmError::InvalidRedeemPeriod));
 
         m_store.set_height(116); // 116 - 111 == 5 == redeem_delay
-        let payout = redeem.receive_block(&mut ctx, &mut redeem_blk).unwrap();
+        let payout = redeem.receive_block(&mut ctx, &redeem_blk).unwrap();
         assert_eq!(payout.len(), 1);
         assert_eq!(payout[0].to_address, user);
-        assert_eq!(payout[0].amount, BigInt::from(500));
+        assert_eq!(payout[0].amount, WireInt::from_u64(500));
         assert_eq!(payout[0].token_standard, ZNN_TOKEN_STANDARD);
 
         // Non-admin TSS-signed Halt increments tss_nonce, and admin Unhalt restores.
@@ -3422,32 +3613,32 @@ mod tests {
             method_name: HALT_METHOD_NAME,
         };
         let halt_msg = get_basic_method_message(HALT_METHOD_NAME, 0, NOM_CLASS, 100).unwrap();
-        let halt_sig = sign_ecdsa_b64(&sk, &halt_msg);
-        let mut halt_blk = AccountBlock {
+        let halt_sig = sign_ecdsa_b64(&prv, &halt_msg);
+        let halt_blk = AccountBlock {
             address: user,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE
                 .pack_method_panic(HALT_METHOD_NAME, &[AbiValue::from(halt_sig.as_str())]),
             ..Default::default()
         };
-        halt.receive_block(&mut ctx, &mut halt_blk).unwrap();
+        halt.receive_block(&mut ctx, &halt_blk).unwrap();
         let info =
-            definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+            definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
         assert!(info.halted);
         assert_eq!(info.tss_nonce, 1);
 
         let unhalt = UnhaltMethod {
             method_name: UNHALT_METHOD_NAME,
         };
-        let mut unhalt_blk = AccountBlock {
+        let unhalt_blk = AccountBlock {
             address: admin,
             to_address: BRIDGE_CONTRACT,
             data: ABI_BRIDGE.pack_method_panic(UNHALT_METHOD_NAME, &[]),
             ..Default::default()
         };
-        unhalt.receive_block(&mut ctx, &mut unhalt_blk).unwrap();
+        unhalt.receive_block(&mut ctx, &unhalt_blk).unwrap();
         let info2 =
-            definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+            definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
         assert!(!info2.halted);
         assert_eq!(info2.unhalted_at, 116);
     }
@@ -3460,15 +3651,13 @@ mod tests {
         for seed in 1u64..10000 {
             let mut prv = [0u8; 32];
             prv[24..32].copy_from_slice(&seed.to_be_bytes());
-            let sk = SecpSigningKey::from_slice(&prv).unwrap();
-            let uncompressed = sk.verifying_key().to_encoded_point(false);
-            let bytes = uncompressed.as_bytes();
-            if bytes[1] == 0 || bytes[33] == 0 {
-                let compressed = sk.verifying_key().to_encoded_point(true);
+            let uncompressed = secp256k1_pubkey_uncompressed(&prv).unwrap();
+            if uncompressed[1] == 0 || uncompressed[33] == 0 {
+                let compressed = secp256k1_pubkey_compressed(&prv).unwrap();
                 found = Some((
-                    encode_base64_std(compressed.as_bytes()),
-                    bytes.to_vec(),
-                    secp256k1_decompress_pubkey_minimal_coords(compressed.as_bytes()).unwrap(),
+                    encode_base64_std(&compressed),
+                    uncompressed.to_vec(),
+                    secp256k1_decompress_pubkey_minimal_coords(&compressed).unwrap(),
                 ));
                 break;
             }
@@ -3486,7 +3675,7 @@ mod tests {
         );
 
         let setup = |dp: bool| {
-            let (ctx, m_store, _) =
+            let (mut ctx, m_store, _) =
                 make_test_env(BRIDGE_CONTRACT, 10, 1000, 0, dp, Arc::clone(&params));
             let guardians: Vec<Address> = (1u8..=5)
                 .map(|i| {
@@ -3501,7 +3690,7 @@ mod tests {
                 administrator_delay: 5,
                 soft_delay: 5,
             }
-            .save(&*ctx.storage())
+            .save(&mut ctx.storage_mut())
             .unwrap();
             OrchestratorInfo {
                 window_size: 10,
@@ -3510,7 +3699,7 @@ mod tests {
                 estimated_momentum_time: 10,
                 allow_key_gen_height: 0,
             }
-            .save(&*ctx.storage())
+            .save(&mut ctx.storage_mut())
             .unwrap();
             (ctx, m_store)
         };
@@ -3535,12 +3724,12 @@ mod tests {
         // Pre-DP stores minimal-width (<65B) decompressed pubkey.
         {
             let (mut ctx, m_store) = setup(false);
-            let mut blk = make_blk();
-            method.receive_block(&mut ctx, &mut blk).unwrap();
+            let blk = make_blk();
+            method.receive_block(&mut ctx, &blk).unwrap();
             m_store.set_height(16);
-            method.receive_block(&mut ctx, &mut blk).unwrap();
+            method.receive_block(&mut ctx, &blk).unwrap();
             let info =
-                definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+                definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
             assert_eq!(
                 info.decompressed_tss_ecdsa_pub_key,
                 encode_base64_std(&minimal_lt_65)
@@ -3550,12 +3739,12 @@ mod tests {
         // Post-DP stores exact 65-byte padded decompressed pubkey.
         {
             let (mut ctx, m_store) = setup(true);
-            let mut blk = make_blk();
-            method.receive_block(&mut ctx, &mut blk).unwrap();
+            let blk = make_blk();
+            method.receive_block(&mut ctx, &blk).unwrap();
             m_store.set_height(16);
-            method.receive_block(&mut ctx, &mut blk).unwrap();
+            method.receive_block(&mut ctx, &blk).unwrap();
             let info =
-                definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+                definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
             assert_eq!(
                 info.decompressed_tss_ecdsa_pub_key,
                 encode_base64_std(&full_65)
@@ -3606,7 +3795,7 @@ mod tests {
         );
 
         let init_ctx = |dp: bool| {
-            let (ctx, m_store, _) = make_test_env(
+            let (mut ctx, m_store, _) = make_test_env(
                 BRIDGE_CONTRACT,
                 20,
                 1_000_000_000,
@@ -3627,7 +3816,7 @@ mod tests {
                 administrator_delay: 5,
                 soft_delay: 5,
             }
-            .save(&*ctx.storage())
+            .save(&mut ctx.storage_mut())
             .unwrap();
             OrchestratorInfo {
                 window_size: 10,
@@ -3636,7 +3825,7 @@ mod tests {
                 estimated_momentum_time: 10,
                 allow_key_gen_height: 0,
             }
-            .save(&*ctx.storage())
+            .save(&mut ctx.storage_mut())
             .unwrap();
             (ctx, m_store)
         };
@@ -3657,10 +3846,10 @@ mod tests {
         // 1. Pre-DP scenario matches Go oracle byte-for-byte.
         {
             let (mut ctx, m_store) = init_ctx(false);
-            let mut blk = make_admin_blk(short_x_b64);
-            change_tss.receive_block(&mut ctx, &mut blk).unwrap();
+            let blk = make_admin_blk(short_x_b64);
+            change_tss.receive_block(&mut ctx, &blk).unwrap();
             let tc = definition::get_time_challenge_info_variable(
-                &*ctx.storage(),
+                &ctx.storage(),
                 CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
             )
             .unwrap()
@@ -3668,9 +3857,9 @@ mod tests {
             assert_eq!(tc.params_hash, expected_unpadded_hash);
 
             m_store.set_height(26);
-            change_tss.receive_block(&mut ctx, &mut blk).unwrap();
+            change_tss.receive_block(&mut ctx, &blk).unwrap();
             let info =
-                definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+                definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
             assert_eq!(info.compressed_tss_ecdsa_pub_key, short_x_b64);
             assert_eq!(info.decompressed_tss_ecdsa_pub_key, expected_pre_decomp);
         }
@@ -3678,10 +3867,10 @@ mod tests {
         // 2. Post-DP scenario + non-admin AllowKeyGen rotation matches Go oracle byte-for-byte.
         {
             let (mut ctx, m_store) = init_ctx(true);
-            let mut blk = make_admin_blk(short_x_b64);
-            change_tss.receive_block(&mut ctx, &mut blk).unwrap();
+            let blk = make_admin_blk(short_x_b64);
+            change_tss.receive_block(&mut ctx, &blk).unwrap();
             let tc = definition::get_time_challenge_info_variable(
-                &*ctx.storage(),
+                &ctx.storage(),
                 CHANGE_TSS_ECDSA_PUB_KEY_METHOD_NAME,
             )
             .unwrap()
@@ -3689,23 +3878,23 @@ mod tests {
             assert_eq!(tc.params_hash, expected_padded_hash);
 
             m_store.set_height(26);
-            change_tss.receive_block(&mut ctx, &mut blk).unwrap();
+            change_tss.receive_block(&mut ctx, &blk).unwrap();
             let info =
-                definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+                definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
             assert_eq!(info.decompressed_tss_ecdsa_pub_key, expected_post_decomp);
 
             // AllowKeyGen + non-admin rotation to short-Y key using Go's exact signatures!
             let allow_kg = SetAllowKeygenMethod {
                 method_name: definition::SET_ALLOW_KEYGEN_METHOD_NAME,
             };
-            let mut allow_blk = AccountBlock {
+            let allow_blk = AccountBlock {
                 address: admin,
                 to_address: BRIDGE_CONTRACT,
                 data: ABI_BRIDGE
                     .pack_method_panic(definition::SET_ALLOW_KEYGEN_METHOD_NAME, &[true.into()]),
                 ..Default::default()
             };
-            allow_kg.receive_block(&mut ctx, &mut allow_blk).unwrap();
+            allow_kg.receive_block(&mut ctx, &allow_blk).unwrap();
 
             let new_compressed = post_rot["new_compressed_b64"].as_str().unwrap();
             let new_decompressed = post_rot["new_decompressed_b64"].as_str().unwrap();
@@ -3721,9 +3910,9 @@ mod tests {
                 new_compressed,
             )
             .unwrap();
-            assert_eq!(hex::encode(computed_msg), expected_rot_msg);
+            assert_eq!(encode_hex(&computed_msg), expected_rot_msg);
 
-            let mut rot_blk = AccountBlock {
+            let rot_blk = AccountBlock {
                 address: non_admin,
                 to_address: BRIDGE_CONTRACT,
                 data: ABI_BRIDGE.pack_method_panic(
@@ -3736,10 +3925,10 @@ mod tests {
                 ),
                 ..Default::default()
             };
-            change_tss.receive_block(&mut ctx, &mut rot_blk).unwrap();
+            change_tss.receive_block(&mut ctx, &rot_blk).unwrap();
 
             let after =
-                definition::get_bridge_info_variable_with_params(&*ctx.storage(), &params).unwrap();
+                definition::get_bridge_info_variable_with_params(&ctx.storage(), &params).unwrap();
             assert_eq!(after.compressed_tss_ecdsa_pub_key, new_compressed);
             assert_eq!(after.decompressed_tss_ecdsa_pub_key, new_decompressed);
             assert_eq!(after.tss_nonce, 1);

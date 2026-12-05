@@ -6,12 +6,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::http::{
-    header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
+
+use crate::rpc::transport::client as http_client;
+use crate::rpc::transport::conn::{BodyOverflow, ConnInfo, Handler, RequestHead};
+use crate::rpc::transport::http::{
+    header, to_bytes, Body, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard,
+    StatusCode,
 };
-use parking_lot::Mutex;
-use tokio_util::sync::CancellationToken;
+use crate::rpc::transport::url::parse_url;
 
 use crate::rpc::server::errors::{HttpError, RpcCallError};
 use crate::rpc::server::json::{error_message, JsonRpcMessage};
@@ -78,7 +82,7 @@ impl HttpAdmittedMarker {
 
 /// Builds the HTTP 503 response with `Content-Type: application/json`, `Connection: close`,
 /// and JSON-RPC error code `-32005` (`id: null`), matching Go `OverloadedHTTP`.
-pub fn overloaded_http_response() -> Response<Body> {
+pub fn overloaded_http_response() -> Response {
     let err = error_message(&RpcCallError::server_overloaded());
     let mut body = serde_json::to_vec(&err).unwrap_or_default();
     body.push(b'\n');
@@ -237,7 +241,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn plain_text_error(status: StatusCode, msg: &str) -> Response<Body> {
+fn plain_text_error(status: StatusCode, msg: &str) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -247,7 +251,7 @@ fn plain_text_error(status: StatusCode, msg: &str) -> Response<Body> {
 
 /// Serves an HTTP JSON-RPC request through `server`, acquiring an admission slot unless
 /// the request already carries [`HttpAdmittedMarker`] for `server`.
-pub async fn serve_http(server: &Server, req: Request<Body>) -> Response<Body> {
+pub async fn serve_http(server: &Server, req: Request) -> Response {
     let already_admitted = req
         .extensions()
         .get::<HttpAdmittedMarker>()
@@ -264,10 +268,11 @@ pub async fn serve_http(server: &Server, req: Request<Body>) -> Response<Body> {
 }
 
 /// Serves an already-admitted HTTP JSON-RPC request.
-pub async fn serve_admitted_http(server: &Server, req: Request<Body>) -> Response<Body> {
+pub async fn serve_admitted_http(server: &Server, req: Request) -> Response {
     let method = req.method().clone();
     let headers = req.headers().clone();
     let uri = req.uri().clone();
+    let body_overflowed = req.extensions().get::<BodyOverflow>().is_some();
     let content_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -295,7 +300,12 @@ pub async fn serve_admitted_http(server: &Server, req: Request<Body>) -> Respons
             .expect("valid 204");
     }
 
-    let mut ctx = RpcContext::new(CancellationToken::new());
+    let cancel = req
+        .extensions()
+        .get::<crate::rpc::transport::conn::ClientCancel>()
+        .map(|c| c.0.child_token())
+        .unwrap_or_default();
+    let mut ctx = RpcContext::new(cancel);
     ctx.scheme = Some(format!("{:?}", req.version()));
     ctx.local = headers
         .get(header::HOST)
@@ -311,8 +321,8 @@ pub async fn serve_admitted_http(server: &Server, req: Request<Body>) -> Respons
         .map(ToOwned::to_owned);
 
     let body_bytes = match to_bytes(req.into_body(), MAX_REQUEST_CONTENT_LENGTH).await {
-        Ok(b) => b,
-        Err(_) => {
+        Ok(b) if !body_overflowed => b,
+        _ => {
             return plain_text_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &format!("content length too large (>{MAX_REQUEST_CONTENT_LENGTH})"),
@@ -320,7 +330,8 @@ pub async fn serve_admitted_http(server: &Server, req: Request<Body>) -> Respons
         }
     };
 
-    // Cancel `ctx` immediately if Hyper/Axum drops this request future on client disconnect.
+    // Cancel `ctx` immediately if the connection loop drops this request future because the
+    // client disconnected.
     let _cancel_on_drop = CancelOnDrop(ctx.cancel.clone());
     let reply = server.serve_single_request_bytes(ctx, &body_bytes).await;
     let body = match reply {
@@ -332,6 +343,34 @@ pub async fn serve_admitted_http(server: &Server, req: Request<Body>) -> Respons
         .header(header::CONTENT_TYPE, CONTENT_TYPE)
         .body(body)
         .expect("valid json-rpc http response")
+}
+
+/// Connection-level [`Handler`] serving every request through `server`: the admission slot is
+/// taken from the request head BEFORE the body is read (a saturated server answers `503`/
+/// `-32005` at once without waiting for the body) and held until the reply has been written.
+#[derive(Clone)]
+pub struct RpcHttpHandler(pub Arc<Server>);
+
+impl Handler for RpcHttpHandler {
+    fn admit(
+        &self,
+        _head: &RequestHead<'_>,
+        _info: &ConnInfo,
+    ) -> Result<Option<ResponseGuard>, Response> {
+        match self.0.try_acquire_http_slot() {
+            Some(permit) => Ok(Some(Box::new(permit))),
+            None => Err(overloaded_http_response()),
+        }
+    }
+
+    fn call(&self, mut req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
+        let server = Arc::clone(&self.0);
+        Box::pin(async move {
+            req.extensions_mut()
+                .insert(HttpAdmittedMarker::for_server(&server));
+            serve_admitted_http(&server, req).await
+        })
+    }
 }
 
 /// Validates an HTTP batch reply against the sent batch messages (matching Go `checkBatchResponse`).
@@ -366,19 +405,17 @@ pub fn check_batch_response(
 
 /// HTTP transport state held by an HTTP `Client`.
 pub(crate) struct HttpTransport {
-    client: reqwest::Client,
     url: String,
     headers: Mutex<HashMap<String, String>>,
 }
 
 impl HttpTransport {
-    pub fn new(url: String, client: reqwest::Client) -> Result<Arc<Self>, RpcCallError> {
-        let _ = url::Url::parse(&url).map_err(|e| RpcCallError::Transport(e.to_string()))?;
+    pub fn new(url: String) -> Result<Arc<Self>, RpcCallError> {
+        let _ = parse_url(&url).map_err(|e| RpcCallError::Transport(e.to_string()))?;
         let mut headers = HashMap::new();
         headers.insert("accept".to_owned(), CONTENT_TYPE.to_owned());
         headers.insert("content-type".to_owned(), CONTENT_TYPE.to_owned());
         Ok(Arc::new(Self {
-            client,
             url,
             headers: Mutex::new(headers),
         }))
@@ -396,55 +433,31 @@ impl HttpTransport {
         timeout: Option<Duration>,
         body: &str,
     ) -> Result<Vec<u8>, RpcCallError> {
-        let body = body.as_bytes().to_vec();
         let header_snapshot: Vec<(String, String)> = {
             let h = self.headers.lock();
             h.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
-
-        let mut req = self.client.post(&self.url).body(body);
-        for (k, v) in header_snapshot {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) {
-                req = req.header(name, val);
+        let resp = tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(RpcCallError::Transport("context canceled".to_owned()));
             }
-        }
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-
-        let mut resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(RpcCallError::Transport("context canceled".to_owned())),
-            res = req.send() => res.map_err(|e| RpcCallError::Transport(e.to_string()))?,
+            res = http_client::request(
+                "POST",
+                &self.url,
+                &header_snapshot,
+                body.as_bytes(),
+                timeout,
+                usize::MAX,
+                MAX_HTTP_ERROR_BODY_SIZE,
+            ) => res.map_err(|e| RpcCallError::Transport(e.to_string()))?,
         };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let mut buf = Vec::new();
-            while let Ok(Some(bytes)) = resp.chunk().await {
-                let remaining = MAX_HTTP_ERROR_BODY_SIZE.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
-                }
-                let take = remaining.min(bytes.len());
-                buf.extend_from_slice(&bytes[..take]);
-                if buf.len() >= MAX_HTTP_ERROR_BODY_SIZE {
-                    break;
-                }
-            }
+        if !resp.status.is_success() {
             return Err(RpcCallError::Http(HttpError {
-                status_code: status.as_u16(),
-                status: status.to_string(),
-                body: buf,
+                status_code: resp.status.as_u16(),
+                status: resp.status.to_string(),
+                body: resp.body,
             }));
         }
-
-        let bytes = tokio::select! {
-            _ = cancel.cancelled() => return Err(RpcCallError::Transport("context canceled".to_owned())),
-            res = resp.bytes() => res.map_err(|e| RpcCallError::Transport(e.to_string()))?,
-        };
-        Ok(bytes.to_vec())
+        Ok(resp.body)
     }
 }

@@ -4,27 +4,18 @@
 //! `rpc_test`, `rpc_defaults_test`, `rpc_hygiene_test`, `node_constructor_test`,
 //! `node_stop_test`, and `node_race_test`.
 
-use std::fs::OpenOptions;
-use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::http::{header, HeaderValue, Method, Request, StatusCode};
-use flate2::read::GzDecoder;
-use fs2::FileExt as _;
-use futures::{SinkExt as _, StreamExt as _};
 use serde_json::Value;
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::sync::Notify;
 use zenon_chain::Chain;
+use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
 use zenon_consensus::Consensus;
 use zenon_p2p::{discover::Node as P2pNode, P2pError, Peer, Server as P2pServer};
@@ -46,11 +37,15 @@ use crate::node::rpcstack::{
     HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
+use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
     Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
+use crate::rpc::transport::gzip::gunzip;
+use crate::rpc::transport::http::{header, Body, Method, Request, StatusCode};
+use crate::rpc::transport::ws::{Message as WsMessage, WebSocket, WsError};
 use crate::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
 
 const PING_REQ: &str = r#"{"jsonrpc":"2.0","id":7,"method":"probe.ping","params":[]}"#;
@@ -124,7 +119,7 @@ impl StubP2pServer {
 }
 
 impl P2pServer for StubP2pServer {
-    fn start(&self) -> futures::future::BoxFuture<'_, Result<(), P2pError>> {
+    fn start(&self) -> crate::BoxFuture<'_, Result<(), P2pError>> {
         let err = self.start_err.clone();
         Box::pin(async move {
             match err {
@@ -134,7 +129,7 @@ impl P2pServer for StubP2pServer {
         })
     }
 
-    fn stop(&self) -> futures::future::BoxFuture<'_, ()> {
+    fn stop(&self) -> crate::BoxFuture<'_, ()> {
         self.stopped.store(true, Ordering::SeqCst);
         Box::pin(async {})
     }
@@ -198,7 +193,7 @@ impl Zenon for StubZenon {
         })
     }
 
-    fn chain(&self) -> Arc<dyn Chain> {
+    fn chain(&self) -> Arc<Chain> {
         unreachable!("stub zenon chain unused")
     }
     fn consensus(&self) -> Arc<dyn Consensus> {
@@ -236,15 +231,12 @@ async fn free_port() -> i64 {
     i64::from(listener.local_addr().unwrap().port())
 }
 
-fn try_lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
-    let f = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(".lock"))?;
-    f.try_lock_exclusive()?;
-    Ok(f)
+fn try_lock_dir(dir: &Path) -> Result<DirLock, FileLockError> {
+    DirLock::acquire(dir, ".lock")
+}
+
+fn scratch_dir() -> ScratchDir {
+    ScratchDir::new("zenon-node-test").unwrap()
 }
 
 fn assert_pong(raw: &[u8]) {
@@ -258,26 +250,19 @@ fn assert_pong(raw: &[u8]) {
 async fn post_json_rpc(
     addr: &str,
     headers: &[(&str, &str)],
-) -> (u16, axum::http::HeaderMap, Vec<u8>) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
-    let mut req = client
-        .post(format!("http://{addr}/"))
-        .header("content-type", "application/json")
-        .body(PING_REQ);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let resp = req.send().await.expect("http POST failed");
-    let status = resp.status().as_u16();
-    let hdrs = resp.headers().clone();
-    let body = resp.bytes().await.unwrap().to_vec();
-    (status, hdrs, body)
+) -> (u16, crate::rpc::transport::http::HeaderMap, Vec<u8>) {
+    let resp = http_post(
+        &format!("http://{addr}/"),
+        headers,
+        PING_REQ.as_bytes(),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    .expect("http POST failed");
+    (resp.status.as_u16(), resp.headers, resp.body)
 }
 
-/// Raw HTTP/1.1 POST over TCP (supports custom `Host` header without reqwest rewriting it).
+/// Raw HTTP/1.0 POST over TCP (supports a custom `Host` header).
 async fn raw_http_post(
     addr: &str,
     host: Option<&str>,
@@ -339,27 +324,19 @@ async fn read_http_status(stream: &mut TcpStream, timeout: Duration) -> Result<u
 }
 
 async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String> {
-    let mut req = format!("ws://{addr}")
-        .into_client_request()
-        .map_err(|e| e.to_string())?;
-    if let Some(orig) = origin {
-        req.headers_mut().insert(
-            "Origin",
-            HeaderValue::from_str(orig).map_err(|e| e.to_string())?,
-        );
-    }
-    let (mut ws, _) = tokio::time::timeout(
+    let headers: Vec<(&str, &str)> = origin.map(|o| ("Origin", o)).into_iter().collect();
+    let mut ws = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio_tungstenite::connect_async(req),
+        ws_connect_with(&format!("ws://{addr}"), &headers),
     )
     .await
     .map_err(|_| "dial timeout".to_owned())?
     .map_err(|e| e.to_string())?;
 
-    ws.send(WsMessage::Text(PING_REQ.into()))
+    ws.send(WsMessage::Text(PING_REQ.to_owned()))
         .await
         .map_err(|e| e.to_string())?;
-    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
         .await
         .map_err(|_| "read timeout".to_owned())?
         .ok_or_else(|| "eof".to_owned())?
@@ -368,31 +345,30 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
         WsMessage::Text(t) => assert_pong(t.as_bytes()),
         other => return Err(format!("unexpected ws frame: {other:?}")),
     }
-    let _ = ws.close(None).await;
+    let _ = ws.send(WsMessage::Close(None)).await;
     Ok(())
 }
 
-async fn dial_ws_keep_open(
-    addr: &str,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
-    Box<tokio_tungstenite::tungstenite::Error>,
-> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
-        .await
-        .map_err(Box::new)?;
-    ws.send(WsMessage::Text(PING_REQ.into()))
-        .await
-        .map_err(Box::new)?;
-    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+async fn dial_ws_keep_open(addr: &str) -> Result<WebSocket, WsError> {
+    let mut ws = ws_connect_with(&format!("ws://{addr}"), &[]).await?;
+    ws.send(WsMessage::Text(PING_REQ.to_owned())).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
         .await
         .expect("ws read timeout")
-        .expect("ws eof")
-        .map_err(Box::new)?;
+        .expect("ws eof")?;
     if let WsMessage::Text(t) = reply {
         assert_pong(t.as_bytes());
     }
     Ok(ws)
+}
+
+/// Dials a WebSocket expecting the handshake to be refused, returning the HTTP status.
+async fn dial_ws_refused_status(addr: &str) -> u16 {
+    match ws_connect_with(&format!("ws://{addr}"), &[]).await {
+        Ok(_) => panic!("handshake must be refused"),
+        Err(WsError::Status(code)) => code,
+        Err(other) => panic!("expected HTTP refusal, got {other:?}"),
+    }
 }
 
 fn new_rpc_test_node(rpc_cfg: RPCConfig) -> Arc<Node> {
@@ -658,22 +634,18 @@ async fn test_max_ws_connections_per_ip_refuses_excess() {
     let mut c2 = dial_ws_keep_open(&addr).await.unwrap();
 
     // Third concurrent WS connection from same loopback IP must be refused with HTTP 429.
-    let err = tokio_tungstenite::connect_async(format!("ws://{addr}"))
-        .await
-        .expect_err("third handshake must be refused");
-    match err {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        }
-        other => panic!("expected HTTP 429 refusal, got {other:?}"),
-    }
+    // third handshake must be refused.
+    assert_eq!(
+        dial_ws_refused_status(&addr).await,
+        StatusCode::TOO_MANY_REQUESTS.as_u16()
+    );
 
-    let _ = c1.close(None).await;
+    let _ = c1.send(WsMessage::Close(None)).await;
     drop(c1);
     // Closing one frees the slot for a new connection.
     let mut c3 = dial_ws_keep_open(&addr).await.unwrap();
-    let _ = c2.close(None).await;
-    let _ = c3.close(None).await;
+    let _ = c2.send(WsMessage::Close(None)).await;
+    let _ = c3.send(WsMessage::Close(None)).await;
     drop(c2);
     drop(c3);
     h.stop().await;
@@ -699,17 +671,13 @@ async fn test_enable_ws_applies_per_ip_limit() {
     let mut first = dial_ws_keep_open(&addr).await.unwrap();
 
     // Second handshake from the same loopback IP must be refused with HTTP 429.
-    let err = tokio_tungstenite::connect_async(format!("ws://{addr}"))
-        .await
-        .expect_err("second handshake must be refused");
-    match err {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        }
-        other => panic!("expected HTTP 429 refusal, got {other:?}"),
-    }
+    // second handshake must be refused.
+    assert_eq!(
+        dial_ws_refused_status(&addr).await,
+        StatusCode::TOO_MANY_REQUESTS.as_u16()
+    );
 
-    let _ = first.close(None).await;
+    let _ = first.send(WsMessage::Close(None)).await;
     drop(first);
     h.stop().await;
 }
@@ -774,7 +742,7 @@ async fn test_http_server_stop_closes_websocket_connections() {
         assert!(!h.rpc_allowed());
 
         // An established WS connection must observe close/EOF promptly, never time out.
-        let next = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        let next = tokio::time::timeout(Duration::from_secs(3), ws.recv())
             .await
             .expect("WS connection stayed open after stop");
         match next {
@@ -1006,8 +974,9 @@ async fn test_http_admission_covers_gzip_close() {
         b.body(Body::from(MODULES_REQ)).unwrap()
     };
 
-    // Start a gzipped request and read ONLY the first chunk (10-byte gzip header), pausing
-    // before the compressed body + gzip footer chunk is consumed.
+    // Serve a gzipped request but do not write (consume) its response yet: the admission slot is
+    // attached to the response, so it stays held until the gzip body (header, deflate stream
+    // and RFC 1952 footer) has been fully written by the connection.
     let resp = handler.serve(make_req(true)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -1016,22 +985,17 @@ async fn test_http_admission_covers_gzip_close() {
             .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
-    let mut body_stream = resp.into_body().into_data_stream();
-    let first_chunk = body_stream
-        .next()
-        .await
-        .expect("gzip header chunk")
-        .unwrap();
-    assert_eq!(
-        first_chunk.len(),
-        10,
-        "first chunk should be RFC 1952 gzip header"
+    let all_gzip = resp.body().as_bytes().to_vec();
+    assert!(
+        all_gzip.len() > 18,
+        "gzip body must carry the 10-byte RFC 1952 header and 8-byte footer"
     );
+    assert_eq!(&all_gzip[..3], &[0x1f, 0x8b, 0x08], "RFC 1952 gzip header");
 
-    // While the gzip tail has not finished streaming, the single admission slot MUST still be held.
+    // While the gzip response has not finished writing, the single admission slot MUST still be held.
     let refused = handler.serve(make_req(false)).await;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let refused_bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+    let refused_bytes = crate::rpc::transport::http::to_bytes(refused.into_body(), usize::MAX)
         .await
         .unwrap();
     let refused_text = String::from_utf8_lossy(&refused_bytes);
@@ -1040,23 +1004,15 @@ async fn test_http_admission_covers_gzip_close() {
         "expected -32005 overload body, got {refused_text:?}"
     );
 
-    // Finish reading the gzip tail + EOF.
-    let mut all_gzip = first_chunk.to_vec();
-    while let Some(chunk) = body_stream.next().await {
-        all_gzip.extend_from_slice(&chunk.unwrap());
-    }
-    drop(body_stream);
-
     // Verify the gzip output decompresses cleanly to valid JSON.
-    let mut decoder = GzDecoder::new(&all_gzip[..]);
-    let mut decoded = String::new();
-    decoder.read_to_string(&mut decoded).unwrap();
+    let decoded = String::from_utf8(gunzip(&all_gzip).unwrap()).unwrap();
     assert!(decoded.contains("\"rpc\""), "decoded gzip body: {decoded}");
 
-    // Slot is now free: next request returns 200 OK.
+    // Finishing the response (written or dropped) releases the slot: next request returns 200 OK.
+    drop(resp);
     let ok = handler.serve(make_req(false)).await;
     assert_eq!(ok.status(), StatusCode::OK);
-    let _ = axum::body::to_bytes(ok.into_body(), usize::MAX)
+    let _ = crate::rpc::transport::http::to_bytes(ok.into_body(), usize::MAX)
         .await
         .unwrap();
     h.stop().await;
@@ -1075,27 +1031,28 @@ async fn test_http_admission_refusal_applies_cors() {
         },
     )
     .unwrap();
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    h.start().await.unwrap();
     let handler = h.http_handler().unwrap();
+    let addr = h.listen_addr();
 
-    // Hold the single slot with an in-flight streaming request body.
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-    let stream = tokio_stream_from_mpsc(rx);
-    let held_req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::HOST, "127.0.0.1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ORIGIN, ALLOWED)
-        .body(Body::from_stream(stream))
-        .unwrap();
+    // Hold the single slot with an in-flight request whose body is still streaming in: the
+    // connection admits a request from its head, before reading the body.
+    const HELD_HEAD: &[u8] = br#"{"jsonrpc":"2.0","#;
+    const HELD_TAIL: &[u8] = br#""id":1,"method":"rpc.modules","params":[]}"#;
+    let mut held = TcpStream::connect(&addr).await.unwrap();
+    held.write_all(
+        format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nOrigin: {ALLOWED}\r\nContent-Length: {}\r\n\r\n",
+            HELD_HEAD.len() + HELD_TAIL.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
 
-    let h_clone = handler.clone();
-    let held_task = tokio::spawn(async move { h_clone.serve(held_req).await });
-
-    // Send first fragment; once the channel drains it, the handler is holding the slot.
-    tx.send(Ok(Bytes::from_static(br#"{"jsonrpc":"2.0","#)))
-        .await
-        .unwrap();
+    // Send first fragment; once the head is parsed, the connection holds the slot.
+    held.write_all(HELD_HEAD).await.unwrap();
     for _ in 0..50 {
         if handler.server().http_requests_in_flight() == 1 {
             break;
@@ -1132,7 +1089,7 @@ async fn test_http_admission_refusal_applies_cors() {
             .and_then(|v| v.to_str().ok()),
         Some("close")
     );
-    let b1 = axum::body::to_bytes(r1.into_body(), usize::MAX)
+    let b1 = crate::rpc::transport::http::to_bytes(r1.into_body(), usize::MAX)
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&b1).contains("-32005"));
@@ -1156,37 +1113,23 @@ async fn test_http_admission_refusal_applies_cors() {
         .headers()
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
-    let b3 = axum::body::to_bytes(r3.into_body(), usize::MAX)
+    let b3 = crate::rpc::transport::http::to_bytes(r3.into_body(), usize::MAX)
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&b3).contains("-32005"));
 
     // Finish held request body and verify 200 OK + ACAO.
-    tx.send(Ok(Bytes::from_static(
-        br#""id":1,"method":"rpc.modules","params":[]}"#,
-    )))
-    .await
-    .unwrap();
-    drop(tx);
-    let held_resp = held_task.await.unwrap();
-    assert_eq!(held_resp.status(), StatusCode::OK);
-    assert_eq!(
-        held_resp
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .and_then(|v| v.to_str().ok()),
-        Some(ALLOWED)
+    held.write_all(HELD_TAIL).await.unwrap();
+    let (status, head, body) = read_raw_response(&mut held, Duration::from_secs(3)).await;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("access-control-allow-origin: {ALLOWED}")),
+        "held response must carry ACAO: {head:?}"
     );
-    let _ = axum::body::to_bytes(held_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("\"rpc\""));
+    drop(held);
     h.stop().await;
-}
-
-fn tokio_stream_from_mpsc(
-    mut rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
-) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> {
-    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
 // ---------------------------------------------------------------------------
@@ -1942,14 +1885,33 @@ async fn test_rpc_exposure_warning() {
         );
     }
 
-    async fn start_layout_node(shared: bool, mutate: impl FnOnce(&mut RPCConfig)) -> Arc<Node> {
-        let mut cfg = default_node_config().rpc;
-        cfg.http_port = 0;
-        cfg.ws_port = if shared { 0 } else { free_port().await };
-        mutate(&mut cfg);
-        let n = new_rpc_test_node(cfg);
-        n.start_rpc(&probe_apis()).await.unwrap();
-        n
+    /// Starts HTTP and WS on one shared listener (both ports `0`) or on two distinct ones.
+    ///
+    /// The distinct layout needs a fixed non-zero WS port (two `0` ports mean a shared
+    /// listener), which a concurrently running test can bind between `free_port()` probing it
+    /// and the WS server binding it; a bind that loses that race is retried on a fresh port.
+    async fn start_layout_node(shared: bool, mutate: impl Fn(&mut RPCConfig)) -> Arc<Node> {
+        const MAX_PORT_RACES: usize = 16;
+        let mut attempt = 0;
+        loop {
+            let mut cfg = default_node_config().rpc;
+            cfg.http_port = 0;
+            cfg.ws_port = if shared { 0 } else { free_port().await };
+            mutate(&mut cfg);
+            let n = new_rpc_test_node(cfg);
+            match n.start_rpc(&probe_apis()).await {
+                Ok(()) => return n,
+                Err(NodeError::Io(err))
+                    if !shared
+                        && err.kind() == std::io::ErrorKind::AddrInUse
+                        && attempt < MAX_PORT_RACES =>
+                {
+                    n.stop_rpc().await;
+                    attempt += 1;
+                }
+                Err(err) => panic!("start_rpc (shared={shared}): {err}"),
+            }
+        }
     }
 
     type Mutator = Box<dyn Fn(&mut RPCConfig)>;
@@ -2556,13 +2518,13 @@ async fn test_http_server_stop_bounds_in_flight_request() {
     let addr = h.listen_addr();
 
     let client_task = tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        client
-            .post(format!("http://{addr}/"))
-            .header("content-type", "application/json")
-            .body(r#"{"jsonrpc":"2.0","id":1,"method":"probe.block","params":[]}"#)
-            .send()
-            .await
+        http_post(
+            &format!("http://{addr}/"),
+            &[],
+            br#"{"jsonrpc":"2.0","id":1,"method":"probe.block","params":[]}"#,
+            None,
+        )
+        .await
     });
 
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
@@ -2605,7 +2567,7 @@ async fn test_http_server_stop_bounds_in_flight_request() {
 
 #[test]
 fn test_new_node_error_releases_data_dir_lock() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.genesis_file = dir
@@ -2618,12 +2580,12 @@ fn test_new_node_error_releases_data_dir_lock() {
 
     // Cleanup guard must have released `.lock`.
     let lock = try_lock_dir(dir.path()).expect("data-dir lock still held after failed Node::new");
-    let _ = lock.unlock();
+    drop(lock);
 }
 
 #[test]
 fn test_new_node_fails_when_data_dir_locked() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let held = try_lock_dir(dir.path()).unwrap();
 
     let mut cfg = default_node_config();
@@ -2638,7 +2600,7 @@ fn test_new_node_fails_when_data_dir_locked() {
         .err()
         .expect("Node::new must fail when dataDir is locked");
     assert!(matches!(err, NodeError::DataDirUsed), "got {err:?}");
-    let _ = held.unlock();
+    drop(held);
 }
 
 // ---------------------------------------------------------------------------
@@ -2647,7 +2609,7 @@ fn test_new_node_fails_when_data_dir_locked() {
 
 #[tokio::test]
 async fn test_stop_runs_all_steps_despite_errors() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
 
@@ -2672,7 +2634,7 @@ async fn test_stop_runs_all_steps_despite_errors() {
     );
     // Lock must be released.
     let lock = try_lock_dir(dir.path()).expect("lock still held after stop");
-    let _ = lock.unlock();
+    drop(lock);
     // wait() must return immediately.
     tokio::time::timeout(Duration::from_secs(2), n.wait())
         .await
@@ -2683,7 +2645,7 @@ async fn test_stop_runs_all_steps_despite_errors() {
 
 #[tokio::test]
 async fn test_stop_joins_errors_from_multiple_subsystems() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
 
@@ -2698,13 +2660,13 @@ async fn test_stop_joins_errors_from_multiple_subsystems() {
         "missing zenon sentinel: {err}"
     );
     let lock = try_lock_dir(dir.path()).expect("lock still held");
-    let _ = lock.unlock();
+    drop(lock);
     n.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_stop_failing_core_still_cleans_up() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
 
@@ -2719,7 +2681,7 @@ async fn test_stop_failing_core_still_cleans_up() {
     assert!(err.to_string().contains("core stop boom"), "err={err}");
     assert!(TcpStream::connect(&addr).await.is_err());
     let lock = try_lock_dir(dir.path()).expect("lock still held");
-    let _ = lock.unlock();
+    drop(lock);
     tokio::time::timeout(Duration::from_secs(2), n.wait())
         .await
         .expect("wait did not unblock");
@@ -2732,7 +2694,7 @@ async fn test_stop_failing_core_still_cleans_up() {
 
 #[tokio::test]
 async fn test_start_start_race() {
-    let dir1 = TempDir::new().unwrap();
+    let dir1 = scratch_dir();
     let mut cfg1 = default_node_config();
     cfg1.data_path = dir1.path().to_string_lossy().into_owned();
     let n1 = Node::new_for_test(
@@ -2748,7 +2710,7 @@ async fn test_start_start_race() {
 
 #[tokio::test]
 async fn test_start_stop_race() {
-    let dir2 = TempDir::new().unwrap();
+    let dir2 = scratch_dir();
     let mut cfg2 = default_node_config();
     cfg2.data_path = dir2.path().to_string_lossy().into_owned();
     let n2 = Node::new_for_test(
@@ -2763,7 +2725,7 @@ async fn test_start_stop_race() {
 
 #[tokio::test]
 async fn test_stop_stop_race() {
-    let dir3 = TempDir::new().unwrap();
+    let dir3 = scratch_dir();
     let mut cfg3 = default_node_config();
     cfg3.data_path = dir3.path().to_string_lossy().into_owned();
     let n3 = Node::new_for_test(
@@ -2776,23 +2738,27 @@ async fn test_stop_stop_race() {
     n3.open_data_dir_for_test().await.unwrap();
     let _ = tokio::join!(n3.stop(), n3.stop());
     let lock = try_lock_dir(dir3.path()).expect("lock still held after concurrent stop");
-    let _ = lock.unlock();
+    drop(lock);
 }
 
 #[tokio::test]
 async fn test_unwind_start_does_not_deadlock() {
     // Unwind on P2P start failure MUST NOT deadlock on self.state lock, stops zenon,
     // releases data-dir lock, and unblocks wait().
-    let dir4 = TempDir::new().unwrap();
+    // The P2P switcher starts LAST (after the RPC endpoints, plan §7.1), so the stub node
+    // serves the probe API on ephemeral ports and the unwind must also tear the RPC down.
+    let dir4 = scratch_dir();
     let mut cfg4 = default_node_config();
     cfg4.data_path = dir4.path().to_string_lossy().into_owned();
+    cfg4.rpc.http_port = 0;
+    cfg4.rpc.ws_port = 0;
     let z4 = StubZenon::new(None, None);
     let n4 = Node::new_for_test(
         cfg4,
         Some(StubP2pServer::failing("p2p bind error")),
         Some(z4.clone()),
         None,
-        Vec::new(),
+        probe_apis(),
     );
     n4.open_data_dir_for_test().await.unwrap();
     let start_res = tokio::time::timeout(Duration::from_secs(3), n4.start())
@@ -2800,8 +2766,10 @@ async fn test_unwind_start_does_not_deadlock() {
         .expect("unwind_start deadlocked!");
     assert!(start_res.is_err());
     assert!(z4.stopped.load(Ordering::SeqCst));
+    assert!(!n4.http.rpc_allowed() && !n4.ws.ws_allowed());
+    assert!(n4.http.exposure().addr.is_none() && n4.ws.exposure().addr.is_none());
     let lock4 = try_lock_dir(dir4.path()).expect("unwind did not release lock");
-    let _ = lock4.unlock();
+    drop(lock4);
     tokio::time::timeout(Duration::from_secs(2), n4.wait())
         .await
         .expect("wait not unblocked after unwind");
@@ -2906,7 +2874,7 @@ async fn test_cors_preflight_with_gzip_returns_204_empty_body_over_tcp() {
 
 #[tokio::test]
 async fn test_node_double_start_returns_node_running() {
-    let dir = TempDir::new().unwrap();
+    let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.rpc.enable_http = false;
@@ -3066,6 +3034,741 @@ async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
     let (st_unbracketed, _, body_unbracketed) = raw_http_post(&addr, Some("::1"), &[]).await;
     assert_eq!(st_unbracketed, 200);
     assert_pong(body_unbracketed.as_bytes());
+
+    h.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// 14. P7 Iter 1 security bindings: request-target absolute-form, HTTP/1.1 framing, body and
+//     WebSocket limits, fatal watcher and shutdown order (real sockets / real `Node`).
+// ---------------------------------------------------------------------------
+
+/// Starts an `HttpServer` serving the probe API over HTTP and WS with `vhosts = ["localhost"]`.
+async fn start_probe_server(ws: bool) -> (Arc<HttpServer>, String) {
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    h.enable_rpc(
+        &probe_apis(),
+        HttpConfig {
+            modules: vec!["probe".to_owned()],
+            vhosts: vec!["localhost".to_owned()],
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    if ws {
+        h.enable_ws(
+            &probe_apis(),
+            WsConfig {
+                modules: vec!["probe".to_owned()],
+                ..WsConfig::default()
+            },
+        )
+        .unwrap();
+    }
+    h.start().await.unwrap();
+    let addr = h.listen_addr();
+    (h, addr)
+}
+
+/// Writes `raw` (keeping the write side open) and reads the whole response until the server
+/// closes the connection, returning `(status, head, body)`.
+async fn raw_exchange(addr: &str, raw: &[u8]) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("server must answer and close, not keep reading the request")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_owned(), body.to_owned())
+}
+
+/// A `://` inside an origin-form target (query or path) is not an absolute-form authority:
+/// the `Host` header still selects the virtual host.
+#[tokio::test]
+async fn test_p7_origin_form_query_scheme_separator_cannot_bypass_vhosts_over_tcp() {
+    let (h, addr) = start_probe_server(false).await;
+    let req = |target: &str, host: Option<&str>| {
+        let host = host.map(|h| format!("Host: {h}\r\n")).unwrap_or_default();
+        format!(
+            "POST {target} HTTP/1.1\r\n{host}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PING_REQ}",
+            PING_REQ.len()
+        )
+    };
+
+    // 1. `Host: evil.example` is still the virtual host -> 403.
+    let (st, _, body) = raw_exchange(
+        &addr,
+        req("/?x=://127.0.0.1/", Some("evil.example")).as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 403, "{body}");
+    assert_eq!(body, "invalid host specified\n");
+
+    // 2. `Host: localhost` is served at `/` (the query's `http://a/b` is not a path) -> 200.
+    let (st, _, body) =
+        raw_exchange(&addr, req("/?u=http://a/b", Some("localhost")).as_bytes()).await;
+    assert_eq!(st, 200, "{body}");
+    assert_pong(body.as_bytes());
+
+    // 3. No `Host` header and no real absolute-form authority -> 400 (Go `readRequest`).
+    let (st, _, body) = raw_exchange(&addr, req("/?x=://127.0.0.1/", None).as_bytes()).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("missing required Host header"), "{body}");
+
+    // Control: a genuine absolute-form target still overrides `Host`.
+    let (st, _, _) = raw_exchange(
+        &addr,
+        req("http://localhost/?x=1", Some("evil.example")).as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    h.stop().await;
+}
+
+/// HTTP/1.1 `Transfer-Encoding` is accepted only as ONE `chunked` field (Go `net/http`
+/// `parseTransferEncoding`): a coding list or a second field is `501 Not Implemented`.
+#[tokio::test]
+async fn test_p7_unsupported_transfer_encodings_are_501_over_tcp() {
+    let (h, addr) = start_probe_server(false).await;
+    let chunked_body = format!("{:x}\r\n{PING_REQ}\r\n0\r\n\r\n", PING_REQ.len());
+    for te_lines in [
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+    ] {
+        let raw = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{te_lines}\r\n{chunked_body}"
+        );
+        let (st, head, body) = raw_exchange(&addr, raw.as_bytes()).await;
+        assert_eq!(st, 501, "{te_lines:?}: {head}");
+        assert_eq!(body, "Unsupported transfer encoding", "{te_lines:?}");
+    }
+    // Control: one `chunked` field is served.
+    let raw = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunked_body}"
+    );
+    let (st, _, body) = raw_exchange(&addr, raw.as_bytes()).await;
+    assert_eq!(st, 200);
+    assert_pong(body.as_bytes());
+    h.stop().await;
+}
+
+/// Go ignores `Transfer-Encoding` on HTTP/1.0 and frames the body by `Content-Length`: the
+/// request is answered at once instead of the server waiting for chunked framing.
+#[tokio::test]
+async fn test_p7_http10_transfer_encoding_is_ignored_for_content_length_over_tcp() {
+    let (h, addr) = start_probe_server(false).await;
+    let raw = format!(
+        "POST / HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: {}\r\n\r\n{PING_REQ}",
+        PING_REQ.len()
+    );
+    let (st, head, body) = raw_exchange(&addr, raw.as_bytes()).await;
+    assert_eq!(st, 200, "{head}");
+    assert!(head.starts_with("HTTP/1.0 200 OK"), "{head}");
+    assert_pong(body.as_bytes());
+    h.stop().await;
+}
+
+/// The chunk-size token is strictly ASCII hex (Go `parseHexUint`): `+4a` and ` 4a` are `400`.
+#[tokio::test]
+async fn test_p7_signed_or_space_prefixed_chunk_sizes_are_400_over_tcp() {
+    let (h, addr) = start_probe_server(false).await;
+    for size in ["+4a", " 4a", "-4a", "0x4a"] {
+        let raw = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n"
+        );
+        let (st, head, _) = raw_exchange(&addr, raw.as_bytes()).await;
+        assert_eq!(st, 400, "{size:?}: {head}");
+    }
+    h.stop().await;
+}
+
+/// Two differing `Content-Length` values are `400` (RFC 9110 §8.6, Go `fixLength`); repeated
+/// identical values are accepted.
+#[tokio::test]
+async fn test_p7_conflicting_content_lengths_are_400_over_tcp() {
+    let (h, addr) = start_probe_server(false).await;
+    let len = PING_REQ.len();
+    let raw = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nContent-Length: {}\r\n\r\n{PING_REQ}",
+        len + 1
+    );
+    let (st, head, _) = raw_exchange(&addr, raw.as_bytes()).await;
+    assert_eq!(st, 400, "{head}");
+    let raw = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{PING_REQ}"
+    );
+    let (st, _, body) = raw_exchange(&addr, raw.as_bytes()).await;
+    assert_eq!(st, 200);
+    assert_pong(body.as_bytes());
+    h.stop().await;
+}
+
+/// A chunked body over the 5 MiB request limit — one oversized chunk, or chunks that are each
+/// under it but exceed it together — is answered `413`, never executed.
+#[tokio::test]
+async fn test_p7_chunked_body_over_5_mib_is_413_over_tcp() {
+    use crate::rpc::server::MAX_REQUEST_CONTENT_LENGTH;
+    let (h, addr) = start_probe_server(false).await;
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    let raw = format!("{head}{:x}\r\n", MAX_REQUEST_CONTENT_LENGTH + 1);
+    let (st, _, body) = raw_exchange(&addr, raw.as_bytes()).await;
+    assert_eq!(st, 413, "{body}");
+
+    let first = MAX_REQUEST_CONTENT_LENGTH / 2 + 1;
+    let mut raw = format!("{head}{first:x}\r\n").into_bytes();
+    raw.extend(std::iter::repeat_n(b' ', first));
+    raw.extend_from_slice(format!("\r\n{first:x}\r\n").as_bytes());
+    let (st, _, body) = raw_exchange(&addr, &raw).await;
+    assert_eq!(st, 413, "{body}");
+    assert!(body.contains("content length too large"), "{body}");
+    h.stop().await;
+}
+
+/// Reads frames until a close frame (skipping pings), returning its close code.
+async fn ws_close_code(ws: &mut crate::rpc::transport::ws::WsReader) -> u16 {
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), ws.recv())
+            .await
+            .expect("server must close the WebSocket, not keep reading the frame");
+        match next {
+            Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+            Some(Ok(WsMessage::Close(Some(frame)))) => return frame.code,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    }
+}
+
+fn masked_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = crate::rpc::transport::ws::encode_frame(opcode, payload, Some([7, 1, 9, 3]));
+    if !fin {
+        frame[0] &= 0x7f;
+    }
+    frame
+}
+
+/// A frame header announcing `len` payload bytes (masked bit set, no mask/payload sent).
+fn frame_header(fin: bool, opcode: u8, len: u64) -> Vec<u8> {
+    let mut out = vec![if fin { 0x80 } else { 0 } | opcode, 0x80 | 127];
+    out.extend_from_slice(&len.to_be_bytes());
+    out
+}
+
+/// The node's WebSocket endpoint enforces the 15 MiB message limit: a message of exactly
+/// `WS_MESSAGE_SIZE_LIMIT` bytes is served, one byte more is closed with `1009` as soon as
+/// its frame header arrives.
+#[tokio::test]
+async fn test_p7_ws_server_enforces_15_mib_message_limit_with_1009() {
+    use crate::rpc::server::WS_MESSAGE_SIZE_LIMIT;
+    assert_eq!(WS_MESSAGE_SIZE_LIMIT, 15 * 1024 * 1024);
+    let (h, addr) = start_probe_server(true).await;
+
+    let mut at_limit = PING_REQ.as_bytes().to_vec();
+    at_limit.resize(WS_MESSAGE_SIZE_LIMIT, b' ');
+    let ws = dial_ws_keep_open(&addr).await.unwrap();
+    let (mut w, mut r) = ws.split();
+    w.send_raw(&masked_frame(true, 0x1, &at_limit))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(30), r.recv())
+        .await
+        .expect("a message at the limit must be answered");
+    match reply {
+        Some(Ok(WsMessage::Text(t))) => assert_pong(t.as_bytes()),
+        other => panic!("expected the pong reply, got {other:?}"),
+    }
+
+    let (mut w, mut r) = dial_ws_keep_open(&addr).await.unwrap().split();
+    w.send_raw(&frame_header(true, 0x1, WS_MESSAGE_SIZE_LIMIT as u64 + 1))
+        .await
+        .unwrap();
+    assert_eq!(ws_close_code(&mut r).await, 1009);
+    h.stop().await;
+}
+
+/// Fragments are charged against the 15 MiB limit cumulatively: a 10 MiB first fragment plus
+/// a 6 MiB continuation (each under the limit) is closed with `1009`.
+#[tokio::test]
+async fn test_p7_ws_server_counts_fragments_cumulatively_with_1009() {
+    let (h, addr) = start_probe_server(true).await;
+    let (mut w, mut r) = dial_ws_keep_open(&addr).await.unwrap().split();
+    w.send_raw(&masked_frame(false, 0x2, &vec![b' '; 10 * 1024 * 1024]))
+        .await
+        .unwrap();
+    w.send_raw(&frame_header(true, 0x0, 6 * 1024 * 1024))
+        .await
+        .unwrap();
+    assert_eq!(ws_close_code(&mut r).await, 1009);
+    h.stop().await;
+}
+
+/// A frame with a reserved bit set, and a new data frame inside an open fragmented message,
+/// are protocol errors closed with `1002` by the node's WebSocket endpoint.
+#[tokio::test]
+async fn test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002() {
+    let (h, addr) = start_probe_server(true).await;
+
+    let (mut w, mut r) = dial_ws_keep_open(&addr).await.unwrap().split();
+    let mut rsv = masked_frame(true, 0x1, PING_REQ.as_bytes());
+    rsv[0] |= 0x40;
+    w.send_raw(&rsv).await.unwrap();
+    assert_eq!(ws_close_code(&mut r).await, 1002);
+
+    let (mut w, mut r) = dial_ws_keep_open(&addr).await.unwrap().split();
+    w.send_raw(&masked_frame(false, 0x1, b"{\"jsonrpc\""))
+        .await
+        .unwrap();
+    w.send_raw(&masked_frame(true, 0x1, PING_REQ.as_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(ws_close_code(&mut r).await, 1002);
+    h.stop().await;
+}
+
+/// Whether the node's HTTP JSON-RPC endpoint at `addr` answers a full `probe.ping` round trip
+/// (`200` + `"pong"`). A bare TCP connect is not enough: a just-stopped listener's backlog (or
+/// a socket not yet released) can still accept the SYN under load, which made the stop-order
+/// tests flaky; an RPC answer requires the server to actually be serving.
+async fn rpc_round_trip_ok(addr: &str) -> bool {
+    match http_post(
+        &format!("http://{addr}/"),
+        &[("Content-Type", "application/json")],
+        PING_REQ.as_bytes(),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    {
+        Ok(resp) => {
+            resp.status.as_u16() == 200
+                && serde_json::from_slice::<Value>(&resp.body)
+                    .map(|v| v["result"] == "pong")
+                    .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+/// `Zenon` stub recording the shutdown order and whether the node's HTTP RPC endpoint still
+/// answered an RPC round trip at each step, with an injectable fatal-halt token.
+struct LifecycleStubZenon {
+    halted: zenon_common::cancel::CancellationToken,
+    events: std::sync::Mutex<Vec<(&'static str, bool)>>,
+    rpc_addr: std::sync::OnceLock<String>,
+}
+
+impl LifecycleStubZenon {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            halted: zenon_common::cancel::CancellationToken::new(),
+            events: std::sync::Mutex::new(Vec::new()),
+            rpc_addr: std::sync::OnceLock::new(),
+        })
+    }
+
+    async fn record(&self, step: &'static str) {
+        let rpc_up = match self.rpc_addr.get() {
+            Some(addr) => rpc_round_trip_ok(addr).await,
+            None => false,
+        };
+        self.events.lock().unwrap().push((step, rpc_up));
+    }
+
+    fn events(&self) -> Vec<(&'static str, bool)> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl Zenon for LifecycleStubZenon {
+    fn init(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn start(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn stop_producer(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        Box::pin(async move {
+            self.record("producer").await;
+            Ok(())
+        })
+    }
+    fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        Box::pin(async move {
+            self.record("core+storage").await;
+            Ok(())
+        })
+    }
+    fn fatal_error(&self) -> Option<String> {
+        self.halted
+            .is_cancelled()
+            .then(|| "canonical state uncertain: injected".to_owned())
+    }
+    fn halted(&self) -> Option<zenon_common::cancel::CancellationToken> {
+        Some(self.halted.clone())
+    }
+    fn chain(&self) -> Arc<Chain> {
+        unreachable!("stub zenon chain unused")
+    }
+    fn consensus(&self) -> Arc<dyn Consensus> {
+        unreachable!("stub zenon consensus unused")
+    }
+    fn verifier(&self) -> Option<Arc<dyn Verifier>> {
+        None
+    }
+    fn protocol(&self) -> Option<Arc<ProtocolManager>> {
+        None
+    }
+    fn producer(&self) -> Option<Arc<dyn PillarManager>> {
+        None
+    }
+    fn config(&self) -> Option<&ZenonConfig> {
+        None
+    }
+    fn broadcaster(&self) -> Arc<dyn Broadcaster> {
+        unreachable!("stub zenon broadcaster unused")
+    }
+    fn supervisor(&self) -> Arc<Supervisor> {
+        unreachable!("stub zenon supervisor unused")
+    }
+    fn params(&self) -> Arc<ProtocolParams> {
+        Arc::new(ProtocolParams::default())
+    }
+}
+
+fn lifecycle_node(z: &Arc<LifecycleStubZenon>, dir: &ScratchDir) -> Arc<Node> {
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.rpc.enable_http = true;
+    cfg.rpc.http_host = "127.0.0.1".to_owned();
+    cfg.rpc.http_port = 0;
+    cfg.rpc.enable_ws = false;
+    Node::new_for_test(
+        cfg,
+        Some(StubP2pServer::ok()),
+        Some(Arc::clone(z) as Arc<dyn Zenon>),
+        None,
+        probe_apis(),
+    )
+}
+
+/// Under `NodeFatalPolicy::ReturnError` the fatal watcher stops a started node by itself when
+/// the core records a fatal canonical-state failure: `wait()` returns, the core is stopped, the
+/// RPC listener is closed and the failure stays readable through `fatal_error()`.
+#[tokio::test]
+async fn test_p7_fatal_watcher_stops_return_error_node() {
+    let dir = scratch_dir();
+    let z = LifecycleStubZenon::new();
+    let n = lifecycle_node(&z, &dir);
+    n.start().await.unwrap();
+    let addr = n.http.listen_addr();
+    assert!(
+        rpc_round_trip_ok(&addr).await,
+        "RPC must answer while running"
+    );
+    assert!(n.fatal_error().is_none());
+
+    z.halted.cancel();
+    tokio::time::timeout(Duration::from_secs(10), n.wait())
+        .await
+        .expect("the fatal watcher must stop the node");
+    let steps: Vec<&str> = z.events().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(steps, ["producer", "core+storage"]);
+    assert!(!rpc_round_trip_ok(&addr).await, "RPC still up");
+    assert_eq!(
+        n.fatal_error().as_deref(),
+        Some("canonical state uncertain: injected")
+    );
+    assert!(matches!(n.start().await, Err(NodeError::NodeStopped)));
+}
+
+/// `Node::stop` stops the pillar producer FIRST (RPC still serving), then the RPC endpoints,
+/// and only then the core whose shutdown drains Stage 5 and closes storage (RPC already gone).
+#[tokio::test]
+async fn test_p7_stop_order_producer_then_rpc_then_storage() {
+    let dir = scratch_dir();
+    let z = LifecycleStubZenon::new();
+    let n = lifecycle_node(&z, &dir);
+    n.start().await.unwrap();
+    z.rpc_addr.set(n.http.listen_addr()).unwrap();
+    // The stub node has no wallet manager, so `stop` reports `NodeStopped` for that step only.
+    let err = n.stop().await.unwrap_err();
+    assert!(matches!(err, NodeError::NodeStopped), "{err:?}");
+    assert_eq!(
+        z.events(),
+        [("producer", true), ("core+storage", false)],
+        "(step, RPC endpoint still answering a round trip)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 Wave A: Go `net/http` request-target / framing parity and half-closed clients
+// ---------------------------------------------------------------------------
+
+/// Sends `raw` on a fresh connection, optionally half-closing the write side right after, and
+/// reads the response until EOF. Returns `(status, full response text)`.
+async fn raw_exchange_hc(addr: &str, raw: &[u8], half_close: bool) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw).await.unwrap();
+    if half_close {
+        stream.shutdown().await.unwrap();
+    }
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("response timeout")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+fn post_raw(target: &str, host: Option<&str>, extra: &str, body: &str) -> Vec<u8> {
+    let mut raw = format!("POST {target} HTTP/1.1\r\n");
+    if let Some(h) = host {
+        raw.push_str(&format!("Host: {h}\r\n"));
+    }
+    raw.push_str("Content-Type: application/json\r\nConnection: close\r\n");
+    raw.push_str(extra);
+    if !extra.contains("Content-Length") {
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("\r\n");
+    raw.push_str(body);
+    raw.into_bytes()
+}
+
+/// Carry-over (Go `net/http` parity): absolute-form request targets are vhost-checked against
+/// Go's `Request.Host` (userinfo stripped), a `#` inside the authority or a missing `Host`
+/// header on HTTP/1.1 is `400`, and textually different duplicate `Content-Length` fields are
+/// `400`.
+#[tokio::test]
+async fn test_p8_request_target_and_framing_match_go_net_http() {
+    let (h, addr) = start_probe_server(false).await;
+    let ok_target = format!("http://localhost:{}/", addr.rsplit(':').next().unwrap());
+
+    // Baseline: an allowed absolute-form host is served.
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw(&ok_target, Some("localhost"), "", PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{text}");
+    assert!(text.contains("\"pong\""), "{text}");
+
+    // Userinfo naming an allowed host must not bypass the vhost check.
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw(
+            "http://localhost:8545@evil.example/",
+            Some("localhost"),
+            "",
+            PING_REQ,
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 403, "{text}");
+    assert!(text.contains("invalid host specified"), "{text}");
+
+    // `#` inside an absolute-form authority is an invalid host byte.
+    for target in ["http://localhost#@evil.example/", "http://localhost:8545#/"] {
+        let (st, text) = raw_exchange_hc(
+            &addr,
+            &post_raw(target, Some("localhost"), "", PING_REQ),
+            false,
+        )
+        .await;
+        assert_eq!(st, 400, "{target}: {text}");
+    }
+
+    // HTTP/1.1 absolute-form without a Host header.
+    let (st, text) = raw_exchange_hc(&addr, &post_raw(&ok_target, None, "", PING_REQ), false).await;
+    assert_eq!(st, 400, "{text}");
+    assert!(text.contains("missing required Host header"), "{text}");
+
+    // Duplicate Content-Length fields that differ textually (`59` vs `059`).
+    let extra = format!(
+        "Content-Length: {}\r\nContent-Length: 0{}\r\n",
+        PING_REQ.len(),
+        PING_REQ.len()
+    );
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw("/", Some("localhost"), &extra, PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 400, "{text}");
+    // Identical duplicates are fine.
+    let extra = format!(
+        "Content-Length: {}\r\nContent-Length: {}\r\n",
+        PING_REQ.len(),
+        PING_REQ.len()
+    );
+    let (st, text) = raw_exchange_hc(
+        &addr,
+        &post_raw("/", Some("localhost"), &extra, PING_REQ),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{text}");
+    h.stop().await;
+}
+
+struct SlowProbe {
+    batch_started: Arc<tokio::sync::Notify>,
+    batch_release: Arc<tokio::sync::Notify>,
+    batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RpcService for SlowProbe {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        builder.method_async("slow", |_ctx, args| {
+            let echo: Value = args
+                .get(0)
+                .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(serde_json::json!({ "echo": [echo] }))
+            }
+        });
+        let started = Arc::clone(&self.batch_started);
+        let release = Arc::clone(&self.batch_release);
+        let calls = Arc::clone(&self.batch_calls);
+        builder.method_async("gated", move |_ctx, args| {
+            let echo: Value = args
+                .get(0)
+                .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let calls = Arc::clone(&calls);
+            async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                if n == 1 {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(serde_json::json!({ "echo": [echo] }))
+            }
+        });
+    }
+}
+
+/// Matches Go `net/http` on client half-close (`FIN`):
+/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive their full 200 JSON reply.
+/// 2. A half-closed 3-call batch cancels its request context on `FIN`: call #1 finishes and
+///    is returned as a 1-answer JSON array, while calls #2 and #3 never start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_p8_half_closed_clients_get_complete_single_and_batch_responses() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let svc = Arc::new(SlowProbe {
+        batch_started: Arc::new(tokio::sync::Notify::new()),
+        batch_release: Arc::new(tokio::sync::Notify::new()),
+        batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    let apis = vec![Api {
+        namespace: "probe".to_owned(),
+        version: "1.0".to_owned(),
+        service: Arc::clone(&svc) as Arc<dyn RpcService>,
+        public: true,
+    }];
+    h.enable_rpc(
+        &apis,
+        HttpConfig {
+            modules: vec!["probe".to_owned()],
+            vhosts: vec!["localhost".to_owned()],
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    h.start().await.unwrap();
+    let addr = h.listen_addr();
+
+    // 1. 50 half-closed single requests: every one receives the complete JSON reply.
+    let mut tasks = Vec::new();
+    for i in 0..50u64 {
+        let addr1 = addr.clone();
+        tasks.push(tokio::spawn(async move {
+            let body =
+                serde_json::json!({"jsonrpc":"2.0","id":i,"method":"probe.slow","params":[i]})
+                    .to_string();
+            let (st, text) =
+                raw_exchange_hc(&addr1, &post_raw("/", Some("localhost"), "", &body), true).await;
+            assert_eq!(st, 200, "single {i}: {text}");
+            let json_body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+            let v: Value = serde_json::from_str(json_body)
+                .unwrap_or_else(|e| panic!("single {i} truncated ({e}): {text}"));
+            assert_eq!(v["id"], i);
+            assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+        }));
+    }
+    let mut answered = 0;
+    for t in tasks {
+        t.await
+            .expect("half-closed single request was not answered completely");
+        answered += 1;
+    }
+    assert_eq!(answered, 50);
+
+    // 2. Half-closed 3-call batch (Go `net/http` parity): FIN cancels the request context while
+    // call #1 is running, so call #1 finishes and returns a 1-answer array and calls #2–#3 never start.
+    let batch: Vec<Value> = (0..3u64)
+        .map(
+            |j| serde_json::json!({"jsonrpc":"2.0","id":j + 1,"method":"probe.gated","params":[j]}),
+        )
+        .collect();
+    let body = Value::Array(batch).to_string();
+    let raw = post_raw("/", Some("localhost"), "", &body);
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    stream.write_all(&raw).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), svc.batch_started.notified())
+        .await
+        .expect("call #1 started");
+    // Half-close write side while still reading the response.
+    stream.shutdown().await.unwrap();
+    // Give the server's `watch_client_gone()` a moment to observe FIN and cancel ctx, then release call #1.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    svc.batch_release.notify_one();
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp_bytes))
+        .await
+        .expect("half-closed batch must write partial reply and close")
+        .unwrap();
+    let text = String::from_utf8_lossy(&resp_bytes);
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    let json_body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    let v: Vec<Value> = serde_json::from_str(json_body)
+        .unwrap_or_else(|e| panic!("half-closed batch body invalid JSON ({e}): {text}"));
+    assert_eq!(v.len(), 1, "FIN must stop batch after call #1: {text}");
+    assert_eq!(v[0]["id"], 1);
+    assert_eq!(v[0]["result"]["echo"], serde_json::json!([0]));
+    assert_eq!(
+        svc.batch_calls.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "calls #2 and #3 must never start after FIN"
+    );
 
     h.stop().await;
 }

@@ -3,31 +3,30 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{
     get_legacy_pillar_list, get_swap_assets, get_swap_assets_by_key_id_hash, DefinitionError,
 };
-use zenon_chain::store::Account;
+use zenon_common::math::WireInt;
+
 use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
+use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
-use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{Hash, PILLAR_CONTRACT, SWAP_CONTRACT};
 use zenon_consensus::Consensus;
 use zenon_vm::embedded::implementation::group_a::swap::apply_decay;
-use zenon_vm::vm_context::AccountVmContext;
 
 use crate::rpc::api::utils::get_frontier_context;
+use crate::rpc::api::utils::ToWire;
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapAssetEntry {
     pub key_id_hash: String,
-    pub znn: BigInt,
-    pub qsr: BigInt,
+    pub znn: WireInt,
+    pub qsr: WireInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,16 +55,16 @@ impl<'de> Deserialize<'de> for SwapAssetEntry {
         let aux = SwapAssetEntryMarshal::deserialize(deserializer)?;
         Ok(Self {
             key_id_hash: aux.key_id_hash,
-            znn: string_to_big_int(&aux.znn),
-            qsr: string_to_big_int(&aux.qsr),
+            znn: string_to_wire_int(&aux.znn),
+            qsr: string_to_wire_int(&aux.qsr),
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapAssetEntrySimple {
-    pub znn: BigInt,
-    pub qsr: BigInt,
+    pub znn: WireInt,
+    pub qsr: WireInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,8 +89,8 @@ impl<'de> Deserialize<'de> for SwapAssetEntrySimple {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let aux = SwapAssetEntrySimpleMarshal::deserialize(deserializer)?;
         Ok(Self {
-            znn: string_to_big_int(&aux.znn),
-            qsr: string_to_big_int(&aux.qsr),
+            znn: string_to_wire_int(&aux.znn),
+            qsr: string_to_wire_int(&aux.qsr),
         })
     }
 }
@@ -107,7 +106,7 @@ pub struct SwapLegacyPillarEntry {
 /// Implements the `"embedded.swap"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct SwapApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     consensus: Arc<dyn Consensus>,
     params: Arc<ProtocolParams>,
 }
@@ -131,8 +130,8 @@ impl SwapApi {
             Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => {
                 return Ok(SwapAssetEntry {
                     key_id_hash: key_id_hash.to_string(),
-                    znn: BigInt::ZERO,
-                    qsr: BigInt::ZERO,
+                    znn: WireInt::ZERO,
+                    qsr: WireInt::ZERO,
                 });
             }
             Err(e) => return Err(RpcCallError::from_display(e)),
@@ -142,20 +141,18 @@ impl SwapApi {
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-        let ts = current_m
-            .timestamp
-            .unwrap_or_else(|| unix_secs_to_system_time(current_m.timestamp_unix as i64));
+        let ts = current_m.timestamp_time();
         let current_epoch = self
             .consensus
             .fixed_pillar_reader(m.identifier())
             .epoch_ticker()
             .to_tick(ts) as i64;
-        apply_decay(&mut entry, current_epoch);
+        apply_decay(&mut entry, current_epoch).map_err(RpcCallError::from_display)?;
 
         Ok(SwapAssetEntry {
             key_id_hash: key_id_hash.to_string(),
-            znn: entry.znn,
-            qsr: entry.qsr,
+            znn: entry.znn.to_wire(),
+            qsr: entry.qsr.to_wire(),
         })
     }
 
@@ -166,9 +163,7 @@ impl SwapApi {
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-        let ts = current_m
-            .timestamp
-            .unwrap_or_else(|| unix_secs_to_system_time(current_m.timestamp_unix as i64));
+        let ts = current_m.timestamp_time();
         let current_epoch = self
             .consensus
             .fixed_pillar_reader(m.identifier())
@@ -177,12 +172,12 @@ impl SwapApi {
 
         let mut result = BTreeMap::new();
         for mut entry in list_raw {
-            apply_decay(&mut entry, current_epoch);
+            apply_decay(&mut entry, current_epoch).map_err(RpcCallError::from_display)?;
             result.insert(
                 entry.key_id_hash,
                 SwapAssetEntrySimple {
-                    znn: entry.znn,
-                    qsr: entry.qsr,
+                    znn: entry.znn.to_wire(),
+                    qsr: entry.qsr.to_wire(),
                 },
             );
         }
@@ -197,7 +192,7 @@ impl SwapApi {
             .into_iter()
             .map(|e| SwapLegacyPillarEntry {
                 num_pillars: e.pillar_count as usize,
-                key_id_hash: hex::encode(e.key_id_hash.bytes()),
+                key_id_hash: zenon_common::encoding::hex::encode_hex(e.key_id_hash.bytes()),
             })
             .collect())
     }
@@ -206,20 +201,20 @@ impl SwapApi {
 impl RpcService for SwapApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getAssetsByKeyIdHash", move |_ctx, args| {
+        builder.method_inline("getAssetsByKeyIdHash", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_assets_by_key_id_hash(hash)?)?)
         });
 
         let api = self.clone();
-        builder.method("getAssets", move |_ctx, args| {
+        builder.method_inline("getAssets", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_assets()?)?)
         });
 
         let api = self.clone();
-        builder.method("getLegacyPillars", move |_ctx, args| {
+        builder.method_inline("getLegacyPillars", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_legacy_pillars()?)?)
         });

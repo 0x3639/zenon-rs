@@ -681,5 +681,85 @@
         "post_egress_mac_sum_hex": "47bd493bd426c824c568a5cae6246f235c709dec80b3574fadc7ee98832101b8"
       }
     ]
+  },
+  "libp2p_wire": {
+    "noise_payloads": [
+      {
+        "name": "ed25519_identity",
+        "key_type": "ed25519",
+        "private_key_hex": "3b9c2837191051742c2440a29189811bf952adb9d90c677776f32c0ea8110943",
+        "public_key_pb_hex": "08011220487826c4a6bd598a7509aa9230ed5b7c197eed4e7b3262b8d9629dec6f1f709f",
+        "peer_id": "12D3KooWEhFnWyiziRXBgBhZbLkUbzWRNLJkcU2Yh539jdrn4HoC",
+        "static_x25519_pub_hex": "77202691f2d717638580d9f5ef9319bc88fbb162a73e06806ced7c399e0f077e",
+        "payload_pb_hex": "0a2408011220487826c4a6bd598a7509aa9230ed5b7c197eed4e7b3262b8d9629dec6f1f709f1240cac86444ee3a19edc929ded0c41b6c74219ff1b3e1579032ac2c43149f3e4ae4cc740c08e040a38731ee25e049bf3eece499095f2e74b693d73d2c18e666af00",
+        "identity_sig_hex": "cac86444ee3a19edc929ded0c41b6c74219ff1b3e1579032ac2c43149f3e4ae4cc740c08e040a38731ee25e049bf3eece499095f2e74b693d73d2c18e666af00"
+      },
+      {
+        "name": "secp256k1_identity",
+        "key_type": "secp256k1",
+        "private_key_hex": "64bae6e5d4e699cd32db1877ce05c676f3fd731274b83d1dcc79e066b2c46f20",
+        "public_key_pb_hex": "08021221025f063f6417a115cc97d1dd9d9df63f5a606c7da9e9cfefaef8f6e8bda6ee5985",
+        "peer_id": "16Uiu2HAm1pcEgZq5Wo59CfSK9ctZdo7XhqegCYurk4tBNY6iD4nQ",
+        "static_x25519_pub_hex": "503bfdf3e69b30d04f2024d3b4b6c21cc0cacc8a7932a2ad9e58c8980fc1de74",
+        "payload_pb_hex": "0a2508021221025f063f6417a115cc97d1dd9d9df63f5a606c7da9e9cfefaef8f6e8bda6ee598512463044022021718c135bfca4eb9c2e08a32a3aae93b51cbb69b3c98eccbbeaec73811889c20220500362129577a815265a7b0e9aab60af8867d9d7f406eaa8ae29643552603f20",
+        "identity_sig_hex": "3044022021718c135bfca4eb9c2e08a32a3aae93b51cbb69b3c98eccbbeaec73811889c20220500362129577a815265a7b0e9aab60af8867d9d7f406eaa8ae29643552603f20"
+      }
+    ],
+    "kad_messages": [
+      {
+        "name": "find_node_request",
+        "msg_type": 4,
+        "key_hex": "002508021221025f063f6417a115cc97d1dd9d9df63f5a606c7da9e9cfefaef8f6e8bda6ee5985",
+        "closer_peers": null,
+        "pb_hex": "08041227002508021221025f063f6417a115cc97d1dd9d9df63f5a606c7da9e9cfefaef8f6e8bda6ee59855001"
+      },
+      {
+        "name": "find_node_response",
+        "msg_type": 4,
+        "key_hex": "",
+        "closer_peers": [
+          {
+            "peer_id": "12D3KooWEhFnWyiziRXBgBhZbLkUbzWRNLJkcU2Yh539jdrn4HoC",
+            "addrs_hex": [
+              "04cb007107068c9b",
+              "2920010db8000000000000000000000007068c9b"
+            ],
+            "connection": 1
+          },
+          {
+            "peer_id": "16Uiu2HAm1pcEgZq5Wo59CfSK9ctZdo7XhqegCYurk4tBNY6iD4nQ",
+            "addrs_hex": [
+              "04cb007107068c9b"
+            ],
+            "connection": 0
+          }
+        ],
+        "pb_hex": "0804424a0a26002408011220487826c4a6bd598a7509aa9230ed5b7c197eed4e7b3262b8d9629dec6f1f709f120804cb007107068c9b12142920010db8000000000000000000000007068c9b180142330a27002508021221025f063f6417a115cc97d1dd9d9df63f5a606c7da9e9cfefaef8f6e8bda6ee5985120804cb007107068c9b5001"
+      },
+      {
+        "name": "ping_request",
+        "msg_type": 5,
+        "key_hex": "",
+        "closer_peers": null,
+        "pb_hex": "08055001"
+      }
+    ],
+    "identify": {
+      "protocol_version": "/znn/id/1.0.0",
+      "agent_version": "go-zenon-oracle",
+      "public_key_pb_hex": "08011220487826c4a6bd598a7509aa9230ed5b7c197eed4e7b3262b8d9629dec6f1f709f",
+      "listen_addrs_hex": [
+        "04cb007107068c9b",
+        "2920010db8000000000000000000000007068c9b"
+      ],
+      "observed_addr_hex": "04c633640906c350",
+      "protocols": [
+        "/ipfs/id/1.0.0",
+        "/ipfs/ping/1.0.0",
+        "/znn/kad/1.0.0",
+        "/znn/eth/1"
+      ],
+      "pb_hex": "0a2408011220487826c4a6bd598a7509aa9230ed5b7c197eed4e7b3262b8d9629dec6f1f709f120804cb007107068c9b12142920010db8000000000000000000000007068c9b1a0e2f697066732f69642f312e302e301a102f697066732f70696e672f312e302e301a0e2f7a6e6e2f6b61642f312e302e301a0a2f7a6e6e2f6574682f31220804c633640906c3502a0d2f7a6e6e2f69642f312e302e30320f676f2d7a656e6f6e2d6f7261636c65"
+    }
   }
 }

@@ -10,22 +10,23 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use futures::future::BoxFuture;
 use k256::ecdsa::SigningKey;
-use socket2::{Domain, Protocol as SockProtocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
-
+use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
+use zenon_common::logs::targets;
+use zenon_common::rlp::{self, RlpError};
+use zenon_common::sync::{Mutex, RwLock};
+use zenon_common::{zdebug, zinfo};
 
 use super::node::{
     ip_from_bytes, ip_to_bytes, normalize_ip, privkey_id, recover_node_id, sign_hash, Node, NodeId,
 };
 use super::table::{Table, TaskCounter, Transport, BUCKET_SIZE};
 use crate::legacy::nat::{self, Nat};
+use crate::message::{BoxFuture, RlpDecode, RlpEncode};
 use crate::peer_error::P2pError;
 
 /// Discovery protocol version stamped in ping packets and on the node database.
@@ -45,24 +46,18 @@ pub const MAC_SIZE: usize = 32;
 pub const SIG_SIZE: usize = 65;
 pub const HEAD_SIZE: usize = MAC_SIZE + SIG_SIZE;
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DiscoverError {
-    #[error("too small")]
-    PacketTooSmall,
-    #[error("bad hash")]
-    BadHash,
-    #[error("expired")]
-    Expired,
-    #[error("version mismatch")]
-    BadVersion,
-    #[error("unsolicited reply")]
-    UnsolicitedReply,
-    #[error("unknown node")]
-    UnknownNode,
-    #[error("RPC timeout")]
-    Timeout,
-    #[error("socket closed")]
-    Closed,
+zenon_common::define_error! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum DiscoverError {
+        PacketTooSmall => "too small",
+        BadHash => "bad hash",
+        Expired => "expired",
+        BadVersion => "version mismatch",
+        UnsolicitedReply => "unsolicited reply",
+        UnknownNode => "unknown node",
+        Timeout => "RPC timeout",
+        Closed => "socket closed",
+    }
 }
 
 impl From<DiscoverError> for P2pError {
@@ -78,47 +73,25 @@ pub struct RpcEndpoint {
     pub tcp: u16,
 }
 
-impl Encodable for RpcEndpoint {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.ip.as_slice().length() + self.udp.length() + self.tcp.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.ip.as_slice().encode(out);
-        self.udp.encode(out);
-        self.tcp.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len = self.ip.as_slice().length() + self.udp.length() + self.tcp.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for RpcEndpoint {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(rlp::bytes_encoded_len(&self.ip) + 6);
+        rlp::encode_bytes(&self.ip, &mut body);
+        rlp::encode_u64(u64::from(self.udp), &mut body);
+        rlp::encode_u64(u64::from(self.tcp), &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for RpcEndpoint {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let ip = alloy_rlp::Bytes::decode(&mut payload)?.to_vec();
-        let udp = u16::decode(&mut payload)?;
-        let tcp = u16::decode(&mut payload)?;
+impl RlpDecode for RpcEndpoint {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let ip = rlp::decode_bytes(&mut payload)?.to_vec();
+        let udp = u16::rlp_decode(&mut payload)?;
+        let tcp = u16::rlp_decode(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { ip, udp, tcp })
     }
@@ -132,51 +105,27 @@ pub struct RpcNode {
     pub id: NodeId,
 }
 
-impl Encodable for RpcNode {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len =
-            self.ip.as_slice().length() + self.udp.length() + self.tcp.length() + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.ip.as_slice().encode(out);
-        self.udp.encode(out);
-        self.tcp.encode(out);
-        self.id.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len =
-            self.ip.as_slice().length() + self.udp.length() + self.tcp.length() + self.id.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for RpcNode {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(rlp::bytes_encoded_len(&self.ip) + 6 + 66);
+        rlp::encode_bytes(&self.ip, &mut body);
+        rlp::encode_u64(u64::from(self.udp), &mut body);
+        rlp::encode_u64(u64::from(self.tcp), &mut body);
+        self.id.rlp_encode(&mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for RpcNode {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let ip = alloy_rlp::Bytes::decode(&mut payload)?.to_vec();
-        let udp = u16::decode(&mut payload)?;
-        let tcp = u16::decode(&mut payload)?;
-        let id = NodeId::decode(&mut payload)?;
+impl RlpDecode for RpcNode {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let ip = rlp::decode_bytes(&mut payload)?.to_vec();
+        let udp = u16::rlp_decode(&mut payload)?;
+        let tcp = u16::rlp_decode(&mut payload)?;
+        let id = NodeId::rlp_decode(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { ip, udp, tcp, id })
     }
@@ -190,55 +139,27 @@ pub struct Ping {
     pub expiration: u64,
 }
 
-impl Encodable for Ping {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.version.length()
-            + self.from.length()
-            + self.to.length()
-            + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.version.encode(out);
-        self.from.encode(out);
-        self.to.encode(out);
-        self.expiration.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len = self.version.length()
-            + self.from.length()
-            + self.to.length()
-            + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for Ping {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(64);
+        rlp::encode_u64(self.version, &mut body);
+        self.from.rlp_encode(&mut body);
+        self.to.rlp_encode(&mut body);
+        rlp::encode_u64(self.expiration, &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Ping {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let version = u64::decode(&mut payload)?;
-        let from = RpcEndpoint::decode(&mut payload)?;
-        let to = RpcEndpoint::decode(&mut payload)?;
-        let expiration = u64::decode(&mut payload)?;
+impl RlpDecode for Ping {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let version = rlp::decode_u64(&mut payload)?;
+        let from = RpcEndpoint::rlp_decode(&mut payload)?;
+        let to = RpcEndpoint::rlp_decode(&mut payload)?;
+        let expiration = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self {
             version,
@@ -256,49 +177,25 @@ pub struct Pong {
     pub expiration: u64,
 }
 
-impl Encodable for Pong {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len =
-            self.to.length() + self.reply_tok.as_slice().length() + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.to.encode(out);
-        self.reply_tok.as_slice().encode(out);
-        self.expiration.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len =
-            self.to.length() + self.reply_tok.as_slice().length() + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for Pong {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(64 + self.reply_tok.len());
+        self.to.rlp_encode(&mut body);
+        rlp::encode_bytes(&self.reply_tok, &mut body);
+        rlp::encode_u64(self.expiration, &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Pong {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let to = RpcEndpoint::decode(&mut payload)?;
-        let reply_tok = alloy_rlp::Bytes::decode(&mut payload)?.to_vec();
-        let expiration = u64::decode(&mut payload)?;
+impl RlpDecode for Pong {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let to = RpcEndpoint::rlp_decode(&mut payload)?;
+        let reply_tok = rlp::decode_bytes(&mut payload)?.to_vec();
+        let expiration = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self {
             to,
@@ -314,45 +211,23 @@ pub struct Findnode {
     pub expiration: u64,
 }
 
-impl Encodable for Findnode {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_len = self.target.length() + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        self.target.encode(out);
-        self.expiration.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_len = self.target.length() + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+impl RlpEncode for Findnode {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut body = Vec::with_capacity(80);
+        self.target.rlp_encode(&mut body);
+        rlp::encode_u64(self.expiration, &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Findnode {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let target = NodeId::decode(&mut payload)?;
-        let expiration = u64::decode(&mut payload)?;
+impl RlpDecode for Findnode {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let target = NodeId::rlp_decode(&mut payload)?;
+        let expiration = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { target, expiration })
     }
@@ -364,70 +239,33 @@ pub struct Neighbors {
     pub expiration: u64,
 }
 
-impl Encodable for Neighbors {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let nodes_payload: usize = self.nodes.iter().map(Encodable::length).sum();
-        let nodes_hdr = Header {
-            list: true,
-            payload_length: nodes_payload,
-        };
-        let payload_len = nodes_hdr.length() + nodes_payload + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(out);
-        nodes_hdr.encode(out);
+impl RlpEncode for Neighbors {
+    fn rlp_encode(&self, out: &mut Vec<u8>) {
+        let mut nodes_body = Vec::with_capacity(self.nodes.len() * 92);
         for n in &self.nodes {
-            n.encode(out);
+            n.rlp_encode(&mut nodes_body);
         }
-        self.expiration.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        let nodes_payload: usize = self.nodes.iter().map(Encodable::length).sum();
-        let nodes_hdr = Header {
-            list: true,
-            payload_length: nodes_payload,
-        };
-        let payload_len = nodes_hdr.length() + nodes_payload + self.expiration.length();
-        Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .length()
-            + payload_len
+        let mut body =
+            Vec::with_capacity(rlp::list_header_len(nodes_body.len()) + nodes_body.len() + 9);
+        rlp::encode_list_header(nodes_body.len(), &mut body);
+        body.extend_from_slice(&nodes_body);
+        rlp::encode_u64(self.expiration, &mut body);
+        rlp::encode_list_header(body.len(), out);
+        out.extend_from_slice(&body);
     }
 }
 
-impl Decodable for Neighbors {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if buf.len() < header.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut payload = &buf[..header.payload_length];
-        *buf = &buf[header.payload_length..];
-
-        let nodes_hdr = Header::decode(&mut payload)?;
-        if !nodes_hdr.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if payload.len() < nodes_hdr.payload_length {
-            return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let mut nodes_buf = &payload[..nodes_hdr.payload_length];
-        payload = &payload[nodes_hdr.payload_length..];
+impl RlpDecode for Neighbors {
+    fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        let mut payload = rlp::decode_list_payload(buf)?;
+        let mut nodes_buf = rlp::decode_list_payload(&mut payload)?;
         let mut nodes = Vec::new();
         while !nodes_buf.is_empty() {
-            nodes.push(RpcNode::decode(&mut nodes_buf)?);
+            nodes.push(RpcNode::rlp_decode(&mut nodes_buf)?);
         }
-        let expiration = u64::decode(&mut payload)?;
+        let expiration = rlp::decode_u64(&mut payload)?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
+            return Err(RlpError::TrailingBytes);
         }
         Ok(Self { nodes, expiration })
     }
@@ -498,7 +336,7 @@ pub(crate) fn max_neighbors() -> usize {
         };
         for n in 0usize.. {
             p.nodes.push(max_size_node.clone());
-            let size = p.length();
+            let size = p.rlp_to_vec().len();
             if HEAD_SIZE + size + 1 >= 1280 {
                 return n;
             }
@@ -508,15 +346,15 @@ pub(crate) fn max_neighbors() -> usize {
 }
 
 /// Encodes and signs a UDP v4 discovery packet (`discover.encodePacket`).
-pub fn encode_packet<T: Encodable>(
+pub fn encode_packet<T: RlpEncode>(
     priv_key: &SigningKey,
     ptype: u8,
     req: &T,
 ) -> Result<Vec<u8>, P2pError> {
-    let mut packet = Vec::with_capacity(HEAD_SIZE + 1 + req.length());
+    let mut packet = Vec::with_capacity(HEAD_SIZE + 1 + 128);
     packet.resize(HEAD_SIZE, 0);
     packet.push(ptype);
-    req.encode(&mut packet);
+    req.rlp_encode(&mut packet);
 
     let sig_hash = keccak256(&[&packet[HEAD_SIZE..]]);
     let sig = sign_hash(&sig_hash, priv_key)?;
@@ -546,14 +384,14 @@ pub fn decode_packet(buf: &[u8]) -> Result<(Packet, NodeId, [u8; 32]), P2pError>
 
     let mut payload = &sigdata[1..];
     let pkt = match sigdata[0] {
-        PING_PACKET => Packet::Ping(Ping::decode(&mut payload)?),
-        PONG_PACKET => Packet::Pong(Pong::decode(&mut payload)?),
-        FINDNODE_PACKET => Packet::Findnode(Findnode::decode(&mut payload)?),
-        NEIGHBORS_PACKET => Packet::Neighbors(Neighbors::decode(&mut payload)?),
+        PING_PACKET => Packet::Ping(Ping::rlp_decode(&mut payload)?),
+        PONG_PACKET => Packet::Pong(Pong::rlp_decode(&mut payload)?),
+        FINDNODE_PACKET => Packet::Findnode(Findnode::rlp_decode(&mut payload)?),
+        NEIGHBORS_PACKET => Packet::Neighbors(Neighbors::rlp_decode(&mut payload)?),
         other => return Err(P2pError::other(format!("unknown type: {other}"))),
     };
     if !payload.is_empty() {
-        return Err(P2pError::Rlp(alloy_rlp::Error::UnexpectedLength));
+        return Err(P2pError::Rlp(RlpError::TrailingBytes));
     }
     Ok((pkt, from_id, mac))
 }
@@ -595,7 +433,7 @@ pub(crate) trait UdpConn: Send + Sync {
 }
 
 struct RealUdpConn {
-    socket: parking_lot::RwLock<Option<Arc<UdpSocket>>>,
+    socket: RwLock<Option<Arc<UdpSocket>>>,
     local: SocketAddr,
     closed: CancellationToken,
 }
@@ -705,12 +543,9 @@ pub(crate) fn is_ipv6_unavailable(err: &io::Error) -> bool {
 }
 
 fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProtocol::UDP))?;
-    sock.set_only_v6(false)?;
-    sock.set_nonblocking(true)?;
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-    sock.bind(&SockAddr::from(addr))?;
-    let std_sock: std::net::UdpSocket = sock.into();
+    let std_sock = std::net::UdpSocket::bind(addr)?;
+    std_sock.set_nonblocking(true)?;
     UdpSocket::from_std(std_sock)
 }
 
@@ -739,12 +574,12 @@ pub async fn listen_udp(
     let socket = bind_udp_socket(laddr).await?;
     let local = socket.local_addr()?;
     let conn = Arc::new(RealUdpConn {
-        socket: parking_lot::RwLock::new(Some(Arc::new(socket))),
+        socket: RwLock::new(Some(Arc::new(socket))),
         local,
         closed: CancellationToken::new(),
     });
     let (tab, _) = new_udp(priv_key, conn, natm, node_db_path).await?;
-    tracing::info!(node = %tab.self_node(), "Listening for discovery UDP");
+    zinfo!(target: targets::P2P, node = %tab.self_node(), "Listening for discovery UDP");
     Ok(tab)
 }
 
@@ -984,7 +819,7 @@ impl UdpTransport {
         }
     }
 
-    async fn send_packet<T: Encodable>(
+    async fn send_packet<T: RlpEncode>(
         &self,
         to_addr: SocketAddr,
         ptype: u8,
@@ -1035,7 +870,7 @@ impl UdpTransport {
         if !matched {
             if let Some(tab) = self.upgrade_table() {
                 if !tab.admit_inbound(from_id) {
-                    tracing::debug!(%from_id, "Inbound bond not admitted");
+                    zdebug!(target: targets::P2P, from_id = %from_id, "Inbound bond not admitted");
                     return Ok(());
                 }
                 let guard = self.tasks.guard();
@@ -1141,9 +976,7 @@ impl Transport for UdpTransport {
         target: NodeId,
     ) -> BoxFuture<'_, (Vec<Node>, Option<P2pError>)> {
         Box::pin(async move {
-            let collected = Arc::new(parking_lot::Mutex::new(Vec::<Node>::with_capacity(
-                BUCKET_SIZE,
-            )));
+            let collected = Arc::new(Mutex::new(Vec::<Node>::with_capacity(BUCKET_SIZE)));
             let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             let col_cb = Arc::clone(&collected);
@@ -1197,11 +1030,12 @@ mod tests {
     use std::fmt;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use num_bigint::BigUint;
-    use parking_lot::Mutex;
-    use rand::rngs::OsRng;
+    use zenon_common::encoding::hex::decode_hex;
+    use zenon_common::math::U256;
+    use zenon_common::sync::Mutex;
 
     use super::*;
+    use crate::config::generate_key;
     use crate::discover::database::{
         make_key, NODE_DB_DISCOVER_PING, NODE_DB_DISCOVER_PONG, NODE_DB_DISCOVER_ROOT,
         NODE_DB_VERSION_KEY,
@@ -1350,7 +1184,7 @@ mod tests {
     impl Sender {
         fn new(port: u16) -> Self {
             Self {
-                priv_key: SigningKey::random(&mut OsRng),
+                priv_key: generate_key(),
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), port),
             }
         }
@@ -1368,7 +1202,7 @@ mod tests {
             }
         }
 
-        async fn deliver<T: Encodable>(
+        async fn deliver<T: RlpEncode>(
             &self,
             udp: &Arc<UdpTransport>,
             ptype: u8,
@@ -1389,7 +1223,7 @@ mod tests {
 
     impl TestUdp {
         async fn new(hold_pings: bool) -> Self {
-            let priv_key = SigningKey::random(&mut OsRng);
+            let priv_key = generate_key();
             let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303);
             let conn = FakeConn::new(local);
             let (tab, udp) = new_udp(priv_key, Arc::clone(&conn) as Arc<dyn UdpConn>, None, "")
@@ -1504,11 +1338,9 @@ mod tests {
     }
 
     fn non_canonical_ids() -> [NodeId; 2] {
-        let p = BigUint::parse_bytes(
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F",
-            16,
-        )
-        .unwrap();
+        let p_bytes =
+            decode_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F").unwrap();
+        let p = U256::from_be_slice(&p_bytes).unwrap();
         let mut ids = [
             must_hex_id(
                 "0000000000000000000000000000000000000000000000000000000000000001\
@@ -1521,11 +1353,8 @@ mod tests {
         ];
         for (i, id) in ids.iter_mut().enumerate() {
             let slice = &mut id.0[i * 32..(i + 1) * 32];
-            let v = BigUint::from_bytes_be(slice) + &p;
-            let bytes = v.to_bytes_be();
-            assert!(bytes.len() <= 32);
-            slice.fill(0);
-            slice[32 - bytes.len()..].copy_from_slice(&bytes);
+            let v = U256::from_be_slice(slice).unwrap().checked_add(p).unwrap();
+            v.to_be_bytes_into(slice);
         }
         ids
     }
@@ -1991,7 +1820,7 @@ mod tests {
     /// Port of Go `TestTableCloseWaitsForNATUnmapping` (`p2p/discover/udp_close_test.go`).
     #[tokio::test]
     async fn table_close_waits_for_nat_unmapping() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let conn = FakeConn::new(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             30303,
@@ -2047,8 +1876,8 @@ mod tests {
     /// Live loopback UDP discovery ping/pong roundtrip.
     #[tokio::test]
     async fn live_loopback_udp_ping_pong() {
-        let k1 = SigningKey::random(&mut OsRng);
-        let k2 = SigningKey::random(&mut OsRng);
+        let k1 = generate_key();
+        let k2 = generate_key();
         let t1 = listen_udp(k1, "127.0.0.1:0", None, "").await.unwrap();
         let t2 = listen_udp(k2, "127.0.0.1:0", None, "").await.unwrap();
 
@@ -2072,9 +1901,9 @@ mod tests {
     /// and `table.go:258-270`).
     #[tokio::test]
     async fn live_loopback_lookup_bonds_partial_neighbors_on_timeout() {
-        let k_a = SigningKey::random(&mut OsRng);
-        let k_b = SigningKey::random(&mut OsRng);
-        let k_c = SigningKey::random(&mut OsRng);
+        let k_a = generate_key();
+        let k_b = generate_key();
+        let k_c = generate_key();
         let tab_a = listen_udp(k_a, "127.0.0.1:0", None, "").await.unwrap();
         let tab_b = listen_udp(k_b, "127.0.0.1:0", None, "").await.unwrap();
         let tab_c = listen_udp(k_c, "127.0.0.1:0", None, "").await.unwrap();
@@ -2128,35 +1957,32 @@ mod tests {
         assert!(!expired(now_dur.as_secs() + 60));
 
         // Extra element inside Ping list must fail.
-        let mut extra_ping = Vec::new();
+        let mut body = Vec::new();
         let ep = RpcEndpoint {
             ip: vec![127, 0, 0, 1],
             udp: 30303,
             tcp: 30303,
         };
-        let body_len = 4u64.length() + ep.length() + ep.length() + 100u64.length() + 99u64.length();
-        Header {
-            list: true,
-            payload_length: body_len,
-        }
-        .encode(&mut extra_ping);
-        4u64.encode(&mut extra_ping);
-        ep.encode(&mut extra_ping);
-        ep.encode(&mut extra_ping);
-        100u64.encode(&mut extra_ping);
-        99u64.encode(&mut extra_ping);
+        4u64.rlp_encode(&mut body);
+        ep.rlp_encode(&mut body);
+        ep.rlp_encode(&mut body);
+        100u64.rlp_encode(&mut body);
+        99u64.rlp_encode(&mut body);
+        let mut extra_ping = Vec::new();
+        rlp::encode_list_header(body.len(), &mut extra_ping);
+        extra_ping.extend_from_slice(&body);
         let mut slice = extra_ping.as_slice();
-        assert!(Ping::decode(&mut slice).is_err());
+        assert!(Ping::rlp_decode(&mut slice).is_err());
 
         // Trailing bytes after signed packet payload must fail decode_packet.
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         let pkt = Findnode {
             target: NodeId::ZERO,
             expiration: future_expiration(),
         };
         let mut raw = vec![0; HEAD_SIZE];
         raw.push(FINDNODE_PACKET);
-        pkt.encode(&mut raw);
+        pkt.rlp_encode(&mut raw);
         raw.push(0x80); // trailing RLP byte
         let sig_hash = keccak256(&[&raw[HEAD_SIZE..]]);
         let sig = sign_hash(&sig_hash, &key).unwrap();
@@ -2168,7 +1994,7 @@ mod tests {
 
     #[tokio::test]
     async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
-        let srv_key = SigningKey::random(&mut OsRng);
+        let srv_key = generate_key();
         let tab = listen_udp(srv_key.clone(), "0.0.0.0:0", None, "")
             .await
             .unwrap();
@@ -2185,7 +2011,7 @@ mod tests {
             );
 
             // Both IPv6 [::1] and IPv4 127.0.0.1 peers can ping/pong the SAME dual-stack socket!
-            let v6_peer = listen_udp(SigningKey::random(&mut OsRng), "[::1]:0", None, "")
+            let v6_peer = listen_udp(generate_key(), "[::1]:0", None, "")
                 .await
                 .unwrap();
             let v6_target = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
@@ -2197,7 +2023,7 @@ mod tests {
             v6_peer.close().await;
         }
 
-        let v4_peer = listen_udp(SigningKey::random(&mut OsRng), "127.0.0.1:0", None, "")
+        let v4_peer = listen_udp(generate_key(), "127.0.0.1:0", None, "")
             .await
             .unwrap();
         let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -2209,9 +2035,7 @@ mod tests {
         v4_peer.close().await;
 
         // ":0" empty-host wildcard also binds cleanly.
-        let tab_colon = listen_udp(SigningKey::random(&mut OsRng), ":0", None, "")
-            .await
-            .unwrap();
+        let tab_colon = listen_udp(generate_key(), ":0", None, "").await.unwrap();
         assert_ne!(tab_colon.self_node().udp, 0);
         tab_colon.close().await;
         tab.close().await;

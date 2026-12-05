@@ -1,0 +1,891 @@
+//! P2P-A application protocols over Yamux substreams:
+//! - `/ipfs/id/1.0.0` (Identify protobuf with varint length framing)
+//! - `/ipfs/ping/1.0.0` (32-byte echo ping)
+//! - `/znn/kad/1.0.0` (Kademlia `FIND_NODE` protobuf + C6 `RandomState` routing table)
+//! - `/znn/eth/1` (Zenon 8-byte BE `[u32(code) || u32(len) || RLP]` message stream)
+
+#![forbid(unsafe_code)]
+
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zenon_common::crypto::fill_random_bytes;
+use zenon_common::protowire::{
+    decode_bytes, decode_string, decode_tag, decode_varint, encode_bytes_field,
+    encode_string_field, encode_u64_field, skip_field_iterative, WireType,
+};
+
+use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
+use super::noise::{ModernPeerId, ModernPublicKey};
+
+/// libp2p Identify protocol ID.
+pub const IDENTIFY_PROTOCOL_ID: &str = "/ipfs/id/1.0.0";
+
+/// Zenon Identify `protocolVersion` field matching `crates/zenon-p2p/src/libp2p/server.rs`.
+pub const ZENON_IDENTIFY_PROTOCOL_VERSION: &str = "/znn/id/1.0.0";
+
+/// Default Zenon P2P-A `agentVersion` string.
+pub const ZENON_P2P_A_AGENT_VERSION: &str = "zenon-rs/p2p-a";
+
+/// libp2p Ping protocol ID.
+pub const PING_PROTOCOL_ID: &str = "/ipfs/ping/1.0.0";
+
+/// Zenon Kademlia DHT protocol ID.
+pub const KAD_PROTOCOL_ID: &str = "/znn/kad/1.0.0";
+
+/// Zenon `/znn/eth/1` subprotocol stream ID.
+pub const ETH_PROTOCOL_ID: &str = "/znn/eth/1";
+
+/// Maximum Identify or Kademlia protobuf message length (256 KiB).
+const MAX_PROTO_FRAME_LEN: usize = 256 * 1024;
+
+/// Maximum `/znn/eth/1` RLP message payload length (10 MiB, matching `stream_rw.rs`).
+pub const MAX_ETH_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
+
+/// Initial progressive read buffer for `/znn/eth/1` payloads (64 KiB, matching `stream_rw.rs`).
+const ETH_INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
+
+/// Maximum peers retained in [`KadRoutingTable`] (prevents unbounded memory growth).
+pub const MAX_KAD_PEERS: usize = 256;
+
+/// Maximum closer peers returned in a Kademlia `FIND_NODE` response (`K = 20`).
+pub const KAD_K_VALUE: usize = 20;
+
+/// Maximum multiaddrs retained per peer in Kademlia protobuf decode, routing table, and
+/// Identify listen-address storage (bounds memory and outbound dial fan-out from hostile peers).
+pub const MAX_KAD_ADDRS_PER_PEER: usize = 16;
+
+/// Maximum encoded byte length of a single multiaddr retained from Identify or Kademlia wire
+/// messages (guarantees a `KAD_K_VALUE × MAX_KAD_ADDRS_PER_PEER` `FIND_NODE` response fits well
+/// inside `MAX_PROTO_FRAME_LEN` = 256 KiB).
+pub const MAX_MULTIADDR_BYTES: usize = 512;
+
+/// Maximum protocol strings retained from an `/ipfs/id/1.0.0` Identify payload.
+pub const MAX_IDENTIFY_PROTOCOLS: usize = 64;
+
+/// Kademlia `MessageType::FIND_NODE` enum value (`dht.pb.Message.MessageType`).
+pub const KAD_MSG_FIND_NODE: u64 = 4;
+
+/// Kademlia `MessageType::PING` enum value (`dht.pb.Message.MessageType`).
+pub const KAD_MSG_PING: u64 = 5;
+
+/// Kademlia `ConnectionType` enum values.
+pub const KAD_CONN_NOT_CONNECTED: u64 = 0;
+pub const KAD_CONN_CONNECTED: u64 = 1;
+pub const KAD_CONN_CAN_CONNECT: u64 = 2;
+
+/// Error returned by P2P-A application protocol handlers/clients.
+#[derive(Debug)]
+pub enum ProtocolError {
+    Io(io::Error),
+    Multistream(MultistreamError),
+    Protobuf(String),
+    MessageTooLarge(usize),
+    PingMismatch,
+    Rng(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "protocol io error: {e}"),
+            Self::Multistream(e) => write!(f, "protocol multistream error: {e}"),
+            Self::Protobuf(e) => write!(f, "protocol protobuf error: {e}"),
+            Self::MessageTooLarge(n) => write!(f, "protocol message too large: {n} bytes"),
+            Self::PingMismatch => f.write_str("ping echo payload mismatch"),
+            Self::Rng(e) => write!(f, "rng error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+impl From<io::Error> for ProtocolError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<MultistreamError> for ProtocolError {
+    fn from(err: MultistreamError) -> Self {
+        Self::Multistream(err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary Multiaddr Helpers (`/ip4/<4B>/tcp/<2B>` and `/ip6/<16B>/tcp/<2B>`)
+// ---------------------------------------------------------------------------
+
+/// Encodes a TCP [`SocketAddr`] into binary libp2p multiaddr bytes.
+#[must_use]
+pub fn encode_tcp_multiaddr(addr: SocketAddr) -> Vec<u8> {
+    let port_be = addr.port().to_be_bytes();
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let mut out = Vec::with_capacity(8);
+            out.push(0x04); // /ip4
+            out.extend_from_slice(&v4.octets());
+            out.push(0x06); // /tcp
+            out.extend_from_slice(&port_be);
+            out
+        }
+        IpAddr::V6(v6) => {
+            let mut out = Vec::with_capacity(20);
+            out.push(0x29); // /ip6 (41)
+            out.extend_from_slice(&v6.octets());
+            out.push(0x06); // /tcp
+            out.extend_from_slice(&port_be);
+            out
+        }
+    }
+}
+
+/// Decodes a binary libp2p `/ip4/.../tcp/...` or `/ip6/.../tcp/...` multiaddr (ignoring any
+/// trailing `/p2p/...` suffix if present).
+#[must_use]
+pub fn decode_tcp_multiaddr(bytes: &[u8]) -> Option<SocketAddr> {
+    if bytes.len() >= 8 && bytes[0] == 0x04 && bytes[5] == 0x06 {
+        let ip = Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]);
+        let port = u16::from_be_bytes([bytes[6], bytes[7]]);
+        return Some(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    if bytes.len() >= 20 && bytes[0] == 0x29 && bytes[17] == 0x06 {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&bytes[1..17]);
+        let ip = Ipv6Addr::from(octets);
+        let port = u16::from_be_bytes([bytes[18], bytes[19]]);
+        return Some(SocketAddr::new(IpAddr::V6(ip), port));
+    }
+    None
+}
+
+async fn write_varint_framed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), ProtocolError> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    encode_uvarint(payload.len() as u64, &mut frame);
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_varint_framed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    let len = read_uvarint(reader, max_len as u64).await? as usize;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut buf).await?;
+    }
+    Ok(buf)
+}
+
+// ---------------------------------------------------------------------------
+// `/ipfs/id/1.0.0` (Identify)
+// ---------------------------------------------------------------------------
+
+/// Decoded `/ipfs/id/1.0.0` Identify payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdentifyInfo {
+    pub protocol_version: String,
+    pub agent_version: String,
+    pub public_key_pb: Vec<u8>,
+    pub listen_addrs: Vec<Vec<u8>>,
+    pub observed_addr: Vec<u8>,
+    pub protocols: Vec<String>,
+}
+
+impl IdentifyInfo {
+    /// Decodes the embedded `public_key_pb` into a [`ModernPublicKey`], if present.
+    pub fn decode_public_key(&self) -> Result<ModernPublicKey, ProtocolError> {
+        ModernPublicKey::decode_protobuf(&self.public_key_pb)
+            .map_err(|e| ProtocolError::Protobuf(e.to_string()))
+    }
+
+    /// Encodes this Identify message into libp2p `identify.pb.Identify` protobuf bytes.
+    #[must_use]
+    pub fn encode_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        if !self.public_key_pb.is_empty() {
+            encode_bytes_field(1, &self.public_key_pb, &mut out);
+        }
+        for addr in &self.listen_addrs {
+            encode_bytes_field(2, addr, &mut out);
+        }
+        for proto in &self.protocols {
+            encode_string_field(3, proto, &mut out);
+        }
+        if !self.observed_addr.is_empty() {
+            encode_bytes_field(4, &self.observed_addr, &mut out);
+        }
+        if !self.protocol_version.is_empty() {
+            encode_string_field(5, &self.protocol_version, &mut out);
+        }
+        if !self.agent_version.is_empty() {
+            encode_string_field(6, &self.agent_version, &mut out);
+        }
+        out
+    }
+
+    /// Decodes libp2p `identify.pb.Identify` protobuf bytes.
+    pub fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
+        let mut info = Self::default();
+        while !input.is_empty() {
+            let (field_num, wire_type) =
+                decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+            match (field_num, wire_type) {
+                (1, WireType::Bytes) => {
+                    info.public_key_pb = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_vec();
+                }
+                (2, WireType::Bytes) => {
+                    let raw = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if info.listen_addrs.len() < MAX_KAD_ADDRS_PER_PEER
+                        && raw.len() <= MAX_MULTIADDR_BYTES
+                    {
+                        info.listen_addrs.push(raw.to_vec());
+                    }
+                }
+                (3, WireType::Bytes) => {
+                    let proto = decode_string(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if info.protocols.len() < MAX_IDENTIFY_PROTOCOLS {
+                        info.protocols.push(proto.to_owned());
+                    }
+                }
+                (4, WireType::Bytes) => {
+                    info.observed_addr = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_vec();
+                }
+                (5, WireType::Bytes) => {
+                    info.protocol_version = decode_string(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_owned();
+                }
+                (6, WireType::Bytes) => {
+                    info.agent_version = decode_string(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_owned();
+                }
+                _ => {
+                    skip_field_iterative(wire_type, field_num, &mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
+/// Serves an inbound `/ipfs/id/1.0.0` request by writing the varint-framed Identify protobuf.
+pub async fn serve_identify<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    info: &IdentifyInfo,
+) -> Result<(), ProtocolError> {
+    let pb = info.encode_protobuf();
+    write_varint_framed(stream, &pb).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Requests `/ipfs/id/1.0.0` from a remote peer on an already-negotiated substream.
+pub async fn request_identify<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<IdentifyInfo, ProtocolError> {
+    stream.shutdown().await?;
+    let pb = read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await?;
+    IdentifyInfo::decode_protobuf(&pb)
+}
+
+// ---------------------------------------------------------------------------
+// `/ipfs/ping/1.0.0` (Ping)
+// ---------------------------------------------------------------------------
+
+/// Serves inbound `/ipfs/ping/1.0.0` echoes until the remote closes the substream.
+pub async fn serve_ping<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), ProtocolError> {
+    let mut buf = [0u8; 32];
+    loop {
+        match stream.read_exact(&mut buf).await {
+            Ok(_) => {
+                stream.write_all(&buf).await?;
+                stream.flush().await?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(ProtocolError::Io(e)),
+        }
+    }
+}
+
+/// Executes a single 32-byte `/ipfs/ping/1.0.0` round-trip and returns measured RTT.
+pub async fn request_ping<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<Duration, ProtocolError> {
+    let mut challenge = [0u8; 32];
+    fill_random_bytes(&mut challenge).map_err(|e| ProtocolError::Rng(e.to_string()))?;
+    let started = Instant::now();
+    stream.write_all(&challenge).await?;
+    stream.flush().await?;
+    let mut reply = [0u8; 32];
+    stream.read_exact(&mut reply).await?;
+    if reply != challenge {
+        return Err(ProtocolError::PingMismatch);
+    }
+    Ok(started.elapsed())
+}
+
+// ---------------------------------------------------------------------------
+// `/znn/kad/1.0.0` (Kademlia FIND_NODE + C6 RandomState Routing Table)
+// ---------------------------------------------------------------------------
+
+/// Peer entry carried in Kademlia `FIND_NODE` responses (`dht.pb.Message.Peer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KadPeer {
+    pub peer_id: ModernPeerId,
+    pub addrs: Vec<Vec<u8>>,
+    pub connection: u64,
+}
+
+impl KadPeer {
+    fn encode_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        encode_bytes_field(1, self.peer_id.as_bytes(), &mut out);
+        for addr in &self.addrs {
+            encode_bytes_field(2, addr, &mut out);
+        }
+        if self.connection != 0 {
+            encode_u64_field(3, self.connection, &mut out);
+        }
+        out
+    }
+
+    fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
+        let mut id: Option<Vec<u8>> = None;
+        let mut addrs = Vec::new();
+        let mut connection = 0u64;
+        while !input.is_empty() {
+            let (field_num, wire_type) =
+                decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+            match (field_num, wire_type) {
+                (1, WireType::Bytes) => {
+                    id = Some(
+                        decode_bytes(&mut input)
+                            .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                            .to_vec(),
+                    );
+                }
+                (2, WireType::Bytes) => {
+                    let raw = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if addrs.len() < MAX_KAD_ADDRS_PER_PEER && raw.len() <= MAX_MULTIADDR_BYTES {
+                        addrs.push(raw.to_vec());
+                    }
+                }
+                (3, WireType::Varint) => {
+                    connection = decode_varint(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                }
+                _ => {
+                    skip_field_iterative(wire_type, field_num, &mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                }
+            }
+        }
+        let raw_id = id.ok_or_else(|| ProtocolError::Protobuf("kad peer missing id".into()))?;
+        let peer_id =
+            ModernPeerId::from_bytes(raw_id).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+        Ok(Self {
+            peer_id,
+            addrs,
+            connection,
+        })
+    }
+}
+
+/// Kademlia RPC message (`dht.pb.Message`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadMessage {
+    pub msg_type: u64,
+    pub key: Vec<u8>,
+    pub closer_peers: Vec<KadPeer>,
+}
+
+impl KadMessage {
+    /// Encodes a Kademlia RPC message to protobuf bytes.
+    #[must_use]
+    pub fn encode_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.closer_peers.len() * 64);
+        if self.msg_type != 0 {
+            encode_u64_field(1, self.msg_type, &mut out);
+        }
+        if !self.key.is_empty() {
+            encode_bytes_field(2, &self.key, &mut out);
+        }
+        for peer in &self.closer_peers {
+            let sub = peer.encode_protobuf();
+            encode_bytes_field(8, &sub, &mut out);
+        }
+        out
+    }
+
+    /// Decodes a Kademlia RPC message from protobuf bytes.
+    pub fn decode_protobuf(mut input: &[u8]) -> Result<Self, ProtocolError> {
+        let mut msg = Self::default();
+        while !input.is_empty() {
+            let (field_num, wire_type) =
+                decode_tag(&mut input).map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+            match (field_num, wire_type) {
+                (1, WireType::Varint) => {
+                    msg.msg_type = decode_varint(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                }
+                (2, WireType::Bytes) => {
+                    msg.key = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?
+                        .to_vec();
+                }
+                (8, WireType::Bytes) => {
+                    let sub = decode_bytes(&mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                    if msg.closer_peers.len() < KAD_K_VALUE {
+                        msg.closer_peers.push(KadPeer::decode_protobuf(sub)?);
+                    }
+                }
+                _ => {
+                    skip_field_iterative(wire_type, field_num, &mut input)
+                        .map_err(|e| ProtocolError::Protobuf(e.to_string()))?;
+                }
+            }
+        }
+        Ok(msg)
+    }
+}
+
+/// Kademlia routing table backed by SipHash `RandomState` (C6 anti-hash-flooding) using exact
+/// libp2p SHA-256 XOR-distance ordering.
+#[derive(Debug)]
+pub struct KadRoutingTable {
+    peers: HashMap<ModernPeerId, KadPeer, RandomState>,
+}
+
+impl Default for KadRoutingTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KadRoutingTable {
+    /// Creates an empty routing table with an explicit `RandomState` hasher (C6).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            peers: HashMap::with_hasher(RandomState::new()),
+        }
+    }
+
+    /// Inserts or updates a peer's advertised multiaddrs in the routing table, enforcing
+    /// [`MAX_KAD_PEERS`], [`MAX_KAD_ADDRS_PER_PEER`], and [`MAX_MULTIADDR_BYTES`] so adversarial
+    /// announcements cannot grow the table without bound or push `FIND_NODE` replies over 256 KiB.
+    pub fn upsert(&mut self, peer_id: ModernPeerId, mut addrs: Vec<Vec<u8>>, connection: u64) {
+        addrs.retain(|raw| raw.len() <= MAX_MULTIADDR_BYTES);
+        addrs.truncate(MAX_KAD_ADDRS_PER_PEER);
+        if !self.peers.contains_key(&peer_id) && self.peers.len() >= MAX_KAD_PEERS {
+            if let Some(evict) = self.peers.keys().next().cloned() {
+                self.peers.remove(&evict);
+            }
+        }
+        self.peers.insert(
+            peer_id.clone(),
+            KadPeer {
+                peer_id,
+                addrs,
+                connection,
+            },
+        );
+    }
+
+    /// Removes a peer from the routing table.
+    pub fn remove(&mut self, peer_id: &ModernPeerId) -> Option<KadPeer> {
+        self.peers.remove(peer_id)
+    }
+
+    /// Returns the number of peers currently stored in the routing table.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Returns `true` if no peers are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// Returns up to `limit` peers closest to `target_key` under libp2p Kademlia SHA-256 XOR metric.
+    #[must_use]
+    pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
+        let target_hash: [u8; 32] = Sha256::digest(target_key).into();
+        let mut ranked: Vec<([u8; 32], &KadPeer)> = self
+            .peers
+            .values()
+            .map(|peer| {
+                let ph: [u8; 32] = Sha256::digest(peer.peer_id.as_bytes()).into();
+                let mut dist = [0u8; 32];
+                for i in 0..32 {
+                    dist[i] = ph[i] ^ target_hash[i];
+                }
+                (dist, peer)
+            })
+            .collect();
+        ranked.sort_by_key(|(a, _)| *a);
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, peer)| peer.clone())
+            .collect()
+    }
+}
+
+/// Sends a `/znn/kad/1.0.0` `FIND_NODE` query for `target_key` and returns the peer's closer peers.
+pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target_key: &[u8],
+) -> Result<Vec<KadPeer>, ProtocolError> {
+    let req = KadMessage {
+        msg_type: KAD_MSG_FIND_NODE,
+        key: target_key.to_vec(),
+        closer_peers: Vec::new(),
+    };
+    write_varint_framed(stream, &req.encode_protobuf()).await?;
+    stream.shutdown().await?;
+    let resp_pb = read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await?;
+    let resp = KadMessage::decode_protobuf(&resp_pb)?;
+    Ok(resp.closer_peers)
+}
+
+/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until EOF.
+pub async fn serve_kad<S, F>(stream: &mut S, mut lookup: F) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&[u8], usize) -> Vec<KadPeer>,
+{
+    loop {
+        let req_pb = match read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await {
+            Ok(b) => b,
+            Err(ProtocolError::Multistream(MultistreamError::Io(ref e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof =>
+            {
+                return Ok(());
+            }
+            Err(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let req = KadMessage::decode_protobuf(&req_pb)?;
+        let resp = match req.msg_type {
+            KAD_MSG_FIND_NODE => KadMessage {
+                msg_type: KAD_MSG_FIND_NODE,
+                key: Vec::new(),
+                closer_peers: lookup(&req.key, KAD_K_VALUE),
+            },
+            KAD_MSG_PING => KadMessage {
+                msg_type: KAD_MSG_PING,
+                key: Vec::new(),
+                closer_peers: Vec::new(),
+            },
+            _ => KadMessage {
+                msg_type: req.msg_type,
+                key: Vec::new(),
+                closer_peers: Vec::new(),
+            },
+        };
+        write_varint_framed(stream, &resp.encode_protobuf()).await?;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `/znn/eth/1` (Zenon `[be_u32(code) || be_u32(len) || RLP]` Stream)
+// ---------------------------------------------------------------------------
+
+/// Wire-framed `/znn/eth/1` message stream matching `crates/zenon-p2p/src/libp2p/stream_rw.rs`.
+pub struct ModernEthStream<S> {
+    inner: S,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
+    /// Wraps an already-negotiated `/znn/eth/1` substream.
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+
+    /// Writes a single `/znn/eth/1` message (`[be_u32(code) || be_u32(len) || payload]`).
+    pub async fn write_msg(&mut self, code: u64, payload: &[u8]) -> Result<(), ProtocolError> {
+        if payload.len() > MAX_ETH_MESSAGE_SIZE as usize {
+            return Err(ProtocolError::MessageTooLarge(payload.len()));
+        }
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(code as u32).to_be_bytes());
+        header[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        self.inner.write_all(&header).await?;
+        if !payload.is_empty() {
+            self.inner.write_all(payload).await?;
+        }
+        self.inner.flush().await?;
+        Ok(())
+    }
+
+    /// Reads a single `/znn/eth/1` message (`(code, payload)`), rejecting sizes `> MAX_ETH_MESSAGE_SIZE`
+    /// and growing the buffer progressively from `64 KiB` so spoofed headers never pre-allocate 10 MiB.
+    pub async fn read_msg(&mut self) -> Result<(u64, Vec<u8>), ProtocolError> {
+        let mut header = [0u8; 8];
+        self.inner.read_exact(&mut header).await?;
+        let code = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if size > MAX_ETH_MESSAGE_SIZE {
+            return Err(ProtocolError::MessageTooLarge(size as usize));
+        }
+        let target = size as usize;
+        if target == 0 {
+            return Ok((code, Vec::new()));
+        }
+        let mut payload = vec![0u8; target.min(ETH_INITIAL_PAYLOAD_BUFFER)];
+        let mut read = 0usize;
+        while read < target {
+            if read == payload.len() {
+                let next_cap = (payload.len() * 2).min(target);
+                payload.resize(next_cap, 0);
+            }
+            let n = self.inner.read(&mut payload[read..]).await?;
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading /znn/eth/1 payload",
+                )));
+            }
+            read += n;
+        }
+        Ok((code, payload))
+    }
+
+    /// Gracefully shuts down the underlying write half (`FIN`).
+    pub async fn shutdown(&mut self) -> Result<(), ProtocolError> {
+        self.inner.shutdown().await?;
+        Ok(())
+    }
+
+    /// Unwraps the underlying substream.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modern::noise::ModernIdentity;
+
+    #[test]
+    fn tcp_multiaddr_v4_and_v6_roundtrip() {
+        let a4: SocketAddr = "127.0.0.1:35995".parse().unwrap();
+        let b4 = encode_tcp_multiaddr(a4);
+        assert_eq!(decode_tcp_multiaddr(&b4), Some(a4));
+
+        let a6: SocketAddr = "[::1]:35995".parse().unwrap();
+        let b6 = encode_tcp_multiaddr(a6);
+        assert_eq!(decode_tcp_multiaddr(&b6), Some(a6));
+    }
+
+    #[test]
+    fn identify_and_kad_protobuf_roundtrip() {
+        let id = ModernIdentity::generate_secp256k1().unwrap();
+        let addr = encode_tcp_multiaddr("127.0.0.1:12345".parse().unwrap());
+        let info = IdentifyInfo {
+            protocol_version: ZENON_IDENTIFY_PROTOCOL_VERSION.into(),
+            agent_version: ZENON_P2P_A_AGENT_VERSION.into(),
+            public_key_pb: id.public_key().encode_protobuf(),
+            listen_addrs: vec![addr.clone()],
+            observed_addr: addr.clone(),
+            protocols: vec![
+                IDENTIFY_PROTOCOL_ID.into(),
+                PING_PROTOCOL_ID.into(),
+                KAD_PROTOCOL_ID.into(),
+                ETH_PROTOCOL_ID.into(),
+            ],
+        };
+        let encoded = info.encode_protobuf();
+        assert_eq!(IdentifyInfo::decode_protobuf(&encoded).unwrap(), info);
+
+        let mut rt = KadRoutingTable::new();
+        rt.upsert(id.peer_id(), vec![addr], KAD_CONN_CONNECTED);
+        let closest = rt.closest_peers(id.peer_id().as_bytes(), KAD_K_VALUE);
+        assert_eq!(closest.len(), 1);
+        assert_eq!(closest[0].peer_id, id.peer_id());
+
+        let msg = KadMessage {
+            msg_type: KAD_MSG_FIND_NODE,
+            key: id.peer_id().into_bytes(),
+            closer_peers: closest,
+        };
+        let enc_kad = msg.encode_protobuf();
+        assert_eq!(KadMessage::decode_protobuf(&enc_kad).unwrap(), msg);
+    }
+
+    #[tokio::test]
+    async fn eth_stream_rejects_over_10mib_and_progressive_eof() {
+        // 1. Declared size > 10 MiB MUST fail immediately with ProtocolError::MessageTooLarge.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&7u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&(MAX_ETH_MESSAGE_SIZE + 1).to_be_bytes());
+        writer.write_all(&hdr).await.unwrap();
+        drop(writer);
+        let mut eth = ModernEthStream::new(reader);
+        assert!(matches!(
+            eth.read_msg().await,
+            Err(ProtocolError::MessageTooLarge(n)) if n == (MAX_ETH_MESSAGE_SIZE + 1) as usize
+        ));
+
+        // 2. Spoofed 10 MiB header followed by immediate EOF fails cleanly without allocating 10 MiB.
+        let (mut writer2, reader2) = tokio::io::duplex(64);
+        let mut hdr2 = [0u8; 8];
+        hdr2[0..4].copy_from_slice(&7u32.to_be_bytes());
+        hdr2[4..8].copy_from_slice(&MAX_ETH_MESSAGE_SIZE.to_be_bytes());
+        writer2.write_all(&hdr2).await.unwrap();
+        drop(writer2);
+        let mut eth2 = ModernEthStream::new(reader2);
+        assert!(matches!(
+            eth2.read_msg().await,
+            Err(ProtocolError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn kad_decode_and_upsert_cap_peers_and_addrs() {
+        let mut peers = Vec::new();
+        for i in 0..(KAD_K_VALUE + 15) {
+            let mut raw_id = vec![0x12, 0x20];
+            raw_id.extend_from_slice(&[i as u8; 32]);
+            let peer_id = ModernPeerId::from_bytes(raw_id).unwrap();
+            let addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 24))
+                .map(|p| {
+                    encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 10_000 + p as u16)))
+                })
+                .collect();
+            peers.push(KadPeer {
+                peer_id,
+                addrs,
+                connection: KAD_CONN_CAN_CONNECT,
+            });
+        }
+        let encoded = KadMessage {
+            msg_type: KAD_MSG_FIND_NODE,
+            key: vec![0x12, 0x20, 0xAA],
+            closer_peers: peers,
+        }
+        .encode_protobuf();
+
+        let decoded = KadMessage::decode_protobuf(&encoded).unwrap();
+        assert_eq!(decoded.closer_peers.len(), KAD_K_VALUE);
+        for peer in &decoded.closer_peers {
+            assert_eq!(peer.addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+        }
+
+        let mut rt = KadRoutingTable::new();
+        let pid = decoded.closer_peers[0].peer_id.clone();
+        let many_addrs: Vec<Vec<u8>> = (0..(MAX_KAD_ADDRS_PER_PEER + 10))
+            .map(|p| encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 20_000 + p as u16))))
+            .collect();
+        rt.upsert(pid.clone(), many_addrs, KAD_CONN_CONNECTED);
+        let stored = rt.closest_peers(pid.as_bytes(), 1);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+    }
+
+    #[test]
+    fn identify_and_kad_decode_cap_addr_bytes_and_protocol_count() {
+        const {
+            assert!(
+                KAD_K_VALUE * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES <= MAX_PROTO_FRAME_LEN,
+                "worst-case FIND_NODE payload must fit inside MAX_PROTO_FRAME_LEN"
+            );
+        }
+        let small = encode_tcp_multiaddr(SocketAddr::from(([127, 0, 0, 1], 35995)));
+        let exact = vec![0x42u8; MAX_MULTIADDR_BYTES];
+        let huge = vec![0x41u8; MAX_MULTIADDR_BYTES + 1];
+
+        // 1. Identify caps listen_addrs count, accepts exact MAX_MULTIADDR_BYTES, drops > MAX_MULTIADDR_BYTES, and caps protocols.
+        let mut listen_addrs = vec![huge.clone(), exact.clone()];
+        for p in 0..(MAX_KAD_ADDRS_PER_PEER + 10) {
+            listen_addrs.push(encode_tcp_multiaddr(SocketAddr::from((
+                [127, 0, 0, 1],
+                30_000 + p as u16,
+            ))));
+        }
+        let protocols: Vec<String> = (0..(MAX_IDENTIFY_PROTOCOLS + 200))
+            .map(|i| format!("/p/{i}"))
+            .collect();
+        let enc_id = IdentifyInfo {
+            protocol_version: "/znn/id/1.0.0".into(),
+            agent_version: "test".into(),
+            public_key_pb: Vec::new(),
+            listen_addrs,
+            observed_addr: small.clone(),
+            protocols,
+        }
+        .encode_protobuf();
+        let dec_id = IdentifyInfo::decode_protobuf(&enc_id).unwrap();
+        assert_eq!(dec_id.listen_addrs.len(), MAX_KAD_ADDRS_PER_PEER);
+        assert_eq!(dec_id.listen_addrs[0], exact);
+        assert!(dec_id
+            .listen_addrs
+            .iter()
+            .all(|a| a.len() <= MAX_MULTIADDR_BYTES));
+        assert_eq!(dec_id.protocols.len(), MAX_IDENTIFY_PROTOCOLS);
+
+        // 2. KadPeer decode & KadRoutingTable::upsert both accept exact MAX_MULTIADDR_BYTES and drop > MAX_MULTIADDR_BYTES.
+        let mut raw_id = vec![0x12, 0x20];
+        raw_id.extend_from_slice(&[0x77u8; 32]);
+        let pid = ModernPeerId::from_bytes(raw_id).unwrap();
+        let enc_kad = KadMessage {
+            msg_type: KAD_MSG_FIND_NODE,
+            key: vec![0x12, 0x20, 1],
+            closer_peers: vec![KadPeer {
+                peer_id: pid.clone(),
+                addrs: vec![huge.clone(), exact.clone(), small.clone()],
+                connection: KAD_CONN_CAN_CONNECT,
+            }],
+        }
+        .encode_protobuf();
+        let dec_kad = KadMessage::decode_protobuf(&enc_kad).unwrap();
+        assert_eq!(dec_kad.closer_peers.len(), 1);
+        assert_eq!(
+            dec_kad.closer_peers[0].addrs,
+            vec![exact.clone(), small.clone()]
+        );
+
+        let mut rt = KadRoutingTable::new();
+        rt.upsert(
+            pid.clone(),
+            vec![huge, exact.clone(), small.clone()],
+            KAD_CONN_CONNECTED,
+        );
+        let stored = rt.closest_peers(pid.as_bytes(), 1);
+        assert_eq!(stored[0].addrs, vec![exact, small]);
+    }
+}

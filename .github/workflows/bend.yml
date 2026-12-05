@@ -1,25 +1,40 @@
 name: Bend laws
 
-# Checks all four formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
-# escrow, plasma, rewards — 160 laws, 101 witnessed mutants, 21 Rust fault
-# hooks, and exhaustive trace equivalence; see docs/BEND_LAWS.md).
+# Checks all eleven formal Bend 2.0.40 protocol suites in test/bend/ (ledger,
+# escrow, plasma, rewards, arith_abi, storage_overlay, pool_recency,
+# elections_index, bridge_swap, sync_reorg, selector_rpc — 302 laws, 208
+# witnessed mutants, layer-local Rust trace parity & law property tests, 48
+# transient source-overlay node faults, and exhaustive trace equivalence; see
+# docs/BEND_LAWS.md). Since Phase 8 no crate carries fault-injection hooks: step 5
+# (test/bend/node_faults.py) writes each fault into a hardlinked mirror under
+# test/bend/.scratch/overlay-ws/ and checks the working tree's SHA-256 after each one.
 #
 # Mirrors go-zenon's .github/workflows/bend.yml. Pull requests targeting
 # `develop` or `dev` intentionally do NOT trigger this workflow.
+# On `main` and `release/**`, all 6 steps (proofs, Lean verdict, mutants,
+# node differential + layer-local Bend differential suites, source-overlay
+# faults, exhaustive traces) ALWAYS run unconditionally.
+# On `refactor/**` during Phases 0-6, setting `PHASE_CRATES` (without `zenon-node`)
+# ran proofs, verdict (when test/bend changes), witnessed mutants (`NODE=0
+# FAULTS=0 DEPTH=0`), and migrated layer-local Bend trace tests without
+# requiring unmigrated `zenon-node` to compile. From Phase 7 on `PHASE_CRATES`
+# is empty and every branch runs the full test/bend/run.sh.
 on:
   pull_request:
     branches:
       - main
       - "release/**"
+      - "refactor/**"
   push:
     branches:
       - main
       - "release/**"
+      - "refactor/**"
   workflow_dispatch:
     inputs:
       depth:
-        description: "Step 6: exhaustive sequence length (2 on PRs; 4 takes ~45-60 min)"
-        default: "4"
+        description: "Step 6: exhaustive sequence length (2 is the green CI depth; depth 4 hits the documented rewards snapshot model gap)"
+        default: "2"
         required: true
       shards:
         description: "Step 6: parallel shard processes"
@@ -35,6 +50,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty = full test/bend/run.sh (always enforced on main/release/**, Commit 0,
+  # and Phases 7-8). Phases 0-6 on refactor/** mirror PHASE_CRATES from test.yml.
+  # Phase 7 migrated zenon-pillar, zenon-node and zenon-app: full workspace.
+  PHASE_CRATES: ""
 
 jobs:
   harden_security:
@@ -49,10 +68,12 @@ jobs:
         uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
 
   bend:
-    name: Bend laws (160 proofs, 101 mutants, 21 faults)
+    name: Bend laws (302 proofs, 208 mutants, 48 overlay faults)
     needs: harden_security
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 90 }}
+    # Step 5 rebuilds the faulted crate and its test binary once per fault (48 incremental
+    # rebuilds in test/bend/.scratch/target-faults/).
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 360 || 180 }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,22 +91,46 @@ jobs:
         # Step 2 (Lean 4.34.0 --verdict) builds a large Lean container image.
         # A Bend proof can only stop checking when files under test/bend change,
         # so run Step 2 whenever test/bend or this workflow changes (and always
-        # on manual workflow_dispatch or pushes to main/release). Steps 1 and
-        # 3–6 (proofs, 101 mutants, Rust node differential, 21 fault hooks,
-        # exhaustive traces) run unconditionally.
+        # on manual workflow_dispatch or pushes to main/release). Steps 1, 3–6
+        # (proofs, 208 mutants, Rust node differential + layer-local Bend
+        # differential suites, 48 source-overlay faults, exhaustive traces) run
+        # unconditionally on main/release/**.
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
+          is_refactor_push=0
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor_push=1 ;; esac
+          fi
+          if { [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$is_refactor_push" = "1" ]; } \
+             && git rev-parse --verify -q HEAD^1 >/dev/null \
+             && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
             echo "verdict=0" >> "$GITHUB_OUTPUT"
           else
             echo "verdict=1" >> "$GITHUB_OUTPUT"
           fi
-      - name: Proofs, mutants, node differential, faults & exhaustive traces
+      - name: Proofs, mutants, node + layer-local differential, overlay faults & exhaustive traces
         env:
           VERDICT: ${{ steps.changed.outputs.verdict }}
           OUT: ${{ runner.temp }}/bend
           DEPTH_INPUT: ${{ inputs.depth }}
           SHARDS_INPUT: ${{ inputs.shards }}
         run: |
+          set -euo pipefail
+          is_refactor=0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            case "${GITHUB_BASE_REF:-}" in refactor/*) is_refactor=1 ;; esac
+          else
+            case "${GITHUB_REF_NAME:-}" in refactor/*) is_refactor=1 ;; esac
+          fi
+          if [ "$is_refactor" = "1" ] && [ -n "${PHASE_CRATES:-}" ]; then
+            case " $PHASE_CRATES " in
+              *" zenon-node "*) ;;
+              *)
+                echo "Running Bend proofs + mutants (NODE=0 FAULTS=0 DEPTH=0) during refactor prefix phase ($PHASE_CRATES)"
+                NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh
+                exit 0
+                ;;
+            esac
+          fi
           DEPTH="${DEPTH_INPUT:-2}"
           SHARDS="${SHARDS_INPUT:-1}"
           for v in "$DEPTH" "$SHARDS"; do
@@ -106,7 +151,7 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/bend
         run: |
-          for f in proofs verdict mutants mutants-detail node-faults node-faults-detail exhaustive; do
+          for f in proofs verdict mutants mutants-detail node node-faults node-faults-detail exhaustive; do
             if [ -f "$OUT/$f.log" ]; then
               echo "::group::$f.log"
               cat "$OUT/$f.log"

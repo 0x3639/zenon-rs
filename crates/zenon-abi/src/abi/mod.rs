@@ -24,44 +24,49 @@ pub use numbers::{left_pad_bytes, padded_big_bytes, right_pad_bytes, u256, WORD_
 pub use pack::{pack_value, type_check};
 pub use type_def::{AbiType, AbiTypeKind};
 pub use unpack::to_abi_value;
-pub use value::AbiValue;
+pub use value::{AbiValue, FromAbiValue, ToAbiValue};
 pub use variable::Variable;
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_integer::Integer;
+    use zenon_common::math::{I512, U256, U512};
     use zenon_common::types::{
         Address, Hash, ZenonTokenStandard, ADDRESS_SIZE, HASH_SIZE, PILLAR_CONTRACT,
         QSR_TOKEN_STANDARD, TOKEN_CONTRACT, ZENON_TOKEN_STANDARD_SIZE,
     };
+    use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
 
     use super::unpack::read_fixed_bytes;
     use super::*;
 
-    fn expected_u256(n: &BigInt) -> [u8; WORD_SIZE] {
-        let modulus = BigInt::from(1u8) << 256usize;
-        let reduced = n.mod_floor(&modulus);
-        let (_, raw) = reduced.to_bytes_be();
-        let mut out = [0u8; WORD_SIZE];
-        if !raw.is_empty() && !(raw.len() == 1 && raw[0] == 0) {
-            out[WORD_SIZE - raw.len()..].copy_from_slice(&raw);
-        }
-        out
+    fn expected_u256(n: I512) -> [u8; WORD_SIZE] {
+        let (_, rem) = n
+            .euclidean_div_rem(I512::from_uint(U512::P256))
+            .expect("non-zero 2^256 modulus");
+        rem.try_narrow::<4>()
+            .expect("remainder < 2^256")
+            .to_be_bytes_32()
     }
 
-    fn u256_cases() -> Vec<BigInt> {
-        let two256 = BigInt::from(1u8) << 256usize;
+    fn u256_cases() -> Vec<I512> {
+        let two256 = I512::from_uint(U512::P256);
+        let one = I512::ONE;
         vec![
-            BigInt::from(0),
-            BigInt::from(5),
-            &two256 - BigInt::from(1),
-            two256.clone(),
-            &two256 + BigInt::from(7),
-            BigInt::from(-1),
-            BigInt::from(-2),
-            -&two256,
-            -(&two256 + BigInt::from(1)),
+            I512::ZERO,
+            I512::from_u64(5),
+            two256.checked_sub(one).unwrap(),
+            two256,
+            two256.checked_add(I512::from_u64(7)).unwrap(),
+            I512::from_i64(-1),
+            I512::from_i64(-2),
+            two256.negate(),
+            two256.checked_add(one).unwrap().negate(),
+            // 12 * (2^255 - 1) = 259-bit LiquidityStake weighted amount
+            I512::from_uint(
+                U512::from_u64(12)
+                    .checked_mul(U256::P255_M1.widen::<8>())
+                    .unwrap(),
+            ),
         ]
     }
 
@@ -94,21 +99,21 @@ mod tests {
             {"type":"function","name":"take","inputs":[{"name":"n","type":"uint256"}]},
             {"type":"variable","name":"held","inputs":[{"name":"n","type":"int256"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(PACK_BOUNDS_ABI);
+        let contract = AbiContract::from_json(PACK_BOUNDS_ABI).unwrap();
         for n in u256_cases() {
-            let want = expected_u256(&n);
+            let want = expected_u256(n);
             let before = n.to_string();
-            let got = u256(&n);
+            let got = u256(n);
             assert_eq!(got, want);
             assert_eq!(n.to_string(), before);
 
             let method_data = contract
-                .pack_method("take", &[AbiValue::BigInt(n.clone())])
+                .pack_method("take", &[AbiValue::BigInt(n)])
                 .unwrap();
             assert_eq!(&method_data[4..], &want[..]);
 
             let var_data = contract
-                .pack_variable("held", &[AbiValue::BigInt(n.clone())])
+                .pack_variable("held", &[AbiValue::BigInt(n)])
                 .unwrap();
             assert_eq!(&var_data[..], &want[..]);
         }
@@ -256,7 +261,7 @@ mod tests {
             {"type":"function","name":"addresses","inputs":[{"name":"v","type":"address[]"},{"name":"n","type":"uint64"}]},
             {"type":"function","name":"addressPair","inputs":[{"name":"v","type":"address[2]"},{"name":"n","type":"uint64"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(PACK_GUARDS_ABI);
+        let contract = AbiContract::from_json(PACK_GUARDS_ABI).unwrap();
         let patterned = |n: usize| -> Vec<u8> { (1..=n).map(|i| i as u8).collect() };
 
         let methods = [
@@ -403,7 +408,7 @@ mod tests {
             {"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]},
             {"type":"function","name":"stringsThenN","inputs":[{"name":"v","type":"string[]"},{"name":"n","type":"uint64"}]}
         ]"#;
-        let contract = AbiContract::from_json_panic(ALIAS_ABI);
+        let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
 
         let word = |n: usize| -> Vec<u8> {
             let mut b = vec![0u8; WORD_SIZE];
@@ -570,7 +575,7 @@ mod tests {
             AbiValue::Uint16(60_000),
             AbiValue::Uint32(3_000_000_000),
             AbiValue::Uint64(u64::MAX - 1),
-            AbiValue::BigInt(BigInt::from(-1)),
+            AbiValue::BigInt(I512::from_i64(-1)),
         ];
         let mut encoded = ic.pack_method("Ints", &vals).unwrap();
         // Dirty upper padding byte of positive uint8 slot (index 4 -> byte 4 + 4*32)
@@ -585,10 +590,7 @@ mod tests {
         assert_eq!(decoded[6], AbiValue::Uint32(3_000_000_000));
         assert_eq!(decoded[7], AbiValue::Uint64(u64::MAX - 1));
         // int256(-1) unpacks UNSIGNED as 2^256 - 1!
-        assert_eq!(
-            decoded[8],
-            AbiValue::BigInt((BigInt::from(1u8) << 256usize) - BigInt::from(1))
-        );
+        assert_eq!(decoded[8], AbiValue::from(U256::MAX));
 
         // Non-UTF-8 raw bytes in ABI `string` roundtrip cleanly through UnpackValues -> Pack -> CheckNoTrailingBytes
         const STR_ABI: &str =
@@ -765,5 +767,324 @@ mod tests {
             AbiContract::from_json(null_arg_item).unwrap_err(),
             AbiError::InvalidAbiType(String::new())
         );
+    }
+
+    // === Phase 0 zenon-testkit shrinking property tests (docs/BUG_CATALOG.md) ===
+
+    #[test]
+    fn prop_u256_wrap_and_int256_unsigned_unpack_roundtrip() {
+        const INT_ABI: &str = r#"[
+            {"type":"function","name":"f","inputs":[{"name":"a","type":"int256"},{"name":"b","type":"uint256"}]}
+        ]"#;
+        let contract = AbiContract::from_json(INT_ABI).unwrap();
+
+        check_prop("prop_u256_wrap_and_int256_unsigned_unpack", |g| {
+            let neg = g.bool();
+            let lo = g.u64();
+            let hi = g.u64();
+            let high_limb = g.u64() & 0xff; // up to 320-bit (> 2^256!)
+            let mag = U512::from_limbs([lo, hi, g.u64(), g.u64(), high_limb, 0, 0, 0]);
+            let a = I512::from_parts(neg, mag);
+            let b = I512::from_uint(
+                U512::from_u64(12)
+                    .checked_mul(
+                        U256::from_limbs([g.u64(), g.u64(), g.u64(), g.u64() & (i64::MAX as u64)])
+                            .widen::<8>(),
+                    )
+                    .unwrap(),
+            );
+
+            let want_a = expected_u256(a);
+            let want_b = expected_u256(b);
+            prop_assert_eq!(u256(a), want_a);
+            prop_assert_eq!(u256(b), want_b);
+
+            let encoded = contract
+                .pack_method("f", &[AbiValue::BigInt(a), AbiValue::BigInt(b)])
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(&encoded[4..36], &want_a[..]);
+            prop_assert_eq!(&encoded[36..68], &want_b[..]);
+
+            // Both int256 and uint256 unpack UNSIGNED to the exact mod-2^256 value.
+            let unpacked = contract
+                .unpack_method("f", &encoded)
+                .map_err(|e| e.to_string())?;
+            let exp_a = AbiValue::from(U256::from_be_bytes_32(want_a));
+            let exp_b = AbiValue::from(U256::from_be_bytes_32(want_b));
+            prop_assert_eq!(unpacked[0].clone(), exp_a);
+            prop_assert_eq!(unpacked[1].clone(), exp_b);
+
+            // Re-packing unpacked values is byte-for-byte identical.
+            let repacked = contract
+                .pack_method("f", &unpacked)
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(repacked, encoded);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_bool_strict_padding_vs_dirty_scalar_padding() {
+        const PAD_ABI: &str = r#"[
+            {"type":"function","name":"scalars","inputs":[
+                {"name":"u","type":"uint64"},
+                {"name":"i","type":"int32"},
+                {"name":"a","type":"address"},
+                {"name":"z","type":"tokenStandard"}
+            ]},
+            {"type":"function","name":"flag","inputs":[{"name":"b","type":"bool"}]}
+        ]"#;
+        let contract = AbiContract::from_json(PAD_ABI).unwrap();
+
+        check_prop("prop_abi_bool_vs_scalar_padding", |g| {
+            let u = g.boundary_u64();
+            let i = g.boundary_i64() as i32;
+            let addr = Address(g.fixed_bytes::<ADDRESS_SIZE>());
+            let zts = ZenonTokenStandard(g.fixed_bytes::<ZENON_TOKEN_STANDARD_SIZE>());
+            let mut enc = contract
+                .pack_method("scalars", &[u.into(), i.into(), addr.into(), zts.into()])
+                .map_err(|e| e.to_string())?;
+
+            // Dirty padding byte in uint64, int32, address, and tokenStandard MUST be ignored on
+            // unpack, while is_canonical_method_call detects the non-zero padding!
+            let dirty = g.u8() | 1; // guaranteed non-zero
+            enc[4 + g.range_usize(0..=23)] = dirty; // uint64 padding
+            enc[4 + WORD_SIZE + g.range_usize(0..=27)] = dirty; // int32 padding
+            enc[4 + 2 * WORD_SIZE + g.range_usize(0..=11)] = dirty; // address padding
+            enc[4 + 3 * WORD_SIZE + g.range_usize(0..=21)] = dirty; // zts padding
+
+            let dec = contract
+                .unpack_method("scalars", &enc)
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(dec[0].clone(), AbiValue::Uint64(u));
+            prop_assert_eq!(dec[1].clone(), AbiValue::Int32(i));
+            prop_assert_eq!(dec[2].clone(), AbiValue::Address(addr));
+            prop_assert_eq!(dec[3].clone(), AbiValue::TokenStandard(zts));
+            prop_assert!(!contract.is_canonical_method_call("scalars", &enc).unwrap());
+            prop_assert!(contract.check_no_trailing_bytes(&enc).is_ok());
+
+            // Bool strictly rejects ANY non-zero byte in [0..31] OR byte[31] >= 2!
+            let bval = g.bool();
+            let mut benc = contract
+                .pack_method("flag", &[bval.into()])
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(
+                contract.unpack_method("flag", &benc),
+                Ok(vec![AbiValue::Bool(bval)])
+            );
+            let bad_idx = g.range_usize(0..=30);
+            benc[4 + bad_idx] = dirty;
+            prop_assert_eq!(
+                contract.unpack_method("flag", &benc),
+                Err(AbiError::BadBool)
+            );
+
+            let mut benc2 = contract
+                .pack_method("flag", &[false.into()])
+                .map_err(|e| e.to_string())?;
+            benc2[4 + 31] = g.range_u64(2..=255) as u8;
+            prop_assert_eq!(
+                contract.unpack_method("flag", &benc2),
+                Err(AbiError::BadBool)
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_inline_fixed_array_of_dynamic_elements() {
+        const ARR_ABI: &str = r#"[
+            {"type":"function","name":"pair","inputs":[
+                {"name":"ss","type":"string[2]"},
+                {"name":"tail","type":"uint64"}
+            ]},
+            {"type":"function","name":"solo","inputs":[{"name":"ss","type":"string[2]"}]}
+        ]"#;
+        let contract = AbiContract::from_json(ARR_ABI).unwrap();
+
+        check_prop("prop_abi_inline_fixed_array", |g| {
+            let s0 = g.ascii_string(0..=40);
+            let s1 = g.ascii_string(0..=40);
+            let tail = g.boundary_u64();
+            let arr = AbiValue::Array(vec![AbiValue::String(s0.clone()), AbiValue::String(s1)]);
+
+            // Sole argument: inline encoding round-trips exactly.
+            let solo = contract
+                .pack_method("solo", std::slice::from_ref(&arr))
+                .map_err(|e| e.to_string())?;
+            // Zenon quirk: `string[2]` encodes INLINE (no outer offset word!), so the first word
+            // after the 4-byte selector is the element-0 relative offset `64` (`2 * WORD_SIZE`).
+            prop_assert_eq!(
+                U256::from_be_slice(&solo[4..36]).unwrap(),
+                U256::from_u64(64)
+            );
+            let decoded = contract
+                .unpack_method("solo", &solo)
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(decoded, vec![arr.clone()]);
+
+            // Trailing argument: Go `Arguments.Unpack` advances `virtualArgs += Size - 1` (one
+            // word per element), so `tail` is read from word index 2 of the inline array body,
+            // i.e. the length word of `s0`, NOT from the packed `tail` slot (Go-faithful quirk).
+            let args = vec![arr.clone(), AbiValue::Uint64(tail)];
+            let encoded = contract
+                .pack_method("pair", &args)
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(&encoded[4..solo.len()], &solo[4..]);
+            prop_assert_eq!(
+                U256::from_be_slice(&encoded[solo.len()..]).unwrap(),
+                U256::from_u64(tail)
+            );
+            let decoded = contract
+                .unpack_method("pair", &encoded)
+                .map_err(|e| e.to_string())?;
+            prop_assert_eq!(decoded, vec![arr, AbiValue::Uint64(s0.len() as u64)]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_aliased_dynamic_array_budget_guard() {
+        const ALIAS_ABI: &str =
+            r#"[{"type":"function","name":"blobs","inputs":[{"name":"v","type":"bytes[]"}]}]"#;
+        let contract = AbiContract::from_json(ALIAS_ABI).unwrap();
+
+        check_prop("prop_abi_aliased_dynamic_array_budget", |g| {
+            let n = g.range_usize(1..=16);
+            let payload_len = g.range_usize(0..=128);
+            let payload = vec![0x5a_u8; payload_len];
+            let padded_len = payload_len.div_ceil(WORD_SIZE) * WORD_SIZE;
+
+            let word = |v: usize| -> [u8; WORD_SIZE] { u256(I512::from_u64(v as u64)) };
+            let mut body = Vec::new();
+            body.extend_from_slice(&word(WORD_SIZE)); // outer offset -> slice len at byte 32
+            body.extend_from_slice(&word(n)); // slice len = n
+            for _ in 0..n {
+                body.extend_from_slice(&word(n * WORD_SIZE)); // every element aliases same payload
+            }
+            body.extend_from_slice(&word(payload_len));
+            body.extend_from_slice(&right_pad_bytes(&payload, padded_len));
+
+            let slice_view_len = n * WORD_SIZE + WORD_SIZE + padded_len;
+            let mut call = contract.method("blobs").unwrap().id().to_vec();
+            call.extend_from_slice(&body);
+
+            let res = contract.unpack_method("blobs", &call);
+            if n * payload_len <= slice_view_len {
+                let vals =
+                    res.map_err(|e| format!("expected ok for n={n}, len={payload_len}: {e}"))?;
+                let items = vals[0].clone().into_vec_bytes().unwrap();
+                prop_assert_eq!(items.len(), n);
+                prop_assert!(items.iter().all(|b| b.len() == payload_len));
+            } else {
+                prop_assert!(matches!(res, Err(AbiError::AliasedDynamicElements { .. })));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_pr339_repack_and_trailing_bytes() {
+        const ABI: &str = r#"[
+            {"type":"function","name":"ping","inputs":[]},
+            {"type":"function","name":"send","inputs":[
+                {"name":"to","type":"address"},
+                {"name":"note","type":"string"}
+            ]}
+        ]"#;
+        let contract = AbiContract::from_json(ABI).unwrap();
+
+        check_prop("prop_abi_pr339_trailing_bytes", |g| {
+            let addr = Address(g.fixed_bytes::<ADDRESS_SIZE>());
+            let note = g.bytes(0..=48);
+            let trail = g.bytes(1..=32);
+
+            let canonical = contract
+                .pack_method("send", &[addr.into(), AbiValue::RawString(note)])
+                .map_err(|e| e.to_string())?;
+            prop_assert!(contract.check_no_trailing_bytes(&canonical).is_ok());
+            prop_assert!(contract
+                .is_canonical_method_call("send", &canonical)
+                .unwrap());
+
+            let mut with_trail = canonical.clone();
+            with_trail.extend_from_slice(&trail);
+            prop_assert_eq!(
+                contract.check_no_trailing_bytes(&with_trail),
+                Err(crate::constants::VmError::AbDataTrailingBytes)
+            );
+            prop_assert_eq!(
+                contract.repack_method("send", &with_trail).unwrap(),
+                canonical
+            );
+
+            // Zero-arg method: 4-byte selector passes; any trailing bytes trigger AbDataTrailingBytes.
+            let mut ping = contract.pack_method("ping", &[]).unwrap();
+            prop_assert!(contract.check_no_trailing_bytes(&ping).is_ok());
+            ping.extend_from_slice(&trail);
+            prop_assert_eq!(
+                contract.check_no_trailing_bytes(&ping),
+                Err(crate::constants::VmError::AbDataTrailingBytes)
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_fixed_bytes_and_array_size_bounds() {
+        check_prop("prop_abi_fixed_bytes_and_array_bounds", |g| {
+            let w = g.range_usize(1..=64);
+            let decl = format!("bytes{w}");
+            let res = AbiType::new(&decl);
+            if w <= WORD_SIZE {
+                let ty = res.map_err(|e| e.to_string())?;
+                prop_assert_eq!(ty.kind, AbiTypeKind::FixedBytes);
+                prop_assert_eq!(ty.size, w);
+                let payload = g.bytes(w..=w);
+                let packed = pack_value(&ty, &AbiValue::FixedBytes(payload.clone()))
+                    .map_err(|e| e.to_string())?;
+                prop_assert_eq!(packed.len(), WORD_SIZE);
+                prop_assert_eq!(
+                    to_abi_value(0, &ty, &packed),
+                    Ok(AbiValue::FixedBytes(payload))
+                );
+                // Shorter word triggers FixedBytesInputShort (distinct from FixedBytesTooWide!).
+                prop_assert_eq!(
+                    read_fixed_bytes(&ty, &packed[..w - 1]),
+                    Err(AbiError::FixedBytesInputShort)
+                );
+            } else {
+                prop_assert_eq!(res, Err(AbiError::FixedBytesTooWide));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_abi_malformed_unpack_never_panics() {
+        const MIX_ABI: &str = r#"[
+            {"type":"function","name":"mix","inputs":[
+                {"name":"s","type":"string"},
+                {"name":"bs","type":"bytes[]"},
+                {"name":"b","type":"bool"},
+                {"name":"x","type":"uint256"}
+            ]}
+        ]"#;
+        let contract = AbiContract::from_json(MIX_ABI).unwrap();
+        let sel = *contract.method("mix").unwrap().id();
+
+        check_prop("prop_abi_malformed_unpack_no_panic", |g| {
+            let mut raw = Vec::with_capacity(4 + 128);
+            if g.bool() {
+                raw.extend_from_slice(&sel);
+            }
+            raw.extend_from_slice(&g.bytes(0..=160));
+            let _ = contract.unpack_method("mix", &raw);
+            let _ = contract.check_no_trailing_bytes(&raw);
+            let _ = contract.repack_method("mix", &raw);
+            let s = g.ascii_string(0..=32);
+            let _ = AbiType::new(&s);
+            Ok(())
+        });
     }
 }

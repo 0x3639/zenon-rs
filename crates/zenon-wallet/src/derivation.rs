@@ -1,12 +1,11 @@
 //! SLIP-0010 Ed25519 hardened hierarchical key derivation (`m/44'/73404'/index'`).
 //!
-//! 1:1 port of Go `wallet/derivation.go`.
-
-use std::sync::LazyLock;
+//! 1:1 port of Go `wallet/derivation.go` using zero-regex pure-ASCII validation from
+//! `zenon_common::ascii`.
 
 use hmac::{Hmac, Mac};
-use regex::Regex;
 use sha2::Sha512;
+use zenon_common::ascii::{is_valid_derivation_path, parse_zenon_bip44_account_path};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::errors::WalletError;
@@ -20,9 +19,6 @@ pub const FIRST_HARDENED_INDEX: u32 = 0x8000_0000;
 
 const SEED_MODIFIER: &[u8] = b"ed25519 seed";
 
-static PATH_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^m(/[0-9]+')+$").expect("valid derivation path regex"));
-
 type HmacSha512 = Hmac<Sha512>;
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -32,7 +28,7 @@ struct Slip10Key {
 }
 
 impl Slip10Key {
-    fn new_master(seed: &[u8]) -> Result<Self, WalletError> {
+    fn new_master(seed: &[u8]) -> Self {
         let mut mac =
             HmacSha512::new_from_slice(SEED_MODIFIER).expect("HMAC-SHA512 accepts any key length");
         mac.update(seed);
@@ -42,7 +38,7 @@ impl Slip10Key {
         key.copy_from_slice(&sum[..32]);
         chain_code.copy_from_slice(&sum[32..]);
         sum.zeroize();
-        Ok(Self { key, chain_code })
+        Self { key, chain_code }
     }
 
     fn derive(&self, i: u32) -> Result<Self, WalletError> {
@@ -77,26 +73,28 @@ impl Slip10Key {
 }
 
 /// Formats the standard Zenon BIP-44 account derivation path `m/44'/73404'/{index}'`.
+#[must_use]
 pub fn format_account_path(index: u32) -> String {
     format!("m/44'/73404'/{index}'")
 }
 
+/// Parses a canonical Zenon BIP-44 account path (`m/44'/73404'/{index}'`), returning `index`.
+#[must_use]
+pub fn parse_account_path(path: &str) -> Option<u32> {
+    parse_zenon_bip44_account_path(path)
+}
+
 /// Reports whether `path` is a valid hardened SLIP-0010 derivation path whose numeric
 /// segments each fit in `u32` (matching Go `isValidPath`).
+#[must_use]
 pub fn is_valid_path(path: &str) -> bool {
-    if !PATH_REGEX.is_match(path) {
+    if !is_valid_derivation_path(path) {
         return false;
     }
-
     // Check each segment for u32 overflow, matching Go `strconv.ParseUint(..., 10, 32)`.
-    for segment in path.split('/').skip(1) {
-        let digits = segment.trim_end_matches('\'');
-        if digits.parse::<u32>().is_err() {
-            return false;
-        }
-    }
-
-    true
+    path.split('/')
+        .skip(1)
+        .all(|seg| seg.trim_end_matches('\'').parse::<u32>().is_ok())
 }
 
 /// Derives an Ed25519 [`KeyPair`] for a hardened BIP-44 / SLIP-0010 `path` and `seed`.
@@ -104,8 +102,9 @@ pub fn is_valid_path(path: &str) -> bool {
 /// Matches Go `wallet.DeriveForPath`:
 /// - Validates `path` first (`WalletError::InvalidPath`)
 /// - Rejects empty `seed` (`WalletError::InvalidSeed`)
-/// - Adds `FIRST_HARDENED_INDEX` with wrapping `u32` arithmetic (matching Go `uint32(i64) + FirstHardenedIndex`),
-///   returning `WalletError::NoPublicDerivation` if the wrapped child index falls below `FIRST_HARDENED_INDEX`.
+/// - Adds `FIRST_HARDENED_INDEX` with wrapping `u32` arithmetic (matching Go
+///   `uint32(i64) + FirstHardenedIndex`), returning `WalletError::NoPublicDerivation` if the
+///   wrapped child index falls below `FIRST_HARDENED_INDEX`.
 pub fn derive_for_path(path: &str, seed: &[u8]) -> Result<KeyPair, WalletError> {
     if !is_valid_path(path) {
         return Err(WalletError::InvalidPath);
@@ -114,15 +113,13 @@ pub fn derive_for_path(path: &str, seed: &[u8]) -> Result<KeyPair, WalletError> 
         return Err(WalletError::InvalidSeed);
     }
 
-    let mut key = Slip10Key::new_master(seed)?;
-
+    let mut key = Slip10Key::new_master(seed);
     for segment in path.split('/').skip(1) {
-        let digits = segment.trim_end_matches('\'');
-        let idx = digits
+        let idx = segment
+            .trim_end_matches('\'')
             .parse::<u32>()
             .map_err(|_| WalletError::InvalidPath)?;
-        let hardened = idx.wrapping_add(FIRST_HARDENED_INDEX);
-        key = key.derive(hardened)?;
+        key = key.derive(idx.wrapping_add(FIRST_HARDENED_INDEX))?;
     }
 
     Ok(key.to_key_pair())

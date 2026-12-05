@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::definition::{
     get_stake_list_by_address, sort_stake_by_expiration_time, RewardDeposit,
 };
-use zenon_chain::store::Account;
+use zenon_common::math::WireInt;
+
 use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
+use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, STAKE_CONTRACT};
 
@@ -17,14 +17,16 @@ use crate::rpc::api::embedded::shared::{
     get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
 };
 use crate::rpc::api::errors::err_page_size_param_too_big;
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{
+    get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
+};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakeEntry {
-    pub amount: BigInt,
-    pub weighted_amount: BigInt,
+    pub amount: WireInt,
+    pub weighted_amount: WireInt,
     pub start_timestamp: i64,
     pub expiration_timestamp: i64,
     pub address: Address,
@@ -65,8 +67,8 @@ impl<'de> Deserialize<'de> for StakeEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let aux = StakeEntryMarshal::deserialize(deserializer)?;
         Ok(Self {
-            amount: string_to_big_int(&aux.amount),
-            weighted_amount: string_to_big_int(&aux.weighted_amount),
+            amount: string_to_wire_int(&aux.amount),
+            weighted_amount: string_to_wire_int(&aux.weighted_amount),
             start_timestamp: aux.start_timestamp,
             expiration_timestamp: aux.expiration_timestamp,
             address: aux.address,
@@ -77,8 +79,8 @@ impl<'de> Deserialize<'de> for StakeEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakeList {
-    pub total_amount: BigInt,
-    pub total_weighted_amount: BigInt,
+    pub total_amount: WireInt,
+    pub total_weighted_amount: WireInt,
     pub count: usize,
     pub entries: Vec<StakeEntry>,
 }
@@ -111,8 +113,8 @@ impl<'de> Deserialize<'de> for StakeList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let aux = StakeListMarshal::deserialize(deserializer)?;
         Ok(Self {
-            total_amount: string_to_big_int(&aux.total_amount),
-            total_weighted_amount: string_to_big_int(&aux.total_weighted_amount),
+            total_amount: string_to_wire_int(&aux.total_amount),
+            total_weighted_amount: string_to_wire_int(&aux.total_weighted_amount),
             count: aux.count,
             entries: aux.entries,
         })
@@ -122,7 +124,7 @@ impl<'de> Deserialize<'de> for StakeList {
 /// Implements the `"embedded.stake"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct StakeApi {
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
 }
 
@@ -135,7 +137,11 @@ impl StakeApi {
     }
 
     pub fn get_uncollected_reward(&self, address: Address) -> Result<RewardDeposit, RpcCallError> {
-        get_uncollected_reward(&self.chain, &self.params, STAKE_CONTRACT, address)
+        get_uncollected_reward(
+            &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
+            STAKE_CONTRACT,
+            address,
+        )
     }
 
     pub fn get_frontier_reward_by_page(
@@ -148,8 +154,7 @@ impl StakeApi {
             return Err(err_page_size_param_too_big().into());
         }
         get_frontier_reward_by_page(
-            &self.chain,
-            &self.params,
+            &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             STAKE_CONTRACT,
             address,
             page_index,
@@ -177,8 +182,8 @@ impl StakeApi {
         let entries = list[start..end]
             .iter()
             .map(|info| StakeEntry {
-                amount: info.amount.clone(),
-                weighted_amount: info.weighted_amount.clone(),
+                amount: info.amount.to_wire(),
+                weighted_amount: info.weighted_amount.to_wire(),
                 start_timestamp: info.start_time,
                 expiration_timestamp: info.expiration_time,
                 address: info.stake_address,
@@ -187,8 +192,8 @@ impl StakeApi {
             .collect();
 
         Ok(StakeList {
-            total_amount: total,
-            total_weighted_amount: total_weighted,
+            total_amount: total.to_wire(),
+            total_weighted_amount: total_weighted.to_wire(),
             count: list_len,
             entries,
         })
@@ -198,14 +203,14 @@ impl StakeApi {
 impl RpcService for StakeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("getUncollectedReward", move |_ctx, args| {
+        builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getFrontierRewardByPage", move |_ctx, args| {
+        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -216,7 +221,7 @@ impl RpcService for StakeApi {
         });
 
         let api = self.clone();
-        builder.method("getEntriesByAddress", move |_ctx, args| {
+        builder.method_inline("getEntriesByAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;

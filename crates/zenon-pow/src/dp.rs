@@ -1,23 +1,21 @@
 //! Dynamic Plasma resource pricing, conversion bounds, and base-plasma attribution.
 //!
-//! 1:1 mechanical port of Go `dp/dp.go` (preserving exact Euclidean `div_floor` division on
+//! 1:1 mechanical port of Go `dp/dp.go` (preserving exact Euclidean `I512::floor_div` division on
 //! negative dividends in [`DynamicPlasma::next_resource_price`]), plus the pure pre-DP conversion
-//! and base-plasma calculation helpers from Go `vm/plasma.go`.
+//! and base-plasma calculation helpers from Go `vm/plasma.go`, using stack-only `U256`/`U512`/
+//! `I512` arithmetic with zero heap allocations.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::sync::LazyLock;
+use std::fmt;
 
-use num_bigint::{BigInt, Sign};
-use num_integer::Integer;
-use num_traits::Zero;
 use zenon_abi::constants::{
     VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, COST_PER_FUSION_UNIT,
     EMBEDDED_SIMPLE_PLASMA, MAX_DATA_LENGTH, PLASMA_PER_FUSION_UNIT, POW_DIFFICULTY_PER_PLASMA,
 };
 use zenon_abi::definition::PlasmaVariables;
-use zenon_common::bytes::big_int_to_u64_truncating;
-use zenon_common::math::BIG_100;
+use zenon_common::define_error;
+use zenon_common::math::{I512, U256, U512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{is_embedded_address, Address, BasePlasma};
 use zenon_nom::{AccountBlock, Momentum, DYNAMIC_PLASMA_MOMENTUM_VERSION};
@@ -51,24 +49,22 @@ pub const PRICE_SCALE_FACTOR: u64 = 1_000;
 /// Byte length of the 4-byte ABI method selector prefixing embedded contract send data.
 pub const EMBEDDED_SELECTOR_LENGTH: usize = 4;
 
-/// [`MAX_FUSED_AMOUNT_FOR_ACCOUNT`] as a `BigInt`, for balance comparisons.
-pub static MAX_FUSED_AMOUNT_FOR_ACCOUNT_BIG: LazyLock<BigInt> =
-    LazyLock::new(|| BigInt::from(MAX_FUSED_AMOUNT_FOR_ACCOUNT));
+/// [`MAX_FUSED_AMOUNT_FOR_ACCOUNT`] as a compile-time stack [`U256`].
+pub const MAX_FUSED_AMOUNT_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSED_AMOUNT_FOR_ACCOUNT);
 
-/// [`MAX_FUSION_PLASMA_FOR_ACCOUNT`] as a `BigInt`.
-pub static MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG: LazyLock<BigInt> =
-    LazyLock::new(|| BigInt::from(MAX_FUSION_PLASMA_FOR_ACCOUNT));
+/// [`MAX_FUSION_PLASMA_FOR_ACCOUNT`] as a compile-time stack [`U256`].
+pub const MAX_FUSION_PLASMA_FOR_ACCOUNT_BIG: U256 = U256::from_u64(MAX_FUSION_PLASMA_FOR_ACCOUNT);
 
-/// Sentinel errors returned by [`DynamicPlasma::higher_price`] matching Go `dp/dp.go`
-/// character-for-character.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
-pub enum DpError {
-    /// Returned when the first block pays a lower price per unit of base plasma than the second.
-    #[error("block price is smaller for current block")]
-    BlockPriceWorse,
-    /// Returned when both blocks pay the same price; callers break the tie by hash.
-    #[error("block price is the same for current block")]
-    BlockPriceSame,
+define_error! {
+    /// Sentinel errors returned by [`DynamicPlasma::higher_price`] matching Go `dp/dp.go`
+    /// character-for-character.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DpError {
+        /// Returned when the first block pays a lower price per unit of base plasma than the second.
+        BlockPriceWorse => "block price is smaller for current block",
+        /// Returned when both blocks pay the same price; callers break the tie by hash.
+        BlockPriceSame => "block price is the same for current block",
+    }
 }
 
 /// Sentinel constant mirroring Go `dp.ErrBlockPriceWorse`.
@@ -78,14 +74,37 @@ pub const ERR_BLOCK_PRICE_WORSE: DpError = DpError::BlockPriceWorse;
 pub const ERR_BLOCK_PRICE_SAME: DpError = DpError::BlockPriceSame;
 
 /// Errors returned by [`embedded_send_base_plasma`] and [`get_base_plasma_for_account_block`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BasePlasmaError {
     /// Account-block `data` exceeds [`MAX_DATA_LENGTH`] (`verifier.ErrABDataTooBig`).
-    #[error("account-block data field is too big")]
     DataTooBig,
-    /// Embedded-contract lookup error from `zenon-abi` / `zenon-vm`.
-    #[error(transparent)]
-    Vm(#[from] VmError),
+    /// Embedded-contract lookup error from `zenon-abi` / `zenon-vm` (transparent forwarding).
+    Vm(VmError),
+}
+
+impl fmt::Display for BasePlasmaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataTooBig => f.write_str("account-block data field is too big"),
+            Self::Vm(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for BasePlasmaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DataTooBig => None,
+            Self::Vm(err) => err.source(),
+        }
+    }
+}
+
+impl From<VmError> for BasePlasmaError {
+    #[inline]
+    fn from(err: VmError) -> Self {
+        Self::Vm(err)
+    }
 }
 
 /// Per-momentum Dynamic Plasma pricer (`dp.DynamicPlasma`).
@@ -180,11 +199,13 @@ impl DynamicPlasma {
     }
 
     /// Updates one resource's price given `(current_price, used_plasma, target_plasma)`
-    /// (`dp.nextResourcePrice`).
+    /// (`dp.nextResourcePrice`, `docs/NUMERIC_BOUNDS.md` Sites #16–#25).
     ///
-    /// **CRITICAL CONSENSUS RULE**: Uses Euclidean [`Integer::div_floor`] (matching Go
-    /// `(*big.Int).Div`) rather than truncated `/` (`Quo`). Whenever `used_plasma < target_plasma`,
-    /// the numerator is negative and `div_floor` floors toward `-∞`.
+    /// **CRITICAL CONSENSUS RULE**: Uses Euclidean floor division (`i128::div_euclid` on the
+    /// overflow-checked 128-bit fast path, falling back to exact [`I512::floor_div`] whenever
+    /// `(used_plasma - target_plasma) * current_price` exceeds signed 128-bit range), matching
+    /// Go `(*big.Int).Div` toward `-∞` rather than truncated `/` (`Quo`).
+    #[inline]
     pub fn next_resource_price(
         &self,
         current_price: u64,
@@ -200,43 +221,91 @@ impl DynamicPlasma {
             self.config.price_change_denominator
         );
 
-        let current_price_big = BigInt::from(current_price);
-        let used_plasma_big = BigInt::from(used_plasma);
-        let target_plasma_big = BigInt::from(target_plasma);
-
-        // change = currentPrice * (usedPlasma - targetPlasma) / targetPlasma / priceChangeDenominator
-        let mut num = (used_plasma_big - &target_plasma_big) * &current_price_big;
-        num = num.div_floor(&target_plasma_big);
-        let denom = BigInt::from(u64::from(self.config.price_change_denominator));
-        let change = num.div_floor(&denom);
-
-        let mut next_price_big = &current_price_big + change;
-
-        // maxNextPrice = currentPrice * (percent + 100) / 100
-        let max_pct = BigInt::from(i64::from(self.config.max_price_change_percent) + 100);
-        let max_next_price = (&current_price_big * max_pct).div_floor(&BIG_100);
-        if next_price_big > max_next_price {
-            next_price_big = max_next_price;
+        let cur_i = i128::from(current_price);
+        let delta_i = i128::from(used_plasma) - i128::from(target_plasma);
+        if let Some(num) = delta_i.checked_mul(cur_i) {
+            let step = num.div_euclid(i128::from(target_plasma));
+            let change = step.div_euclid(i128::from(self.config.price_change_denominator));
+            if let Some(mut next) = cur_i.checked_add(change) {
+                let pct = i128::from(self.config.max_price_change_percent);
+                // `cur_i * (100 ± pct)` is at most `355 * u64::MAX < 2^73 << 2^127`.
+                let max_next = (cur_i * (pct + 100)).div_euclid(100);
+                if next > max_next {
+                    next = max_next;
+                }
+                let min_next = (cur_i * (100 - pct)).div_euclid(100);
+                if next < min_next {
+                    next = min_next;
+                }
+                let floor = i128::from(MIN_RESOURCE_PRICE);
+                if next < floor {
+                    next = floor;
+                }
+                // `next >= MIN_RESOURCE_PRICE > 0`, so `next as u64` equals `I512::low_u64()`.
+                return next as u64;
+            }
         }
 
-        // minNextPrice = currentPrice * (100 - percent) / 100
-        let min_pct = BigInt::from(100 - i64::from(self.config.max_price_change_percent));
-        let min_next_price = (&current_price_big * min_pct).div_floor(&BIG_100);
-        if next_price_big < min_next_price {
-            next_price_big = min_next_price;
+        self.next_resource_price_i512(current_price, used_plasma, target_plasma)
+    }
+
+    /// Exact 512-bit signed fallback for [`Self::next_resource_price`] covering the 129-bit
+    /// signed numerator range `[-2^128 + 2^64, +2^128 - 2^65]` (`docs/NUMERIC_BOUNDS.md` #16–#25).
+    #[cold]
+    fn next_resource_price_i512(
+        &self,
+        current_price: u64,
+        used_plasma: u64,
+        target_plasma: u64,
+    ) -> u64 {
+        let current = I512::from_u64(current_price);
+        let target = I512::from_u64(target_plasma);
+        let delta = I512::from_u64(used_plasma)
+            .checked_sub(target)
+            .expect("65b delta fits in I512");
+        let num = delta
+            .checked_mul(current)
+            .expect("129b numerator fits in I512")
+            .floor_div(target)
+            .expect("target_plasma != 0");
+        let denom = I512::from_u64(u64::from(self.config.price_change_denominator));
+        let change = num.floor_div(denom).expect("price_change_denominator != 0");
+
+        let mut next_price = current
+            .checked_add(change)
+            .expect("next_price fits in I512");
+
+        let hundred = I512::from_u64(100);
+        let max_pct = I512::from_i64(i64::from(self.config.max_price_change_percent) + 100);
+        let max_next_price = current
+            .checked_mul(max_pct)
+            .expect("73b max_next fits in I512")
+            .floor_div(hundred)
+            .expect("100 != 0");
+        if next_price > max_next_price {
+            next_price = max_next_price;
         }
 
-        // absolute floor applied last
-        let min_resource_price_big = BigInt::from(MIN_RESOURCE_PRICE);
-        if next_price_big < min_resource_price_big {
-            next_price_big = min_resource_price_big;
+        let min_pct = I512::from_i64(100 - i64::from(self.config.max_price_change_percent));
+        let min_next_price = current
+            .checked_mul(min_pct)
+            .expect("73b min_next fits in I512")
+            .floor_div(hundred)
+            .expect("100 != 0");
+        if next_price < min_next_price {
+            next_price = min_next_price;
         }
 
-        big_int_to_u64_truncating(&next_price_big)
+        let min_resource_price = I512::from_u64(MIN_RESOURCE_PRICE);
+        if next_price < min_resource_price {
+            next_price = min_resource_price;
+        }
+
+        next_price.low_u64()
     }
 
     /// Attributes `block.base_plasma` between fused plasma and proof-of-work plasma weighted by
-    /// the opposite resource's price (`dp.ComputeBasePlasma`).
+    /// the opposite resource's price (`dp.ComputeBasePlasma`, `docs/NUMERIC_BOUNDS.md` #26–#33).
     ///
     /// Blocks sent by embedded contract addresses are exempt and yield `(0, 0)`.
     pub fn compute_base_plasma(&self, block: &AccountBlock) -> BasePlasma {
@@ -250,31 +319,31 @@ impl DynamicPlasma {
             return BasePlasma::new(0, block.base_plasma);
         }
 
-        let base_plasma_big = BigInt::from(block.base_plasma);
-        let fusion_price_big = BigInt::from(self.fusion_price);
-        let work_price_big = BigInt::from(self.work_price);
+        // f = block.FusedPlasma * dp.workPrice (<= 128b)
+        let f = U256::from_u128(u128::from(block.fused_plasma) * u128::from(self.work_price));
+        // p = DifficultyToPlasma(block.Difficulty) * dp.fusionPrice (<= 128b)
+        let p = U256::from_u128(
+            u128::from(difficulty_to_plasma(block.difficulty)) * u128::from(self.fusion_price),
+        );
 
-        // f = block.FusedPlasma * dp.workPrice
-        let f = BigInt::from(block.fused_plasma) * work_price_big;
-
-        // p = DifficultyToPlasma(block.Difficulty) * dp.fusionPrice
-        let p = BigInt::from(difficulty_to_plasma(block.difficulty)) * fusion_price_big;
-
-        // fusedBasePlasma = f * block.BasePlasma / (f + p)
-        let denom = &f + p;
+        // denom = f + p (<= 129b)
+        let denom = f.checked_add(p).expect("129b denom fits in U256");
         assert!(
             !denom.is_zero(),
             "division by zero: fusion_price ({}) and work_price ({}) produced zero denominator",
             self.fusion_price,
             self.work_price
         );
-        let fused_base_plasma = (f * &base_plasma_big).div_floor(&denom);
-        let pow_base_plasma = base_plasma_big - &fused_base_plasma;
 
-        BasePlasma::new(
-            big_int_to_u64_truncating(&fused_base_plasma),
-            big_int_to_u64_truncating(&pow_base_plasma),
-        )
+        // fusedBasePlasma = f * block.BasePlasma / (f + p) (numerator <= 192b < 256b)
+        let num = f
+            .checked_mul_u64(block.base_plasma)
+            .expect("192b numerator fits in U256");
+        let (fused_base_plasma, _) = num.div_rem(denom);
+        let fused = fused_base_plasma.low_u64();
+        let pow = block.base_plasma - fused;
+
+        BasePlasma::new(fused, pow)
     }
 
     /// Sums [`DynamicPlasma::compute_base_plasma`] across all `blocks`
@@ -290,7 +359,8 @@ impl DynamicPlasma {
         total
     }
 
-    /// Reports whether `block` pays at least the current minimum floor price (`dp.ValidPrice`).
+    /// Reports whether `block` pays at least the current minimum floor price (`dp.ValidPrice`,
+    /// `docs/NUMERIC_BOUNDS.md` #34–#41).
     ///
     /// Blocks sent by embedded addresses are exempt and always return `true`. The integer floor
     /// `floor(ACCOUNT_BLOCK_BASE_PLASMA * fusion_price / PRICE_SCALE_FACTOR)` is truncated before
@@ -300,33 +370,49 @@ impl DynamicPlasma {
             return true;
         }
 
-        let base_unit = BigInt::from(ACCOUNT_BLOCK_BASE_PLASMA);
-        let scale = BigInt::from(PRICE_SCALE_FACTOR);
+        // `21_000 * u64::MAX / 1_000 < 2^69 << 2^128`
+        let floor_unit = (u128::from(ACCOUNT_BLOCK_BASE_PLASMA) * u128::from(self.fusion_price))
+            / u128::from(PRICE_SCALE_FACTOR);
+        let floor = U256::from_u128(floor_unit)
+            .checked_mul_u64(self.work_price)
+            .expect("133b floor fits in U256")
+            .checked_mul_u64(block.base_plasma)
+            .expect("197b floor fits in U256");
 
-        let floor = (&base_unit * BigInt::from(self.fusion_price)).div_floor(&scale)
-            * BigInt::from(self.work_price)
-            * BigInt::from(block.base_plasma);
-
-        let value = self.price_value(block) * base_unit;
+        let value = self
+            .price_value(block)
+            .checked_mul_u64(ACCOUNT_BLOCK_BASE_PLASMA)
+            .expect("144b value fits in U256");
 
         value >= floor
     }
 
     /// Computes `block.fused_plasma * work_price + difficulty_to_plasma(block.difficulty) * fusion_price`
-    /// in arbitrary precision (`dp.priceValue`).
-    fn price_value(&self, block: &AccountBlock) -> BigInt {
-        BigInt::from(block.fused_plasma) * BigInt::from(self.work_price)
-            + BigInt::from(difficulty_to_plasma(block.difficulty)) * BigInt::from(self.fusion_price)
+    /// in exact 129-bit stack [`U256`] (`dp.priceValue`).
+    #[inline]
+    fn price_value(&self, block: &AccountBlock) -> U256 {
+        let f = U256::from_u128(u128::from(block.fused_plasma) * u128::from(self.work_price));
+        let p = U256::from_u128(
+            u128::from(difficulty_to_plasma(block.difficulty)) * u128::from(self.fusion_price),
+        );
+        f.checked_add(p).expect("129b price_value fits in U256")
     }
 
-    /// Compares two blocks' price per unit of base plasma (`dp.HigherPrice`).
+    /// Compares two blocks' price per unit of base plasma (`dp.HigherPrice`,
+    /// `docs/NUMERIC_BOUNDS.md` #42–#43).
     ///
     /// - Returns `Ok(())` when `a` pays strictly more than `b`.
     /// - Returns `Err(DpError::BlockPriceSame)` when equal (callers break ties by hash).
     /// - Returns `Err(DpError::BlockPriceWorse)` when `a` pays less than `b`.
     pub fn higher_price(&self, a: &AccountBlock, b: &AccountBlock) -> Result<(), DpError> {
-        let a_ratio = self.price_value(a) * BigInt::from(b.base_plasma);
-        let b_ratio = self.price_value(b) * BigInt::from(a.base_plasma);
+        let a_ratio = self
+            .price_value(a)
+            .checked_mul_u64(b.base_plasma)
+            .expect("193b a_ratio fits in U256");
+        let b_ratio = self
+            .price_value(b)
+            .checked_mul_u64(a.base_plasma)
+            .expect("193b b_ratio fits in U256");
 
         match a_ratio.cmp(&b_ratio) {
             Ordering::Less => Err(DpError::BlockPriceWorse),
@@ -378,20 +464,21 @@ pub const fn difficulty_to_plasma(difficulty: u64) -> u64 {
 /// Post-Dynamic-Plasma conversion from fused QSR (in smallest units) to plasma capacity
 /// (`dp.FusedAmountToPlasma`), capped at [`MAX_FUSION_PLASMA_FOR_ACCOUNT`]. Non-positive amounts
 /// yield `0`.
-pub fn fused_amount_to_plasma(amount: &BigInt) -> u64 {
-    if amount.sign() != Sign::Plus {
+#[inline]
+pub fn fused_amount_to_plasma(amount: &I512) -> u64 {
+    if !amount.is_positive() {
         return 0;
     }
-    if amount >= &*MAX_FUSED_AMOUNT_FOR_ACCOUNT_BIG {
+    if amount.mag >= U512::from_u64(MAX_FUSED_AMOUNT_FOR_ACCOUNT) {
         return MAX_FUSION_PLASMA_FOR_ACCOUNT;
     }
-    let num_units = big_int_to_u64_truncating(amount) / COST_PER_FUSION_UNIT;
+    let num_units = amount.low_u64() / COST_PER_FUSION_UNIT;
     num_units * PLASMA_PER_FUSION_UNIT
 }
 
 /// Nil-safe variant of [`fused_amount_to_plasma`] treating `None` identically to Go `nil` (`0`).
 #[inline]
-pub fn fused_amount_to_plasma_opt(amount: Option<&BigInt>) -> u64 {
+pub fn fused_amount_to_plasma_opt(amount: Option<&I512>) -> u64 {
     match amount {
         Some(a) => fused_amount_to_plasma(a),
         None => 0,
@@ -401,13 +488,12 @@ pub fn fused_amount_to_plasma_opt(amount: Option<&BigInt>) -> u64 {
 /// Pre-Dynamic-Plasma conversion helpers matching Go `vm/plasma.go:25-70` (using the pre-spork
 /// caps in `zenon_abi::constants`).
 pub mod pre_dp {
-    use num_bigint::{BigInt, Sign};
     use zenon_abi::constants::{
         VmError, COST_PER_FUSION_UNIT, MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK,
-        MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_FUSSED_AMOUNT_FOR_ACCOUNT_BIG,
+        MAX_FUSION_PLASMA_FOR_ACCOUNT, MAX_FUSSED_AMOUNT_FOR_ACCOUNT,
         MAX_POW_PLASMA_FOR_ACCOUNT_BLOCK, PLASMA_PER_FUSION_UNIT, POW_DIFFICULTY_PER_PLASMA,
     };
-    use zenon_common::bytes::big_int_to_u64_truncating;
+    use zenon_common::math::{I512, U512};
 
     /// Pre-Dynamic-Plasma conversion from required PoW plasma to difficulty
     /// (`vm.GetDifficultyForPlasma`), returning [`VmError::ForbiddenParam`] above
@@ -438,20 +524,21 @@ pub mod pre_dp {
 
     /// Pre-Dynamic-Plasma conversion from fused QSR (smallest units) to plasma capacity
     /// (`vm.FussedAmountToPlasma`), capped at `10_500_000`. Non-positive amounts yield `0`.
-    pub fn fused_amount_to_plasma(amount: &BigInt) -> u64 {
-        if amount.sign() != Sign::Plus {
+    #[inline]
+    pub fn fused_amount_to_plasma(amount: &I512) -> u64 {
+        if !amount.is_positive() {
             return 0;
         }
-        if amount >= &*MAX_FUSSED_AMOUNT_FOR_ACCOUNT_BIG {
+        if amount.mag >= U512::from_u64(MAX_FUSSED_AMOUNT_FOR_ACCOUNT) {
             return MAX_FUSION_PLASMA_FOR_ACCOUNT;
         }
-        let num_units = big_int_to_u64_truncating(amount) / COST_PER_FUSION_UNIT;
+        let num_units = amount.low_u64() / COST_PER_FUSION_UNIT;
         num_units * PLASMA_PER_FUSION_UNIT
     }
 
     /// Nil-safe variant of [`fused_amount_to_plasma`] treating `None` identically to Go `nil` (`0`).
     #[inline]
-    pub fn fused_amount_to_plasma_opt(amount: Option<&BigInt>) -> u64 {
+    pub fn fused_amount_to_plasma_opt(amount: Option<&I512>) -> u64 {
         match amount {
             Some(a) => fused_amount_to_plasma(a),
             None => 0,
@@ -517,6 +604,7 @@ where
 mod tests {
     use super::*;
     use zenon_common::types::PLASMA_CONTRACT;
+    use zenon_testkit::{check_prop, prop_assert, prop_assert_eq};
 
     /// Port of Go `TestNextFusionPrice`.
     #[test]
@@ -570,16 +658,16 @@ mod tests {
         assert_eq!(dp.next_work_price(21_000 * 200), 2_200);
     }
 
-    /// Explicitly verifies Euclidean `div_floor` vs truncated `/` (`Quo`) on negative dividends.
+    /// Explicitly verifies Euclidean `floor_div` vs truncated `/` (`Quo`) on negative dividends.
     #[test]
     fn next_resource_price_uses_euclidean_div_floor_on_negative_delta() {
         let config = PlasmaVariables::defaults();
-        // (-10500 * 5000) / 1050000 = -50; div_floor(-50, 20) = -3 -> 5000 - 3 = 4997
+        // (-10500 * 5000) / 1050000 = -50; floor_div(-50, 20) = -3 -> 5000 - 3 = 4997
         // (truncating -50 / 20 = -2 would erroneously give 4998!)
         let dp = DynamicPlasma::with_prices(10_000, 5_000, config);
         assert_eq!(dp.next_work_price(1_050_000 - 10_500), 4_997);
 
-        // (-1050000 * 1623) / 1050000 = -1623; div_floor(-1623, 20) = -82 -> 1623 - 82 = 1541
+        // (-1050000 * 1623) / 1050000 = -1623; floor_div(-1623, 20) = -82 -> 1623 - 82 = 1541
         // (truncating -1623 / 20 = -81 would erroneously give 1542!)
         let dp2 = DynamicPlasma::with_prices(2_591, 1_623, config);
         assert_eq!(dp2.next_fusion_price(0), 2_461);
@@ -857,9 +945,9 @@ mod tests {
     fn conversion_helpers_edge_cases() {
         assert_eq!(fused_amount_to_plasma_opt(None), 0);
         assert_eq!(pre_dp::fused_amount_to_plasma_opt(None), 0);
-        assert_eq!(fused_amount_to_plasma(&BigInt::from(-100_000_000i64)), 0);
+        assert_eq!(fused_amount_to_plasma(&I512::from_i64(-100_000_000)), 0);
         assert_eq!(
-            pre_dp::fused_amount_to_plasma(&BigInt::from(-100_000_000i64)),
+            pre_dp::fused_amount_to_plasma(&I512::from_i64(-100_000_000)),
             0
         );
         assert_eq!(
@@ -921,6 +1009,30 @@ mod tests {
             )),
             Err(BasePlasmaError::Vm(VmError::ContractDoesntExist))
         );
+
+        // Verify exact Go display strings and Error::source() forwarding on define_error! types.
+        use std::error::Error as StdError;
+        assert_eq!(
+            DpError::BlockPriceWorse.to_string(),
+            "block price is smaller for current block"
+        );
+        assert_eq!(
+            DpError::BlockPriceSame.to_string(),
+            "block price is the same for current block"
+        );
+        assert!(DpError::BlockPriceWorse.source().is_none());
+        assert_eq!(
+            BasePlasmaError::DataTooBig.to_string(),
+            "account-block data field is too big"
+        );
+        assert!(BasePlasmaError::DataTooBig.source().is_none());
+        let vm_wrapped = BasePlasmaError::from(VmError::ContractMethodNotFound);
+        assert_eq!(
+            vm_wrapped.to_string(),
+            VmError::ContractMethodNotFound.to_string()
+        );
+        // Transparent forwarding matches v1 `#[error(transparent)]`: forwards `err.source()` (`None`).
+        assert!(vm_wrapped.source().is_none());
     }
 
     #[test]
@@ -1006,8 +1118,8 @@ mod tests {
         );
 
         // i64::MIN and AccountBlock::default() edge cases.
-        assert_eq!(fused_amount_to_plasma(&BigInt::from(i64::MIN)), 0);
-        assert_eq!(pre_dp::fused_amount_to_plasma(&BigInt::from(i64::MIN)), 0);
+        assert_eq!(fused_amount_to_plasma(&I512::from_i64(i64::MIN)), 0);
+        assert_eq!(pre_dp::fused_amount_to_plasma(&I512::from_i64(i64::MIN)), 0);
         assert_eq!(
             difficulty_to_plasma(i64::MIN as u64),
             MAX_POW_PLASMA_FOR_ACCOUNT_BLOCK
@@ -1023,6 +1135,36 @@ mod tests {
         );
         assert!(dp_i64_min_u64.next_fusion_price(0) < i64::MIN as u64);
         assert!(dp_i64_min_u64.next_work_price(u64::MAX) > i64::MIN as u64);
+
+        // 129-bit signed numerator boundary where `delta * current_price` overflows `i128` and
+        // exercises the `I512` fallback directly (both positive and negative!).
+        let extreme_cfg = PlasmaVariables {
+            max_base_plasma_in_momentum: 0,
+            fused_plasma_target: 1,
+            pow_plasma_target: u64::MAX,
+            max_price_change_percent: 10,
+            price_change_denominator: 20,
+        };
+        let dp_extreme = DynamicPlasma::with_prices(u64::MAX, u64::MAX, extreme_cfg);
+        // Positive 129b overflow clamps to `floor(u64::MAX * 110 / 100) mod 2^64`.
+        let expected_up = ((u128::from(u64::MAX) * 110) / 100) as u64;
+        assert_eq!(dp_extreme.next_fusion_price(u64::MAX), expected_up);
+        // Negative 129b overflow with non-multiple denom (20):
+        // floor(-u64::MAX / 20) = -922_337_203_685_477_581 (trunc_div would yield ...580 -> +1!).
+        assert_eq!(dp_extreme.next_work_price(0), 17_524_406_870_024_074_034);
+
+        // Negative 129b overflow with non-multiple target (`u64::MAX - 1`) and `denom = 1`:
+        // `delta = -(3 * 2^62 - 2)`, `delta * u64::MAX` overflows `i128`,
+        // `floor_div(target)` = `-(3 * 2^62 - 1)` -> `2^62` (`trunc_div(target)` would give `2^62 + 1`!).
+        let target_nm_cfg = PlasmaVariables {
+            max_base_plasma_in_momentum: 0,
+            fused_plasma_target: u64::MAX - 1,
+            pow_plasma_target: 1,
+            max_price_change_percent: 100,
+            price_change_denominator: 1,
+        };
+        let dp_target_nm = DynamicPlasma::with_prices(u64::MAX, u64::MAX, target_nm_cfg);
+        assert_eq!(dp_target_nm.next_fusion_price(1u64 << 62), 1u64 << 62);
 
         let dp_zero_prices = DynamicPlasma::with_prices(0, 0, PlasmaVariables::defaults());
         let default_block = AccountBlock::default();
@@ -1040,6 +1182,203 @@ mod tests {
                 VmError::NotContractAddress
             )),
             Ok(ACCOUNT_BLOCK_BASE_PLASMA)
+        );
+    }
+
+    /// BUG_CATALOG RS-21 & #622 (`f1238d27`): Shrinking property verifying bit-for-bit equality
+    /// between `next_resource_price` (`i128` fast path + `I512` fallback), pure `I512::floor_div`,
+    /// and Bend `plasma.bend::Dp.next_price` (`div_ceil` downward step + clamp + floor) across
+    /// arbitrary `u64` inputs (including `129`-bit overflow boundaries & `pct > 100`).
+    #[test]
+    fn prop_next_resource_price_floor_div_and_bend_parity() {
+        check_prop("prop_next_resource_price_floor_div_and_bend_parity", |g| {
+            let gen_u64 = |g: &mut zenon_testkit::Gen| -> u64 {
+                match g.range_u64(0..=5) {
+                    0 => 0,
+                    1 => g.range_u64(1..=10_000),
+                    2 => g.range_u64(1_000..=5_000_000),
+                    3 => (1u64 << 62) + g.range_u64(0..=1_000),
+                    4 => u64::MAX - g.range_u64(0..=1_000),
+                    _ => g.u64(),
+                }
+            };
+            let current = gen_u64(g);
+            let used = gen_u64(g);
+            let target = gen_u64(g).max(1);
+            let pct = g.range_u64(0..=255) as u8;
+            let denom = g.range_u64(1..=255) as u8;
+
+            let cfg = PlasmaVariables {
+                max_base_plasma_in_momentum: 4_200_000,
+                fused_plasma_target: target,
+                pow_plasma_target: target,
+                max_price_change_percent: pct,
+                price_change_denominator: denom,
+            };
+            let dp = DynamicPlasma::with_prices(current, current, cfg);
+            let got = dp.next_resource_price(current, used, target);
+            let i512_got = if used == target {
+                current
+            } else {
+                dp.next_resource_price_i512(current, used, target)
+            };
+            prop_assert_eq!(got, i512_got);
+
+            // When `pct <= 100`, cross-check against Bend `plasma.bend::Dp.next_price`
+            // (`div_ceil` on downward steps, exact `U256` naturals): exact across the FULL `u64`
+            // range on downward steps (including 129-bit `I512` fallback) and for `current <= u64::MAX / 4`
+            // on upward steps (where no Go `.Uint64()` wrap occurs).
+            if pct <= 100 && (used <= target || current <= (u64::MAX / 4)) {
+                let div_ceil = |x: U256, d: u64| -> U256 {
+                    let du = U256::from_u64(d);
+                    let (q, r) = x.div_rem(du);
+                    if r.is_zero() {
+                        q
+                    } else {
+                        q.checked_add(U256::ONE).expect("fits")
+                    }
+                };
+                let cur_u = U256::from_u64(current);
+                let bend = match used.cmp(&target) {
+                    Ordering::Equal => current,
+                    Ordering::Greater => {
+                        let d_u = U256::from_u64(used - target);
+                        let (s1, _) = cur_u
+                            .checked_mul(d_u)
+                            .expect("128b")
+                            .div_rem(U256::from_u64(target));
+                        let (delta, _) = s1.div_rem(U256::from_u64(u64::from(denom)));
+                        let (max_next, _) = cur_u
+                            .checked_mul_u64(100 + u64::from(pct))
+                            .expect("73b")
+                            .div_rem(U256::from_u64(100));
+                        cur_u
+                            .checked_add(delta)
+                            .expect("fits")
+                            .min(max_next)
+                            .max(U256::from_u64(MIN_RESOURCE_PRICE))
+                            .low_u64()
+                    }
+                    Ordering::Less => {
+                        let d_u = U256::from_u64(target - used);
+                        let s1 = div_ceil(cur_u.checked_mul(d_u).expect("128b"), target);
+                        let delta = div_ceil(s1, u64::from(denom));
+                        let (min_next, _) = cur_u
+                            .checked_mul_u64(100 - u64::from(pct))
+                            .expect("73b")
+                            .div_rem(U256::from_u64(100));
+                        cur_u
+                            .saturating_sub(delta)
+                            .max(min_next)
+                            .max(U256::from_u64(MIN_RESOURCE_PRICE))
+                            .low_u64()
+                    }
+                };
+                prop_assert_eq!(got, bend);
+                if used != target {
+                    prop_assert!(got >= MIN_RESOURCE_PRICE);
+                }
+                if current >= MIN_RESOURCE_PRICE {
+                    match used.cmp(&target) {
+                        Ordering::Greater => prop_assert!(got >= current),
+                        Ordering::Less => prop_assert!(got <= current),
+                        Ordering::Equal => prop_assert_eq!(got, current),
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// BUG_CATALOG #616 (`e7f53363`), #628, #630, #633: Exact `U256` `valid_price`,
+    /// `higher_price` strict weak ordering (antisymmetry/reflexivity/transitivity), and
+    /// `compute_base_plasma` conservation (`fusion + pow == base_plasma`).
+    #[test]
+    fn prop_valid_price_higher_price_and_base_plasma_invariants() {
+        check_prop(
+            "prop_valid_price_higher_price_and_base_plasma_invariants",
+            |g| {
+                let gen_price = |g: &mut zenon_testkit::Gen| -> u64 {
+                    match g.range_u64(0..=3) {
+                        0 => MIN_RESOURCE_PRICE,
+                        1 => g.range_u64(1..=100_000),
+                        2 => (1u64 << 61) + g.range_u64(0..=1_000),
+                        _ => g.range_u64(1..=u64::MAX),
+                    }
+                };
+                let fp = gen_price(g);
+                let wp = gen_price(g);
+                let dp = DynamicPlasma::with_prices(fp, wp, PlasmaVariables::defaults());
+
+                let gen_blk = |g: &mut zenon_testkit::Gen| -> AccountBlock {
+                    AccountBlock {
+                        base_plasma: g.range_u64(1..=500_000),
+                        fused_plasma: g.range_u64(0..=MAX_FUSION_PLASMA_FOR_ACCOUNT),
+                        difficulty: g.range_u64(0..=MAX_DIFFICULTY_FOR_ACCOUNT_BLOCK),
+                        ..Default::default()
+                    }
+                };
+                let a = gen_blk(g);
+                let b = gen_blk(g);
+
+                // Conservation: `fusion + pow == base_plasma` for any non-embedded block with valid denom.
+                let bp = dp.compute_base_plasma(&a);
+                prop_assert_eq!(bp.total(), a.base_plasma);
+
+                // Reflexivity & antisymmetry of `higher_price`.
+                prop_assert_eq!(dp.higher_price(&a, &a), Err(DpError::BlockPriceSame));
+                match (dp.higher_price(&a, &b), dp.higher_price(&b, &a)) {
+                    (Ok(()), Err(DpError::BlockPriceWorse))
+                    | (Err(DpError::BlockPriceWorse), Ok(()))
+                    | (Err(DpError::BlockPriceSame), Err(DpError::BlockPriceSame)) => {}
+                    (ab, ba) => {
+                        return Err(format!("antisymmetry violated: ab={ab:?}, ba={ba:?}"));
+                    }
+                }
+
+                // Scale invariance & base-plasma monotonicity of `higher_price`:
+                // Doubling `base_plasma` at fixed payment strictly lowers price per unit base plasma;
+                // doubling both `fused_plasma` (with `difficulty == 0`) and `base_plasma` preserves exact price.
+                if a.fused_plasma > 0 {
+                    let base_only_a = AccountBlock {
+                        base_plasma: a.base_plasma,
+                        fused_plasma: a.fused_plasma,
+                        difficulty: 0,
+                        ..Default::default()
+                    };
+                    let doubled_base = AccountBlock {
+                        base_plasma: a.base_plasma * 2,
+                        fused_plasma: a.fused_plasma,
+                        difficulty: 0,
+                        ..Default::default()
+                    };
+                    let doubled_both = AccountBlock {
+                        base_plasma: a.base_plasma * 2,
+                        fused_plasma: a.fused_plasma * 2,
+                        difficulty: 0,
+                        ..Default::default()
+                    };
+                    prop_assert_eq!(dp.higher_price(&base_only_a, &doubled_base), Ok(()));
+                    prop_assert_eq!(
+                        dp.higher_price(&base_only_a, &doubled_both),
+                        Err(DpError::BlockPriceSame)
+                    );
+                }
+
+                // Monotonicity of `valid_price`: adding fused plasma or difficulty can never turn a
+                // valid-price block invalid!
+                if dp.valid_price(&a) {
+                    let mut boosted = a.clone();
+                    boosted.fused_plasma = boosted.fused_plasma.saturating_add(1);
+                    prop_assert!(dp.valid_price(&boosted));
+                    let mut boosted_pow = a;
+                    boosted_pow.difficulty = boosted_pow
+                        .difficulty
+                        .saturating_add(POW_DIFFICULTY_PER_PLASMA);
+                    prop_assert!(dp.valid_price(&boosted_pow));
+                }
+                Ok(())
+            },
         );
     }
 }

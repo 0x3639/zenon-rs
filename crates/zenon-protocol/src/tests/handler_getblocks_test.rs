@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use alloy_rlp::Encodable;
-use futures::future::BoxFuture;
+use zenon_common::rlp::{encode_bytes, encode_list_header};
 use zenon_common::types::Hash;
 use zenon_nom::{decode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
-use zenon_p2p::{msg_pipe, send, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_p2p::{
+    msg_pipe, send_raw, BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
+};
 
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
 use crate::error::Error;
@@ -17,8 +18,8 @@ use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{
-    ErrCode, GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
-    GET_BLOCK_HASHES_FROM_NUMBER_MSG, MAX_BLOCKS_REQUEST,
+    decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesFromNumberData, BLOCKS_MSG,
+    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, MAX_BLOCKS_REQUEST,
 };
 use crate::tests::StubP2pPeer;
 
@@ -130,11 +131,7 @@ async fn serve_get_blocks_raw(
     let send_task = tokio::spawn(async move {
         let size = payload.len() as u32;
         app_send
-            .write_msg(Msg::with_declared_size(
-                GET_BLOCKS_MSG,
-                size,
-                bytes::Bytes::from(payload),
-            ))
+            .write_msg(Msg::with_declared_size(GET_BLOCKS_MSG, size, payload))
             .await
     });
 
@@ -170,10 +167,7 @@ async fn serve_get_blocks(
     chain: Arc<LookupCountingChain>,
     hashes: &[Hash],
 ) -> (GetBlocksResult, Option<Error>) {
-    let list = hashes.to_vec();
-    let mut buf = Vec::with_capacity(list.length());
-    list.encode(&mut buf);
-    serve_get_blocks_raw(chain, buf).await
+    serve_get_blocks_raw(chain, encode_hash_list(hashes)).await
 }
 
 /// `TestHandleGetBlocks_NextMessageAfterOversizedRequestIsServed`.
@@ -189,8 +183,8 @@ async fn handle_get_blocks_next_message_after_oversized_request_is_served() {
     let follow_up = known_hashes.clone();
     let app_send = Arc::clone(&app);
     let send_task = tokio::spawn(async move {
-        send(&*app_send, GET_BLOCKS_MSG, &oversized).await?;
-        send(&*app_send, GET_BLOCKS_MSG, &follow_up).await
+        send_raw(&*app_send, GET_BLOCKS_MSG, encode_hash_list(&oversized)).await?;
+        send_raw(&*app_send, GET_BLOCKS_MSG, encode_hash_list(&follow_up)).await
     });
 
     let app_recv = Arc::clone(&app);
@@ -371,16 +365,12 @@ async fn handle_get_blocks_malformed_payload_is_rejected() {
     let valid = unknown_hashes(1)[0];
 
     let mut not_a_list = Vec::new();
-    "not-a-list".encode(&mut not_a_list);
+    encode_bytes(b"not-a-list", &mut not_a_list);
 
     let encode_raw_list = |items: &[Vec<u8>]| -> Vec<u8> {
         let payload_len: usize = items.iter().map(|b| b.len()).sum();
         let mut out = Vec::new();
-        alloy_rlp::Header {
-            list: true,
-            payload_length: payload_len,
-        }
-        .encode(&mut out);
+        encode_list_header(payload_len, &mut out);
         for item in items {
             out.extend_from_slice(item);
         }
@@ -388,15 +378,15 @@ async fn handle_get_blocks_malformed_payload_is_rejected() {
     };
 
     let mut enc_valid = Vec::new();
-    valid.encode(&mut enc_valid);
+    encode_bytes(valid.as_bytes(), &mut enc_valid);
 
     let mut enc_short = Vec::new();
-    valid.as_bytes()[..31].encode(&mut enc_short);
+    encode_bytes(&valid.as_bytes()[..31], &mut enc_short);
 
     let mut long_bytes = valid.as_bytes().to_vec();
     long_bytes.push(0);
     let mut enc_long = Vec::new();
-    long_bytes.as_slice().encode(&mut enc_long);
+    encode_bytes(&long_bytes, &mut enc_long);
 
     let enc_nested = encode_raw_list(&[enc_valid.clone()]);
 
@@ -459,8 +449,7 @@ async fn request_blocks_splits_batches_larger_than_max_block_fetch() {
             while let Ok(mut msg) = app_reader.read_msg().await {
                 assert_eq!(msg.code, GET_BLOCKS_MSG);
                 let raw = msg.payload.read_all();
-                let mut slice = raw.as_ref();
-                let req: Vec<Hash> = alloy_rlp::Decodable::decode(&mut slice).expect("decode");
+                let req = decode_hash_list(&raw).expect("decode");
                 frames.push(req);
             }
             frames
@@ -622,9 +611,11 @@ async fn serve_block_hashes_from_number(
     let p = Arc::new(Peer::new(61, 1, StubP2pPeer::new(1), net));
 
     let app_send = Arc::clone(&app);
-    let req = GetBlockHashesFromNumberData { number, amount };
+    let req = GetBlockHashesFromNumberData { number, amount }.rlp_encode_to_vec();
     let send_task =
-        tokio::spawn(async move { send(&*app_send, GET_BLOCK_HASHES_FROM_NUMBER_MSG, &req).await });
+        tokio::spawn(
+            async move { send_raw(&*app_send, GET_BLOCK_HASHES_FROM_NUMBER_MSG, req).await },
+        );
 
     let app_recv = Arc::clone(&app);
     let recv_task = tokio::spawn(async move {
@@ -632,7 +623,7 @@ async fn serve_block_hashes_from_number(
             return (Vec::new(), false);
         };
         assert_eq!(msg.code, BLOCK_HASHES_MSG);
-        let hashes: Vec<Hash> = msg.decode().expect("decode reply");
+        let hashes = decode_hash_list(&msg.read_all()).expect("decode reply");
         (hashes, true)
     });
 

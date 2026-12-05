@@ -10,12 +10,12 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
-use num_bigint::BigInt;
+use crate::shim::Result;
 use serde_json::Value;
 use tokio::time::sleep;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::definition::{ABI_SPORK, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME};
+use zenon_common::math::I512;
 use zenon_common::types::SPORK_CONTRACT;
 
 use crate::cluster::{MixedCluster, NodeImpl};
@@ -59,7 +59,7 @@ pub async fn run_phase_7(cluster: &mut MixedCluster) -> Result<()> {
         .assert_no_chain_split(phase, &survivors, None)
         .await?;
 
-    // Restart crashed nodes and verify WAL/fjall/LevelDB recovery + convergence!
+    // Restart crashed nodes and verify LevelDB / zenon-store (redb + HeightLog) recovery + convergence!
     cluster.nodes[1].start()?;
     cluster.nodes[4].start()?;
     cluster
@@ -519,7 +519,7 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
             &go1,
             SPORK_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             create_data,
             CONFIRM_TIMEOUT,
         )
@@ -540,7 +540,7 @@ pub async fn run_phase_10(cluster: &mut MixedCluster) -> Result<()> {
             &rs1,
             SPORK_CONTRACT,
             znn(),
-            BigInt::ZERO,
+            I512::ZERO,
             act_data,
             CONFIRM_TIMEOUT,
         )

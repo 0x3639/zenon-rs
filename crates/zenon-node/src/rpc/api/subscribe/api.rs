@@ -10,13 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use zenon_chain::{Chain, MomentumEventListener};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 use zenon_common::types::{Address, Hash};
 use zenon_nom::{is_send_block, AccountBlock as NomAccountBlock, DetailedMomentum};
 
@@ -28,6 +27,83 @@ use crate::rpc::server::{
     Subscription as RpcSubscription, SubscriptionId, ERR_NOTIFICATIONS_UNSUPPORTED,
 };
 use crate::zenon::{BoxFuture, SubscribeHook, ZenonError};
+use zenon_common::{zdebug, zerror, zinfo};
+
+/// Minimal task tracker (`tokio_util::task::TaskTracker` semantics): [`TaskTracker::wait`]
+/// resolves once the tracker is closed and every tracked task has finished.
+struct TaskTracker {
+    inner: Arc<TrackerInner>,
+}
+
+struct TrackerInner {
+    state: zenon_common::sync::Mutex<(bool, usize)>,
+    idle: tokio::sync::Notify,
+}
+
+struct TrackerGuard(Arc<TrackerInner>);
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        let done = {
+            let mut st = self.0.state.lock();
+            st.1 -= 1;
+            st.0 && st.1 == 0
+        };
+        if done {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl TaskTracker {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(TrackerInner {
+                state: zenon_common::sync::Mutex::new((false, 0)),
+                idle: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.inner.state.lock().1 += 1;
+        let guard = TrackerGuard(Arc::clone(&self.inner));
+        tokio::spawn(async move {
+            let _guard = guard;
+            fut.await
+        })
+    }
+
+    fn close(&self) {
+        let done = {
+            let mut st = self.inner.state.lock();
+            st.0 = true;
+            st.1 == 0
+        };
+        if done {
+            self.inner.idle.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.inner.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.inner.state.lock();
+                if st.0 && st.1 == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
 
 pub const ERR_SUBSCRIBE_BACKLOG_FULL: &str = "subscribe server backlog is full";
 pub const ERR_SUBSCRIPTION_LIMIT_REACHED: &str = "subscribe server subscription limit reached";
@@ -115,7 +191,7 @@ type SubTable = HashMap<SubscriptionType, HashMap<SubscriptionId, Arc<Subscripti
 /// (for `Zenon` lifecycle management).
 pub struct SubscribeServer {
     self_weak: Weak<Self>,
-    chain: Arc<dyn Chain>,
+    chain: Arc<Chain>,
     started: AtomicBool,
 
     /// Serializes `has_started`, `is_stopped`, `live < max`, install backlog capacity check,
@@ -144,7 +220,7 @@ pub struct SubscribeServer {
 
 impl SubscribeServer {
     /// Creates a fresh per-instance `SubscribeServer` bound to `chain`.
-    pub fn new(chain: Arc<dyn Chain>) -> Arc<Self> {
+    pub fn new(chain: Arc<Chain>) -> Arc<Self> {
         let (install_tx, install_rx) = mpsc::channel(INSTALL_SIZE);
         let (m_tx, m_rx) = mpsc::channel(M_CHAN_SIZE);
         let (ac_tx, ac_rx) = mpsc::channel(AC_CHAN_SIZE);
@@ -227,20 +303,20 @@ impl SubscribeServer {
 
     /// Allocates per-type subscription tables (must run before `start`).
     pub fn init(&self) -> Result<(), ZenonError> {
-        tracing::info!(module = "subscribe_api", "init");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "init");
         let mut table = HashMap::new();
         for ty in SubscriptionType::ALL {
             table.insert(ty, HashMap::new());
         }
         *self.subs_mu.lock() = Some(table);
-        tracing::info!(module = "subscribe_api", "finish init");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "finish init");
         Ok(())
     }
 
     /// Registers this server on `chain` as a `MomentumEventListener` and spawns the worker loop.
     /// Guarded under `stop_lock` against double-start and post-stop start.
     pub fn start(self: &Arc<Self>) -> Result<(), ZenonError> {
-        tracing::info!(module = "subscribe_api", "start");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "start");
         {
             let mut state = self.stop_lock.lock();
             if state.is_stopped {
@@ -291,14 +367,14 @@ impl SubscribeServer {
                 }
             }
         }
-        tracing::info!(module = "subscribe_api", "finish start");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "finish start");
         Ok(())
     }
 
     /// Unregisters from `chain`, signals worker/watchers/deliverers to stop, and joins all tasks.
     /// Idempotent and deadlock-free even when racing with `install()`.
     pub async fn stop(&self) -> Result<(), ZenonError> {
-        tracing::info!(module = "subscribe_api", "stop");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "stop");
         self.started.store(false, Ordering::Release);
         {
             let mut state = self.stop_lock.lock();
@@ -318,7 +394,7 @@ impl SubscribeServer {
         }
         self.tasks.close();
         self.tasks.wait().await;
-        tracing::info!(module = "subscribe_api", "finish stop");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "finish stop");
         Ok(())
     }
 
@@ -328,12 +404,12 @@ impl SubscribeServer {
         mut m_rx: mpsc::Receiver<Momentum>,
         mut ac_rx: mpsc::Receiver<Vec<AccountBlock>>,
     ) {
-        tracing::info!(module = "subscribe_api", "start event loop");
+        zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "start event loop");
         loop {
             tokio::select! {
                 biased;
                 _ = self.stopped.cancelled() => {
-                    tracing::info!(module = "subscribe_api", "stopped");
+                    zinfo!(target: zenon_common::logs::targets::RPC, module = "subscribe_api", "stopped");
                     *self.subs_mu.lock() = None;
                     return;
                 }
@@ -357,7 +433,7 @@ impl SubscribeServer {
     }
 
     fn install(self: &Arc<Self>, subscription: Arc<Subscription>) {
-        tracing::debug!(id = %subscription.rpc.id, "install");
+        zdebug!(target: zenon_common::logs::targets::RPC, id = %subscription.rpc.id, "install");
         let unsub_rx = subscription.rpc.subscribe_err();
         let disconnected = subscription.notifier.closed();
         let notifier = Arc::clone(&subscription.notifier);
@@ -420,7 +496,7 @@ impl SubscribeServer {
                         data = deliver_rx.recv() => {
                             let Some(data) = data else { return; };
                             if let Err(err) = notifier.notify(&deliver_sub.rpc.id, &data).await {
-                                tracing::info!(id = %deliver_sub.rpc.id, reason = %err, "failed to notify");
+                                zinfo!(target: zenon_common::logs::targets::RPC, id = %deliver_sub.rpc.id, reason = %err, "failed to notify");
                             }
                         }
                     }
@@ -438,7 +514,7 @@ impl SubscribeServer {
             return;
         };
         if installed.remove(&subscription.rpc.id).is_some() {
-            tracing::debug!(id = %subscription.rpc.id, "uninstall");
+            zdebug!(target: zenon_common::logs::targets::RPC, id = %subscription.rpc.id, "uninstall");
             self.live.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -480,12 +556,7 @@ impl SubscribeServer {
             self.broadcast(&sub, payload.clone(), &mut stats);
         }
 
-        tracing::info!(
-            height = momentum.height,
-            elapsed = ?start.elapsed(),
-            stats = ?stats,
-            "finish broadcasting momentum"
-        );
+        zinfo!(target: zenon_common::logs::targets::RPC, height = momentum.height, elapsed = ?start.elapsed(), stats = ?stats, "finish broadcasting momentum");
         stats
     }
 
@@ -525,11 +596,7 @@ impl SubscribeServer {
             }
         }
 
-        tracing::info!(
-            elapsed = ?start.elapsed(),
-            stats = ?stats,
-            "finish broadcasting account-blocks"
-        );
+        zinfo!(target: zenon_common::logs::targets::RPC, elapsed = ?start.elapsed(), stats = ?stats, "finish broadcasting account-blocks");
         stats
     }
 
@@ -579,20 +646,12 @@ impl MomentumEventListener for SubscribeServer {
             height: detailed.momentum.height,
         };
         if self.m_tx.try_send(m_ev).is_err() {
-            tracing::error!(
-                reason = "channel is full",
-                momentum_height = detailed.momentum.height,
-                "can't insert momentum for broadcast"
-            );
+            zerror!(target: zenon_common::logs::targets::RPC, reason = "channel is full", momentum_height = detailed.momentum.height, "can't insert momentum for broadcast");
         }
 
         let ab_events = account_block_events(&detailed.account_blocks);
         if self.ac_tx.try_send(ab_events).is_err() {
-            tracing::error!(
-                reason = "channel is full",
-                momentum_height = detailed.momentum.height,
-                "can't insert account-blocks for broadcast"
-            );
+            zerror!(target: zenon_common::logs::targets::RPC, reason = "channel is full", momentum_height = detailed.momentum.height, "can't insert account-blocks for broadcast");
         }
     }
 
@@ -641,7 +700,7 @@ impl SubscribeApi {
     }
 
     pub fn momentums(&self, ctx: &RpcContext) -> Result<Arc<RpcSubscription>, RpcCallError> {
-        tracing::debug!("new subscription: Momentums");
+        zdebug!("new subscription: Momentums");
         self.server.subscribe(ctx, SubscriptionOptions::momentums())
     }
 
@@ -649,7 +708,7 @@ impl SubscribeApi {
         &self,
         ctx: &RpcContext,
     ) -> Result<Arc<RpcSubscription>, RpcCallError> {
-        tracing::debug!("new subscription: AllAccountBlocks");
+        zdebug!("new subscription: AllAccountBlocks");
         self.server.subscribe(ctx, SubscriptionOptions::blocks())
     }
 
@@ -658,7 +717,7 @@ impl SubscribeApi {
         ctx: &RpcContext,
         address: Address,
     ) -> Result<Arc<RpcSubscription>, RpcCallError> {
-        tracing::debug!("new subscription: AccountBlocksByAddress");
+        zdebug!("new subscription: AccountBlocksByAddress");
         self.server
             .subscribe(ctx, SubscriptionOptions::blocks_by_address(address))
     }
@@ -668,7 +727,7 @@ impl SubscribeApi {
         ctx: &RpcContext,
         address: Address,
     ) -> Result<Arc<RpcSubscription>, RpcCallError> {
-        tracing::debug!("new subscription: UnreceivedAccountBlocksByAddress");
+        zdebug!("new subscription: UnreceivedAccountBlocksByAddress");
         self.server.subscribe(
             ctx,
             SubscriptionOptions::unreceived_blocks_by_address(address),

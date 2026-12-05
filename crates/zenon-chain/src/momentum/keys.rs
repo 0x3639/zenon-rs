@@ -1,6 +1,6 @@
 //! Key prefixes for the momentum-chain database (`chain/momentum/keys.go`).
 //!
-//! Prefixes `0..=2` are reserved by `zenon_common::db::store` (frontier identifier,
+//! Prefixes `0..=2` are reserved by `zenon_store` / `crate::store` (frontier identifier,
 //! hash->height, height->serialized Momentum).
 
 /// Per-account store subset prefix (`0x03 || addr[20] || subkey`).

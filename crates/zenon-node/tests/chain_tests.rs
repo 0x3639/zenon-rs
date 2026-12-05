@@ -11,18 +11,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use num_bigint::BigInt;
-use tempfile::TempDir;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
 use zenon_abi::definition::{
     ABI_PLASMA, ABI_SPORK, ABI_TOKEN, CANCEL_FUSE_METHOD_NAME, FUSE_METHOD_NAME, ISSUE_METHOD_NAME,
     SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
 };
-use zenon_chain::cache::storage::{get_rollback_cache_size, new_cache_db_manager, CacheManager};
-use zenon_chain::{new_chain_with_params, Chain, ChainDb, ChainError};
-use zenon_common::db::{new_leveldb, new_leveldb_manager, DbError, MetadataStore};
+use zenon_chain::cache::get_rollback_cache_size;
+use zenon_chain::{Chain, ChainError, SPORK_ADDRESS_METADATA_KEY};
 use zenon_common::errors::{expect_amount, expect_string, expect_u64, fail_if_err};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::types::{
     is_embedded_address, Address, HashHeight, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SPORK_CONTRACT,
@@ -32,7 +31,11 @@ use zenon_genesis::mock as g;
 use zenon_genesis::{new_genesis_with_params, GenesisConfig};
 use zenon_node::mock::{new_mock_zenon, new_mock_zenon_with_params, MockZenon, SKIP_VM_CHANGES};
 use zenon_node::zenon::Zenon;
-use zenon_nom::AccountBlock;
+use zenon_nom::{AccountBlock, MomentumTransaction};
+use zenon_store::{
+    HeightLog, HeightLogConfig, MemEngine, StateBackend, StateSnapshot, StoreConfig, StoreError,
+    VersionedStore, WriteBatch,
+};
 use zenon_vm::verifier::VerifierError;
 
 // =============================================================================
@@ -50,7 +53,7 @@ fn test_account_block_receive_send_confirmed_after_acknowledged() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(g::ZEXP),
+                amount: WireInt::from(g::ZEXP),
                 ..AccountBlock::default()
             },
             None,
@@ -97,8 +100,8 @@ fn pack_test_token_issue() -> Vec<u8> {
                 AbiValue::String("test.tok3n_na-m3".into()),
                 AbiValue::String("TEST".into()),
                 AbiValue::String(String::new()),
-                AbiValue::BigInt(BigInt::from(100)),
-                AbiValue::BigInt(BigInt::from(1000)),
+                AbiValue::BigInt(I512::from(100_i64)),
+                AbiValue::BigInt(I512::from(1000_i64)),
                 AbiValue::Uint8(1),
                 AbiValue::Bool(true),
                 AbiValue::Bool(true),
@@ -129,7 +132,7 @@ fn test_account_pool_get_all_uncommitted_account_blocks() {
             address: g::USER1.address,
             to_address: TOKEN_CONTRACT,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: TOKEN_ISSUE_AMOUNT.clone(),
+            amount: WireInt::from_u256(TOKEN_ISSUE_AMOUNT),
             data: pack_test_token_issue(),
             ..AccountBlock::default()
         },
@@ -296,7 +299,7 @@ fn test_account_pool_cached_blocks_deep_copy_slice_fields() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(100),
+                amount: WireInt::from(100_i64),
                 data: vec![0x01, 0x02, 0x03],
                 ..AccountBlock::default()
             },
@@ -312,7 +315,7 @@ fn test_account_pool_cached_blocks_deep_copy_slice_fields() {
     let original_sig = inserted.signature.clone();
     let original_pub = inserted.public_key.clone();
 
-    inserted.amount = BigInt::from(1);
+    inserted.amount = WireInt::from(1_i64);
     inserted.data[0] ^= 0xff;
     inserted.signature[0] ^= 0xff;
     inserted.public_key[0] ^= 0xff;
@@ -326,7 +329,7 @@ fn test_account_pool_cached_blocks_deep_copy_slice_fields() {
     assert_eq!(uncommitted[0].signature, original_sig);
     assert_eq!(uncommitted[0].public_key, original_pub);
 
-    uncommitted[0].amount = BigInt::from(2);
+    uncommitted[0].amount = WireInt::from(2_i64);
     uncommitted[0].data[0] ^= 0xff;
     uncommitted[0].signature[0] ^= 0xff;
     uncommitted[0].public_key[0] ^= 0xff;
@@ -351,7 +354,7 @@ fn test_account_pool_cached_descendant_blocks_are_defensive_copies() {
         address: g::USER1.address,
         to_address: TOKEN_CONTRACT,
         token_standard: ZNN_TOKEN_STANDARD,
-        amount: TOKEN_ISSUE_AMOUNT.clone(),
+        amount: WireInt::from_u256(TOKEN_ISSUE_AMOUNT),
         data: pack_test_token_issue(),
         ..AccountBlock::default()
     });
@@ -393,7 +396,7 @@ fn test_cache_chain_plasma() {
             address: g::USER1.address,
             to_address: g::USER6.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(10 * g::ZEXP),
+            amount: WireInt::from(10 * g::ZEXP),
             ..AccountBlock::default()
         },
         None,
@@ -413,7 +416,7 @@ fn test_cache_chain_plasma() {
             address: g::USER1.address,
             to_address: g::USER6.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(10 * g::ZEXP),
+            amount: WireInt::from(10 * g::ZEXP),
             momentum_acknowledged: momentums[0].identifier(),
             ..AccountBlock::default()
         },
@@ -428,7 +431,7 @@ fn test_cache_chain_plasma() {
         .unwrap()
         .get_chain_plasma(g::USER1.address)
         .expect("frontier plasma");
-    expect_amount(&current, &BigInt::from(42_000));
+    expect_amount(&current, &U256::from(42_000_u64));
 
     let current = z
         .chain()
@@ -436,7 +439,7 @@ fn test_cache_chain_plasma() {
         .unwrap()
         .get_chain_plasma(g::USER1.address)
         .expect("m2 plasma");
-    expect_amount(&current, &BigInt::from(21_000));
+    expect_amount(&current, &U256::from(21_000_u64));
 
     let current = z
         .chain()
@@ -444,7 +447,7 @@ fn test_cache_chain_plasma() {
         .unwrap()
         .get_chain_plasma(g::USER1.address)
         .expect("m1 plasma");
-    expect_amount(&current, &BigInt::from(0));
+    expect_amount(&current, &U256::from(0_u64));
 
     z.stop_panic();
 }
@@ -572,7 +575,7 @@ fn test_cache_fused_plasma() {
                     .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER6.address)])
                     .unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: BigInt::from(10 * g::ZEXP),
+                amount: WireInt::from(10 * g::ZEXP),
                 ..AccountBlock::default()
             },
             None,
@@ -614,7 +617,7 @@ fn test_cache_fused_plasma() {
             .unwrap()
             .get_stake_beneficial_amount(g::USER6.address)
             .unwrap(),
-        &BigInt::from(0),
+        &U256::from(0_u64),
     );
     expect_amount(
         &z.chain()
@@ -622,7 +625,7 @@ fn test_cache_fused_plasma() {
             .unwrap()
             .get_stake_beneficial_amount(g::USER6.address)
             .unwrap(),
-        &BigInt::from(10 * g::ZEXP),
+        &U256::from((10 * g::ZEXP) as u64),
     );
     expect_amount(
         &z.chain()
@@ -630,7 +633,7 @@ fn test_cache_fused_plasma() {
             .unwrap()
             .get_stake_beneficial_amount(g::USER6.address)
             .unwrap(),
-        &BigInt::from(10 * g::ZEXP),
+        &U256::from((10 * g::ZEXP) as u64),
     );
     expect_amount(
         &z.chain()
@@ -638,7 +641,7 @@ fn test_cache_fused_plasma() {
             .unwrap()
             .get_stake_beneficial_amount(g::USER6.address)
             .unwrap(),
-        &BigInt::from(0),
+        &U256::from(0_u64),
     );
 
     z.stop_panic();
@@ -659,7 +662,7 @@ fn test_cache_rollback_after_prune() {
                     .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER6.address)])
                     .unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: BigInt::from(10 * g::ZEXP),
+                amount: WireInt::from(10 * g::ZEXP),
                 ..AccountBlock::default()
             },
             None,
@@ -676,7 +679,7 @@ fn test_cache_rollback_after_prune() {
         .unwrap()
         .get_stake_beneficial_amount(g::USER6.address)
         .unwrap();
-    expect_amount(&amount_after_fuse1, &BigInt::from(10 * g::ZEXP));
+    expect_amount(&amount_after_fuse1, &U256::from((10 * g::ZEXP) as u64));
 
     z.insert_send_block(
         AccountBlock {
@@ -686,7 +689,7 @@ fn test_cache_rollback_after_prune() {
                 .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER6.address)])
                 .unwrap(),
             token_standard: QSR_TOKEN_STANDARD,
-            amount: BigInt::from(10 * g::ZEXP),
+            amount: WireInt::from(10 * g::ZEXP),
             ..AccountBlock::default()
         },
         None,
@@ -702,7 +705,7 @@ fn test_cache_rollback_after_prune() {
         .unwrap()
         .get_stake_beneficial_amount(g::USER6.address)
         .unwrap();
-    expect_amount(&amount_after_fuse2, &BigInt::from(20 * g::ZEXP));
+    expect_amount(&amount_after_fuse2, &U256::from((20 * g::ZEXP) as u64));
 
     z.insert_momentums_to(fuse1_id.height + 5 + 1);
 
@@ -728,14 +731,14 @@ fn test_cache_rollback_after_prune() {
         .unwrap()
         .get_stake_beneficial_amount(g::USER6.address)
         .unwrap();
-    expect_amount(&amount_after_cancel, &BigInt::from(10 * g::ZEXP));
+    expect_amount(&amount_after_cancel, &U256::from((10 * g::ZEXP) as u64));
 
     z.insert_send_block(
         AccountBlock {
             address: g::USER6.address,
             to_address: g::USER2.address,
             token_standard: ZERO_TOKEN_STANDARD,
-            amount: BigInt::from(0),
+            amount: WireInt::from(0_i64),
             ..AccountBlock::default()
         },
         None,
@@ -746,8 +749,12 @@ fn test_cache_rollback_after_prune() {
     let prune_id = z.chain().get_frontier_cache_store().unwrap().identifier();
     assert!(prune_id.height - cancel_id.height <= get_rollback_cache_size() as u64);
 
+    // v2 coalesces NomState and the chain cache in one store: `rollback_to` rolls both back
+    // atomically (within the rollback window) and `rollback_cache_to` verifies the alignment.
     let chain = z.chain();
     let insert = chain.acquire_insert("");
+    let branch = fail_if_err(chain.capture_branch_above(&insert, cancel_id));
+    fail_if_err(chain.rollback_to(&insert, cancel_id));
     fail_if_err(chain.rollback_cache_to(&insert, cancel_id));
     insert.unlock();
 
@@ -785,8 +792,22 @@ fn test_cache_rollback_after_prune() {
         &amount_after_cancel,
     );
 
-    // Re-apply forward via Chain::init().
-    fail_if_err(chain.init());
+    // Re-apply forward (Go re-applies the cache from the momentum store in `Chain.Init`; the
+    // v2 coalesced store re-applies the captured branch's momentums and their cache patches).
+    let insert = chain.acquire_insert("");
+    for rm in branch {
+        let patch_for_cache = rm.changes.clone();
+        fail_if_err(chain.add_momentum_transaction(
+            &insert,
+            MomentumTransaction::new(rm.detailed.momentum.clone(), rm.changes),
+        ));
+        fail_if_err(chain.update_cache(&insert, &rm.detailed, Some(&patch_for_cache)));
+    }
+    insert.unlock();
+    assert_eq!(
+        chain.get_frontier_cache_store().unwrap().identifier(),
+        prune_id
+    );
     assert_eq!(
         chain
             .get_frontier_cache_store()
@@ -828,15 +849,38 @@ fn test_cache_rollback() {
         .get_momentum_by_height(99)
         .unwrap()
         .unwrap();
+    // v2 rolls NomState and the coalesced chain cache back together, so `rollback_to` refuses a
+    // target past the 100-height cache window before popping anything (Go checks the window
+    // in `RollbackCacheTo` before its first `Pop`), and `rollback_cache_to` refuses it too.
     let insert = chain.acquire_insert("");
-    let err = chain.rollback_cache_to(&insert, m99.identifier());
+    let err = chain.rollback_to(&insert, m99.identifier());
+    let cache_err = chain.rollback_cache_to(&insert, m99.identifier());
     insert.unlock();
-    assert!(err.is_err(), "rollback past rollbackCacheSize must fail");
+
+    // Expect rollback to fail when trying to rollback more than rollbackCacheSize
+    let err = err.expect_err("rollback past rollbackCacheSize must fail");
+    assert!(
+        !err.is_canonical_state_uncertain(),
+        "a refused rollback must leave canonical state certain: {err}"
+    );
+    assert!(
+        cache_err.is_err(),
+        "cache rollback past rollbackCacheSize must fail"
+    );
     assert_eq!(
         chain
             .get_frontier_cache_store()
             .unwrap()
             .identifier()
+            .height,
+        200
+    );
+    assert_eq!(
+        chain
+            .get_frontier_momentum_store()
+            .unwrap()
+            .identifier()
+            .unwrap()
             .height,
         200
     );
@@ -848,11 +892,13 @@ fn test_cache_rollback() {
         .unwrap()
         .unwrap();
     let insert = chain.acquire_insert("");
-    let err = chain.rollback_cache_to(&insert, m100.identifier());
+    let err = chain
+        .rollback_to(&insert, m100.identifier())
+        .and_then(|()| chain.rollback_cache_to(&insert, m100.identifier()));
     insert.unlock();
     assert!(
         err.is_ok(),
-        "rollback within rollbackCacheSize must succeed"
+        "rollback within rollbackCacheSize must succeed: {err:?}"
     );
     assert_eq!(
         chain
@@ -905,7 +951,8 @@ fn test_rollback_evicts_orphaned_receive() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     let send = z
         .insert_send_block(
@@ -913,7 +960,7 @@ fn test_rollback_evicts_orphaned_receive() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -945,7 +992,11 @@ fn test_rollback_evicts_orphaned_receive() {
     );
 
     z.insert_new_momentum();
-    let new_frontier = chain.get_frontier_momentum_store().unwrap().identifier();
+    let new_frontier = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .identifier()
+        .unwrap();
     assert_eq!(new_frontier.height, before.height + 1);
 
     z.stop_panic();
@@ -962,7 +1013,7 @@ fn test_rollback_keeps_unrelated_pending() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -974,7 +1025,8 @@ fn test_rollback_keeps_unrelated_pending() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     let send1b = z
         .insert_send_block(
@@ -982,7 +1034,7 @@ fn test_rollback_keeps_unrelated_pending() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(2),
+                amount: WireInt::from(2_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -997,7 +1049,7 @@ fn test_rollback_keeps_unrelated_pending() {
                 address: g::USER3.address,
                 to_address: g::USER4.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 momentum_acknowledged: before,
                 ..AccountBlock::default()
             },
@@ -1038,14 +1090,16 @@ fn test_rollback_replaces_momentum_drops_stale_acknowledged() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     z.insert_new_momentum();
     let m4 = z
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
 
     let send = z
         .insert_send_block(
@@ -1053,7 +1107,7 @@ fn test_rollback_replaces_momentum_drops_stale_acknowledged() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,
@@ -1071,14 +1125,18 @@ fn test_rollback_replaces_momentum_drops_stale_acknowledged() {
             address: g::USER3.address,
             to_address: g::USER4.address,
             token_standard: ZNN_TOKEN_STANDARD,
-            amount: BigInt::from(99),
+            amount: WireInt::from(99_i64),
             ..AccountBlock::default()
         },
         None,
         SKIP_VM_CHANGES,
     );
     z.insert_new_momentum();
-    let new_m4 = chain.get_frontier_momentum_store().unwrap().identifier();
+    let new_m4 = chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .identifier()
+        .unwrap();
     assert_ne!(new_m4.hash, m4.hash, "expected fork with different hash");
 
     z.insert_new_momentum();
@@ -1111,7 +1169,8 @@ fn test_rollback_canonical_ack_keeps_valid_pending() {
         .chain()
         .get_frontier_momentum_store()
         .unwrap()
-        .identifier();
+        .identifier()
+        .unwrap();
     z.insert_new_momentum();
 
     let send = z
@@ -1120,7 +1179,7 @@ fn test_rollback_canonical_ack_keeps_valid_pending() {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 momentum_acknowledged: m4,
                 ..AccountBlock::default()
             },
@@ -1160,18 +1219,23 @@ fn test_rollback_canonical_ack_keeps_valid_pending() {
 // 6. spork_address_binding_test.go
 // =============================================================================
 
-fn start_chain(
-    chain_dir: &std::path::Path,
-    cache_dir: &std::path::Path,
+fn open_chain_store(dir: &std::path::Path) -> VersionedStore {
+    VersionedStore::open_redb(dir, StoreConfig::default()).expect("open chain db")
+}
+
+/// Opens the persistent chain database in `dir`, runs `Chain::init` (which binds/verifies the
+/// genesis spork address when `bind_spork_metadata`), then stops the chain.
+fn start_chain_with(
+    dir: &std::path::Path,
     genesis_cfg: &GenesisConfig,
+    bind_spork_metadata: bool,
 ) -> Result<(), ChainError> {
-    let chain_manager = new_leveldb_manager(chain_dir).expect("open chain db");
-    let cache_manager = new_cache_db_manager(cache_dir).expect("open cache db");
     let params = Arc::new(ProtocolParams::alphanet().with_spork_address(genesis_cfg.spork_address));
     let genesis = new_genesis_with_params(genesis_cfg, Arc::clone(&params));
-    let c = new_chain_with_params(
-        ChainDb::from_ldb(chain_manager),
-        cache_manager as Arc<dyn CacheManager>,
+    let c = Chain::with_params(
+        open_chain_store(dir),
+        dir.display().to_string(),
+        bind_spork_metadata,
         Some(genesis),
         params,
     );
@@ -1180,16 +1244,32 @@ fn start_chain(
     init_res
 }
 
+fn start_chain(dir: &std::path::Path, genesis_cfg: &GenesisConfig) -> Result<(), ChainError> {
+    start_chain_with(dir, genesis_cfg, true)
+}
+
+fn stored_spork_binding(dir: &std::path::Path) -> Option<Vec<u8>> {
+    let mut store = open_chain_store(dir);
+    let stored = store
+        .get_metadata(SPORK_ADDRESS_METADATA_KEY)
+        .expect("read spork metadata");
+    store.stop().expect("close chain db");
+    stored
+}
+
 fn with_spork_address(addr: Address) -> GenesisConfig {
     let mut cfg = g::EMBEDDED_GENESIS.clone();
     cfg.spork_address = Some(addr);
     cfg
 }
 
+fn scratch(prefix: &str) -> ScratchDir {
+    ScratchDir::new(prefix).unwrap()
+}
+
 #[test]
 fn test_chain_init_binds_spork_address() {
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
+    let chain_dir = scratch("chain-spork-bind");
     let original = g::EMBEDDED_GENESIS.clone();
     let other = with_spork_address(g::USER1.address);
 
@@ -1203,31 +1283,31 @@ fn test_chain_init_binds_spork_address() {
         "genesis momentum hash should not commit to spork address"
     );
 
-    start_chain(chain_dir.path(), cache_dir.path(), &original).expect("first start");
+    start_chain(chain_dir.path(), &original).expect("first start");
 
-    let err = start_chain(chain_dir.path(), cache_dir.path(), &other)
+    let err = start_chain(chain_dir.path(), &other)
         .expect_err("reopening with different spork address must fail");
     assert!(
         matches!(err, ChainError::SporkAddressMismatch(_)),
         "expected SporkAddressMismatch, got {err:?}"
     );
 
-    start_chain(chain_dir.path(), cache_dir.path(), &original)
+    start_chain(chain_dir.path(), &original)
         .expect("reopening with original spork address must succeed");
 }
 
 #[test]
 fn test_chain_init_rejects_corrupt_spork_address_record() {
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    start_chain(chain_dir.path(), cache_dir.path(), &g::EMBEDDED_GENESIS).expect("first start");
+    let chain_dir = scratch("chain-spork-corrupt");
+    start_chain(chain_dir.path(), &g::EMBEDDED_GENESIS).expect("first start");
 
-    let (_db, raw) = new_leveldb(chain_dir.path()).expect("open raw fjall");
-    raw.put(b"mgenesis-spork-address", &[1, 2, 3])
+    let mut raw = open_chain_store(chain_dir.path());
+    raw.put_metadata(SPORK_ADDRESS_METADATA_KEY, &[1, 2, 3])
         .expect("write corrupt metadata");
-    raw.close().expect("close raw fjall");
+    raw.stop().expect("close raw chain db");
+    drop(raw);
 
-    let err = start_chain(chain_dir.path(), cache_dir.path(), &g::EMBEDDED_GENESIS)
+    let err = start_chain(chain_dir.path(), &g::EMBEDDED_GENESIS)
         .expect_err("corrupt spork-address record must be rejected");
     assert!(
         err.to_string().contains("corrupt"),
@@ -1237,19 +1317,20 @@ fn test_chain_init_rejects_corrupt_spork_address_record() {
 
 #[test]
 fn test_chain_init_binds_existing_database_on_first_start() {
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    start_chain(chain_dir.path(), cache_dir.path(), &g::EMBEDDED_GENESIS).expect("first start");
-
-    let (_db, raw) = new_leveldb(chain_dir.path()).expect("open raw fjall");
-    raw.delete(b"mgenesis-spork-address")
-        .expect("drop spork metadata");
-    raw.close().expect("close raw fjall");
+    // An existing chain database without a spork-address record (Go drops the record; the v2
+    // store has no metadata delete, so the database is created before binding is enforced).
+    let chain_dir = scratch("chain-spork-existing");
+    start_chain_with(chain_dir.path(), &g::EMBEDDED_GENESIS, false).expect("first start");
+    assert_eq!(stored_spork_binding(chain_dir.path()), None);
 
     let other = with_spork_address(g::USER1.address);
-    start_chain(chain_dir.path(), cache_dir.path(), &other).expect("bind new spork address");
+    start_chain(chain_dir.path(), &other).expect("bind new spork address");
+    assert_eq!(
+        stored_spork_binding(chain_dir.path()),
+        Some(g::USER1.address.bytes().to_vec())
+    );
 
-    let err = start_chain(chain_dir.path(), cache_dir.path(), &g::EMBEDDED_GENESIS)
+    let err = start_chain(chain_dir.path(), &g::EMBEDDED_GENESIS)
         .expect_err("original spork address must now fail mismatch");
     assert!(
         matches!(err, ChainError::SporkAddressMismatch(_)),
@@ -1257,40 +1338,51 @@ fn test_chain_init_binds_existing_database_on_first_start() {
     );
 }
 
-struct FailingMetadataStore {
-    inner: Arc<dyn MetadataStore>,
+/// State backend whose commits after the first `ok_commits` fail (the genesis momentum
+/// commits; the spork-address metadata write does not).
+struct FailingMetadataBackend {
+    inner: MemEngine,
+    ok_commits: usize,
+    commits: AtomicU64,
     err_msg: String,
 }
 
-impl MetadataStore for FailingMetadataStore {
-    fn get_metadata(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
-        self.inner.get_metadata(key)
+impl StateBackend for FailingMetadataBackend {
+    fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+        self.inner.snapshot()
     }
 
-    fn put_metadata(&self, _key: &[u8], _value: &[u8]) -> Result<(), DbError> {
-        Err(DbError::Other(self.err_msg.clone()))
+    fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+        let n = self.commits.fetch_add(1, Ordering::SeqCst);
+        if n >= self.ok_commits as u64 {
+            return Err(StoreError::Io(std::io::Error::other(self.err_msg.clone())));
+        }
+        self.inner.commit_batch(batch)
     }
 }
 
 #[test]
 fn test_chain_init_fails_when_spork_address_binding_is_not_persisted() {
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let chain_manager = new_leveldb_manager(chain_dir.path()).expect("open chain db");
-    let cache_manager = new_cache_db_manager(cache_dir.path()).expect("open cache db");
-    let failing_meta: Arc<dyn MetadataStore> = Arc::new(FailingMetadataStore {
-        inner: Arc::clone(&chain_manager) as Arc<dyn MetadataStore>,
+    let chain_dir = scratch("chain-spork-meta-fail");
+    let backend = Arc::new(FailingMetadataBackend {
+        inner: MemEngine::new(),
+        ok_commits: 1,
+        commits: AtomicU64::new(0),
         err_msg: "injected metadata write failure".to_string(),
     });
-    let chain_db = ChainDb::new(chain_manager, Some(failing_meta));
+    let height_log = Arc::new(
+        HeightLog::open_with(chain_dir.path(), HeightLogConfig::default()).expect("height log"),
+    );
+    let store = VersionedStore::from_parts_in_dir(
+        backend as Arc<dyn StateBackend>,
+        height_log,
+        None,
+        StoreConfig::default(),
+    )
+    .expect("open chain db");
     let params = Arc::new(ProtocolParams::alphanet());
     let genesis = new_genesis_with_params(&g::EMBEDDED_GENESIS, Arc::clone(&params));
-    let c = new_chain_with_params(
-        chain_db,
-        cache_manager as Arc<dyn CacheManager>,
-        Some(genesis),
-        params,
-    );
+    let c = Chain::with_params(store, "mem", true, Some(genesis), params);
     let init_err = c
         .init()
         .expect_err("init must fail when metadata put fails");
@@ -1322,13 +1414,14 @@ fn test_uncommitted_listing_during_momentum_rollback() {
             .chain()
             .get_frontier_momentum_store()
             .unwrap()
-            .identifier();
+            .identifier()
+            .unwrap();
         z.insert_send_block(
             AccountBlock {
                 address: g::USER1.address,
                 to_address: g::USER2.address,
                 token_standard: ZNN_TOKEN_STANDARD,
-                amount: BigInt::from(1),
+                amount: WireInt::from(1_i64),
                 ..AccountBlock::default()
             },
             None,

@@ -1,15 +1,22 @@
-//! Derived chain cache (`CacheStore`) and persistent cache storage (`storage`).
+//! Derived chain cache (`CacheStore`, `CacheView`, `CacheExtractor`) coalesced onto
+//! `zenon-store` (`TableId::ChainCache` + `TableId::ChainCacheRb`).
 //!
-//! 1:1 port of Go `chain/cache/` and `chain/cache/storage/`.
+//! 1:1 behavioral port of Go `chain/cache/` without a separate LSM database.
 
 pub mod account;
 pub mod extractor;
 pub mod keys;
 pub mod spork;
-pub mod storage;
 pub mod store;
 
 pub use account::{CHAIN_PLASMA_KEY_PREFIX, FUSED_AMOUNT_KEY_PREFIX};
-pub use keys::{ACCOUNT_CACHE_KEY_PREFIX, SPORK_CACHE_KEY_PREFIX};
+pub use extractor::{CacheExtractor, ExtractedPlasmaChange};
+pub use keys::{
+    get_rollback_cache_size, ACCOUNT_CACHE_KEY_PREFIX, FRONTIER_IDENTIFIER_KEY,
+    ROLLBACK_CACHE_SIZE, SPORK_CACHE_KEY_PREFIX,
+};
 pub use spork::SPORK_INFO_KEY_PREFIX;
-pub use store::{new_cache_store, CacheStore};
+pub use store::{
+    new_cache_store, read_cache_frontier_identifier, read_cache_frontier_identifier_kv, CacheStore,
+    CacheView,
+};

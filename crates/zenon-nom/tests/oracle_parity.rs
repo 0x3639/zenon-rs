@@ -4,8 +4,10 @@
 
 use std::path::PathBuf;
 
-use num_bigint::BigInt;
 use serde::Deserialize;
+use zenon_common::encoding::hex::{decode_hex as raw_decode_hex, encode_hex};
+use zenon_common::math::WireInt;
+use zenon_common::rlp::RlpError;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard};
 use zenon_nom::{
@@ -34,8 +36,20 @@ fn decode_hex(s: &str) -> Vec<u8> {
     if s.is_empty() {
         Vec::new()
     } else {
-        hex::decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
+        raw_decode_hex(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
     }
+}
+
+fn rlp_decode_exact<T>(
+    f: impl FnOnce(&mut &[u8]) -> Result<T, RlpError>,
+    bytes: &[u8],
+) -> Result<T, RlpError> {
+    let mut slice = bytes;
+    let val = f(&mut slice)?;
+    if !slice.is_empty() {
+        return Err(RlpError::TrailingBytes);
+    }
+    Ok(val)
 }
 
 // ---------------------------------------------------------------------------
@@ -98,7 +112,7 @@ impl AccountBlockFields {
             ),
             address: Address::parse(&self.address).unwrap(),
             to_address: Address::parse(&self.to_address).unwrap(),
-            amount: self.amount_dec.parse::<BigInt>().unwrap(),
+            amount: self.amount_dec.parse::<WireInt>().unwrap(),
             token_standard: ZenonTokenStandard::parse(&self.token_standard).unwrap(),
             from_block_hash: Hash::from_hex(&self.from_block_hash).unwrap(),
             descendant_blocks: self
@@ -325,8 +339,9 @@ fn oracle_parity_nom_json() {
 
         // Protobuf byte-for-byte parity (encode + decode + re-encode).
         let proto_bytes = ab.serialize().unwrap();
+        assert_eq!(ab.proto_encoded_len(), proto_bytes.len());
         assert_eq!(
-            hex::encode(&proto_bytes),
+            encode_hex(&proto_bytes),
             tc.proto_hex,
             "{}: proto_hex mismatch",
             tc.name
@@ -433,7 +448,7 @@ fn oracle_parity_nom_json() {
         assert_eq!(got.hash_height.height, want.height);
     }
     assert_eq!(
-        hex::encode(sorted.bytes()),
+        encode_hex(&sorted.bytes()),
         v.momentum_content_sort.content_bytes_hex
     );
     assert_eq!(
@@ -446,7 +461,7 @@ fn oracle_parity_nom_json() {
     for tc in &v.momentums {
         let m = tc.fields.to_momentum();
         assert_eq!(
-            hex::encode(m.content.bytes()),
+            encode_hex(&m.content.bytes()),
             tc.content_bytes_hex,
             "{}: content_bytes_hex",
             tc.name
@@ -486,8 +501,9 @@ fn oracle_parity_nom_json() {
 
         // Protobuf byte-for-byte parity.
         let proto_bytes = m.serialize().unwrap();
+        assert_eq!(m.proto_encoded_len(), proto_bytes.len());
         assert_eq!(
-            hex::encode(&proto_bytes),
+            encode_hex(&proto_bytes),
             tc.proto_hex,
             "{}: momentum proto_hex mismatch",
             tc.name
@@ -531,7 +547,7 @@ fn oracle_parity_nom_json() {
             tc.name
         );
         assert_eq!(
-            hex::encode(dm.momentum.serialize().unwrap()),
+            encode_hex(&dm.momentum.serialize().unwrap()),
             tc.momentum_proto_hex,
             "{}: momentum_proto_hex",
             tc.name
@@ -676,14 +692,16 @@ fn oracle_parity_rlp_json() {
     assert_eq!(v.primitives.hash_heights.len(), 3);
     for tc in &v.primitives.hash_heights {
         let hh = HashHeight::new(Hash::from_hex(&tc.hash).unwrap(), tc.height);
-        let encoded = alloy_rlp::encode(hh);
+        let mut encoded = Vec::new();
+        hh.rlp_encode(&mut encoded);
+        assert_eq!(hh.rlp_encoded_len(), encoded.len());
         assert_eq!(
-            hex::encode(&encoded),
+            encode_hex(&encoded),
             tc.rlp_hex,
             "HashHeight {}: encode mismatch",
             tc.name
         );
-        let decoded: HashHeight = alloy_rlp::decode_exact(&encoded).unwrap();
+        let decoded = rlp_decode_exact(HashHeight::rlp_decode, &encoded).unwrap();
         assert_eq!(decoded, hh, "HashHeight {}: decode mismatch", tc.name);
     }
 
@@ -693,28 +711,31 @@ fn oracle_parity_rlp_json() {
             Address::parse(&tc.address).unwrap(),
             HashHeight::new(Hash::from_hex(&tc.hash).unwrap(), tc.height),
         );
-        let encoded = alloy_rlp::encode(ah);
+        let mut encoded = Vec::new();
+        ah.rlp_encode(&mut encoded);
+        assert_eq!(ah.rlp_encoded_len(), encoded.len());
         assert_eq!(
-            hex::encode(&encoded),
+            encode_hex(&encoded),
             tc.rlp_hex,
             "AccountHeader {}: encode mismatch",
             tc.name
         );
-        let decoded: AccountHeader = alloy_rlp::decode_exact(&encoded).unwrap();
+        let decoded = rlp_decode_exact(AccountHeader::rlp_decode, &encoded).unwrap();
         assert_eq!(decoded, ah, "AccountHeader {}: decode mismatch", tc.name);
     }
 
     assert_eq!(v.primitives.nonces.len(), 3);
     for tc in &v.primitives.nonces {
         let n = Nonce::from_hex(&tc.nonce_hex).unwrap();
-        let encoded = alloy_rlp::encode(n);
+        let encoded = n.encode_rlp();
+        assert_eq!(n.rlp_encoded_len(), encoded.len());
         assert_eq!(
-            hex::encode(&encoded),
+            encode_hex(&encoded),
             tc.rlp_hex,
             "Nonce {}: encode mismatch",
             tc.name
         );
-        let decoded: Nonce = alloy_rlp::decode_exact(&encoded).unwrap();
+        let decoded = Nonce::decode_rlp(&encoded).unwrap();
         assert_eq!(decoded, n, "Nonce {}: decode mismatch", tc.name);
     }
 
@@ -726,12 +747,13 @@ fn oracle_parity_rlp_json() {
 
         let rlp_bytes = encode_account_block(&blk).unwrap();
         assert_eq!(
-            hex::encode(&rlp_bytes),
+            encode_hex(&rlp_bytes),
             tc.rlp_hex,
             "AccountBlock RLP {}: encode mismatch",
             tc.name
         );
         assert_eq!(blk.encode_rlp().unwrap(), rlp_bytes);
+        assert_eq!(blk.rlp_encoded_len(), rlp_bytes.len());
         assert_eq!(blk.try_rlp_length().unwrap(), rlp_bytes.len());
 
         let decoded = decode_account_block(&rlp_bytes).unwrap();
@@ -748,8 +770,9 @@ fn oracle_parity_rlp_json() {
         );
 
         let proto_bytes = blk.serialize().unwrap();
+        assert_eq!(blk.proto_encoded_len(), proto_bytes.len());
         assert_eq!(
-            hex::encode(&proto_bytes),
+            encode_hex(&proto_bytes),
             tc.proto_hex,
             "AccountBlock Proto {}: mismatch",
             tc.name
@@ -762,7 +785,7 @@ fn oracle_parity_rlp_json() {
     for tc in &v.account_block_encode_errors {
         let neg = AccountBlock {
             version: 1,
-            amount: tc.amount_dec.parse::<BigInt>().unwrap(),
+            amount: tc.amount_dec.parse::<WireInt>().unwrap(),
             ..Default::default()
         };
         let err = encode_account_block(&neg).unwrap_err();
@@ -781,8 +804,9 @@ fn oracle_parity_rlp_json() {
         }
 
         let rlp_bytes = encode_momentum(&m);
+        assert_eq!(m.rlp_encoded_len(), rlp_bytes.len());
         assert_eq!(
-            hex::encode(&rlp_bytes),
+            encode_hex(&rlp_bytes),
             tc.rlp_hex,
             "Momentum RLP {}: encode mismatch",
             tc.name
@@ -792,8 +816,9 @@ fn oracle_parity_rlp_json() {
         assert_eq!(encode_momentum(&decoded), rlp_bytes);
 
         let proto_bytes = m.serialize().unwrap();
+        assert_eq!(m.proto_encoded_len(), proto_bytes.len());
         assert_eq!(
-            hex::encode(&proto_bytes),
+            encode_hex(&proto_bytes),
             tc.proto_hex,
             "Momentum Proto {}: mismatch",
             tc.name
@@ -806,6 +831,7 @@ fn oracle_parity_rlp_json() {
     for tc in &v.detailed_momentums {
         let raw = decode_hex(&tc.rlp_hex);
         let dm = decode_detailed_momentum(&raw).unwrap();
+        assert_eq!(dm.rlp_encoded_len(), raw.len());
         assert_eq!(dm.momentum.height, tc.momentum_height, "{}", tc.name);
         assert_eq!(dm.momentum.version, tc.momentum_version, "{}", tc.name);
         assert_eq!(
@@ -815,13 +841,13 @@ fn oracle_parity_rlp_json() {
             tc.name
         );
         assert_eq!(
-            hex::encode(encode_momentum(&dm.momentum)),
+            encode_hex(&encode_momentum(&dm.momentum)),
             tc.momentum_rlp_hex,
             "{}: momentum_rlp_hex",
             tc.name
         );
         assert_eq!(
-            hex::encode(encode_detailed_momentum(&dm).unwrap()),
+            encode_hex(&encode_detailed_momentum(&dm).unwrap()),
             tc.rlp_hex,
             "{}: re-encode mismatch",
             tc.name
@@ -836,7 +862,7 @@ fn oracle_parity_rlp_json() {
         let batch = decode_detailed_momentums(&raw).unwrap();
         assert_eq!(batch.len(), tc.count, "{}", tc.name);
         assert_eq!(
-            hex::encode(encode_detailed_momentums(&batch).unwrap()),
+            encode_hex(&encode_detailed_momentums(&batch).unwrap()),
             tc.rlp_hex,
             "{}: batch re-encode mismatch",
             tc.name

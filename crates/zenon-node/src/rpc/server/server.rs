@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
     AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
@@ -23,6 +23,7 @@ use crate::rpc::server::subscription::{
     random_id_generator, IdGenerator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
+use zenon_common::zdebug;
 
 /// Namespace exposing built-in server metadata methods (`rpc.modules`).
 pub const METADATA_API: &str = "rpc";
@@ -273,7 +274,7 @@ impl Server {
             self.codecs.lock().values().cloned().collect()
         };
 
-        tracing::debug!("RPC server shutting down");
+        zdebug!("RPC server shutting down");
         for codec in codecs {
             codec.close();
         }
@@ -300,20 +301,20 @@ impl RpcService for RpcMetadataService {
 /// responses are collected and returned directly rather than pushed asynchronously.
 struct SingleRequestWriter {
     remote: String,
-    closed: tokio_util::sync::CancellationToken,
+    closed: zenon_common::cancel::CancellationToken,
 }
 
 impl JsonWriter for SingleRequestWriter {
     fn write_json(
         &self,
-        _cancel: tokio_util::sync::CancellationToken,
+        _cancel: zenon_common::cancel::CancellationToken,
         _timeout: Option<std::time::Duration>,
         _encoded: String,
-    ) -> futures::future::BoxFuture<'_, Result<(), RpcCallError>> {
+    ) -> crate::BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async { Ok(()) })
     }
 
-    fn closed(&self) -> tokio_util::sync::CancellationToken {
+    fn closed(&self) -> zenon_common::cancel::CancellationToken {
         self.closed.clone()
     }
 

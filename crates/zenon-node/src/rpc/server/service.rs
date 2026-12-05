@@ -3,19 +3,23 @@
 //! 1:1 port of Go `rpc/server/service.go`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
+use crate::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::SERVICE_METHOD_SEPARATOR;
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::subscription::{Notifier, Subscription};
+use zenon_common::zerror;
 
 /// Per-call RPC execution context (cancellation, optional subscription notifier, HTTP metadata).
 #[derive(Clone, Default)]
@@ -139,7 +143,7 @@ impl Callback {
                 return Err(RpcCallError::default_code("method handler crashed"));
             }
         };
-        match futures::FutureExt::catch_unwind(AssertUnwindSafe(fut)).await {
+        match CatchUnwind(fut).await {
             Ok(res) => res,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
@@ -164,7 +168,7 @@ impl Callback {
                 return Err(RpcCallError::default_code("method handler crashed"));
             }
         };
-        match futures::FutureExt::catch_unwind(AssertUnwindSafe(fut)).await {
+        match CatchUnwind(fut).await {
             Ok(res) => res,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
@@ -174,9 +178,25 @@ impl Callback {
     }
 }
 
+/// Polls a boxed future, turning a panic inside `poll` into `Err(payload)`.
+struct CatchUnwind<F>(F);
+
+impl<F: Future + Unpin> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = &mut self.0;
+        match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *inner).poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 fn log_handler_panic(method: &str, payload: &(dyn std::any::Any + Send)) {
     let msg = zenon_common::errors::format_panic_payload(payload);
-    tracing::error!(method = method, err = %msg, "RPC method crashed");
+    zerror!(target: zenon_common::logs::targets::RPC, method = method, err = %msg, "RPC method crashed");
 }
 
 /// Trait implemented by RPC API services to register their callable methods and subscriptions.
@@ -219,6 +239,23 @@ impl ServiceBuilder {
                     Err(join_err) => Err(RpcCallError::default_code(join_err.to_string())),
                 }
             })
+        });
+        self.callbacks
+            .insert(name.into(), Callback::Method(wrapped));
+    }
+
+    /// Registers a synchronous, non-blocking RPC method that runs directly on the serving task
+    /// (no `spawn_blocking` hop). Use it only for handlers that never block: the lock-free
+    /// read-only `ledger.*`, `embedded.*` and `stats.*` methods over `FrontierView` snapshots
+    /// and O(1) indexes.
+    pub fn method_inline<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(RpcContext, Args) -> Result<Value, RpcCallError> + Send + Sync + 'static,
+    {
+        let f = Arc::new(f);
+        let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
+            let f = Arc::clone(&f);
+            Box::pin(async move { f(ctx, args) })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));

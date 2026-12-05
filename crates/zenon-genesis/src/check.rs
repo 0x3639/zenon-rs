@@ -1,13 +1,12 @@
 //! Genesis configuration consistency checks.
 //!
-//! 1:1 port of Go `chain/genesis/shared_tests.go`.
+//! 1:1 port of Go `chain/genesis/shared_tests.go` onto `WireInt` / `U256` / `U512`
+//! (zero `BigInt` allocations).
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
 
-use num_bigint::{BigInt, Sign};
-use num_traits::Zero;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT, PILLAR_STAKE_AMOUNT};
+use zenon_common::math::{WireInt, I512, U256, U512};
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     SWAP_CONTRACT, ZNN_TOKEN_STANDARD,
@@ -17,14 +16,38 @@ use crate::config::GenesisConfig;
 use crate::errors::{GenesisError, GenesisErrorKind};
 use crate::genesis::new_genesis;
 
-/// Largest amount embedded contracts can store (`2^256 - 1`).
-static MAX_UINT256: LazyLock<BigInt> =
-    LazyLock::new(|| (BigInt::from(1u8) << 256) - BigInt::from(1u8));
+/// Converts a [`WireInt`] into a signed [`I512`] if its magnitude fits in 512 bits.
+fn wire_to_i512(w: &WireInt) -> Option<I512> {
+    match w {
+        WireInt::Inline { neg, mag } => {
+            Some(I512::from_parts(*neg && !mag.is_zero(), mag.widen::<8>()))
+        }
+        WireInt::Oversized { neg, mag_be } => {
+            let mag = U512::from_be_slice(mag_be)?;
+            Some(I512::from_parts(*neg && !mag.is_zero(), mag))
+        }
+    }
+}
+
+/// Compares a [`WireInt`] against a signed [`I512`] sum without allocation.
+fn wire_eq_i512(w: &WireInt, target: I512) -> bool {
+    wire_to_i512(w) == Some(target)
+}
+
+/// Adds a signed [`WireInt`] into a running [`I512`] accumulator.
+fn add_wire_to_i512(acc: &mut I512, val: &WireInt, subject: &str) -> Result<(), GenesisError> {
+    let addend = wire_to_i512(val)
+        .ok_or_else(|| GenesisError::AmountOverflow(format!("{val} for {subject}")))?;
+    *acc = acc
+        .checked_add(addend)
+        .ok_or_else(|| GenesisError::AmountOverflow(format!("sum overflow for {subject}")))?;
+    Ok(())
+}
 
 fn check_account_balance(
     g: &GenesisConfig,
     addr: Address,
-    required: &BTreeMap<ZenonTokenStandard, BigInt>,
+    required: &BTreeMap<ZenonTokenStandard, I512>,
 ) -> Result<(), GenesisError> {
     let genesis_blocks = g
         .genesis_blocks
@@ -51,8 +74,8 @@ fn check_account_balance(
                         "invalid balance for {addr} Extra token {zts}"
                     )));
                 }
-                Some(required_amount) => {
-                    if required_amount != amount {
+                Some(&required_amount) => {
+                    if !wire_eq_i512(amount, required_amount) {
                         return Err(GenesisError::CheckFailed(format!(
                             "invalid balance for {addr} Expected {required_amount} {zts} but got {amount}"
                         )));
@@ -61,7 +84,7 @@ fn check_account_balance(
             }
         }
 
-        for (&token, required_amount) in required {
+        for (&token, &required_amount) in required {
             if !block.balance_list.contains_key(&token) && !required_amount.is_zero() {
                 return Err(GenesisError::CheckFailed(format!(
                     "invalid balance for {addr} Expected token {token} to be present"
@@ -71,7 +94,7 @@ fn check_account_balance(
     }
 
     if !found {
-        for (&token, amount) in required {
+        for (&token, &amount) in required {
             if !amount.is_zero() {
                 return Err(GenesisError::CheckFailed(format!(
                     "invalid balance for {addr} Expected token {token} to be present"
@@ -131,25 +154,25 @@ pub fn check_fields_exist(g: Option<&GenesisConfig>) -> Result<(), GenesisError>
 /// Rejects a `None`, negative, or wider-than-uint256 amount, reporting a negative one with
 /// `negative_kind`.
 fn check_amount(
-    amount: Option<&BigInt>,
+    amount: Option<&WireInt>,
     negative_kind: GenesisErrorKind,
     subject: String,
-) -> Result<&BigInt, GenesisError> {
+) -> Result<U256, GenesisError> {
     let Some(amount) = amount else {
         return Err(GenesisError::NilAmount(subject));
     };
-    if amount.sign() == Sign::Minus {
+    if amount.is_negative() {
         return Err(GenesisError::wrap_negative(
             negative_kind,
             format!("{amount} for {subject}"),
         ));
     }
-    if *amount > *MAX_UINT256 {
+    let Some(u) = amount.as_u256() else {
         return Err(GenesisError::AmountOverflow(format!(
             "{amount} for {subject}"
         )));
-    }
-    Ok(amount)
+    };
+    Ok(u)
 }
 
 /// Verifies that no list in the config holds a nil entry and that every per-entry amount is
@@ -177,7 +200,7 @@ pub fn check_entry_amounts(g: &GenesisConfig) -> Result<(), GenesisError> {
         .plasma_config
         .as_ref()
         .ok_or_else(|| GenesisError::CheckFailed("PlasmaConfig is nil".to_owned()))?;
-    let cost_per_fusion_unit = BigInt::from(COST_PER_FUSION_UNIT);
+    let cost_per_fusion_unit = U256::from_u64(COST_PER_FUSION_UNIT);
     for (i, fusion_opt) in plasma_config.fusions.iter().enumerate() {
         let Some(fusion) = fusion_opt else {
             return Err(GenesisError::NilEntry(format!("PlasmaConfig.Fusions[{i}]")));
@@ -187,7 +210,8 @@ pub fn check_entry_amounts(g: &GenesisConfig) -> Result<(), GenesisError> {
             GenesisErrorKind::NegativeFusion,
             format!("fusion {}", fusion.id),
         )?;
-        if *amount < *FUSE_MIN_AMOUNT || !((amount % &cost_per_fusion_unit).is_zero()) {
+        let (_, rem) = amount.div_rem(cost_per_fusion_unit);
+        if amount < FUSE_MIN_AMOUNT || !rem.is_zero() {
             return Err(GenesisError::InvalidFusionAmount(format!(
                 "{amount} for fusion {}",
                 fusion.id
@@ -313,14 +337,19 @@ pub fn check_pillar_stakes(g: &GenesisConfig) -> Result<(), GenesisError> {
         .pillar_config
         .as_ref()
         .ok_or_else(|| GenesisError::CheckFailed("PillarConfig is nil".to_owned()))?;
+    let expected = WireInt::from_u256(PILLAR_STAKE_AMOUNT);
     for (i, pillar_opt) in pillar_config.pillars.iter().enumerate() {
         let Some(pillar) = pillar_opt else {
             return Err(GenesisError::NilEntry(format!("PillarConfig.Pillars[{i}]")));
         };
-        if pillar.amount.as_ref() != Some(&*PILLAR_STAKE_AMOUNT) {
+        if pillar.amount.as_ref() != Some(&expected) {
+            let amount_str = pillar
+                .amount
+                .as_ref()
+                .map_or_else(|| "<nil>".to_owned(), ToString::to_string);
             return Err(GenesisError::PillarStakeAmount(format!(
-                "pillar {:?} stakes {:?}, expected {}",
-                pillar.name, pillar.amount, *PILLAR_STAKE_AMOUNT
+                "pillar {:?} stakes {amount_str}, expected {PILLAR_STAKE_AMOUNT}",
+                pillar.name.as_str()
             )));
         }
     }
@@ -334,7 +363,7 @@ pub fn check_plasma_info(g: &GenesisConfig) -> Result<(), GenesisError> {
         .plasma_config
         .as_ref()
         .ok_or_else(|| GenesisError::CheckFailed("PlasmaConfig is nil".to_owned()))?;
-    let mut total_amount = BigInt::ZERO;
+    let mut total_amount = I512::ZERO;
 
     for (idx, fusion_opt) in plasma_config.fusions.iter().enumerate() {
         let Some(fusion) = fusion_opt else {
@@ -346,7 +375,7 @@ pub fn check_plasma_info(g: &GenesisConfig) -> Result<(), GenesisError> {
             .amount
             .as_ref()
             .ok_or_else(|| GenesisError::NilAmount(format!("fusion {}", fusion.id)))?;
-        total_amount += amount;
+        add_wire_to_i512(&mut total_amount, amount, &format!("fusion {}", fusion.id))?;
     }
 
     let mut required = BTreeMap::new();
@@ -375,8 +404,8 @@ pub fn check_swap_account(g: &GenesisConfig) -> Result<(), GenesisError> {
     }
 
     let mut given = BTreeMap::new();
-    given.insert(ZNN_TOKEN_STANDARD, BigInt::ZERO);
-    given.insert(QSR_TOKEN_STANDARD, BigInt::ZERO);
+    given.insert(ZNN_TOKEN_STANDARD, I512::ZERO);
+    given.insert(QSR_TOKEN_STANDARD, I512::ZERO);
     check_account_balance(g, SWAP_CONTRACT, &given)
 }
 
@@ -387,7 +416,7 @@ pub fn check_pillar_balance(g: &GenesisConfig) -> Result<(), GenesisError> {
         .pillar_config
         .as_ref()
         .ok_or_else(|| GenesisError::CheckFailed("PillarConfig is nil".to_owned()))?;
-    let mut total_amount = BigInt::ZERO;
+    let mut total_amount = I512::ZERO;
 
     for (i, pillar_opt) in pillar_config.pillars.iter().enumerate() {
         let Some(pillar) = pillar_opt else {
@@ -397,7 +426,11 @@ pub fn check_pillar_balance(g: &GenesisConfig) -> Result<(), GenesisError> {
             .amount
             .as_ref()
             .ok_or_else(|| GenesisError::NilAmount(format!("pillar {:?}", pillar.name)))?;
-        total_amount += amount;
+        add_wire_to_i512(
+            &mut total_amount,
+            amount,
+            &format!("pillar {:?}", pillar.name),
+        )?;
     }
 
     let mut required = BTreeMap::new();
@@ -417,7 +450,7 @@ pub fn check_token_total_supply(g: &GenesisConfig) -> Result<(), GenesisError> {
         .as_ref()
         .ok_or_else(|| GenesisError::CheckFailed("TokenConfig is nil".to_owned()))?;
 
-    let mut given: BTreeMap<ZenonTokenStandard, BigInt> = BTreeMap::new();
+    let mut given: BTreeMap<ZenonTokenStandard, I512> = BTreeMap::new();
     for (i, block_opt) in genesis_blocks.blocks.iter().enumerate() {
         let Some(block) = block_opt else {
             return Err(GenesisError::NilEntry(format!("GenesisBlocks.Blocks[{i}]")));
@@ -426,10 +459,12 @@ pub fn check_token_total_supply(g: &GenesisConfig) -> Result<(), GenesisError> {
             let amount = amount_opt.as_ref().ok_or_else(|| {
                 GenesisError::NilAmount(format!("balance of {zts} for {}", block.address))
             })?;
-            given
-                .entry(zts)
-                .and_modify(|total| *total += amount)
-                .or_insert_with(|| amount.clone());
+            let entry = given.entry(zts).or_insert(I512::ZERO);
+            add_wire_to_i512(
+                entry,
+                amount,
+                &format!("balance of {zts} for {}", block.address),
+            )?;
         }
     }
 
@@ -437,13 +472,17 @@ pub fn check_token_total_supply(g: &GenesisConfig) -> Result<(), GenesisError> {
         let Some(token) = token_opt else {
             return Err(GenesisError::NilEntry(format!("TokenConfig.Tokens[{i}]")));
         };
-        let Some(total) = given.get(&token.token_standard) else {
+        let Some(&total) = given.get(&token.token_standard) else {
             return Err(GenesisError::CheckFailed(format!(
                 "token {:?} declared but not given at all",
                 token
             )));
         };
-        if token.total_supply.as_ref() != Some(total) {
+        let matches = token
+            .total_supply
+            .as_ref()
+            .is_some_and(|ts| wire_eq_i512(ts, total));
+        if !matches {
             return Err(GenesisError::CheckFailed(format!(
                 "invalid token total balance for {:?} Expected {total} but got {:?}",
                 token, token.total_supply

@@ -1,23 +1,37 @@
 //! Momentum-acknowledged spork recency rule (issue #227; `chain/acknowledgement_recency.go`).
+//!
+//! Enforces Bend `pool_recency` Laws 13–17:
+//! - Height `<= 1` or pre-`DynamicPlasmaSpork` -> rule inactive (`Ok(None)`).
+//! - Embedded account blocks -> unconditionally exempt.
+//! - `acknowledged == parent` -> fast-path accept.
+//! - `acknowledged.height > parent.height` or canonical hash mismatch ->
+//!   [`ChainError::MomentumAcknowledgedNotCanonical`].
+//! - Every spork enforced at `parent` MUST be cache-active at `acknowledged`
+//!   (including height-1 cache rule `acknowledged.height == 1 => inactive` and delayed
+//!   activation `cache_active_height <= acknowledged.height`) -> otherwise
+//!   [`ChainError::StaleMomentumAcknowledged`].
+//! - [`AcknowledgementRequirement::filter`] drops each account's lowest failing user block
+//!   and every block of that account above it while preserving relative order.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use zenon_abi::definition::{read_all_sporks, Spork};
+use zenon_common::hash::PeerHashMap;
 use zenon_common::params::ProtocolParams;
+use zenon_common::storage::KvRead;
 use zenon_common::types::{
     is_embedded_address, Address, Hash, HashHeight, ImplementedSpork, SPORK_CONTRACT,
 };
 use zenon_nom::{AccountBlock, Momentum};
 
 use crate::error::ChainError;
-use crate::store::{Cache, Momentum as MomentumStoreTrait};
+use crate::indexes::SporkIndex;
+use crate::momentum::MomentumStore;
+pub use crate::store::{CacheReader, CacheStoreAt};
 
-/// Function returning the chain cache view at a committed momentum, or `None` if unavailable
-/// (`chain.CacheStoreAt`).
-pub type CacheStoreAt = Arc<dyn Fn(HashHeight) -> Option<Arc<dyn Cache>> + Send + Sync>;
-
-type MomentumByHeightFn = Box<dyn Fn(u64) -> Result<Option<Momentum>, ChainError> + Send + Sync>;
+/// Lookup function returning the canonical momentum at `height`, or `Ok(None)` if absent.
+pub type MomentumByHeightFn =
+    Box<dyn Fn(u64) -> Result<Option<Momentum>, ChainError> + Send + Sync>;
 
 /// Momentum-acknowledged spork recency rule bound to one parent momentum `P`
 /// (`chain.AcknowledgementRequirement`).
@@ -32,7 +46,7 @@ pub struct AcknowledgementRequirement {
     enforced: Vec<Hash>,
     momentum_by_height: MomentumByHeightFn,
     cache_at: Option<CacheStoreAt>,
-    results: HashMap<HashHeight, Result<(), Arc<ChainError>>>,
+    results: PeerHashMap<HashHeight, Result<(), Arc<ChainError>>>,
 }
 
 impl AcknowledgementRequirement {
@@ -40,8 +54,8 @@ impl AcknowledgementRequirement {
     /// `DynamicPlasmaSpork` ID from `params` (`chain.NewAcknowledgementRequirement`).
     ///
     /// Returns `Ok(None)` when `DynamicPlasmaSpork` is not yet enforced at `parent`.
-    pub fn new(
-        parent: Option<Arc<dyn MomentumStoreTrait>>,
+    pub fn new<S: KvRead + Send + Sync + 'static>(
+        parent: Option<MomentumStore<S>>,
         cache_at: Option<CacheStoreAt>,
         params: &ProtocolParams,
     ) -> Result<Option<Self>, ChainError> {
@@ -50,11 +64,12 @@ impl AcknowledgementRequirement {
                 "acknowledgement requirement: no parent momentum store".into(),
             ));
         };
-        let parent_id = parent.identifier();
+        let parent_id = parent.identifier()?;
+        let parent = Arc::new(parent);
         let parent_for_sporks = Arc::clone(&parent);
         let sporks_fn = move || -> Result<Vec<Spork>, ChainError> {
-            let account = parent_for_sporks.get_account_store(SPORK_CONTRACT);
-            Ok(read_all_sporks(&*account.storage())?)
+            let storage = parent_for_sporks.account_storage(SPORK_CONTRACT);
+            Ok(read_all_sporks(&storage)?)
         };
         let momentum_by_height: MomentumByHeightFn =
             Box::new(move |h| parent.get_momentum_by_height(h));
@@ -68,7 +83,27 @@ impl AcknowledgementRequirement {
         )
     }
 
-    pub(crate) fn build<F>(
+    /// Builds the acknowledgement recency rule directly from an in-RAM [`SporkIndex`] without
+    /// scanning `SPORK_CONTRACT` storage.
+    pub fn from_spork_index(
+        parent: HashHeight,
+        spork_index: &SporkIndex,
+        momentum_by_height: MomentumByHeightFn,
+        cache_at: Option<CacheStoreAt>,
+        params: &ProtocolParams,
+    ) -> Result<Option<Self>, ChainError> {
+        Self::build(
+            parent,
+            || Ok(spork_index.all_sporks()),
+            momentum_by_height,
+            cache_at,
+            params.spork_ids.dynamic_plasma.spork_id,
+        )
+    }
+
+    /// Low-level constructor accepting explicit spork/momentum/cache providers (also used by
+    /// unit tests and Bend `pool_recency` trace parity tests).
+    pub fn build<F>(
         parent: HashHeight,
         sporks: F,
         momentum_by_height: MomentumByHeightFn,
@@ -112,8 +147,20 @@ impl AcknowledgementRequirement {
             enforced,
             momentum_by_height,
             cache_at,
-            results: HashMap::new(),
+            results: PeerHashMap::default(),
         }))
+    }
+
+    /// Returns the parent momentum identifier this rule is bound to.
+    #[inline]
+    pub fn parent(&self) -> HashHeight {
+        self.parent
+    }
+
+    /// Returns the deterministically sorted list of spork IDs enforced at `parent`.
+    #[inline]
+    pub fn enforced_sporks(&self) -> &[Hash] {
+        &self.enforced
     }
 
     /// Checks whether `block` satisfies the acknowledgement recency rule
@@ -187,7 +234,8 @@ impl AcknowledgementRequirement {
                         "acknowledgement requirement: reading spork {id} at {acknowledged:?}: {err}"
                     ))
                 })?;
-            if !active {
+            // B5 height-1 cache rule: no spork is ever cache-active at genesis height <= 1.
+            if acknowledged.height <= 1 || !active {
                 return Err(ChainError::StaleMomentumAcknowledged(format!(
                     "spork {id} is enforced at parent height {} but not at acknowledged height {}",
                     self.parent.height, acknowledged.height
@@ -214,7 +262,7 @@ impl AcknowledgementRequirement {
             err: ChainError,
         }
 
-        let mut cuts: HashMap<Address, Cut> = HashMap::new();
+        let mut cuts: PeerHashMap<Address, Cut> = PeerHashMap::default();
         for (idx, block) in blocks.iter().enumerate() {
             if let Err(err) = self.check(block) {
                 let replace = match cuts.get(&block.address) {
@@ -286,23 +334,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::collections::HashMap;
 
-    use num_bigint::BigInt;
-    use zenon_abi::definition::{PillarInfo, PlasmaVariables, TokenInfo};
-    use zenon_common::db::{new_mem_db, Db, Patch};
+    use zenon_common::math::U256;
     use zenon_common::params::SporkKind;
-    use zenon_common::types::{
-        AccountHeader, PillarDelegationDetail, ZenonTokenStandard, PLASMA_CONTRACT,
-    };
-    use zenon_nom::{
-        DetailedMomentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE,
-        BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
-    };
+    use zenon_common::storage::MemKv;
+    use zenon_common::types::PLASMA_CONTRACT;
+    use zenon_nom::{BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND};
 
-    use crate::account::new_account_store;
     use crate::error::is_acknowledgement_rejection;
-    use crate::store::{Account, AccountMailbox, Genesis};
 
     use super::*;
 
@@ -334,30 +374,27 @@ mod tests {
         err: Option<String>,
     }
 
-    impl Cache for ScriptedCache {
+    impl CacheReader for ScriptedCache {
         fn identifier(&self) -> HashHeight {
             self.identifier
         }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+        fn get_stake_beneficial_amount(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
-        fn get_chain_plasma(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
+        fn get_chain_plasma(&self, _: Address) -> Result<U256, ChainError> {
+            Ok(U256::ZERO)
         }
         fn is_spork_active(&self, spork: &ImplementedSpork) -> Result<bool, ChainError> {
             if let Some(ref e) = self.err {
                 return Err(ChainError::Other(e.clone()));
             }
+            if self.identifier.height <= 1 {
+                return Ok(false);
+            }
             Ok(self
                 .active_from
                 .get(&spork.spork_id)
                 .is_some_and(|&from| from <= self.identifier.height))
-        }
-        fn apply_momentum(&self, _: &DetailedMomentum, _: &Patch) -> Result<(), ChainError> {
-            Ok(())
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
         }
     }
 
@@ -367,7 +404,7 @@ mod tests {
                 identifier,
                 active_from: active_from.clone(),
                 err: None,
-            }) as Arc<dyn Cache>)
+            }) as Arc<dyn CacheReader>)
         })
     }
 
@@ -658,7 +695,7 @@ mod tests {
                             identifier,
                             active_from: HashMap::new(),
                             err: Some("injected read failure".into()),
-                        }) as Arc<dyn Cache>)
+                        }) as Arc<dyn CacheReader>)
                     })),
                 ),
             ),
@@ -697,161 +734,26 @@ mod tests {
         }
     }
 
-    struct RecencyParentStore {
-        identifier: HashHeight,
-        account_db: Arc<dyn Db>,
-    }
-
-    impl Genesis for RecencyParentStore {
-        fn chain_identifier(&self) -> u64 {
-            1
-        }
-        fn is_genesis_momentum(&self, _: Hash) -> bool {
-            false
-        }
-        fn get_genesis_momentum(&self) -> Momentum {
-            Momentum::default()
-        }
-        fn get_genesis_transaction(&self) -> MomentumTransaction {
-            MomentumTransaction::new(Momentum::default(), Patch::new())
-        }
-        fn get_spork_address(&self) -> Option<Address> {
-            None
-        }
-    }
-
-    impl MomentumStoreTrait for RecencyParentStore {
-        fn identifier(&self) -> HashHeight {
-            self.identifier
-        }
-        fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_momentum_by_hash(&self, _: Hash) -> Result<Option<Momentum>, ChainError> {
-            Ok(None)
-        }
-        fn get_momentum_by_height(&self, height: u64) -> Result<Option<Momentum>, ChainError> {
-            Ok(Some(Momentum {
-                hash: ack_hash(height),
-                height,
-                ..Default::default()
-            }))
-        }
-        fn get_account_block(&self, _: AccountHeader) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_frontier_account_block(
-            &self,
-            _: Address,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_block_by_height(
-            &self,
-            _: Address,
-            _: u64,
-        ) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_account_blocks_by_height(
-            &self,
-            _: Address,
-            _: u64,
-            _: u64,
-        ) -> Result<Vec<AccountBlock>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_hash(
-            &self,
-            _: Hash,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<Momentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentums_by_height(
-            &self,
-            _: u64,
-            _: bool,
-            _: u64,
-        ) -> Result<Vec<Momentum>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_momentum_before_time(&self, _: SystemTime) -> Result<Option<Momentum>, ChainError> {
-            Ok(None)
-        }
-        fn prefetch_momentum(&self, m: &Momentum) -> Result<DetailedMomentum, ChainError> {
-            Ok(DetailedMomentum::new(m.clone(), Vec::new()))
-        }
-        fn get_block_which_receives(&self, _: Hash) -> Result<Option<AccountBlock>, ChainError> {
-            Ok(None)
-        }
-        fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {
-            Ok(0)
-        }
-        fn get_all_defined_sporks(&self) -> Result<Vec<Spork>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_active_pillars(&self) -> Result<Vec<PillarInfo>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn is_spork_active(&self, _: &ImplementedSpork) -> Result<bool, ChainError> {
-            Ok(false)
-        }
-        fn get_stake_beneficial_amount(&self, _: Address) -> Result<BigInt, ChainError> {
-            Ok(BigInt::ZERO)
-        }
-        fn get_plasma_variables(&self) -> Result<PlasmaVariables, ChainError> {
-            Ok(PlasmaVariables::default())
-        }
-        fn get_token_info_by_ts(&self, _: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
-            Err(ChainError::Other("not implemented".into()))
-        }
-        fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
-            Ok(Vec::new())
-        }
-        fn get_account_store(&self, addr: Address) -> Arc<dyn Account> {
-            new_account_store(addr, Arc::clone(&self.account_db))
-        }
-        fn get_account_db(&self, _: Address) -> Arc<dyn Db> {
-            Arc::clone(&self.account_db)
-        }
-        fn get_account_mailbox(&self, addr: Address) -> Arc<dyn AccountMailbox> {
-            crate::account::mailbox::new_account_mailbox(addr, new_mem_db())
-        }
-        fn snapshot(&self) -> Arc<dyn MomentumStoreTrait> {
-            Arc::new(RecencyParentStore {
-                identifier: self.identifier,
-                account_db: self.account_db.snapshot(),
-            })
-        }
-        fn changes(&self) -> Result<Patch, ChainError> {
-            Ok(Patch::new())
-        }
-        fn add_account_block_transaction(
-            &self,
-            _: AccountHeader,
-            _: Option<&Patch>,
-        ) -> Result<(), ChainError> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn new_reads_spork_contract_storage_and_rejects_none_parent() {
         let gate = gate_id();
         let params = ProtocolParams::alphanet().with_spork_override(SporkKind::DynamicPlasma, gate);
-        let account_db = new_mem_db();
-        let storage_sub = account_db.subset(crate::account::STORAGE_KEY_PREFIX);
-        enforced_spork(gate, 100).save(&*storage_sub);
+        let mut parent = MomentumStore::new(None, MemKv::new());
+        for h in [99u64, 150] {
+            let m = Momentum {
+                hash: ack_hash(h),
+                height: h,
+                ..Default::default()
+            };
+            parent
+                .set_frontier(m.identifier(), &m.serialize().unwrap())
+                .unwrap();
+        }
+        {
+            let mut spork_storage = parent.account_storage_mut(SPORK_CONTRACT);
+            enforced_spork(gate, 100).save(&mut spork_storage).unwrap();
+        }
 
-        let parent: Arc<dyn MomentumStoreTrait> = Arc::new(RecencyParentStore {
-            identifier: ack_at(150),
-            account_db,
-        });
         let mut req = AcknowledgementRequirement::new(
             Some(parent),
             Some(scripted_cache_at(HashMap::from([(gate, 100)]))),
@@ -865,7 +767,7 @@ mod tests {
             .unwrap_err()
             .is_stale_momentum_acknowledged());
 
-        assert!(AcknowledgementRequirement::new(None, None, &params).is_err());
+        assert!(AcknowledgementRequirement::new::<MemKv>(None, None, &params).is_err());
     }
 
     #[test]
@@ -911,5 +813,21 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(reported, vec![stale]);
         assert_eq!(blocks.len(), 6);
+    }
+
+    #[test]
+    fn height_one_cache_rule_rejects_ack_at_genesis_even_for_zero_enforcement() {
+        // B5: even when a spork has enforcement_height == 0 (or 1), ack at height 1 MUST be
+        // rejected as stale because ChainCache::is_spork_active returns false at height 1,
+        // while ack at height 2 passes.
+        let gate = gate_id();
+        let cache = Some(scripted_cache_at(HashMap::from([(gate, 0)])));
+        let mut req = must_requirement(10, vec![enforced_spork(gate, 0)], cache);
+
+        assert!(req
+            .check(&user_block(ack_user(), 1, ack_at(1)))
+            .unwrap_err()
+            .is_stale_momentum_acknowledged());
+        req.check(&user_block(ack_user(), 1, ack_at(2))).unwrap();
     }
 }

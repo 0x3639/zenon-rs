@@ -114,7 +114,7 @@ const config: Config = {
         {
           title: 'Architecture & Reference',
           items: [
-            {label: '14-Crate Workspace DAG', to: '/docs/architecture/workspace-dag'},
+            {label: '16-Crate Workspace DAG', to: '/docs/architecture/workspace-dag'},
             {label: 'Storage & Wire Parity', to: '/docs/architecture/storage-and-wire'},
             {label: 'JSON-RPC & WebSocket API', to: '/docs/reference/json-rpc-api'},
             {label: 'Embedded Contracts', to: '/docs/reference/embedded-contracts'},

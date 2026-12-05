@@ -9,6 +9,7 @@ pub mod action_license;
 pub mod action_version;
 pub mod cli;
 pub mod config;
+pub mod error;
 pub mod flags;
 pub mod goflag;
 #[allow(unsafe_code)]
@@ -19,5 +20,6 @@ pub mod templates;
 
 pub use cli::{run, run_async, AppController};
 pub use config::{apply_flags_to_config, make_config, read_config_from_file};
-pub use manager::Manager;
+pub use error::{AppError, Result};
+pub use manager::{Manager, ZNND_FATAL_EXIT_CODE, ZNND_FATAL_POLICY};
 pub use manager_libznn::LibznnManager;

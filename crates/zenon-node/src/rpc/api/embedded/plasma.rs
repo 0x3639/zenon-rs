@@ -3,30 +3,26 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_integer::Integer;
-use num_traits::ToPrimitive;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_FORBIDDEN_PARAM;
 use zenon_abi::definition::{
     get_fusion_info_list_by_owner, get_plasma_variables_with_params, PlasmaVariables,
 };
-use zenon_chain::store::Account;
-use zenon_chain::Chain;
-use zenon_common::bytes::string_to_big_int;
+
+use zenon_common::bytes::string_to_wire_int;
 use zenon_common::crypto::{decode_base64_go_std, encode_base64_std};
+use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, PLASMA_CONTRACT};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION};
 use zenon_pow::dp::{self, PRICE_SCALE_FACTOR};
-use zenon_vm::vm_context::{new_account_context_with_params, AccountVmContext};
 use zenon_vm::{
     available_plasma, available_plasma_v2, fussed_amount_to_plasma,
-    get_base_plasma_for_account_block, get_difficulty_for_plasma,
+    get_base_plasma_for_account_block, get_difficulty_for_plasma, PlasmaVmCtx,
 };
 
 use crate::rpc::api::errors::err_page_size_param_too_big;
-use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
+use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
@@ -34,7 +30,7 @@ use crate::zenon::Zenon;
 pub struct PlasmaInfo {
     pub current_plasma: u64,
     pub max_plasma: u64,
-    pub qsr_amount: BigInt,
+    pub qsr_amount: WireInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -64,14 +60,14 @@ impl<'de> Deserialize<'de> for PlasmaInfo {
         Ok(Self {
             current_plasma: aux.current_plasma,
             max_plasma: aux.max_plasma,
-            qsr_amount: string_to_big_int(&aux.qsr_amount),
+            qsr_amount: string_to_wire_int(&aux.qsr_amount),
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusionEntry {
-    pub qsr_amount: BigInt,
+    pub qsr_amount: WireInt,
     pub beneficiary: Address,
     pub expiration_height: u64,
     pub id: Hash,
@@ -109,7 +105,7 @@ impl<'de> Deserialize<'de> for FusionEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let aux = FusionEntryMarshal::deserialize(deserializer)?;
         Ok(Self {
-            qsr_amount: string_to_big_int(&aux.qsr_amount),
+            qsr_amount: string_to_wire_int(&aux.qsr_amount),
             beneficiary: aux.beneficiary,
             expiration_height: aux.expiration_height,
             id: aux.id,
@@ -120,7 +116,7 @@ impl<'de> Deserialize<'de> for FusionEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusionEntryList {
-    pub qsr_amount: BigInt,
+    pub qsr_amount: WireInt,
     pub count: usize,
     pub fusions: Vec<FusionEntry>,
 }
@@ -150,7 +146,7 @@ impl<'de> Deserialize<'de> for FusionEntryList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let aux = FusionEntryListMarshal::deserialize(deserializer)?;
         Ok(Self {
-            qsr_amount: string_to_big_int(&aux.qsr_amount),
+            qsr_amount: string_to_wire_int(&aux.qsr_amount),
             count: aux.count,
             fusions: aux.fusions,
         })
@@ -218,48 +214,48 @@ pub struct GetRequiredResult {
 /// Implements the `"embedded.plasma"` JSON-RPC namespace.
 #[derive(Clone)]
 pub struct PlasmaApi {
-    chain: Arc<dyn Chain>,
     params: Arc<ProtocolParams>,
+    source: Arc<dyn FrontierSource>,
 }
 
 impl PlasmaApi {
     pub fn new(z: &Arc<dyn Zenon>) -> Self {
         Self {
-            chain: z.chain(),
             params: z.params(),
+            source: ChainFrontier::new(z.chain(), z.params()),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn from_chain(chain: Arc<dyn Chain>, params: Arc<ProtocolParams>) -> Self {
-        Self { chain, params }
+    pub(super) fn from_source(
+        params: Arc<ProtocolParams>,
+        source: Arc<dyn FrontierSource>,
+    ) -> Self {
+        Self { params, source }
     }
 
     pub fn get(&self, address: Address) -> Result<PlasmaInfo, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, address)?;
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-        let amount = store
-            .get_stake_beneficial_amount(address)
-            .map_err(RpcCallError::from_display)?;
+        let (_, ctx) = self.source.frontier_context(address)?;
+        let amount = self.source.stake_beneficial_amount(address)?;
+        let amount = I512::from_uint(amount.widen());
 
         let cache = ctx
             .cache_store()
             .ok_or_else(|| RpcCallError::default_code("frontier cache store is unavailable"))?;
-        let (available_p, max_p) = if ctx.is_dynamic_plasma_spork_enforced() {
-            let avail = available_plasma_v2(&*cache, &ctx).map_err(RpcCallError::from_display)?;
+        let (available_p, max_p) = if ctx.is_dynamic_plasma_spork_enforced()? {
+            let avail = available_plasma_v2(&*cache, ctx.account_store())
+                .map_err(RpcCallError::from_display)?;
             (avail, dp::fused_amount_to_plasma(&amount))
         } else {
-            let avail = available_plasma(&*cache, &ctx).map_err(RpcCallError::from_display)?;
+            let avail = available_plasma(&*cache, ctx.account_store())
+                .map_err(RpcCallError::from_display)?;
             (avail, fussed_amount_to_plasma(&amount))
         };
 
         Ok(PlasmaInfo {
             current_plasma: available_p,
             max_plasma: max_p,
-            qsr_amount: amount,
+            qsr_amount: amount.to_wire(),
         })
     }
 
@@ -273,7 +269,7 @@ impl PlasmaApi {
             return Err(err_page_size_param_too_big().into());
         }
 
-        let (momentum, ctx) = get_frontier_context(&self.chain, &self.params, PLASMA_CONTRACT)?;
+        let (momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
         let (mut list, amount) = get_fusion_info_list_by_owner(&*ctx.storage(), address)
             .map_err(RpcCallError::from_display)?;
 
@@ -287,7 +283,7 @@ impl PlasmaApi {
         let fusions = list[start..end]
             .iter()
             .map(|info| FusionEntry {
-                qsr_amount: info.amount.clone(),
+                qsr_amount: info.amount.to_wire(),
                 beneficiary: info.beneficiary,
                 expiration_height: info.expiration_height,
                 id: info.id,
@@ -296,7 +292,7 @@ impl PlasmaApi {
             .collect();
 
         Ok(FusionEntryList {
-            qsr_amount: amount,
+            qsr_amount: amount.to_wire(),
             count: list_len,
             fusions,
         })
@@ -306,18 +302,14 @@ impl PlasmaApi {
         &self,
         param: GetRequiredParam,
     ) -> Result<GetRequiredResult, RpcCallError> {
-        let momentum_store = self
-            .chain
-            .get_frontier_momentum_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum store is unavailable"))?;
-        let frontier_momentum = momentum_store
-            .get_frontier_momentum()
-            .map_err(RpcCallError::from_display)?
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
+        let (frontier_momentum, ctx) = self.source.frontier_context(param.self_addr)?;
 
+        // The cache is read at the captured frontier, not at the cache frontier: an insert in
+        // flight commits the cache before the momentum, and the price depends on the spork state
+        // of the momentum the quoted block will acknowledge.
         let cache_store = self
-            .chain
-            .get_cache_store(frontier_momentum.identifier())
+            .source
+            .cache_store(frontier_momentum.identifier())
             .ok_or_else(|| {
                 RpcCallError::default_code(format!(
                     "can't find cache store for frontier {:?}",
@@ -325,13 +317,8 @@ impl PlasmaApi {
                 ))
             })?;
 
-        let ctx = new_account_context_with_params(
-            Some(momentum_store),
-            Some(self.chain.get_frontier_account_store(param.self_addr)),
-            Some(cache_store),
-            None,
-            Arc::clone(&self.params),
-        );
+        let plasma_ctx = PlasmaVmCtx::new(Arc::clone(&cache_store), Arc::clone(&self.params));
+        let account_store = ctx.account_store();
 
         let mut block = AccountBlock {
             block_type: param.block_type,
@@ -347,29 +334,23 @@ impl PlasmaApi {
             return Err(RpcCallError::default_code("toAddress is nil"));
         }
 
-        let base_plasma =
-            get_base_plasma_for_account_block(&ctx, &block).map_err(RpcCallError::from_display)?;
+        let base_plasma = get_base_plasma_for_account_block(&plasma_ctx, &block)
+            .map_err(RpcCallError::from_display)?;
 
-        let spork_enforced = ctx.is_dynamic_plasma_spork_enforced();
+        let spork_enforced = plasma_ctx
+            .is_dynamic_plasma_spork_enforced()
+            .map_err(RpcCallError::from_display)?;
         let dynamic_plasma_active =
             spork_enforced && frontier_momentum.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION;
 
-        let cache = ctx
-            .cache_store()
-            .ok_or_else(|| RpcCallError::default_code("frontier cache store is unavailable"))?;
         let avail_plasma = if spork_enforced {
-            available_plasma_v2(&*cache, &ctx).map_err(RpcCallError::from_display)?
+            available_plasma_v2(&*cache_store, account_store).map_err(RpcCallError::from_display)?
         } else {
-            available_plasma(&*cache, &ctx).map_err(RpcCallError::from_display)?
+            available_plasma(&*cache_store, account_store).map_err(RpcCallError::from_display)?
         };
 
         let required_fused_plasma = if dynamic_plasma_active {
-            let num = BigInt::from(base_plasma) * BigInt::from(frontier_momentum.next_fusion_price)
-                + BigInt::from(PRICE_SCALE_FACTOR - 1);
-            let scaled = num.div_floor(&BigInt::from(PRICE_SCALE_FACTOR));
-            scaled
-                .to_u64()
-                .ok_or_else(|| RpcCallError::from_display(ERR_FORBIDDEN_PARAM))?
+            scale_by_price(base_plasma, frontier_momentum.next_fusion_price)?
         } else {
             base_plasma
         };
@@ -384,18 +365,12 @@ impl PlasmaApi {
         }
 
         let required_difficulty = if dynamic_plasma_active {
+            // Go: `availablePlasma * dp.PriceScaleFactor / NextFusionPrice` in uint64.
             let effective_plasma =
-                avail_plasma * PRICE_SCALE_FACTOR / frontier_momentum.next_fusion_price;
+                avail_plasma.wrapping_mul(PRICE_SCALE_FACTOR) / frontier_momentum.next_fusion_price;
             let required_work_plasma = base_plasma.saturating_sub(effective_plasma);
-
-            let num = BigInt::from(required_work_plasma)
-                * BigInt::from(frontier_momentum.next_work_price)
-                + BigInt::from(PRICE_SCALE_FACTOR - 1);
-            let price_scaled = num.div_floor(&BigInt::from(PRICE_SCALE_FACTOR));
-            let scaled_u64 = price_scaled
-                .to_u64()
-                .ok_or_else(|| RpcCallError::from_display(ERR_FORBIDDEN_PARAM))?;
-            dp::get_difficulty_for_plasma(scaled_u64).map_err(RpcCallError::from_display)?
+            let scaled = scale_by_price(required_work_plasma, frontier_momentum.next_work_price)?;
+            dp::get_difficulty_for_plasma(scaled).map_err(RpcCallError::from_display)?
         } else if spork_enforced {
             dp::get_difficulty_for_plasma(base_plasma - avail_plasma)
                 .map_err(RpcCallError::from_display)?
@@ -413,23 +388,31 @@ impl PlasmaApi {
     }
 
     pub fn get_variables(&self) -> Result<PlasmaVariables, RpcCallError> {
-        let (_, ctx) = get_frontier_context(&self.chain, &self.params, PLASMA_CONTRACT)?;
+        let (_, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
         get_plasma_variables_with_params(&*ctx.storage(), &self.params)
             .map_err(RpcCallError::from_display)
     }
 }
 
+/// `ceil(plasma * price / PRICE_SCALE_FACTOR)` over exact (non-negative) integers, rejecting a
+/// result that does not fit `uint64` with `ErrForbiddenParam` (Go big-int `Div` + `IsUint64`).
+fn scale_by_price(plasma: u64, price: u64) -> Result<u64, RpcCallError> {
+    let num = u128::from(plasma) * u128::from(price) + u128::from(PRICE_SCALE_FACTOR - 1);
+    u64::try_from(num / u128::from(PRICE_SCALE_FACTOR))
+        .map_err(|_| RpcCallError::from_display(ERR_FORBIDDEN_PARAM))
+}
+
 impl RpcService for PlasmaApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method("get", move |_ctx, args| {
+        builder.method_inline("get", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(api.get(addr)?)?)
         });
 
         let api = self.clone();
-        builder.method("getEntriesByAddress", move |_ctx, args| {
+        builder.method_inline("getEntriesByAddress", move |_ctx, args| {
             check_max_args(&args, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -440,7 +423,7 @@ impl RpcService for PlasmaApi {
         });
 
         let api = self.clone();
-        builder.method("getRequiredPoWForAccountBlock", move |_ctx, args| {
+        builder.method_inline("getRequiredPoWForAccountBlock", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let param: GetRequiredParam = decode_arg(&args, 0)?;
             Ok(serde_json::to_value(
@@ -449,7 +432,7 @@ impl RpcService for PlasmaApi {
         });
 
         let api = self.clone();
-        builder.method("getVariables", move |_ctx, args| {
+        builder.method_inline("getVariables", move |_ctx, args| {
             check_max_args(&args, 0)?;
             Ok(serde_json::to_value(api.get_variables()?)?)
         });

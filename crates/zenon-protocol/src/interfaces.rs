@@ -90,6 +90,22 @@ pub trait ChainManager: Send + Sync {
     /// was rejected and restored, true when new momentums stayed on the chain,
     /// with or without a later error.
     fn insert_chain_moved(&self, chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>);
+    /// Stage-2 pre-verified batch insertion preserving exact Go sentinel precedence while
+    /// avoiding redundant hash/Ed25519/PoW recomputation on the Stage-4 writer thread.
+    fn insert_preverified_chain(
+        &self,
+        items: &[zenon_vm::verifier::PreverifiedMomentum],
+    ) -> (usize, bool, Option<Error>) {
+        let wrapped: Vec<Arc<DetailedMomentum>> =
+            items.iter().map(|p| Arc::new(p.detailed.clone())).collect();
+        self.insert_chain_moved(&wrapped)
+    }
+    /// Non-blocking Stage-3 MVCC snapshot prefetch hint warming `HotStateCache` before Stage 4.
+    fn prefetch_hint(&self, _detailed: &DetailedMomentum) {}
+    /// Stage-5 idle flush barrier: drains staged momentums durably to disk when sync is idle.
+    fn drain_storage(&self) -> Result<(), Error> {
+        Ok(())
+    }
     fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), Error>;
 }
 

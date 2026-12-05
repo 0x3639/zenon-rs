@@ -1,42 +1,40 @@
 //! HTTP and WebSocket JSON-RPC server stack, outermost admission control, gzip compression,
-//! CORS/VHost middleware, TCP connection caps, and per-IP WebSocket limiting (`node/rpcstack.go`).
+//! CORS/VHost policies, TCP connection caps, and per-IP WebSocket limiting (`node/rpcstack.go`).
+//!
+//! Runs on the crate's pure-`tokio` HTTP/1.1 + RFC 6455 transport (`crate::rpc::transport`).
 
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::future::Future;
-use std::io::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, FromRequestParts};
-use axum::http::{header, HeaderValue, Method, Request, Response, StatusCode};
-use axum::Router;
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use futures::Stream;
-use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
+use zenon_common::sync::{Mutex, RwLock};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 
 use crate::node::config::join_host_port;
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
 use crate::node::errors::NodeError;
 use crate::node::rpc_exposure::ListenerExposure;
 use crate::rpc::server::{
-    is_websocket_request, overloaded_http_response, serve_admitted_http, AdmissionPermit, Api,
-    AxumWebsocketCodec, CodecOption, HttpAdmittedMarker, HttpTimeouts, Server, WsOriginValidator,
-    DEFAULT_HTTP_TIMEOUTS, METADATA_API, WS_MESSAGE_SIZE_LIMIT,
+    is_websocket_request, overloaded_http_response, serve_admitted_http, Api, CodecOption,
+    HttpAdmittedMarker, HttpTimeouts, Server, WebsocketCodec, WsOriginValidator,
+    DEFAULT_HTTP_TIMEOUTS, MAX_REQUEST_CONTENT_LENGTH, METADATA_API, WS_MESSAGE_SIZE_LIMIT,
 };
+use crate::rpc::transport::conn::{
+    serve_connection, ConnConfig, ConnInfo, ConnTracker, Handler, RequestHead,
+    DEFAULT_MAX_HEADER_BYTES,
+};
+use crate::rpc::transport::gzip::gzip;
+use crate::rpc::transport::http::{
+    body_allowed_for_status, header, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response,
+    ResponseGuard, StatusCode, Uri, Version,
+};
+use crate::rpc::transport::ws::WebSocketUpgrade;
 
 /// How long an HTTP server waits on `stop()` for in-flight requests to finish before
 /// closing open connections (`node.defaultShutdownTimeout`).
@@ -162,68 +160,58 @@ impl CorsPolicy {
 
     /// Handles a CORS preflight request (`OPTIONS` with `Access-Control-Request-Method`)
     /// when CORS is enabled, returning `Some(Response)` if handled.
-    pub fn handle_preflight(&self, req: &Request<Body>) -> Option<Response<Body>> {
+    pub fn handle_preflight(&self, req: &Request) -> Option<Response> {
+        self.handle_preflight_parts(req.method(), req.headers())
+    }
+
+    /// [`CorsPolicy::handle_preflight`] over a request method and headers.
+    pub fn handle_preflight_parts(&self, method: &Method, headers: &HeaderMap) -> Option<Response> {
         if !self.enabled {
             return None;
         }
-        if *req.method() != Method::OPTIONS {
+        if *method != Method::OPTIONS {
             return None;
         }
-        let req_method = req
-            .headers()
+        let req_method = headers
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())?;
 
-        let mut builder = Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::VARY, "Origin")
-            .header(header::VARY, "Access-Control-Request-Method")
-            .header(header::VARY, "Access-Control-Request-Headers");
+        let mut resp = Response::with_status(StatusCode::NO_CONTENT);
+        let h = resp.headers_mut();
+        h.append(header::VARY, "Origin");
+        h.append(header::VARY, "Access-Control-Request-Method");
+        h.append(header::VARY, "Access-Control-Request-Headers");
 
-        if let Some(origin) = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
             if !origin.is_empty()
                 && self.is_origin_allowed(origin)
                 && Self::is_method_allowed(req_method)
             {
                 let allow_origin = if self.allow_all { "*" } else { origin };
-                if let Ok(val) = HeaderValue::from_str(allow_origin) {
-                    builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+                if let Ok(val) = HeaderValue::try_from_str(allow_origin) {
+                    h.append(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
                 }
-                if let Ok(val) = HeaderValue::from_str(&req_method.to_ascii_uppercase()) {
-                    builder = builder.header(header::ACCESS_CONTROL_ALLOW_METHODS, val);
+                if let Ok(val) = HeaderValue::try_from_str(&req_method.to_ascii_uppercase()) {
+                    h.append(header::ACCESS_CONTROL_ALLOW_METHODS, val);
                 }
-                if let Some(req_hdrs) = req
-                    .headers()
+                if let Some(req_hdrs) = headers
                     .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
                     .and_then(|v| v.to_str().ok())
                 {
                     if !req_hdrs.is_empty() {
-                        if let Ok(val) = HeaderValue::from_str(req_hdrs) {
-                            builder = builder.header(header::ACCESS_CONTROL_ALLOW_HEADERS, val);
+                        if let Ok(val) = HeaderValue::try_from_str(req_hdrs) {
+                            h.append(header::ACCESS_CONTROL_ALLOW_HEADERS, val);
                         }
                     }
                 }
-                builder = builder.header(header::ACCESS_CONTROL_MAX_AGE, "600");
+                h.append(header::ACCESS_CONTROL_MAX_AGE, "600");
             }
         }
-
-        Some(
-            builder
-                .body(Body::empty())
-                .expect("valid preflight response"),
-        )
+        Some(resp)
     }
 
     /// Applies actual-request CORS response headers to `resp`.
-    pub fn apply_actual_headers(
-        &self,
-        req_headers: &axum::http::HeaderMap,
-        resp: &mut Response<Body>,
-    ) {
+    pub fn apply_actual_headers(&self, req_headers: &HeaderMap, resp: &mut Response) {
         if !self.enabled {
             return;
         }
@@ -239,19 +227,24 @@ impl CorsPolicy {
             return;
         }
         let allow_origin = if self.allow_all { "*" } else { origin };
-        if let Ok(val) = HeaderValue::from_str(allow_origin) {
+        if let Ok(val) = HeaderValue::try_from_str(allow_origin) {
             resp.headers_mut()
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
         }
     }
 
     /// Serves an admission-refused request through the same CORS policy (`node/rpcstack.go:392`).
-    pub fn serve_overloaded(&self, req: &Request<Body>) -> Response<Body> {
-        if let Some(preflight) = self.handle_preflight(req) {
+    pub fn serve_overloaded(&self, req: &Request) -> Response {
+        self.serve_overloaded_parts(req.method(), req.headers())
+    }
+
+    /// [`CorsPolicy::serve_overloaded`] over a request method and headers.
+    pub fn serve_overloaded_parts(&self, method: &Method, headers: &HeaderMap) -> Response {
+        if let Some(preflight) = self.handle_preflight_parts(method, headers) {
             return preflight;
         }
         let mut resp = overloaded_http_response();
-        self.apply_actual_headers(req.headers(), &mut resp);
+        self.apply_actual_headers(headers, &mut resp);
         resp
     }
 }
@@ -271,8 +264,8 @@ impl VHostPolicy {
     /// Validates the request host (`r.Host`: the absolute-form request-URI authority when
     /// present, else the `Host` header), returning `Err(403)` if disallowed
     /// (`virtualHostHandler.ServeHTTP`).
-    pub fn check(&self, req: &Request<Body>) -> Result<(), Box<Response<Body>>> {
-        let request_host = go_request_host(req);
+    pub fn check(&self, req: &Request) -> Result<(), Box<Response>> {
+        let request_host = go_request_host(req.uri(), req.headers());
         if request_host.is_empty() {
             // A browser always sets the Host header, so an empty one is served.
             return Ok(());
@@ -294,7 +287,7 @@ impl VHostPolicy {
                 .status(StatusCode::FORBIDDEN)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .body(Body::from("invalid host specified\n"))
+                .body("invalid host specified\n")
                 .expect("valid 403 response"),
         ))
     }
@@ -303,11 +296,11 @@ impl VHostPolicy {
 /// Go `http.Request.Host`: the absolute-form request-URI authority when present (Go
 /// `readRequest` sets `req.Host = req.URL.Host` and drops the `Host` header), else the `Host`
 /// header value.
-fn go_request_host(req: &Request<Body>) -> String {
-    if let Some(authority) = req.uri().authority() {
-        return authority.as_str().to_owned();
+fn go_request_host(uri: &Uri, headers: &HeaderMap) -> String {
+    if let Some(authority) = uri.authority() {
+        return authority.to_owned();
     }
-    req.headers()
+    headers
         .get(header::HOST)
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
         .unwrap_or_default()
@@ -341,19 +334,21 @@ fn valid_host_byte(b: u8) -> bool {
 
 /// Go `net/http` server request-level `Host` validation performed before any handler runs
 /// (`server.go` `readRequest`): an HTTP/1.1 request needs exactly one `Host` header whose value
-/// passes `httpguts.ValidHostHeader`. Violations are answered with `400 Bad Request` and the
+/// passes `httpguts.ValidHostHeader` — also when its target is absolute-form (Go checks the
+/// header, not `URL.Host`). Violations are answered with `400 Bad Request` and the
 /// connection is closed, exactly like Go's `badRequestError`.
-pub(crate) fn go_server_host_precheck(req: &Request<Body>) -> Result<(), Box<Response<Body>>> {
-    let hosts: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
+pub(crate) fn go_server_host_precheck(
+    method: &Method,
+    version: Version,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
+    let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
     let msg = if hosts.len() > 1 {
         Some("too many Host headers")
     } else if hosts.len() == 1 && !hosts[0].as_bytes().iter().copied().all(valid_host_byte) {
         Some("malformed Host header")
-    } else if hosts.is_empty()
-        && req.version() == axum::http::Version::HTTP_11
-        && *req.method() != Method::CONNECT
-        && req.uri().authority().is_none()
-    {
+    } else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {
+        // Go requires the `Host` header on every HTTP/1.1 request, absolute-form included.
         Some("missing required Host header")
     } else {
         None
@@ -365,7 +360,7 @@ pub(crate) fn go_server_host_precheck(req: &Request<Body>) -> Result<(), Box<Res
                 .status(StatusCode::BAD_REQUEST)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .header(header::CONNECTION, "close")
-                .body(Body::from(format!("400 Bad Request: {msg}")))
+                .body(format!("400 Bad Request: {msg}"))
                 .expect("valid 400 response"),
         )),
     }
@@ -414,62 +409,6 @@ const ZERO_HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     idle_timeout: Duration::ZERO,
 };
 
-/// Connection timeout phase tracked per accepted TCP stream.
-const CONN_INITIAL_HEADERS: u8 = 0;
-const CONN_ACTIVE_REQUEST: u8 = 1;
-const CONN_IDLE_KEEPALIVE: u8 = 2;
-const CONN_UPGRADED_WS: u8 = 3;
-
-/// RAII guard transitioning a connection from `CONN_ACTIVE_REQUEST` back to
-/// `CONN_IDLE_KEEPALIVE` once the HTTP response finishes streaming.
-struct ConnIdleGuard(Option<Arc<AtomicU8>>);
-
-impl Drop for ConnIdleGuard {
-    fn drop(&mut self) {
-        if let Some(state) = self.0.take() {
-            let _ = state.compare_exchange(
-                CONN_ACTIVE_REQUEST,
-                CONN_IDLE_KEEPALIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-    }
-}
-
-/// Response body stream holding an [`AdmissionPermit`] until the last chunk has been yielded
-/// (or the stream is dropped), ensuring the HTTP admission slot covers gzip encoding and flush.
-struct PermittedChunksStream {
-    chunks: std::collections::VecDeque<Bytes>,
-    _permit: Option<AdmissionPermit>,
-    _idle_guard: ConnIdleGuard,
-}
-
-impl PermittedChunksStream {
-    fn new(chunks: Vec<Bytes>, permit: AdmissionPermit, conn_state: Option<Arc<AtomicU8>>) -> Self {
-        Self {
-            chunks: chunks.into_iter().filter(|c| !c.is_empty()).collect(),
-            _permit: Some(permit),
-            _idle_guard: ConnIdleGuard(conn_state),
-        }
-    }
-}
-
-impl Stream for PermittedChunksStream {
-    type Item = Result<Bytes, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.chunks.pop_front() {
-            Some(chunk) => Poll::Ready(Some(Ok(chunk))),
-            None => {
-                // Release the admission permit once every byte (including gzip footer) has been yielded.
-                self._permit.take();
-                Poll::Ready(None)
-            }
-        }
-    }
-}
-
 /// Installed HTTP JSON-RPC handler bundle (outermost admission + gzip + vhost + cors + rpc).
 #[derive(Clone)]
 pub struct HttpRpcHandler {
@@ -495,6 +434,11 @@ impl HttpRpcHandler {
         &self.server
     }
 
+    /// The CORS policy applied to this handler's responses.
+    pub fn cors(&self) -> &CorsPolicy {
+        &self.cors
+    }
+
     #[cfg(test)]
     pub(crate) fn with_on_done<F: Fn() + Send + Sync + 'static>(&self, f: F) -> Self {
         let mut cloned = self.clone();
@@ -502,17 +446,35 @@ impl HttpRpcHandler {
         cloned
     }
 
-    /// Serves one HTTP JSON-RPC request through the full stack:
-    /// `Admission (outermost) -> Gzip -> VHost -> CORS -> RPC`.
-    pub async fn serve(&self, req: Request<Body>) -> Response<Body> {
-        self.serve_with_conn_state(req, None).await
+    /// Takes an admission slot or answers with the CORS-aware `503`/`-32005` refusal
+    /// (admission is outermost, `node/rpcstack.go:384-395`).
+    pub(crate) fn admit_parts(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<ResponseGuard, Response> {
+        match self.server.try_acquire_http_slot() {
+            Some(permit) => Ok(Box::new(permit)),
+            None => Err(self.cors.serve_overloaded_parts(method, headers)),
+        }
     }
 
-    async fn serve_with_conn_state(
-        &self,
-        mut req: Request<Body>,
-        conn_state: Option<Arc<AtomicU8>>,
-    ) -> Response<Body> {
+    /// Serves one HTTP JSON-RPC request through the full stack:
+    /// `Admission (outermost) -> Gzip -> VHost -> CORS -> RPC`. The admission slot is attached
+    /// to the returned response, so it stays held until the (possibly gzipped) response has
+    /// been written by the connection or the response is dropped.
+    pub async fn serve(&self, req: Request) -> Response {
+        let permit = match self.admit_parts(req.method(), req.headers()) {
+            Ok(permit) => permit,
+            Err(refusal) => return refusal,
+        };
+        let mut resp = self.serve_admitted(req).await;
+        resp.attach_guard(permit);
+        resp
+    }
+
+    /// Serves a request whose admission slot the caller already holds.
+    pub(crate) async fn serve_admitted(&self, mut req: Request) -> Response {
         #[cfg(test)]
         struct DoneGuard(Option<Arc<dyn Fn() + Send + Sync>>);
         #[cfg(test)]
@@ -526,23 +488,15 @@ impl HttpRpcHandler {
         #[cfg(test)]
         let _done_guard = DoneGuard(self.on_done.clone());
 
-        // Admission is outermost so the slot stays held until gzip output finishes
-        // (`node/rpcstack.go:384-395`). Refusals run through the same CORS policy.
-        let Some(permit) = self.server.try_acquire_http_slot() else {
-            let _idle = ConnIdleGuard(conn_state);
-            return self.cors.serve_overloaded(&req);
-        };
-
         let method_is_head = *req.method() == Method::HEAD;
         let wants_gzip = req
             .headers()
             .get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("gzip"));
-
         let req_headers = req.headers().clone();
 
-        let resp = match self.vhost.check(&req) {
+        let mut resp = match self.vhost.check(&req) {
             Err(forbidden) => *forbidden,
             Ok(()) => {
                 if let Some(preflight) = self.cors.handle_preflight(&req) {
@@ -557,51 +511,24 @@ impl HttpRpcHandler {
             }
         };
 
-        let (mut parts, body) = resp.into_parts();
-        let body_allowed = !method_is_head
-            && !parts.status.is_informational()
-            && !matches!(
-                parts.status,
-                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-            );
-
-        // RFC 9110 §15.3.5 / Go `net/http` `bodyAllowedForStatus`: never attach a gzipped
-        // body stream (nor `Content-Encoding: gzip`) to 1xx / 204 / 304 or HEAD responses.
-        if !body_allowed {
-            parts.headers.remove(header::CONTENT_ENCODING);
-            drop(permit);
-            let _idle = ConnIdleGuard(conn_state);
-            return Response::from_parts(parts, Body::empty());
+        // RFC 9110 §15.3.5 / Go `net/http` `bodyAllowedForStatus`: never attach a gzipped body
+        // (nor `Content-Encoding: gzip`) to 1xx / 204 / 304 or HEAD responses.
+        if method_is_head || !body_allowed_for_status(resp.status()) {
+            resp.headers_mut().remove(header::CONTENT_ENCODING);
+            if !body_allowed_for_status(resp.status()) {
+                resp.set_body(Vec::new());
+            }
+            return resp;
         }
-
-        let raw_bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
 
         if wants_gzip {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            let _ = encoder.write_all(&raw_bytes);
-            let compressed = encoder.finish().unwrap_or_default();
-
-            parts.headers.remove(header::CONTENT_LENGTH);
-            parts
-                .headers
+            let compressed = gzip(resp.body().as_bytes());
+            resp.headers_mut().remove(header::CONTENT_LENGTH);
+            resp.headers_mut()
                 .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-
-            // Split standard 10-byte RFC 1952 gzip header from deflate body + CRC/ISIZE trailer
-            // so slow response flush keeps the admission slot held across gzip close.
-            let chunks = if compressed.len() > 10 {
-                vec![
-                    Bytes::copy_from_slice(&compressed[..10]),
-                    Bytes::copy_from_slice(&compressed[10..]),
-                ]
-            } else {
-                vec![Bytes::from(compressed)]
-            };
-            let stream = PermittedChunksStream::new(chunks, permit, conn_state);
-            Response::from_parts(parts, Body::from_stream(stream))
-        } else {
-            let stream = PermittedChunksStream::new(vec![raw_bytes], permit, conn_state);
-            Response::from_parts(parts, Body::from_stream(stream))
+            resp.set_body(compressed);
         }
+        resp
     }
 }
 
@@ -700,21 +627,14 @@ impl WsRpcHandler {
         &self.server
     }
 
-    pub async fn serve(
-        &self,
-        req: Request<Body>,
-        remote_addr: String,
-        conn_state: Option<Arc<AtomicU8>>,
-    ) -> Response<Body> {
+    pub async fn serve(&self, req: Request, remote_addr: String) -> Response {
         let ip_guard = if let Some(ref limiter) = self.per_ip_limiter {
             let ip = ws_remote_ip(&remote_addr).to_owned();
             if !limiter.admit(&ip) {
                 return Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Body::from(
-                        "too many WebSocket connections from this address\n",
-                    ))
+                    .body("too many WebSocket connections from this address\n")
                     .expect("valid 429 response");
             }
             Some(WsIpGuard {
@@ -725,284 +645,37 @@ impl WsRpcHandler {
             None
         };
 
-        let (mut parts, _body) = req.into_parts();
-        if !self.validator.check_headers(&parts.headers) {
+        if !self.validator.check_headers(req.headers()) {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
-                .body(Body::from("websocket: request origin not allowed\n"))
+                .body("websocket: request origin not allowed\n")
                 .expect("valid 403 response");
         }
 
-        let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        let ws = match WebSocketUpgrade::from_request(&req) {
             Ok(ws) => ws,
-            Err(rejection) => {
-                return Response::builder()
-                    .status(rejection.status())
-                    .body(Body::from(rejection.body_text()))
-                    .expect("valid ws rejection");
-            }
+            Err(rejection) => return rejection,
         };
 
         // Once upgraded, WebSocket connections are exempt from HTTP read/write/idle timeouts
-        // (matching Go `node/rpcstack.go:221`; WS idle liveness uses ping/pong timeouts instead).
-        if let Some(ref st) = conn_state {
-            st.store(CONN_UPGRADED_WS, Ordering::Release);
-        }
-
+        // (Go `node/rpcstack.go:221`; liveness uses ping/pong instead): the connection loop
+        // hands the socket over and applies no further HTTP deadlines.
         let server = Arc::clone(&self.server);
         ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)
-            .max_frame_size(WS_MESSAGE_SIZE_LIMIT)
             .on_upgrade(move |socket| async move {
                 let _ip_guard = ip_guard;
-                let codec = AxumWebsocketCodec::new(socket, remote_addr);
+                let codec = WebsocketCodec::new(socket, remote_addr);
                 server.serve_codec(codec, CodecOption(0)).await;
             })
     }
 }
 
-/// Accepted TCP stream holding an optional listener connection-cap permit, per-phase HTTP
-/// timeouts (`read_timeout`, `write_timeout`, `idle_timeout`), and a cancellation future for
-/// bounded forced shutdown (zero extra `dup()` file descriptors).
-struct CappedTcpStream {
-    inner: TcpStream,
-    _permit: Option<OwnedSemaphorePermit>,
-    conn_state: Arc<AtomicU8>,
-    timeouts: HttpTimeouts,
-    read_deadline: Option<(u8, Pin<Box<tokio::time::Sleep>>)>,
-    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    force_close: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
-}
-
-impl CappedTcpStream {
-    fn poll_force_close(&mut self, cx: &mut Context<'_>) -> bool {
-        self.force_close.as_mut().poll(cx).is_ready()
-    }
-}
-
-impl AsyncRead for CappedTcpStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.poll_force_close(cx) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "http server closed",
-            )));
-        }
-
-        let phase = self.conn_state.load(Ordering::Acquire);
-        if phase == CONN_UPGRADED_WS {
-            self.read_deadline = None;
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-
-        let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                if phase == CONN_IDLE_KEEPALIVE && buf.filled().len() > before {
-                    let _ = self.conn_state.compare_exchange(
-                        CONN_IDLE_KEEPALIVE,
-                        CONN_INITIAL_HEADERS,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    if !self.timeouts.read_timeout.is_zero() {
-                        self.read_deadline = Some((
-                            CONN_INITIAL_HEADERS,
-                            Box::pin(tokio::time::sleep(self.timeouts.read_timeout)),
-                        ));
-                    } else {
-                        self.read_deadline = None;
-                    }
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => {
-                let dur = match phase {
-                    CONN_IDLE_KEEPALIVE => self.timeouts.idle_timeout,
-                    _ => self.timeouts.read_timeout,
-                };
-                if dur.is_zero() {
-                    self.read_deadline = None;
-                    return Poll::Pending;
-                }
-                let need_arm = match self.read_deadline {
-                    Some((armed_phase, _)) => armed_phase != phase,
-                    None => true,
-                };
-                if need_arm {
-                    self.read_deadline = Some((phase, Box::pin(tokio::time::sleep(dur))));
-                }
-                if let Some((_, ref mut sleep)) = self.read_deadline {
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            if phase == CONN_IDLE_KEEPALIVE {
-                                "http idle timeout"
-                            } else {
-                                "http read timeout"
-                            },
-                        )));
-                    }
-                }
-                Poll::Pending
-            }
-        }
-    }
-}
-
-impl AsyncWrite for CappedTcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if self.poll_force_close(cx) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "http server closed",
-            )));
-        }
-        match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            Poll::Ready(res) => {
-                self.write_deadline = None;
-                Poll::Ready(res)
-            }
-            Poll::Pending => {
-                let phase = self.conn_state.load(Ordering::Acquire);
-                if phase != CONN_UPGRADED_WS && !self.timeouts.write_timeout.is_zero() {
-                    let dur = self.timeouts.write_timeout;
-                    let sleep = self
-                        .write_deadline
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(dur)));
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "http write timeout",
-                        )));
-                    }
-                }
-                Poll::Pending
-            }
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_force_close(cx) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "http server closed",
-            )));
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_force_close(cx) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "http server closed",
-            )));
-        }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PeerAddr {
-    addr: SocketAddr,
-    conn_state: Arc<AtomicU8>,
-}
-
-/// `axum::serve::Listener` enforcing an optional connection semaphore before `accept()`
-/// (mirroring Go's `netutil.LimitListener` so idle keep-alive and slow-header connections
-/// hold slots).
-struct CappedTcpListener {
-    listener: TcpListener,
-    sem: Option<Arc<Semaphore>>,
-    timeouts: HttpTimeouts,
-    force_close: CancellationToken,
-    dropped_token: CancellationToken,
-}
-
-impl Drop for CappedTcpListener {
-    fn drop(&mut self) {
-        self.dropped_token.cancel();
-    }
-}
-
-impl axum::serve::Listener for CappedTcpListener {
-    type Io = CappedTcpStream;
-    type Addr = PeerAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let permit = match self.sem {
-                Some(ref sem) => match sem.clone().acquire_owned().await {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        std::future::pending::<()>().await;
-                        unreachable!()
-                    }
-                },
-                None => None,
-            };
-
-            match self.listener.accept().await {
-                Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    let conn_state = Arc::new(AtomicU8::new(CONN_INITIAL_HEADERS));
-                    let peer = PeerAddr {
-                        addr,
-                        conn_state: Arc::clone(&conn_state),
-                    };
-                    return (
-                        CappedTcpStream {
-                            inner: stream,
-                            _permit: permit,
-                            conn_state,
-                            timeouts: self.timeouts,
-                            read_deadline: None,
-                            write_deadline: None,
-                            force_close: Box::pin(self.force_close.clone().cancelled_owned()),
-                        },
-                        peer,
-                    );
-                }
-                Err(err) => {
-                    drop(permit);
-                    tracing::debug!(target: targets::NODE, error = %err, "TCP accept error");
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr().map(|addr| PeerAddr {
-            addr,
-            conn_state: Arc::new(AtomicU8::new(CONN_INITIAL_HEADERS)),
-        })
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, CappedTcpListener>>
-    for PeerAddr
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, CappedTcpListener>) -> Self {
-        stream.remote_addr().clone()
-    }
-}
-
 struct RunningServer {
     local_addr: SocketAddr,
-    graceful_token: CancellationToken,
+    graceful: CancellationToken,
     force_close: CancellationToken,
-    serve_handle: JoinHandle<()>,
-    listener_dropped: CancellationToken,
+    accept_handle: JoinHandle<()>,
+    conns: Arc<ConnTracker>,
 }
 
 struct HttpServerState {
@@ -1283,55 +956,46 @@ impl HttpServer {
         };
         let local_addr = listener.local_addr()?;
 
-        let sem = if max_conns > 0 {
-            Some(Arc::new(Semaphore::new(max_conns)))
-        } else {
-            None
-        };
+        let sem = (max_conns > 0).then(|| Arc::new(Semaphore::new(max_conns)));
+        let graceful = CancellationToken::new();
         let force_close = CancellationToken::new();
-        let listener_dropped = CancellationToken::new();
-        let capped_listener = CappedTcpListener {
+        let conns = ConnTracker::new();
+        let conn_cfg = ConnConfig {
+            read_timeout: timeouts.read_timeout,
+            write_timeout: timeouts.write_timeout,
+            idle_timeout: timeouts.idle_timeout,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_body_bytes: MAX_REQUEST_CONTENT_LENGTH,
+        };
+        let handler: Arc<dyn Handler> = Arc::new(ServerRouter {
+            server: Arc::downgrade(self),
+        });
+
+        let accept_handle = tokio::spawn(accept_loop(
             listener,
             sem,
-            timeouts,
-            force_close: force_close.clone(),
-            dropped_token: listener_dropped.clone(),
-        };
-
-        let srv_arc = Arc::clone(self);
-        let app = Router::new().fallback(
-            move |ConnectInfo(peer): ConnectInfo<PeerAddr>, req: Request<Body>| {
-                let srv = Arc::clone(&srv_arc);
-                async move { srv.route_request(req, peer).await }
-            },
-        );
-
-        let graceful_token = CancellationToken::new();
-        let shutdown_signal = graceful_token.clone().cancelled_owned();
-        let serve_handle = tokio::spawn(async move {
-            let _ = axum::serve(
-                capped_listener,
-                app.into_make_service_with_connect_info::<PeerAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal)
-            .await;
-        });
+            handler,
+            conn_cfg,
+            graceful.clone(),
+            force_close.clone(),
+            Arc::clone(&conns),
+        ));
 
         {
             let mut st = self.state.lock();
             st.max_conns = max_conns;
             st.running = Some(RunningServer {
                 local_addr,
-                graceful_token,
+                graceful,
                 force_close,
-                serve_handle,
-                listener_dropped,
+                accept_handle,
+                conns,
             });
         }
 
         if ws_allowed {
             let url = format!("ws://{}{}", local_addr, ws_cfg.prefix);
-            tracing::info!(
+            zinfo!(
                 target: targets::NODE,
                 url = %url,
                 maxconns = max_conns,
@@ -1339,7 +1003,7 @@ impl HttpServer {
             );
         }
         if http_allowed {
-            tracing::info!(
+            zinfo!(
                 target: targets::NODE,
                 endpoint = %local_addr,
                 prefix = %http_cfg.prefix,
@@ -1353,63 +1017,25 @@ impl HttpServer {
         Ok(())
     }
 
-    async fn route_request(&self, req: Request<Body>, peer: PeerAddr) -> Response<Body> {
-        // Go `net/http` rejects malformed/duplicate/missing Host headers before any handler.
-        if let Err(bad_request) = go_server_host_precheck(&req) {
-            let _idle = ConnIdleGuard(Some(peer.conn_state));
-            return *bad_request;
-        }
-        let _ = peer.conn_state.compare_exchange(
-            CONN_INITIAL_HEADERS,
-            CONN_ACTIVE_REQUEST,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        let _ = peer.conn_state.compare_exchange(
-            CONN_IDLE_KEEPALIVE,
-            CONN_ACTIVE_REQUEST,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-
-        let path = req.uri().path().to_owned();
-        let ws_handler = self.ws_handler.read().clone();
-        if let Some(ws) = ws_handler {
-            if is_websocket_request(&req) {
+    /// Which handler a request is routed to.
+    fn route_kind(&self, method_headers: (&Method, &HeaderMap), path: &str) -> Route {
+        let (method, headers) = method_headers;
+        if let Some(ws) = self.ws_handler.read().clone() {
+            if is_websocket_head(method, headers) {
                 let ws_prefix = self.state.lock().ws_config.prefix.clone();
-                if check_path(&path, &ws_prefix) {
-                    let resp = ws
-                        .serve(
-                            req,
-                            peer.addr.to_string(),
-                            Some(Arc::clone(&peer.conn_state)),
-                        )
-                        .await;
-                    // If the upgrade was rejected (403/429/400), return connection to idle phase.
-                    let _idle = ConnIdleGuard(Some(peer.conn_state));
-                    return resp;
+                if check_path(path, &ws_prefix) {
+                    return Route::Ws(ws);
                 }
-                let _idle = ConnIdleGuard(Some(peer.conn_state));
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::empty())
-                    .expect("valid empty response");
+                return Route::EmptyOk;
             }
         }
-
-        let http_handler = self.http_handler.read().clone();
-        if let Some(rpc) = http_handler {
+        if let Some(rpc) = self.http_handler.read().clone() {
             let http_prefix = self.state.lock().http_config.prefix.clone();
-            if check_path(&path, &http_prefix) {
-                return rpc.serve_with_conn_state(req, Some(peer.conn_state)).await;
+            if check_path(path, &http_prefix) {
+                return Route::Http(rpc);
             }
         }
-
-        let _idle = ConnIdleGuard(Some(peer.conn_state));
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::empty())
-            .expect("valid 404 response")
+        Route::NotFound
     }
 
     /// Stops the HTTP/WebSocket server, closing active WebSocket connections immediately,
@@ -1438,31 +1064,25 @@ impl HttpServer {
 
         if let Some(running) = running {
             let local_addr = running.local_addr;
-            running.graceful_token.cancel();
+            // Stop accepting (the listener is dropped by the accept loop) and close idle
+            // keep-alive connections; in-flight requests finish their response first.
+            running.graceful.cancel();
+            let _ = running.accept_handle.await;
 
-            // Wait briefly for the TcpListener to be dropped by axum::serve so the port is
-            // no longer accepting new TCP connections.
-            let mut handle = running.serve_handle;
-            let drained = tokio::time::timeout(shutdown_timeout, &mut handle).await;
+            let drained = tokio::time::timeout(shutdown_timeout, running.conns.wait_idle()).await;
             if drained.is_err() {
-                tracing::warn!(
+                zwarn!(
                     target: targets::NODE,
                     endpoint = %local_addr,
                     timeout = ?shutdown_timeout,
                     "HTTP server did not drain in time, closing open connections"
                 );
                 running.force_close.cancel();
-                handle.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), running.conns.wait_idle())
+                    .await;
             }
-            // Returns immediately when axum::serve already dropped the listener.
-            let _ = tokio::time::timeout(
-                Duration::from_millis(50),
-                running.listener_dropped.cancelled(),
-            )
-            .await;
 
-            tracing::info!(
+            zinfo!(
                 target: targets::NODE,
                 endpoint = %local_addr,
                 "HTTP server stopped"
@@ -1476,6 +1096,124 @@ impl HttpServer {
         if self.disable_ws_inner() && !self.rpc_allowed() {
             self.do_stop_locked().await;
         }
+    }
+}
+
+enum Route {
+    Http(HttpRpcHandler),
+    Ws(WsRpcHandler),
+    EmptyOk,
+    NotFound,
+}
+
+fn is_websocket_head(method: &Method, headers: &HeaderMap) -> bool {
+    let _ = method;
+    headers.has_token(header::CONNECTION, "upgrade")
+        && headers
+            .get_str(header::UPGRADE)
+            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
+}
+
+/// Connection [`Handler`] routing requests of a running [`HttpServer`].
+struct ServerRouter {
+    server: Weak<HttpServer>,
+}
+
+impl Handler for ServerRouter {
+    fn admit(
+        &self,
+        head: &RequestHead<'_>,
+        _info: &ConnInfo,
+    ) -> Result<Option<ResponseGuard>, Response> {
+        // Go `net/http` rejects malformed/duplicate/missing Host headers before any handler.
+        go_server_host_precheck(head.method, head.version, head.headers).map_err(|bad| *bad)?;
+        let Some(server) = self.server.upgrade() else {
+            return Ok(None);
+        };
+        match server.route_kind((head.method, head.headers), head.uri.path()) {
+            Route::Http(rpc) => rpc.admit_parts(head.method, head.headers).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn call(&self, req: Request, info: ConnInfo) -> BoxFuture<'static, Response> {
+        let server = self.server.upgrade();
+        Box::pin(async move {
+            let Some(server) = server else {
+                return Response::with_status(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let route = server.route_kind((req.method(), req.headers()), req.uri().path());
+            match route {
+                Route::Http(rpc) => rpc.serve_admitted(req).await,
+                Route::Ws(ws) if is_websocket_request(&req) => {
+                    ws.serve(req, info.remote_addr.to_string()).await
+                }
+                Route::Ws(_) | Route::EmptyOk => Response::with_status(StatusCode::OK),
+                Route::NotFound => Response::with_status(StatusCode::NOT_FOUND),
+            }
+        })
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    sem: Option<Arc<Semaphore>>,
+    handler: Arc<dyn Handler>,
+    cfg: ConnConfig,
+    graceful: CancellationToken,
+    force_close: CancellationToken,
+    conns: Arc<ConnTracker>,
+) {
+    loop {
+        // The connection cap is taken before `accept()` (Go `netutil.LimitListener`), so idle
+        // keep-alive and slow-header connections hold their slot.
+        let permit = match sem {
+            Some(ref sem) => tokio::select! {
+                () = graceful.cancelled() => return,
+                p = Arc::clone(sem).acquire_owned() => match p {
+                    Ok(p) => Some(p),
+                    Err(_) => return,
+                },
+            },
+            None => None,
+        };
+        let accepted = tokio::select! {
+            () = graceful.cancelled() => return,
+            r = listener.accept() => r,
+        };
+        let (stream, remote_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(permit);
+                zdebug!(target: targets::NODE, error = %err, "TCP accept error");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let local_addr = match stream.local_addr() {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        let guard = conns.track();
+        let handler = Arc::clone(&handler);
+        let (graceful, force) = (graceful.clone(), force_close.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = guard;
+            serve_connection(
+                stream,
+                ConnInfo {
+                    remote_addr,
+                    local_addr,
+                },
+                handler,
+                cfg,
+                graceful,
+                force,
+            )
+            .await;
+        });
     }
 }
 
@@ -1514,12 +1252,7 @@ pub fn register_apis_from_whitelist(
 ) -> Result<(), NodeError> {
     let (bad, available) = check_module_availability(modules, apis);
     if !bad.is_empty() {
-        tracing::error!(
-            target: targets::NODE,
-            unavailable = ?bad,
-            available = ?available,
-            "Unavailable modules in HTTP API list"
-        );
+        zerror!(target: targets::NODE, unavailable = ?bad, available = ?available, "Unavailable modules in HTTP API list");
     }
     let whitelist: HashSet<&str> = modules.iter().map(String::as_str).collect();
     for api in apis {
@@ -1555,30 +1288,15 @@ pub fn check_module_availability(modules: &[String], apis: &[Api]) -> (Vec<Strin
 /// Ensures HTTP timeout values are each at least 1 second (`node.checkTimeouts`).
 pub fn check_timeouts(timeouts: &mut HttpTimeouts) {
     if timeouts.read_timeout < Duration::from_secs(1) {
-        tracing::warn!(
-            target: targets::NODE,
-            provided = ?timeouts.read_timeout,
-            updated = ?DEFAULT_HTTP_TIMEOUTS.read_timeout,
-            "Sanitizing invalid HTTP read timeout"
-        );
+        zwarn!(target: targets::NODE, provided = ?timeouts.read_timeout, updated = ?DEFAULT_HTTP_TIMEOUTS.read_timeout, "Sanitizing invalid HTTP read timeout");
         timeouts.read_timeout = DEFAULT_HTTP_TIMEOUTS.read_timeout;
     }
     if timeouts.write_timeout < Duration::from_secs(1) {
-        tracing::warn!(
-            target: targets::NODE,
-            provided = ?timeouts.write_timeout,
-            updated = ?DEFAULT_HTTP_TIMEOUTS.write_timeout,
-            "Sanitizing invalid HTTP write timeout"
-        );
+        zwarn!(target: targets::NODE, provided = ?timeouts.write_timeout, updated = ?DEFAULT_HTTP_TIMEOUTS.write_timeout, "Sanitizing invalid HTTP write timeout");
         timeouts.write_timeout = DEFAULT_HTTP_TIMEOUTS.write_timeout;
     }
     if timeouts.idle_timeout < Duration::from_secs(1) {
-        tracing::warn!(
-            target: targets::NODE,
-            provided = ?timeouts.idle_timeout,
-            updated = ?DEFAULT_HTTP_TIMEOUTS.idle_timeout,
-            "Sanitizing invalid HTTP idle timeout"
-        );
+        zwarn!(target: targets::NODE, provided = ?timeouts.idle_timeout, updated = ?DEFAULT_HTTP_TIMEOUTS.idle_timeout, "Sanitizing invalid HTTP idle timeout");
         timeouts.idle_timeout = DEFAULT_HTTP_TIMEOUTS.idle_timeout;
     }
 }

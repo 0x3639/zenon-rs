@@ -23,7 +23,9 @@ pub use bridge::{
     countdown_from, select_unsigned_wrap_requests, BridgeApi, NetworkInfoList, TimeChallengesList,
     UnwrapTokenRequest, UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
 };
-pub use consensus_cache::{new_consensus_cache, ConsensusCache, ConsensusCacheImpl};
+pub use consensus_cache::{
+    new_consensus_cache, ConsensusCache, ConsensusCacheImpl, ConsensusCacheSnapshot,
+};
 pub use htlc::HtlcApi;
 pub use liquidity::{LiquidityApi, LiquidityStakeList, LiquidityStakeListMarshal};
 pub use pillar::{

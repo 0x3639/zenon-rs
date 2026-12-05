@@ -3,17 +3,68 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use num_bigint::BigInt;
-use tempfile::TempDir;
 use zenon_abi::abi::GoString;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT, PILLAR_STAKE_AMOUNT};
 use zenon_abi::definition::{LegacyPillarEntry, LEGACY_PILLAR_TYPE};
+use zenon_common::encoding::base64::decode_base64;
+use zenon_common::math::{WireInt, U256, U512};
 use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, STAKE_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("zenon-genesis-unit-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn u512_to_wire(u: U512) -> WireInt {
+    let mut buf = [0u8; 64];
+    u.to_be_bytes_into(&mut buf);
+    WireInt::from_be_unsigned(&buf)
+}
+
+fn wire_p256() -> WireInt {
+    let mut be = [0u8; 33];
+    be[0] = 1;
+    WireInt::from_be_unsigned(&be)
+}
+
+fn wire_add_u64(val: &WireInt, rhs: u64) -> WireInt {
+    let mag = match val {
+        WireInt::Inline { neg, mag } => {
+            assert!(!*neg, "wire_add_u64 expects non-negative input");
+            mag.widen::<8>()
+        }
+        WireInt::Oversized { neg, mag_be } => {
+            assert!(!*neg, "wire_add_u64 expects non-negative input");
+            U512::from_be_slice(mag_be).unwrap()
+        }
+    };
+    let sum = mag.checked_add(U512::from_u64(rhs)).unwrap();
+    u512_to_wire(sum)
+}
 
 use crate::check::{
     check_fields_exist, check_genesis, check_genesis_check_sum, check_pillar_balance,
@@ -66,7 +117,7 @@ const EMPTY_HASH_HEX: &str = "30a9c36aa27d0b441eff8328a277e417ae0f1661f298f63768
 
 #[test]
 fn test_genesis_to_from_json() {
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     fs::write(&genesis_file, EMPTY_GENESIS_JSON_STR).unwrap();
 
@@ -82,7 +133,7 @@ fn test_genesis_to_from_json() {
 #[test]
 fn test_partially_written_file() {
     let bytes = EMPTY_GENESIS_JSON_STR.as_bytes();
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     for i in 0..(bytes.len() - 5) {
         fs::write(&genesis_file, &bytes[..i]).unwrap();
@@ -101,7 +152,7 @@ fn test_partially_written_file() {
 
 #[test]
 fn test_malformed_genesis() {
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     fs::write(&genesis_file, br#"{"a":"aaaa"]}"#).unwrap();
     let err = read_genesis_config_from_file(&genesis_file).err().unwrap();
@@ -110,7 +161,7 @@ fn test_malformed_genesis() {
 
 #[test]
 fn test_empty_genesis() {
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     fs::write(&genesis_file, b"{}").unwrap();
     let err = read_genesis_config_from_file(&genesis_file).err().unwrap();
@@ -121,7 +172,7 @@ fn test_empty_genesis() {
 fn test_empty_path_and_missing_path_and_null_json() {
     assert!(read_genesis_config_from_file("").unwrap().is_none());
 
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let missing = dir.path().join("does-not-exist.json");
     assert_eq!(
         read_genesis_config_from_file(&missing).err().unwrap(),
@@ -151,7 +202,7 @@ fn test_panic_during_validation_returns_error() {
         r#""Fusions": [{"owner": "z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w", "id": "30a9c36aa27d0b441eff8328a277e417ae0f1661f298f6376858f6819492811a", "amount": null, "withdrawHeight": 0, "beneficiaryAddress": "z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w"}]"#,
         1,
     );
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     fs::write(&genesis_file, bad).unwrap();
 
@@ -166,7 +217,7 @@ fn test_balance_check_fails_without_genesis_block() {
         r#""Fusions": [{"owner": "z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w", "id": "30a9c36aa27d0b441eff8328a277e417ae0f1661f298f6376858f6819492811a", "amount": 5000000000, "withdrawHeight": 0, "beneficiaryAddress": "z1qqv2fnc3avjg39dcste4c5lag7l42xyykjf49w"}]"#,
         1,
     );
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let genesis_file = dir.path().join("genesis.json");
     fs::write(&genesis_file, bad).unwrap();
 
@@ -191,20 +242,20 @@ fn check_spork() -> Address {
 }
 
 fn valid_check_config() -> GenesisConfig {
-    let stake = PILLAR_STAKE_AMOUNT.clone();
-    let fused = FUSE_MIN_AMOUNT.clone();
+    let stake = PILLAR_STAKE_AMOUNT;
+    let fused = FUSE_MIN_AMOUNT;
     let user_a = check_user_a();
     let spork = check_spork();
 
     let mut pillar_bal = BTreeMap::new();
-    pillar_bal.insert(ZNN_TOKEN_STANDARD, Some(stake.clone()));
+    pillar_bal.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u256(stake)));
 
     let mut plasma_bal = BTreeMap::new();
-    plasma_bal.insert(QSR_TOKEN_STANDARD, Some(fused.clone()));
+    plasma_bal.insert(QSR_TOKEN_STANDARD, Some(WireInt::from_u256(fused)));
 
     let mut user_a_bal = BTreeMap::new();
-    user_a_bal.insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(100)));
-    user_a_bal.insert(QSR_TOKEN_STANDARD, Some(BigInt::from(50)));
+    user_a_bal.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(100)));
+    user_a_bal.insert(QSR_TOKEN_STANDARD, Some(WireInt::from_u64(50)));
 
     GenesisConfig {
         chain_identifier: 100,
@@ -217,7 +268,7 @@ fn valid_check_config() -> GenesisConfig {
                 block_producing_address: user_a,
                 reward_withdraw_address: user_a,
                 stake_address: user_a,
-                amount: Some(stake.clone()),
+                amount: Some(WireInt::from_u256(stake)),
                 registration_time: 0,
                 revoke_time: 0,
                 give_block_reward_percentage: 0,
@@ -239,8 +290,10 @@ fn valid_check_config() -> GenesisConfig {
                     token_name: GoString::from("ZNN"),
                     token_symbol: GoString::from("ZNN"),
                     token_domain: GoString::new(),
-                    total_supply: Some(&stake + BigInt::from(100)),
-                    max_supply: Some(BigInt::from(4_611_686_018_427_387_903_i64)),
+                    total_supply: Some(WireInt::from_u256(
+                        stake.checked_add(U256::from_u64(100)).unwrap(),
+                    )),
+                    max_supply: Some(WireInt::from_i64(4_611_686_018_427_387_903_i64)),
                     decimals: 8,
                     is_mintable: false,
                     is_burnable: false,
@@ -252,8 +305,10 @@ fn valid_check_config() -> GenesisConfig {
                     token_name: GoString::from("QSR"),
                     token_symbol: GoString::from("QSR"),
                     token_domain: GoString::new(),
-                    total_supply: Some(&fused + BigInt::from(50)),
-                    max_supply: Some(BigInt::from(4_611_686_018_427_387_903_i64)),
+                    total_supply: Some(WireInt::from_u256(
+                        fused.checked_add(U256::from_u64(50)).unwrap(),
+                    )),
+                    max_supply: Some(WireInt::from_i64(4_611_686_018_427_387_903_i64)),
                     decimals: 8,
                     is_mintable: false,
                     is_burnable: false,
@@ -268,7 +323,7 @@ fn valid_check_config() -> GenesisConfig {
                 id: Hash::from_hex_panic(
                     "85b559d52ef7e23b358cbceb12aeadcf5397bad860d8d50c4cd348246379e913",
                 ),
-                amount: Some(fused),
+                amount: Some(WireInt::from_u256(fused)),
                 expiration_height: 0,
                 beneficiary: user_a,
             })],
@@ -278,8 +333,8 @@ fn valid_check_config() -> GenesisConfig {
                 key_id_hash: Hash::from_hex_panic(
                     "04ceaccbda764cbcdb57ec9d5bdbb4af062582691ef16f1ce1aaf4bc912303ce",
                 ),
-                znn: Some(BigInt::from(5)),
-                qsr: Some(BigInt::from(5)),
+                znn: Some(WireInt::from_u64(5)),
+                qsr: Some(WireInt::from_u64(5)),
             })],
         }),
         spork_config: None,
@@ -302,7 +357,8 @@ fn valid_check_config() -> GenesisConfig {
     }
 }
 
-fn set_fusion(g: &mut GenesisConfig, amount: BigInt) {
+fn set_fusion(g: &mut GenesisConfig, amount: WireInt) {
+    let total = wire_add_u64(&amount, 50);
     g.plasma_config.as_mut().unwrap().fusions[0]
         .as_mut()
         .unwrap()
@@ -311,11 +367,11 @@ fn set_fusion(g: &mut GenesisConfig, amount: BigInt) {
         .as_mut()
         .unwrap()
         .balance_list
-        .insert(QSR_TOKEN_STANDARD, Some(amount.clone()));
+        .insert(QSR_TOKEN_STANDARD, Some(amount));
     g.token_config.as_mut().unwrap().tokens[1]
         .as_mut()
         .unwrap()
-        .total_supply = Some(amount + BigInt::from(50));
+        .total_supply = Some(total);
 }
 
 fn aggregate_checks(g: &GenesisConfig) -> Result<(), GenesisError> {
@@ -327,7 +383,7 @@ fn aggregate_checks(g: &GenesisConfig) -> Result<(), GenesisError> {
     Ok(())
 }
 
-fn write_config(dir: &TempDir, g: &GenesisConfig) -> PathBuf {
+fn write_config(dir: &TestDir, g: &GenesisConfig) -> PathBuf {
     let data = serde_json::to_vec(g).unwrap();
     let file = dir.path().join("genesis.json");
     fs::write(&file, data).unwrap();
@@ -338,7 +394,7 @@ fn write_config(dir: &TempDir, g: &GenesisConfig) -> PathBuf {
 fn test_check_genesis_accepts_valid_config() {
     let g = valid_check_config();
     check_genesis(Some(&g)).unwrap();
-    let dir = TempDir::new().unwrap();
+    let dir = TestDir::new().unwrap();
     let store = read_genesis_config_from_file(write_config(&dir, &g))
         .unwrap()
         .expect("expected a genesis store");
@@ -357,9 +413,9 @@ fn test_check_genesis_rejects_invalid_entries() {
                     .as_mut()
                     .unwrap()
                     .balance_list
-                    .insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(-1)));
+                    .insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_i64(-1)));
                 let mut bal = BTreeMap::new();
-                bal.insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(101)));
+                bal.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(101)));
                 g.genesis_blocks
                     .as_mut()
                     .unwrap()
@@ -374,11 +430,13 @@ fn test_check_genesis_rejects_invalid_entries() {
         (
             "negative fusion",
             |g| {
-                let unit = BigInt::from(COST_PER_FUSION_UNIT);
+                let unit = U256::from_u64(COST_PER_FUSION_UNIT);
                 g.plasma_config.as_mut().unwrap().fusions[0]
                     .as_mut()
                     .unwrap()
-                    .amount = Some(&*FUSE_MIN_AMOUNT + &unit);
+                    .amount = Some(WireInt::from_u256(
+                    FUSE_MIN_AMOUNT.checked_add(unit).unwrap(),
+                ));
                 g.plasma_config
                     .as_mut()
                     .unwrap()
@@ -388,7 +446,7 @@ fn test_check_genesis_rejects_invalid_entries() {
                         id: Hash::from_hex_panic(
                             "8d3a261582f0f7d01b0a7c6024da87e5637b5929cb71bc0f954cf14093e3059e",
                         ),
-                        amount: Some(-unit),
+                        amount: Some(WireInt::from_i64(-(COST_PER_FUSION_UNIT as i64))),
                         expiration_height: 0,
                         beneficiary: check_user_b(),
                     }));
@@ -401,7 +459,7 @@ fn test_check_genesis_rejects_invalid_entries() {
                 g.swap_config.as_mut().unwrap().entries[0]
                     .as_mut()
                     .unwrap()
-                    .qsr = Some(BigInt::from(-1));
+                    .qsr = Some(WireInt::from_i64(-1));
             },
             GenesisErrorKind::NegativeSwapAmount,
         ),
@@ -409,14 +467,14 @@ fn test_check_genesis_rejects_invalid_entries() {
             "duplicate address and token",
             |g| {
                 let mut b1 = BTreeMap::new();
-                b1.insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(50)));
-                b1.insert(QSR_TOKEN_STANDARD, Some(BigInt::from(50)));
+                b1.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(50)));
+                b1.insert(QSR_TOKEN_STANDARD, Some(WireInt::from_u64(50)));
                 g.genesis_blocks.as_mut().unwrap().blocks[2]
                     .as_mut()
                     .unwrap()
                     .balance_list = b1;
                 let mut b2 = BTreeMap::new();
-                b2.insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(50)));
+                b2.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(50)));
                 g.genesis_blocks
                     .as_mut()
                     .unwrap()
@@ -444,77 +502,110 @@ fn test_check_genesis_rejects_invalid_entries() {
                 g.pillar_config.as_mut().unwrap().pillars[0]
                     .as_mut()
                     .unwrap()
-                    .amount = Some(BigInt::from(1));
+                    .amount = Some(WireInt::from_u64(1));
                 g.genesis_blocks.as_mut().unwrap().blocks[0]
                     .as_mut()
                     .unwrap()
                     .balance_list
-                    .insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(1)));
+                    .insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(1)));
                 g.token_config.as_mut().unwrap().tokens[0]
                     .as_mut()
                     .unwrap()
-                    .total_supply = Some(BigInt::from(101));
+                    .total_supply = Some(WireInt::from_u64(101));
             },
             GenesisErrorKind::PillarStakeAmount,
         ),
         (
             "pillar stake above the standard amount",
             |g| {
-                let more = &*PILLAR_STAKE_AMOUNT + BigInt::from(1);
+                let more = PILLAR_STAKE_AMOUNT.checked_add(U256::ONE).unwrap();
                 g.pillar_config.as_mut().unwrap().pillars[0]
                     .as_mut()
                     .unwrap()
-                    .amount = Some(more.clone());
+                    .amount = Some(WireInt::from_u256(more));
                 g.genesis_blocks.as_mut().unwrap().blocks[0]
                     .as_mut()
                     .unwrap()
                     .balance_list
-                    .insert(ZNN_TOKEN_STANDARD, Some(more.clone()));
+                    .insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u256(more)));
                 g.token_config.as_mut().unwrap().tokens[0]
                     .as_mut()
                     .unwrap()
-                    .total_supply = Some(more + BigInt::from(100));
+                    .total_supply = Some(WireInt::from_u256(
+                    more.checked_add(U256::from_u64(100)).unwrap(),
+                ));
             },
             GenesisErrorKind::PillarStakeAmount,
         ),
         (
             "zero fusion",
-            |g| set_fusion(g, BigInt::ZERO),
+            |g| set_fusion(g, WireInt::zero()),
             GenesisErrorKind::InvalidFusionAmount,
         ),
         (
             "fusion below the fuse minimum",
-            |g| set_fusion(g, &*FUSE_MIN_AMOUNT - BigInt::from(COST_PER_FUSION_UNIT)),
+            |g| {
+                set_fusion(
+                    g,
+                    WireInt::from_u256(
+                        FUSE_MIN_AMOUNT
+                            .checked_sub(U256::from_u64(COST_PER_FUSION_UNIT))
+                            .unwrap(),
+                    ),
+                )
+            },
             GenesisErrorKind::InvalidFusionAmount,
         ),
         (
             "fusion not a whole fusion unit",
-            |g| set_fusion(g, &*FUSE_MIN_AMOUNT + BigInt::from(1)),
+            |g| {
+                set_fusion(
+                    g,
+                    WireInt::from_u256(FUSE_MIN_AMOUNT.checked_add(U256::ONE).unwrap()),
+                )
+            },
             GenesisErrorKind::InvalidFusionAmount,
         ),
         (
             "fusion wider than uint256",
             |g| {
-                set_fusion(
-                    g,
-                    (BigInt::from(1u8) << 256) * BigInt::from(COST_PER_FUSION_UNIT),
-                );
+                let p256_u512 = U512::from_be_slice(&{
+                    let mut be = [0u8; 33];
+                    be[0] = 1;
+                    be
+                })
+                .unwrap();
+                let prod = p256_u512
+                    .checked_mul(U512::from_u64(COST_PER_FUSION_UNIT))
+                    .unwrap();
+                set_fusion(g, u512_to_wire(prod));
             },
             GenesisErrorKind::AmountOverflow,
         ),
         (
             "balance wider than uint256",
             |g| {
-                let huge: BigInt = BigInt::from(1u8) << 256usize;
+                let huge = wire_p256();
+                let total = PILLAR_STAKE_AMOUNT
+                    .widen::<8>()
+                    .checked_add(
+                        U512::from_be_slice(&{
+                            let mut be = [0u8; 33];
+                            be[0] = 1;
+                            be
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
                 g.genesis_blocks.as_mut().unwrap().blocks[2]
                     .as_mut()
                     .unwrap()
                     .balance_list
-                    .insert(ZNN_TOKEN_STANDARD, Some(huge.clone()));
+                    .insert(ZNN_TOKEN_STANDARD, Some(huge));
                 g.token_config.as_mut().unwrap().tokens[0]
                     .as_mut()
                     .unwrap()
-                    .total_supply = Some(&*PILLAR_STAKE_AMOUNT + huge);
+                    .total_supply = Some(u512_to_wire(total));
             },
             GenesisErrorKind::AmountOverflow,
         ),
@@ -524,7 +615,7 @@ fn test_check_genesis_rejects_invalid_entries() {
                 g.swap_config.as_mut().unwrap().entries[0]
                     .as_mut()
                     .unwrap()
-                    .znn = Some(BigInt::from(1u8) << 256);
+                    .znn = Some(wire_p256());
             },
             GenesisErrorKind::AmountOverflow,
         ),
@@ -534,7 +625,7 @@ fn test_check_genesis_rejects_invalid_entries() {
                 g.token_config.as_mut().unwrap().tokens[0]
                     .as_mut()
                     .unwrap()
-                    .max_supply = Some(BigInt::from(1u8) << 256);
+                    .max_supply = Some(wire_p256());
             },
             GenesisErrorKind::AmountOverflow,
         ),
@@ -544,7 +635,7 @@ fn test_check_genesis_rejects_invalid_entries() {
                 g.token_config.as_mut().unwrap().tokens[0]
                     .as_mut()
                     .unwrap()
-                    .max_supply = Some(BigInt::from(-1));
+                    .max_supply = Some(WireInt::from_i64(-1));
             },
             GenesisErrorKind::NegativeSupply,
         ),
@@ -561,7 +652,7 @@ fn test_check_genesis_rejects_invalid_entries() {
             err.is(want),
             "case `{name}`: CheckGenesis expected {want:?}, got {err:?}"
         );
-        let dir = TempDir::new().unwrap();
+        let dir = TestDir::new().unwrap();
         let file_err = read_genesis_config_from_file(write_config(&dir, &g))
             .err()
             .unwrap_or_else(|| panic!("case `{name}`: expected ErrInvalidGenesisConfig"));
@@ -704,14 +795,14 @@ fn test_check_genesis_allows_split_token_entries() {
     let mut split = valid_check_config();
 
     let mut b1 = BTreeMap::new();
-    b1.insert(ZNN_TOKEN_STANDARD, Some(BigInt::from(100)));
+    b1.insert(ZNN_TOKEN_STANDARD, Some(WireInt::from_u64(100)));
     split.genesis_blocks.as_mut().unwrap().blocks[2]
         .as_mut()
         .unwrap()
         .balance_list = b1;
 
     let mut b2 = BTreeMap::new();
-    b2.insert(QSR_TOKEN_STANDARD, Some(BigInt::from(50)));
+    b2.insert(QSR_TOKEN_STANDARD, Some(WireInt::from_u64(50)));
     split
         .genesis_blocks
         .as_mut()
@@ -940,24 +1031,10 @@ fn test_repeated_empty_balance_address_builds_linearly() {
 
 #[test]
 fn test_mock_key_fixtures() {
-    use base64::Engine as _;
-
     assert_eq!(mock::SECP1_PRV_KEY.len(), 32);
     assert_eq!(mock::SECP2_PRV_KEY.len(), 32);
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(&*mock::SECP1_PUB_KEY_B64)
-            .unwrap()
-            .len(),
-        65
-    );
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(&*mock::SECP2_PUB_KEY_B64)
-            .unwrap()
-            .len(),
-        65
-    );
+    assert_eq!(decode_base64(&mock::SECP1_PUB_KEY_B64).unwrap().len(), 65);
+    assert_eq!(decode_base64(&mock::SECP2_PUB_KEY_B64).unwrap().len(), 65);
     assert_eq!(mock::PILLAR_KEYS.len(), 8);
     assert_eq!(mock::ALL_KEY_PAIRS.len(), 19);
     assert_eq!(
@@ -1005,10 +1082,9 @@ fn test_definition_conversions_roundtrip() {
 #[test]
 fn test_devnet_sporks_seeded_in_chain_init() {
     use std::sync::Arc;
-    use zenon_chain::cache::storage::CacheDbManager;
-    use zenon_chain::{Chain, ChainImpl, MomentumPool};
-    use zenon_common::db::LdbManager;
+    use zenon_chain::Chain;
     use zenon_common::types::SPORK_CONTRACT;
+    use zenon_store::{StoreConfig, VersionedStore};
 
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -1016,11 +1092,12 @@ fn test_devnet_sporks_seeded_in_chain_init() {
         .join("devnet_genesis.json");
     let gen = read_genesis_config_from_file(&fixture).unwrap().unwrap();
 
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let ch = ChainImpl::new(
-        LdbManager::open(chain_dir.path()).unwrap(),
-        CacheDbManager::open(cache_dir.path()).unwrap(),
+    let dir = TestDir::new().unwrap();
+    let store = VersionedStore::open_mem(dir.path(), StoreConfig::default()).unwrap();
+    let ch = Chain::new(
+        store,
+        dir.path().to_string_lossy(),
+        false,
         Some(Arc::clone(&gen)),
     );
     ch.init().unwrap();
@@ -1168,7 +1245,7 @@ fn test_go_json_case_insensitive_and_unicode_fold_keys() {
             .as_ref()
             .unwrap()
             .qsr,
-        Some(BigInt::from(2))
+        Some(WireInt::from_u64(2))
     );
     assert_eq!(
         cfg.spork_config.as_ref().unwrap().sporks[0]
@@ -1183,7 +1260,7 @@ fn test_go_json_case_insensitive_and_unicode_fold_keys() {
             .unwrap()
             .balance_list
             .get(&ZNN_TOKEN_STANDARD),
-        Some(&Some(BigInt::from(100)))
+        Some(&Some(WireInt::from_u64(100)))
     );
 
     // Full devnet fixture with case-folded and Kelvin-folded keys decodes identically and passes check_genesis.
@@ -1251,7 +1328,7 @@ fn test_go_json_duplicate_keys_and_merging() {
         .as_ref()
         .unwrap();
     assert_eq!(sw.znn, None);
-    assert_eq!(sw.qsr, Some(BigInt::from(300)));
+    assert_eq!(sw.qsr, Some(WireInt::from_u64(300)));
 
     // Pointer-to-struct merges across duplicate keys; `{}` preserves; `null` clears.
     let c4 = decode_genesis_config_json(
@@ -1334,8 +1411,14 @@ fn test_go_json_duplicate_keys_and_merging() {
     .unwrap();
     let blks = &c6.genesis_blocks.as_ref().unwrap().blocks;
     let b0 = &blks[0].as_ref().unwrap().balance_list;
-    assert_eq!(b0.get(&ZNN_TOKEN_STANDARD), Some(&Some(BigInt::from(25))));
-    assert_eq!(b0.get(&QSR_TOKEN_STANDARD), Some(&Some(BigInt::from(20))));
+    assert_eq!(
+        b0.get(&ZNN_TOKEN_STANDARD),
+        Some(&Some(WireInt::from_u64(25)))
+    );
+    assert_eq!(
+        b0.get(&QSR_TOKEN_STANDARD),
+        Some(&Some(WireInt::from_u64(20)))
+    );
     let b1 = &blks[1].as_ref().unwrap().balance_list;
     assert_eq!(b1.get(&ZNN_TOKEN_STANDARD), Some(&None));
     let b2 = &blks[2].as_ref().unwrap().balance_list;
@@ -1379,33 +1462,33 @@ fn test_go_json_negative_zero_and_numeric_bounds() {
     let p = ok_neg0.pillar_config.as_ref().unwrap().pillars[0]
         .as_ref()
         .unwrap();
-    assert_eq!(p.amount, Some(BigInt::ZERO));
+    assert_eq!(p.amount, Some(WireInt::zero()));
     assert_eq!(p.registration_time, 0);
     assert_eq!(p.revoke_time, 0);
     let t = ok_neg0.token_config.as_ref().unwrap().tokens[0]
         .as_ref()
         .unwrap();
-    assert_eq!(t.total_supply, Some(BigInt::ZERO));
-    assert_eq!(t.max_supply, Some(BigInt::ZERO));
+    assert_eq!(t.total_supply, Some(WireInt::zero()));
+    assert_eq!(t.max_supply, Some(WireInt::zero()));
     assert_eq!(
         ok_neg0.plasma_config.as_ref().unwrap().fusions[0]
             .as_ref()
             .unwrap()
             .amount,
-        Some(BigInt::ZERO)
+        Some(WireInt::zero())
     );
     let sw = ok_neg0.swap_config.as_ref().unwrap().entries[0]
         .as_ref()
         .unwrap();
-    assert_eq!(sw.znn, Some(BigInt::ZERO));
-    assert_eq!(sw.qsr, Some(BigInt::ZERO));
+    assert_eq!(sw.znn, Some(WireInt::zero()));
+    assert_eq!(sw.qsr, Some(WireInt::zero()));
     assert_eq!(
         ok_neg0.genesis_blocks.as_ref().unwrap().blocks[0]
             .as_ref()
             .unwrap()
             .balance_list
             .get(&ZNN_TOKEN_STANDARD),
-        Some(&Some(BigInt::ZERO))
+        Some(&Some(WireInt::zero()))
     );
 
     // `-0` is REJECTED on all unsigned `uint64` and `uint8` fields (matching Go strconv.ParseUint).
@@ -1460,7 +1543,7 @@ fn test_go_json_negative_zero_and_numeric_bounds() {
     );
     assert_eq!(
         bounds.swap_config.unwrap().entries[0].as_ref().unwrap().qsr,
-        Some(BigInt::from(-42))
+        Some(WireInt::from_i64(-42))
     );
 }
 
@@ -1858,6 +1941,88 @@ fn test_go_json_slice_backing_array_retention_across_shrink_regrow() {
     assert_eq!(blk1.address, Address::parse_panic(addr2));
     assert_eq!(
         blk1.balance_list.get(&ZNN_TOKEN_STANDARD),
-        Some(&Some(BigInt::from(99)))
+        Some(&Some(WireInt::from_u64(99)))
+    );
+}
+
+#[test]
+fn prop_check_genesis_fusion_amount_classification_and_json_roundtrip() {
+    use crate::config::decode_genesis_config_json;
+    use zenon_testkit::{check_prop_with, PropConfig};
+
+    check_prop_with(
+        "genesis_fusion_amount_classification",
+        PropConfig::default().cases(128),
+        |gen| -> Result<(), String> {
+            let mode = gen.range_u64(0..=4);
+            let mut g = valid_check_config();
+            match mode {
+                0 => {
+                    // Valid multiple of COST_PER_FUSION_UNIT >= FUSE_MIN_AMOUNT.
+                    let units = gen.range_u64(10..=10_000);
+                    let amt = WireInt::from_u64(units * COST_PER_FUSION_UNIT);
+                    set_fusion(&mut g, amt);
+                    check_genesis(Some(&g)).map_err(|e| format!("valid fusion rejected: {e:?}"))?;
+                    let raw = serde_json::to_vec(&g).unwrap();
+                    let decoded = decode_genesis_config_json(&raw)
+                        .map_err(|e| format!("go_json decode failed: {e:?}"))?;
+                    if decoded != g {
+                        return Err("go_json roundtrip mismatch".into());
+                    }
+                }
+                1 => {
+                    // Below FUSE_MIN_AMOUNT (0..10 whole units).
+                    let units = gen.range_u64(0..=9);
+                    set_fusion(&mut g, WireInt::from_u64(units * COST_PER_FUSION_UNIT));
+                    let err = check_genesis(Some(&g))
+                        .err()
+                        .ok_or("expected InvalidFusionAmount below min")?;
+                    if !err.is(GenesisErrorKind::InvalidFusionAmount) {
+                        return Err(format!("expected InvalidFusionAmount, got {err:?}"));
+                    }
+                }
+                2 => {
+                    // Non-zero remainder modulo COST_PER_FUSION_UNIT.
+                    let units = gen.range_u64(10..=1_000);
+                    let rem = gen.range_u64(1..=(COST_PER_FUSION_UNIT - 1));
+                    set_fusion(
+                        &mut g,
+                        WireInt::from_u64(units * COST_PER_FUSION_UNIT + rem),
+                    );
+                    let err = check_genesis(Some(&g))
+                        .err()
+                        .ok_or("expected InvalidFusionAmount for non-multiple")?;
+                    if !err.is(GenesisErrorKind::InvalidFusionAmount) {
+                        return Err(format!("expected InvalidFusionAmount, got {err:?}"));
+                    }
+                }
+                3 => {
+                    // Negative fusion amount.
+                    let mag = gen.range_u64(1..=1_000_000) as i64;
+                    g.plasma_config.as_mut().unwrap().fusions[0]
+                        .as_mut()
+                        .unwrap()
+                        .amount = Some(WireInt::from_i64(-mag));
+                    let err = check_genesis(Some(&g))
+                        .err()
+                        .ok_or("expected NegativeFusion")?;
+                    if !err.is(GenesisErrorKind::NegativeFusion) {
+                        return Err(format!("expected NegativeFusion, got {err:?}"));
+                    }
+                }
+                _ => {
+                    // Strictly > 2^256 - 1.
+                    let extra = gen.range_u64(0..=1_000);
+                    set_fusion(&mut g, wire_add_u64(&wire_p256(), extra));
+                    let err = check_genesis(Some(&g))
+                        .err()
+                        .ok_or("expected AmountOverflow")?;
+                    if !err.is(GenesisErrorKind::AmountOverflow) {
+                        return Err(format!("expected AmountOverflow, got {err:?}"));
+                    }
+                }
+            }
+            Ok(())
+        },
     );
 }

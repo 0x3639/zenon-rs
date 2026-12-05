@@ -4,8 +4,6 @@
 
 use std::io::{self, Write};
 
-use clap::Command;
-
 /// Subcommand name for `license`.
 pub const LICENSE_COMMAND_NAME: &str = "license";
 
@@ -23,11 +21,6 @@ GNU General Public License for more details.
 
 You should have received chain copy of the GNU General Public License
 along with znnd. If not, see <http://www.gnu.org/licenses/>.";
-
-/// Builds the `license` clap subcommand.
-pub fn license_command() -> Command {
-    Command::new(LICENSE_COMMAND_NAME).about("Display license information")
-}
 
 /// Writes the license text (with trailing newline) to `writer`.
 pub fn write_license<W: Write>(mut writer: W) -> io::Result<()> {

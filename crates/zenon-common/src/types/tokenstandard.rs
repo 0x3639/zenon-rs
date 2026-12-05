@@ -5,12 +5,12 @@
 use std::fmt;
 use std::str::FromStr;
 
-use alloy_rlp::{BufMut, Decodable, Encodable};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto;
+use crate::rlp::{self, RlpError};
 
-use super::bech32_codec::{format_bech32, parse_bech32};
+use super::bech32::{format_bech32, parse_bech32};
 use super::TypeError;
 
 /// Bech32 human-readable part of every Zenon token standard (`"zts"` -> `"zts1..."`).
@@ -156,30 +156,37 @@ impl<'de> Deserialize<'de> for ZenonTokenStandard {
     }
 }
 
-impl Encodable for ZenonTokenStandard {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.0.as_slice().encode(out);
+impl ZenonTokenStandard {
+    /// Encodes this 10-byte ZTS as an RLP byte string (`0x8a || bytes[10]`).
+    #[inline]
+    pub fn rlp_encode(&self, out: &mut Vec<u8>) {
+        rlp::encode_bytes(&self.0, out);
     }
 
-    fn length(&self) -> usize {
-        self.0.as_slice().length()
+    /// Returns the exact RLP-encoded byte length (`11`).
+    #[inline]
+    #[must_use]
+    pub const fn rlp_encoded_len(&self) -> usize {
+        rlp::bytes_encoded_len(&self.0)
     }
-}
 
-impl Decodable for ZenonTokenStandard {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let arr: [u8; ZENON_TOKEN_STANDARD_SIZE] = Decodable::decode(buf)?;
-        Ok(Self(arr))
+    /// Decodes a 10-byte ZTS from an RLP byte string.
+    #[inline]
+    pub fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        Ok(Self(rlp::decode_fixed_bytes::<ZENON_TOKEN_STANDARD_SIZE>(
+            buf,
+        )?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::hex::decode_hex;
 
     #[test]
     fn test_zts_bech32() {
-        let pp_bytes = hex::decode("b520b446d56ef2c4a1cb").unwrap();
+        let pp_bytes = decode_hex("b520b446d56ef2c4a1cb").unwrap();
         let pp_zts = ZenonTokenStandard::from_bytes_panic(&pp_bytes);
 
         assert_eq!(

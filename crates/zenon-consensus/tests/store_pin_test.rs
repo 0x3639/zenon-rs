@@ -4,24 +4,24 @@
 //! period points, epoch points, fixed pillar readers, and chain tickers stay strictly pinned to
 //! one momentum store snapshot and never mix branches or poison cached completed points.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use num_bigint::BigInt;
-use parking_lot::Mutex;
-use zenon_chain::store::Momentum as MomentumStore;
-use zenon_chain::MomentumPool;
-use zenon_common::db::new_mem_db;
+use zenon_common::math::I512;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{new_ticker, FixedTicker, Ticker, TickerError};
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{
     pub_key_to_address, Address, Hash, PillarDelegation, PillarDelegationDetail,
 };
+use zenon_consensus::chain_ticker::{ConsensusChain, ConsensusMomentumStore};
 use zenon_consensus::storage::{
-    new_consensus_db, ConsensusDb, Point, PREFIX_EPOCH_POINT, PREFIX_PERIOD_POINT,
+    new_in_memory_consensus_db, ConsensusDb, Point, PREFIX_EPOCH_POINT, PREFIX_PERIOD_POINT,
 };
 use zenon_consensus::{
     new_chain_ticker, new_compound_points, new_period_points, ChainTicker, ConsensusApi,
@@ -142,7 +142,7 @@ impl PinTestElection {
         Arc::new(Self {
             ticker: pin_test_period_ticker(),
             chain,
-            after_election: Mutex::new(None),
+            after_election: Mutex::with_rank(None, lock_rank::L6),
         })
     }
 
@@ -152,7 +152,7 @@ impl PinTestElection {
 
     fn proof_pillar(
         &self,
-        momentum_store: &dyn MomentumStore,
+        momentum_store: &dyn ConsensusMomentumStore,
         tick: u64,
     ) -> Result<PinTestPillar, ConsensusError> {
         let proof_time = if tick >= 2 {
@@ -201,7 +201,7 @@ impl ElectionReader for PinTestElection {
 
     fn election_by_time_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         t: SystemTime,
     ) -> Result<ElectionResult, ConsensusError> {
         self.election_by_tick_at(momentum_store, self.to_tick(t))
@@ -209,7 +209,7 @@ impl ElectionReader for PinTestElection {
 
     fn election_by_tick_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         tick: u64,
     ) -> Result<ElectionResult, ConsensusError> {
         let Some(momentum_store) = momentum_store else {
@@ -231,10 +231,11 @@ impl ElectionReader for PinTestElection {
             delegations: vec![PillarDelegation::new(
                 pillar.name,
                 producer,
-                BigInt::from(pillar.weight),
+                I512::from_i64(pillar.weight),
             )],
         };
-        if let Some(hook) = self.after_election.lock().take() {
+        let hook = self.after_election.lock().take();
+        if let Some(hook) = hook {
             hook();
         }
         Ok(result)
@@ -242,7 +243,7 @@ impl ElectionReader for PinTestElection {
 
     fn delegations_by_tick_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         tick: u64,
     ) -> Result<Vec<PillarDelegationDetail>, ConsensusError> {
         let Some(momentum_store) = momentum_store else {
@@ -251,11 +252,11 @@ impl ElectionReader for PinTestElection {
         let pillar = self.proof_pillar(momentum_store, tick)?;
         let producer = pub_key_to_address(&pillar.key);
         let mut backers = HashMap::new();
-        backers.insert(producer, BigInt::from(pillar.weight));
+        backers.insert(producer, I512::from_i64(pillar.weight));
         Ok(vec![PillarDelegationDetail::new(
             pillar.name,
             producer,
-            BigInt::from(pillar.weight),
+            I512::from_i64(pillar.weight),
             backers,
         )])
     }
@@ -270,11 +271,11 @@ struct PinTestFixture {
 }
 
 impl PinTestFixture {
-    fn new(live: Arc<dyn MomentumStore>) -> Self {
+    fn new(live: Arc<dyn ConsensusMomentumStore>) -> Self {
         let genesis = pin_test_momentum(0, 1, &pin_test_common());
         let ch = MockChain::new(genesis, Some(live));
         let election = PinTestElection::new(Arc::clone(&ch));
-        let consensus_db = new_consensus_db(new_mem_db(), 16, 16);
+        let consensus_db = new_in_memory_consensus_db(16, 16);
         let period: Arc<dyn PointsReader> = new_period_points(
             Some(election.clone()),
             new_chain_ticker(ch.clone(), Arc::new(pin_test_period_ticker())),
@@ -295,7 +296,7 @@ impl PinTestFixture {
         }
     }
 
-    fn reader(&self, momentum_store: Arc<dyn MomentumStore>) -> ConsensusApi {
+    fn reader(&self, momentum_store: Arc<dyn ConsensusMomentumStore>) -> ConsensusApi {
         ConsensusApi::new(
             Some(momentum_store),
             self.election.clone(),
@@ -314,7 +315,12 @@ fn describe_point(p: Option<&Point>) -> String {
         .into_iter()
         .map(|name| {
             let d = &p.pillars[name];
-            format!("{name:?}:{}/{}/{}", d.expected_num, d.factual_num, d.weight)
+            format!(
+                "{name:?}:{}/{}/{}",
+                d.expected_num,
+                d.factual_num,
+                d.weight.to_dec_string()
+            )
         })
         .collect();
     format!(
@@ -323,17 +329,17 @@ fn describe_point(p: Option<&Point>) -> String {
         p.prev_hash.0[1],
         p.end_hash.0[0],
         p.end_hash.0[1],
-        p.total_weight,
+        p.total_weight.to_dec_string(),
         parts.join(" ")
     )
 }
 
-fn describe_weights(weights: &HashMap<String, BigInt>) -> String {
+fn describe_weights(weights: &HashMap<String, I512>) -> String {
     let mut names: Vec<&String> = weights.keys().collect();
     names.sort();
     names
         .into_iter()
-        .map(|name| format!("{name:?}:{}", weights[name]))
+        .map(|name| format!("{name:?}:{}", weights[name].to_dec_string()))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -348,10 +354,14 @@ fn describe_delegations(details: &HashMap<String, PillarDelegationDetail>) -> St
             let mut backers: Vec<String> = d
                 .backers
                 .iter()
-                .map(|(addr, amount)| format!("{addr}={amount}"))
+                .map(|(addr, amount)| format!("{addr}={}", amount.to_dec_string()))
                 .collect();
             backers.sort();
-            format!("{name:?}:{}[{}]", d.delegation.weight, backers.join(","))
+            format!(
+                "{name:?}:{}[{}]",
+                d.delegation.weight.to_dec_string(),
+                backers.join(",")
+            )
         })
         .collect::<Vec<_>>()
         .join(" ")

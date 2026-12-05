@@ -10,22 +10,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use anyhow::{anyhow, bail, Result};
 use tokio::sync::Mutex;
 use zenon_common::logs::{format_log15_utc_timestamp, targets};
-use zenon_common::metadata;
+use zenon_common::{metadata, zinfo};
 use zenon_node::node::Config;
+use zenon_node::zenon::NodeFatalPolicy;
 
 use crate::action_license::{license_action, LICENSE_COMMAND_NAME};
 use crate::action_version::{version_action, VERSION_COMMAND_NAME};
 use crate::config::init_process_logging;
+use crate::error::Result;
 use crate::flags::{
     parse_root_flags, pprof_requested, subcommand_flag_set, HELP_FLAG, PPROF_ADDR_FLAG,
     PPROF_PORT_FLAG, VERSION_FLAG,
 };
 use crate::goflag::{go_quote, ParsedFlags};
-use crate::manager::Manager;
+use crate::manager::{Manager, ZNND_FATAL_POLICY};
 use crate::templates::{render_app_help, render_subcommand_help};
+use crate::{app_bail, app_err};
 
 /// Prints the startup banner matching Go `app/cli.go:beforeAction`.
 pub fn print_startup_banner() {
@@ -49,7 +51,7 @@ pub fn before_action(flags: &ParsedFlags) {
         let listen_host = flags.string(PPROF_ADDR_FLAG);
         let port = flags.int(PPROF_PORT_FLAG);
         let address = format!("{listen_host}:{port}");
-        tracing::info!(
+        zinfo!(
             target: targets::ZENON,
             addr = format!("http://{address}/debug/pprof"),
             "pprof server requested (Go net/http/pprof is not applicable in zenon-rs)"
@@ -63,17 +65,34 @@ pub fn before_action(flags: &ParsedFlags) {
 /// process-global mutable state, so parallel tests remain completely isolated.
 /// The C-FFI layer (`crate::libznn`) holds one `AppController` inside its
 /// `OnceLock` lifecycle slot per `OWNERSHIP.tsv`.
+///
+/// Every node it builds uses the controller's [`NodeFatalPolicy`]: [`AppController::new`]
+/// (`libznn`, tests) never exits the process, and only the `znnd` binary
+/// ([`run_async`]) builds one with [`ZNND_FATAL_POLICY`].
 #[derive(Default)]
 pub struct AppController {
     manager: Mutex<Option<Arc<Manager>>>,
+    fatal_policy: NodeFatalPolicy,
 }
 
 impl AppController {
-    /// Creates an idle [`AppController`].
+    /// Creates an idle [`AppController`] whose nodes report fatal failures as errors
+    /// ([`NodeFatalPolicy::ReturnError`]).
     pub fn new() -> Self {
+        Self::with_fatal_policy(NodeFatalPolicy::ReturnError)
+    }
+
+    /// Creates an idle [`AppController`] whose nodes use `fatal_policy`.
+    pub fn with_fatal_policy(fatal_policy: NodeFatalPolicy) -> Self {
         Self {
             manager: Mutex::new(None),
+            fatal_policy,
         }
+    }
+
+    /// The [`NodeFatalPolicy`] of the nodes this controller builds.
+    pub fn fatal_policy(&self) -> NodeFatalPolicy {
+        self.fatal_policy
     }
 
     /// Starts a node from an explicit [`Config`], bypassing CLI flag parsing
@@ -85,13 +104,13 @@ impl AppController {
     pub async fn run_with_config(&self, cfg: &mut Config) -> Result<()> {
         let mut guard = self.manager.lock().await;
         if guard.is_some() {
-            bail!("node is already running");
+            app_bail!("node is already running");
         }
 
         cfg.make_paths_absolute()?;
         init_process_logging(&cfg.data_path, &cfg.log_level);
 
-        let m = Manager::from_config(cfg)?;
+        let m = Manager::from_config_with_fatal_policy(cfg, self.fatal_policy)?;
         if let Err(err) = m.start_node().await {
             let _ = m.stop().await;
             return Err(err);
@@ -131,7 +150,7 @@ impl AppController {
             Err(err) => {
                 println!("Incorrect Usage: {err}\n");
                 print!("{}", render_app_help(&bin_name));
-                return Err(anyhow!("{err}"));
+                return Err(app_err!("{err}"));
             }
         };
 
@@ -162,7 +181,7 @@ impl AppController {
                         Err(err) => {
                             println!("Incorrect Usage: {err}\n");
                             print!("{sub_help}");
-                            return Err(anyhow!("{err}"));
+                            return Err(app_err!("{err}"));
                         }
                     };
                     if sub_flags.bool(HELP_FLAG) {
@@ -174,7 +193,7 @@ impl AppController {
                         Some("help" | "h")
                     ) {
                         if let Some(topic) = sub_flags.args().get(1) {
-                            bail!("No help topic for '{topic}'");
+                            app_bail!("No help topic for '{topic}'");
                         }
                         print!("{sub_help}");
                         return Ok(());
@@ -194,7 +213,7 @@ impl AppController {
                         Err(err) => {
                             println!("Incorrect Usage: {err}\n");
                             print!("{sub_help}");
-                            return Err(anyhow!("{err}"));
+                            return Err(app_err!("{err}"));
                         }
                     };
                     if sub_flags.bool(HELP_FLAG) {
@@ -206,7 +225,7 @@ impl AppController {
                         Some("help" | "h")
                     ) {
                         if let Some(topic) = sub_flags.args().get(1) {
-                            bail!("No help topic for '{topic}'");
+                            app_bail!("No help topic for '{topic}'");
                         }
                         print!("{sub_help}");
                         return Ok(());
@@ -226,7 +245,7 @@ impl AppController {
                         Err(err) => {
                             println!("Incorrect Usage: {err}\n");
                             print!("{sub_help}");
-                            return Err(anyhow!("{err}"));
+                            return Err(app_err!("{err}"));
                         }
                     };
                     if let Some(topic) = sub_flags.args().first().map(String::as_str) {
@@ -257,27 +276,27 @@ impl AppController {
                             }
                             "help" | "h" => {
                                 if let Some(inner_topic) = sub_flags.args().get(1) {
-                                    bail!("No help topic for '{inner_topic}'");
+                                    app_bail!("No help topic for '{inner_topic}'");
                                 }
                                 print!("{sub_help}");
                                 return Ok(());
                             }
-                            other => bail!("No help topic for '{other}'"),
+                            other => app_bail!("No help topic for '{other}'"),
                         }
                     }
                     print!("{}", render_app_help(&bin_name));
                     return Ok(());
                 }
-                other => bail!("invalid command: {}", go_quote(other)),
+                other => app_bail!("invalid command: {}", go_quote(other)),
             }
         }
 
         if non_blocking {
             let mut guard = self.manager.lock().await;
             if guard.is_some() {
-                bail!("node is already running");
+                app_bail!("node is already running");
             }
-            let m = Manager::new(&flags)?;
+            let m = Manager::new_with_fatal_policy(&flags, self.fatal_policy)?;
             if let Err(err) = m.start_node().await {
                 let _ = m.stop().await;
                 return Err(err);
@@ -287,9 +306,9 @@ impl AppController {
             let m = {
                 let mut guard = self.manager.lock().await;
                 if guard.is_some() {
-                    bail!("node is already running");
+                    app_bail!("node is already running");
                 }
-                let m = Arc::new(Manager::new(&flags)?);
+                let m = Arc::new(Manager::new_with_fatal_policy(&flags, self.fatal_policy)?);
                 *guard = Some(Arc::clone(&m));
                 m
             };
@@ -330,9 +349,10 @@ impl AppController {
 }
 
 /// Parses `std::env::args()` and runs the `znnd` CLI application on the current
-/// Tokio runtime (`app.Run`).
+/// Tokio runtime (`app.Run`), exiting the process with status 2 on a fatal canonical-state
+/// failure ([`ZNND_FATAL_POLICY`], Go `log.Crit` + `os.Exit(2)`).
 pub async fn run_async() -> Result<()> {
-    let controller = AppController::new();
+    let controller = AppController::with_fatal_policy(ZNND_FATAL_POLICY);
     controller.run_args(env::args(), false).await
 }
 
@@ -362,6 +382,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_node::node::default_node_config;
 
     use super::*;
@@ -372,7 +393,7 @@ mod tests {
 
     #[test]
     fn test_run_with_config_parses_explicit_options() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = String::new();
@@ -384,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_run_with_config_invalid_options_returns_error() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = data_dir
@@ -402,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_run_with_config_process_args_have_no_effect() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = data_dir
@@ -421,7 +442,7 @@ mod tests {
 
     #[test]
     fn test_new_node_manager_from_config_resolves_empty_wallet_path() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = data_dir
@@ -449,7 +470,7 @@ mod tests {
 
     #[test]
     fn test_new_node_manager_cli_context_still_works() {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let flags = parse_root_flags(["--data", data_dir.path().to_str().unwrap()]).unwrap();
 
         let res = Manager::new(&flags);
@@ -466,7 +487,7 @@ mod tests {
             .set_manager_for_test(Some(Arc::new(Manager::empty())))
             .await;
 
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
 
@@ -484,7 +505,7 @@ mod tests {
     #[tokio::test]
     async fn test_run_with_config_failed_start_leaves_node_manager_none() {
         let controller = AppController::new();
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = data_dir
@@ -518,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn test_run_with_config_start_does_not_block() {
         let controller = AppController::new();
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
 
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
@@ -550,7 +571,7 @@ mod tests {
             .set_manager_for_test(Some(Arc::clone(&dummy)))
             .await;
 
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = data_dir.path().to_string_lossy().into_owned();
 
@@ -568,6 +589,40 @@ mod tests {
             Arc::ptr_eq(&current, &dummy),
             "nodeManager was replaced by failed second run_with_config"
         );
+    }
+
+    #[test]
+    fn only_the_znnd_binary_builds_nodes_that_exit_the_process() {
+        assert_eq!(
+            AppController::new().fatal_policy(),
+            NodeFatalPolicy::ReturnError
+        );
+        assert_eq!(
+            AppController::default().fatal_policy(),
+            NodeFatalPolicy::ReturnError
+        );
+        assert_eq!(
+            AppController::with_fatal_policy(ZNND_FATAL_POLICY).fatal_policy(),
+            NodeFatalPolicy::ExitProcess(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_with_config_builds_a_node_with_the_controller_policy() {
+        let controller = AppController::new();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
+        let mut cfg = default_node_config();
+        cfg.data_path = data_dir.path().to_string_lossy().into_owned();
+        cfg.genesis_file = String::new();
+        cfg.producer = None;
+        cfg.rpc.enable_http = false;
+        cfg.rpc.enable_ws = false;
+        cfg.net.listen_port = 0;
+
+        controller.run_with_config(&mut cfg).await.unwrap();
+        let manager = controller.current_manager().await.expect("running manager");
+        assert_eq!(manager.fatal_policy(), NodeFatalPolicy::ReturnError);
+        controller.stop().await;
     }
 
     #[tokio::test]
@@ -601,7 +656,7 @@ mod tests {
             .set_manager_for_test(Some(Arc::clone(&dummy)))
             .await;
 
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = ScratchDir::new("zenon-app-cli").unwrap();
         let err = controller
             .run_args(["znnd", "--data", data_dir.path().to_str().unwrap()], true)
             .await

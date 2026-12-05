@@ -2,7 +2,7 @@
 //!
 //! 1:1 port of Go `vm/abi/pack.go`, `vm/abi/error.go:typeCheck`, and `vm/abi/type.go:pack`.
 
-use num_bigint::BigInt;
+use zenon_common::math::I512;
 
 use super::error::AbiError;
 use super::numbers::{left_pad_bytes, right_pad_bytes, u256, WORD_SIZE};
@@ -11,7 +11,7 @@ use super::value::AbiValue;
 
 /// Packs `[length_word || right_padded_bytes]` matching Go `packBytesSlice`.
 pub(crate) fn pack_bytes_slice(bytes: &[u8], len: usize) -> Vec<u8> {
-    let length_word = u256(&BigInt::from(len));
+    let length_word = u256(I512::from_u64(len as u64));
     let padded_len = len.div_ceil(WORD_SIZE) * WORD_SIZE;
     let body = right_pad_bytes(bytes, padded_len);
     let mut out = Vec::with_capacity(WORD_SIZE + body.len());
@@ -20,8 +20,6 @@ pub(crate) fn pack_bytes_slice(bytes: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-/// Extracts raw byte slice from byte-sequence values (`Address`, `TokenStandard`, `Hash`,
-/// `Bytes`, `FixedBytes`), mirroring Go `isByteSequence`.
 fn as_byte_sequence(val: &AbiValue) -> Option<&[u8]> {
     match val {
         AbiValue::Address(a) => Some(a.as_bytes()),
@@ -32,19 +30,20 @@ fn as_byte_sequence(val: &AbiValue) -> Option<&[u8]> {
     }
 }
 
+fn type_mismatch(t: &AbiType, val: &AbiValue) -> AbiError {
+    AbiError::TypeMismatch {
+        expected: t.to_string(),
+        got: val.type_name(),
+    }
+}
+
 /// Checks that `val` is assignable to `t`, enforcing exact fixed-width sizes and recursive
 /// slice/array element shapes (`vm/abi/error.go:typeCheck` & `sliceTypeCheck`).
 pub fn type_check(t: &AbiType, val: &AbiValue) -> Result<(), AbiError> {
     match t.kind {
         AbiTypeKind::Slice | AbiTypeKind::Array => {
-            let items = match val {
-                AbiValue::Slice(v) | AbiValue::Array(v) => v,
-                _ => {
-                    return Err(AbiError::TypeMismatch {
-                        expected: t.to_string(),
-                        got: val.type_name(),
-                    });
-                }
+            let (AbiValue::Slice(items) | AbiValue::Array(items)) = val else {
+                return Err(type_mismatch(t, val));
             };
             if t.kind == AbiTypeKind::Array && items.len() != t.size {
                 return Err(AbiError::TypeMismatch {
@@ -52,9 +51,7 @@ pub fn type_check(t: &AbiType, val: &AbiValue) -> Result<(), AbiError> {
                     got: format!("[{}]", items.len()),
                 });
             }
-            let Some(elem_ty) = t.elem.as_deref() else {
-                return Err(AbiError::InvalidArrayType);
-            };
+            let elem_ty = t.elem.as_deref().ok_or(AbiError::InvalidArrayType)?;
             for item in items {
                 type_check(elem_ty, item)?;
             }
@@ -68,16 +65,10 @@ pub fn type_check(t: &AbiType, val: &AbiValue) -> Result<(), AbiError> {
                 return Err(AbiError::FixedBytesTooWide);
             }
             let Some(bytes) = as_byte_sequence(val) else {
-                return Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                });
+                return Err(type_mismatch(t, val));
             };
             if bytes.len() != t.size {
-                return Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                });
+                return Err(type_mismatch(t, val));
             }
             Ok(())
         }
@@ -92,10 +83,7 @@ pub fn type_check(t: &AbiType, val: &AbiValue) -> Result<(), AbiError> {
             if ok {
                 Ok(())
             } else {
-                Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                })
+                Err(type_mismatch(t, val))
             }
         }
         AbiTypeKind::Uint => {
@@ -109,42 +97,18 @@ pub fn type_check(t: &AbiType, val: &AbiValue) -> Result<(), AbiError> {
             if ok {
                 Ok(())
             } else {
-                Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                })
+                Err(type_mismatch(t, val))
             }
         }
-        AbiTypeKind::Bool => {
-            if matches!(val, AbiValue::Bool(_)) {
-                Ok(())
-            } else {
-                Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                })
-            }
-        }
-        AbiTypeKind::String => {
-            if matches!(val, AbiValue::String(_) | AbiValue::RawString(_)) {
-                Ok(())
-            } else {
-                Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                })
-            }
-        }
-        AbiTypeKind::Bytes => {
-            if matches!(val, AbiValue::Bytes(_)) {
-                Ok(())
-            } else {
-                Err(AbiError::TypeMismatch {
-                    expected: t.to_string(),
-                    got: val.type_name(),
-                })
-            }
-        }
+        AbiTypeKind::Bool => matches!(val, AbiValue::Bool(_))
+            .then_some(())
+            .ok_or_else(|| type_mismatch(t, val)),
+        AbiTypeKind::String => matches!(val, AbiValue::String(_) | AbiValue::RawString(_))
+            .then_some(())
+            .ok_or_else(|| type_mismatch(t, val)),
+        AbiTypeKind::Bytes => matches!(val, AbiValue::Bytes(_))
+            .then_some(())
+            .ok_or_else(|| type_mismatch(t, val)),
     }
 }
 
@@ -162,7 +126,7 @@ pub(crate) fn pack_element(t: &AbiType, val: &AbiValue) -> Result<Vec<u8>, AbiEr
             Ok(left_pad_bytes(bytes, WORD_SIZE))
         }
         AbiTypeKind::Bool => match val {
-            AbiValue::Bool(true) => Ok(u256(&BigInt::from(1u8)).to_vec()),
+            AbiValue::Bool(true) => Ok(u256(I512::ONE).to_vec()),
             AbiValue::Bool(false) => Ok(vec![0u8; WORD_SIZE]),
             _ => Err(AbiError::PackFailed),
         },
@@ -180,19 +144,19 @@ pub(crate) fn pack_element(t: &AbiType, val: &AbiValue) -> Result<Vec<u8>, AbiEr
 
 /// Packs an integer value into a 32-byte ABI word (`vm/abi/pack.go:packNum`).
 pub(crate) fn pack_num(val: &AbiValue) -> Result<Vec<u8>, AbiError> {
-    let word = match val {
-        AbiValue::Uint8(n) => u256(&BigInt::from(*n)),
-        AbiValue::Uint16(n) => u256(&BigInt::from(*n)),
-        AbiValue::Uint32(n) => u256(&BigInt::from(*n)),
-        AbiValue::Uint64(n) => u256(&BigInt::from(*n)),
-        AbiValue::Int8(n) => u256(&BigInt::from(*n)),
-        AbiValue::Int16(n) => u256(&BigInt::from(*n)),
-        AbiValue::Int32(n) => u256(&BigInt::from(*n)),
-        AbiValue::Int64(n) => u256(&BigInt::from(*n)),
-        AbiValue::BigInt(n) => u256(n),
+    let n = match *val {
+        AbiValue::Uint8(n) => I512::from_u64(u64::from(n)),
+        AbiValue::Uint16(n) => I512::from_u64(u64::from(n)),
+        AbiValue::Uint32(n) => I512::from_u64(u64::from(n)),
+        AbiValue::Uint64(n) => I512::from_u64(n),
+        AbiValue::Int8(n) => I512::from_i64(i64::from(n)),
+        AbiValue::Int16(n) => I512::from_i64(i64::from(n)),
+        AbiValue::Int32(n) => I512::from_i64(i64::from(n)),
+        AbiValue::Int64(n) => I512::from_i64(n),
+        AbiValue::BigInt(n) => n,
         _ => return Err(AbiError::PackFailed),
     };
-    Ok(word.to_vec())
+    Ok(u256(n).to_vec())
 }
 
 /// Packs `val` according to `t`, preserving Go's inline `T[N]` encoding for arrays of dynamic
@@ -200,9 +164,8 @@ pub(crate) fn pack_num(val: &AbiValue) -> Result<Vec<u8>, AbiError> {
 pub fn pack_value(t: &AbiType, val: &AbiValue) -> Result<Vec<u8>, AbiError> {
     type_check(t, val)?;
     if t.kind == AbiTypeKind::Slice || t.kind == AbiTypeKind::Array {
-        let items = match val {
-            AbiValue::Slice(v) | AbiValue::Array(v) => v,
-            _ => return Err(AbiError::PackFailed),
+        let (AbiValue::Slice(items) | AbiValue::Array(items)) = val else {
+            return Err(AbiError::PackFailed);
         };
         let elem_ty = t.elem.as_deref().ok_or(AbiError::InvalidArrayType)?;
         let offset_req = elem_ty.requires_length_prefix();
@@ -217,7 +180,7 @@ pub fn pack_value(t: &AbiType, val: &AbiValue) -> Result<Vec<u8>, AbiError> {
         for item in items {
             let encoded = pack_value(elem_ty, item)?;
             if offset_req {
-                offsets.extend_from_slice(&u256(&BigInt::from(offset)));
+                offsets.extend_from_slice(&u256(I512::from_u64(offset as u64)));
                 offset += encoded.len();
             }
             packed.extend_from_slice(&encoded);

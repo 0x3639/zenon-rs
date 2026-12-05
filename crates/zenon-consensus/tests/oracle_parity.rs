@@ -2,11 +2,14 @@
 //! in `testdata/vectors/consensus.json` (generated from `go-zenon/dev` commit
 //! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use num_bigint::BigInt;
 use serde::Deserialize;
+use zenon_common::encoding::hex::decode_hex as hex_decode;
+use zenon_common::math::I512;
 use zenon_common::params::ConsensusConfig;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{Address, Hash, HashHeight, PillarDelegation, ZNN_TOKEN_STANDARD};
@@ -32,8 +35,12 @@ fn decode_hex(s: &str) -> Vec<u8> {
     if s.is_empty() {
         Vec::new()
     } else {
-        hex::decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
+        hex_decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
     }
+}
+
+fn parse_i512(s: &str) -> I512 {
+    I512::from_dec_str(s).unwrap_or_else(|e| panic!("invalid I512 {s:?}: {e}"))
 }
 
 #[derive(Deserialize)]
@@ -65,7 +72,7 @@ impl ConsensusPillarInput {
         PillarDelegation::new(
             self.name.clone(),
             Address::parse(&self.producing).unwrap(),
-            self.weight_dec.parse::<BigInt>().unwrap(),
+            parse_i512(&self.weight_dec),
         )
     }
 }
@@ -111,7 +118,7 @@ impl ConsensusStoragePointVector {
                 ProducerDetail::new(
                     entry.expected_num,
                     entry.factual_num,
-                    entry.weight_dec.parse::<BigInt>().unwrap(),
+                    parse_i512(&entry.weight_dec),
                 ),
             );
         }
@@ -119,7 +126,7 @@ impl ConsensusStoragePointVector {
             prev_hash: Hash::from_hex(&self.prev_hash).unwrap(),
             end_hash: Hash::from_hex(&self.end_hash).unwrap(),
             pillars,
-            total_weight: self.total_weight_dec.parse::<BigInt>().unwrap(),
+            total_weight: parse_i512(&self.total_weight_dec),
         }
     }
 }
@@ -311,7 +318,7 @@ fn oracle_storage_point_decode_edge_cases() {
             prev_hash: Hash::from_hex(&v.initial_prev_hash).unwrap(),
             end_hash: Hash::from_hex(&v.initial_end_hash).unwrap(),
             pillars: HashMap::new(),
-            total_weight: BigInt::ZERO,
+            total_weight: I512::ZERO,
         };
         let raw = decode_hex(&v.proto_hex);
         let res = recv.unmarshal_into(&raw);
@@ -345,7 +352,7 @@ fn oracle_storage_point_decode_edge_cases() {
         );
         assert_eq!(
             recv.total_weight,
-            v.decoded_total_weight_dec.parse::<BigInt>().unwrap(),
+            parse_i512(&v.decoded_total_weight_dec),
             "decoded total_weight mismatch for {}",
             v.name
         );
@@ -362,7 +369,7 @@ fn oracle_storage_point_decode_edge_cases() {
                 .unwrap_or_else(|| panic!("missing pillar {} in {}", entry.name, v.name));
             assert_eq!(got.expected_num, entry.expected_num);
             assert_eq!(got.factual_num, entry.factual_num);
-            assert_eq!(got.weight, entry.weight_dec.parse::<BigInt>().unwrap());
+            assert_eq!(got.weight, parse_i512(&entry.weight_dec));
         }
     }
 }

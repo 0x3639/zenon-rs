@@ -5,18 +5,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use num_bigint::BigInt;
-use prost::Message;
 use serde::Deserialize;
 
 use zenon_common::bytes::{
-    big_int_to_bytes, big_int_to_minimal_bytes, bytes_to_big_int, opt_big_int_to_bytes,
+    bytes_to_wire_int, i512_to_minimal_bytes, opt_wire_int_to_bytes, wire_int_to_bytes,
 };
 use zenon_common::crypto;
-use zenon_common::db::{
-    apply_patch, debug_db, debug_patch, new_mem_db, patch_hash, prefix_patch_values, remove_keys,
-    rollback_patch, Patch,
-};
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::math::{WireInt, I512};
 use zenon_common::types::{
     de_proto_address, de_proto_hash, default_implemented_sporks_map, deserialize_account_header,
     deserialize_hash_height, is_embedded_address, pub_key_to_address, sort_pd_by_weight,
@@ -378,8 +374,12 @@ fn load_vectors() -> CryptoTypesVectors {
     serde_json::from_str(&raw).expect("failed to parse crypto_types.json")
 }
 
-fn parse_bigint(s: &str) -> BigInt {
-    BigInt::parse_bytes(s.as_bytes(), 10).unwrap_or_else(|| panic!("invalid bigint: {s}"))
+fn parse_i512(s: &str) -> I512 {
+    I512::from_dec_str(s).unwrap_or_else(|e| panic!("invalid I512 {s}: {e}"))
+}
+
+fn parse_wire_int(s: &str) -> WireInt {
+    WireInt::from_dec_str(s).unwrap_or_else(|e| panic!("invalid WireInt {s}: {e}"))
 }
 
 #[test]
@@ -391,25 +391,25 @@ fn oracle_parity_hashes() {
         let parts_owned: Vec<Vec<u8>> = tc
             .inputs_hex
             .iter()
-            .map(|h| hex::decode(h).unwrap())
+            .map(|h| decode_hex(h).unwrap())
             .collect();
         let parts: Vec<&[u8]> = parts_owned.iter().map(|p| p.as_slice()).collect();
         let joined: Vec<u8> = parts_owned.iter().flatten().copied().collect();
 
         assert_eq!(
-            hex::encode(crypto::hash(&parts)),
+            encode_hex(&crypto::hash(&parts)),
             tc.sha3_256_hex,
             "sha3_256 mismatch for {}",
             tc.name
         );
         assert_eq!(
-            hex::encode(crypto::keccak256(&parts)),
+            encode_hex(&crypto::keccak256(&parts)),
             tc.keccak256_hex,
             "keccak256 mismatch for {}",
             tc.name
         );
         assert_eq!(
-            hex::encode(crypto::hash_sha256(&parts)),
+            encode_hex(&crypto::hash_sha256(&parts)),
             tc.sha256_hex,
             "sha256 mismatch for {}",
             tc.name
@@ -424,7 +424,7 @@ fn oracle_parity_hashes() {
             tc.name
         );
         let proto_bytes = th.to_proto().encode_to_vec();
-        assert_eq!(hex::encode(&proto_bytes), tc.proto_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&proto_bytes), tc.proto_hex, "{}", tc.name);
 
         let decoded_pb = HashProto::decode(proto_bytes.as_slice()).unwrap();
         assert_eq!(de_proto_hash(Some(&decoded_pb)).unwrap(), th);
@@ -435,7 +435,7 @@ fn oracle_parity_hashes() {
     assert_eq!(ZERO_HASH.is_zero(), v.zero_hash.is_zero);
     assert_eq!(serde_json::to_string(&ZERO_HASH).unwrap(), v.zero_hash.json);
     assert_eq!(
-        hex::encode(ZERO_HASH.to_proto().encode_to_vec()),
+        encode_hex(&ZERO_HASH.to_proto().encode_to_vec()),
         v.zero_hash.proto_hex
     );
 
@@ -460,7 +460,7 @@ fn oracle_parity_hashes() {
 
     // Hash DeProto invalid cases
     for tc in &v.hash_deproto_invalid_cases {
-        let raw = hex::decode(&tc.proto_hex).unwrap();
+        let raw = decode_hex(&tc.proto_hex).unwrap();
         let pb = HashProto::decode(raw.as_slice()).unwrap();
         let err = de_proto_hash(Some(&pb)).unwrap_err();
         assert_eq!(err.to_string(), tc.error, "{}", tc.name);
@@ -473,7 +473,7 @@ fn oracle_parity_addresses() {
 
     let check_addr_vec = |addr: Address, expected: &AddressVector| {
         assert_eq!(
-            hex::encode(addr.bytes()),
+            encode_hex(addr.bytes()),
             expected.raw_bytes_hex,
             "{}",
             expected.name
@@ -494,7 +494,7 @@ fn oracle_parity_addresses() {
         );
         let proto_bytes = addr.to_proto().encode_to_vec();
         assert_eq!(
-            hex::encode(&proto_bytes),
+            encode_hex(&proto_bytes),
             expected.proto_hex,
             "{}",
             expected.name
@@ -526,7 +526,7 @@ fn oracle_parity_addresses() {
         };
         assert_eq!(EMBEDDED_CONTRACTS[idx], constant, "order mismatch at {idx}");
         assert_eq!(
-            hex::encode(constant.bytes()),
+            encode_hex(constant.bytes()),
             tc.raw_bytes_hex,
             "{}",
             tc.name
@@ -546,7 +546,7 @@ fn oracle_parity_addresses() {
             tc.name
         );
         assert_eq!(
-            hex::encode(constant.to_proto().encode_to_vec()),
+            encode_hex(&constant.to_proto().encode_to_vec()),
             tc.proto_hex,
             "{}",
             tc.name
@@ -555,15 +555,15 @@ fn oracle_parity_addresses() {
 
     // PubKeyToAddress
     for tc in &v.pubkey_to_address {
-        let pubkey = hex::decode(&tc.pubkey_hex).unwrap();
+        let pubkey = decode_hex(&tc.pubkey_hex).unwrap();
         assert_eq!(
-            hex::encode(crypto::hash_bytes(&pubkey)),
+            encode_hex(&crypto::hash_bytes(&pubkey)),
             tc.sha3_256_hex,
             "{}",
             tc.name
         );
         let addr = pub_key_to_address(&pubkey);
-        assert_eq!(hex::encode(addr.bytes()), tc.raw_bytes_hex, "{}", tc.name);
+        assert_eq!(encode_hex(addr.bytes()), tc.raw_bytes_hex, "{}", tc.name);
         assert_eq!(addr.to_string(), tc.bech32, "{}", tc.name);
         assert_eq!(is_embedded_address(addr), tc.is_embedded, "{}", tc.name);
         assert_eq!(
@@ -573,7 +573,7 @@ fn oracle_parity_addresses() {
             tc.name
         );
         assert_eq!(
-            hex::encode(addr.to_proto().encode_to_vec()),
+            encode_hex(&addr.to_proto().encode_to_vec()),
             tc.proto_hex,
             "{}",
             tc.name
@@ -587,7 +587,7 @@ fn oracle_parity_addresses() {
         if tc.valid {
             let a = res.unwrap();
             assert_eq!(
-                hex::encode(a.bytes()),
+                encode_hex(a.bytes()),
                 tc.raw_bytes_hex.as_deref().unwrap(),
                 "{}",
                 tc.name
@@ -609,7 +609,7 @@ fn oracle_parity_addresses() {
 
     // Address DeProto invalid cases
     for tc in &v.address_deproto_invalid_cases {
-        let raw = hex::decode(&tc.proto_hex).unwrap();
+        let raw = decode_hex(&tc.proto_hex).unwrap();
         let pb = AddressProto::decode(raw.as_slice()).unwrap();
         let err = de_proto_address(Some(&pb)).unwrap_err();
         assert_eq!(err.to_string(), tc.error, "{}", tc.name);
@@ -627,7 +627,7 @@ fn oracle_parity_tokens() {
             "EMPTY" => ZERO_TOKEN_STANDARD,
             other => panic!("unexpected token constant {other}"),
         };
-        assert_eq!(hex::encode(zts.bytes()), tc.raw_bytes_hex, "{}", tc.name);
+        assert_eq!(encode_hex(zts.bytes()), tc.raw_bytes_hex, "{}", tc.name);
         assert_eq!(zts.to_string(), tc.bech32, "{}", tc.name);
         assert_eq!(serde_json::to_string(&zts).unwrap(), tc.json, "{}", tc.name);
     }
@@ -636,17 +636,17 @@ fn oracle_parity_tokens() {
         let parts_owned: Vec<Vec<u8>> = tc
             .inputs_hex
             .iter()
-            .map(|h| hex::decode(h).unwrap())
+            .map(|h| decode_hex(h).unwrap())
             .collect();
         let parts: Vec<&[u8]> = parts_owned.iter().map(|p| p.as_slice()).collect();
         assert_eq!(
-            hex::encode(crypto::hash(&parts)),
+            encode_hex(&crypto::hash(&parts)),
             tc.sha3_256_hex,
             "{}",
             tc.name
         );
         let zts = ZenonTokenStandard::new(&parts);
-        assert_eq!(hex::encode(zts.bytes()), tc.raw_bytes_hex, "{}", tc.name);
+        assert_eq!(encode_hex(zts.bytes()), tc.raw_bytes_hex, "{}", tc.name);
         assert_eq!(zts.to_string(), tc.bech32, "{}", tc.name);
         assert_eq!(serde_json::to_string(&zts).unwrap(), tc.json, "{}", tc.name);
     }
@@ -657,7 +657,7 @@ fn oracle_parity_tokens() {
         if tc.valid {
             let z = res.unwrap();
             assert_eq!(
-                hex::encode(z.bytes()),
+                encode_hex(z.bytes()),
                 tc.raw_bytes_hex.as_deref().unwrap(),
                 "{}",
                 tc.name
@@ -679,9 +679,9 @@ fn oracle_parity_hash_heights_and_account_headers() {
     for tc in &v.hash_heights {
         let hh = HashHeight::new(Hash::from_hex(&tc.hash_hex).unwrap(), tc.height);
         assert_eq!(hh.is_zero(), tc.is_zero, "{}", tc.name);
-        assert_eq!(hex::encode(hh.bytes()), tc.raw_bytes_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&hh.bytes()), tc.raw_bytes_hex, "{}", tc.name);
         let ser = hh.serialize();
-        assert_eq!(hex::encode(&ser), tc.proto_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&ser), tc.proto_hex, "{}", tc.name);
         assert_eq!(deserialize_hash_height(&ser).unwrap(), hh, "{}", tc.name);
         assert_eq!(serde_json::to_string(&hh).unwrap(), tc.json, "{}", tc.name);
         let from_json: HashHeight = serde_json::from_str(&tc.json).unwrap();
@@ -693,9 +693,9 @@ fn oracle_parity_hash_heights_and_account_headers() {
             Address::parse(&tc.address).unwrap(),
             HashHeight::new(Hash::from_hex(&tc.hash_hex).unwrap(), tc.height),
         );
-        assert_eq!(hex::encode(ah.bytes()), tc.raw_bytes_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&ah.bytes()), tc.raw_bytes_hex, "{}", tc.name);
         let ser = ah.serialize();
-        assert_eq!(hex::encode(&ser), tc.proto_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&ser), tc.proto_hex, "{}", tc.name);
         assert_eq!(deserialize_account_header(&ser).unwrap(), ah, "{}", tc.name);
         assert_eq!(serde_json::to_string(&ah).unwrap(), tc.json, "{}", tc.name);
         let from_json: AccountHeader = serde_json::from_str(&tc.json).unwrap();
@@ -730,16 +730,16 @@ fn oracle_parity_sporks_and_pillar_delegations() {
         let id = Hash::from_hex(&tc.id_hex).unwrap();
         let mut expected_key = vec![0x01u8];
         expected_key.extend_from_slice(id.bytes());
-        assert_eq!(hex::encode(expected_key), tc.storage_key_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&expected_key), tc.storage_key_hex, "{}", tc.name);
     }
 
     // PillarDelegation
     for tc in &v.pillar_delegations {
         let producing = Address::parse(&tc.producing).unwrap();
-        let weight = parse_bigint(&tc.weight_dec);
-        let pd = PillarDelegation::new(&tc.pillar_name, producing, weight.clone());
+        let weight = parse_i512(&tc.weight_dec);
+        let pd = PillarDelegation::new(&tc.pillar_name, producing, weight);
         assert_eq!(
-            hex::encode(big_int_to_minimal_bytes(&weight)),
+            encode_hex(&i512_to_minimal_bytes(&weight)),
             tc.weight_bytes_hex,
             "{}",
             tc.name
@@ -760,7 +760,7 @@ fn oracle_parity_sporks_and_pillar_delegations() {
             PillarDelegation::new(
                 &it.name,
                 Address::parse(&it.producing).unwrap(),
-                parse_bigint(&it.weight_dec),
+                parse_i512(&it.weight_dec),
             )
         })
         .collect();
@@ -783,7 +783,7 @@ fn oracle_parity_sporks_and_pillar_delegations() {
             PillarDelegation::new(
                 &it.name,
                 Address::parse(&it.producing).unwrap(),
-                parse_bigint(&it.weight_dec),
+                parse_i512(&it.weight_dec),
             )
         })
         .collect();
@@ -799,14 +799,14 @@ fn oracle_parity_sporks_and_pillar_delegations() {
     let mut pdd1 = PillarDelegationDetail::new(
         "TEST-pillar-1",
         pillar1,
-        BigInt::from(1000),
-        HashMap::from([(user1, BigInt::from(700)), (user2, BigInt::from(300))]),
+        I512::from_u64(1000),
+        HashMap::from([(user1, I512::from_u64(700)), (user2, I512::from_u64(300))]),
     );
     let pdd2 = PillarDelegationDetail::new(
         "TEST-pillar-1",
         pillar1,
-        BigInt::from(505),
-        HashMap::from([(user2, BigInt::from(205)), (user3, BigInt::from(300))]),
+        I512::from_u64(505),
+        HashMap::from([(user2, I512::from_u64(205)), (user3, I512::from_u64(300))]),
     );
     pdd1.merge(&pdd2);
 
@@ -854,7 +854,7 @@ fn oracle_parity_sporks_and_pillar_delegations() {
         }
         for d in &tc.delegations {
             let _ = Address::parse(&d.producing).unwrap();
-            let _ = parse_bigint(&d.weight_dec);
+            let _ = parse_i512(&d.weight_dec);
         }
     }
     for tc in &v.consensus_point_cases {
@@ -870,9 +870,9 @@ fn oracle_parity_sporks_and_pillar_delegations() {
             "{}",
             tc.name
         );
-        let _ = parse_bigint(&tc.total_weight_dec);
+        let _ = parse_i512(&tc.total_weight_dec);
         for item in &tc.content {
-            let _ = parse_bigint(&item.weight_dec);
+            let _ = parse_i512(&item.weight_dec);
         }
     }
 }
@@ -884,14 +884,14 @@ fn oracle_parity_common_bigint_bytes() {
 
     for tc in &v.common_bigint_bytes {
         let encoded = if tc.is_nil {
-            opt_big_int_to_bytes(None)
+            opt_wire_int_to_bytes(None)
         } else {
-            let n = parse_bigint(&tc.value_dec);
-            big_int_to_bytes(&n)
+            let n = parse_wire_int(&tc.value_dec);
+            wire_int_to_bytes(&n)
         };
-        assert_eq!(hex::encode(&encoded), tc.encoded_hex, "{}", tc.name);
+        assert_eq!(encode_hex(&encoded), tc.encoded_hex, "{}", tc.name);
 
-        let decoded = bytes_to_big_int(&encoded);
+        let decoded = bytes_to_wire_int(&encoded);
         assert_eq!(decoded.to_string(), tc.decoded_dec, "{}", tc.name);
     }
 }
@@ -906,8 +906,8 @@ fn oracle_parity_secp256k1_recover() {
     assert_eq!(v.secp256k1_recover_cases.len(), 23);
 
     for tc in &v.secp256k1_recover_cases {
-        let msg = hex::decode(&tc.msg_hex).unwrap();
-        let sig = hex::decode(&tc.sig_hex).unwrap();
+        let msg = decode_hex(&tc.msg_hex).unwrap();
+        let sig = decode_hex(&tc.sig_hex).unwrap();
         let res = crypto::secp256k1_recover_pubkey(&msg, &sig);
         assert_eq!(
             res.is_ok(),
@@ -918,7 +918,7 @@ fn oracle_parity_secp256k1_recover() {
         );
         if tc.valid {
             assert_eq!(
-                hex::encode(res.unwrap()),
+                encode_hex(&res.unwrap()),
                 tc.recovered_pubkey_65_hex.as_deref().unwrap(),
                 "secp256k1_recover pubkey mismatch for {}",
                 tc.name
@@ -933,7 +933,7 @@ fn oracle_parity_secp256k1_decompress() {
     assert_eq!(v.secp256k1_decompress_cases.len(), 15);
 
     for tc in &v.secp256k1_decompress_cases {
-        let compressed = hex::decode(&tc.compressed_hex).unwrap();
+        let compressed = decode_hex(&tc.compressed_hex).unwrap();
         let padded = crypto::secp256k1_decompress_pubkey(&compressed);
         let unpadded = crypto::secp256k1_decompress_pubkey_minimal_coords(&compressed);
         assert_eq!(
@@ -954,13 +954,13 @@ fn oracle_parity_secp256k1_decompress() {
             let p = padded.unwrap();
             let u = unpadded.unwrap();
             assert_eq!(
-                hex::encode(p),
+                encode_hex(&p),
                 tc.uncompressed_padded_hex.as_deref().unwrap(),
                 "padded mismatch for {}",
                 tc.name
             );
             assert_eq!(
-                hex::encode(&u),
+                encode_hex(&u),
                 tc.uncompressed_unpadded_hex.as_deref().unwrap(),
                 "unpadded mismatch for {}",
                 tc.name
@@ -978,9 +978,9 @@ fn oracle_parity_bip340_schnorr() {
     assert_eq!(v.bip340_schnorr_cases.len(), 19);
 
     for tc in &v.bip340_schnorr_cases {
-        let msg = hex::decode(&tc.msg_hex).unwrap();
-        let pk = hex::decode(&tc.pubkey_hex).unwrap();
-        let sig = hex::decode(&tc.sig_hex).unwrap();
+        let msg = decode_hex(&tc.msg_hex).unwrap();
+        let pk = decode_hex(&tc.pubkey_hex).unwrap();
+        let sig = decode_hex(&tc.sig_hex).unwrap();
 
         assert_eq!(
             crypto::bip340_parse_pubkey(&pk).is_ok(),
@@ -1006,9 +1006,9 @@ fn oracle_parity_ed25519_verify_and_point_lock() {
     assert_eq!(v.ed25519_point_lock_cases.len(), 21);
 
     for tc in &v.ed25519_verify_cases {
-        let pk = hex::decode(&tc.pubkey_hex).unwrap();
-        let msg = hex::decode(&tc.msg_hex).unwrap();
-        let sig = hex::decode(&tc.sig_hex).unwrap();
+        let pk = decode_hex(&tc.pubkey_hex).unwrap();
+        let msg = decode_hex(&tc.msg_hex).unwrap();
+        let sig = decode_hex(&tc.sig_hex).unwrap();
         assert_eq!(
             crypto::ed25519_verify(&pk, &msg, &sig),
             tc.valid,
@@ -1018,7 +1018,7 @@ fn oracle_parity_ed25519_verify_and_point_lock() {
     }
 
     for tc in &v.ed25519_point_lock_cases {
-        let lock = hex::decode(&tc.point_lock_hex).unwrap();
+        let lock = decode_hex(&tc.point_lock_hex).unwrap();
         let res = crypto::check_ed25519_point_lock(&lock);
         assert_eq!(
             res.is_ok(),
@@ -1055,8 +1055,8 @@ fn oracle_parity_secp256k1_point_scalar() {
     assert_eq!(v.secp256k1_point_scalar_cases.len(), 14);
 
     for tc in &v.secp256k1_point_scalar_cases {
-        let point = hex::decode(&tc.point_lock_hex).unwrap();
-        let scalar = hex::decode(&tc.scalar_hex).unwrap();
+        let point = decode_hex(&tc.point_lock_hex).unwrap();
+        let scalar = decode_hex(&tc.scalar_hex).unwrap();
         let res = crypto::secp256k1_verify_point_scalar(&point, &scalar);
         assert_eq!(
             res.is_ok(),
@@ -1086,7 +1086,7 @@ fn oracle_parity_base64_std() {
         if tc.valid {
             let decoded = res.unwrap();
             assert_eq!(
-                hex::encode(&decoded),
+                encode_hex(&decoded),
                 tc.decoded_hex,
                 "base64 decoded_hex mismatch for {}",
                 tc.name
@@ -1120,7 +1120,7 @@ fn oracle_parity_bech32_pad_and_bech32m_decode() {
                 if tc.valid {
                     let addr = res.unwrap();
                     assert_eq!(
-                        hex::encode(addr.bytes()),
+                        encode_hex(addr.bytes()),
                         tc.raw_bytes_hex.as_deref().unwrap(),
                         "raw_bytes mismatch for {}",
                         tc.name
@@ -1145,7 +1145,7 @@ fn oracle_parity_bech32_pad_and_bech32m_decode() {
                 if tc.valid {
                     let zts = res.unwrap();
                     assert_eq!(
-                        hex::encode(zts.bytes()),
+                        encode_hex(zts.bytes()),
                         tc.raw_bytes_hex.as_deref().unwrap(),
                         "raw_bytes mismatch for {}",
                         tc.name
@@ -1160,254 +1160,5 @@ fn oracle_parity_bech32_pad_and_bech32m_decode() {
             }
             other => panic!("unexpected bech32_pad_cases kind {other}"),
         }
-    }
-}
-
-// ============================================================================
-// Patch & DB golden vector parity (`testdata/vectors/patch_db.json`)
-// ============================================================================
-
-#[derive(Deserialize)]
-struct PatchDbVectors {
-    patches: Vec<PatchVector>,
-    prefix_patch_values: Vec<PrefixPatchValuesVector>,
-    remove_keys: Vec<RemoveKeysVector>,
-    rollback_scenarios: Vec<RollbackScenarioVector>,
-    malformed_patch_dumps: Vec<MalformedPatchDumpVector>,
-}
-
-#[derive(Deserialize)]
-struct PatchOpVector {
-    op: String,
-    key_hex: String,
-    #[serde(default)]
-    value_hex: String,
-}
-
-#[derive(Deserialize)]
-struct PatchVector {
-    name: String,
-    ops: Vec<PatchOpVector>,
-    op_count: usize,
-    dump_len: usize,
-    dump_hex: String,
-    patch_hash: String,
-    debug_text: String,
-}
-
-#[derive(Deserialize)]
-struct PrefixPatchValuesVector {
-    name: String,
-    prefix_hex: String,
-    input_ops: Vec<PatchOpVector>,
-    output_dump_hex: String,
-    output_patch_hash: String,
-    output_debug_text: String,
-}
-
-#[derive(Deserialize)]
-struct RemoveKeysVector {
-    name: String,
-    input_ops: Vec<PatchOpVector>,
-    removed_keys_hex: Vec<String>,
-    output_dump_hex: String,
-    output_patch_hash: String,
-    output_debug_text: String,
-}
-
-#[derive(Deserialize)]
-struct KvHex {
-    key_hex: String,
-    value_hex: String,
-}
-
-#[derive(Deserialize)]
-struct RollbackScenarioVector {
-    name: String,
-    initial_db: Vec<KvHex>,
-    mutations: Vec<PatchOpVector>,
-    forward_dump_hex: String,
-    forward_patch_hash: String,
-    forward_debug_text: String,
-    rollback_dump_hex: String,
-    rollback_patch_hash: String,
-    rollback_debug_text: String,
-}
-
-#[derive(Deserialize)]
-struct MalformedPatchDumpVector {
-    name: String,
-    dump_hex: String,
-    accepted: bool,
-    #[allow(dead_code)]
-    error: Option<String>,
-}
-
-fn build_patch(ops: &[PatchOpVector]) -> Patch {
-    let mut p = Patch::new();
-    for op in ops {
-        let key = hex::decode(&op.key_hex).unwrap();
-        match op.op.as_str() {
-            "put" => {
-                let value = hex::decode(&op.value_hex).unwrap();
-                p.put(&key, &value);
-            }
-            "delete" => p.delete(&key),
-            other => panic!("unexpected patch op {other}"),
-        }
-    }
-    p
-}
-
-#[test]
-fn oracle_parity_patch_db() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vectors/patch_db.json");
-    let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let v: PatchDbVectors = serde_json::from_str(&raw).expect("failed to parse patch_db.json");
-
-    assert!(!v.patches.is_empty());
-    for tc in &v.patches {
-        let p = build_patch(&tc.ops);
-        assert_eq!(p.len(), tc.op_count, "op_count mismatch for {}", tc.name);
-        assert_eq!(
-            p.dump().len(),
-            tc.dump_len,
-            "dump_len mismatch for {}",
-            tc.name
-        );
-        assert_eq!(
-            hex::encode(p.dump()),
-            tc.dump_hex,
-            "dump_hex mismatch for {}",
-            tc.name
-        );
-        assert_eq!(
-            patch_hash(&p).to_string(),
-            tc.patch_hash,
-            "patch_hash mismatch for {}",
-            tc.name
-        );
-        assert_eq!(
-            debug_patch(&p),
-            tc.debug_text,
-            "debug_text mismatch for {}",
-            tc.name
-        );
-
-        let roundtrip = Patch::from_dump(p.dump()).unwrap();
-        assert_eq!(roundtrip.len(), tc.op_count, "roundtrip len {}", tc.name);
-        assert_eq!(roundtrip.dump(), p.dump(), "roundtrip dump {}", tc.name);
-        assert_eq!(
-            debug_patch(&roundtrip),
-            tc.debug_text,
-            "roundtrip debug {}",
-            tc.name
-        );
-    }
-
-    assert!(!v.prefix_patch_values.is_empty());
-    for tc in &v.prefix_patch_values {
-        let input = build_patch(&tc.input_ops);
-        let prefix = hex::decode(&tc.prefix_hex).unwrap();
-        let out = prefix_patch_values(&input, &prefix);
-        assert_eq!(hex::encode(out.dump()), tc.output_dump_hex, "{}", tc.name);
-        assert_eq!(
-            patch_hash(&out).to_string(),
-            tc.output_patch_hash,
-            "{}",
-            tc.name
-        );
-        assert_eq!(debug_patch(&out), tc.output_debug_text, "{}", tc.name);
-    }
-
-    assert!(!v.remove_keys.is_empty());
-    for tc in &v.remove_keys {
-        let input = build_patch(&tc.input_ops);
-        let removed_owned: Vec<Vec<u8>> = tc
-            .removed_keys_hex
-            .iter()
-            .map(|h| hex::decode(h).unwrap())
-            .collect();
-        let removed_refs: Vec<&[u8]> = removed_owned.iter().map(|b| b.as_slice()).collect();
-        let out = remove_keys(&input, &removed_refs);
-        assert_eq!(hex::encode(out.dump()), tc.output_dump_hex, "{}", tc.name);
-        assert_eq!(
-            patch_hash(&out).to_string(),
-            tc.output_patch_hash,
-            "{}",
-            tc.name
-        );
-        assert_eq!(debug_patch(&out), tc.output_debug_text, "{}", tc.name);
-    }
-
-    assert!(!v.rollback_scenarios.is_empty());
-    for tc in &v.rollback_scenarios {
-        let base = new_mem_db();
-        for kv in &tc.initial_db {
-            base.put(
-                &hex::decode(&kv.key_hex).unwrap(),
-                &hex::decode(&kv.value_hex).unwrap(),
-            )
-            .unwrap();
-        }
-        let initial_dump = debug_db(&*base);
-
-        let snap = base.snapshot();
-        for m in &tc.mutations {
-            let key = hex::decode(&m.key_hex).unwrap();
-            match m.op.as_str() {
-                "put" => snap.put(&key, &hex::decode(&m.value_hex).unwrap()).unwrap(),
-                "delete" => snap.delete(&key).unwrap(),
-                other => panic!("unexpected mutation op {other}"),
-            }
-        }
-        let forward = snap.changes().unwrap();
-        assert_eq!(
-            hex::encode(forward.dump()),
-            tc.forward_dump_hex,
-            "{}",
-            tc.name
-        );
-        assert_eq!(
-            patch_hash(&forward).to_string(),
-            tc.forward_patch_hash,
-            "{}",
-            tc.name
-        );
-        assert_eq!(debug_patch(&forward), tc.forward_debug_text, "{}", tc.name);
-
-        let rb = rollback_patch(&*base, &forward).unwrap();
-        assert_eq!(hex::encode(rb.dump()), tc.rollback_dump_hex, "{}", tc.name);
-        assert_eq!(
-            patch_hash(&rb).to_string(),
-            tc.rollback_patch_hash,
-            "{}",
-            tc.name
-        );
-        assert_eq!(debug_patch(&rb), tc.rollback_debug_text, "{}", tc.name);
-
-        // Applying rollback to the mutated snapshot restores exact initial DB state.
-        apply_patch(&*snap, &rb).unwrap();
-        assert_eq!(
-            debug_db(&*snap),
-            initial_dump,
-            "rollback restore {}",
-            tc.name
-        );
-    }
-
-    assert!(!v.malformed_patch_dumps.is_empty());
-    for tc in &v.malformed_patch_dumps {
-        let bytes = hex::decode(&tc.dump_hex).unwrap();
-        let res = Patch::from_dump(&bytes);
-        assert_eq!(
-            res.is_ok(),
-            tc.accepted,
-            "malformed_patch_dumps case {} (got {:?})",
-            tc.name,
-            res
-        );
     }
 }

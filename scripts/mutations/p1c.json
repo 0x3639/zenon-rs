@@ -1,0 +1,119 @@
+[
+  {
+    "name": "redb_engine_database_closed_mapped_to_corrupt",
+    "file": "crates/zenon-store/src/engine/redb_engine.rs",
+    "find": "        redb::StorageError::DatabaseClosed => StoreError::Closed,",
+    "replace": "        redb::StorageError::DatabaseClosed => StoreError::corrupt(\"database closed\"),",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "engine::redb_engine::tests::storage_database_closed_maps_to_store_closed"
+  },
+  {
+    "name": "batch_committer_stage5_writes_wo_keys_to_redb",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "    for (k, versions) in &batch.nom_state {\n        let Some(opt_v) = versions.latest() else {\n            continue;\n        };\n        if is_write_once_key(k) {\n            wo_entries.push((k.clone(), opt_v.clone()));",
+    "replace": "    for (k, versions) in &batch.nom_state {\n        let Some(opt_v) = versions.latest() else {\n            continue;\n        };\n        if false {\n            wo_entries.push((k.clone(), opt_v.clone()));",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"
+  },
+  {
+    "name": "frontier_view_get_skips_write_once_lookup",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "                if is_write_once_key(key) {\n                    return match self.write_once.get(key)? {",
+    "replace": "                if false {\n                    return match self.write_once.get(key)? {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"
+  },
+  {
+    "name": "frontier_view_range_skips_write_once_merge",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "            if self.write_once.run_count() > 0 && range_may_overlap_write_once(start, end) {",
+    "replace": "            if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"
+  },
+  {
+    "name": "batch_committer_allows_overwrite_wo_manifest_meta",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        if key == COMMIT_TX_ID_KEY || key == WO_MANIFEST_META_KEY {",
+    "replace": "        if key == COMMIT_TX_ID_KEY {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"
+  },
+  {
+    "name": "write_once_pop_skips_wo_tombstones",
+    "file": "crates/zenon-store/src/batch_committer.rs",
+    "find": "        for (k, opt_v) in &nom_rb_merged {\n            if is_write_once_key(k) {\n                wo_rb_entries.push((k.clone(), opt_v.clone()));",
+    "replace": "        for (k, opt_v) in &nom_rb_merged {\n            if false {\n                wo_rb_entries.push((k.clone(), opt_v.clone()));",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::write_once_all_eight_prefixes_routing_reopen_pop_reinsert_and_historical"
+  },
+  {
+    "name": "write_once_compaction_drops_tombstones_over_older_runs",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            let drop_tombstones = group.orig_end == total_work - 1;",
+    "replace": "            let drop_tombstones = true;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::multi_level_compaction_preserves_tombstones_over_older_runs_and_drops_at_bottom"
+  },
+  {
+    "name": "write_once_block_crc_check_disabled",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "        Crc32cHasher::checksum(payload) == u32_le(buf, payload.len()),",
+    "replace": "        true,",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::bit_rot_detection_in_header_index_bloom_footer_and_data_block"
+  },
+  {
+    "name": "write_once_b1_max_runs_cap_disabled",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "        if merged_span.is_none() && groups.len() > WRITE_ONCE_MAX_RUNS {",
+    "replace": "        if false {",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::b1_live_tip_stress_enforces_max_runs_cap_and_log_write_amp"
+  },
+  {
+    "name": "write_once_b2_drop_unlinks_prepared_run",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "            // B2: NEVER unlink prepared `.dat` files on drop/commit-error!\n            self.store_state.lock().pending_prepare = false;",
+    "replace": "            for r in &self.next_runs {\n                r.storage.mark_unlink_on_drop();\n            }\n            self.store_state.lock().pending_prepare = false;",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::b2_discard_and_drop_never_unlink_prepared_run_and_open_cleans_orphans"
+  },
+  {
+    "name": "write_once_n30_merge_forces_bloom_rescan",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "                        bloom_capacity: Some(group.est_entries),",
+    "replace": "                        bloom_capacity: None,",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "write_once::tests::multi_level_compaction_preserves_tombstones_over_older_runs_and_drops_at_bottom"
+  },
+  {
+    "name": "batch_committer_b2_stage5_commit_then_error_unlinks_run",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        drop(prepared);\n    }",
+    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.mark_unlink_on_drop();\n        }\n        drop(prepared);\n    }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b2_commit_then_error_stage5_preserves_write_once_run_on_reopen"
+  },
+  {
+    "name": "batch_committer_b2_pop_to_commit_then_error_unlinks_run",
+    "file": "crates/zenon-store/src/write_once.rs",
+    "find": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        drop(prepared);\n    }",
+    "replace": "    pub(crate) fn discard_uncommitted_after_commit_error(&self, prepared: PreparedWriteOnceCommit) {\n        for r in &prepared.next_runs {\n            r.storage.mark_unlink_on_drop();\n        }\n        drop(prepared);\n    }",
+    "package": "zenon-store",
+    "lib": true,
+    "test": "batch_committer::tests::b2_commit_then_error_pop_to_preserves_write_once_run_on_reopen"
+  }
+]

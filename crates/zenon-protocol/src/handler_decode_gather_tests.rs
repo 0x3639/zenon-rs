@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use alloy_rlp::Encodable;
 use zenon_common::types::Hash;
 use zenon_nom::{
     decode_detailed_momentum, decode_detailed_momentums, encode_detailed_momentum,
@@ -13,7 +12,8 @@ use zenon_nom::{
 
 use crate::handler::{gather_blocks_for_reply, RlpListStream};
 use crate::protocol::{
-    MAX_BLOCKS_REQUEST, MAX_DETAILED_MOMENTUM_WIRE_SIZE, PROTOCOL_MAX_MSG_SIZE, SOFT_RESPONSE_LIMIT,
+    encode_hash_list, MAX_BLOCKS_REQUEST, MAX_DETAILED_MOMENTUM_WIRE_SIZE, PROTOCOL_MAX_MSG_SIZE,
+    SOFT_RESPONSE_LIMIT,
 };
 
 fn hash_hex(s: &str) -> Hash {
@@ -50,13 +50,6 @@ fn make_large_momentum(hash: Hash, data_len: usize) -> Arc<DetailedMomentum> {
         ..Default::default()
     };
     Arc::new(DetailedMomentum::new(m, Vec::new()))
-}
-
-fn encode_hash_list(hashes: &[Hash]) -> Vec<u8> {
-    let list = hashes.to_vec();
-    let mut buf = Vec::with_capacity(list.length());
-    list.encode(&mut buf);
-    buf
 }
 
 // --- handler_decode_test.go --------------------------------------------------

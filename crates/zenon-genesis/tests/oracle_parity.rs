@@ -2,30 +2,67 @@
 //!
 //! Verifies 100% byte-for-byte parity with the real `go-zenon/dev` oracle for:
 //! - Mainnet Alphanet embedded genesis (chain ID 1, momentum hash, ChangesHash, 14,094 content
-//!   headers, content hash, full Protobuf serialization, and `ChainImpl::init`).
+//!   headers, content hash, full Protobuf serialization, and `Chain::init`).
 //! - Mock genesis (chain ID 100, config JSON, momentum hash, ChangesHash, Protobuf, JSON, and
 //!   all 18 height-1 account blocks, ChangesHashes, balances, Protobufs, JSON, and embedded
-//!   contract storage via real `ChainImpl::init`).
+//!   contract storage via real `Chain::init`).
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use tempfile::TempDir;
 use zenon_abi::definition::{
     get_delegations_list, get_fused_amount, get_fusion_info_list_by_owner, get_legacy_pillar_list,
     get_swap_assets,
 };
-use zenon_chain::cache::storage::CacheDbManager;
-use zenon_chain::{AccountPool, Chain, ChainImpl, MomentumPool};
-use zenon_common::db::LdbManager;
+use zenon_chain::Chain;
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::types::{
     Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD, SWAP_CONTRACT,
     ZNN_TOKEN_STANDARD,
 };
-use zenon_genesis::{make_embedded_genesis_config, mock, new_genesis};
+use zenon_genesis::{make_embedded_genesis_config, mock, new_genesis, new_genesis_concrete};
 use zenon_nom::{AccountBlock, Momentum};
+use zenon_store::{FlushPolicy, StoreConfig, VersionedStore};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "zenon_genesis_oracle_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_test_store(dir: &TestDir) -> VersionedStore {
+    let cfg = StoreConfig {
+        hot_cache_bytes: 2 * 1024 * 1024,
+        redb_cache_bytes: 4 * 1024 * 1024,
+        flush_policy: FlushPolicy {
+            max_count: 1,
+            ..FlushPolicy::default()
+        },
+        ..StoreConfig::default()
+    };
+    VersionedStore::open_mem(&dir.0, cfg).unwrap()
+}
 
 #[derive(Deserialize)]
 struct GenesisVectors {
@@ -125,7 +162,7 @@ fn oracle_parity_mainnet_embedded_genesis() {
     assert_eq!(m.height, v.momentum_height);
     assert_eq!(m.version, v.momentum_version);
     assert_eq!(m.timestamp_unix, v.momentum_timestamp_unix);
-    assert_eq!(hex::encode(&m.data), v.momentum_data_hex);
+    assert_eq!(encode_hex(&m.data), v.momentum_data_hex);
     assert_eq!(m.changes_hash.to_string(), v.momentum_changes_hash);
     assert_eq!(m.content.hash().to_string(), v.content_hash);
     assert_eq!(m.content.0.len(), v.content_count);
@@ -169,17 +206,12 @@ fn oracle_parity_mainnet_embedded_genesis() {
 
     let proto = m.serialize().unwrap();
     assert_eq!(proto.len(), v.momentum_proto_size);
-    assert_eq!(hex::encode(&proto), v.momentum_proto_hex);
+    assert_eq!(encode_hex(&proto), v.momentum_proto_hex);
 
-    // Also verify ChainImpl::init initializes cleanly from Alphanet embedded genesis and commits
+    // Also verify Chain::init initializes cleanly from Alphanet embedded genesis and commits
     // the exact height-1 momentum, pillar set, ZNN/QSR tokens, and spork address binding.
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let ch = ChainImpl::new(
-        LdbManager::open(chain_dir.path()).unwrap(),
-        CacheDbManager::open(cache_dir.path()).unwrap(),
-        Some(Arc::clone(&gen)),
-    );
+    let dir = TestDir::new("mainnet");
+    let ch = Chain::new(open_test_store(&dir), "mem", false, Some(Arc::clone(&gen)));
     ch.init().unwrap();
     let mom_store = ch.get_frontier_momentum_store().unwrap();
     let committed = mom_store.get_frontier_momentum().unwrap().unwrap();
@@ -212,7 +244,15 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     let got_config_json = serde_json::to_string(mock::embedded_genesis()).unwrap();
     assert_eq!(got_config_json, v.config_json);
 
-    // 2. Momentum parity
+    // 2. Momentum parity + zero-clone GenesisImpl accessors
+    let concrete = new_genesis_concrete(mock::embedded_genesis());
+    assert_eq!(concrete.momentum().hash.to_string(), v.momentum_hash);
+    assert_eq!(
+        concrete.momentum_transaction().momentum.hash,
+        concrete.momentum().hash
+    );
+    assert_eq!(concrete.account_block_transactions().len(), v.content_count);
+
     let mock_gen = new_genesis(mock::embedded_genesis());
     assert_eq!(mock_gen.chain_identifier(), v.chain_identifier);
     assert_eq!(
@@ -229,27 +269,28 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     assert_eq!(m.height, v.momentum_height);
     assert_eq!(m.version, v.momentum_version);
     assert_eq!(m.timestamp_unix, v.momentum_timestamp_unix);
-    assert_eq!(hex::encode(&m.data), v.momentum_data_hex);
+    assert_eq!(encode_hex(&m.data), v.momentum_data_hex);
     assert_eq!(m.changes_hash.to_string(), v.momentum_changes_hash);
     assert_eq!(m.content.hash().to_string(), v.content_hash);
     assert_eq!(m.content.0.len(), v.content_count);
 
     let proto = m.serialize().unwrap();
-    assert_eq!(hex::encode(&proto), v.momentum_proto_hex);
+    assert_eq!(encode_hex(&proto), v.momentum_proto_hex);
 
     // Verify Momentum JSON roundtrip and exact field parity against Go oracle JSON
     let oracle_m = Momentum::unmarshal_json(v.momentum_json.as_bytes()).unwrap();
     assert_eq!(oracle_m, m);
     assert_eq!(serde_json::to_string(&m).unwrap(), v.momentum_json);
 
-    // 3. Initialize a real ChainImpl (LdbManager + CacheDbManager) from mock_gen and verify every
-    //    height-1 AccountBlock, ChangesHash, balance map, Protobuf wire encoding, and JSON!
-    let chain_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let chain_mgr = LdbManager::open(chain_dir.path()).unwrap();
-    let cache_mgr = CacheDbManager::open(cache_dir.path()).unwrap();
-
-    let ch = ChainImpl::new(chain_mgr, cache_mgr, Some(Arc::clone(&mock_gen)));
+    // 3. Initialize a real Chain (VersionedStore) from mock_gen and verify every height-1
+    //    AccountBlock, ChangesHash, balance map, Protobuf wire encoding, and JSON!
+    let dir = TestDir::new("mock");
+    let ch = Chain::new(
+        open_test_store(&dir),
+        "mem",
+        false,
+        Some(Arc::clone(&mock_gen)),
+    );
     ch.init().unwrap();
 
     let mom_store = ch
@@ -286,7 +327,7 @@ fn oracle_parity_mock_genesis_and_chain_init() {
 
         let blk_proto = blk.serialize().unwrap();
         assert_eq!(
-            hex::encode(&blk_proto),
+            encode_hex(&blk_proto),
             want.proto_hex,
             "proto_hex for {addr_str}"
         );
@@ -323,28 +364,28 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     assert_eq!(qsr_info.token_symbol, "QSR");
     assert_eq!(qsr_info.total_supply.to_string(), "180550000000000");
 
-    let pillar_storage = mom_store.get_account_store(PILLAR_CONTRACT).storage();
-    assert_eq!(get_delegations_list(&*pillar_storage).unwrap().len(), 8);
-    assert_eq!(get_legacy_pillar_list(&*pillar_storage).unwrap().len(), 1);
+    let pillar_storage = mom_store.account_storage(PILLAR_CONTRACT);
+    assert_eq!(get_delegations_list(&pillar_storage).unwrap().len(), 8);
+    assert_eq!(get_legacy_pillar_list(&pillar_storage).unwrap().len(), 1);
 
-    let plasma_storage = mom_store.get_account_store(PLASMA_CONTRACT).storage();
+    let plasma_storage = mom_store.account_storage(PLASMA_CONTRACT);
     let (user1_fusions, user1_total) =
-        get_fusion_info_list_by_owner(&*plasma_storage, mock::USER1.address).unwrap();
+        get_fusion_info_list_by_owner(&plasma_storage, mock::USER1.address).unwrap();
     // Note: in Go mock/embedded_genesis.go, 9 fusions for USER1 share id=Hash::ZERO so the last
     // overwrites the earlier 8 under key (0x01 || USER1 || Hash::ZERO), leaving 2 distinct
     // fusion keys for USER1 (Hash::ZERO + 1176...), while FusedAmount accumulates all 14 entries!
     assert_eq!(user1_fusions.len(), 2);
     assert_eq!(user1_total.to_string(), "2000000000000");
     assert_eq!(
-        get_fused_amount(&*plasma_storage, mock::PILLAR1.address)
+        get_fused_amount(&plasma_storage, mock::PILLAR1.address)
             .unwrap()
             .amount
             .to_string(),
         "1000000000000"
     );
 
-    let swap_storage = mom_store.get_account_store(SWAP_CONTRACT).storage();
-    let swap_entries = get_swap_assets(&*swap_storage).unwrap();
+    let swap_storage = mom_store.account_storage(SWAP_CONTRACT);
+    let swap_entries = get_swap_assets(&swap_storage).unwrap();
     assert_eq!(swap_entries.len(), 1);
     assert_eq!(swap_entries[0].znn.to_string(), "1500000000000");
     assert_eq!(swap_entries[0].qsr.to_string(), "15000000000000");

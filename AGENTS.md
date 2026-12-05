@@ -2,15 +2,17 @@
 
 You are porting `github.com/zenon-network/go-zenon` (`dev`, commit `175f30560fa7347880f0c98cabb1ad27ba849f06`) to Rust in this workspace using the **Bun-in-Rust** methodology.
 
+**Current state (v2 re-architecture complete, Phases 0–8):** `16` workspace crates (`15` production + dev-only `zenon-testkit`), `15` direct external `[workspace.dependencies]`, `73` external `Cargo.lock` packages with `0` duplicate versions (`python3 scripts/check_dag.py --phase 8`: `<= 15` / `<= 75` / `0`), `zenon-store` (`redb` 5 + `HeightLog` + `AtomicSnapFile` + `FlatOverlay` + `HotStateCache` + Stage-5 flusher) instead of `fjall`, P2P-A (`zenon-p2p` `crate::modern`) as the sole post-`Libp2pSpork` backend (`rust-libp2p` evicted), a pure-Tokio HTTP/1.1 + WebSocket RPC transport, `0` `bend-faults` hooks anywhere in `crates/**`, and `48` transient source-overlay node faults in `test/bend/node_faults.py` on top of `11` Bend suites / `302` laws / `208` witnessed mutants.
+
 ## 1. Mandatory Reading Before Writing Code
 
-1. Read [`PORTING.md`](PORTING.md) — exact 14-crate acyclic DAG, wire/Protobuf/RLP/storage/ABI/crypto/numeric/spork parity rules, `fjall` pure-Rust LSM backend contract, and recent `dev` PR requirements (#339, #344, #346, #347).
+1. Read [`PORTING.md`](PORTING.md) — exact 16-crate acyclic DAG (`15` production crates + dev-only `zenon-testkit`), wire/Protobuf/RLP/storage/ABI/crypto/numeric/spork parity rules, the `zenon-store` storage contract (`redb` 5 + `HeightLog` + `AtomicSnapFile` + `HotStateCache` + `FlatOverlay`), and recent `dev` PR requirements (#339, #344, #346, #347).
 2. Read [`OWNERSHIP.tsv`](OWNERSHIP.tsv) — Go-to-Rust ownership patterns, concurrency primitives, async lock rules, startup/shutdown ordering, and mandatory lock ordering for every stateful struct.
 3. Read [`docs/BEND_LAWS.md`](docs/BEND_LAWS.md) (and run `${BEND_HOME:-$HOME/.bend}/bin/bend guide` or read `${BEND_HOME:-$HOME/.bend}/guide/GUIDE.md`) before touching anything under `test/bend/` or modifying protocol invariants.
 
 ## 2. Core Porting Discipline (Bun-in-Rust)
 
-- **Mechanical 1:1 behavioral port FIRST.** Preserve exact Protobuf & RLP wire encodings, KV key prefixes (including little-endian `RewardDepositHistory`/`PillarEpochHistory` keys), `goleveldb.Batch.Dump()` (`PatchHash` / `ChangesHash`) bytes, FIPS-202 SHA3-256 vs legacy Keccak-256 separation, `num_integer::Integer::div_floor` vs `/` (`Div` vs `Quo`), verification error precedence, mainnet height gates, and spork-gating behavior. Do NOT "clean up" or redesign protocol behavior while porting.
+- **Mechanical 1:1 behavioral port FIRST.** Preserve exact Protobuf & RLP wire encodings, KV key prefixes (including little-endian `RewardDepositHistory`/`PillarEpochHistory` keys), `goleveldb.Batch.Dump()` (`PatchHash` / `ChangesHash`) bytes, FIPS-202 SHA3-256 vs legacy Keccak-256 separation, `Int::floor_div` vs `Int::trunc_div` (Go `Div` vs `Quo`, see `docs/NUMERIC_BOUNDS.md`), verification error precedence, mainnet height gates, and spork-gating behavior. Do NOT "clean up" or redesign protocol behavior while porting.
 - **ZERO stubs, ZERO skips.**
   - **NEVER** leave `todo!()`, `unimplemented!()`, `panic!("not implemented")`, or empty placeholder bodies in production code.
   - **NEVER** mark tests `#[ignore]` or silently weaken assertions to make a suite pass.
@@ -21,7 +23,7 @@ You are porting `github.com/zenon-network/go-zenon` (`dev`, commit `175f30560fa7
 
 ## 3. Formal Verification with Bend (`test/bend/`)
 
-`test/bend/` contains formal Bend 2.0.40 models, 160 laws (`LAWS.bend`: 20 ledger, 33 escrow, 54 plasma, 53 rewards), machine-checked proofs (`PROOF.bend`), witnesses (`witness.bend`), 101 witnessed mutants (`mutants.py`: 16 ledger, 17 escrow, 37 plasma, 31 rewards), and 21 Rust node fault hooks (`node_faults.py`) across four rule suites (`ledger`, `escrow`, `plasma`, `rewards`).
+`test/bend/` contains formal Bend 2.0.40 models, currently 302 laws (`LAWS.bend`: 20 ledger, 33 escrow, 54 plasma, 53 rewards, 18 `arith_abi`, 24 `storage_overlay`, 21 `pool_recency`, 22 `elections_index`, 22 `bridge_swap`, 19 `sync_reorg`, 16 `selector_rpc`), machine-checked proofs (`PROOF.bend`), witnesses (`witness.bend`), 208 witnessed mutants (`mutants.py`: 16 ledger, 17 escrow, 37 plasma, 31 rewards, 12 `arith_abi`, 16 `storage_overlay`, 23 `pool_recency`, 17 `elections_index`, 15 `bridge_swap`, 14 `sync_reorg`, 10 `selector_rpc`), layer-local Rust live Bend trace parity tests (`crates/zenon-common/tests/bend_arith_abi.rs`, `crates/zenon-abi/tests/bend_arith_abi.rs`, `crates/zenon-store/tests/bend_storage_overlay.rs`, `crates/zenon-chain/tests/bend_pool_recency.rs`, `crates/zenon-consensus/tests/bend_elections_index.rs`, `crates/zenon-vm/tests/{bend_ledger,bend_escrow,bend_rewards,bend_bridge_swap}.rs`, `crates/zenon-protocol/tests/bend_sync_reorg.rs`, `crates/zenon-pillar/tests/bend_selector_rpc.rs`, `crates/zenon-node/tests/bend_selector_rpc.rs`), Rust `plasma`-law property tests (`crates/zenon-pow/tests/bend_plasma_dp.rs`), and 48 transient source-overlay node faults (`node_faults.py`: 4 `arith_abi`, 5 `storage_overlay`, 4 plasma, 3 `pool_recency`, 4 `elections_index`, 3 ledger, 6 rewards, 10 escrow, 2 `bridge_swap`, 4 `sync_reorg`, 3 `selector_rpc`) across eleven verified rule suites (`ledger`, `escrow`, `plasma`, `rewards`, `arith_abi`, `storage_overlay`, `pool_recency`, `elections_index`, `bridge_swap`, `sync_reorg`, `selector_rpc` — the complete v2 set of 11 suites / 302 laws / 208 mutants since Phase 7; overlay faults since Phase 8).
 
 - **Before editing any `.bend` file**, run `${BEND_HOME:-$HOME/.bend}/bin/bend guide` (or read `${BEND_HOME:-$HOME/.bend}/guide/GUIDE.md`).
 - **NEVER weaken `LAWS.bend`**, delete a law, insert `@unsafe` or `?TODO`, or drop a mutant to get a green build. If a law breaks, fix the model/proof or the Rust implementation.
@@ -30,19 +32,25 @@ You are porting `github.com/zenon-network/go-zenon` (`dev`, commit `175f30560fa7
   - Kernel soundness check (`--verdict`): run via `test/bend/run.sh` (must print `ALL PROOFS CHECK`).
   - Mutant & witness verification: run `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` and confirm **every mutant is `caught`** (`True` on model, `False` on mutant).
 - **Node differential & fault-injection checks:**
-  - Fault hooks for `test/bend/node_faults.py` live in `zenon-vm` and MUST be gated strictly behind `#[cfg(feature = "bend-faults")]` (never enabled by default or in release builds), armed via `ZENON_BEND_FAULT=<name>`. Hooks MUST record activation into a shared thread-safe armed-faults flag/set rather than printing from background threads, and the `bend_laws` harness prints `bend-fault-armed: <name>` once per armed fault on the main test thread so `libtest --show-output` captures it reliably.
-  - Once `zenon-node` is implemented, run full `test/bend/run.sh` (driving `cargo test --package zenon-node --test bend_laws` and `--features bend-faults`) and confirm all model-vs-node scenarios, fault injections, and exhaustive short sequences pass.
+  - **NEVER add fault-injection hooks, Cargo features, or fault env switches to `crates/**`.** Every node fault is a transient source-overlay mutation in `test/bend/node_faults.py`: it is written into the hardlinked mirror `test/bend/.scratch/overlay-ws/` (built into `test/bend/.scratch/target-faults/`) by unlinking the mirror file FIRST and writing a brand-new file with a `+2 s` mtime bump (never writing through a hardlink), and the working tree's SHA-256 must be identical after every fault. `grep -rn "bend-faults\|bend_faults\|BEND_FAULTS" crates/` must stay empty (CI enforces it).
+  - A fault's mutated replacement injects the bug AND an armed marker that appends `bend-fault-armed: <name>` to `$ZENON_OVERLAY_ARMED_FILE` (safe from any thread); the `bend_laws` harness (`ArmedMarkerGuard`) copies the markers onto the test's stdout on the main test thread so `libtest --show-output` captures them. A fault counts as `caught` only with its marker, exactly one FAILED test, and the exact pinned evidence (`bend-diff:` tuple / `bend-check:` regex / assertion text). When code moves, update the anchor and re-pin from a real faulted run — never loosen the expectation.
+  - Run `python3 test/bend/node_faults.py --check` (catalog vs working tree, no build) and the full `test/bend/run.sh` (Step 4: `cargo test --package zenon-node --test bend_laws` + all 13 layer-local runners; Step 5: all 48 overlay faults `caught`) and confirm all model-vs-node scenarios, overlay faults, and exhaustive short sequences pass.
+  - Layer-local runners (also run by Step 4): `cargo test --locked -p <crate> --test bend_<suite>` for `zenon-common`/`zenon-abi` (`bend_arith_abi`), `zenon-store`, `zenon-pow` (`bend_plasma_dp`), `zenon-chain`, `zenon-consensus`, `zenon-vm` (`bend_ledger`, `bend_escrow`, `bend_rewards`, `bend_bridge_swap`), `zenon-protocol`, `zenon-pillar` and `zenon-node` (`bend_selector_rpc`); all honour `BEND_MODE=auto|native|docker`.
 
 ## 4. Build, Lint, and Test Commands
 
 Ensure `$HOME/.cargo/bin` is on `PATH`.
 
 ```sh
-cargo check --workspace --all-targets
-cargo check --package zenon-node --features bend-faults --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace --all-targets
+cargo test --locked --workspace --doc
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+python3 scripts/check_dag.py --phase 8      # 15 direct deps, <= 75 lockfile external, 0 duplicates, SHA-pinned actions
+python3 scripts/loc_audit.py
+python3 scripts/mutate_check.py --spec scripts/mutations/p8.json   # and p0a..p7
+python3 test/bend/node_faults.py --check
 ```
 
 ## 5. Git Hygiene & Safety Rules
@@ -50,3 +58,25 @@ cargo fmt --all -- --check
 - **NEVER run `git stash`, `git reset --hard`, `git checkout --`, or `git clean -fd`.** Other agents or tasks may have active changes in the working tree.
 - Do NOT modify the read-only `go-zenon-dev` reference snapshot.
 - Do NOT edit files outside your assigned ownership slice in multi-agent workflows.
+
+## 6. v2 Refactor Branch Rules (`refactor/v2-architecture`)
+
+All rules in Sections 1–5 remain strictly binding. On `refactor/v2-architecture` (and `refactor/**` branches), the following Commit 0–Phase 8 execution rules apply in addition:
+
+- **Governing Spec & Commit-0 Ledgers:** [`docs/ARCHITECTURE_UPGRADE_PLAN.md`](docs/ARCHITECTURE_UPGRADE_PLAN.md) governs the v2 bottom-up re-architecture (`Phases 0–8`) while preserving 100% byte-for-byte consensus, wire, storage-key, `ChangesHash`, crypto, spork, and Bend 2.0.40 parity with [`PORTING.md`](PORTING.md). Consult the committed Commit-0 ledgers before editing their domains:
+  - [`docs/NUMERIC_BOUNDS.md`](docs/NUMERIC_BOUNDS.md) — proved bit-widths, `Div` vs `Quo` sites, and `Uint<N>`/`Int<N>`/`WireInt` rules.
+  - [`docs/DEAL_WITH_ERR_LEDGER.md`](docs/DEAL_WITH_ERR_LEDGER.md) — all 252 Go `DealWithErr` sites mapped to 3-way `ExecError` (`Revert` / `VmRunPanic` / `FatalStore`) and the 7 retained `Supervisor` `catch_unwind` boundaries (Phase 4 gate).
+  - [`docs/BUG_CATALOG.md`](docs/BUG_CATALOG.md) — subject-anchored + full-history `go-zenon` & `zenon-rs` bug catalog with explicit `INCLUDE`/`EXCLUDE` verdicts.
+  - [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) — complete test inventory across all workspace crates.
+  - [`docs/BASELINE_MANIFEST.md`](docs/BASELINE_MANIFEST.md) — pre-Phase-0 Go & v1 benchmark baselines, deterministic archives, and falsifiable pass-line floors.
+- **v2 Subsystem Replacement Schedule:**
+  - Starting in **Phase 1**, `crates/zenon-store` (`HeightLog` + `AtomicSnapFile` + `redb 5.0` CoW B+Tree + `FlatOverlay` + `HotStateCache` + double-buffered Stage-5 flusher, gated by the Phase 1 tip-scale exit gate) replaces `fjall` and `zenon-common::db`.
+  - Starting in **Phase 0**, const-generic `Uint<N>`/`Int<N>` (`U256`/`U512`/`U768`/`I512`) and `WireInt` replace `num_bigint::BigInt`, canonical RLP lives in `zenon-common::rlp` (`L0`), and `crates/zenon-testkit` (`L-1`, zero external/internal deps, dev-only) provides tape-based shrinking property tests.
+  - `crates/zenon-vm/src/bend_faults.rs` (with `--features bend-faults`) AND `rust-libp2p` (the in-process 3-way live interop reference) stayed intact through Phases 0–7. **Phase 8 removed both:** Wave A evicted `libp2p`/`libp2p-stream` after the live 3-way interop sign-off (P2P-A is the sole post-spork backend), and Wave B1 deleted `bend_faults.rs`, the `bend-faults` feature in `zenon-vm`/`zenon-node` and the `zenon-app` refusal check, cutting `test/bend/node_faults.py` over to 48 transient source-overlay faults (unlink + fresh copy + mtime bump, never mutating through hardlinks).
+- **Prefix-Gated Verification (Phases 0–6) -> Full Workspace (Phases 7–8):**
+  - During **Phases 0–6**, validate the migrated crate prefix `L0..Lk` with `cargo check/clippy/test --locked -p <crate>... --all-targets`, `cargo fmt --all -- --check` (using frozen `rustfmt.toml`), `python3 scripts/check_dag.py --phase <pre0|0..8>`, `python3 scripts/mutate_check.py --self-test` (or `--spec <spec>`), `python3 scripts/loc_audit.py`, and `NODE=0 FAULTS=0 DEPTH=0 test/bend/run.sh` (plus layer-local Bend trace runners). Unmigrated upper crates (`Lk+1..L9.5`) may be temporarily broken until their phase lands.
+  - Starting in **Phase 7**, restore full Section 4 `--workspace` checks across all crates; **Phase 8** enforces all 5 release gates in `docs/ARCHITECTURE_UPGRADE_PLAN.md` §8.3.
+- **Test Migration Ledger & Non-Gameable LOC Discipline:**
+  - **NEVER** delete, weaken, or skip any test without updating its row in [`docs/TEST_MIGRATION_LEDGER.md`](docs/TEST_MIGRATION_LEDGER.md) (`PORTED -> <target>` or `OBSOLETE (<reason + behavioral replacement>)`) and receiving Fable 5.2 review sign-off.
+  - Non-test code-only LOC (`scripts/loc_audit.py` under frozen `rustfmt.toml`) is a reported target (`-50%` aspirational); it **NEVER** justifies dropping a test, Bend law, mutant, validation check, or parity guard.
+- **Mandatory Adversarial Review Gate:** Every commit / phase PR on `refactor/v2-architecture` requires **Fable 5.2 xHigh adversarial review sign-off** before advancing to the next phase.

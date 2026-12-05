@@ -2,15 +2,14 @@
 
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
-
 use crate::discover::Node;
+use crate::message::BoxFuture;
 use crate::peer::Peer;
 use crate::peer_error::P2pError;
 
 /// Application-level view of the P2P networking layer (`p2p.Server`).
 ///
-/// Implemented by `legacy::Server`, `libp2p::Server`, and `switcher::Server`.
+/// Implemented by `legacy::Server`, `modern::backend::ModernBackend`, and `switcher::Server`.
 pub trait Server: Send + Sync {
     /// Starts the server, returning once listeners are ready or on startup failure.
     fn start(&self) -> BoxFuture<'_, Result<(), P2pError>>;

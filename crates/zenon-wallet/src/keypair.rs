@@ -4,8 +4,8 @@
 
 use std::fmt;
 
-use ed25519_dalek::SigningKey;
-use zenon_common::crypto::{ed25519_sign, ed25519_verify};
+use zenon_common::crypto::{ed25519_public_key, ed25519_sign, ed25519_verify};
+use zenon_common::encoding::hex::encode_hex;
 use zenon_common::types::{pub_key_to_address, Address, ZERO_ADDRESS};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -33,9 +33,10 @@ impl KeyPair {
     /// Constructs a [`KeyPair`] from a 32-byte Ed25519 seed, deriving the public key,
     /// 64-byte Go-compatible private key (`seed || pubkey`), and Zenon [`Address`].
     pub fn from_seed(mut seed: [u8; ED25519_SEED_SIZE]) -> Self {
-        let signing = SigningKey::from_bytes(&seed);
-        let public = signing.verifying_key().to_bytes();
-        let private = signing.to_keypair_bytes();
+        let public = ed25519_public_key(&seed);
+        let mut private = [0u8; ED25519_PRIVATE_KEY_SIZE];
+        private[..ED25519_SEED_SIZE].copy_from_slice(&seed);
+        private[ED25519_SEED_SIZE..].copy_from_slice(&public);
         let address = pub_key_to_address(&public);
         seed.zeroize();
         Self {
@@ -136,7 +137,7 @@ impl fmt::Debug for KeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyPair")
             .field("address", &self.address)
-            .field("public", &hex::encode(self.public))
+            .field("public", &encode_hex(&self.public))
             .field("private", &"[REDACTED]")
             .finish()
     }

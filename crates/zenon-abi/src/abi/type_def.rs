@@ -1,22 +1,15 @@
-//! Zenon ABI type representation and string parser.
+//! Zenon ABI type representation and zero-regex ASCII parser.
 //!
 //! 1:1 port of Go `vm/abi/type.go`.
 
 use std::fmt;
 use std::mem::size_of;
-use std::sync::LazyLock;
 
-use regex::Regex;
+use zenon_common::ascii::{parse_abi_array_cell, parse_abi_type_token};
 use zenon_common::types::{ADDRESS_SIZE, HASH_SIZE, ZENON_TOKEN_STANDARD_SIZE};
 
 use super::error::AbiError;
 use super::numbers::WORD_SIZE;
-
-static TYPE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([a-zA-Z]+)([0-9]+)?").expect("valid type regex"));
-
-static ARRAY_CELL_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[([0-9]*)\]$").expect("valid array cell regex"));
 
 /// Discriminant of a supported Zenon ABI argument type (`abi.IntTy`..`abi.HashTy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,11 +56,9 @@ impl AbiType {
         if open_count != 0 {
             let idx = t.rfind('[').expect("open_count == 1");
             let embedded = Self::new(&t[..idx])?;
-            let sliced = &t[idx..];
-            let Some(cell) = ARRAY_CELL_REGEX.captures(sliced) else {
+            let Some(len_str) = parse_abi_array_cell(&t[idx..]) else {
                 return Err(AbiError::InvalidArrayTypeFormatting);
             };
-            let len_str = cell.get(1).map_or("", |m| m.as_str());
             if len_str.is_empty() {
                 return Ok(Self {
                     elem: Some(Box::new(embedded)),
@@ -95,13 +86,12 @@ impl AbiType {
             });
         }
 
-        let Some(caps) = TYPE_REGEX.captures(t) else {
+        let Some((var_type, size_opt)) = parse_abi_type_token(t) else {
             return Err(AbiError::InvalidAbiType(t.to_owned()));
         };
-        let var_type = caps.get(1).map_or("", |m| m.as_str());
-        let var_size: usize = match caps.get(2) {
-            Some(m) => {
-                let parsed: isize = m.as_str().parse().map_err(|e: std::num::ParseIntError| {
+        let var_size: usize = match size_opt {
+            Some(digits) => {
+                let parsed: isize = digits.parse().map_err(|e: std::num::ParseIntError| {
                     AbiError::ParsingVariableSize(e.to_string())
                 })?;
                 if parsed == 0 {
@@ -170,8 +160,8 @@ impl AbiType {
             AbiTypeKind::TokenStandard => ZENON_TOKEN_STANDARD_SIZE,
             AbiTypeKind::Hash => HASH_SIZE,
             AbiTypeKind::FixedBytes => self.size,
-            AbiTypeKind::String => 2 * ptr_size, // Go string header (ptr + len)
-            AbiTypeKind::Bytes | AbiTypeKind::Slice => 3 * ptr_size, // Go slice header (ptr + len + cap)
+            AbiTypeKind::String => 2 * ptr_size,
+            AbiTypeKind::Bytes | AbiTypeKind::Slice => 3 * ptr_size,
             AbiTypeKind::Array => self
                 .elem
                 .as_deref()
@@ -194,8 +184,7 @@ impl AbiType {
         WORD_SIZE
     }
 
-    /// Returns the full element count of a (possibly nested) fixed-size array
-    /// (`vm/abi/argument.go:140-151`).
+    /// Returns the full element count of a (possibly nested) fixed-size array.
     pub fn array_total_len(&self) -> usize {
         let mut size = self.size;
         let mut cur = self.elem.as_deref();
@@ -209,8 +198,7 @@ impl AbiType {
         size
     }
 
-    /// Returns the inline byte stride of an element inside a fixed-size array
-    /// (`vm/abi/unpack.go:74-83`).
+    /// Returns the inline byte stride of an element inside a fixed-size array.
     pub fn full_elem_size(&self) -> usize {
         let mut size = WORD_SIZE;
         let mut cur = self;

@@ -1,7 +1,9 @@
 //! Network of Momentum core ledger data structures (`AccountBlock`, `Momentum`,
-//! `MomentumContent`, `DetailedMomentum`, `Nonce`) with Protobuf, JSON, and stack-safe RLP codecs.
+//! `MomentumContent`, `DetailedMomentum`, `Nonce`) with iterative Protobuf, JSON, and RLP codecs.
 //!
 //! 1:1 port of Go `chain/nom/`.
+
+#![forbid(unsafe_code)]
 
 pub mod account_block;
 pub mod content;

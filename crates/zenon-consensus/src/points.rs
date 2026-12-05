@@ -1,23 +1,27 @@
 //! Period and epoch pillar performance points (`consensus/points.go`).
 //!
 //! Follows `OWNERSHIP.tsv`: `last_completed_period` and `last_completed_epoch` are synchronized
-//! via [`AtomicI64`] so `MomentumEventListener::insert_momentum` updates them without holding any
-//! lock across DB/chain I/O while readers observe progress atomically.
+//! via [`AtomicI64`] so `MomentumEventListener::{insert_momentum, delete_momentum}` update them
+//! without holding any lock across DB/chain I/O while readers observe progress atomically.
+//!
+//! Preserves strict **B11 `#6` `EndHash` validation** on every cached point lookup and fixes
+//! `PointsImpl::delete_momentum` so reorg rollbacks rewind completion watermarks and invalidate
+//! stale period/epoch entries cleanly.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use num_bigint::BigInt;
-use zenon_chain::store::Momentum as MomentumStore;
-use zenon_chain::{Chain, MomentumEventListener};
+use zenon_chain::MomentumEventListener;
 use zenon_common::logs::targets;
+use zenon_common::math::I512;
 use zenon_common::ticker::{Ticker, TickerError};
 use zenon_common::types::Address;
+use zenon_common::{zdebug, zerror, zinfo};
 use zenon_nom::{DetailedMomentum, Momentum};
 
-use crate::chain_ticker::{new_chain_ticker, ChainTicker};
+use crate::chain_ticker::{new_chain_ticker, ChainTicker, ConsensusChain, ConsensusMomentumStore};
 use crate::election::ElectionReader;
 use crate::error::ConsensusError;
 use crate::storage::{
@@ -32,7 +36,7 @@ pub trait PointsReader: Ticker + Send + Sync {
     /// Store-pinned variant of [`Self::get_point`]: answers entirely from `momentum_store`.
     fn get_point_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         tick: u64,
     ) -> Result<Option<Arc<Point>>, ConsensusError>;
 }
@@ -48,6 +52,8 @@ pub trait Points: MomentumEventListener + Send + Sync {
 pub struct PointsImpl {
     epoch_points: Arc<dyn PointsReader>,
     period_points: Arc<dyn PointsReader>,
+    chain: Option<Arc<dyn ConsensusChain>>,
+    db: Option<Arc<ConsensusDb>>,
     last_completed_period: AtomicI64,
     last_completed_epoch: AtomicI64,
     epoch_tick_multiplier: i64,
@@ -59,7 +65,7 @@ impl PointsImpl {
     pub fn new(
         election_reader: Arc<dyn ElectionReader>,
         epoch_ticker: Arc<dyn Ticker>,
-        chain: Arc<dyn Chain>,
+        chain: Arc<dyn ConsensusChain>,
         db: Arc<ConsensusDb>,
     ) -> Arc<Self> {
         let period_ticker: Arc<dyn Ticker> = election_reader.clone();
@@ -70,7 +76,7 @@ impl PointsImpl {
         );
         let epoch_points: Arc<dyn PointsReader> = new_compound_points(
             Arc::clone(&period_points),
-            new_chain_ticker(chain, epoch_ticker),
+            new_chain_ticker(Arc::clone(&chain), epoch_ticker),
             Arc::clone(&db),
             PREFIX_EPOCH_POINT,
         );
@@ -96,6 +102,8 @@ impl PointsImpl {
         Arc::new(Self {
             period_points,
             epoch_points,
+            chain: Some(chain),
+            db: Some(db),
             last_completed_period: AtomicI64::new(last_completed_period),
             last_completed_epoch: AtomicI64::new(last_completed_epoch),
             epoch_tick_multiplier: epoch_tick_multiplier as i64,
@@ -114,6 +122,8 @@ impl PointsImpl {
         Arc::new(Self {
             period_points,
             epoch_points,
+            chain: None,
+            db: None,
             last_completed_period: AtomicI64::new(-1),
             last_completed_epoch: AtomicI64::new(-1),
             epoch_tick_multiplier,
@@ -121,11 +131,13 @@ impl PointsImpl {
     }
 
     /// Returns the last completed period tick index (`-1` if none).
+    #[must_use]
     pub fn last_completed_period(&self) -> i64 {
         self.last_completed_period.load(Ordering::Acquire)
     }
 
     /// Returns the last completed epoch tick index (`-1` if none).
+    #[must_use]
     pub fn last_completed_epoch(&self) -> i64 {
         self.last_completed_epoch.load(Ordering::Acquire)
     }
@@ -150,14 +162,14 @@ impl MomentumEventListener for PointsImpl {
         // Update period ticks
         let start_period = self.last_completed_period.load(Ordering::Acquire) + 1;
         for i in start_period..tick {
-            tracing::debug!(
+            zdebug!(
                 target: targets::CONSENSUS,
                 submodule = "points",
                 tick = i,
                 "create period point"
             );
             if let Err(err) = self.period_points.get_point(i as u64) {
-                tracing::error!(
+                zerror!(
                     target: targets::CONSENSUS,
                     submodule = "points",
                     tick = i,
@@ -175,14 +187,14 @@ impl MomentumEventListener for PointsImpl {
         // Update epoch ticks
         let start_epoch = self.last_completed_epoch.load(Ordering::Acquire) + 1;
         for i in start_epoch..epoch_tick {
-            tracing::info!(
+            zinfo!(
                 target: targets::CONSENSUS,
                 submodule = "points",
                 tick = i,
                 "create epoch point"
             );
             if let Err(err) = self.epoch_points.get_point(i as u64) {
-                tracing::error!(
+                zerror!(
                     target: targets::CONSENSUS,
                     submodule = "points",
                     tick = i,
@@ -198,7 +210,83 @@ impl MomentumEventListener for PointsImpl {
         }
     }
 
-    fn delete_momentum(&self, _detailed: &DetailedMomentum) {}
+    /// Handles canonical momentum rollback by rewinding `last_completed_period` and
+    /// `last_completed_epoch` to the new unfinished boundary and invalidating affected
+    /// stored/cached period and epoch points in [`ConsensusDb`].
+    ///
+    /// Preserves strict B11 `#6` `EndHash` validation on every subsequent read.
+    fn delete_momentum(&self, detailed: &DetailedMomentum) {
+        let block = &detailed.momentum;
+        let deleted_tick = self.period_points.to_tick(block.timestamp_time()) as i64;
+
+        // Deleting the first momentum of `deleted_tick` also un-finishes any earlier tick that
+        // the rolled-back frontier moved back into.
+        let frontier_tick = self
+            .chain
+            .as_ref()
+            .and_then(|ch| ch.get_frontier_momentum_store())
+            .and_then(|store| store.get_frontier_momentum().ok().flatten())
+            .map(|m| self.period_points.to_tick(m.timestamp_time()) as i64);
+
+        let target_tick = frontier_tick.map_or(deleted_tick, |ft| ft.min(deleted_tick));
+        let target_epoch = target_tick / self.epoch_tick_multiplier;
+
+        let prev_period = self
+            .last_completed_period
+            .fetch_min(target_tick - 1, Ordering::AcqRel);
+        let prev_epoch = self
+            .last_completed_epoch
+            .fetch_min(target_epoch - 1, Ordering::AcqRel);
+
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+
+        let period_hi = prev_period.max(deleted_tick);
+        if target_tick <= period_hi {
+            for p in target_tick.max(0)..=period_hi {
+                // Finding 6 (RS-26): skip absent keys so rollbacks never issue wasted durable
+                // writes under the insert lock; still delete corrupt/present entries.
+                if matches!(
+                    db.get_point_by_height(PREFIX_PERIOD_POINT, p as u64),
+                    Ok(None)
+                ) {
+                    continue;
+                }
+                if let Err(err) = db.delete_point_by_height(PREFIX_PERIOD_POINT, p as u64) {
+                    zerror!(
+                        target: targets::CONSENSUS,
+                        submodule = "points",
+                        tick = p,
+                        reason = %err,
+                        "failed to invalidate period point on rollback"
+                    );
+                }
+            }
+        }
+
+        let deleted_epoch = deleted_tick / self.epoch_tick_multiplier;
+        let epoch_hi = prev_epoch.max(deleted_epoch);
+        if target_epoch <= epoch_hi {
+            for e in target_epoch.max(0)..=epoch_hi {
+                if matches!(
+                    db.get_point_by_height(PREFIX_EPOCH_POINT, e as u64),
+                    Ok(None)
+                ) {
+                    continue;
+                }
+                if let Err(err) = db.delete_point_by_height(PREFIX_EPOCH_POINT, e as u64) {
+                    zerror!(
+                        target: targets::CONSENSUS,
+                        submodule = "points",
+                        epoch = e,
+                        reason = %err,
+                        "failed to invalidate epoch point on rollback"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Aggregates lower [`PointsReader`] ticks into higher compound ticks (e.g. periods -> epochs)
@@ -248,7 +336,7 @@ impl Ticker for CompoundPoints {
 impl CompoundPoints {
     fn generate_point_from_lower(
         &self,
-        momentum_store: &dyn MomentumStore,
+        momentum_store: &dyn ConsensusMomentumStore,
         tick: u64,
         end_block: &Momentum,
     ) -> Result<Point, ConsensusError> {
@@ -276,6 +364,7 @@ impl CompoundPoints {
                 }
                 Some(pt) => {
                     num_present += 1;
+                    // B11 #6: strict EndHash/PrevHash boundary continuity check inside left_append.
                     result.left_append(&pt)?;
                 }
             }
@@ -293,12 +382,18 @@ impl CompoundPoints {
             });
         }
 
-        // Divide weight by the number of lower points merged (Go `Quo` -> Rust `/`).
-        result.total_weight = BigInt::ZERO;
-        let big_rate = BigInt::from(num_present);
+        // Divide weight by the number of lower points merged (Go `Quo` -> `I512::trunc_div`).
+        result.total_weight = I512::ZERO;
+        let big_rate = I512::from_i64(num_present);
         for p in result.pillars.values_mut() {
-            p.weight = &p.weight / &big_rate;
-            result.total_weight += &p.weight;
+            p.weight = p
+                .weight
+                .trunc_div(big_rate)
+                .ok_or(ConsensusError::WeightOverflow)?;
+            result.total_weight = result
+                .total_weight
+                .checked_add(p.weight)
+                .ok_or(ConsensusError::WeightOverflow)?;
         }
 
         Ok(result)
@@ -313,23 +408,23 @@ impl PointsReader for CompoundPoints {
 
     fn get_point_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         tick: u64,
     ) -> Result<Option<Arc<Point>>, ConsensusError> {
         let Some(momentum_store) = momentum_store else {
             return Err(ConsensusError::NoMomentumStore);
         };
-        if !self.chain_ticker.has_started_at(momentum_store, tick) {
+        if !self.chain_ticker.has_started_at(momentum_store, tick)? {
             return Ok(None);
         }
 
         let end_block = self.chain_ticker.get_end_block_at(momentum_store, tick)?;
-        let finished = self.chain_ticker.is_finished_at(momentum_store, tick);
+        let finished = self.chain_ticker.is_finished_at(momentum_store, tick)?;
 
         let db_point = self.db.get_point_by_height(self.prefix, tick)?;
         // Only finished points are stored; an unfinished view must neither reuse a cached
         // completed point (even on matching end_hash, whose tail lower ticks may be empty in the
-        // completed view) nor evict it.
+        // completed view) nor evict it. B11 #6: strict EndHash match required!
         if let Some(db_point) = db_point {
             if finished {
                 if db_point.end_hash != end_block.hash {
@@ -387,7 +482,7 @@ impl Ticker for PeriodPoints {
 impl PeriodPoints {
     fn generate_point_from_chain(
         &self,
-        momentum_store: &dyn MomentumStore,
+        momentum_store: &dyn ConsensusMomentumStore,
         tick: u64,
         end_block: &Momentum,
     ) -> Result<Point, ConsensusError> {
@@ -417,7 +512,7 @@ impl PeriodPoints {
                     .pillars
                     .entry(name.to_string())
                     .and_modify(|p| p.add_num(0, 1))
-                    .or_insert_with(|| ProducerDetail::new(0, 1, BigInt::ZERO));
+                    .or_insert_with(|| ProducerDetail::new(0, 1, I512::ZERO));
             }
         }
 
@@ -427,17 +522,29 @@ impl PeriodPoints {
                 .pillars
                 .entry(v.name.clone())
                 .and_modify(|p| p.add_num(1, 0))
-                .or_insert_with(|| ProducerDetail::new(1, 0, BigInt::ZERO));
+                .or_insert_with(|| ProducerDetail::new(1, 0, I512::ZERO));
         }
 
         // Add weight
         for delegation in &election.delegations {
-            point.total_weight += &delegation.weight;
-            point
-                .pillars
-                .entry(delegation.name.clone())
-                .and_modify(|p| p.weight += &delegation.weight)
-                .or_insert_with(|| ProducerDetail::new(0, 0, delegation.weight.clone()));
+            point.total_weight = point
+                .total_weight
+                .checked_add(delegation.weight)
+                .ok_or(ConsensusError::WeightOverflow)?;
+            match point.pillars.get_mut(&delegation.name) {
+                Some(p) => {
+                    p.weight = p
+                        .weight
+                        .checked_add(delegation.weight)
+                        .ok_or(ConsensusError::WeightOverflow)?;
+                }
+                None => {
+                    point.pillars.insert(
+                        delegation.name.clone(),
+                        ProducerDetail::new(0, 0, delegation.weight),
+                    );
+                }
+            }
         }
 
         Ok(point)
@@ -452,20 +559,21 @@ impl PointsReader for PeriodPoints {
 
     fn get_point_at(
         &self,
-        momentum_store: Option<&dyn MomentumStore>,
+        momentum_store: Option<&dyn ConsensusMomentumStore>,
         tick: u64,
     ) -> Result<Option<Arc<Point>>, ConsensusError> {
         let Some(momentum_store) = momentum_store else {
             return Err(ConsensusError::NoMomentumStore);
         };
-        if !self.chain_ticker.has_started_at(momentum_store, tick) {
+        if !self.chain_ticker.has_started_at(momentum_store, tick)? {
             return Ok(None);
         }
 
         let end_block = self.chain_ticker.get_end_block_at(momentum_store, tick)?;
-        let finished = self.chain_ticker.is_finished_at(momentum_store, tick);
+        let finished = self.chain_ticker.is_finished_at(momentum_store, tick)?;
 
         if let Some(db_point) = self.db.get_point_by_height(PREFIX_PERIOD_POINT, tick)? {
+            // B11 #6: strict EndHash check before reusing any stored period point.
             if db_point.end_hash == end_block.hash {
                 // A period point's expected slots do not depend on whether the tick has finished,
                 // so a matching entry serves finished and unfinished views alike.
@@ -485,5 +593,381 @@ impl PointsReader for PeriodPoints {
         }
 
         Ok(Some(Arc::new(point)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use zenon_chain::ChainError;
+    use zenon_common::params::ConsensusConfig;
+    use zenon_common::sync::Mutex;
+    use zenon_common::ticker::new_ticker;
+    use zenon_common::time::unix_secs_to_system_time;
+    use zenon_common::types::{
+        pub_key_to_address, Hash, HashHeight, PillarDelegationDetail, ZNN_TOKEN_STANDARD,
+    };
+
+    use crate::election::ElectionManager;
+
+    use super::*;
+
+    struct MutableStore {
+        momentums: Vec<Momentum>,
+        delegations: Vec<PillarDelegationDetail>,
+    }
+
+    impl ConsensusMomentumStore for MutableStore {
+        fn get_frontier_momentum(&self) -> Result<Option<Momentum>, ChainError> {
+            Ok(self.momentums.last().cloned())
+        }
+
+        fn get_momentums_by_height(
+            &self,
+            height: u64,
+            higher: bool,
+            count: u64,
+        ) -> Result<Vec<Momentum>, ChainError> {
+            let mut out = Vec::new();
+            if higher {
+                for m in &self.momentums {
+                    if m.height >= height && m.height < height.saturating_add(count) {
+                        out.push(m.clone());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn get_momentum_before_time(
+            &self,
+            timestamp: SystemTime,
+        ) -> Result<Option<Momentum>, ChainError> {
+            Ok(self
+                .momentums
+                .iter()
+                .rev()
+                .find(|m| m.timestamp_time() < timestamp)
+                .cloned())
+        }
+
+        fn compute_pillar_delegations(&self) -> Result<Vec<PillarDelegationDetail>, ChainError> {
+            Ok(self.delegations.clone())
+        }
+    }
+
+    struct ReorgableChain {
+        genesis: Momentum,
+        frontier: Mutex<Arc<MutableStore>>,
+    }
+
+    impl ReorgableChain {
+        fn set_momentums(
+            &self,
+            momentums: Vec<Momentum>,
+            delegations: Vec<PillarDelegationDetail>,
+        ) {
+            *self.frontier.lock() = Arc::new(MutableStore {
+                momentums,
+                delegations,
+            });
+        }
+    }
+
+    impl ConsensusChain for ReorgableChain {
+        fn get_genesis_momentum(&self) -> Momentum {
+            self.genesis.clone()
+        }
+
+        fn get_frontier_momentum_store(&self) -> Option<Arc<dyn ConsensusMomentumStore>> {
+            Some(Arc::clone(&*self.frontier.lock()) as Arc<dyn ConsensusMomentumStore>)
+        }
+
+        fn get_momentum_store(
+            &self,
+            _identifier: HashHeight,
+        ) -> Option<Arc<dyn ConsensusMomentumStore>> {
+            Some(Arc::clone(&*self.frontier.lock()) as Arc<dyn ConsensusMomentumStore>)
+        }
+
+        fn register(&self, _listener: Arc<dyn MomentumEventListener>) {}
+        fn unregister(&self, _listener: &Arc<dyn MomentumEventListener>) {}
+    }
+
+    fn make_mom(height: u64, ts_unix: u64, prev: Hash, pk: &[u8], tag: &[u8]) -> Momentum {
+        Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            hash: Hash::new(tag),
+            previous_hash: prev,
+            timestamp_unix: ts_unix,
+            timestamp: Some(unix_secs_to_system_time(ts_unix as i64)),
+            public_key: pk.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_momentum_rewinds_watermarks_invalidates_db_and_keeps_end_hash_strict() {
+        let g_unix = 1_700_000_000u64;
+        let pk_a = vec![0x11u8; 32];
+        let pk_b = vec![0x22u8; 32];
+        let addr_a = pub_key_to_address(&pk_a);
+        let addr_b = pub_key_to_address(&pk_b);
+
+        let mut b_a = HashMap::new();
+        b_a.insert(addr_a, I512::from_u64(5_000));
+        let mut b_b = HashMap::new();
+        b_b.insert(addr_b, I512::from_u64(3_000));
+        let delegs = vec![
+            PillarDelegationDetail::new("alpha", addr_a, I512::from_u64(5_000), b_a),
+            PillarDelegationDetail::new("beta", addr_b, I512::from_u64(3_000), b_b),
+        ];
+
+        // Period = 4s (block_time=2, node_count=2), Epoch = 8s (multiplier = 2).
+        let cfg = ConsensusConfig {
+            block_time: 2,
+            node_count: 2,
+            rand_count: 1,
+            counting_zts: ZNN_TOKEN_STANDARD,
+        };
+        let g = make_mom(1, g_unix, Hash::ZERO, &pk_a, b"g");
+        let m2 = make_mom(2, g_unix + 2, g.hash, &pk_a, b"m2"); // tick 0
+        let m3_a = make_mom(3, g_unix + 4, m2.hash, &pk_a, b"m3-branch-a"); // tick 1
+        let m4_a = make_mom(4, g_unix + 8, m3_a.hash, &pk_a, b"m4-branch-a"); // tick 2 (epoch 1)
+
+        let chain = Arc::new(ReorgableChain {
+            genesis: g.clone(),
+            frontier: Mutex::new(Arc::new(MutableStore {
+                momentums: vec![g.clone(), m2.clone(), m3_a.clone(), m4_a.clone()],
+                delegations: delegs.clone(),
+            })),
+        });
+        let db = Arc::new(ConsensusDb::in_memory(16, 16));
+        let em = ElectionManager::new_with_config(
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            Arc::clone(&db),
+            cfg,
+        );
+        let epoch_ticker = Arc::new(new_ticker(g.timestamp_time(), Duration::from_secs(8)));
+        let pts = PointsImpl::new(
+            em,
+            epoch_ticker,
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            Arc::clone(&db),
+        );
+
+        // Insert m4_a: completes periods 0, 1 and epoch 0.
+        pts.insert_momentum(&DetailedMomentum::new(m4_a.clone(), Vec::new()));
+        assert_eq!(pts.last_completed_period(), 1);
+        assert_eq!(pts.last_completed_epoch(), 0);
+        let ep0_a = db
+            .get_point_by_height(PREFIX_EPOCH_POINT, 0)
+            .unwrap()
+            .expect("epoch 0 stored");
+        assert_eq!(ep0_a.end_hash, m3_a.hash);
+
+        // Roll back m4_a (frontier returns to m3_a in tick 1) and then m3_a (frontier returns to m2 in tick 0).
+        chain.set_momentums(vec![g.clone(), m2.clone(), m3_a.clone()], delegs.clone());
+        pts.delete_momentum(&DetailedMomentum::new(m4_a, Vec::new()));
+        assert_eq!(pts.last_completed_period(), 0);
+        assert_eq!(pts.last_completed_epoch(), -1);
+        assert!(db
+            .get_point_by_height(PREFIX_PERIOD_POINT, 0)
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_point_by_height(PREFIX_PERIOD_POINT, 1)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_point_by_height(PREFIX_EPOCH_POINT, 0)
+            .unwrap()
+            .is_none());
+
+        chain.set_momentums(vec![g.clone(), m2.clone()], delegs.clone());
+        pts.delete_momentum(&DetailedMomentum::new(m3_a, Vec::new()));
+        assert_eq!(pts.last_completed_period(), -1);
+        assert_eq!(pts.last_completed_epoch(), -1);
+        assert!(db
+            .get_point_by_height(PREFIX_PERIOD_POINT, 0)
+            .unwrap()
+            .is_none());
+
+        // Now advance on Branch B (m3_b produced by beta + m4_b at tick 2) and verify new points
+        // are recomputed with exact Branch B EndHash!
+        let m3_b = make_mom(3, g_unix + 4, m2.hash, &pk_b, b"m3-branch-b");
+        let m4_b = make_mom(4, g_unix + 8, m3_b.hash, &pk_b, b"m4-branch-b");
+        chain.set_momentums(vec![g, m2, m3_b.clone(), m4_b.clone()], delegs);
+        pts.insert_momentum(&DetailedMomentum::new(m4_b, Vec::new()));
+        assert_eq!(pts.last_completed_period(), 1);
+        assert_eq!(pts.last_completed_epoch(), 0);
+        let ep0_b = pts.get_epoch_points().get_point(0).unwrap().unwrap();
+        assert_eq!(ep0_b.end_hash, m3_b.hash);
+        assert_ne!(ep0_b.end_hash, ep0_a.end_hash);
+        assert_eq!(ep0_b.pillars["beta"].factual_num, 1);
+
+        // B11 #6: Poison DB with stale EndHash at period 1 -> PeriodPoints MUST reject and regenerate!
+        let mut stale = new_empty_point(Hash::new(b"stale-end-hash"));
+        stale
+            .pillars
+            .insert("stale".into(), ProducerDetail::new(99, 99, I512::ZERO));
+        db.store_point_by_height(PREFIX_PERIOD_POINT, 1, &stale)
+            .unwrap();
+        let refreshed = pts.get_period_points().get_point(1).unwrap().unwrap();
+        assert_eq!(refreshed.end_hash, m3_b.hash);
+        assert!(!refreshed.pillars.contains_key("stale"));
+    }
+
+    #[test]
+    fn compound_point_cache_rejects_stale_end_hash_and_recomputes() {
+        let g_unix = 1_700_000_000u64;
+        let pk_a = vec![0x11u8; 32];
+        let addr_a = pub_key_to_address(&pk_a);
+        let mut backers = HashMap::new();
+        backers.insert(addr_a, I512::from_u64(5_000));
+        let delegs = vec![PillarDelegationDetail::new(
+            "alpha",
+            addr_a,
+            I512::from_u64(5_000),
+            backers,
+        )];
+
+        // Period = 4s (block_time=2, node_count=2), Epoch = 8s (multiplier = 2).
+        let cfg = ConsensusConfig {
+            block_time: 2,
+            node_count: 2,
+            rand_count: 1,
+            counting_zts: ZNN_TOKEN_STANDARD,
+        };
+        let g = make_mom(1, g_unix, Hash::ZERO, &pk_a, b"cmp-g");
+        let m2 = make_mom(2, g_unix + 2, g.hash, &pk_a, b"cmp-m2");
+        let m3 = make_mom(3, g_unix + 4, m2.hash, &pk_a, b"cmp-m3");
+        let m4 = make_mom(4, g_unix + 8, m3.hash, &pk_a, b"cmp-m4"); // epoch 0 finished
+
+        let chain = Arc::new(ReorgableChain {
+            genesis: g.clone(),
+            frontier: Mutex::new(Arc::new(MutableStore {
+                momentums: vec![g.clone(), m2, m3.clone(), m4],
+                delegations: delegs,
+            })),
+        });
+        let db = Arc::new(ConsensusDb::in_memory(16, 16));
+        let em = ElectionManager::new_with_config(
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            Arc::clone(&db),
+            cfg,
+        );
+        let epoch_ticker = Arc::new(new_ticker(g.timestamp_time(), Duration::from_secs(8)));
+        let pts = PointsImpl::new(
+            em,
+            epoch_ticker,
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            Arc::clone(&db),
+        );
+
+        // Pre-populate epoch 0 in ConsensusDb with a stale EndHash and bogus pillar entry.
+        let mut stale_epoch = new_empty_point(Hash::new(b"stale-epoch-end-hash"));
+        stale_epoch.pillars.insert(
+            "poisoned".into(),
+            ProducerDetail::new(77, 77, I512::from_u64(999)),
+        );
+        db.store_point_by_height(PREFIX_EPOCH_POINT, 0, &stale_epoch)
+            .unwrap();
+
+        // CompoundPoints::get_point_at MUST detect db_point.end_hash != end_block.hash, evict
+        // the stale entry, recompute from lower period points, and persist the valid epoch point!
+        let recomputed = pts
+            .get_epoch_points()
+            .get_point(0)
+            .unwrap()
+            .expect("finished epoch 0 point");
+        assert_eq!(recomputed.end_hash, m3.hash);
+        assert!(!recomputed.pillars.contains_key("poisoned"));
+        assert_eq!(recomputed.pillars["alpha"].weight, I512::from_u64(5_000));
+
+        // DB entry was refreshed with the true end_hash.
+        let persisted = db
+            .get_point_by_height(PREFIX_EPOCH_POINT, 0)
+            .unwrap()
+            .expect("refreshed epoch 0 persisted");
+        assert_eq!(persisted.end_hash, m3.hash);
+        assert!(!persisted.pillars.contains_key("poisoned"));
+    }
+
+    #[test]
+    fn delete_momentum_skips_absent_db_keys_without_spurious_writes() {
+        use std::sync::atomic::AtomicUsize;
+        use zenon_store::{MemEngine, StateBackend, StateSnapshot, StoreError, WriteBatch};
+
+        struct CountingBackend {
+            inner: MemEngine,
+            commits: AtomicUsize,
+        }
+        impl StateBackend for CountingBackend {
+            fn snapshot(&self) -> Result<Arc<dyn StateSnapshot>, StoreError> {
+                self.inner.snapshot()
+            }
+            fn commit_batch(&self, batch: WriteBatch) -> Result<u64, StoreError> {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                self.inner.commit_batch(batch)
+            }
+        }
+
+        let g_unix = 1_700_000_000u64;
+        let pk_a = vec![0x11u8; 32];
+        let addr_a = pub_key_to_address(&pk_a);
+        let mut backers = HashMap::new();
+        backers.insert(addr_a, I512::from_u64(5_000));
+        let delegs = vec![PillarDelegationDetail::new(
+            "alpha",
+            addr_a,
+            I512::from_u64(5_000),
+            backers,
+        )];
+        let cfg = ConsensusConfig {
+            block_time: 2,
+            node_count: 2,
+            rand_count: 1,
+            counting_zts: ZNN_TOKEN_STANDARD,
+        };
+        let g = make_mom(1, g_unix, Hash::ZERO, &pk_a, b"skip-g");
+        let m2 = make_mom(2, g_unix + 2, g.hash, &pk_a, b"skip-m2");
+
+        let chain = Arc::new(ReorgableChain {
+            genesis: g.clone(),
+            frontier: Mutex::new(Arc::new(MutableStore {
+                momentums: vec![g.clone()],
+                delegations: delegs,
+            })),
+        });
+        let backend = Arc::new(CountingBackend {
+            inner: MemEngine::new(),
+            commits: AtomicUsize::new(0),
+        });
+        let db = Arc::new(ConsensusDb::from_backend(
+            Arc::clone(&backend) as Arc<dyn StateBackend>,
+            16,
+            16,
+        ));
+        let em = ElectionManager::new_with_config(
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            Arc::clone(&db),
+            cfg,
+        );
+        let epoch_ticker = Arc::new(new_ticker(g.timestamp_time(), Duration::from_secs(8)));
+        let pts = PointsImpl::new(
+            em,
+            epoch_ticker,
+            Arc::clone(&chain) as Arc<dyn ConsensusChain>,
+            db,
+        );
+
+        // Rolling back m2 when neither period 0 nor epoch 0 exists in DB MUST perform 0 durable commits!
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
+        pts.delete_momentum(&DetailedMomentum::new(m2, Vec::new()));
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
     }
 }

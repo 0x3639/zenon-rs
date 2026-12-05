@@ -6,6 +6,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use zenon_common::encoding::hex::{decode_hex as decode_hex_raw, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
 
 use zenon_wallet::{
     derive_argon2id_key, derive_for_path, derive_with_index, entropy_from_mnemonic, is_valid_path,
@@ -146,7 +148,7 @@ fn load_vectors() -> WalletVectors {
 }
 
 fn decode_hex(s: &str) -> Vec<u8> {
-    hex::decode(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
+    decode_hex_raw(s).unwrap_or_else(|e| panic!("invalid hex {s:?}: {e}"))
 }
 
 #[test]
@@ -167,7 +169,7 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
 
         assert_eq!(ks.mnemonic, mw.mnemonic, "wallet {}: mnemonic", mw.name);
         assert_eq!(
-            hex::encode(&ks.seed),
+            encode_hex(&ks.seed),
             mw.seed_hex,
             "wallet {}: seed",
             mw.name
@@ -204,21 +206,21 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
                 mw.name, acct.index
             );
             assert_eq!(
-                hex::encode(kp.private_bytes()),
+                encode_hex(kp.private_bytes()),
                 acct.private_key_hex,
                 "wallet {} idx {}: private_key",
                 mw.name,
                 acct.index
             );
             assert_eq!(
-                hex::encode(kp.seed()),
+                encode_hex(kp.seed()),
                 acct.private_seed_hex,
                 "wallet {} idx {}: private_seed",
                 mw.name,
                 acct.index
             );
             assert_eq!(
-                hex::encode(kp.public_bytes()),
+                encode_hex(kp.public_bytes()),
                 acct.public_key_hex,
                 "wallet {} idx {}: public_key",
                 mw.name,
@@ -232,7 +234,7 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
                 acct.index
             );
             assert_eq!(
-                hex::encode(kp.address.bytes()),
+                encode_hex(kp.address.bytes()),
                 acct.address_bytes_hex,
                 "wallet {} idx {}: address_bytes",
                 mw.name,
@@ -259,7 +261,7 @@ fn oracle_constants_and_mnemonic_wallets_parity() {
                 let msg = decode_hex(&sv.message_hex);
                 let sig = kp.sign(&msg);
                 assert_eq!(
-                    hex::encode(sig),
+                    encode_hex(&sig),
                     sv.signature_hex,
                     "wallet {} idx {} sig {}: signature bytes",
                     mw.name,
@@ -321,13 +323,13 @@ fn oracle_custom_and_invalid_paths_and_empty_seed_parity() {
         let kp = derive_for_path(&cp.path, &seed)
             .unwrap_or_else(|e| panic!("custom path {}: {e}", cp.name));
         assert_eq!(
-            hex::encode(kp.public_bytes()),
+            encode_hex(kp.public_bytes()),
             cp.public_key_hex,
             "custom path {}: public_key",
             cp.name
         );
         assert_eq!(
-            hex::encode(kp.private_bytes()),
+            encode_hex(kp.private_bytes()),
             cp.private_key_hex,
             "custom path {}: private_key",
             cp.name
@@ -367,13 +369,13 @@ fn oracle_mock_genesis_keypairs_parity() {
         let kp = derive_with_index(ms.index, &seed)
             .unwrap_or_else(|e| panic!("mock genesis {}: {e}", ms.name));
         assert_eq!(
-            hex::encode(kp.public_bytes()),
+            encode_hex(kp.public_bytes()),
             ms.public_key_hex,
             "mock {}: public_key",
             ms.name
         );
         assert_eq!(
-            hex::encode(kp.private_bytes()),
+            encode_hex(kp.private_bytes()),
             ms.private_key_hex,
             "mock {}: private_key",
             ms.name
@@ -390,7 +392,7 @@ fn oracle_mock_genesis_keypairs_parity() {
 #[test]
 fn oracle_deterministic_keyfile_roundtrip_parity() {
     let vectors = load_vectors();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ScratchDir::new("zenon_wallet_oracle").expect("tempdir");
 
     assert_eq!(vectors.keyfiles.len(), 2);
     for (i, spec) in vectors.keyfiles.iter().enumerate() {
@@ -408,7 +410,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         let derived = derive_argon2id_key(spec.password.as_bytes(), &salt)
             .unwrap_or_else(|e| panic!("keyfile {}: argon2 failed: {e}", spec.name));
         assert_eq!(
-            hex::encode(derived),
+            encode_hex(&derived),
             spec.derived_key_hex,
             "keyfile {}: derived_key_hex",
             spec.name
@@ -421,24 +423,24 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
             .unwrap_or_else(|e| panic!("keyfile {}: read_key_file failed: {e}", spec.name));
         assert_eq!(kf.path, path.to_string_lossy());
         assert_eq!(kf.base_address.to_string(), spec.expected_base_address);
-        assert_eq!(hex::encode(&kf.crypto.cipher_data), spec.ciphertext_hex);
-        assert_eq!(hex::encode(&kf.crypto.aes_nonce), spec.nonce_hex);
-        assert_eq!(hex::encode(&kf.crypto.argon2_params.salt), spec.salt_hex);
+        assert_eq!(encode_hex(&kf.crypto.cipher_data), spec.ciphertext_hex);
+        assert_eq!(encode_hex(&kf.crypto.aes_nonce), spec.nonce_hex);
+        assert_eq!(encode_hex(&kf.crypto.argon2_params.salt), spec.salt_hex);
         assert_eq!(kf.timestamp, spec.timestamp);
 
         let ks = kf
             .decrypt(&spec.password)
             .unwrap_or_else(|e| panic!("keyfile {}: decrypt failed: {e}", spec.name));
-        assert_eq!(hex::encode(&ks.entropy), spec.plaintext_entropy_hex);
+        assert_eq!(encode_hex(&ks.entropy), spec.plaintext_entropy_hex);
         assert_eq!(ks.mnemonic, spec.expected_mnemonic);
-        assert_eq!(hex::encode(&ks.seed), spec.expected_seed_hex);
+        assert_eq!(encode_hex(&ks.seed), spec.expected_seed_hex);
         assert_eq!(ks.base_address.to_string(), spec.expected_base_address);
 
         // Re-encrypt deterministically with identical salt/nonce/timestamp and compare JSON byte-for-byte!
         let det_kf = ks
             .encrypt_with_params(&spec.password, &salt, &nonce, spec.timestamp)
             .unwrap_or_else(|e| panic!("keyfile {}: encrypt_with_params failed: {e}", spec.name));
-        assert_eq!(hex::encode(&det_kf.crypto.cipher_data), spec.ciphertext_hex);
+        assert_eq!(encode_hex(&det_kf.crypto.cipher_data), spec.ciphertext_hex);
         assert_eq!(
             det_kf.to_json_pretty().expect("to_json_pretty"),
             spec.keyfile_json,
@@ -459,7 +461,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         assert_eq!(dec_live.base_address, ks.base_address);
 
         // Manager end-to-end load & unlock against Go-generated JSON file.
-        let mgr_dir = tempfile::tempdir().expect("mgr dir");
+        let mgr_dir = ScratchDir::new("zenon_wallet_oracle").expect("mgr dir");
         let mgr_kf_path = mgr_dir.path().join("golden");
         fs::write(&mgr_kf_path, &spec.keyfile_json).expect("write golden in mgr dir");
         let mut mgr = Manager::new(Config::new(mgr_dir.path().to_string_lossy()));
@@ -477,7 +479,7 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
 #[test]
 fn oracle_keyfile_negative_and_edge_cases_parity() {
     let vectors = load_vectors();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ScratchDir::new("zenon_wallet_oracle").expect("tempdir");
 
     assert_eq!(vectors.keyfile_negative_cases.len(), 8);
     for (i, nc) in vectors.keyfile_negative_cases.iter().enumerate() {
@@ -536,7 +538,7 @@ fn oracle_keyfile_negative_and_edge_cases_parity() {
 #[test]
 fn oracle_short_salt_argon2_parity() {
     let vectors = load_vectors();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ScratchDir::new("zenon_wallet_oracle").expect("tempdir");
 
     assert_eq!(vectors.short_salt_argon2_cases.len(), 5);
     let base_entropy = decode_hex(&vectors.mnemonic_wallets[0].entropy_hex);
@@ -567,7 +569,7 @@ fn oracle_short_salt_argon2_parity() {
         let derived = derive_argon2id_key(tc.password.as_bytes(), &salt)
             .unwrap_or_else(|e| panic!("case {}: derive_argon2id_key failed: {e}", tc.name));
         assert_eq!(
-            hex::encode(derived),
+            encode_hex(&derived),
             tc.derived_key_hex,
             "case {}: derived_key_hex mismatch",
             tc.name

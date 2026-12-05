@@ -5,32 +5,31 @@
 //! `PubKeyToKeyIdHash`, `GetSwapMessage`, `CheckSwapSignature`, `SignRetrieveAssetsMessage`, and
 //! `SignLegacyPillarMessage`.
 
-use k256::ecdsa::SigningKey as SecpSigningKey;
-use num_bigint::{BigInt, Sign};
-use num_integer::Integer;
-use num_traits::Zero;
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{
     PlasmaTable, VmError, SWAP_ASSET_DECAY_EPOCHS_OFFSET, SWAP_ASSET_DECAY_TICK_EPOCHS,
     SWAP_ASSET_DECAY_TICK_VALUE_PERCENTAGE,
 };
 use zenon_abi::definition::{
-    self, DefinitionError, ParamRetrieveAssets, SwapAssets, ABI_SWAP, ABI_TOKEN, MINT_METHOD_NAME,
+    self, ParamRetrieveAssets, SwapAssets, ABI_SWAP, ABI_TOKEN, MINT_METHOD_NAME,
 };
 use zenon_common::crypto::{
     decode_base64_go_std, encode_base64_std, hash160, hash_sha256_bytes, secp256k1_recover_pubkey,
+    secp256k1_sign_prehash_recoverable,
 };
-use zenon_common::errors::deal_with_err;
+use zenon_common::encoding::encode_hex;
 use zenon_common::logs::targets;
+use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{
     Address, Hash, QSR_TOKEN_STANDARD, SWAP_CONTRACT, TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
+use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
-use crate::embedded::EmbeddedMethod;
-use crate::error::{VmExecError, VmResult};
-use crate::vm_context::AccountVmContext;
+use crate::embedded::{CalldataCheck, EmbeddedMethod};
+use crate::error::{ExecError, ExecResult};
+use crate::vm_context::EmbeddedVmCtx;
 
 const HASH_HEADER: &str = "Zenon secp256k1 signature:";
 const ASSETS_MESSAGE: &str = "ZNN swap retrieve assets";
@@ -96,16 +95,10 @@ pub fn sign_retrieve_assets_message(
     address: Address,
     prv: &[u8],
     pub_key_b64: &str,
-) -> VmResult<String> {
+) -> ExecResult<String> {
     let message = get_swap_message(ASSETS_MESSAGE, pub_key_b64, address);
-    let signing_key =
-        SecpSigningKey::from_slice(prv).map_err(|e| VmExecError::Other(e.to_string()))?;
-    let (sig, recid) = signing_key
-        .sign_prehash_recoverable(&message)
-        .map_err(|e| VmExecError::Other(e.to_string()))?;
-    let mut raw = [0u8; 65];
-    raw[..64].copy_from_slice(&sig.to_bytes());
-    raw[64] = recid.to_byte();
+    let raw = secp256k1_sign_prehash_recoverable(prv, &message)
+        .map_err(|e| ExecError::vm_panic(e.to_string()))?;
     Ok(to_old_signature(&raw))
 }
 
@@ -115,16 +108,10 @@ pub fn sign_legacy_pillar_message(
     address: Address,
     prv: &[u8],
     pub_key_b64: &str,
-) -> VmResult<String> {
+) -> ExecResult<String> {
     let message = get_swap_message(LEGACY_PILLAR_MESSAGE, pub_key_b64, address);
-    let signing_key =
-        SecpSigningKey::from_slice(prv).map_err(|e| VmExecError::Other(e.to_string()))?;
-    let (sig, recid) = signing_key
-        .sign_prehash_recoverable(&message)
-        .map_err(|e| VmExecError::Other(e.to_string()))?;
-    let mut raw = [0u8; 65];
-    raw[..64].copy_from_slice(&sig.to_bytes());
-    raw[64] = recid.to_byte();
+    let raw = secp256k1_sign_prehash_recoverable(prv, &message)
+        .map_err(|e| ExecError::vm_panic(e.to_string()))?;
     Ok(to_old_signature(&raw))
 }
 
@@ -138,41 +125,33 @@ pub fn check_swap_signature(
     addr: Address,
     pub_key_str: &str,
     signature_str: &str,
-) -> VmResult<bool> {
+) -> ExecResult<bool> {
     let Ok(pub_key) = decode_base64_go_std(pub_key_str) else {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "malformed-pubKey",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=malformed-pubKey",
         );
         return Err(VmError::InvalidB64Decode.into());
     };
     if pub_key.len() != 65 {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "invalid-pubKey-length",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=invalid-pubKey-length",
         );
         return Err(VmError::InvalidB64Decode.into());
     }
 
     let Ok(sig) = decode_base64_go_std(signature_str) else {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "malformed-signature",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=malformed-signature",
         );
         return Err(VmError::InvalidB64Decode.into());
     };
     if sig.len() != 65 {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "invalid-signature-length",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=invalid-signature-length",
         );
         return Err(VmError::InvalidSignature.into());
     }
@@ -181,23 +160,16 @@ pub fn check_swap_signature(
         SWAP_RETRIEVE_ASSETS => ASSETS_MESSAGE,
         SWAP_RETRIEVE_LEGACY_PILLAR => LEGACY_PILLAR_MESSAGE,
         _ => {
-            tracing::debug!(
+            zdebug!(
                 target: targets::EMBEDDED,
-                contract = "swap-utils-log",
-                reason = "invalid-operation",
-                "swap-utils-error"
+                "swap-utils-error: contract=swap-utils-log reason=invalid-operation",
             );
             return Err(VmError::InvalidSwapCode.into());
         }
     };
 
     let message = get_swap_message(operation_message, pub_key_str, addr);
-    tracing::debug!(
-        target: targets::EMBEDDED,
-        contract = "swap-utils-log",
-        expected_message = %format!("0x{}", hex::encode(message)),
-        "swap-utils-log"
-    );
+    zdebug!(target: targets::EMBEDDED, &format!("swap-utils-log: contract=swap-utils-log expected_message=0x{}", encode_hex(&message)));
 
     // Transform signature from Old Znn-style [header(1) || R(32) || S(32)] to [R(32) || S(32) || V(1)].
     let header = sig[0].wrapping_sub(31);
@@ -206,20 +178,16 @@ pub fn check_swap_signature(
     secp_sig[64] = header;
 
     let Ok(recovered_pub_key) = secp256k1_recover_pubkey(&message, &secp_sig) else {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "recover-failed",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=recover-failed",
         );
         return Err(VmError::InvalidSignature.into());
     };
     if pub_key.as_slice() != recovered_pub_key.as_slice() {
-        tracing::debug!(
+        zdebug!(
             target: targets::EMBEDDED,
-            contract = "swap-utils-log",
-            reason = "invalid-signature",
-            "swap-utils-error"
+            "swap-utils-error: contract=swap-utils-log reason=invalid-signature",
         );
         return Err(VmError::InvalidSignature.into());
     }
@@ -229,7 +197,7 @@ pub fn check_swap_signature(
 
 /// Discounts `deposit`'s ZNN and QSR amounts in place according to the swap decay schedule at
 /// `current_epoch` (`implementation.ApplyDecay`).
-pub fn apply_decay(deposit: &mut SwapAssets, current_epoch: i64) {
+pub fn apply_decay(deposit: &mut SwapAssets, current_epoch: i64) -> ExecResult<()> {
     let offset = SWAP_ASSET_DECAY_EPOCHS_OFFSET as i64;
     let tick_epochs = SWAP_ASSET_DECAY_TICK_EPOCHS as i64;
     let tick_pct = SWAP_ASSET_DECAY_TICK_VALUE_PERCENTAGE as i64;
@@ -246,10 +214,22 @@ pub fn apply_decay(deposit: &mut SwapAssets, current_epoch: i64) {
         }
     };
 
-    let pct = BigInt::from(percentage_to_give);
-    let hundred = BigInt::from(100);
-    deposit.znn = (&deposit.znn * &pct).div_floor(&hundred);
-    deposit.qsr = (&deposit.qsr * &pct).div_floor(&hundred);
+    // Exact 263-bit product fits inside I512 (`docs/NUMERIC_BOUNDS.md` rows #166–#169).
+    let pct = I512::from_i64(percentage_to_give);
+    let hundred = I512::from_u64(100);
+    deposit.znn = deposit
+        .znn
+        .checked_mul(pct)
+        .ok_or_else(|| ExecError::vm_panic("swap znn decay overflow"))?
+        .floor_div(hundred)
+        .ok_or_else(|| ExecError::vm_panic("swap znn decay division by zero"))?;
+    deposit.qsr = deposit
+        .qsr
+        .checked_mul(pct)
+        .ok_or_else(|| ExecError::vm_panic("swap qsr decay overflow"))?
+        .floor_div(hundred)
+        .ok_or_else(|| ExecError::vm_panic("swap qsr decay division by zero"))?;
+    Ok(())
 }
 
 /// `RetrieveAssets` embedded method (`implementation.SwapRetrieveAssetsMethod`).
@@ -259,7 +239,7 @@ pub struct SwapRetrieveAssetsMethod {
 }
 
 impl SwapRetrieveAssetsMethod {
-    fn unpack(&self, data: &[u8]) -> VmResult<ParamRetrieveAssets> {
+    fn unpack(&self, data: &[u8]) -> ExecResult<ParamRetrieveAssets> {
         let mut vals = ABI_SWAP
             .unpack_method(self.method_name, data)
             .map_err(|_| VmError::UnpackError)?
@@ -282,15 +262,15 @@ impl SwapRetrieveAssetsMethod {
 }
 
 impl EmbeddedMethod for SwapRetrieveAssetsMethod {
-    fn get_plasma(&self, plasma_table: &PlasmaTable) -> VmResult<u64> {
+    fn get_plasma(&self, plasma_table: &PlasmaTable) -> ExecResult<u64> {
         Ok(plasma_table.embedded_w_double_withdraw)
     }
 
     fn validate_send_block(
         &self,
-        block: &mut AccountBlock,
+        block: &AccountBlock,
         _params: &ProtocolParams,
-    ) -> VmResult<()> {
+    ) -> ExecResult<CalldataCheck> {
         let param = self.unpack(&block.data)?;
         let pub_key_str = param
             .public_key
@@ -302,36 +282,33 @@ impl EmbeddedMethod for SwapRetrieveAssetsMethod {
             .map_err(|_| VmError::InvalidB64Decode)?;
 
         check_swap_signature(SWAP_RETRIEVE_ASSETS, block.address, pub_key_str, sig_str)?;
-        if block.amount.sign() != Sign::NoSign {
+        if !block.amount.is_zero() {
             return Err(VmError::InvalidTokenOrAmount.into());
         }
 
-        block.data = ABI_SWAP.pack_method(
-            self.method_name,
-            &[
-                AbiValue::from(&param.public_key),
-                AbiValue::from(&param.signature),
-            ],
-        )?;
-        Ok(())
+        let packed = ABI_SWAP
+            .pack_method(
+                self.method_name,
+                &[
+                    AbiValue::from(&param.public_key),
+                    AbiValue::from(&param.signature),
+                ],
+            )
+            .map_err(ExecError::from_dwe_abi)?;
+        Ok(CalldataCheck::compare(&block.data, packed))
     }
 
     fn receive_block(
         &self,
-        context: &mut dyn AccountVmContext,
-        send_block: &mut AccountBlock,
-    ) -> VmResult<Vec<AccountBlock>> {
-        self.validate_send_block(send_block, context.params())?;
+        ctx: &mut EmbeddedVmCtx<'_>,
+        send_block: &AccountBlock,
+    ) -> ExecResult<Vec<AccountBlock>> {
+        self.validate_send_block(send_block, ctx.params())?;
 
-        let param = deal_with_err(self.unpack(&send_block.data));
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "swap",
-            address = %send_block.address,
-            public_key = %param.public_key,
-            signature = %param.signature,
-            "swap-assets-log"
-        );
+        let param = self
+            .unpack(&send_block.data)
+            .map_err(|e| ExecError::vm_panic(e.to_string()))?;
+        zdebug!(target: targets::EMBEDDED, &format!("swap-assets-log: contract=swap address={} public_key={} signature={}", send_block.address, param.public_key, param.signature));
 
         let pub_key_str = param
             .public_key
@@ -339,77 +316,72 @@ impl EmbeddedMethod for SwapRetrieveAssetsMethod {
             .map_err(|_| VmError::ForbiddenParam)?;
         let public_key = decode_base64_go_std(pub_key_str).map_err(|_| VmError::ForbiddenParam)?;
 
-        let storage = context.storage();
-        let mut deposit = match definition::get_swap_assets_by_key_id_hash(
-            &*storage,
+        let mut deposit = definition::get_swap_assets_by_key_id_hash(
+            &ctx.storage(),
             pub_key_to_key_id_hash(&public_key),
-        ) {
-            Ok(d) => d,
-            Err(DefinitionError::Vm(VmError::DataNonExistent)) => {
-                return Err(VmError::DataNonExistent.into());
-            }
-            Err(err) => deal_with_err(Err::<SwapAssets, _>(err)),
-        };
+        )
+        .map_err(ExecError::from_revert_def)?;
 
         if deposit.qsr.is_zero() && deposit.znn.is_zero() {
             return Err(VmError::DataNonExistent.into());
         }
 
-        tracing::debug!(
-            target: targets::EMBEDDED,
-            contract = "swap",
-            znn = %deposit.znn,
-            qsr = %deposit.qsr,
-            "deposit to withdraw"
-        );
+        zdebug!(target: targets::EMBEDDED, &format!("deposit to withdraw: contract=swap znn={} qsr={}", deposit.znn, deposit.qsr));
 
-        let current_m = deal_with_err(context.get_frontier_momentum())
-            .ok_or_else(|| VmExecError::Other("frontier momentum missing".into()))?;
-        let current_epoch = context.epoch_ticker().to_tick(current_m.timestamp_time()) as i64;
-        apply_decay(&mut deposit, current_epoch);
+        let current_m = ctx
+            .get_frontier_momentum()?
+            .ok_or_else(|| ExecError::vm_panic("frontier momentum missing"))?;
+        let current_epoch = ctx.epoch_ticker().to_tick(current_m.timestamp_time()) as i64;
+        apply_decay(&mut deposit, current_epoch)?;
 
         let mut result = Vec::with_capacity(2);
-        if deposit.znn.sign() == Sign::Plus {
+        if deposit.znn.is_positive() {
             result.push(AccountBlock {
                 address: SWAP_CONTRACT,
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 token_standard: ZNN_TOKEN_STANDARD,
-                data: ABI_TOKEN.pack_method_panic(
-                    MINT_METHOD_NAME,
-                    &[
-                        ZNN_TOKEN_STANDARD.into(),
-                        AbiValue::from(&deposit.znn),
-                        send_block.address.into(),
-                    ],
-                ),
+                data: ABI_TOKEN
+                    .pack_method(
+                        MINT_METHOD_NAME,
+                        &[
+                            ZNN_TOKEN_STANDARD.into(),
+                            AbiValue::from(deposit.znn),
+                            send_block.address.into(),
+                        ],
+                    )
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             });
         }
-        if deposit.qsr.sign() == Sign::Plus {
+        if deposit.qsr.is_positive() {
             // Exact Go parity (`swap.go:147`): TokenStandard is ZnnTokenStandard on QSR mint.
             result.push(AccountBlock {
                 address: SWAP_CONTRACT,
                 to_address: TOKEN_CONTRACT,
                 block_type: BLOCK_TYPE_CONTRACT_SEND,
-                amount: BigInt::ZERO,
+                amount: WireInt::ZERO,
                 token_standard: ZNN_TOKEN_STANDARD,
-                data: ABI_TOKEN.pack_method_panic(
-                    MINT_METHOD_NAME,
-                    &[
-                        QSR_TOKEN_STANDARD.into(),
-                        AbiValue::from(&deposit.qsr),
-                        send_block.address.into(),
-                    ],
-                ),
+                data: ABI_TOKEN
+                    .pack_method(
+                        MINT_METHOD_NAME,
+                        &[
+                            QSR_TOKEN_STANDARD.into(),
+                            AbiValue::from(deposit.qsr),
+                            send_block.address.into(),
+                        ],
+                    )
+                    .map_err(ExecError::from_dwe_abi)?,
                 ..Default::default()
             });
         }
 
-        deposit.znn = BigInt::ZERO;
-        deposit.qsr = BigInt::ZERO;
-        deal_with_err(deposit.save(&*storage));
+        deposit.znn = I512::ZERO;
+        deposit.qsr = I512::ZERO;
+        deposit
+            .save(&mut ctx.storage_mut())
+            .map_err(ExecError::from_dwe_def)?;
 
         Ok(result)
     }
@@ -422,7 +394,7 @@ mod tests {
     use zenon_abi::constants::ALPHANET_PLASMA_TABLE;
     use zenon_abi::definition::{MintParam, RETRIEVE_ASSETS_METHOD_NAME};
     use zenon_abi::GoString;
-    use zenon_chain::store::Account;
+    use zenon_common::crypto::secp256k1_pubkey_uncompressed;
 
     use super::*;
     use crate::embedded::implementation::group_a::test_support::make_test_context;
@@ -430,10 +402,7 @@ mod tests {
     fn test_secp_keypair() -> ([u8; 32], [u8; 65], String) {
         let mut prv = [0u8; 32];
         prv[31] = 42;
-        let sk = SecpSigningKey::from_slice(&prv).unwrap();
-        let uncompressed = sk.verifying_key().to_encoded_point(false);
-        let mut pub_bytes = [0u8; 65];
-        pub_bytes.copy_from_slice(uncompressed.as_bytes());
+        let pub_bytes = secp256k1_pubkey_uncompressed(&prv).unwrap();
         let pub_b64 = encode_base64_std(&pub_bytes);
         (prv, pub_bytes, pub_b64)
     }
@@ -526,12 +495,12 @@ mod tests {
         for (epoch, expected) in cases {
             let mut dep = SwapAssets {
                 key_id_hash: Hash::ZERO,
-                znn: BigInt::from(1000),
-                qsr: BigInt::from(2000),
+                znn: I512::from_u64(1000),
+                qsr: I512::from_u64(2000),
             };
-            apply_decay(&mut dep, epoch);
-            assert_eq!(dep.znn, BigInt::from(expected), "epoch={epoch}");
-            assert_eq!(dep.qsr, BigInt::from(expected * 2), "epoch={epoch}");
+            apply_decay(&mut dep, epoch).unwrap();
+            assert_eq!(dep.znn, I512::from_i64(expected), "epoch={epoch}");
+            assert_eq!(dep.qsr, I512::from_i64(expected * 2), "epoch={epoch}");
         }
     }
 
@@ -547,10 +516,10 @@ mod tests {
         let key_id_hash = pub_key_to_key_id_hash(&pub_bytes);
         SwapAssets {
             key_id_hash,
-            znn: BigInt::from(1000),
-            qsr: BigInt::from(500),
+            znn: I512::from_u64(1000),
+            qsr: I512::from_u64(500),
         }
-        .save(&*ctx.storage())
+        .save(&mut ctx.storage_mut())
         .unwrap();
 
         let method = SwapRetrieveAssetsMethod {
@@ -569,35 +538,35 @@ mod tests {
         .pack()
         .unwrap();
 
-        let mut send = AccountBlock {
+        let send = AccountBlock {
             address: claimant,
             to_address: SWAP_CONTRACT,
             data,
             ..Default::default()
         };
-        let descendants = method.receive_block(&mut ctx, &mut send).unwrap();
+        let descendants = method.receive_block(&mut ctx, &send).unwrap();
         assert_eq!(descendants.len(), 2);
 
         let mint_znn = MintParam::unpack(&descendants[0].data).unwrap();
         assert_eq!(mint_znn.token_standard, ZNN_TOKEN_STANDARD);
-        assert_eq!(mint_znn.amount, BigInt::from(900));
+        assert_eq!(mint_znn.amount, I512::from_u64(900));
         assert_eq!(mint_znn.receive_address, claimant);
         assert_eq!(descendants[0].token_standard, ZNN_TOKEN_STANDARD);
 
         let mint_qsr = MintParam::unpack(&descendants[1].data).unwrap();
         assert_eq!(mint_qsr.token_standard, QSR_TOKEN_STANDARD);
-        assert_eq!(mint_qsr.amount, BigInt::from(450));
+        assert_eq!(mint_qsr.amount, I512::from_u64(450));
         assert_eq!(mint_qsr.receive_address, claimant);
         assert_eq!(descendants[1].token_standard, ZNN_TOKEN_STANDARD);
 
         // Entry is zeroed and re-claim fails with DataNonExistent.
         let after =
-            definition::get_swap_assets_by_key_id_hash(&*ctx.storage(), key_id_hash).unwrap();
+            definition::get_swap_assets_by_key_id_hash(&ctx.storage(), key_id_hash).unwrap();
         assert!(after.znn.is_zero());
         assert!(after.qsr.is_zero());
 
         assert!(method
-            .receive_block(&mut ctx, &mut send)
+            .receive_block(&mut ctx, &send)
             .unwrap_err()
             .is_vm_error(VmError::DataNonExistent));
     }

@@ -1,16 +1,13 @@
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{DetailedMomentum, Momentum};
 
 use super::{noop_abs, noop_blocks, noop_rel};
 use crate::downloader::peer::Peer;
-use crate::downloader::{
-    Block, ChainInsertFn, Downloader, Session, ERR_BATCH_INCONCLUSIVE, ERR_BATCH_MISPLACED,
-    ERR_BATCH_REJECTED, ETH61,
-};
-use crate::error::Error;
+use crate::downloader::{Block, ChainInsertFn, Downloader, Session, ETH61};
+use crate::error::{Error, ProtocolError};
 
 struct ImportFailureRun {
     d: Arc<Downloader>,
@@ -22,10 +19,11 @@ struct ImportFailureRun {
 
 impl ImportFailureRun {
     fn new() -> Self {
-        let insert: Arc<Mutex<ChainInsertFn>> = Arc::new(Mutex::new(Arc::new(|_| (0, None))));
-        let head = Arc::new(Mutex::new(Hash::ZERO));
-        let dropped = Arc::new(Mutex::new(Vec::new()));
-        let reported = Arc::new(Mutex::new(Vec::new()));
+        let insert: Arc<Mutex<ChainInsertFn>> =
+            Arc::new(Mutex::with_rank(Arc::new(|_| (0, None)), lock_rank::L6));
+        let head = Arc::new(Mutex::with_rank(Hash::ZERO, lock_rank::L6));
+        let dropped = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
+        let reported = Arc::new(Mutex::with_rank(Vec::new(), lock_rank::L6));
 
         let head_c = Arc::clone(&head);
         let insert_c = Arc::clone(&insert);
@@ -102,24 +100,15 @@ fn height_hash(height: u64) -> Hash {
 }
 
 fn err_rejected() -> Error {
-    Error::wrap(
-        Error::sentinel(&ERR_BATCH_REJECTED),
-        "momentums to insert do not chain",
-    )
+    ProtocolError::batch_rejected(Error::msg("momentums to insert do not chain"))
 }
 
 fn err_misplaced() -> Error {
-    Error::wrap(
-        Error::sentinel(&ERR_BATCH_MISPLACED),
-        "can't rollback. Too far",
-    )
+    ProtocolError::batch_misplaced(Error::msg("can't rollback. Too far"))
 }
 
 fn err_inconclusive() -> Error {
-    Error::wrap(
-        Error::sentinel(&ERR_BATCH_INCONCLUSIVE),
-        "won't insert side-chain which is not longer",
-    )
+    ProtocolError::batch_inconclusive(Error::msg("won't insert side-chain which is not longer"))
 }
 
 /// Port of `TestProcessDropsThePeerAnImportFailureBelongsTo`.

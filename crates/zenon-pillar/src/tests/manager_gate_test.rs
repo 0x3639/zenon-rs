@@ -1,18 +1,25 @@
 //! Port of Go `pillar/manager_gate_test.go` plus manager lifecycle/coinbase/gate tests.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use zenon_chain::ChainError;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::{unix_secs_to_system_time, MockClock};
 use zenon_common::types::Address;
 use zenon_consensus::{EventListener, ProducerEvent};
+use zenon_nom::{AccountBlockTransaction, DetailedMomentum, MomentumTransaction};
+use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
 use zenon_wallet::KeyPair;
 
 use crate::errors::PillarError;
 use crate::interfaces::Manager;
-use crate::manager::{new_pillar_with_params, should_process};
-use crate::tests::stubs::{GateBroadcaster, StubChain, StubConsensus};
+use crate::manager::{
+    new_pillar_with_params, should_process, slot_deadline, supervise_slot, SlotEnd,
+    PRODUCER_EVENT_QUEUE,
+};
+use crate::tests::stubs::{GateBroadcaster, StubConsensus, TestChain};
 
 #[test]
 fn test_should_process_follows_ready_to_produce() {
@@ -90,13 +97,13 @@ fn test_should_process_all_gates() {
 
 #[tokio::test]
 async fn test_manager_lifecycle_and_coinbase() {
-    let chain = Arc::new(StubChain::new());
+    let params = Arc::new(ProtocolParams::default());
+    let chain = TestChain::new(Arc::clone(&params));
     let consensus = Arc::new(StubConsensus::new());
     let broadcaster = Arc::new(GateBroadcaster { ready: false });
-    let params = Arc::new(ProtocolParams::default());
 
     let mgr = new_pillar_with_params(
-        chain,
+        Arc::clone(&chain.chain),
         Arc::clone(&consensus) as Arc<dyn zenon_consensus::Consensus>,
         broadcaster,
         params,
@@ -146,4 +153,343 @@ async fn test_manager_lifecycle_and_coinbase() {
 
     // Stop is idempotent.
     mgr.stop().await.expect("second stop");
+}
+
+/// `Broadcaster` that counts `ready_to_produce` calls, i.e. how many events reached the
+/// manager's `shouldProcess` gate.
+struct CountingBroadcaster {
+    ready: bool,
+    gate_calls: AtomicUsize,
+}
+
+impl CountingBroadcaster {
+    fn new(ready: bool) -> Arc<Self> {
+        Arc::new(Self {
+            ready,
+            gate_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn gate_calls(&self) -> usize {
+        self.gate_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Broadcaster for CountingBroadcaster {
+    fn sync_info(&self) -> SyncInfo {
+        SyncInfo {
+            state: SyncState::Syncing,
+            current_height: 1,
+            target_height: 2,
+        }
+    }
+
+    fn ready_to_produce(&self) -> bool {
+        self.gate_calls.fetch_add(1, Ordering::SeqCst);
+        self.ready
+    }
+
+    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {}
+
+    fn create_account_block(
+        &self,
+        _transaction: AccountBlockTransaction,
+    ) -> Result<(), ChainError> {
+        Ok(())
+    }
+}
+
+/// Yields to the runtime until `cond` holds, failing after `limit` of real time.
+async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(limit, async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("condition not reached in time");
+}
+
+// The slot deadline is `end_time - 250ms` read from the protocol clock (here a frozen
+// MockClock), counted down on the monotonic timer; an elapsed deadline expires immediately.
+#[tokio::test(start_paused = true)]
+async fn test_slot_deadline_follows_protocol_clock() {
+    let clock = MockClock::from_unix(100);
+    let event = ProducerEvent {
+        start_time: unix_secs_to_system_time(100),
+        end_time: unix_secs_to_system_time(110),
+        producer: Address::ZERO,
+        name: String::new(),
+    };
+
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        slot_deadline(&clock, &event) - now,
+        Duration::from_millis(9_750)
+    );
+
+    clock.set_unix(105);
+    assert_eq!(
+        slot_deadline(&clock, &event) - now,
+        Duration::from_millis(4_750)
+    );
+
+    // Inside the 250ms end margin, and after the end: expires now.
+    clock.set(unix_secs_to_system_time(110) - Duration::from_millis(100));
+    assert_eq!(slot_deadline(&clock, &event), now);
+    clock.set_unix(120);
+    assert_eq!(slot_deadline(&clock, &event), now);
+}
+
+/// A producer task that runs until it observes `force_stop()` (`TaskResolver::should_stop`),
+/// recording that it did.
+fn long_running_producer() -> (
+    Arc<zenon_common::task::Task>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&observed);
+    let task = zenon_common::task::Task::spawn_async(move |resolver| async move {
+        resolver.cancelled().await;
+        flag.store(resolver.should_stop(), Ordering::SeqCst);
+    });
+    (task, observed)
+}
+
+// The slot deadline and the event-loop cancel (`Manager::stop`) both force-stop a producer
+// task that would otherwise run forever; a task that finishes in time is left alone.
+#[tokio::test]
+async fn test_slot_deadline_and_loop_cancel_force_stop_the_producer_task() {
+    use zenon_common::cancel::CancellationToken;
+
+    // Slot deadline expiry.
+    let (task, observed) = long_running_producer();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+    let end = supervise_slot(&task, deadline, &CancellationToken::new()).await;
+    assert_eq!(end, SlotEnd::Deadline);
+    tokio::time::timeout(Duration::from_secs(10), task.wait())
+        .await
+        .expect("the producer task must observe force_stop at the slot deadline");
+    assert!(observed.load(Ordering::SeqCst));
+
+    // Event-loop cancel (manager stop) long before the deadline.
+    let (task, observed) = long_running_producer();
+    let event_loop = CancellationToken::new();
+    let far = tokio::time::Instant::now() + Duration::from_secs(3600);
+    let supervised = {
+        let task = Arc::clone(&task);
+        let event_loop = event_loop.clone();
+        tokio::spawn(async move { supervise_slot(&task, far, &event_loop).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    event_loop.cancel();
+    let end = tokio::time::timeout(Duration::from_secs(10), supervised)
+        .await
+        .expect("supervision must end on loop cancel")
+        .unwrap();
+    assert_eq!(end, SlotEnd::Cancelled);
+    tokio::time::timeout(Duration::from_secs(10), task.wait())
+        .await
+        .expect("the producer task must observe force_stop on manager stop");
+    assert!(observed.load(Ordering::SeqCst));
+
+    // A task that finishes within its slot is not force-stopped.
+    let task = zenon_common::task::Task::spawn_async(|_resolver| async {});
+    let end = supervise_slot(&task, far, &CancellationToken::new()).await;
+    assert_eq!(end, SlotEnd::Finished);
+}
+
+// `new_producer_event` never blocks the consensus thread: events beyond the bounded queue are
+// dropped, every queued event reaches the gate exactly once, and nothing is queued once the
+// manager is stopped. The current-thread runtime cannot run the event loop until the test
+// yields, so the queue fills deterministically.
+#[tokio::test]
+async fn test_producer_event_queue_is_bounded_and_non_blocking() {
+    let params = Arc::new(ProtocolParams::default());
+    let chain = TestChain::new(Arc::clone(&params));
+    let consensus = Arc::new(StubConsensus::new());
+    let broadcaster = CountingBroadcaster::new(false);
+    let mgr = new_pillar_with_params(
+        Arc::clone(&chain.chain),
+        Arc::clone(&consensus) as Arc<dyn zenon_consensus::Consensus>,
+        Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+        params,
+    );
+    mgr.init().expect("init");
+    mgr.start().expect("start");
+
+    let event = ProducerEvent {
+        start_time: unix_secs_to_system_time(100),
+        end_time: unix_secs_to_system_time(110),
+        producer: Address::ZERO,
+        name: String::new(),
+    };
+    for _ in 0..PRODUCER_EVENT_QUEUE + 10 {
+        mgr.new_producer_event(event.clone());
+    }
+    assert_eq!(broadcaster.gate_calls(), 0, "the loop has not run yet");
+
+    wait_until(Duration::from_secs(10), || {
+        broadcaster.gate_calls() == PRODUCER_EVENT_QUEUE
+    })
+    .await;
+    tokio::task::yield_now().await;
+    assert_eq!(broadcaster.gate_calls(), PRODUCER_EVENT_QUEUE);
+
+    mgr.stop().await.expect("stop");
+    mgr.new_producer_event(event);
+    tokio::task::yield_now().await;
+    assert_eq!(broadcaster.gate_calls(), PRODUCER_EVENT_QUEUE);
+}
+
+// An event naming our coinbase inside its window passes the gate and runs a producer slot on
+// the worker. Over an empty chain the slot fails to build a momentum (no frontier), finishes,
+// and `stop` joins the event loop and the worker; a later forced `process` declines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_event_loop_runs_our_slot_and_stop_joins_it() {
+    let clock = Arc::new(MockClock::from_unix(100));
+    let params = Arc::new(ProtocolParams::default().with_clock(clock));
+    let chain = TestChain::new(Arc::clone(&params));
+    let consensus = Arc::new(StubConsensus::new());
+    let broadcaster = CountingBroadcaster::new(true);
+    let mgr = new_pillar_with_params(
+        Arc::clone(&chain.chain),
+        Arc::clone(&consensus) as Arc<dyn zenon_consensus::Consensus>,
+        Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+        params,
+    );
+    let kp = Arc::new(KeyPair::from_seed([0x55; 32]));
+    mgr.set_coin_base(Some(Arc::clone(&kp)));
+    mgr.init().expect("init");
+    mgr.start().expect("start");
+    assert_eq!(consensus.registered.lock().len(), 1);
+
+    let ours = ProducerEvent {
+        start_time: unix_secs_to_system_time(100),
+        end_time: unix_secs_to_system_time(110),
+        producer: kp.address,
+        name: "ours".into(),
+    };
+    // Delivered the way consensus does: through the registered listener.
+    let listener = Arc::clone(&consensus.registered.lock()[0]);
+    listener.new_producer_event(ours.clone());
+
+    wait_until(Duration::from_secs(10), || broadcaster.gate_calls() == 1).await;
+
+    // A forced slot queues behind the loop's slot on `working` and runs the same producer
+    // path; `wait` re-raises any panic inside it (e.g. a lock-rank inversion).
+    let forced = mgr
+        .process(ours.clone())
+        .await
+        .expect("a running worker accepts the slot");
+    tokio::time::timeout(Duration::from_secs(10), forced.wait())
+        .await
+        .expect("forced slot must finish");
+    assert!(forced.is_finished());
+
+    tokio::time::timeout(Duration::from_secs(10), mgr.stop())
+        .await
+        .expect("stop must join the event loop and the producer slot")
+        .expect("stop");
+    assert_eq!(consensus.registered.lock().len(), 0);
+    assert!(mgr.process(ours).await.is_none());
+}
+
+/// Carry-over: `PillarManager::process_supervised` passes the REAL slot deadline (derived from
+/// the event's `end_time` on the protocol clock) and the REAL event-loop cancel token to
+/// `supervise_slot`: a slot held running (its worker slot lock is taken) ends at the deadline
+/// when nothing cancels it, and ends at once when the event loop is cancelled long before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_process_supervised_ends_slot_at_deadline_and_on_event_loop_cancel() {
+    let clock = Arc::new(MockClock::from_unix(100));
+    let params = Arc::new(ProtocolParams::default().with_clock(clock));
+    let chain = TestChain::new(Arc::clone(&params));
+    let consensus = Arc::new(StubConsensus::new());
+    let broadcaster = Arc::new(GateBroadcaster { ready: true });
+    let mgr = new_pillar_with_params(
+        Arc::clone(&chain.chain),
+        Arc::clone(&consensus) as Arc<dyn zenon_consensus::Consensus>,
+        broadcaster,
+        params,
+    );
+    let kp = Arc::new(KeyPair::from_seed([0x66; 32]));
+    mgr.set_coin_base(Some(Arc::clone(&kp)));
+
+    // 1. Deadline: end_time = now + 1s -> slot deadline = now + 750ms (250ms end margin).
+    {
+        let event = ProducerEvent {
+            start_time: unix_secs_to_system_time(100),
+            end_time: unix_secs_to_system_time(101),
+            producer: kp.address,
+            name: "ours".into(),
+        };
+        let slot_lock = mgr.worker_for_test().hold_working();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let m = Arc::clone(&mgr);
+        let started = tokio::time::Instant::now();
+        let outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+            let end = m.process_supervised(event, &resolver).await;
+            let _ = tx.send(end);
+        });
+        let end = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("slot must end at its deadline")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(end, Some(SlotEnd::Deadline));
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_secs(5),
+            "deadline slot ended after {elapsed:?}"
+        );
+        drop(slot_lock);
+        tokio::time::timeout(Duration::from_secs(10), outer.wait())
+            .await
+            .expect("outer task finished");
+    }
+
+    // 2. Event-loop cancel long before a 1h deadline.
+    {
+        let event = ProducerEvent {
+            start_time: unix_secs_to_system_time(100),
+            end_time: unix_secs_to_system_time(3_700),
+            producer: kp.address,
+            name: "ours".into(),
+        };
+        let slot_lock = mgr.worker_for_test().hold_working();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let m = Arc::clone(&mgr);
+        let outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+            let end = m.process_supervised(event, &resolver).await;
+            let _ = tx.send(end);
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = tokio::time::Instant::now();
+        outer.force_stop();
+        let end = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("slot must end when the event loop is cancelled")
+            .unwrap();
+        assert_eq!(end, Some(SlotEnd::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(slot_lock);
+        tokio::time::timeout(Duration::from_secs(10), outer.wait())
+            .await
+            .expect("outer task finished");
+    }
+
+    // 3. An event that is not ours is not processed at all.
+    let foreign = ProducerEvent {
+        start_time: unix_secs_to_system_time(100),
+        end_time: unix_secs_to_system_time(110),
+        producer: Address::ZERO,
+        name: "other".into(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let m = Arc::clone(&mgr);
+    let _outer = zenon_common::task::Task::spawn_async(move |resolver| async move {
+        let _ = tx.send(m.process_supervised(foreign, &resolver).await);
+    });
+    assert_eq!(rx.await.unwrap(), None);
+    mgr.stop().await.expect("stop");
 }

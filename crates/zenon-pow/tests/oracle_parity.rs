@@ -14,8 +14,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 
-use num_bigint::BigInt;
 use serde::Deserialize;
 use zenon_abi::constants::{
     VmError, AB_BYTE_DATA_PLASMA, ACCOUNT_BLOCK_BASE_PLASMA, ALPHANET_PLASMA_TABLE,
@@ -32,6 +32,8 @@ use zenon_abi::definition::{
     DEFAULT_MAX_PRICE_CHANGE_PCT, DEFAULT_POW_TARGET, DEFAULT_PRICE_CHANGE_DENOM, FUSE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME,
 };
+use zenon_common::encoding::hex;
+use zenon_common::math::I512;
 use zenon_common::types::{
     is_embedded_address, Address, Hash, PILLAR_CONTRACT, PLASMA_CONTRACT, SPORK_CONTRACT,
 };
@@ -322,18 +324,18 @@ fn oracle_pow_thresholds_parity() {
 
         assert_eq!(post_u64, tc.post_dp_threshold_u64, "case {}", tc.name);
         if tc.difficulty > 0 {
-            let post_big = get_threshold_by_difficulty_big(&BigInt::from(tc.difficulty));
+            let post_big = get_threshold_by_difficulty_big(&I512::from_u64(tc.difficulty));
             assert_eq!(post_big, tc.post_dp_threshold_u64, "case {}", tc.name);
         }
         assert_eq!(
-            hex::encode(post_le),
+            hex::encode_hex(&post_le),
             tc.post_dp_target_le_hex,
             "case {}",
             tc.name
         );
         assert_eq!(legacy_u64, tc.legacy_threshold_u64, "case {}", tc.name);
         assert_eq!(
-            hex::encode(legacy_le),
+            hex::encode_hex(&legacy_le),
             tc.legacy_target_le_hex,
             "case {}",
             tc.name
@@ -366,7 +368,7 @@ fn oracle_pow_nonce_checks_parity() {
 
         let digest8 = hash_with_nonce(dh, &block.nonce.data);
         assert_eq!(
-            hex::encode(digest8),
+            hex::encode_hex(&digest8),
             tc.digest_first8_hex,
             "case {}",
             tc.name
@@ -442,12 +444,11 @@ fn oracle_conversions_parity() {
     }
 
     for tc in &v.fused_amount_conversions {
-        let amt: Option<BigInt> = if tc.amount_is_nil {
+        let amt: Option<I512> = if tc.amount_is_nil {
             None
         } else {
             Some(
-                tc.amount_dec
-                    .parse::<BigInt>()
+                I512::from_str(&tc.amount_dec)
                     .unwrap_or_else(|e| panic!("invalid amount_dec {}: {e}", tc.amount_dec)),
             )
         };
@@ -645,7 +646,7 @@ fn oracle_block_base_plasma_parity() {
     for tc in &v.block_base_plasma_cases {
         let mut data = vec![0u8; tc.data_len];
         if !tc.data_hex_prefix.is_empty() {
-            let prefix = hex::decode(&tc.data_hex_prefix).expect("valid hex prefix");
+            let prefix = hex::decode_hex(&tc.data_hex_prefix).expect("valid hex prefix");
             data[..prefix.len()].copy_from_slice(&prefix);
         }
 

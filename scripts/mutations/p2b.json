@@ -1,0 +1,173 @@
+[
+  {
+    "name": "spork_index_allows_height_1_active",
+    "file": "crates/zenon-chain/src/indexes/spork_index.rs",
+    "find": "        height > 1\n            && self.spork.activated",
+    "replace": "        height >= 1\n            && self.spork.activated",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::spork_index::tests::height_one_guard_and_delayed_activation_parity"
+  },
+  {
+    "name": "spork_index_ignores_cache_active_height",
+    "file": "crates/zenon-chain/src/indexes/spork_index.rs",
+    "find": "            && self.cache_active_height <= height",
+    "replace": "            && true",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::spork_index::tests::height_one_guard_and_delayed_activation_parity"
+  },
+  {
+    "name": "spork_index_raw_applies_implication_ladder",
+    "file": "crates/zenon-chain/src/indexes/spork_index.rs",
+    "find": "                    mask |= bit;",
+    "replace": "                    mask = SporkIndex::apply_legacy_implication_ladder(mask | bit);",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::spork_index::tests::raw_vs_legacy_implication_ladder_separation"
+  },
+  {
+    "name": "time_index_subsecond_off_by_one_at_exact_second",
+    "file": "crates/zenon-chain/src/indexes/time_index.rs",
+    "find": "        let cutoff_sec = ((target_nanos - 1) / 1_000_000_000) as u128 + 1;",
+    "replace": "        let cutoff_sec = (target_nanos / 1_000_000_000) as u128 + 1;",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::time_index::tests::empty_pre_epoch_subsecond_exact_and_duplicates"
+  },
+  {
+    "name": "delegation_index_drops_ram_balance_on_same_mom_redelegate",
+    "file": "crates/zenon-chain/src/indexes/delegation_index.rs",
+    "find": "                    if let Some(&bal) = guard.znn_balances.get(&addr) {\n                        fetched_balances.insert(addr, bal);",
+    "replace": "                    if let Some(&bal) = guard.znn_balances.get(&addr) {\n                        let _ = bal;",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "indexes::delegation_index::tests::same_momentum_undelegate_then_redelegate_and_deep_unwind_fallback"
+  },
+  {
+    "name": "momentum_pool_rollback_after_pop_drops_uncertain",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "            if popped == 0 {",
+    "replace": "            if popped <= 1 {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::rollback_to_failure_after_pop_is_unrecoverable"
+  },
+  {
+    "name": "chain_init_skips_spork_address_mismatch",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if self.params.spork_address != genesis_spork {",
+    "replace": "        if false && self.params.spork_address != genesis_spork {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::init_fails_closed_when_protocol_params_spork_address_differs_from_genesis"
+  },
+  {
+    "name": "chain_init_skips_unimplemented_spork_halt",
+    "file": "crates/zenon-chain/src/chain.rs",
+    "find": "        if !unimplemented.is_empty() {",
+    "replace": "        if false && !unimplemented.is_empty() {",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain::tests::init_rejects_unimplemented_active_spork"
+  },
+  {
+    "name": "cache_spork_enforcement_strict_lt",
+    "file": "crates/zenon-chain/src/cache/spork.rs",
+    "find": "        && spork.enforcement_height <= identifier_height",
+    "replace": "        && spork.enforcement_height < identifier_height",
+    "package": "zenon-chain",
+    "test_target": "oracle_parity",
+    "test": "oracle_cache_manager_lifecycle"
+  },
+  {
+    "name": "cache_extractor_drops_zero_shadow_on_delete",
+    "file": "crates/zenon-chain/src/cache/extractor.rs",
+    "find": "            self.patch.put(&cache_key, &[]);",
+    "replace": "            self.patch.delete(&cache_key);",
+    "package": "zenon-chain",
+    "test_target": "oracle_parity",
+    "test": "oracle_cache_extractor_cases"
+  },
+  {
+    "name": "cache_extractor_skips_unchanged_plasma_suppression",
+    "file": "crates/zenon-chain/src/cache/extractor.rs",
+    "find": "            if current == incoming {\n                return Ok(None);\n            }",
+    "replace": "            if false && current == incoming {\n                return Ok(None);\n            }",
+    "package": "zenon-chain",
+    "test_target": "oracle_parity",
+    "test": "oracle_cache_extractor_cases"
+  },
+  {
+    "name": "cache_prune_deletes_active_baseline",
+    "file": "crates/zenon-chain/src/cache/store.rs",
+    "find": "    if !keys.is_empty() {\n        keys.pop();\n    }",
+    "replace": "    if false && !keys.is_empty() {\n        keys.pop();\n    }",
+    "package": "zenon-chain",
+    "test_target": "oracle_parity",
+    "test": "oracle_cache_extractor_cases"
+  },
+  {
+    "name": "chain_cache_lru_skips_rollback_unwind",
+    "file": "crates/zenon-chain/src/chain_cache.rs",
+    "find": "            for &(addr, opt_prev) in entry.prev_entries.iter().rev() {\n                match opt_prev {\n                    Some(prev) => {\n                        self.lru.put(addr, prev);\n                    }\n                    None => {\n                        self.lru.pop(&addr);\n                    }\n                }\n            }",
+    "replace": "            let _ = &entry.prev_entries;",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "chain_cache::tests::last_plasma_lru_suppresses_unchanged_and_unwinds_on_rollback"
+  },
+  {
+    "name": "account_pool_hash_tie_break_flips_direction",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        } else if a_lhs == b_rhs && a.hash.bytes() >= b.hash.bytes() {",
+    "replace": "        } else if a_lhs == b_rhs && a.hash.bytes() <= b.hash.bytes() {",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_pool_replacement_batch_and_force_add_parity"
+  },
+  {
+    "name": "account_pool_skips_atomic_batch_boundary_guard",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        if !is_batch_boundary {",
+    "replace": "        if false && !is_batch_boundary {",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_pool_replacement_batch_and_force_add_parity"
+  },
+  {
+    "name": "ack_recency_drops_embedded_exemption",
+    "file": "crates/zenon-chain/src/acknowledgement_recency.rs",
+    "find": "        if is_embedded_address(block.address) {\n            return Ok(());\n        }",
+    "replace": "        if false && is_embedded_address(block.address) {\n            return Ok(());\n        }",
+    "package": "zenon-chain",
+    "test_target": "bend_pool_recency",
+    "test": "bend_pool_recency_acknowledgement_spork_set_parity"
+  },
+  {
+    "name": "account_pool_reintroduces_descendant_exclusion_on_same_id",
+    "file": "crates/zenon-chain/src/account_pool.rs",
+    "find": "        let is_same_identifier = true_block\n            .as_ref()\n            .is_some_and(|tb| tb.identifier() == identifier);",
+    "replace": "        let is_same_identifier = !Self::lookup_account_manager_locked(state, address).is_some_and(|mgr| mgr.layers.iter().any(|l| l.descendant_ids.contains(&identifier))) && true_block\n            .as_ref()\n            .is_some_and(|tb| tb.identifier() == identifier);",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "account_pool::tests::duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add"
+  },
+  {
+    "name": "chain_error_canonical_state_uncertain_drops_source",
+    "file": "crates/zenon-chain/src/error.rs",
+    "find": "            Self::CanonicalStateUncertain { cause, .. } => Some(&**cause),",
+    "replace": "            Self::CanonicalStateUncertain { .. } => None,",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::add_momentum_transaction_pop_fails_is_unrecoverable"
+  },
+  {
+    "name": "momentum_pool_capture_branch_wraps_at_u64_max",
+    "file": "crates/zenon-chain/src/momentum_pool.rs",
+    "find": "    let Some(start_height) = identifier.height.checked_add(1) else {\n        return Ok(Vec::new());\n    };",
+    "replace": "    let start_height = identifier.height.wrapping_add(1);",
+    "package": "zenon-chain",
+    "lib": true,
+    "test": "momentum_pool::tests::capture_branch_above_at_u64_max_returns_empty"
+  }
+]

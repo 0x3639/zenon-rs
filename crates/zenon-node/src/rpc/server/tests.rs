@@ -5,11 +5,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
-use axum::routing::{any, get};
-use axum::Router;
+#[allow(unused_imports)]
+use crate::rpc::server::test_util::{
+    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    ws_connect_with, ws_handler, ws_recv_text,
+};
+use crate::rpc::transport::conn::Router;
+use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
+use crate::rpc::transport::http::{to_bytes, Body};
+use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -101,7 +105,7 @@ impl RpcService for SubTestService {
     }
 }
 
-type RecordedNotifiers = Arc<parking_lot::Mutex<Vec<(Arc<Notifier>, String)>>>;
+type RecordedNotifiers = Arc<zenon_common::sync::Mutex<Vec<(Arc<Notifier>, String)>>>;
 
 #[derive(Clone)]
 struct ArcSubTestService {
@@ -113,7 +117,7 @@ impl ArcSubTestService {
     fn new() -> Self {
         Self {
             inner: Arc::new(SubTestService::new()),
-            notifiers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            notifiers: Arc::new(zenon_common::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -274,7 +278,7 @@ fn test_ws_origin_rules_and_admits_any_host() {
     ];
     for (rule, origin, expected) in cases {
         let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(header::ORIGIN, origin);
         let validator = WsOriginValidator::new(&[rule.to_owned()]);
         assert_eq!(
             validator.check_headers(&headers),
@@ -346,10 +350,7 @@ fn test_validate_http_request() {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
     // Valid content-type with charset parameter
-    headers.insert(
-        header::CONTENT_TYPE,
-        "application/json; charset=utf-8".parse().unwrap(),
-    );
+    headers.insert(header::CONTENT_TYPE, "application/json; charset=utf-8");
     assert!(validate_request(&Method::POST, &headers, Some(10)).is_ok());
 }
 
@@ -710,7 +711,7 @@ async fn test_http_and_websocket_end_to_end() {
     let app = Router::new()
         .route(
             "/ws",
-            get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+            ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
                 let s = Arc::clone(&ws_srv);
                 let v = validator.clone();
                 async move {
@@ -720,7 +721,7 @@ async fn test_http_and_websocket_end_to_end() {
         )
         .route(
             "/",
-            any(move |req: Request<Body>| {
+            any(move |req: Request| {
                 let s = Arc::clone(&http_srv);
                 async move { serve_http(&s, req).await }
             }),
@@ -729,7 +730,7 @@ async fn test_http_and_websocket_end_to_end() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::rpc::transport::conn::serve(listener, app).await;
     });
 
     // HTTP client test
@@ -798,8 +799,8 @@ async fn test_batch_response_size_limit_exceeded() {
     use crate::rpc::server::service::{RpcContext, ServiceRegistry};
     use crate::rpc::server::subscription::random_id_generator;
     use crate::rpc::server::types::JsonWriter;
-    use futures::future::BoxFuture;
-    use tokio_util::sync::CancellationToken;
+    use crate::BoxFuture;
+    use zenon_common::cancel::CancellationToken;
 
     struct NullWriter;
     impl JsonWriter for NullWriter {
@@ -862,5 +863,85 @@ async fn test_batch_response_size_limit_exceeded() {
     assert_eq!(
         arr[2]["error"]["code"],
         json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+    );
+}
+
+/// Inline calls never suspend, so the batch loop yields between items: a task woken by the
+/// first item runs (on this current-thread runtime) before the second item executes, i.e. a
+/// large inline batch cannot starve unrelated tasks on its worker.
+#[tokio::test(flavor = "current_thread")]
+async fn test_batch_yields_to_other_tasks_between_inline_items() {
+    use crate::rpc::server::handler::Handler;
+    use crate::rpc::server::metrics::RpcMetrics;
+    use crate::rpc::server::service::{RpcContext, ServiceRegistry};
+    use crate::rpc::server::subscription::random_id_generator;
+    use crate::BoxFuture;
+    use zenon_common::cancel::CancellationToken;
+
+    struct NullWriter;
+    impl JsonWriter for NullWriter {
+        fn write_json(
+            &self,
+            _cancel: CancellationToken,
+            _timeout: Option<Duration>,
+            _msg: String,
+        ) -> BoxFuture<'_, Result<(), RpcCallError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn closed(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn remote_addr(&self) -> String {
+            "test".to_owned()
+        }
+    }
+
+    struct Starvation(Arc<AtomicBool>);
+    impl RpcService for Starvation {
+        fn register(&self, builder: &mut ServiceBuilder) {
+            let ran = Arc::clone(&self.0);
+            builder.method_inline("spawn", move |_ctx, _args| {
+                let ran = Arc::clone(&ran);
+                tokio::spawn(async move { ran.store(true, Ordering::SeqCst) });
+                Ok(Value::Bool(false))
+            });
+            let ran = Arc::clone(&self.0);
+            builder.method_inline("seen", move |_ctx, _args| {
+                Ok(Value::Bool(ran.load(Ordering::SeqCst)))
+            });
+        }
+    }
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let reg = Arc::new(ServiceRegistry::new());
+    reg.register_name("starve", &Starvation(Arc::clone(&ran)))
+        .unwrap();
+    let handler = Handler::new(
+        RpcContext::new(CancellationToken::new()),
+        Arc::new(NullWriter),
+        random_id_generator(),
+        reg,
+        Arc::new(RpcMetrics::new()),
+        4,
+        false,
+    );
+    let call = |id: u32, method: &str| JsonRpcMessage {
+        version: "2.0".to_owned(),
+        id: Some(RawJson::from_string(id.to_string()).unwrap()),
+        method: format!("starve.{method}"),
+        params: Some(RawJson::from_string("[]".to_owned()).unwrap()),
+        error: None,
+        result: None,
+    };
+    let resp = handler
+        .handle_batch_sync(vec![call(1, "spawn"), call(2, "seen")])
+        .await
+        .expect("batch responses");
+    let arr: Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(arr[0]["result"], json!(false));
+    assert_eq!(
+        arr[1]["result"],
+        json!(true),
+        "the task spawned by item 1 must run before item 2"
     );
 }

@@ -5,8 +5,11 @@ use std::fs;
 use std::path::Path;
 
 use k256::ecdsa::SigningKey;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use zenon_common::crypto::fill_random_bytes;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::logs::targets;
+use zenon_common::zerror;
 
 use crate::discover::{parse_node, Node};
 use crate::peer_error::P2pError;
@@ -136,14 +139,19 @@ impl Net {
             return key.clone();
         }
         if self.private_key_file.is_empty() {
-            return SigningKey::random(&mut OsRng);
+            return generate_key();
         }
         if let Ok(key) = load_ecdsa(&self.private_key_file) {
             return key;
         }
-        let key = SigningKey::random(&mut OsRng);
+        let key = generate_key();
         if let Err(err) = save_ecdsa(&self.private_key_file, &key) {
-            tracing::error!(reason = %err, path = %self.private_key_file, "Failed to persist node key");
+            zerror!(
+                target: targets::P2P,
+                reason = %err,
+                path = %self.private_key_file,
+                "Failed to persist node key"
+            );
         }
         key
     }
@@ -181,8 +189,9 @@ pub fn load_ecdsa(path: impl AsRef<Path>) -> Result<SigningKey, P2pError> {
     if !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
         return Err(P2pError::other("invalid hex character in private key file"));
     }
-    let raw =
-        hex::decode(hex_bytes).map_err(|e| P2pError::other(format!("invalid hex key: {e}")))?;
+    let hex_str = std::str::from_utf8(hex_bytes)
+        .map_err(|e| P2pError::other(format!("invalid hex key: {e}")))?;
+    let raw = decode_hex(hex_str).map_err(|e| P2pError::other(format!("invalid hex key: {e}")))?;
     SigningKey::from_slice(&raw)
         .map_err(|e| P2pError::other(format!("invalid secp256k1 private key: {e}")))
 }
@@ -195,7 +204,7 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
             fs::create_dir_all(parent)?;
         }
     }
-    let encoded = hex::encode(key.to_bytes());
+    let encoded = encode_hex(&key.to_bytes());
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -218,7 +227,13 @@ pub fn save_ecdsa(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), P2pErr
 
 /// Generates a fresh random secp256k1 keypair (`go-ethereum/crypto.GenerateKey`).
 pub fn generate_key() -> SigningKey {
-    SigningKey::random(&mut OsRng)
+    let mut raw = [0u8; 32];
+    loop {
+        fill_random_bytes(&mut raw).expect("OS CSPRNG unavailable for secp256k1 key generation");
+        if let Ok(key) = SigningKey::from_slice(&raw) {
+            return key;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -383,7 +398,7 @@ mod tests {
 
     #[test]
     fn key_save_and_load_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = zenon_common::fs_lock::ScratchDir::new("p2p_key_roundtrip").unwrap();
         let path = dir.path().join("network-private-key");
         let net = Net {
             private_key_file: path.to_string_lossy().into_owned(),
@@ -395,7 +410,7 @@ mod tests {
 
         // Mirror Go `checkKeyFileEnd`: up to two trailing `\r` or `\n` bytes in any combination
         // are valid; 3+ bytes, spaces, leading whitespace, or `0x` prefix are rejected.
-        let hex_key = hex::encode(k1.to_bytes());
+        let hex_key = encode_hex(&k1.to_bytes());
         for (name, trailer) in [
             ("empty", ""),
             ("lf", "\n"),

@@ -1,4 +1,5 @@
-//! Momentum ledger store (`MomentumStore`) backed by a momentum-chain database version.
+//! Momentum ledger store (`MomentumStore`) backed by any [`KvRead`]/[`KvWrite`] database
+//! (`MemKv`, `FlatOverlay`, `FrontierView`, `StagedBatchView`, `HistoricalView`).
 //!
 //! 1:1 port of Go `chain/momentum/`.
 
@@ -18,6 +19,5 @@ pub use keys::{
     ACCOUNT_ZNN_BALANCE_PREFIX, BLOCK_CONFIRMATION_HEIGHT_PREFIX,
 };
 pub use ledger_store::{
-    new_genesis_store, new_genesis_store_with_params, new_store, new_store_with_params,
-    MomentumStore,
+    get_account_mailbox_prefix, get_account_storage_prefix, get_account_store_prefix, MomentumStore,
 };

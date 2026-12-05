@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use zenon_common::errors::deal_with_err;
 
 use crate::constants::VmError;
 
@@ -81,12 +80,6 @@ impl AbiContract {
         }
 
         Ok(Self { methods, variables })
-    }
-
-    /// Parses a compiled-in JSON ABI definition, panicking via [`deal_with_err`] on failure
-    /// (`abi.JSONToABIContract`).
-    pub fn from_json_panic(json_str: &str) -> Self {
-        deal_with_err(Self::from_json(json_str))
     }
 
     /// Looks up a method by name.
@@ -196,11 +189,6 @@ impl AbiContract {
             return Err(AbiError::WrongPackedLength(0));
         }
         variable.inputs.unpack_values(input)
-    }
-
-    /// Panicking variant of [`Self::unpack_variable`] (`ABIContract.UnpackVariablePanic`).
-    pub fn unpack_variable_panic(&self, name: &str, input: &[u8]) -> Vec<AbiValue> {
-        deal_with_err(self.unpack_variable(name, input))
     }
 
     /// Verifies that `data` has no trailing bytes past the canonical ABI encoding of the selected

@@ -24,7 +24,17 @@ use crate::node::defaults::{
     default_data_dir, default_node_config, replace_home_variable, DEFAULT_WALLET_DIR,
 };
 use crate::node::errors::NodeError;
-use crate::zenon::ZenonConfig;
+use crate::zenon::{NodeFatalPolicy, ZenonConfig};
+
+/// `zenon-store` configuration scaled to the host's RAM (`StoreConfig::for_system_ram`), or the
+/// default sizing when the total is unknown.
+fn production_store_config() -> zenon_store::StoreConfig {
+    match crate::os_info::host_info().memory_total {
+        0 => zenon_store::StoreConfig::default(),
+        total => zenon_store::StoreConfig::for_system_ram(total),
+    }
+}
+use zenon_common::{zerror, zinfo};
 
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
@@ -315,7 +325,9 @@ impl Config {
             genesis_config: Some(genesis_config),
             max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
             params,
+            fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
+            store_config: production_store_config(),
         })
     }
 
@@ -327,7 +339,7 @@ impl Config {
             match read_genesis_config_from_file(Path::new(path)) {
                 Ok(Some(genesis_cfg)) => {
                     println!("Loaded a valid genesis config from path '{path}'");
-                    tracing::info!(target: targets::NODE, "loaded a valid genesis config");
+                    zinfo!(target: targets::NODE, "loaded a valid genesis config");
                     return Ok(genesis_cfg);
                 }
                 Ok(None) => {
@@ -336,7 +348,7 @@ impl Config {
                     )));
                 }
                 Err(err) => {
-                    tracing::error!(target: targets::NODE, reason = %err, "no valid genesis file");
+                    zerror!(target: targets::NODE, reason = %err, "no valid genesis file");
                     println!("no valid genesis file. Reason: '{err}'. Stopping ...");
                     return Err(NodeError::Other(format!(
                         "invalid genesis file {path:?}: {err}"
@@ -347,14 +359,11 @@ impl Config {
 
         match make_embedded_genesis_config() {
             Ok(genesis_cfg) => {
-                tracing::info!(target: targets::NODE, "using embedded genesis");
+                zinfo!(target: targets::NODE, "using embedded genesis");
                 Ok(genesis_cfg)
             }
             Err(err) if err.kind() == GenesisErrorKind::NoEmbeddedGenesis => {
-                tracing::error!(
-                    target: targets::NODE,
-                    "no embedded genesis found and no genesis was specified"
-                );
+                zerror!(target: targets::NODE, "no embedded genesis found and no genesis was specified");
                 Err(NodeError::Other(
                     "no embedded genesis and no genesis file specified".into(),
                 ))
@@ -373,22 +382,12 @@ impl Config {
         };
 
         if let Err(err) = wallet_manager.get_key_file(&producer.key_file_path) {
-            tracing::error!(
-                target: targets::NODE,
-                key_file_path = %producer.key_file_path,
-                reason = %err,
-                "unable to get keyFile"
-            );
+            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to get keyFile");
             return Err(NodeError::Other(err.to_string()));
         }
         if let Err(err) = wallet_manager.unlock(&producer.key_file_path, producer.password.expose())
         {
-            tracing::error!(
-                target: targets::NODE,
-                key_file_path = %producer.key_file_path,
-                reason = %err,
-                "unable to unlock keyFile"
-            );
+            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to unlock keyFile");
             return Err(NodeError::Other(err.to_string()));
         }
 
@@ -542,7 +541,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::net::ToSocketAddrs;
-    use tempfile::TempDir;
+    use zenon_common::fs_lock::ScratchDir as TempDir;
 
     const SENTINEL: &str = "sentinel-producer-password-7f3a";
 
@@ -739,7 +738,7 @@ mod tests {
     /// (`node/config_genesis_test.go:11-21`).
     #[test]
     fn test_make_genesis_config_invalid_file_returns_error() {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = TempDir::new("zenon-node-config").expect("tempdir");
         let mut cfg = default_node_config();
         cfg.genesis_file = dir
             .path()
@@ -765,7 +764,7 @@ mod tests {
     /// (`node/config_genesis_test.go:35-48`).
     #[test]
     fn test_make_genesis_config_malformed_file_returns_error() {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = TempDir::new("zenon-node-config").expect("tempdir");
         let bad_path = dir.path().join("genesis.json");
         fs::write(&bad_path, br#"{"invalid": true}"#).expect("write malformed");
         let mut cfg = default_node_config();

@@ -6,10 +6,16 @@
 //! - [`LibznnManager::start`] starts the node non-blockingly without installing
 //!   process-global OS signal handlers or blocking in `wait()`.
 //! - [`LibznnManager::stop`] stops the node and awaits full shutdown (`wait()`).
+//! - The node is always built with [`NodeFatalPolicy::ReturnError`]: a fatal canonical-state
+//!   failure halts the node and is reported by `Node::fatal_error`, never by exiting the
+//!   embedding host process.
+//!
+//! [`NodeFatalPolicy::ReturnError`]: zenon_node::zenon::NodeFatalPolicy::ReturnError
 
-use anyhow::Result;
 use zenon_node::node::Config;
+use zenon_node::zenon::NodeFatalPolicy;
 
+use crate::error::Result;
 use crate::goflag::ParsedFlags;
 use crate::manager::Manager;
 
@@ -29,7 +35,7 @@ impl LibznnManager {
     /// Builds a `LibznnManager` from parsed CLI flags (`NewNodeManager`).
     pub fn new(flags: &ParsedFlags) -> Result<Self> {
         Ok(Self {
-            inner: Manager::new(flags)?,
+            inner: Manager::new_with_fatal_policy(flags, NodeFatalPolicy::ReturnError)?,
         })
     }
 
@@ -37,8 +43,16 @@ impl LibznnManager {
     /// (`NewNodeManagerFromConfig`).
     pub fn from_config(node_config: &mut Config) -> Result<Self> {
         Ok(Self {
-            inner: Manager::from_config(node_config)?,
+            inner: Manager::from_config_with_fatal_policy(
+                node_config,
+                NodeFatalPolicy::ReturnError,
+            )?,
         })
+    }
+
+    /// The [`NodeFatalPolicy`] of the embedded node (always `ReturnError`).
+    pub fn fatal_policy(&self) -> NodeFatalPolicy {
+        self.inner.fatal_policy()
     }
 
     /// Starts the node without installing signal handlers or blocking (`Start`).
@@ -61,13 +75,14 @@ impl LibznnManager {
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_node::node::default_node_config;
 
     use super::*;
 
     #[tokio::test]
     async fn libznn_manager_start_and_stop_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ScratchDir::new("zenon-app-libznn-manager").unwrap();
         let mut cfg = default_node_config();
         cfg.data_path = dir.path().to_string_lossy().into_owned();
         cfg.genesis_file = String::new();
@@ -77,8 +92,11 @@ mod tests {
         cfg.net.listen_port = 0;
 
         let mgr = LibznnManager::from_config(&mut cfg).unwrap();
+        // libznn never builds a node that may exit the embedding host process.
+        assert_eq!(mgr.fatal_policy(), NodeFatalPolicy::ReturnError);
         mgr.start().await.unwrap();
         mgr.stop().await.unwrap();
+        assert_eq!(mgr.into_inner().node().unwrap().fatal_error(), None);
     }
 
     #[tokio::test]

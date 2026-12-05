@@ -9,6 +9,7 @@
 use std::fs;
 use std::process::Command;
 
+use zenon_common::fs_lock::ScratchDir;
 use zenon_common::metadata;
 use zenon_genesis::EMBEDDED_GENESIS_JSON;
 
@@ -154,12 +155,12 @@ fn znnd_help_and_unknown_command_smoke() {
 /// without mutating the test runner's process-wide working directory.
 #[test]
 fn config_without_config_flag_ignores_the_working_directory() {
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = ScratchDir::new("zenon-app-cli-smoke").unwrap();
     let planted_dir = cwd.path().join("DataPath");
     fs::create_dir_all(&planted_dir).unwrap();
     fs::write(planted_dir.join("config.json"), r#"{"Name":"planted"}"#).unwrap();
 
-    let data_dir = tempfile::tempdir().unwrap();
+    let data_dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
     let missing_genesis = data_dir.path().join("nonexistent-genesis.json");
     fs::write(
         data_dir.path().join("config.json"),
@@ -192,7 +193,7 @@ fn config_without_config_flag_ignores_the_working_directory() {
 /// End-to-end regression for M1 (case-insensitive `config.json` keys) + `znnd` CLI.
 #[test]
 fn znnd_lowercase_config_json_end_to_end() {
-    let data_dir = tempfile::tempdir().unwrap();
+    let data_dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
     let cfg_path = data_dir.path().join("config.json");
     let missing_genesis = data_dir.path().join("nonexistent-genesis.json");
     fs::write(
@@ -228,7 +229,7 @@ fn znnd_lowercase_config_json_end_to_end() {
 
 #[test]
 fn genesishash_smoke() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
     let genesis_path = dir.path().join("genesis.json");
     fs::write(&genesis_path, EMBEDDED_GENESIS_JSON).unwrap();
 
@@ -253,7 +254,7 @@ fn genesishash_smoke() {
 
 #[test]
 fn devnet_keygen_smoke() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ScratchDir::new("zenon-app-cli-smoke").unwrap();
     let devnet_dir = dir.path().join("docker").join("devnet");
     fs::create_dir_all(&devnet_dir).unwrap();
     fs::write(
