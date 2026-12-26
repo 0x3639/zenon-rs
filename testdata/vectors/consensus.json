@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "consensus"
   },
   "go_math_rand_perms": [
@@ -266,7 +266,7 @@
       "proof_height": 1,
       "proof_hash": "ec587bdaf27117890984247ee12166a85be8f742db2a3314f5233b24bc1c1edc",
       "delegations": [],
-      "error": "no active pillars to select producers from",
+      "error": "election: no active pillars",
       "producers": []
     },
     {
@@ -277,7 +277,7 @@
       "proof_height": 42,
       "proof_hash": "42bc4bfca0039120d6a099dda68369b0ede0338a656063341bce63fba3b8b457",
       "delegations": [],
-      "error": "no active pillars to select producers from",
+      "error": "election: no active pillars",
       "producers": []
     },
     {
@@ -2038,7 +2038,7 @@
         }
       ],
       "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a09056bc75ea1cd62880022230a0c70696c6c61725f616c706861150f0000001d0f0000002209056bc75e2d63100000221e0a0b70696c6c61725f6265746115080000001d0a0000002205746a52880022120a0b70696c6c61725f7a65726f1d05000000",
-      "exact_go_marshal_order": false
+      "exact_go_marshal_order": true
     }
   ],
   "point_left_appends": [
@@ -2067,7 +2067,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "left": {
         "name": "left_h0_to_h1",
@@ -2091,7 +2091,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff1220944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea71a021770221c0a0c70696c6c61725f616c706861150a0000001d0a00000022021194221b0a0b70696c6c61725f6265746115040000001d05000000220205dc",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "merged": {
         "name": "merged_h0_to_h2",
@@ -2121,7 +2121,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a0232c8221c0a0c70696c6c61725f616c70686115130000001d1400000022022134221b0a0b70696c6c61725f6265746115040000001d05000000220205dc221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       }
     },
     {
@@ -2149,7 +2149,7 @@
           }
         ],
         "canonical_sorted_proto_hex": "0a20944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7122097cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f7621a021b58221c0a0c70696c6c61725f616c70686115090000001d0a00000022020fa0221c0a0c70696c6c61725f67616d6d6115050000001d0500000022020bb8",
-        "exact_go_marshal_order": false
+        "exact_go_marshal_order": true
       },
       "left": {
         "name": "bad_left_h0_to_h3",
@@ -2162,18 +2162,18 @@
         "canonical_sorted_proto_hex": "0a20f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff12206ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d2281a0164",
         "exact_go_marshal_order": true
       },
-      "error": "failed to merge consensus points. LeftPoint is (f6271a9046c5b46e31005c5fa14f22a5d029b5325af41e9fed7564194a5286ff,6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228] and RightPoint is (944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7,97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762]"
+      "error": "points: hash chain discontinuity in compound point: prev.EndHash=6ff96a34ae5ed849e473d8fe8ed1e09c08bc040d9a9354363adea3b2d374d228 != acc.PrevHash=944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7"
     }
   ],
   "point_decode_edge_cases": [
     {
       "name": "absent_hashes_preserve_receiver",
-      "description": "Empty EndHash/PrevHash bytes in protobuf leave receiver's existing hashes untouched (point.go:105-115)",
+      "description": "Absent PrevHash and EndHash decode as zero hashes; go-zenon kept the receiver's hashes, hence the name and the initial values",
       "initial_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
       "initial_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
       "proto_hex": "1a02303922120a02703115020000001d0300000022023039",
-      "decoded_prev_hash": "944df841792dd3826b306315b55a2e366efb015984d1314f0bd8c2a47c270ea7",
-      "decoded_end_hash": "97cbc60a2ff87efe99781b01ad15c30e29dd8c6ed784849ccf1615b77c33f762",
+      "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_total_weight_dec": "12345",
       "decoded_pillars_sorted": [
         {
@@ -2186,11 +2186,11 @@
     },
     {
       "name": "invalid_end_hash_length",
-      "description": "Non-empty EndHash with length != 32 fails Point.Unmarshal",
+      "description": "An EndHash with length != 32 is a corrupt point",
       "initial_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "initial_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "proto_hex": "1203010203",
-      "error": "error hash size 3",
+      "error": "points: corrupt consensus point encoding: endHash len 3 != 32",
       "decoded_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_end_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "decoded_total_weight_dec": "0",

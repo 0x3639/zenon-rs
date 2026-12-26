@@ -22,8 +22,8 @@ impl fmt::Display for PointMergeMismatchDetails {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "failed to merge consensus points. LeftPoint is ({},{}] and RightPoint is ({},{}]",
-            self.left_prev, self.left_end, self.right_prev, self.right_end
+            "points: hash chain discontinuity in compound point: prev.EndHash={} != acc.PrevHash={}",
+            self.left_end, self.right_prev
         )
     }
 }
@@ -52,6 +52,10 @@ pub enum ConsensusError {
 
     /// Returned when an invalid point prefix (`>= NUM_POINT_TYPES`) is passed to `ConsensusDb`.
     InvalidPointPrefix(u8),
+
+    /// Returned when a hash of a serialized point is not 32 bytes long
+    /// (`points.ErrCorruptConsensusPoint`).
+    CorruptPointHash { field: &'static str, len: usize },
 
     /// Returned when a serialized or accumulated pillar weight exceeds the 512-bit `I512` bound.
     WeightOverflow,
@@ -116,7 +120,7 @@ pub enum ConsensusError {
     /// Protobuf decode failure (`zenon_common::protowire`).
     ProtobufDecode(ProtoError),
 
-    /// Underlying `zenon_common::types::TypeError` (exact message preserved, e.g. `"error hash size 3"`).
+    /// Underlying `zenon_common::types::TypeError` (exact message preserved).
     Type(TypeError),
 
     /// Underlying `zenon-store` storage error.
@@ -152,7 +156,7 @@ pub enum ConsensusError {
 impl fmt::Display for ConsensusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoActivePillars => f.write_str("no active pillars to select producers from"),
+            Self::NoActivePillars => f.write_str("election: no active pillars"),
             Self::ElectionBeforeGenesis => {
                 f.write_str("election time/tick before genesis timestamp")
             }
@@ -164,6 +168,10 @@ impl fmt::Display for ConsensusError {
             Self::InvalidPointPrefix(prefix) => {
                 write!(f, "invalid consensus point prefix: {prefix}")
             }
+            Self::CorruptPointHash { field, len } => write!(
+                f,
+                "points: corrupt consensus point encoding: {field} len {len} != 32"
+            ),
             Self::WeightOverflow => f.write_str("consensus weight overflow (> 512 bits)"),
             Self::MissingMomentumStoreAt(hh) => write!(f, "no momentum store at {hh:?}"),
             Self::MissingElectionMomentumStore(tick) => {
@@ -380,15 +388,18 @@ mod tests {
         let unmarshal_err = ConsensusError::UnmarshalPoint {
             prefix: 0,
             height: 7,
-            source: Box::new(ConsensusError::from(TypeError::InvalidHashSize(3))),
+            source: Box::new(ConsensusError::CorruptPointHash {
+                field: "endHash",
+                len: 3,
+            }),
         };
         assert_eq!(
             unmarshal_err.to_string(),
-            "error Unmarshal Point prefix 0 height 7 reason error hash size 3"
+            "error Unmarshal Point prefix 0 height 7 reason points: corrupt consensus point encoding: endHash len 3 != 32"
         );
         assert_eq!(
             unmarshal_err.source().unwrap().to_string(),
-            "error hash size 3"
+            "points: corrupt consensus point encoding: endHash len 3 != 32"
         );
     }
 }

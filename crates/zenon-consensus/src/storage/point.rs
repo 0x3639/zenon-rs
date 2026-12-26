@@ -4,9 +4,8 @@
 //! - Minimal big-endian `(*big.Int).Bytes()` for `totalWeight` and per-pillar `weight`
 //!   (empty for `0`, never 32-byte padded).
 //! - Canonical name-sorted `content` emission on `marshal` (`PORTING.md` §2.1, L5).
-//! - Absent/empty `endHash` or `prevHash` on `unmarshal_into` leaves the receiver's existing hash
-//!   untouched (decoding into a fresh `Point::default()` yields `Hash::ZERO` without error).
-//! - Non-empty `endHash` or `prevHash` with length != 32 fails with `"error hash size N"`.
+//! - An absent `endHash` or `prevHash` decodes as `Hash::ZERO`; one with a length other than 32
+//!   is a corrupt point.
 //! - Fixed-width [`I512`] arithmetic (`docs/NUMERIC_BOUNDS.md` rows 76–77: `<= 288 * U256::MAX`
 //!   fits cleanly in 512 bits with zero heap allocations).
 
@@ -178,28 +177,24 @@ impl Point {
         pb.encode_to_vec()
     }
 
-    /// Decodes a `ConsensusPointProto` wire payload into `self` (`Point.Unmarshal`).
-    ///
-    /// Matches Go `point.go:98-123` exactly:
-    /// - `total_weight` and `pillars` are always replaced on success.
-    /// - Empty `end_hash` or `prev_hash` in the protobuf leaves the receiver's existing field
-    ///   untouched.
-    /// - Non-empty `end_hash` or `prev_hash` with length != 32 fails with
-    ///   `TypeError::InvalidHashSize`.
-    pub fn unmarshal_into(&mut self, buf: &[u8]) -> Result<(), ConsensusError> {
+    /// Decodes a `ConsensusPointProto` wire payload (go-zenon-v1 `DecodeConsensusPointProto`).
+    /// An absent hash is zero; a hash that is present must have 32 bytes.
+    pub fn unmarshal(buf: &[u8]) -> Result<Self, ConsensusError> {
         let pb = ConsensusPointProto::decode_go(buf)?;
+        let hash = |field: &'static str, bytes: &[u8]| match bytes.len() {
+            0 => Ok(Hash::ZERO),
+            len => {
+                Hash::from_bytes(bytes).map_err(|_| ConsensusError::CorruptPointHash { field, len })
+            }
+        };
 
-        // Exact Go `point.go` order: `EndHash` is assigned before `PrevHash` is validated, so a
-        // bad `PrevHash` after a good `EndHash` leaves `EndHash` already updated (as in Go).
-        if !pb.end_hash.is_empty() {
-            self.end_hash.set_bytes(&pb.end_hash)?;
-        }
-        if !pb.prev_hash.is_empty() {
-            self.prev_hash.set_bytes(&pb.prev_hash)?;
-        }
-
-        let total_weight = minimal_be_bytes_to_i512(&pb.total_weight)?;
         let mut pillars = HashMap::with_capacity(pb.content.len());
+        let point = Self {
+            prev_hash: hash("prevHash", &pb.prev_hash)?,
+            end_hash: hash("endHash", &pb.end_hash)?,
+            total_weight: minimal_be_bytes_to_i512(&pb.total_weight)?,
+            pillars: HashMap::new(),
+        };
         for v in pb.content {
             let weight = minimal_be_bytes_to_i512(&v.weight)?;
             pillars.insert(
@@ -211,18 +206,7 @@ impl Point {
                 },
             );
         }
-
-        self.total_weight = total_weight;
-        self.pillars = pillars;
-        Ok(())
-    }
-
-    /// Decodes a `ConsensusPointProto` wire payload into a fresh [`Point`] (where absent
-    /// `prev_hash`/`end_hash` default to [`Hash::ZERO`]).
-    pub fn unmarshal(buf: &[u8]) -> Result<Self, ConsensusError> {
-        let mut pt = Self::default();
-        pt.unmarshal_into(buf)?;
-        Ok(pt)
+        Ok(Self { pillars, ..point })
     }
 
     /// Merges `left` — the point of the immediately preceding range (`left.end_hash == self.prev_hash`)
@@ -342,7 +326,7 @@ mod tests {
         assert!(decoded.pillars.is_empty());
         assert!(decoded.is_empty());
 
-        // Tag 1 (prevHash) with 4 bytes -> "error hash size 4"
+        // Tag 1 (prevHash) with 4 bytes.
         let bad_prev = ConsensusPointProto {
             prev_hash: vec![1, 2, 3, 4],
             end_hash: Vec::new(),
@@ -350,7 +334,10 @@ mod tests {
             content: Vec::new(),
         };
         let err = Point::unmarshal(&bad_prev.encode_to_vec()).unwrap_err();
-        assert_eq!(err.to_string(), "error hash size 4");
+        assert_eq!(
+            err.to_string(),
+            "points: corrupt consensus point encoding: prevHash len 4 != 32"
+        );
 
         // > 64 significant weight bytes fail cleanly with WeightOverflow (never panic).
         let huge_weight = ConsensusPointProto {

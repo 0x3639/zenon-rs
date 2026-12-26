@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/consensus.json` (generated from `go-zenon/dev` commit
-//! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/consensus.json` (generated from go-zenon-v1 by
+//! `tools/go-oracle`).
 
 #![forbid(unsafe_code)]
 
@@ -143,8 +143,6 @@ struct PointLeftAppendVector {
 #[derive(Deserialize)]
 struct PointDecodeEdgeCase {
     name: String,
-    initial_prev_hash: String,
-    initial_end_hash: String,
     proto_hex: String,
     error: Option<String>,
     decoded_prev_hash: String,
@@ -314,29 +312,18 @@ fn oracle_storage_point_decode_edge_cases() {
     assert_eq!(vectors.point_decode_edge_cases.len(), 2);
 
     for v in &vectors.point_decode_edge_cases {
-        let mut recv = Point {
-            prev_hash: Hash::from_hex(&v.initial_prev_hash).unwrap(),
-            end_hash: Hash::from_hex(&v.initial_end_hash).unwrap(),
-            pillars: HashMap::new(),
-            total_weight: I512::ZERO,
-        };
-        let raw = decode_hex(&v.proto_hex);
-        let res = recv.unmarshal_into(&raw);
-
-        match &v.error {
-            Some(expected_err) => {
-                let err = res.expect_err(&format!("expected unmarshal error for {}", v.name));
-                assert_eq!(
-                    err.to_string(),
-                    *expected_err,
-                    "unmarshal error mismatch for {}",
-                    v.name
-                );
-            }
-            None => {
-                res.unwrap_or_else(|e| panic!("unmarshal failed for {}: {e}", v.name));
-            }
+        let res = Point::unmarshal(&decode_hex(&v.proto_hex));
+        if let Some(expected_err) = &v.error {
+            let err = res.expect_err(&format!("expected unmarshal error for {}", v.name));
+            assert_eq!(
+                err.to_string(),
+                *expected_err,
+                "unmarshal error mismatch for {}",
+                v.name
+            );
+            continue;
         }
+        let recv = res.unwrap_or_else(|e| panic!("unmarshal failed for {}: {e}", v.name));
 
         assert_eq!(
             recv.prev_hash,
