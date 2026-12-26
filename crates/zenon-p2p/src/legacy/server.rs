@@ -19,7 +19,7 @@ use tokio::time::{interval, timeout, timeout_at, MissedTickBehavior};
 use zenon_common::crypto::keccak256;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
-use zenon_common::{zdebug, zinfo, zwarn};
+use zenon_common::{zdebug, zerror, zinfo, zwarn};
 
 use super::admission::{max_inbound, Admission, Pending, MAX_INBOUND_PER_IP};
 use super::dial::{wanted_peers, will_recur, Dials, DIAL_INTERVAL, DIAL_TIMEOUT, MAX_ACTIVE_DIALS};
@@ -452,11 +452,11 @@ impl Running {
         let (running, node) = (Arc::clone(self), node.clone());
         let started = self.tasks.spawn(async move {
             let mut dial = DialUnderWay {
-                running,
+                running: Arc::clone(&running),
                 id,
                 admitted: false,
             };
-            dial.admitted = dial.running.connect(&node).await;
+            running.connect(&node, &mut dial).await;
         });
         if !started {
             self.state.lock().dials.abandon(id);
@@ -464,8 +464,8 @@ impl Running {
         started
     }
 
-    /// Returns whether the dial led to an admitted peer, after its session.
-    async fn connect(self: &Arc<Self>, node: &Node) -> bool {
+    /// Connects to `node` and returns after the session. `dial` learns whether there was one.
+    async fn connect(self: &Arc<Self>, node: &Node, dial: &mut DialUnderWay) {
         let addr = node.tcp_addr();
         // Held for the session: the slots bound the outbound connections, not just the dials.
         // Any number of dials may wait for one, as in go-zenon-v1.
@@ -480,23 +480,25 @@ impl Running {
             connected = connected => connected,
         };
         let Some((_slot, stream)) = connected else {
-            return false;
+            return;
         };
         let deadline = Instant::now() + self.cfg.handshake_timeout;
-        self.run_conn(stream, addr, Some(node), deadline, ()).await
+        let dialed = Some((node, dial));
+        self.run_conn(stream, addr, dialed, deadline, ()).await;
     }
 
     /// Runs the handshakes, which have to end by `deadline`, and, if the peer is admitted, its
-    /// session. `pending` is what the connection holds until then. Returns whether the peer was admitted.
+    /// session. `pending` is what the connection holds until then.
     async fn run_conn(
         self: &Arc<Self>,
         stream: TcpStream,
         addr: SocketAddr,
-        dest: Option<&Node>,
+        dialed: Option<(&Node, &mut DialUnderWay)>,
         deadline: Instant,
         pending: impl Send,
-    ) -> bool {
+    ) {
         let _ = stream.set_nodelay(true);
+        let (dest, dial) = dialed.unzip();
         let inbound = dest.is_none();
         let stream = MeteredStream::new(stream, Arc::clone(&self.meters), inbound);
         let (r, w) = tokio::io::split(stream);
@@ -517,8 +519,12 @@ impl Running {
             admitted = admission => admitted,
         };
         let Some(peer) = admitted else {
-            return false;
+            return;
         };
+        // Now, as from here on a failure is one of the session.
+        if let Some(dial) = dial {
+            dial.admitted = true;
+        }
         drop(pending);
         let mut admitted = AdmittedPeer {
             running: self,
@@ -526,13 +532,20 @@ impl Running {
             reason: None,
         };
         let peer = &admitted.peer;
-        if let Some(hook) = &self.cfg.new_peer_hook {
-            hook(Arc::clone(peer)).await;
+        if let Some(hook) = self.cfg.new_peer_hook.clone() {
+            let new_peer = Arc::clone(peer);
+            // In a task of its own, as nobody else would close the connection after a panic.
+            let hook = tokio::spawn(async move { hook(new_peer).await });
+            if let Err(panic) = hook.await {
+                zerror!(target: targets::P2P, peer = %peer, error = %panic, "new peer hook panicked");
+                let farewell = P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR);
+                transport.close(Some(farewell)).await;
+                return;
+            }
         }
         let reason = peer.run().await;
         zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed legacy peer");
         admitted.reason = Some(reason);
-        true
     }
 
     async fn shake_hands(
@@ -595,8 +608,8 @@ impl Running {
     }
 }
 
-/// A dial between [`Dials::start`] and the end of its connection. Without an admitted peer by then
-/// it has failed, even if it panicked.
+/// A dial from [`Dials::start`] on. If this is dropped before a peer is admitted, the dial has
+/// failed, even if by a panic.
 struct DialUnderWay {
     running: Arc<Running>,
     id: NodeId,
@@ -625,7 +638,10 @@ impl Drop for AdmittedPeer<'_> {
         let id = self.peer.id();
         let now = self.running.cfg.clock.now();
         let mut state = self.running.state.lock();
-        state.peers.remove(&id);
+        let peer = state.peers.get(&id);
+        if peer.is_some_and(|peer| Arc::ptr_eq(peer, &self.peer)) {
+            state.peers.remove(&id);
+        }
         if self.reason.is_some_and(will_recur) {
             state.dials.failed(id, now);
         }
