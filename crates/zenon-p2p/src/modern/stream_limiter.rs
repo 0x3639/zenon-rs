@@ -46,9 +46,11 @@ impl Scope {
     }
 }
 
+type Counts = HashMap<Scope, usize, RandomState>;
+
 pub(super) struct StreamLimiter {
     memory_mib: usize,
-    open: Mutex<HashMap<Scope, usize, RandomState>>,
+    open: Mutex<Counts>,
 }
 
 impl StreamLimiter {
@@ -69,7 +71,7 @@ impl StreamLimiter {
             scopes: Vec::new(),
         };
         let scopes = [Scope::Peer(peer.clone()), Scope::Unnamed, Scope::All];
-        permit.enter(scopes).then_some(permit)
+        permit.enter(scopes, |_| false).then_some(permit)
     }
 
     /// Streams `peer` has open, and streams of all peers without a protocol.
@@ -94,60 +96,60 @@ pub(super) struct StreamPermit {
     scopes: Vec<Scope>,
 }
 
+/// Takes those of `scopes` that `which` names out of the counts and out of `scopes`.
+fn forget(open: &mut Counts, scopes: &mut Vec<Scope>, which: fn(&Scope) -> bool) {
+    scopes.retain(|scope| {
+        let leaves = which(scope);
+        if leaves {
+            let streams = open.get_mut(scope).expect("counted by `enter`");
+            *streams -= 1;
+            if *streams == 0 {
+                open.remove(scope);
+            }
+        }
+        !leaves
+    });
+}
+
 impl StreamPermit {
     /// The stream speaks `protocol` from now on (`StreamManagementScope.SetProtocol`). `false` if
     /// that is over a limit; the stream has to go then.
     #[must_use]
     pub(super) fn set_protocol(&mut self, protocol: &'static str) -> bool {
         let of_peer = Scope::ProtocolPeer(protocol, self.peer.clone());
-        let named = self.enter([Scope::Protocol(protocol), of_peer]);
-        if named {
-            self.leave(|scope| *scope == Scope::Unnamed);
-        }
-        named
+        let named = [Scope::Protocol(protocol), of_peer];
+        self.enter(named, |scope| *scope == Scope::Unnamed)
     }
 
     /// The stream is served as one of Identify's (`StreamManagementScope.SetService`). `false` if
     /// that is over a limit.
     #[must_use]
     pub(super) fn set_identify(&mut self) -> bool {
-        self.enter([Scope::Identify, Scope::IdentifyPeer(self.peer.clone())])
+        let served = [Scope::Identify, Scope::IdentifyPeer(self.peer.clone())];
+        self.enter(served, |_| false)
     }
 
-    /// Counts the stream in all of `scopes`, or in none if one of them is full.
-    fn enter<const N: usize>(&mut self, scopes: [Scope; N]) -> bool {
+    /// Counts the stream in all of `scopes` and no longer in those that `left` names. If one of
+    /// `scopes` is full, nothing changes.
+    fn enter<const N: usize>(&mut self, scopes: [Scope; N], left: fn(&Scope) -> bool) -> bool {
         let mut open = self.limiter.open.lock();
         let memory = self.limiter.memory_mib;
         let full = |s: &Scope| open.get(s).is_some_and(|n| *n >= s.limit().with(memory));
         if scopes.iter().any(full) {
             return false;
         }
+        forget(&mut open, &mut self.scopes, left);
         for scope in scopes {
             *open.entry(scope.clone()).or_insert(0) += 1;
             self.scopes.push(scope);
         }
         true
     }
-
-    fn leave(&mut self, which: impl Fn(&Scope) -> bool) {
-        let mut open = self.limiter.open.lock();
-        self.scopes.retain(|scope| {
-            let leaves = which(scope);
-            if leaves {
-                let streams = open.get_mut(scope).expect("counted by `enter`");
-                *streams -= 1;
-                if *streams == 0 {
-                    open.remove(scope);
-                }
-            }
-            !leaves
-        });
-    }
 }
 
 impl Drop for StreamPermit {
     fn drop(&mut self) {
-        self.leave(|_| true);
+        forget(&mut self.limiter.open.lock(), &mut self.scopes, |_| true);
     }
 }
 
@@ -194,6 +196,34 @@ mod tests {
                 Err(step) => return (held.len() - before, step),
             }
         }
+    }
+
+    /// A stream that gets its protocol never counts as one with and one without at once, which
+    /// could turn another one away.
+    #[test]
+    fn a_stream_counts_once_while_it_gets_its_protocol() {
+        let limiter = StreamLimiter::new(2048);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let peer = peer();
+                for _ in 0..5_000 {
+                    assert!(admit(&limiter, &peer, ETH).is_ok());
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let open = limiter.open.lock();
+                let count = |scope| open.get(&scope).copied().unwrap_or(0);
+                let (unnamed, named) = (Scope::Unnamed, Scope::Protocol(ETH_PROTOCOL_ID));
+                let counted = (count(unnamed), count(named), count(Scope::All));
+                drop(open);
+                assert!(
+                    [(0, 0, 0), (1, 0, 1), (0, 1, 1)].contains(&counted),
+                    "{counted:?}"
+                );
+            }
+        });
     }
 
     const ETH: Option<&str> = Some(ETH_PROTOCOL_ID);
