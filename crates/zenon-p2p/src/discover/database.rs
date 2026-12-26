@@ -27,7 +27,6 @@ use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::node::{Node, NodeId};
 use crate::message::{RlpDecode, RlpEncode};
-use crate::modern::backend::peerdb::PEER_DB_SNAP_FILE;
 use crate::peer_error::P2pError;
 
 const NODEDB_SNAP_FILE: &str = "nodedb.snap";
@@ -793,8 +792,11 @@ impl Drop for NodeDb {
     }
 }
 
-/// Moves a corrupt database directory or stray file aside to a unique sibling
-/// `<name>.corrupt-<nanos>-<seq>` path so a fresh store can be opened cleanly.
+/// Moves the corrupt snapshot file `path` aside, to a unique sibling `<name>.corrupt-<nanos>-<seq>`,
+/// so that the store can start empty.
+///
+/// Only for a file of the store: its directory may be any directory of the operator
+/// (`PeerstoreDir`), and hold files that are not ours.
 pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
     static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -818,7 +820,7 @@ pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Returns `true` ONLY when `err` reflects genuine on-disk snapshot corruption (bad magic,
 /// checksum mismatch, truncated/corrupt payload), and `false` for lock contention (`ZENON.LOCK`),
-/// permission errors, or generic I/O errors that must NEVER quarantine a live DB directory.
+/// permission errors, or generic I/O errors that must NEVER quarantine a live DB.
 pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     match err {
         StoreError::Corrupt(_) => true,
@@ -830,133 +832,65 @@ pub(crate) fn is_store_corruption(err: &StoreError) -> bool {
     }
 }
 
-/// Whether `path` holds a database of another format. No such database has subdirectories: where
-/// there are any, `path` is a directory in use, or the one of the peer database is below it. Before
-/// that one got a directory of its own, a configured `PeerstoreDir` held its snapshot.
-fn dir_has_unexpected_files(path: &Path, snap_name: &str) -> bool {
-    let Ok(rd) = fs::read_dir(path) else {
-        return false;
-    };
-    let mut unexpected = false;
-    for entry in rd.flatten() {
-        if entry.path().is_dir() {
-            return false;
-        }
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        let known = [snap_name, PEER_DB_SNAP_FILE]
-            .iter()
-            .any(|snap| s == *snap || s == format!("{snap}.tmp"));
-        unexpected |= !known && s != NODEDB_LOCK_FILE;
+/// Reads the snapshot in the locked directory `path`. Without one the store is empty, whatever else
+/// the directory holds.
+fn load_snapshot(path: &Path) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
+    match AtomicSnapFile::load(&path.join(NODEDB_SNAP_FILE)) {
+        Ok((NODEDB_SNAP_VERSION, payload)) => decode_kv_map(&payload),
+        Ok((version, _)) => Err(StoreError::Corrupt(format!(
+            "unsupported nodedb snapshot version {version}"
+        ))),
+        Err(StoreError::NotFound) => Ok(BTreeMap::new()),
+        Err(err) => Err(err),
     }
-    unexpected
 }
 
+/// Locks the directory `path` and loads its snapshot. A corrupt snapshot is moved aside and replaced
+/// by an empty one.
 fn open_persistent_kv(path: &Path, version: i64) -> Result<Arc<NodeKv>, P2pError> {
-    let current_ver = encode_signed_varint(version);
-    let mut recovered = false;
-
-    for _attempt in 0..2 {
-        // If `path` is a stray regular file rather than a directory, treat as corruption.
-        if path.exists() && !path.is_dir() {
-            if !recovered {
-                recovered = true;
-                let backup = quarantine_corrupt_path(path)?;
-                zwarn!(
+    // Locked first, so that a store in use is never taken for a corrupt one.
+    let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
+        .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
+    let snap_path = path.join(NODEDB_SNAP_FILE);
+    let mut map = match load_snapshot(path) {
+        Err(err) if is_store_corruption(&err) => {
+            match quarantine_corrupt_path(&snap_path) {
+                Ok(backup) => zwarn!(
                     target: targets::P2P,
-                    path = %path.display(),
+                    path = %snap_path.display(),
                     backup = %backup.display(),
-                    "corrupt node database file detected; moved aside and recreating fresh"
-                );
-            } else {
-                return Err(P2pError::other(format!(
-                    "node database path is not a directory: {}",
-                    path.display()
-                )));
+                    err = %err,
+                    "corrupt node database detected; moved aside and recreating fresh"
+                ),
+                Err(cause) => {
+                    zwarn!(
+                        target: targets::P2P,
+                        path = %snap_path.display(),
+                        err = %err,
+                        quarantine_err = %cause,
+                        "failed to quarantine corrupt node database"
+                    );
+                    return Err(P2pError::Store(err));
+                }
             }
+            BTreeMap::new()
         }
+        loaded => loaded?,
+    };
 
-        // Acquire exclusive directory lock FIRST so lock contention NEVER quarantines a live DB.
-        let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
-            .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
-        let snap_path = path.join(NODEDB_SNAP_FILE);
-
-        type LoadedMap = Option<BTreeMap<Vec<u8>, Vec<u8>>>;
-        let load_res: Result<LoadedMap, StoreError> = match AtomicSnapFile::load(&snap_path) {
-            Ok((ver, payload)) => {
-                if ver != NODEDB_SNAP_VERSION {
-                    Err(StoreError::Corrupt(format!(
-                        "unsupported nodedb snapshot version {ver}"
-                    )))
-                } else {
-                    decode_kv_map(&payload).map(Some)
-                }
-            }
-            Err(StoreError::NotFound) => {
-                if dir_has_unexpected_files(path, NODEDB_SNAP_FILE) {
-                    Err(StoreError::Corrupt(
-                        "legacy or corrupt non-snapshot files present in nodedb dir".into(),
-                    ))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(e) => Err(e),
-        };
-
-        let mut map = match load_res {
-            Ok(Some(m)) => m,
-            Ok(None) => BTreeMap::new(),
-            Err(err) if !recovered && is_store_corruption(&err) => {
-                recovered = true;
-                drop(lock);
-                match quarantine_corrupt_path(path) {
-                    Ok(backup) => {
-                        zwarn!(
-                            target: targets::P2P,
-                            path = %path.display(),
-                            backup = %backup.display(),
-                            err = %err,
-                            "corrupt node database detected; moved aside and recreating fresh"
-                        );
-                        continue;
-                    }
-                    Err(qerr) => {
-                        zwarn!(
-                            target: targets::P2P,
-                            path = %path.display(),
-                            err = %err,
-                            quarantine_err = %qerr,
-                            "failed to quarantine corrupt node database"
-                        );
-                        return Err(P2pError::Store(err));
-                    }
-                }
-            }
-            Err(err) => return Err(P2pError::Store(err)),
-        };
-
-        match map.get(NODE_DB_VERSION_KEY) {
-            None => {
-                map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
-                let kv = NodeKv::persistent(map, snap_path, lock);
-                kv.inner.write().flush()?;
-                return Ok(kv);
-            }
-            Some(blob) if *blob == current_ver => {
-                return Ok(NodeKv::persistent(map, snap_path, lock));
-            }
-            Some(_) => {
-                // Version mismatch: flush all old entries and persist fresh version marker.
-                map.clear();
-                map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
-                let kv = NodeKv::persistent(map, snap_path, lock);
-                kv.inner.write().flush()?;
-                return Ok(kv);
-            }
-        }
+    let current_ver = encode_signed_varint(version);
+    let stored_ver = map.get(NODE_DB_VERSION_KEY);
+    if stored_ver == Some(&current_ver) {
+        return Ok(NodeKv::persistent(map, snap_path, lock));
     }
-    Err(P2pError::other("failed to open persistent node database"))
+    if stored_ver.is_some() {
+        // Version mismatch: flush all old entries.
+        map.clear();
+    }
+    map.insert(NODE_DB_VERSION_KEY.to_vec(), current_ver);
+    let kv = NodeKv::persistent(map, snap_path, lock);
+    kv.inner.write().flush()?;
+    Ok(kv)
 }
 
 fn system_time_to_unix_secs(t: SystemTime) -> i64 {
@@ -1516,8 +1450,8 @@ mod tests {
         let dir = ScratchDir::new("p2p_nodedb_corrupt").unwrap();
         let db_path = dir.path().join("nodedb");
         fs::create_dir_all(&db_path).unwrap();
-        // Write invalid snapshot/legacy file to force open corruption recovery.
-        fs::write(db_path.join("version"), b"corrupt-garbage-not-snap").unwrap();
+        let garbage = b"corrupt-garbage-not-snap";
+        fs::write(db_path.join(NODEDB_SNAP_FILE), garbage).unwrap();
 
         let id = test_node_id();
         let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id())
@@ -1527,49 +1461,23 @@ mod tests {
         assert_eq!(db.node(id).unwrap(), n);
         db.close();
 
-        // Confirm corrupt directory was moved aside rather than silently running in-memory.
-        let quarantined: Vec<_> = fs::read_dir(dir.path())
+        // Confirm the corrupt snapshot was moved aside rather than silently running in-memory.
+        let quarantined: Vec<_> = fs::read_dir(&db_path)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("nodedb.corrupt-")
+                    .starts_with("nodedb.snap.corrupt-")
             })
             .collect();
-        assert_eq!(quarantined.len(), 1, "corrupt dir should be quarantined");
+        assert_eq!(quarantined.len(), 1, "corrupt file should be quarantined");
+        assert_eq!(fs::read(quarantined[0].path()).unwrap(), garbage);
 
         // Reopen persisted fresh DB to confirm durability on disk.
         let db2 = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
         assert_eq!(db2.node(id).unwrap(), n);
         db2.close();
-    }
-
-    /// `PeerstoreDir` may name any directory, even the data directory. Without this it would be
-    /// renamed with all that is in it.
-    #[test]
-    fn a_directory_that_holds_more_than_the_nodedb_is_not_moved_aside() {
-        for names in [
-            &["wallet/", "config.json"][..],
-            &["libp2p-peerstore/"],
-            &["peerdb.snap"],
-        ] {
-            let dir = ScratchDir::new("p2p_nodedb_shared").unwrap();
-            let db_path = dir.path().join("peers");
-            fs::create_dir(&db_path).unwrap();
-            for name in names {
-                match name.strip_suffix('/') {
-                    Some(sub) => fs::create_dir(db_path.join(sub)).unwrap(),
-                    None => fs::write(db_path.join(name), b"kept").unwrap(),
-                }
-            }
-            let db = NodeDb::open(db_path.to_str().unwrap(), 4, test_node_id()).unwrap();
-            db.close();
-            assert!(db_path.join(NODEDB_SNAP_FILE).is_file(), "{names:?}");
-            for name in names {
-                assert!(db_path.join(name).exists(), "{name} is gone");
-            }
-        }
     }
 
     #[test]

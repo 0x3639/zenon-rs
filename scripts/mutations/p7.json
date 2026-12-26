@@ -683,13 +683,22 @@
     "test": "node::config::tests::test_make_net_config_peerstore_dir_resolution"
   },
   {
-    "name": "p2p_directory_in_use_is_moved_aside",
+    "name": "p2p_directory_of_a_corrupt_node_database_is_moved_aside",
     "file": "crates/zenon-p2p/src/discover/database.rs",
-    "find": "        if entry.path().is_dir() {\n            return false;\n        }\n",
-    "replace": "",
+    "find": "match quarantine_corrupt_path(&snap_path) {",
+    "replace": "match quarantine_corrupt_path(path) {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "discover::database::tests::a_directory_that_holds_more_than_the_nodedb_is_not_moved_aside"
+    "test": "peerstore_dir_tests::only_the_corrupt_snapshot_is_moved_aside"
+  },
+  {
+    "name": "p2p_directory_of_a_corrupt_peer_database_is_moved_aside",
+    "file": "crates/zenon-p2p/src/modern/backend/peerdb.rs",
+    "find": "match quarantine_corrupt_path(&snap_path) {",
+    "replace": "match quarantine_corrupt_path(path) {",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "peerstore_dir_tests::only_the_corrupt_snapshot_is_moved_aside"
   },
   {
     "name": "node_existing_data_directory_stays_open_to_others",

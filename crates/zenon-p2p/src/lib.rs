@@ -14,6 +14,9 @@ pub mod protocol;
 pub mod server;
 pub mod switcher;
 
+#[cfg(test)]
+mod peerstore_dir_tests;
+
 pub use config::{
     generate_key, load_ecdsa, save_ecdsa, Net, P2pBackend, DEFAULT_BOOTSTRAP_PEERS,
     DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS,
