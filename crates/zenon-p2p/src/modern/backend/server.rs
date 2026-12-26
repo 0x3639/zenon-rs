@@ -86,6 +86,8 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long after its adoption a stream may still be one half of a simultaneous dial
 /// (`simultaneousDialWindow`).
 pub const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(5);
+/// Bound on waiting to learn whether a peer has the tie-break rule (`identifyTieBreakWait`).
+pub const IDENTIFY_TIE_BREAK_WAIT: Duration = Duration::from_millis(500);
 pub const DIAL_BACKOFF_BASE: Duration = Duration::from_secs(5);
 pub const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
@@ -475,6 +477,31 @@ struct RunningHandles {
     rt_handle: tokio::runtime::Handle,
 }
 
+impl RunningHandles {
+    /// Of two streams that we and `remote` opened to each other at the same time, whether ours is
+    /// kept (`outboundWinsSimultaneousDial`). The remote compares the same two ids, so both sides
+    /// keep the same stream.
+    fn outbound_wins(&self, remote: NodeId) -> bool {
+        self.our_handshake.id < remote
+    }
+
+    /// Whether `remote` has the tie-break rule, waiting a moment for it to say so on `sessions`
+    /// (`waitIdentifyForTieBreaker`). Never call with `peer_mu` held.
+    async fn learn_tie_break(
+        &self,
+        remote: &ModernPeerId,
+        sessions: &[Arc<ModernPeerSession>],
+    ) -> bool {
+        let server = &self.transport.server;
+        let known = server.wait_tie_break_known(remote, sessions);
+        tokio::select! {
+            () = self.ctx_cancel.cancelled() => {}
+            _ = tokio::time::timeout(IDENTIFY_TIE_BREAK_WAIT, known) => {}
+        }
+        server.known_protocols(remote).tie_break
+    }
+}
+
 #[cfg(test)]
 type TestStartHook = Arc<dyn Fn() -> Result<(), P2pError> + Send + Sync>;
 
@@ -680,6 +707,7 @@ impl ModernBackend {
             .saturating_mul(2);
         let modern_cfg = ModernConfig {
             enable_kad: discovery,
+            tie_break: true,
             max_peers: transport_cap,
             ..ModernConfig::default()
         };
@@ -1052,15 +1080,25 @@ impl ModernBackend {
         let key = remote_peer.to_string();
         let origin_group = self.inbound_origin_group(&remote_peer, rw.meta().remote_addr.as_ref());
 
-        let admitted = {
-            let mut pt = self.peer_mu.write();
-            self.admit_inbound_stream(&mut pt, &handles, &key, &origin_group)
-        };
-        let (mark, slot) = match admitted {
-            Ok(admitted) => admitted,
-            Err(reason) => {
-                zdebug!(target: targets::P2P, peer = %remote_peer, reason = %reason, "refusing inbound stream");
-                return rw.end_with_disc(reason, StreamEnd::Fin).await;
+        let server = &handles.transport.server;
+        let known = server.known_protocols(&remote_peer);
+        let mut tie_break = known.tie_break.then_some(true);
+        let (mark, slot) = loop {
+            let admitted = {
+                let mut pt = self.peer_mu.write();
+                let wins = handles.outbound_wins(expected_id);
+                self.admit_inbound_stream(&mut pt, &handles, &key, &origin_group, tie_break, wins)
+            };
+            match admitted {
+                Ok(Some(admitted)) => break admitted,
+                Ok(None) => {
+                    let conn = rw.meta().conn.as_slice();
+                    tie_break = Some(handles.learn_tie_break(&remote_peer, conn).await);
+                }
+                Err(reason) => {
+                    zdebug!(target: targets::P2P, peer = %remote_peer, reason = %reason, "refusing inbound stream");
+                    return rw.end_with_disc(reason, StreamEnd::Fin).await;
+                }
             }
         };
         let role = StreamRole::Inbound { origin_group, slot };
@@ -1072,22 +1110,40 @@ impl ModernBackend {
         }
     }
 
-    /// Decides whether an inbound stream may start its handshake, and takes its slot.
+    /// Decides whether an inbound stream may start its handshake, and takes its slot. Returns
+    /// `None` when that depends on whether the remote has the tie-break rule and `tie_break` does
+    /// not say.
     fn admit_inbound_stream(
         &self,
         pt: &mut PeerTable,
         handles: &RunningHandles,
         key: &str,
         origin_group: &str,
-    ) -> Result<(Mark, OwnedSemaphorePermit), DiscReason> {
+        tie_break: Option<bool>,
+        outbound_wins: bool,
+    ) -> Result<Option<(Mark, OwnedSemaphorePermit)>, DiscReason> {
         if pt.shutting_down {
             return Err(DiscReason::QUITTING);
         }
-        // The remote keeps whichever stream it adopts first, so our handshake in progress wins.
-        if pt.outbound_handshaking.contains_key(key) || pt.has_peer_or_inbound(key) {
+        let existing = pt.peer_map.get(key);
+        let handshaking = pt.outbound_handshaking.contains_key(key);
+        let replaces =
+            existing.is_some_and(|p| p.can_be_superseded(true, outbound_wins, Instant::now()));
+        if tie_break.is_none() && (replaces || handshaking && !outbound_wins) {
+            return Ok(None);
+        }
+        // A remote without the rule keeps whichever stream it adopts first, so our handshake in
+        // progress wins.
+        let has_rule = tie_break == Some(true);
+        if handshaking && (outbound_wins || !has_rule)
+            || existing.is_some() && !(replaces && has_rule)
+            || pt.inbound_handshaking.contains_key(key)
+        {
             return Err(DiscReason::ALREADY_CONNECTED);
         }
-        if pt.peer_map.len() >= self.cfg.max_peers || !self.origin_has_room(pt, origin_group) {
+        if existing.is_none() && pt.peer_map.len() >= self.cfg.max_peers
+            || !self.origin_has_room(pt, origin_group)
+        {
             return Err(DiscReason::TOO_MANY_PEERS);
         }
         let slot = Arc::clone(&handles.inbound_slots)
@@ -1095,7 +1151,7 @@ impl ModernBackend {
             .map_err(|_| DiscReason::TOO_MANY_PEERS)?;
         pt.inbound_handshaking
             .insert(key.to_owned(), origin_group.to_owned());
-        Ok((self.mark(key, MarkKind::InboundHandshake), slot))
+        Ok(Some((self.mark(key, MarkKind::InboundHandshake), slot)))
     }
 
     /// Takes ownership of an entry just added to the peer table.
@@ -1167,18 +1223,36 @@ impl ModernBackend {
             origin_group,
         );
 
+        let wins = handles.outbound_wins(expected_id);
+        let replaces = |old: &Arc<ModernPeer>| old.can_be_superseded(inbound, wins, Instant::now());
+        let mut tie_break = handles.transport.server.known_protocols(&remote).tie_break;
+        if !tie_break {
+            let collides = self.peer_mu.read().peer_map.get(&key).is_some_and(replaces);
+            if collides {
+                let conn = rw.meta().conn.as_slice();
+                tie_break = handles.learn_tie_break(&remote, conn).await;
+            }
+        }
+
         let adopted = {
             let mut pt = self.peer_mu.write();
             mark.clear(&mut pt);
+            let loser = pt.peer_map.get(&key).cloned();
             if pt.shutting_down {
                 Err(DiscReason::QUITTING)
-            } else if pt.peer_map.contains_key(&key) {
+            } else if loser
+                .as_ref()
+                .is_some_and(|old| !tie_break || !replaces(old))
+            {
                 Err(DiscReason::ALREADY_CONNECTED)
-            } else if pt.peer_map.len() >= self.cfg.max_peers
+            } else if loser.is_none() && pt.peer_map.len() >= self.cfg.max_peers
                 || !self.origin_has_room(&pt, &peer.origin_group)
             {
                 Err(DiscReason::TOO_MANY_PEERS)
             } else {
+                if let Some(old) = &loser {
+                    old.supersede();
+                }
                 if dial_confirmed {
                     self.record_dial_success(&key);
                 }
@@ -1190,11 +1264,11 @@ impl ModernBackend {
                 handles
                     .transport
                     .protect(remote.clone(), ZENON_PEER_PROTECT_TAG);
-                Ok(handles.loop_wg.guard())
+                Ok((loser, handles.loop_wg.guard()))
             }
         };
-        let guard = match adopted {
-            Ok(guard) => guard,
+        let (loser, guard) = match adopted {
+            Ok(adopted) => adopted,
             Err(reason) => {
                 rw.end_with_disc(reason, StreamEnd::Reset).await;
                 return match reason {
@@ -1208,6 +1282,11 @@ impl ModernBackend {
         let srv = Arc::clone(self);
         tokio::spawn(async move {
             let _g = guard;
+            // Only the losing stream ends. Its subprotocols must be done before new ones start for
+            // the same node.
+            if let Some(loser) = loser {
+                loser.retire().await;
+            }
             srv.run_peer(&handles, peer, remote, &dialed).await;
             drop(slot);
         });
@@ -1256,6 +1335,9 @@ impl ModernBackend {
         let key = key.to_owned();
         Box::new(move |peer| {
             let pt = peer_mu.read();
+            if peer.is_superseded() {
+                return false;
+            }
             let replaced = pt
                 .peer_map
                 .get(&key)
@@ -1399,22 +1481,43 @@ impl ModernBackend {
             .await
             .map_err(timed_out)??;
 
+        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`).
+        let server = &handles.transport.server;
+        if let Some(session) = server.session(&info.id) {
+            tokio::time::timeout_at(deadline, session.identified())
+                .await
+                .map_err(timed_out)?;
+        }
+        let sessions = server.sessions(&info.id);
+        let has_rule = handles.learn_tie_break(&info.id, &sessions).await;
+
         let mark = {
             let mut pt = self.peer_mu.write();
             if pt.shutting_down {
                 return Err(P2pError::ServerStopped);
             }
-            // The peer came in while we were connecting. It keeps whichever stream it adopts
-            // first, so do not start a second one.
-            if pt.has_peer_or_inbound(key) {
+            // The peer came in while we were connecting. Open a second stream only if both sides
+            // will prefer it: a peer without the rule keeps whichever it adopts first.
+            let ours_wins = has_rule && handles.outbound_wins(expected_id);
+            if pt.peer_map.contains_key(key)
+                || pt.inbound_handshaking.contains_key(key) && !ours_wins
+            {
                 return Ok(());
             }
             *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
             self.mark(key, MarkKind::OutboundHandshake)
         };
-        let rw = tokio::time::timeout_at(deadline, handles.transport.open_zenon_stream(&info.id))
-            .await
-            .map_err(timed_out)??;
+        let opened = async {
+            let open = handles.transport.open_zenon_stream(&info.id);
+            tokio::time::timeout_at(deadline, open)
+                .await
+                .map_err(timed_out)?
+        };
+        let rw = match opened.await {
+            Ok(rw) => rw,
+            Err(_) if self.peer_mu.read().has_peer_or_inbound(key) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         let role = StreamRole::Outbound {
             claim,
             dialed: info.addrs,
@@ -1630,9 +1733,14 @@ impl ModernBackend {
         remote: ModernPeerId,
         dialed: &[Multiaddr],
     ) {
-        self.record_peer_connected(&remote, peer.origin_addr.as_ref(), dialed);
-        let reason = peer.run().await;
-        self.record_peer_connected(&remote, peer.origin_addr.as_ref(), &[]);
+        let reason = if peer.is_superseded() {
+            peer.end_unstarted().await
+        } else {
+            self.record_peer_connected(&remote, peer.origin_addr.as_ref(), dialed);
+            let reason = peer.run().await;
+            self.record_peer_connected(&remote, peer.origin_addr.as_ref(), &[]);
+            reason
+        };
 
         let key = remote.to_string();
         {
@@ -1645,6 +1753,7 @@ impl ModernBackend {
                     .unprotect(remote.clone(), ZENON_PEER_PROTECT_TAG);
             }
         }
+        peer.set_gone();
         if is_bad_peer_reason(reason) {
             handles.transport.server.close_peer_now(&remote);
             self.record_dial_failure(&key);

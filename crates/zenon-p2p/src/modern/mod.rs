@@ -153,6 +153,9 @@ impl From<ProtocolError> for ModernError {
 pub struct ModernConfig {
     pub agent_version: String,
     pub enable_kad: bool,
+    /// Tells peers through Identify that the owner of this server resolves simultaneous dials by
+    /// node id. Set it only if that is true: a peer with the rule relies on it.
+    pub tie_break: bool,
     pub handshake_timeout: Duration,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
@@ -165,6 +168,7 @@ impl Default for ModernConfig {
         Self {
             agent_version: ZENON_P2P_A_AGENT_VERSION.to_owned(),
             enable_kad: true,
+            tie_break: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             max_peers: 64,
             max_inbound_per_ip: 8,
@@ -387,22 +391,19 @@ struct ServerShared {
 
 impl ServerShared {
     fn supported_protocols(&self) -> Vec<&'static str> {
+        let mut protocols = vec![
+            IDENTIFY_PROTOCOL_ID,
+            IDENTIFY_PUSH_PROTOCOL_ID,
+            PING_PROTOCOL_ID,
+        ];
         if self.config.enable_kad {
-            vec![
-                IDENTIFY_PROTOCOL_ID,
-                IDENTIFY_PUSH_PROTOCOL_ID,
-                PING_PROTOCOL_ID,
-                KAD_PROTOCOL_ID,
-                ETH_PROTOCOL_ID,
-            ]
-        } else {
-            vec![
-                IDENTIFY_PROTOCOL_ID,
-                IDENTIFY_PUSH_PROTOCOL_ID,
-                PING_PROTOCOL_ID,
-                ETH_PROTOCOL_ID,
-            ]
+            protocols.push(KAD_PROTOCOL_ID);
         }
+        protocols.push(ETH_PROTOCOL_ID);
+        if self.config.tie_break {
+            protocols.push(TIE_BREAK_PROTOCOL_ID);
+        }
+        protocols
     }
 
     fn update_protocols(&self, peer_id: &ModernPeerId, change: impl FnOnce(&mut KnownProtocols)) {
@@ -1157,6 +1158,8 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                         s_shared.apply_identify(&s_session, info);
                     }
                 }
+                // Only a marker; nothing is ever said on it.
+                TIE_BREAK_PROTOCOL_ID => stream.reset(),
                 PING_PROTOCOL_ID => {
                     let _ = serve_ping(&mut stream).await;
                 }

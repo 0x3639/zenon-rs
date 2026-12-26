@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,9 @@ enum Ending {
     Local,
     /// The remote sent `Disc`: `RST` only, the frame is not answered.
     Remote,
+    /// Another stream of the same peer took its place (`closeStreamOnly`): `Disc`, then `FIN`. The
+    /// connection stays, since the other stream may run on it.
+    Superseded,
 }
 
 /// Whether the reason marks a peer to stay away from: its connections are closed and dialling it
@@ -128,8 +132,12 @@ pub struct ModernPeer {
     /// Cancelled once `ending` is set.
     ending_set: CancellationToken,
     admission: OnceLock<Admission>,
+    /// Another stream of the same peer took its place in the peer table. Set under `peer_mu`.
+    superseded: AtomicBool,
     /// Cancelled once the stream has been ended on the wire.
     stream_ended: CancellationToken,
+    /// Cancelled once the session is over and the server has forgotten it (`done`).
+    gone: CancellationToken,
     werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -192,7 +200,9 @@ impl ModernPeer {
             ending: OnceLock::new(),
             ending_set: CancellationToken::new(),
             admission: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             stream_ended: CancellationToken::new(),
+            gone: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -268,7 +278,9 @@ impl ModernPeer {
             ending: OnceLock::new(),
             ending_set: CancellationToken::new(),
             admission: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             stream_ended: CancellationToken::new(),
+            gone: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -304,6 +316,54 @@ impl ModernPeer {
     /// Records the adoption by the server. Call before the peer becomes visible to others.
     pub(crate) fn admit(&self, at: Instant, can_close_conn: CanCloseConn) {
         let _ = self.admission.set(Admission { at, can_close_conn });
+    }
+
+    /// Whether a new stream of the same peer may take the place of this one
+    /// (`canInboundSupersedeLocked`, `canOutboundSupersedeLocked`): the two nodes opened them to
+    /// each other at the same time, and the new one was opened by the node with the lower id.
+    /// `outbound_wins` says that this is us. A peer that is being thrown out cannot be replaced, or
+    /// it would escape its penalty.
+    pub(crate) fn can_be_superseded(
+        &self,
+        by_inbound: bool,
+        outbound_wins: bool,
+        now: Instant,
+    ) -> bool {
+        let fresh = |a: &Admission| now.saturating_duration_since(a.at) <= SIMULTANEOUS_DIAL_WINDOW;
+        self.inbound != by_inbound
+            && by_inbound != outbound_wins
+            && self.admission.get().is_some_and(fresh)
+            && !self
+                .ending
+                .get()
+                .is_some_and(|(reason, _)| is_bad_peer_reason(*reason))
+    }
+
+    /// Marks the peer as replaced in the peer table. Call with `peer_mu` held for writing.
+    pub(crate) fn supersede(&self) {
+        self.superseded.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire)
+    }
+
+    /// Ends a session that was replaced and waits until its subprotocols are done and the server
+    /// has forgotten it.
+    pub(crate) async fn retire(&self) {
+        self.end(DiscReason::ALREADY_CONNECTED, Ending::Superseded);
+        self.gone.cancelled().await;
+    }
+
+    /// Records that the server has forgotten the peer.
+    pub(crate) fn set_gone(&self) {
+        self.gone.cancel();
+    }
+
+    /// Ends a peer that was replaced before its session started.
+    pub(crate) async fn end_unstarted(&self) -> DiscReason {
+        self.end(DiscReason::ALREADY_CONNECTED, Ending::Superseded);
+        self.finish().await
     }
 
     /// Resolves once the stream has been ended on the wire.
@@ -410,6 +470,7 @@ impl ModernPeer {
                     }
                 }
                 Ending::Remote => rw.reset_and_drop().await,
+                Ending::Superseded => rw.end_with_disc(reason, StreamEnd::Fin).await,
             }
         }
         self.stream_ended.cancel();

@@ -1872,6 +1872,8 @@ async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
     server.stop().await;
 }
 
+mod simultaneous_dial;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Waits until `cond` holds.
@@ -1891,19 +1893,20 @@ struct RawHost {
 }
 
 impl RawHost {
+    /// A peer without the tie-break marker, like go-zenon.
     async fn new() -> Self {
-        Self::with_key(generate_key()).await
+        Self::with_key(generate_key(), false).await
     }
 
-    async fn with_key(key: SigningKey) -> Self {
+    async fn with_key(key: SigningKey, tie_break: bool) -> Self {
         let identity = ecdsa_to_modern_identity(&key);
-        let host = ModernServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            identity,
-            ModernConfig::default(),
-        )
-        .await
-        .unwrap();
+        let config = ModernConfig {
+            tie_break,
+            ..ModernConfig::default()
+        };
+        let host = ModernServer::bind("127.0.0.1:0".parse().unwrap(), identity, config)
+            .await
+            .unwrap();
         Self {
             pid: host.local_peer_id().clone(),
             key,
@@ -2006,11 +2009,13 @@ fn idle_eth() -> Protocol {
     }
 }
 
-async fn start_node(cfg: ModernBackendConfig) -> Arc<ModernBackend> {
+async fn start_node(mut cfg: ModernBackendConfig) -> Arc<ModernBackend> {
+    if cfg.protocols.is_empty() {
+        cfg.protocols.push(idle_eth());
+    }
     let srv = ModernBackend::new(ModernBackendConfig {
         private_key: cfg.private_key.clone().or_else(|| Some(generate_key())),
         listen_addr: "127.0.0.1:0".into(),
-        protocols: vec![idle_eth()],
         ..cfg
     });
     srv.start_server().await.unwrap();
