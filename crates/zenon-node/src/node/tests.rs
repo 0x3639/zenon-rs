@@ -2599,7 +2599,7 @@ fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.genesis_file = genesis_file.to_string_lossy().into_owned();
     cfg.plasma_profile = "flat".into();
-    cfg.make_paths_absolute().unwrap();
+    cfg.normalize_paths();
     let mut with_producer = cfg.clone();
     with_producer.producer = Some(ProducerConfig {
         key_file_path: "missing-producer".into(),
@@ -2638,7 +2638,7 @@ fn producer_keyfile_opens_from_any_path() {
 
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
-    cfg.make_paths_absolute().unwrap();
+    cfg.normalize_paths();
     let open = |key_file_path: &str| {
         let mut cfg = cfg.clone();
         cfg.producer = Some(ProducerConfig {
@@ -2684,7 +2684,7 @@ fn wallet_path_must_be_a_directory() {
     let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
-    cfg.make_paths_absolute().unwrap();
+    cfg.normalize_paths();
     fs::write(&cfg.wallet_path, "").unwrap();
     assert_eq!(
         Node::new(cfg.clone())

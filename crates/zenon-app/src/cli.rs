@@ -108,7 +108,7 @@ impl AppController {
             app_bail!("node is already running");
         }
 
-        cfg.make_paths_absolute()?;
+        cfg.normalize_paths();
         init_process_logging(&cfg.data_path, &cfg.log_level);
 
         let m = Manager::from_config_with_fatal_policy(cfg, self.fatal_policy)?;
@@ -465,7 +465,7 @@ mod tests {
             .into_owned();
         assert_eq!(
             cfg.wallet_path, want_wallet,
-            "WalletPath should be resolved to <DataPath>/wallet by make_paths_absolute"
+            "WalletPath should be resolved to <DataPath>/wallet by normalize_paths"
         );
     }
 

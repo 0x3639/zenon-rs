@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::go_filepath_clean;
 use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
@@ -16,7 +17,7 @@ use zenon_p2p::{
 use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::node::defaults::{
-    default_data_dir, default_node_config, replace_home_variable, DEFAULT_WALLET_DIR,
+    default_data_dir, default_node_config, expand_path_in, home_dir, DEFAULT_WALLET_DIR,
 };
 use crate::node::errors::NodeError;
 use crate::zenon::{NodeFatalPolicy, ZenonConfig};
@@ -286,31 +287,34 @@ impl Config {
         Ok(())
     }
 
-    /// Resolves `data_path`, `wallet_path`, and `genesis_file` to absolute paths in place
-    /// (`Config.MakePathsAbsolute`).
+    /// Expands `~` in every configured path, cleans it, and fills in the default directories (the
+    /// paths of go-zenon-v1 `Config.Normalize`). A relative path stays relative.
     ///
-    /// A leading `"~"` is expanded for `wallet_path` and `genesis_file` only; `data_path`
-    /// is resolved via `abs_path` without tilde expansion (matching Go).
-    pub fn make_paths_absolute(&mut self) -> Result<(), NodeError> {
+    /// Go does this after reading the config file, after the flags, and in `node.New`. More than
+    /// once matters: `./~/a` is cleaned to `~/a`, which the next time is below the home directory.
+    pub fn normalize_paths(&mut self) {
+        self.normalize_paths_in(&home_dir());
+    }
+
+    fn normalize_paths_in(&mut self, home: &str) {
+        let normalize = |path: &mut String| {
+            if !path.is_empty() {
+                *path = go_filepath_clean(&expand_path_in(path, home));
+            }
+        };
         if self.data_path.is_empty() {
             self.data_path = default_data_dir();
-        } else {
-            self.data_path = abs_path(&self.data_path)?;
         }
-
-        if self.wallet_path.is_empty() {
-            self.wallet_path = self.wallet_dir();
-        } else {
-            let expanded = replace_home_variable(&self.wallet_path);
-            self.wallet_path = abs_path(&expanded)?;
+        normalize(&mut self.data_path);
+        normalize(&mut self.wallet_path);
+        self.wallet_path = self.wallet_dir();
+        normalize(&mut self.genesis_file);
+        if let Some(producer) = &mut self.producer {
+            normalize(&mut producer.key_file_path);
         }
-
-        if !self.genesis_file.is_empty() {
-            let expanded = replace_home_variable(&self.genesis_file);
-            self.genesis_file = abs_path(&expanded)?;
+        if let Some(dir) = &mut self.net.peerstore_dir {
+            normalize(dir);
         }
-
-        Ok(())
     }
 
     /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`).
@@ -438,31 +442,6 @@ impl Config {
     }
 }
 
-fn abs_path(p: &str) -> Result<String, NodeError> {
-    let path = Path::new(p);
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    Ok(clean_path(&joined).to_string_lossy().into_owned())
-}
-
-fn clean_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting
 /// empty (`"[]"`), unbalanced, or nested brackets (`node.normalizeListenHost`).
 pub fn normalize_listen_host(host: &str) -> Option<&str> {
@@ -548,6 +527,47 @@ mod tests {
             });
             assert_eq!(net_cfg.peerstore_dir, want, "{name}");
         }
+    }
+
+    /// Every path of the config, against what the real go-zenon-v1 makes of it
+    /// (`tools/go-v1-config/run.sh`).
+    #[cfg(unix)]
+    #[test]
+    fn paths_are_normalized_like_go_v1() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/go_v1_config_paths.json"))
+                .unwrap();
+        let normalized = |path: &str, home: &str| {
+            let mut cfg = Config::zero();
+            cfg.data_path = if path.is_empty() { "d/" } else { path }.into();
+            cfg.wallet_path = path.into();
+            cfg.genesis_file = path.into();
+            cfg.net.peerstore_dir = Some(path.into());
+            cfg.producer = Some(ProducerConfig {
+                key_file_path: path.into(),
+                ..ProducerConfig::default()
+            });
+            cfg.normalize_paths_in(home);
+            serde_json::json!({
+                "path": path,
+                "expanded": expand_path_in(path, home),
+                "data_path": cfg.data_path,
+                "wallet_path": cfg.wallet_path,
+                "genesis_file": cfg.genesis_file,
+                "key_file_path": cfg.producer.unwrap().key_file_path,
+                "peerstore_dir": cfg.net.peerstore_dir,
+            })
+        };
+        let home = fixture["home"].as_str().unwrap();
+        for (section, home) in [("paths", home), ("no_home", "")] {
+            let cases = fixture[section].as_array().unwrap();
+            assert_eq!(cases.len(), 25, "{section}");
+            for case in cases {
+                let path = case["path"].as_str().unwrap();
+                assert_eq!(normalized(path, home), *case, "{section}");
+            }
+        }
+        assert_eq!(normalized("", home), fixture["unset"]);
     }
 
     /// Port of Go `TestConfigClone` (`node/config_test.go:59-119`).

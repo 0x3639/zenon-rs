@@ -1,0 +1,467 @@
+{
+ "commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
+ "home": "/home//op",
+ "no_home": [
+  {
+   "path": "~",
+   "expanded": "~",
+   "data_path": "~",
+   "wallet_path": "~",
+   "genesis_file": "~",
+   "key_file_path": "~",
+   "peerstore_dir": "~"
+  },
+  {
+   "path": "~/",
+   "expanded": "~/",
+   "data_path": "~",
+   "wallet_path": "~",
+   "genesis_file": "~",
+   "key_file_path": "~",
+   "peerstore_dir": "~"
+  },
+  {
+   "path": "~//",
+   "expanded": "~//",
+   "data_path": "~",
+   "wallet_path": "~",
+   "genesis_file": "~",
+   "key_file_path": "~",
+   "peerstore_dir": "~"
+  },
+  {
+   "path": "~\\",
+   "expanded": "~\\",
+   "data_path": "~\\",
+   "wallet_path": "~\\",
+   "genesis_file": "~\\",
+   "key_file_path": "~\\",
+   "peerstore_dir": "~\\"
+  },
+  {
+   "path": "~/a",
+   "expanded": "~/a",
+   "data_path": "~/a",
+   "wallet_path": "~/a",
+   "genesis_file": "~/a",
+   "key_file_path": "~/a",
+   "peerstore_dir": "~/a"
+  },
+  {
+   "path": "~//a/",
+   "expanded": "~//a/",
+   "data_path": "~/a",
+   "wallet_path": "~/a",
+   "genesis_file": "~/a",
+   "key_file_path": "~/a",
+   "peerstore_dir": "~/a"
+  },
+  {
+   "path": "~\\a",
+   "expanded": "~\\a",
+   "data_path": "~\\a",
+   "wallet_path": "~\\a",
+   "genesis_file": "~\\a",
+   "key_file_path": "~\\a",
+   "peerstore_dir": "~\\a"
+  },
+  {
+   "path": "~\\/a",
+   "expanded": "~\\/a",
+   "data_path": "~\\/a",
+   "wallet_path": "~\\/a",
+   "genesis_file": "~\\/a",
+   "key_file_path": "~\\/a",
+   "peerstore_dir": "~\\/a"
+  },
+  {
+   "path": "~/..",
+   "expanded": "~/..",
+   "data_path": ".",
+   "wallet_path": ".",
+   "genesis_file": ".",
+   "key_file_path": ".",
+   "peerstore_dir": "."
+  },
+  {
+   "path": "~/../b",
+   "expanded": "~/../b",
+   "data_path": "b",
+   "wallet_path": "b",
+   "genesis_file": "b",
+   "key_file_path": "b",
+   "peerstore_dir": "b"
+  },
+  {
+   "path": "~/~",
+   "expanded": "~/~",
+   "data_path": "~/~",
+   "wallet_path": "~/~",
+   "genesis_file": "~/~",
+   "key_file_path": "~/~",
+   "peerstore_dir": "~/~"
+  },
+  {
+   "path": "~a",
+   "expanded": "~a",
+   "data_path": "~a",
+   "wallet_path": "~a",
+   "genesis_file": "~a",
+   "key_file_path": "~a",
+   "peerstore_dir": "~a"
+  },
+  {
+   "path": "~a/b",
+   "expanded": "~a/b",
+   "data_path": "~a/b",
+   "wallet_path": "~a/b",
+   "genesis_file": "~a/b",
+   "key_file_path": "~a/b",
+   "peerstore_dir": "~a/b"
+  },
+  {
+   "path": "~~/a",
+   "expanded": "~~/a",
+   "data_path": "~~/a",
+   "wallet_path": "~~/a",
+   "genesis_file": "~~/a",
+   "key_file_path": "~~/a",
+   "peerstore_dir": "~~/a"
+  },
+  {
+   "path": "./~/a",
+   "expanded": "./~/a",
+   "data_path": "~/a",
+   "wallet_path": "~/a",
+   "genesis_file": "~/a",
+   "key_file_path": "~/a",
+   "peerstore_dir": "~/a"
+  },
+  {
+   "path": "a/~",
+   "expanded": "a/~",
+   "data_path": "a/~",
+   "wallet_path": "a/~",
+   "genesis_file": "a/~",
+   "key_file_path": "a/~",
+   "peerstore_dir": "a/~"
+  },
+  {
+   "path": " ~/a",
+   "expanded": " ~/a",
+   "data_path": " ~/a",
+   "wallet_path": " ~/a",
+   "genesis_file": " ~/a",
+   "key_file_path": " ~/a",
+   "peerstore_dir": " ~/a"
+  },
+  {
+   "path": "a",
+   "expanded": "a",
+   "data_path": "a",
+   "wallet_path": "a",
+   "genesis_file": "a",
+   "key_file_path": "a",
+   "peerstore_dir": "a"
+  },
+  {
+   "path": "a/",
+   "expanded": "a/",
+   "data_path": "a",
+   "wallet_path": "a",
+   "genesis_file": "a",
+   "key_file_path": "a",
+   "peerstore_dir": "a"
+  },
+  {
+   "path": "./a//b/../c",
+   "expanded": "./a//b/../c",
+   "data_path": "a/c",
+   "wallet_path": "a/c",
+   "genesis_file": "a/c",
+   "key_file_path": "a/c",
+   "peerstore_dir": "a/c"
+  },
+  {
+   "path": "../a",
+   "expanded": "../a",
+   "data_path": "../a",
+   "wallet_path": "../a",
+   "genesis_file": "../a",
+   "key_file_path": "../a",
+   "peerstore_dir": "../a"
+  },
+  {
+   "path": ".",
+   "expanded": ".",
+   "data_path": ".",
+   "wallet_path": ".",
+   "genesis_file": ".",
+   "key_file_path": ".",
+   "peerstore_dir": "."
+  },
+  {
+   "path": "/",
+   "expanded": "/",
+   "data_path": "/",
+   "wallet_path": "/",
+   "genesis_file": "/",
+   "key_file_path": "/",
+   "peerstore_dir": "/"
+  },
+  {
+   "path": "/a/../b/",
+   "expanded": "/a/../b/",
+   "data_path": "/b",
+   "wallet_path": "/b",
+   "genesis_file": "/b",
+   "key_file_path": "/b",
+   "peerstore_dir": "/b"
+  },
+  {
+   "path": "/~/a",
+   "expanded": "/~/a",
+   "data_path": "/~/a",
+   "wallet_path": "/~/a",
+   "genesis_file": "/~/a",
+   "key_file_path": "/~/a",
+   "peerstore_dir": "/~/a"
+  }
+ ],
+ "paths": [
+  {
+   "path": "~",
+   "expanded": "/home//op",
+   "data_path": "/home/op",
+   "wallet_path": "/home/op",
+   "genesis_file": "/home/op",
+   "key_file_path": "/home/op",
+   "peerstore_dir": "/home/op"
+  },
+  {
+   "path": "~/",
+   "expanded": "/home/op",
+   "data_path": "/home/op",
+   "wallet_path": "/home/op",
+   "genesis_file": "/home/op",
+   "key_file_path": "/home/op",
+   "peerstore_dir": "/home/op"
+  },
+  {
+   "path": "~//",
+   "expanded": "/home/op",
+   "data_path": "/home/op",
+   "wallet_path": "/home/op",
+   "genesis_file": "/home/op",
+   "key_file_path": "/home/op",
+   "peerstore_dir": "/home/op"
+  },
+  {
+   "path": "~\\",
+   "expanded": "/home/op",
+   "data_path": "/home/op",
+   "wallet_path": "/home/op",
+   "genesis_file": "/home/op",
+   "key_file_path": "/home/op",
+   "peerstore_dir": "/home/op"
+  },
+  {
+   "path": "~/a",
+   "expanded": "/home/op/a",
+   "data_path": "/home/op/a",
+   "wallet_path": "/home/op/a",
+   "genesis_file": "/home/op/a",
+   "key_file_path": "/home/op/a",
+   "peerstore_dir": "/home/op/a"
+  },
+  {
+   "path": "~//a/",
+   "expanded": "/home/op/a",
+   "data_path": "/home/op/a",
+   "wallet_path": "/home/op/a",
+   "genesis_file": "/home/op/a",
+   "key_file_path": "/home/op/a",
+   "peerstore_dir": "/home/op/a"
+  },
+  {
+   "path": "~\\a",
+   "expanded": "/home/op/a",
+   "data_path": "/home/op/a",
+   "wallet_path": "/home/op/a",
+   "genesis_file": "/home/op/a",
+   "key_file_path": "/home/op/a",
+   "peerstore_dir": "/home/op/a"
+  },
+  {
+   "path": "~\\/a",
+   "expanded": "/home/op/a",
+   "data_path": "/home/op/a",
+   "wallet_path": "/home/op/a",
+   "genesis_file": "/home/op/a",
+   "key_file_path": "/home/op/a",
+   "peerstore_dir": "/home/op/a"
+  },
+  {
+   "path": "~/..",
+   "expanded": "/home",
+   "data_path": "/home",
+   "wallet_path": "/home",
+   "genesis_file": "/home",
+   "key_file_path": "/home",
+   "peerstore_dir": "/home"
+  },
+  {
+   "path": "~/../b",
+   "expanded": "/home/b",
+   "data_path": "/home/b",
+   "wallet_path": "/home/b",
+   "genesis_file": "/home/b",
+   "key_file_path": "/home/b",
+   "peerstore_dir": "/home/b"
+  },
+  {
+   "path": "~/~",
+   "expanded": "/home/op/~",
+   "data_path": "/home/op/~",
+   "wallet_path": "/home/op/~",
+   "genesis_file": "/home/op/~",
+   "key_file_path": "/home/op/~",
+   "peerstore_dir": "/home/op/~"
+  },
+  {
+   "path": "~a",
+   "expanded": "~a",
+   "data_path": "~a",
+   "wallet_path": "~a",
+   "genesis_file": "~a",
+   "key_file_path": "~a",
+   "peerstore_dir": "~a"
+  },
+  {
+   "path": "~a/b",
+   "expanded": "~a/b",
+   "data_path": "~a/b",
+   "wallet_path": "~a/b",
+   "genesis_file": "~a/b",
+   "key_file_path": "~a/b",
+   "peerstore_dir": "~a/b"
+  },
+  {
+   "path": "~~/a",
+   "expanded": "~~/a",
+   "data_path": "~~/a",
+   "wallet_path": "~~/a",
+   "genesis_file": "~~/a",
+   "key_file_path": "~~/a",
+   "peerstore_dir": "~~/a"
+  },
+  {
+   "path": "./~/a",
+   "expanded": "./~/a",
+   "data_path": "~/a",
+   "wallet_path": "~/a",
+   "genesis_file": "~/a",
+   "key_file_path": "~/a",
+   "peerstore_dir": "~/a"
+  },
+  {
+   "path": "a/~",
+   "expanded": "a/~",
+   "data_path": "a/~",
+   "wallet_path": "a/~",
+   "genesis_file": "a/~",
+   "key_file_path": "a/~",
+   "peerstore_dir": "a/~"
+  },
+  {
+   "path": " ~/a",
+   "expanded": " ~/a",
+   "data_path": " ~/a",
+   "wallet_path": " ~/a",
+   "genesis_file": " ~/a",
+   "key_file_path": " ~/a",
+   "peerstore_dir": " ~/a"
+  },
+  {
+   "path": "a",
+   "expanded": "a",
+   "data_path": "a",
+   "wallet_path": "a",
+   "genesis_file": "a",
+   "key_file_path": "a",
+   "peerstore_dir": "a"
+  },
+  {
+   "path": "a/",
+   "expanded": "a/",
+   "data_path": "a",
+   "wallet_path": "a",
+   "genesis_file": "a",
+   "key_file_path": "a",
+   "peerstore_dir": "a"
+  },
+  {
+   "path": "./a//b/../c",
+   "expanded": "./a//b/../c",
+   "data_path": "a/c",
+   "wallet_path": "a/c",
+   "genesis_file": "a/c",
+   "key_file_path": "a/c",
+   "peerstore_dir": "a/c"
+  },
+  {
+   "path": "../a",
+   "expanded": "../a",
+   "data_path": "../a",
+   "wallet_path": "../a",
+   "genesis_file": "../a",
+   "key_file_path": "../a",
+   "peerstore_dir": "../a"
+  },
+  {
+   "path": ".",
+   "expanded": ".",
+   "data_path": ".",
+   "wallet_path": ".",
+   "genesis_file": ".",
+   "key_file_path": ".",
+   "peerstore_dir": "."
+  },
+  {
+   "path": "/",
+   "expanded": "/",
+   "data_path": "/",
+   "wallet_path": "/",
+   "genesis_file": "/",
+   "key_file_path": "/",
+   "peerstore_dir": "/"
+  },
+  {
+   "path": "/a/../b/",
+   "expanded": "/a/../b/",
+   "data_path": "/b",
+   "wallet_path": "/b",
+   "genesis_file": "/b",
+   "key_file_path": "/b",
+   "peerstore_dir": "/b"
+  },
+  {
+   "path": "/~/a",
+   "expanded": "/~/a",
+   "data_path": "/~/a",
+   "wallet_path": "/~/a",
+   "genesis_file": "/~/a",
+   "key_file_path": "/~/a",
+   "peerstore_dir": "/~/a"
+  }
+ ],
+ "unset": {
+  "path": "",
+  "expanded": "",
+  "data_path": "d",
+  "wallet_path": "d/wallet",
+  "genesis_file": "",
+  "key_file_path": "",
+  "peerstore_dir": ""
+ }
+}

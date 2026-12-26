@@ -18,7 +18,7 @@ pub use config::{
     RPCConfig, Secret, REDACTED_MARKER,
 };
 pub use defaults::{
-    default_data_dir, default_node_config, replace_home_variable, DEFAULT_HTTP_HOST,
+    default_data_dir, default_node_config, expand_path, DEFAULT_HTTP_HOST,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_SUBSCRIPTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_WALLET_DIR,
     DEFAULT_WS_HOST,

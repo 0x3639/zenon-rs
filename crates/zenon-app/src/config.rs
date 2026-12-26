@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 use zenon_common::logs::{self, targets, LogInitError};
 use zenon_common::{zerror, zinfo, zwarn};
-use zenon_node::node::{default_node_config, Config};
+use zenon_node::node::{default_node_config, expand_path, Config, DEFAULT_WALLET_DIR};
 
 use crate::app_err;
 use crate::error::Result;
@@ -60,7 +60,7 @@ pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
 /// 1. Starts from a fresh [`default_node_config()`].
 /// 2. Overlays the JSON config file (`--config` or `<data>/config.json`) and validates it.
 /// 3. Applies overriding command-line flags.
-/// 4. Resolves directory paths to absolute form (`make_paths_absolute`) and validates again.
+/// 4. Expands and cleans the paths again (`normalize_paths`) and validates again.
 /// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
 ///    configuration (with `Producer.Password` redacted).
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
@@ -90,8 +90,8 @@ fn make_config_inner<W: Write>(
     // 2: Apply flags, overriding the configuration file values.
     apply_flags_to_config(flags, &mut cfg);
 
-    // 3: Make dir paths absolute.
-    cfg.make_paths_absolute()?;
+    // 3: Expand and clean the paths.
+    cfg.normalize_paths();
     cfg.validate()?;
 
     // 4 & 5: Configure file logging and print/log the effective config.
@@ -137,7 +137,13 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     };
 
     if let Some(data_dir) = set_string(DATA_PATH_FLAG) {
+        // A wallet directory that is the default one of the old data directory moves along.
+        let default = Path::new(&cfg.data_path).join(DEFAULT_WALLET_DIR);
+        let follows = Path::new(&cfg.wallet_path) == default;
         cfg.data_path = data_dir;
+        if follows {
+            cfg.wallet_path.clear();
+        }
     }
 
     // Wallet
@@ -207,7 +213,21 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     }
 }
 
-/// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`).
+/// Overlays the text of a config file onto `cfg` (go-zenon-v1 `node.OverlayConfigJSON`).
+fn overlay_config(cfg: &mut Config, json: &[u8]) -> serde_json::Result<()> {
+    let (data_path, wallet_path) = (cfg.data_path.clone(), cfg.wallet_path.clone());
+    cfg.apply_json_overlay(json)?;
+    // A wallet directory that is still the default one moves along with the data directory.
+    if cfg.data_path != data_path && cfg.wallet_path == wallet_path {
+        cfg.wallet_path.clear();
+        cfg.wallet_path = cfg.wallet_dir();
+    }
+    cfg.normalize_paths();
+    Ok(())
+}
+
+/// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`). `--data` names the default
+/// directories already here, and `~` stands for the home directory in both flags.
 ///
 /// - An explicit non-empty `--config` names the file; read or parse errors fail.
 /// - Without `--config` (or with `--config=`), reads `<data_path>/config.json`:
@@ -215,7 +235,14 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
 ///   while an existing entry that cannot be read or parsed (including a dangling
 ///   symlink) returns an error naming the config file.
 pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()> {
-    let file = flags.string(CONFIG_FILE_FLAG);
+    let data_dir = flags.string(DATA_PATH_FLAG);
+    if flags.is_set(DATA_PATH_FLAG) && !data_dir.is_empty() {
+        cfg.data_path = expand_path(&data_dir);
+        cfg.wallet_path.clear();
+    }
+    cfg.wallet_path = cfg.wallet_dir();
+
+    let file = expand_path(&flags.string(CONFIG_FILE_FLAG));
     if flags.is_set(CONFIG_FILE_FLAG) && !file.is_empty() {
         let file = file.as_str();
         let json_conf = fs::read(file).map_err(|err| {
@@ -227,7 +254,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             );
             app_err!("read {file}: {err}")
         })?;
-        cfg.apply_json_overlay(&json_conf).map_err(|err| {
+        overlay_config(cfg, &json_conf).map_err(|err| {
             zerror!(
                 target: targets::ZENON,
                 configPath = file,
@@ -240,14 +267,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
     }
 
     // Second: read default settings from `<data_path>/config.json`.
-    // Go reads `ctx.String(DataPathFlag.Name)`, i.e. the flag's value or its default.
-    let mut data_path = cfg.data_path.clone();
-    let data_dir = flags.string(DATA_PATH_FLAG);
-    if !data_dir.is_empty() {
-        data_path = data_dir;
-    }
-
-    let config_path = Path::new(&data_path).join(DEFAULT_NODE_CONFIG_FILE_NAME);
+    let config_path = Path::new(&cfg.data_path).join(DEFAULT_NODE_CONFIG_FILE_NAME);
     let config_path_display = config_path.display().to_string();
 
     let json_conf = match fs::read(&config_path) {
@@ -262,6 +282,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
                         configPath = %config_path_display,
                         "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
                     );
+                    cfg.normalize_paths();
                     return Ok(());
                 }
                 _ => {
@@ -290,7 +311,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
         }
     };
 
-    cfg.apply_json_overlay(&json_conf).map_err(|err| {
+    overlay_config(cfg, &json_conf).map_err(|err| {
         zerror!(
             target: targets::ZENON,
             error = %err,
@@ -756,5 +777,52 @@ mod tests {
             "node: invalid configuration: unsupported PlasmaProfile \" Bo\\\"gus\" \
              (want default, flat, stress, or high)"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // go-zenon-v1 paths (`internal/node/config.go:LoadConfig`, `cmd/znnd/main.go`)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn tilde_in_the_data_and_config_flags_is_the_home_directory() {
+        let below_home = expand_path("~/no-such-zenon-dir");
+        let load = |args: &[&str]| {
+            make_config_inner(&parse_znnd(args), &mut Vec::new(), LoggingMode::None)
+        };
+        let error = load(&["--config=~/no-such-zenon-dir"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("read {below_home}: ")),
+            "{error}"
+        );
+
+        let mut cfg = default_node_config();
+        let flags = parse_znnd(&["--data=~/no-such-zenon-dir"]);
+        read_config_from_file(&flags, &mut cfg).unwrap();
+        assert_eq!(cfg.data_path, below_home);
+        assert_eq!(cfg.wallet_path, format!("{below_home}/wallet"));
+
+        // The flag applies once more as it was given; the node expands it when it starts.
+        let mut cfg = load(&["--data=~/no-such-zenon-dir"]).unwrap();
+        cfg.normalize_paths();
+        assert_eq!(cfg.data_path, below_home);
+        assert_eq!(cfg.wallet_path, format!("{below_home}/wallet"));
+    }
+
+    #[test]
+    fn default_wallet_directory_follows_the_data_directory() {
+        let wallet = |file: &str, args: &[&str]| {
+            let mut cfg = effective_config(file, args).unwrap();
+            cfg.normalize_paths();
+            cfg.wallet_path
+        };
+        assert_eq!(wallet(r#"{"DataPath": "/a/"}"#, &[]), "/a/wallet");
+        let default = r#"{"DataPath": "/a", "WalletPath": "/a/./wallet"}"#;
+        assert_eq!(wallet(default, &[]), "/a/wallet");
+        assert_eq!(wallet(default, &["--data=/b"]), "/b/wallet");
+        assert_eq!(wallet(default, &["--data=/b", "--wallet=/w"]), "/w");
+        let elsewhere = r#"{"DataPath": "/a", "WalletPath": "/keys"}"#;
+        assert_eq!(wallet(elsewhere, &["--data=/b"]), "/keys");
     }
 }

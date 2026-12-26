@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use zenon_common::go_fs::go_filepath_clean;
 use zenon_p2p::{
     DEFAULT_BOOTSTRAP_PEERS, DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT,
     DEFAULT_MAX_PEERS, DEFAULT_MAX_PENDING_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_MIN_PEERS,
@@ -133,36 +134,24 @@ fn is_non_empty_dir(dir: &std::path::Path) -> bool {
         .is_some()
 }
 
+/// Go `os.UserHomeDir`; empty where Go has an error.
 pub(crate) fn home_dir() -> String {
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return home;
-        }
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return profile;
-        }
-    }
-    String::new()
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var(variable).unwrap_or_default()
 }
 
-/// Expands a leading `"~"` in `path` to the user's home directory, returning `path` unchanged
-/// otherwise and `""` for an empty path (`node.ReplaceHomeVariable`).
-pub fn replace_home_variable(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
+/// Expands `~` and a leading `~/` or `~\` to the home directory (go-zenon-v1 `node.ExpandPath`).
+/// `~name` is an ordinary path, and without a home directory everything is.
+pub fn expand_path(path: &str) -> String {
+    expand_path_in(path, &home_dir())
+}
+
+pub(crate) fn expand_path_in(path: &str, home: &str) -> String {
+    let below = path.strip_prefix("~/").or(path.strip_prefix(r"~\"));
+    match below {
+        _ if home.is_empty() => path.into(),
+        Some(below) => go_filepath_clean(&format!("{home}/{below}")),
+        None if path == "~" => home.into(),
+        None => path.into(),
     }
-    if let Some(rest) = path.strip_prefix('~') {
-        let rest = rest.trim_start_matches(['/', '\\']);
-        let home = home_dir();
-        if rest.is_empty() {
-            return home;
-        }
-        return PathBuf::from(home)
-            .join(rest)
-            .to_string_lossy()
-            .into_owned();
-    }
-    path.to_string()
 }

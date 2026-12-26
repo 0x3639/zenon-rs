@@ -94,9 +94,10 @@ impl Node {
     /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
     /// initialized resource is released before returning.
     pub fn new_with_fatal_policy(
-        conf: Config,
+        mut conf: Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Arc<Self>, NodeError> {
+        conf.normalize_paths();
         conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
 
