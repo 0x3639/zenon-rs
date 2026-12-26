@@ -66,28 +66,23 @@ pub(crate) fn encode_uvarint(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
-/// Reads an unsigned LEB128 varint (up to `max_value`) from an async reader.
+/// Reads an unsigned LEB128 varint (up to `max_value`) from an async reader. As in go-varint, it has
+/// at most nine bytes and only the shortest form counts.
 pub(crate) async fn read_uvarint<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_value: u64,
 ) -> Result<u64, MultistreamError> {
     let mut val = 0u64;
-    let mut shift = 0u32;
-    for _ in 0..10 {
-        let mut byte = [0u8; 1];
-        reader.read_exact(&mut byte).await?;
-        let b = byte[0];
-        if shift == 63 && b > 1 {
-            return Err(MultistreamError::InvalidVarint);
-        }
-        val |= u64::from(b & 0x7f) << shift;
-        if val > max_value {
-            return Err(MultistreamError::MessageTooLong(val as usize));
-        }
+    for i in 0..9 {
+        let b = reader.read_u8().await?;
+        val |= u64::from(b & 0x7f) << (7 * i);
         if b & 0x80 == 0 {
-            return Ok(val);
+            return match val {
+                _ if b == 0 && i > 0 => Err(MultistreamError::InvalidVarint),
+                _ if val > max_value => Err(MultistreamError::MessageTooLong(val as usize)),
+                _ => Ok(val),
+            };
         }
-        shift += 7;
     }
     Err(MultistreamError::InvalidVarint)
 }
@@ -336,6 +331,46 @@ mod tests {
         write_ms_msg(&mut b, MULTISTREAM_PROTOCOL_ID).await.unwrap();
         write_ms_msg(&mut b, "/znn/eth/1").await.unwrap();
         assert_eq!(dialer.await.unwrap().unwrap(), "/znn/eth/1");
+    }
+
+    /// Lengths as go-varint's `ReadUvarint` reads them, printed by the real one: nine bytes are the
+    /// most, and a number has only its shortest form. go-multistream, Identify and go-msgio, which
+    /// Kademlia uses, all read their lengths with it.
+    #[tokio::test]
+    async fn lengths_are_read_as_go_varint_does() {
+        let long = |rest: &[u8]| [&[0xff; 8], rest].concat();
+        for (bytes, value) in [
+            (vec![0x00], Some(0)),
+            (vec![0x7f], Some(127)),
+            (vec![0x80, 0x01], Some(128)),
+            (vec![0xff, 0x7f], Some(16_383)),
+            (long(&[0x7f]), Some(9_223_372_036_854_775_807)),
+            (vec![0x80, 0x00], None),
+            (vec![0x8b, 0x00], None),
+            (vec![0x8b, 0x80, 0x00], None),
+            ([&[0x80; 8][..], &[0x00]].concat(), None),
+            (long(&[0x80, 0x01]), None),
+            (long(&[0xff, 0x01]), None),
+        ] {
+            let read = read_uvarint(&mut &bytes[..], u64::MAX).await;
+            match value {
+                Some(value) => assert_eq!(read.unwrap(), value, "{bytes:x?}"),
+                None => assert!(
+                    matches!(read, Err(MultistreamError::InvalidVarint)),
+                    "{bytes:x?}: {read:?}"
+                ),
+            }
+        }
+        for cut_off in [&[0x8b][..], &[]] {
+            let read = read_uvarint(&mut &cut_off[..], u64::MAX).await;
+            assert!(matches!(read, Err(MultistreamError::Io(_))));
+        }
+        assert_eq!(
+            read_uvarint(&mut &[0x80, 0x08][..], 1024).await.unwrap(),
+            1024
+        );
+        let over = read_uvarint(&mut &[0x81, 0x08][..], 1024).await;
+        assert!(matches!(over, Err(MultistreamError::MessageTooLong(1025))));
     }
 
     #[tokio::test]
