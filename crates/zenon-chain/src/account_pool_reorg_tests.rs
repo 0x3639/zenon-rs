@@ -254,6 +254,68 @@ fn chain_without_momentums_leaves_nothing_pending() {
     assert_eq!(f.pool.uncommitted_count(), 0);
 }
 
+/// Who asks for the pending blocks during a reorg gets those from before it, except for what a
+/// momentum on the way confirmed or put another block in place of (`MomentumPool.RollbackTo`
+/// leaves the pool alone, and `AccountPool.reconcileMomentumCommittedAt` does the rest).
+#[test]
+fn pending_blocks_stay_listed_while_a_reorg_runs() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let [alice, bob, carol] = [1, 2, 3].map(user);
+    let funding = send(user(4), None, 21_000, 1);
+    let carol_ours = send(carol, None, 21_000, 2);
+    f.commit(&[&funding, &carol_ours]);
+    let a1 = acknowledging(send(alice, None, 21_000, 3), f.frontier());
+    let a2 = acknowledging(send(alice, Some(&a1), 21_000, 4), f.frontier());
+    let b1 = user_receive(&funding, bob, f.frontier());
+    let c2 = send(carol, Some(&carol_ours), 21_000, 5);
+    let batch = |contract, previous, tag| {
+        let descendant = contract_receive(contract, previous, tag);
+        let mut batch = contract_receive(contract, Some(&descendant), tag + 1);
+        batch.descendant_blocks.0.push(descendant.copy());
+        (descendant, batch)
+    };
+    let (descendant, plasma) = batch(PLASMA_CONTRACT, None, 10);
+    let of_plasma = vec![descendant.identifier(), plasma.identifier()];
+    let (descendant, token) = batch(TOKEN_CONTRACT, None, 20);
+    let after_token = contract_receive(TOKEN_CONTRACT, Some(&token), 30);
+    for block in [&a1, &a2, &b1, &c2, &plasma, &token, &after_token] {
+        f.add(block).unwrap();
+    }
+    let assert_listed =
+        |of_alice: &[&AccountBlock], of_carol: &[&AccountBlock], of_token: &[&AccountBlock]| {
+            let ids = |blocks: &[&AccountBlock]| -> Vec<HashHeight> {
+                blocks.iter().map(|block| block.identifier()).collect()
+            };
+            assert_eq!(f.pending(alice), ids(of_alice));
+            assert_eq!(f.pending(bob), ids(&[&b1]));
+            assert_eq!(f.pending(carol), ids(of_carol));
+            assert_eq!(f.pending(PLASMA_CONTRACT), of_plasma);
+            assert_eq!(f.pending(TOKEN_CONTRACT), ids(of_token));
+            assert_eq!(
+                f.pool.get_all_uncommitted_account_blocks().len(),
+                of_alice.len() + 1 + of_carol.len() + 2 + of_token.len()
+            );
+        };
+
+    let all_of_token = [&descendant, &token, &after_token];
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    assert_listed(&[&a1, &a2], &[&c2], &all_of_token);
+    let carol_theirs = send(carol, None, 21_000, 6);
+    f.commit_priced(&[&a1, &carol_theirs, &descendant, &token], 1100, 1000);
+    assert_listed(&[&a2], &[], &[&after_token]);
+    // What the new chain confirmed is not listed again when that is undone, only when the reorg
+    // ends.
+    f.roll_back_to(2);
+    assert_listed(&[&a2], &[], &[&after_token]);
+    f.commit(&[&funding, &carol_ours]);
+    assert_listed(&[&a2], &[], &[&after_token]);
+    f.pool.end_reorg_window();
+    assert_listed(&[&a1, &a2], &[&c2], &all_of_token);
+}
+
 /// Blocks that can't be checked at the end of a reorg stay, and are checked at the next
 /// momentum.
 #[test]
@@ -335,6 +397,9 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     let halted = "chain: account-block admissions halted after an unrecoverable momentum reorg \
                   failure: first";
     let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let pending = acknowledging(send(user(2), None, 21_000, 1), f.frontier());
+    f.add(&pending).unwrap();
     let ticket = f
         .pool
         .await_admission_ticket(AdmissionWaitPolicy::NO_WAIT)
@@ -344,6 +409,7 @@ fn reorg_that_fails_for_good_ends_all_admission() {
         ..AdmissionWaitPolicy::default()
     };
     f.pool.begin_reorg_window();
+    f.roll_back_to(1);
     thread::scope(|scope| {
         let waiting = scope.spawn(|| f.pool.await_admission_ticket(policy));
         wait_for_waiters(&f.pool, 1);
@@ -361,6 +427,8 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     assert_eq!(f.force_add(&block), Err(halted.into()));
     assert_eq!(f.add_with_ticket(&block, ticket), Err(halted.into()));
     assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
+    // Readers still get what was pending before.
+    assert_eq!(f.pending(user(2)), vec![pending.identifier()]);
 }
 
 /// A reorg that panics while it ends has failed for good (`runReorg`'s deferred `failWindow` in

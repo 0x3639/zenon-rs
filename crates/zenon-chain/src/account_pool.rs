@@ -9,8 +9,7 @@
 //! - **C6 hash-flooding safety**: all address/hash maps use [`PeerHashMap`]/[`PeerHashSet`]
 //!   (`RandomState` / SipHash-1-3).
 //! - **Lock-free `uncommitted_count: AtomicUsize` IBD fast-path**: when `uncommitted_count == 0`,
-//!   reads (`get_frontier_account_store`, `get_patch`, `get_all_uncommitted_account_blocks`,
-//!   `get_uncommitted_account_blocks_by_address`, `get_new_momentum_content`) bypass `ap_mu`,
+//!   reads (`get_frontier_account_store`, `get_patch`, `get_new_momentum_content`) bypass `ap_mu`,
 //!   `insert_momentum` skips manager rebuild/eviction, and `snapshot_uncommitted` skips
 //!   `AccountManager` cloning while keeping DP, recency, and `StableAccountView` 100%
 //!   observationally identical to the slow path.
@@ -764,6 +763,54 @@ pub(crate) struct ReorgWindow {
     /// Committed momentum at that time, if it could be read.
     frontier: Option<HashHeight>,
     managers: PeerHashMap<Address, AccountManager>,
+    /// Index of the first batch of an account that is still pending for readers; 0 if absent.
+    first_listed: PeerHashMap<Address, usize>,
+}
+
+impl ReorgWindow {
+    /// Stops listing what a momentum with `blocks` confirmed or put another block in place of
+    /// (`AccountPool.reconcileMomentumCommittedAt`).
+    fn confirm(&mut self, blocks: &[AccountBlock]) {
+        let mut confirmed: PeerHashMap<Address, HashHeight> = PeerHashMap::default();
+        for block in blocks {
+            let highest = confirmed.entry(block.address).or_default();
+            if block.height > highest.height {
+                *highest = block.identifier();
+            }
+        }
+        for (address, confirmed) in confirmed {
+            let Some(manager) = self.managers.get(&address) else {
+                continue;
+            };
+            let first = self.first_listed.entry(address).or_default();
+            *first += manager.layers[*first..]
+                .iter()
+                .take_while(|layer| layer.identifier.height <= confirmed.height)
+                .count();
+            if manager
+                .layers
+                .get(*first)
+                .is_some_and(|layer| layer.previous != confirmed)
+            {
+                *first = manager.layers.len();
+            }
+        }
+    }
+
+    /// The pending blocks of `address` above `confirmed_height`, for readers.
+    fn listed(&self, address: Address, confirmed_height: u64) -> Vec<AccountBlock> {
+        let Some(manager) = self.managers.get(&address) else {
+            return Vec::new();
+        };
+        let first = self.first_listed.get(&address).copied().unwrap_or(0);
+        manager.layers[first..]
+            .iter()
+            .flat_map(|layer| &layer.heights)
+            .filter(|&&height| height > confirmed_height)
+            .filter_map(|height| manager.blocks.get(height))
+            .map(AccountBlock::copy)
+            .collect()
+    }
 }
 
 /// Price floor a user block must meet when it is appended to its account's pending chain.
@@ -1856,6 +1903,7 @@ impl AccountPool {
         state.window = Some(ReorgWindow {
             frontier: self.committed_frontier(),
             managers,
+            first_listed: PeerHashMap::default(),
         });
         self.fence.open_window();
     }
@@ -1896,7 +1944,8 @@ impl AccountPool {
     }
 
     /// Refuses every block from now on, because the chain could not be brought back to a known
-    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept.
+    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept, and readers go on
+    /// seeing the pool as during the reorg.
     pub(crate) fn halt_admissions(&self, cause: impl std::fmt::Display) {
         zerror!(
             target: targets::CHAIN,
@@ -1904,8 +1953,7 @@ impl AccountPool {
             reason = %cause,
             "not admitting account-blocks any more"
         );
-        let mut state = self.ap_mu.lock();
-        state.window = None;
+        let _state = self.ap_mu.lock();
         self.fence.halt(cause.to_string());
     }
 
@@ -2291,13 +2339,18 @@ impl AccountPool {
         state: &PoolState,
         address: Address,
     ) -> Vec<AccountBlock> {
+        let stable_height = || {
+            self.get_stable_account_store(address)
+                .identifier()
+                .map_or(0, |id| id.height)
+        };
+        if let Some(ref window) = state.window {
+            return window.listed(address, stable_height());
+        }
         let Some(manager) = Self::lookup_account_manager_locked(state, address) else {
             return Vec::new();
         };
-        let stable_height = self
-            .get_stable_account_store(address)
-            .identifier()
-            .map_or(0, |id| id.height);
+        let stable_height = stable_height();
         let frontier_height = manager.frontier_identifier().height;
 
         if frontier_height <= stable_height || !manager.blocks.contains_key(&frontier_height) {
@@ -2489,13 +2542,15 @@ impl AccountPool {
         self.filter_blocks_to_commit(&all)
     }
 
-    /// Returns all uncommitted account blocks across all pooled addresses.
+    /// Returns all uncommitted account blocks across all pooled addresses; during a reorg those
+    /// from before it that no momentum of the new chain settled.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        if self.uncommitted_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
         let state = self.ap_mu.lock();
-        let addresses: Vec<Address> = state.managers.keys().copied().collect();
+        let managers = match state.window {
+            Some(ref window) => &window.managers,
+            None => &state.managers,
+        };
+        let addresses: Vec<Address> = managers.keys().copied().collect();
         let mut blocks = Vec::new();
         for address in addresses {
             blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
@@ -2503,11 +2558,9 @@ impl AccountPool {
         blocks
     }
 
-    /// Returns uncommitted account blocks buffered for `address` in ascending height order.
+    /// Returns uncommitted account blocks buffered for `address` in ascending height order; during
+    /// a reorg like [`Self::get_all_uncommitted_account_blocks`].
     pub fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        if self.uncommitted_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
         let state = self.ap_mu.lock();
         self.get_uncommitted_account_blocks_by_address_locked(&state, address)
     }
@@ -2696,6 +2749,7 @@ impl AccountPool {
         };
         for (address, manager) in accounts {
             if let Some(window) = state.window.as_mut().filter(|_| !snapshot.during_reorg) {
+                window.first_listed.remove(&address);
                 match manager {
                     Some(ref mgr) => window.managers.insert(address, mgr.clone_manager()),
                     None => window.managers.remove(&address),
@@ -2939,6 +2993,9 @@ impl MomentumEventListener for AccountPool {
 
         let mut state = self.ap_mu.lock();
         state.dynamic_plasma = plasma;
+        if let Some(ref mut window) = state.window {
+            window.confirm(&detailed.account_blocks);
+        }
 
         // IBD fast-path: when zero uncommitted blocks exist, skip manager rebuild & eviction
         // while keeping DP and acknowledgement recency 100% observationally identical.
