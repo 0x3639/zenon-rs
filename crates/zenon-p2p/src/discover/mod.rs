@@ -2,6 +2,7 @@
 
 pub mod database;
 pub mod node;
+mod relay;
 pub mod table;
 pub mod udp;
 

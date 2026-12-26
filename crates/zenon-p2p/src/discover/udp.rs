@@ -25,6 +25,7 @@ use zenon_common::{zdebug, zinfo};
 use super::node::{
     ip_from_bytes, ip_to_bytes, normalize_ip, privkey_id, recover_node_id, sign_hash, Node, NodeId,
 };
+use super::relay::check_relay;
 use super::table::{Table, TaskCounter, Transport, BUCKET_SIZE};
 use crate::legacy::nat::{self, Nat};
 use crate::message::{BoxFuture, RlpDecode, RlpEncode};
@@ -319,27 +320,11 @@ pub(crate) fn node_to_rpc(n: &Node) -> RpcNode {
     }
 }
 
-/// Validates and converts an [`RpcNode`] into a [`Node`] (`discover.nodeFromRPC`).
-///
-/// Mirrors Go `p2p/discover/udp.go:124-140`: rejects multicast/unspecified 4- or 16-byte IPs,
-/// zero UDP port, and invalid/off-curve/non-canonical `NodeId`s; empty or odd-length IP slices
-/// have `IsMulticast() == false && IsUnspecified() == false` in Go `net.IP` and pass through.
-pub(crate) fn node_from_rpc(rn: &RpcNode) -> Option<Node> {
-    let ip = match rn.ip.len() {
-        4 | 16 => {
-            let parsed = ip_from_bytes(&rn.ip).ok()?;
-            if parsed.is_multicast() || parsed.is_unspecified() {
-                return None;
-            }
-            normalize_ip(parsed)
-        }
-        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-    };
-    if rn.udp == 0 {
-        return None;
-    }
-    // `NodeId::pubkey` enforces secp256k1 on-curve AND canonical coordinates `< P`.
-    rn.id.pubkey().ok()?;
+/// Converts a record relayed by the discovery peer at `sender`, unless that peer may not name
+/// its endpoint (see [`check_relay`]).
+fn relayed_node(sender: IpAddr, rn: &RpcNode) -> Option<Node> {
+    let ip = ip_from_bytes(&rn.ip).ok()?;
+    check_relay(sender, ip, rn.udp).ok()?;
     Some(Node::new(rn.id, ip, rn.udp, rn.tcp))
 }
 
@@ -879,6 +864,11 @@ impl UdpTransport {
             };
             let _ = self.send_packet(from, NEIGHBORS_PACKET, &pkt).await;
         }
+        if nodes.is_empty() {
+            // Lets the peer tell an empty table from a lost reply.
+            let pkt = Neighbors { nodes, expiration };
+            let _ = self.send_packet(from, NEIGHBORS_PACKET, &pkt).await;
+        }
         Ok(())
     }
 }
@@ -915,18 +905,35 @@ impl Transport for UdpTransport {
         target: NodeId,
     ) -> BoxFuture<'_, (Vec<Node>, Option<P2pError>)> {
         Box::pin(async move {
-            let collected = Arc::new(Mutex::new(Vec::<Node>::with_capacity(BUCKET_SIZE)));
+            // The records accepted so far; `None` until a reply arrived.
+            let collected = Arc::new(Mutex::new(None::<Vec<Node>>));
             let col_cb = Arc::clone(&collected);
+            let self_id = self.self_id;
             let mut received = 0usize;
-            let mut pending = self.register_pending(to_id, NEIGHBORS_PACKET, move |_, pkt| {
+            let mut pending = self.register_pending(to_id, NEIGHBORS_PACKET, move |source, pkt| {
                 let Packet::Neighbors(reply) = pkt else {
                     return false;
                 };
+                // Requests are keyed by identity only, so a signed reply from any endpoint but
+                // the queried one must not touch them.
+                if source != to_addr {
+                    return false;
+                }
+                let mut collected = col_cb.lock();
+                let nodes = collected.get_or_insert_default();
+                for node in reply
+                    .nodes
+                    .iter()
+                    .filter_map(|rn| relayed_node(to_addr.ip(), rn))
+                {
+                    if node.id != self_id && nodes.iter().all(|n| n.id != node.id) {
+                        nodes.push(node);
+                    }
+                }
+                // A full bucket is split into datagrams that may arrive in any order, so count
+                // every record sent, accepted or not. An empty datagram says "that is all".
                 received += reply.nodes.len();
-                col_cb
-                    .lock()
-                    .extend(reply.nodes.iter().filter_map(node_from_rpc));
-                received >= BUCKET_SIZE
+                received >= BUCKET_SIZE || reply.nodes.is_empty()
             });
 
             let req = Findnode {
@@ -935,9 +942,14 @@ impl Transport for UdpTransport {
             };
             let _ = self.send_packet(to_addr, FINDNODE_PACKET, &req).await;
 
-            let err = pending.wait(RESP_TIMEOUT).await.err().map(P2pError::from);
-            let nodes = std::mem::take(&mut *collected.lock());
-            (nodes, err)
+            let outcome = pending.wait(RESP_TIMEOUT).await;
+            let collected = collected.lock().take();
+            match (collected, outcome) {
+                // Small networks never fill a bucket: any reply is an answer.
+                (Some(nodes), Ok(()) | Err(DiscoverError::Timeout)) => (nodes, None),
+                (_, Err(err)) => (Vec::new(), Some(err.into())),
+                (None, Ok(())) => (Vec::new(), Some(DiscoverError::Closed.into())),
+            }
         })
     }
 
@@ -986,6 +998,8 @@ mod tests {
     struct FakeConn {
         closed: CancellationToken,
         sent: Mutex<HashMap<SocketAddr, Vec<u8>>>,
+        outbox: Mutex<VecDeque<Datagram>>,
+        out_ready: Notify,
         inbox: Mutex<VecDeque<io::Result<Datagram>>>,
         in_ready: Notify,
         ping_sent: Mutex<Option<SentHook>>,
@@ -998,6 +1012,8 @@ mod tests {
             Arc::new(Self {
                 closed: CancellationToken::new(),
                 sent: Mutex::new(HashMap::new()),
+                outbox: Mutex::new(VecDeque::new()),
+                out_ready: Notify::new(),
                 inbox: Mutex::new(VecDeque::new()),
                 in_ready: Notify::new(),
                 ping_sent: Mutex::new(None),
@@ -1010,6 +1026,21 @@ mod tests {
         fn push_inbound(&self, item: io::Result<Datagram>) {
             self.inbox.lock().push_back(item);
             self.in_ready.notify_one();
+        }
+
+        /// Returns the next datagram discovery sent, in order.
+        async fn next_sent(&self) -> Datagram {
+            let next = async {
+                loop {
+                    if let Some(sent) = self.outbox.lock().pop_front() {
+                        return sent;
+                    }
+                    self.out_ready.notified().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .expect("no datagram sent")
         }
 
         fn count(&self, addr: SocketAddr, ptype: u8) -> usize {
@@ -1065,6 +1096,8 @@ mod tests {
             let find_cb = self.findnode_sent.lock().clone();
             let raw = buf.to_vec();
             let raw_len = raw.len();
+            self.outbox.lock().push_back((addr, raw.clone()));
+            self.out_ready.notify_one();
             Box::pin(async move {
                 match ptype {
                     PING_PACKET => {
@@ -1319,153 +1352,22 @@ mod tests {
         ids
     }
 
-    /// Port of Go `TestNodeFromRPCValidatesID`.
-    #[test]
-    fn node_from_rpc_validates_id() {
-        let (valid_id, off_curve_id) = rpc_node_test_ids();
-        let non_canon = non_canonical_ids();
-
-        let v4 = |a, b, c, d| vec![a, b, c, d];
-        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap().octets().to_vec();
-
-        let cases = [
-            (
-                "zero identity",
-                NodeId::ZERO,
-                v4(192, 0, 2, 1),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "off-curve",
-                off_curve_id,
-                v4(192, 0, 2, 1),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "non-canonical X",
-                non_canon[0],
-                v4(192, 0, 2, 1),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "non-canonical Y",
-                non_canon[1],
-                v4(192, 0, 2, 1),
-                30301,
-                30303,
-                false,
-            ),
-            ("IPv4", valid_id, v4(192, 0, 2, 1), 30301, 30303, true),
-            ("IPv6", valid_id, v6("2001:db8::1"), 30301, 30303, true),
-            (
-                "IPv4 loopback",
-                valid_id,
-                v4(127, 0, 0, 1),
-                30301,
-                30303,
-                true,
-            ),
-            ("IPv6 loopback", valid_id, v6("::1"), 30301, 30303, true),
-            (
-                "IPv4 private",
-                valid_id,
-                v4(10, 0, 0, 1),
-                30301,
-                30303,
-                true,
-            ),
-            ("IPv6 private", valid_id, v6("fd00::1"), 30301, 30303, true),
-            ("zero TCP", valid_id, v4(192, 0, 2, 1), 30301, 0, true),
-            (
-                "IPv4 multicast",
-                valid_id,
-                v4(224, 0, 0, 1),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "IPv6 multicast",
-                valid_id,
-                v6("ff02::1"),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "IPv4 unspecified",
-                valid_id,
-                v4(0, 0, 0, 0),
-                30301,
-                30303,
-                false,
-            ),
-            ("IPv6 unspecified", valid_id, v6("::"), 30301, 30303, false),
-            ("zero UDP", valid_id, v4(192, 0, 2, 1), 0, 30303, false),
-            // Empty / odd-length IP slices: Go `net.IP.IsMulticast()` and `IsUnspecified()`
-            // are both false for lengths other than 4 or 16 (`p2p/discover/udp.go:124-140`).
-            ("empty IP", valid_id, vec![], 30301, 30303, true),
-            ("3-byte IP", valid_id, vec![192, 0, 2], 30301, 30303, true),
-            (
-                "5-byte IP",
-                valid_id,
-                vec![192, 0, 2, 1, 0],
-                30301,
-                30303,
-                true,
-            ),
-            ("17-byte IP", valid_id, vec![0u8; 17], 30301, 30303, true),
-            ("empty IP with zero UDP", valid_id, vec![], 0, 30303, false),
-            (
-                "IPv4-mapped IPv6 valid",
-                valid_id,
-                v6("::ffff:192.0.2.1"),
-                30301,
-                30303,
-                true,
-            ),
-            (
-                "IPv4-mapped IPv6 unspecified",
-                valid_id,
-                v6("::ffff:0.0.0.0"),
-                30301,
-                30303,
-                false,
-            ),
-            (
-                "IPv4-mapped IPv6 multicast",
-                valid_id,
-                v6("::ffff:224.0.0.1"),
-                30301,
-                30303,
-                false,
-            ),
-        ];
-
-        for (name, id, ip, udp, tcp, want) in cases {
-            let got = node_from_rpc(&RpcNode { id, ip, udp, tcp });
-            assert_eq!(got.is_some(), want, "case={name}");
-        }
-
-        // IPv4-mapped IPv6 normalizes to 4-byte IPv4 matching Go `ip.To4()`.
-        let mapped = node_from_rpc(&RpcNode {
-            id: valid_id,
-            ip: v6("::ffff:192.0.2.1"),
-            udp: 30301,
-            tcp: 30303,
-        })
-        .unwrap();
-        assert_eq!(mapped.ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    }
-
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// The wire form of an IP literal: 4 bytes for IPv4, 16 for IPv6.
+    fn ip_wire(s: &str) -> Vec<u8> {
+        match ip(s) {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        }
+    }
+
+    /// The 16-byte IPv4-mapped wire form of an IPv4 literal.
+    fn mapped_wire(s: &str) -> Vec<u8> {
+        let v4: Ipv4Addr = s.parse().unwrap();
+        v4.to_ipv6_mapped().octets().to_vec()
     }
 
     fn random_id() -> NodeId {
@@ -1481,6 +1383,34 @@ mod tests {
         }
     }
 
+    /// `n` records on distinct globally routable addresses, which every sender may relay.
+    fn public_records(n: usize) -> Vec<RpcNode> {
+        (0..n)
+            .map(|i| record(vec![8, 20, i as u8, 1], 30303))
+            .collect()
+    }
+
+    /// `n` records a public sender may not relay.
+    fn filtered_records(n: usize) -> Vec<RpcNode> {
+        const FROM_PUBLIC: [&str; 12] = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.2.1",
+            "fd00::1",
+            "fe80::1",
+            "::1",
+            "224.0.0.1",
+            "64:ff9b:1::a00:1",
+            "172.16.0.1",
+        ];
+        (0..n)
+            .map(|i| record(ip_wire(FROM_PUBLIC[i % FROM_PUBLIC.len()]), 30303))
+            .collect()
+    }
+
     fn neighbors(nodes: &[RpcNode]) -> Neighbors {
         Neighbors {
             nodes: nodes.to_vec(),
@@ -1490,6 +1420,301 @@ mod tests {
 
     fn ids<'a>(nodes: impl IntoIterator<Item = &'a RpcNode>) -> HashSet<NodeId> {
         nodes.into_iter().map(|n| n.id).collect()
+    }
+
+    /// Drives one FINDNODE against a simulated peer at any address (Go `findNodeHarness`):
+    /// our datagrams are captured, the peer's are signed with its key and handed to
+    /// `handle_packet`.
+    struct FindNodeHarness {
+        u: TestUdp,
+        peer: Sender,
+    }
+
+    impl FindNodeHarness {
+        async fn new(peer_ip: IpAddr) -> Self {
+            let peer = Sender {
+                priv_key: generate_key(),
+                addr: SocketAddr::new(normalize_ip(peer_ip), 30303),
+            };
+            Self {
+                u: TestUdp::new(false).await,
+                peer,
+            }
+        }
+
+        fn start(&self) -> JoinHandle<Result<Vec<Node>, P2pError>> {
+            let udp = Arc::clone(&self.u.udp);
+            let (id, addr) = (self.peer.id(), self.peer.addr);
+            tokio::spawn(async move {
+                let (nodes, err) = udp.findnode(id, addr, id).await;
+                match err {
+                    Some(err) => Err(err),
+                    None => Ok(nodes),
+                }
+            })
+        }
+
+        /// Checks the type and destination of the next datagram and returns its MAC.
+        async fn expect(&self, ptype: u8) -> Vec<u8> {
+            let (to, raw) = self.u.conn.next_sent().await;
+            assert_eq!((to, raw[HEAD_SIZE]), (self.peer.addr, ptype));
+            raw[..MAC_SIZE].to_vec()
+        }
+
+        async fn inject<T: RlpEncode>(&self, from: SocketAddr, ptype: u8, payload: &T) {
+            let raw = encode_packet(&self.peer.priv_key, ptype, payload).unwrap();
+            let _ = self.u.udp.handle_packet(from, &raw).await;
+        }
+
+        async fn inject_neighbors(&self, from: SocketAddr, nodes: &[RpcNode]) {
+            self.inject(from, NEIGHBORS_PACKET, &neighbors(nodes)).await;
+        }
+
+        /// Number of registered NEIGHBORS matchers; 0 once a datagram completed the request.
+        fn pending(&self) -> usize {
+            let set = self.u.udp.pending.lock();
+            set.list
+                .iter()
+                .filter(|p| p.from == self.peer.id() && p.ptype == NEIGHBORS_PACKET)
+                .count()
+        }
+    }
+
+    fn assert_nodes(got: &[Node], want: &[RpcNode], what: &str) {
+        let got_ids: HashSet<NodeId> = got.iter().map(|n| n.id).collect();
+        assert_eq!(got_ids, ids(want), "{what}");
+        assert_eq!(got.len(), want.len(), "{what}: duplicate records");
+    }
+
+    /// Port of Go `TestDiscoveryV4FindNodeFiltersRelayedNeighborsBySender`.
+    #[tokio::test]
+    async fn findnode_filters_relayed_neighbors_by_sender() {
+        // The least trusted sender class that may relay a record.
+        #[derive(Clone, Copy, PartialEq, PartialOrd)]
+        enum Least {
+            Public,
+            Lan,
+            Loopback,
+            Nobody,
+        }
+        use Least::{Lan, Loopback, Nobody, Public};
+        let groups: Vec<Vec<(Least, RpcNode)>> = vec![
+            [
+                (Loopback, "127.0.0.1", 30303),
+                (Loopback, "127.8.9.10", 30303),
+                (Lan, "10.0.0.1", 30303),
+                (Lan, "172.16.5.4", 30303),
+                (Lan, "192.168.1.1", 30303),
+                (Lan, "100.64.1.1", 30303),
+                (Lan, "169.254.169.254", 80),
+                (Lan, "192.0.2.1", 30303),
+                (Lan, "198.18.0.1", 30303),
+                (Public, "8.8.4.4", 30303),
+                (Nobody, "224.0.0.1", 30303),
+                (Nobody, "255.255.255.255", 30303),
+            ]
+            .map(|(from, ip, udp)| (from, record(ip_wire(ip), udp)))
+            .to_vec(),
+            [
+                (Loopback, mapped_wire("127.0.0.1"), 30303),
+                (Lan, mapped_wire("10.0.0.1"), 30303),
+                (Lan, mapped_wire("169.254.169.254"), 30303),
+                (Lan, mapped_wire("203.0.113.5"), 30303),
+                (Public, mapped_wire("8.8.8.8"), 30303),
+                (Nobody, mapped_wire("224.0.0.251"), 30303),
+                (Nobody, mapped_wire("255.255.255.255"), 30303),
+                (Nobody, ip_wire("0.0.0.0"), 30303),
+                (Nobody, ip_wire("0.1.2.3"), 30303),
+                (Nobody, ip_wire("9.9.9.9"), 0),
+            ]
+            .map(|(from, ip, udp)| (from, record(ip, udp)))
+            .to_vec(),
+            [
+                (Loopback, "::1"),
+                (Lan, "fd12:3456::1"),
+                (Lan, "fe80::1"),
+                (Lan, "fec0::1"),
+                (Lan, "64:ff9b:1::a00:1"),
+                (Lan, "64:ff9b::a00:1"),
+                (Lan, "2001:db8::1"),
+                (Lan, "2002:a00:1::1"),
+                (Public, "2606:4700:4700::1111"),
+                (Public, "64:ff9b::808:808"),
+                (Nobody, "ff02::1"),
+                (Nobody, "::"),
+            ]
+            .map(|(from, ip)| (from, record(ip_wire(ip), 30303)))
+            .to_vec(),
+        ];
+        let senders = [
+            (Public, "8.8.8.8"),
+            (Public, "::ffff:8.8.8.8"),
+            (Public, "2606:4700:4700::1111"),
+            (Public, "100.64.0.20"),
+            (Public, "64:ff9b:1::a00:14"),
+            (Public, "64:ff9b::a00:14"),
+            (Lan, "192.168.1.20"),
+            (Lan, "::ffff:10.0.0.20"),
+            (Lan, "fd00::20"),
+            (Lan, "169.254.10.1"),
+            (Loopback, "127.0.0.1"),
+            (Loopback, "::ffff:127.0.0.1"),
+            (Loopback, "::1"),
+        ];
+        let mut runs = tokio::task::JoinSet::new();
+        for (class, sender) in senders {
+            for group in groups.clone() {
+                runs.spawn(async move {
+                    let h = FindNodeHarness::new(ip(sender)).await;
+                    let result = h.start();
+                    h.expect(FINDNODE_PACKET).await;
+                    let all: Vec<RpcNode> = group.iter().map(|(_, n)| n.clone()).collect();
+                    h.inject_neighbors(h.peer.addr, &all).await;
+                    assert_eq!(h.pending(), 1, "{sender}: a short reply is not the end");
+                    let want: Vec<RpcNode> = group
+                        .iter()
+                        .filter(|(from, _)| *from <= class)
+                        .map(|(_, n)| n.clone())
+                        .collect();
+                    let got = result.await.unwrap().expect("a reply is a success");
+                    assert_nodes(&got, &want, sender);
+                    h.u.close_and_join().await;
+                });
+            }
+        }
+        while let Some(run) = runs.join_next().await {
+            run.unwrap();
+        }
+    }
+
+    /// Port of Go `TestDiscoveryV4FindNodeRelayIgnoresRepliesFromUnqueriedIP`, with the
+    /// other-port case that v1 rejects too (go-zenon-v1 #111).
+    #[tokio::test]
+    async fn findnode_ignores_replies_from_unqueried_endpoints() {
+        let addr = |s: &str, port| SocketAddr::new(normalize_ip(ip(s)), port);
+        let cases = [
+            ("8.8.8.8", addr("9.9.9.9", 30303)),
+            ("::ffff:8.8.8.8", addr("8.8.4.4", 30303)),
+            ("192.168.1.20", addr("192.168.1.21", 30303)),
+            ("127.0.0.1", addr("10.0.0.1", 30303)),
+            ("8.8.8.8", addr("127.0.0.1", 30303)),
+            ("2606:4700:4700::1111", addr("2606:4700:4700::1001", 30303)),
+            ("8.8.8.8", addr("8.8.8.8", 30304)),
+        ];
+        for (queried, spoofed_from) in cases {
+            let h = FindNodeHarness::new(ip(queried)).await;
+            let result = h.start();
+            h.expect(FINDNODE_PACKET).await;
+
+            // A full bucket plus an empty terminator: any of them would complete the request.
+            let spoofed = public_records(BUCKET_SIZE);
+            h.inject_neighbors(spoofed_from, &spoofed[..MAX_NEIGHBORS])
+                .await;
+            h.inject_neighbors(spoofed_from, &spoofed[MAX_NEIGHBORS..])
+                .await;
+            h.inject_neighbors(spoofed_from, &[]).await;
+            assert_eq!(h.pending(), 1, "{queried}: completed by {spoofed_from}");
+
+            let genuine = public_records(BUCKET_SIZE);
+            h.inject_neighbors(h.peer.addr, &genuine[..MAX_NEIGHBORS])
+                .await;
+            assert_eq!(h.pending(), 1);
+            h.inject_neighbors(h.peer.addr, &genuine[MAX_NEIGHBORS..])
+                .await;
+            assert_eq!(h.pending(), 0);
+            assert_nodes(&result.await.unwrap().unwrap(), &genuine, queried);
+            h.u.close_and_join().await;
+        }
+
+        // Spoofed replies alone leave the request unanswered.
+        let h = FindNodeHarness::new(ip("8.8.8.8")).await;
+        let result = h.start();
+        h.expect(FINDNODE_PACKET).await;
+        h.inject_neighbors(addr("9.9.9.9", 30303), &[]).await;
+        let err = result.await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), DiscoverError::Timeout.to_string());
+        h.u.close_and_join().await;
+    }
+
+    /// Port of Go `TestDiscoveryV4FindNodeRelayMultiPacketCompletion`: received records count
+    /// towards a full bucket whether or not they are accepted, an empty datagram ends the
+    /// reply, and a short reply is returned at the timeout without an error.
+    #[tokio::test]
+    async fn findnode_multi_packet_completion() {
+        // (valid, filtered) records per datagram, and the matchers pending after each.
+        type Case = (&'static [(usize, usize)], &'static [usize]);
+        let cases: [Case; 10] = [
+            (&[(12, 0), (0, 4)], &[1, 0]),
+            (&[(0, 4), (12, 0)], &[1, 0]),
+            (&[(12, 0), (3, 1)], &[1, 0]),
+            (&[(3, 1), (12, 0)], &[1, 0]),
+            (&[(0, 12), (0, 4)], &[1, 0]),
+            (&[(0, 4)], &[1]),
+            (&[(5, 0)], &[1]),
+            (&[(12, 0)], &[1]),
+            (&[(0, 0)], &[0]),
+            (&[(5, 0), (0, 0)], &[1, 0]),
+        ];
+        let mut runs = tokio::task::JoinSet::new();
+        for (datagrams, pending) in cases {
+            runs.spawn(async move {
+                let h = FindNodeHarness::new(ip("8.8.8.8")).await;
+                let result = h.start();
+                h.expect(FINDNODE_PACKET).await;
+                let mut want = Vec::new();
+                for (&(valid, filtered), &left) in datagrams.iter().zip(pending) {
+                    let mut nodes = public_records(valid);
+                    want.extend(nodes.clone());
+                    nodes.extend(filtered_records(filtered));
+                    h.inject_neighbors(h.peer.addr, &nodes).await;
+                    assert_eq!(h.pending(), left, "{datagrams:?}");
+                }
+                let got = result.await.unwrap().expect("a reply is a success");
+                assert_nodes(&got, &want, &format!("{datagrams:?}"));
+                h.u.close_and_join().await;
+            });
+        }
+        while let Some(run) = runs.join_next().await {
+            run.unwrap();
+        }
+    }
+
+    /// Port of Go `TestDiscV4FindNodeEmptyAndSelfOnlyNeighborsReply`: on a small network a
+    /// peer that knows only us, or nobody, has still answered.
+    #[tokio::test]
+    async fn findnode_empty_and_self_only_replies_succeed() {
+        let h = FindNodeHarness::new(ip("127.0.0.1")).await;
+        let ourselves = node_to_rpc(h.u.tab.self_node());
+        let result = h.start();
+        h.expect(FINDNODE_PACKET).await;
+        h.inject_neighbors(h.peer.addr, &[ourselves]).await;
+        assert_eq!(result.await.unwrap().unwrap(), vec![]);
+
+        let result = h.start();
+        h.expect(FINDNODE_PACKET).await;
+        h.inject_neighbors(h.peer.addr, &[]).await;
+        assert_eq!(h.pending(), 0);
+        assert_eq!(result.await.unwrap().unwrap(), vec![]);
+
+        // Our own empty table is answered with one empty NEIGHBORS, not with silence.
+        h.u.tab
+            .db
+            .update_node(&Node::new(h.peer.id(), h.peer.addr.ip(), 30303, 30303))
+            .unwrap();
+        h.inject(
+            h.peer.addr,
+            FINDNODE_PACKET,
+            &Findnode {
+                target: random_id(),
+                expiration: future_expiration(),
+            },
+        )
+        .await;
+        let (to, raw) = h.u.conn.next_sent().await;
+        assert_eq!(to, h.peer.addr);
+        let (pkt, _, _) = decode_packet(&raw).unwrap();
+        assert!(matches!(pkt, Packet::Neighbors(n) if n.nodes.is_empty()));
+        h.u.close_and_join().await;
     }
 
     /// A receive error (an ICMP port-unreachable surfacing on the socket, for example) must
@@ -1796,7 +2021,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(err.is_some(), "one usable record does not fill a bucket");
+        assert!(err.is_none());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, valid_id);
 
