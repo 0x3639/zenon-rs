@@ -215,6 +215,7 @@ impl ProtocolError {
             Self::AlreadyRegistered => DiscReason::ALREADY_CONNECTED,
             Self::ShuttingDown => DiscReason::QUITTING,
             Self::P2p(err) => disc_reason_for_error(err),
+            Self::Wrap { cause, .. } => cause.disc_reason(),
             _ => DiscReason::SUBPROTOCOL_ERROR,
         }
     }

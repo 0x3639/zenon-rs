@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use tokio::time::{timeout, Duration};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
@@ -17,7 +18,7 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::types::Hash;
 use zenon_common::zinfo;
 use zenon_nom::{encode_account_blocks, AccountBlock, Momentum};
-use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, Peer as P2pPeer};
+use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer};
 
 use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
 use crate::error::ProtocolError;
@@ -35,6 +36,8 @@ use crate::request_budget::{err_resp, RequestBudget};
 pub const MAX_KNOWN_TXS: usize = 32768;
 /// Maximum block hashes kept in a peer's known list (`maxKnownBlocks`).
 pub const MAX_KNOWN_BLOCKS: usize = 1024;
+/// How long the status exchange may take, sending and receiving together (`StatusTimeout`).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn ensure_momentum_wire_cache(m: &mut Momentum) {
     m.ensure_cache();
@@ -264,8 +267,12 @@ impl Peer {
             .map_err(ProtocolError::from)
     }
 
+    /// Sends our status and takes the peer's, both within [`STATUS_TIMEOUT`] (`exchangeStatus`).
+    /// The peer's is judged once ours is out, so a peer that is refused has our status too.
     pub async fn handshake(&self, td: u64, head: Hash, genesis: Hash) -> Result<(), ProtocolError> {
-        let rw = Arc::clone(&self.rw);
+        let ended = |reason, what: String| {
+            ProtocolError::wrap(P2pError::Disc(reason).into(), format!("handshake: {what}"))
+        };
         let own = StatusData {
             protocol_version: self.version as u32,
             network_id: self.network as u32,
@@ -273,75 +280,60 @@ impl Peer {
             current_block: head,
             genesis_block: genesis,
         };
-        let send_task = tokio::spawn(async move {
-            rw.write_msg(Msg::from_bytes(STATUS_MSG, own.rlp_encode()))
+        let send = async {
+            self.rw
+                .write_msg(Msg::from_bytes(STATUS_MSG, own.rlp_encode()))
                 .await
-                .map_err(ProtocolError::from)
-        });
+                .map_err(|err| ended(DiscReason::NETWORK_ERROR, format!("send status: {err}")))
+        };
+        let receive = async {
+            let mut msg = self.rw.read_msg().await.map_err(|err| {
+                let reason = match err {
+                    P2pError::Disc(reason) => reason,
+                    _ => DiscReason::PROTOCOL_ERROR,
+                };
+                ended(reason, format!("receive status: {err}"))
+            })?;
+            if msg.code != STATUS_MSG {
+                return Err(err_resp(
+                    ErrCode::NoStatusMsg,
+                    format!("first msg has code {:x} (!= {:x})", msg.code, STATUS_MSG),
+                ));
+            }
+            if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
+                return Err(err_resp(
+                    ErrCode::MsgTooLarge,
+                    format!("{} > {}", msg.size, PROTOCOL_MAX_MSG_SIZE),
+                ));
+            }
+            let raw = msg.read_all();
+            StatusData::rlp_decode(&raw)
+                .map_err(|err| err_resp(ErrCode::Decode, format!("msg {msg}: {err}")))
+        };
+        let ((), status) = timeout(STATUS_TIMEOUT, async { tokio::try_join!(send, receive) })
+            .await
+            .map_err(|_| ended(DiscReason::READ_TIMEOUT, "timed out".into()))??;
 
-        let mut msg = match self.rw.read_msg().await {
-            Ok(m) => m,
-            Err(err) => {
-                send_task.abort();
-                return Err(ProtocolError::from(err));
-            }
-        };
-        if msg.code != STATUS_MSG {
-            send_task.abort();
+        if status.protocol_version != own.protocol_version {
             return Err(err_resp(
-                ErrCode::NoStatusMsg,
-                format!("first msg has code {:x} (!= {:x})", msg.code, STATUS_MSG),
-            ));
-        }
-        if (msg.size as usize) > PROTOCOL_MAX_MSG_SIZE {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::MsgTooLarge,
-                format!("{} > {}", msg.size, PROTOCOL_MAX_MSG_SIZE),
-            ));
-        }
-        let raw = msg.read_all();
-        let status = match StatusData::rlp_decode(&raw) {
-            Ok(s) => s,
-            Err(err) => {
-                send_task.abort();
-                return Err(err_resp(ErrCode::Decode, format!("msg {msg}: {err}")));
-            }
-        };
-        let mismatch = if status.protocol_version != own.protocol_version {
-            Some((
                 ErrCode::ProtocolVersionMismatch,
                 format!("{} (!= {})", status.protocol_version, own.protocol_version),
-            ))
-        } else if status.network_id != own.network_id {
-            Some((
+            ));
+        }
+        if status.network_id != own.network_id {
+            return Err(err_resp(
                 ErrCode::NetworkIdMismatch,
                 format!("{} (!= {})", status.network_id, own.network_id),
-            ))
-        } else if own.genesis_block != Hash::ZERO && status.genesis_block != own.genesis_block {
-            Some((
+            ));
+        }
+        if own.genesis_block != Hash::ZERO && status.genesis_block != own.genesis_block {
+            return Err(err_resp(
                 ErrCode::GenesisBlockMismatch,
                 format!("{} (!= {})", status.genesis_block, own.genesis_block),
-            ))
-        } else {
-            None
-        };
-        if let Some((code, detail)) = mismatch {
-            send_task.abort();
-            return Err(err_resp(code, detail));
+            ));
         }
-
-        {
-            let mut ht = self.head_td.write();
-            ht.0 = status.current_block;
-            ht.1 = status.td;
-        }
-        match send_task.await {
-            Ok(res) => res,
-            Err(join_err) => Err(ProtocolError::msg(format!(
-                "handshake send panicked: {join_err}"
-            ))),
-        }
+        *self.head_td.write() = (status.current_block, status.td);
+        Ok(())
     }
 
     pub fn request_budget(&self) -> Arc<RequestBudget> {

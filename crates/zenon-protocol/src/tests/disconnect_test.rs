@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration, Instant};
 use zenon_common::types::{Hash, ZERO_HASH};
 use zenon_nom::{
     encode_account_blocks, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
     DetailedMomentum, Momentum,
 };
 use zenon_p2p::{
-    disc_reason_for_error, msg_pipe, DiscReason, Msg, MsgPipeRw, MsgReader, MsgWriter,
+    disc_reason_for_error, msg_pipe, BoxFuture, DiscReason, Msg, MsgPipeRw, MsgReadWriter,
+    MsgReader, MsgWriter, P2pError,
 };
 
 use crate::downloader::MAX_HASH_FETCH;
@@ -287,6 +288,119 @@ async fn handshake_mismatches_have_their_reason() {
         let (pm, app, session) = start_on(chain.clone(), first).await;
         assert_eq!(reason_of(session).await, want, "{what}");
         app.close();
+        pm.stop().await;
+    }
+}
+
+/// Sending our status and receiving the peer's share one deadline (go-zenon-v1 `exchangeStatus`).
+#[tokio::test(start_paused = true)]
+async fn handshake_ends_after_five_seconds() {
+    let theirs = || Msg::from_bytes(STATUS_MSG, status().rlp_encode());
+    for what in ["reads", "writes", "is slow", "is in time"] {
+        let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+        let start = Instant::now();
+        let (app, session) = run(&pm);
+        let remote = tokio::spawn({
+            let app = Arc::clone(&app);
+            async move {
+                match what {
+                    "reads" => {
+                        app.read_msg().await.unwrap().read_all();
+                    }
+                    "writes" => app.write_msg(theirs()).await.unwrap(),
+                    _ => {
+                        sleep(Duration::from_secs(3)).await;
+                        app.read_msg().await.unwrap().read_all();
+                        let rest = if what == "is slow" { 2500 } else { 1500 };
+                        sleep(Duration::from_millis(rest)).await;
+                        let _ = app.write_msg(theirs()).await;
+                    }
+                }
+            }
+        });
+        if what == "is in time" {
+            sleep(Duration::from_secs(60)).await;
+            assert!(!session.is_finished(), "a peer that {what} was dropped");
+        } else {
+            let reason = timeout(Duration::from_secs(60), session).await;
+            let reason = reason.unwrap_or_else(|_| panic!("a peer that only {what} was kept"));
+            assert_eq!(reason.unwrap(), DiscReason::READ_TIMEOUT, "{what}");
+            assert_eq!(start.elapsed(), Duration::from_secs(5), "{what}");
+        }
+        app.close();
+        remote.await.unwrap();
+        pm.stop().await;
+    }
+}
+
+/// The peer gets our status before it is refused for its own.
+#[tokio::test]
+async fn refused_status_is_answered_first() {
+    let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+    let (app, session) = run(&pm);
+    let refused = StatusData {
+        network_id: 2,
+        ..status()
+    };
+    let theirs = Msg::from_bytes(STATUS_MSG, refused.rlp_encode());
+    app.write_msg(theirs).await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    let mut ours = app.read_msg().await.expect("our status");
+    assert_eq!(ours.code, STATUS_MSG);
+    ours.read_all();
+    assert_eq!(reason_of(session).await, DiscReason::PROTOCOL_ERROR);
+    pm.stop().await;
+}
+
+/// A connection that fails in the handshake: the write, or the read, with an error of its own.
+struct BrokenRw {
+    write: Option<fn() -> P2pError>,
+    read: Option<fn() -> P2pError>,
+}
+
+impl MsgReader for BrokenRw {
+    fn read_msg(&self) -> BoxFuture<'_, Result<Msg, P2pError>> {
+        Box::pin(async {
+            match &self.read {
+                Some(err) => Err(err()),
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+impl MsgWriter for BrokenRw {
+    fn write_msg(&self, _msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async {
+            match &self.write {
+                Some(err) => Err(err()),
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+impl MsgReadWriter for BrokenRw {}
+
+#[tokio::test]
+async fn broken_handshakes_have_their_reason() {
+    let broken: fn() -> P2pError = || P2pError::other("broken");
+    let left: fn() -> P2pError = || P2pError::Disc(DiscReason::TOO_MANY_PEERS);
+    let cases = [
+        ("write", Some(broken), None, DiscReason::NETWORK_ERROR),
+        ("write, gone", Some(left), None, DiscReason::NETWORK_ERROR),
+        ("read", None, Some(broken), DiscReason::PROTOCOL_ERROR),
+        ("read, gone", None, Some(left), DiscReason::TOO_MANY_PEERS),
+    ];
+    for (what, write, read, want) in cases {
+        let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+        let run = &pm.sub_protocols[0].run;
+        let session = run(StubP2pPeer::new(1), Arc::new(BrokenRw { write, read }));
+        let err = timeout(Duration::from_secs(2), session)
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the handshake went on"))
+            .expect_err("handshake");
+        assert_eq!(disc_reason_for_error(&err), want, "{what}");
         pm.stop().await;
     }
 }
