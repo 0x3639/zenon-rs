@@ -20,7 +20,7 @@ use zenon_consensus::{
     Consensus, ConsensusError, ConsensusVerifier, EpochStats, EventListener, EventManager,
     PillarReader,
 };
-use zenon_genesis::mock::{embedded_genesis, USER1, USER2};
+use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
@@ -389,6 +389,31 @@ impl BridgeFixture {
                 .expect("update_cache");
             drop(insert);
         }
+    }
+
+    /// A signed, plasma-paid ZNN send of `amount` from `from`, generated on the
+    /// frontier and not inserted anywhere.
+    fn user_send(&self, from: &'static MockKeyPair, amount: u64) -> AccountBlock {
+        let sign = |msg: &[u8]| Ok((from.sign(msg).to_vec(), from.address, from.public.to_vec()));
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: from.address,
+            to_address: USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from_u64(amount),
+            ..AccountBlock::default()
+        };
+        self.supervisor
+            .generate_from_template(&mut template, Some(&sign))
+            .expect("generate user send")
+            .block
+            .clone()
+    }
+
+    fn in_pool(&self, block: &AccountBlock) -> bool {
+        self.chain
+            .get_patch(block.address, block.identifier())
+            .is_some()
     }
 
     fn momentum_at(&self, height: u64) -> Momentum {
@@ -856,6 +881,71 @@ fn add_account_blocks_refuses_stale_embedded_ack_gap() {
         err.to_string()
             .contains("refusing peer embedded account-block with stale momentum-acknowledged"),
         "unexpected error: {err}"
+    );
+}
+
+/// Port of Go `handleTxMsg` (go-zenon-v1 #147): a block that fails verification
+/// says nothing about the other accounts in the same gossip message.
+#[test]
+fn add_account_blocks_continues_past_a_block_that_fails_verification() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let before = f.user_send(&USER1, 1);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let after = f.user_send(&USER3, 1);
+
+    let err = f
+        .bridge
+        .add_account_blocks(&[before.clone(), forged.clone(), after.clone()])
+        .expect_err("the forged block's error is still reported");
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbSignatureInvalid.to_string()),
+        "unexpected error: {err}"
+    );
+    assert!(f.in_pool(&before));
+    assert!(!f.in_pool(&forged));
+    assert!(
+        f.in_pool(&after),
+        "the block behind the forged one was dropped"
+    );
+}
+
+/// The same when the block verifies but the pool refuses it, and the error
+/// reported is the first one of the message.
+#[test]
+fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(3, 10);
+    let pooled = f.user_send(&USER1, 1);
+    let rival = f.user_send(&USER1, 2);
+    let mut forged = f.user_send(&USER2, 1);
+    forged.signature[0] ^= 1;
+    let after = f.user_send(&USER3, 1);
+    let (pooled, rival) = if pooled.hash < rival.hash {
+        (pooled, rival)
+    } else {
+        (rival, pooled)
+    };
+    f.bridge
+        .add_account_blocks(std::slice::from_ref(&pooled))
+        .expect("first block");
+
+    let err = f
+        .bridge
+        .add_account_blocks(&[rival.clone(), forged, after.clone()])
+        .expect_err("the refusal is still reported");
+    assert!(
+        !err.to_string()
+            .contains(&VerifierError::AbSignatureInvalid.to_string()),
+        "expected the first error of the message, got: {err}"
+    );
+    assert!(f.in_pool(&pooled));
+    assert!(!f.in_pool(&rival));
+    assert!(
+        f.in_pool(&after),
+        "the block behind the refused one was dropped"
     );
 }
 

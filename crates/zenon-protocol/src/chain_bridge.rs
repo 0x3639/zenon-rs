@@ -1311,7 +1311,9 @@ impl TxPool for ChainBridgeImpl {
             .and_then(|s| s.identifier().ok())
             .map(|id| id.height)
             .unwrap_or(0);
-        let mut policy_err: Option<ProtocolError> = None;
+        // One gossip message carries blocks of unrelated accounts, so a block that
+        // fails says nothing about the ones behind it.
+        let mut first_err: Option<ProtocolError> = None;
         for block in blocks {
             if self
                 .chain
@@ -1338,9 +1340,7 @@ impl TxPool for ChainBridgeImpl {
                     frontier_height = frontier_height,
                     "ignoring peer embedded account-block with stale momentum-acknowledged"
                 );
-                if policy_err.is_none() {
-                    policy_err = Some(err);
-                }
+                first_err.get_or_insert(err);
                 continue;
             }
             let mut block_copy = block.clone();
@@ -1353,7 +1353,8 @@ impl TxPool for ChainBridgeImpl {
                         account_block_header = ?block.header(),
                         "error while applying account-block"
                     );
-                    return Err(ProtocolError::from(err));
+                    first_err.get_or_insert(ProtocolError::from(err));
+                    continue;
                 }
             };
             if let Err(err) = self
@@ -1366,14 +1367,11 @@ impl TxPool for ChainBridgeImpl {
                     account_block_header = ?block.header(),
                     "error while inserting account-block in pool"
                 );
-                return Err(ProtocolError::from(err));
+                first_err.get_or_insert(ProtocolError::from(err));
             }
         }
         drop(insert);
-        match policy_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        first_err.map_or(Ok(()), Err)
     }
 
     fn get_transactions(&self) -> Vec<AccountBlock> {

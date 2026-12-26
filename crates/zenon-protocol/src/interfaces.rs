@@ -63,10 +63,10 @@ pub type InsertChainResult = (usize, Option<Error>);
 /// Peer-gossiped account block exchange (`protocol.txPool`).
 pub trait TxPool: Send + Sync {
     /// Validates and inserts peer-gossiped account blocks into the uncommitted
-    /// pool. Stale embedded-address blocks beyond the peer acknowledgement window
-    /// are skipped without aborting subsequent blocks in the batch; when that
-    /// happens, the returned policy error is informational even though later
-    /// blocks in the batch may have been applied.
+    /// pool. Every block is judged on its own: one that is stale, invalid or
+    /// refused by the pool is skipped and the blocks behind it are still tried.
+    /// The error returned is the first one met and is informational, since other
+    /// blocks of the batch may have been admitted.
     fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error>;
 
     /// Returns pending transactions. The vector is owned by the caller.
