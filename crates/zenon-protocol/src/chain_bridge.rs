@@ -1454,12 +1454,14 @@ fn verify_momentum(
     let Err(body) = validate_prefetched_blocks(supplied) else {
         return verify(supplied).map_err(failure);
     };
+    // Blocks that can't be the listed ones, so the check ends where it would look at them.
+    let mismatched = usize::from(supplied.momentum.content.is_empty());
     let header = DetailedMomentum {
         momentum: supplied.momentum.clone(),
-        account_blocks: Vec::new(),
+        account_blocks: supplied.account_blocks[..mismatched].to_vec(),
     };
     match verify(&header) {
-        // Only says that the blocks are missing.
+        // Only says that the blocks are not the listed ones.
         Err(VmExecError::Verifier(err)) if !err.is_validation_error() && !err.is_internal() => {
             Err(body)
         }

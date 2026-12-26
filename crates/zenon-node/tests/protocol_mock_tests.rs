@@ -1518,6 +1518,38 @@ fn test_insert_chain_invalid_header_is_the_verdict_whatever_else_is_wrong() {
     z.stop_panic();
 }
 
+/// The prices of a momentum follow from its account-blocks, so go-zenon-v1 looks at them only once
+/// these are the ones it lists (`verifyMomentumContent`). None listed is no exception.
+#[test]
+fn test_insert_chain_unlisted_block_is_the_verdict_before_the_prices() {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let mut momentum = build_signed_extension_momentum(&z, Vec::new())
+        .momentum
+        .clone();
+    assert!(momentum.content.is_empty());
+    momentum.next_fusion_price += 1;
+    let key = elected_key(&z, momentum.timestamp_time());
+    let alone = detailed_of(&[signed_by(momentum, &key)]);
+
+    // Nothing but its presence is wrong with the block.
+    let unlisted = [clone_detailed_with(&alone[0], |d| {
+        let mut block = AccountBlock::default();
+        block.hash = block.compute_hash();
+        d.account_blocks.push(block);
+    })];
+    let (idx, err) = bridge.insert_chain(&unlisted);
+    let err = err.expect("one block too many");
+    assert!(uncommitted_body(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&unlisted, idx, &err), "0", "{err:?}");
+
+    let (idx, err) = bridge.insert_chain(&alone);
+    let err = err.expect("a price that does not follow");
+    assert!(side_chain_rejected(&err).is_some(), "{err:?}");
+    assert_eq!(blamed_for(&alone, idx, &err), "session", "{err:?}");
+    z.stop_panic();
+}
+
 /// The hash of a version 1 momentum leaves its prices out, so the peer that served them answers
 /// for them and the hash stays usable (go-zenon-v1 `VerifyMomentum`, step 8).
 #[test]

@@ -894,3 +894,4 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | A session whose future was dropped stayed set, so every later one got `Busy`, and its importer went on | `downloader::tests::session_test::dropped_session_is_over` |
 | The head of a closed chain was a panic | `chain_bridge::tests::closed_chain_is_shutting_down` |
 | A peer quarantined again without an address was counted for the subnet of its expired entry | `quarantine::tests::peer_quarantine_expired_entry_lends_no_subnet` |
+| The peer that listed an empty momentum was blamed when another one served a block with it | `protocol_mock_tests::test_insert_chain_unlisted_block_is_the_verdict_before_the_prices` |
