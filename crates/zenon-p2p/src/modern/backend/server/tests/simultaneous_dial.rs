@@ -809,3 +809,54 @@ async fn simultaneous_dials_with_a_first_wins_peer_converge() {
         }
     }
 }
+
+/// `TestJitteredDialIntervalBoundsAndDistribution`.
+#[test]
+fn dial_loop_intervals_are_spread_by_a_fifth() {
+    let base = Duration::from_secs(5);
+    let secs = Duration::from_secs;
+    assert_eq!(jittered_dial_interval(Duration::ZERO, 0.0), Duration::ZERO);
+    assert_eq!(jittered_dial_interval(base, -1.0), secs(4));
+    assert_eq!(jittered_dial_interval(base, 0.0), secs(5));
+    assert_eq!(jittered_dial_interval(base, 1.0), secs(6));
+    assert_eq!(jittered_dial_interval(base, -99.0), secs(4));
+    assert_eq!(jittered_dial_interval(base, 99.0), secs(6));
+    let tiny = Duration::from_micros(1);
+    assert_eq!(jittered_dial_interval(tiny, -1.0), Duration::from_millis(1));
+
+    let mut distinct = HashSet::new();
+    for _ in 0..200 {
+        let interval = random_dial_loop_interval(base);
+        assert!((secs(4)..=secs(6)).contains(&interval), "{interval:?}");
+        distinct.insert(interval);
+    }
+    assert!(distinct.len() >= 50, "only {} values", distinct.len());
+}
+
+/// Two nodes started together must not redial each other in step for ever. The dial loop draws a
+/// new interval for every tick.
+#[tokio::test]
+async fn the_dial_loop_does_not_keep_a_fixed_beat() {
+    let period = Duration::from_millis(20);
+    let srv = ModernBackend::new(ModernBackendConfig {
+        private_key: Some(generate_key()),
+        listen_addr: "127.0.0.1:0".into(),
+        discovery: true,
+        dht_discovery_interval: period,
+        ..Default::default()
+    });
+    let ticks = Arc::new(SyncMutex::new(Vec::new()));
+    let seen = Arc::clone(&ticks);
+    *srv.test_refresh_hook.write() = Some(Arc::new(move || {
+        seen.lock().push(Instant::now());
+        Box::pin(async {})
+    }));
+    srv.start_server().await.unwrap();
+    eventually("60 ticks", || ticks.lock().len() >= 60).await;
+    srv.stop_server().await;
+
+    let ticks = ticks.lock();
+    let gaps: Vec<Duration> = ticks.windows(2).map(|w| w[1] - w[0]).collect();
+    let early = gaps.iter().filter(|gap| **gap < period * 19 / 20).count();
+    assert!(early >= 3, "every tick came a full period apart: {gaps:?}");
+}

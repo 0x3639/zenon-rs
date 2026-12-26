@@ -92,6 +92,8 @@ pub const DIAL_BACKOFF_BASE: Duration = Duration::from_secs(5);
 pub const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
 pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
+/// How far each tick of a dial loop may move, as a fraction of its period (`DialLoopJitter`).
+pub const DIAL_LOOP_JITTER: f64 = 0.20;
 pub const INBOUND_ORIGIN_DIVISOR: usize = 4;
 pub const MIN_INBOUND_PER_ORIGIN: usize = 2;
 
@@ -344,6 +346,23 @@ async fn resolve_tcp_multiaddr(addr: &Multiaddr) -> Vec<SocketAddr> {
         }
         _ => Vec::new(),
     }
+}
+
+/// `base` moved by up to [`DIAL_LOOP_JITTER`] either way; `unit`, from -1 to 1, says how far
+/// (`JitteredDialInterval`).
+fn jittered_dial_interval(base: Duration, unit: f64) -> Duration {
+    if base.is_zero() {
+        return base;
+    }
+    let nanos = base.as_nanos() as f64 * (1.0 + DIAL_LOOP_JITTER * unit.clamp(-1.0, 1.0));
+    Duration::from_nanos(nanos.round() as u64).max(Duration::from_millis(1))
+}
+
+/// The wait before the next tick of a dial loop, drawn anew each time so that nodes started
+/// together do not keep dialling each other at the same moment (`RandomDialLoopInterval`).
+fn random_dial_loop_interval(base: Duration) -> Duration {
+    let sample = WyRand::from_entropy().next_u64() as f64 / u64::MAX as f64;
+    jittered_dial_interval(base, sample * 2.0 - 1.0)
 }
 
 /// Peers and streams by remote peer id.
@@ -1608,14 +1627,11 @@ impl ModernBackend {
     }
 
     async fn peer_maintenance_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut ticker = tokio::time::interval(REFRESH_PEERS_INTERVAL);
-        ticker.tick().await;
         loop {
+            let interval = random_dial_loop_interval(REFRESH_PEERS_INTERVAL);
             tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    self.redial_bootstrap_peers();
-                }
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(interval) => self.redial_bootstrap_peers(),
             }
         }
     }
@@ -1634,17 +1650,15 @@ impl ModernBackend {
     }
 
     async fn dht_discovery_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let interval = if self.cfg.dht_discovery_interval.is_zero() {
+        let period = if self.cfg.dht_discovery_interval.is_zero() {
             DHT_DISCOVERY_INTERVAL
         } else {
             self.cfg.dht_discovery_interval
         };
-        let mut ticker = tokio::time::interval(interval);
-        ticker.tick().await;
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(random_dial_loop_interval(period)) => {
                     self.dial_dht_candidates().await;
                 }
             }
