@@ -211,7 +211,8 @@ async fn an_added_node_is_dialed_once() {
         srv.add_peer(Node::new(node_id, addr.ip(), 0, addr.port()));
         drop(timeout(TEST_TIMEOUT, node.accept()).await.unwrap());
         assert!(timeout(QUIET, node.accept()).await.is_err());
-        assert_eq!(running.state.lock().dials.running(), 0);
+        let over = || running.state.lock().dials.running() == 0;
+        wait_until("dial over", over).await;
     }
     srv.add_peer(Node::new(srv.self_node().id, addr.ip(), 0, addr.port()));
     srv.add_peer(Node::new(NodeId::ZERO, addr.ip(), 0, addr.port()));
