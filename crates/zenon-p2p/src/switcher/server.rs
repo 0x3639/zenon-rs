@@ -509,6 +509,9 @@ impl SwitcherServer {
         let mut delay = base;
         let mut attempt = 0u64;
         let new_backend: Arc<dyn Server> = loop {
+            if stop_token.is_cancelled() {
+                return;
+            }
             attempt += 1;
             let candidate = self.build_libp2p(&config);
             match candidate.start().await {
@@ -530,11 +533,9 @@ impl SwitcherServer {
                         next_retry = ?delay,
                         "failed to start libp2p backend during swap; node has no active network listener; will retry"
                     );
+                    candidate.stop().await;
                     tokio::select! {
-                        _ = stop_token.cancelled() => {
-                            candidate.stop().await;
-                            return;
-                        }
+                        _ = stop_token.cancelled() => return,
                         _ = tokio::time::sleep(delay) => {}
                     }
                     delay = delay.saturating_mul(2).min(cap);
@@ -703,6 +704,8 @@ mod tests {
         stopped: bool,
         start_err: Option<String>,
         start_fn: Option<AsyncStartFn>,
+        /// Lets `stop` go on.
+        stop_gate: Option<Arc<Notify>>,
         peer_cnt: usize,
         peers: Vec<Arc<dyn Peer>>,
         self_node: Option<Node>,
@@ -722,6 +725,7 @@ mod tests {
                     stopped: false,
                     start_err: None,
                     start_fn: None,
+                    stop_gate: None,
                     peer_cnt,
                     peers: Vec::new(),
                     self_node: None,
@@ -767,6 +771,10 @@ mod tests {
         fn stop(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
                 self.mu.lock().stopped = true;
+                let gate = self.mu.lock().stop_gate.clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
             })
         }
 
@@ -1002,6 +1010,52 @@ mod tests {
         let final_attempts = attempts.load(Ordering::Acquire);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(attempts.load(Ordering::Acquire), final_attempts);
+    }
+
+    /// go-zenon-v1 `swap` looks before every attempt whether it is still wanted.
+    #[tokio::test]
+    async fn a_stop_while_the_legacy_backend_stops_ends_the_swap() {
+        let oracle = FakeOracle::new(false);
+        let (srv, legacy, libp2p) = new_mock_server_with(Some(Arc::clone(&oracle)), |_| {});
+        let gate = Arc::new(Notify::new());
+        legacy.mu.lock().stop_gate = Some(Arc::clone(&gate));
+        srv.start_server().await.unwrap();
+        oracle.set_active(true);
+        wait_for_condition(Duration::from_secs(5), "the swap", || legacy.is_stopped()).await;
+
+        let stop = srv.stop_server();
+        tokio::pin!(stop);
+        let waits = tokio::time::timeout(Duration::from_millis(20), &mut stop).await;
+        assert!(waits.is_err(), "the swap is not over");
+        gate.notify_one();
+        stop.await;
+        assert!(!libp2p.is_started());
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_did_not_start_is_stopped_before_the_next_attempt() {
+        let oracle = FakeOracle::new(false);
+        let tried = Arc::new(SyncMutex::new(Vec::<Arc<MockBackend>>::new()));
+        let tried_by_swap = Arc::clone(&tried);
+        let (srv, ..) = new_mock_server_with(Some(Arc::clone(&oracle)), move |cfg| {
+            let tried = Arc::clone(&tried_by_swap);
+            cfg.new_libp2p = Some(Arc::new(move || {
+                let next = MockBackend::new(10);
+                let mut tried = tried.lock();
+                let clean = tried.iter().all(|b| b.is_stopped());
+                assert!(clean, "one is still there at attempt {}", tried.len() + 1);
+                next.set_start_err((tried.len() < 2).then_some("injected"));
+                tried.push(Arc::clone(&next));
+                next
+            }));
+        });
+        srv.start_server().await.unwrap();
+        oracle.set_active(true);
+        let in_time = Duration::from_secs(5);
+        wait_for_condition(in_time, "the swap", || srv.peer_count() == 10).await;
+        let stopped: Vec<_> = tried.lock().iter().map(|b| b.is_stopped()).collect();
+        assert_eq!(stopped, [true, true, false]);
+        srv.stop_server().await;
     }
 
     #[tokio::test]
