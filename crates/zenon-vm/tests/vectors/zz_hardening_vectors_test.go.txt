@@ -215,6 +215,17 @@ func vecCheck(t *testing.T, err error) {
 	}
 }
 
+// vecVmCtx maps SubBalance errors the way AccountVmContext does.
+type vecVmCtx struct{ *parityVmCtx }
+
+func (c vecVmCtx) SubBalance(zts types.ZenonTokenStandard, delta common.Uint256) error {
+	err := c.parityVmCtx.SubBalance(zts, delta)
+	if errors.Is(err, chain.ErrInsufficientBalance) {
+		return vmerr.ErrInsufficientBalance
+	}
+	return err
+}
+
 // vecSeed runs seed over an empty account and returns the committed KV pairs.
 func vecSeed(t *testing.T, addr types.Address, params *common.ProtocolParams, seed func(*parityVmCtx)) (*storage.MemEngine, []vecKV) {
 	t.Helper()
@@ -308,7 +319,7 @@ func vecRun(t *testing.T, params *common.ProtocolParams, in vecInput) vecCase {
 		}}
 		blk := in.send
 		blk.Data = append([]byte(nil), in.send.Data...)
-		out, err := in.method.ReceiveBlock(ctx, &blk)
+		out, err := in.method.ReceiveBlock(vecVmCtx{ctx}, &blk)
 		if on {
 			c.SporkOn = vecResult(ov, out, err)
 		} else {
@@ -519,7 +530,7 @@ func vecSupplyCases(t *testing.T, params *common.ProtocolParams) []vecInput {
 	var out []vecInput
 
 	burnM, _ := token.NewContract(params).GetMethod(token.SelectorBurn)
-	burn := func(name string, from types.Address, total, max, amount common.Uint256, mintable, burnable bool) {
+	burnHolding := func(held common.Uint256, name string, from types.Address, total, max, amount common.Uint256, mintable, burnable bool) {
 		out = append(out, vecInput{
 			name: name, contract: types.TokenContract, method: burnM, height: 20, ts: vecT0 + 200,
 			seed: func(ctx *parityVmCtx) {
@@ -528,10 +539,13 @@ func vecSupplyCases(t *testing.T, params *common.ProtocolParams) []vecInput {
 					TotalSupply: total, MaxSupply: max, Decimals: 8,
 					IsMintable: mintable, IsBurnable: burnable, IsUtility: true, TokenStandard: znn,
 				}))
-				vecCheck(t, ctx.AddBalance(znn, amount))
+				vecCheck(t, ctx.AddBalance(znn, held))
 			},
 			send: nom.AccountBlock{Address: from, TokenStandard: znn, Amount: amount, Hash: types.NewHash([]byte(name)), Data: abi_common.PackTokenBurn()},
 		})
+	}
+	burn := func(name string, from types.Address, total, max, amount common.Uint256, mintable, burnable bool) {
+		burnHolding(amount, name, from, total, max, amount, mintable, burnable)
 	}
 	burn("160_burn_exact_supply", owner, u(4), u(4), u(4), false, true)
 	burn("160_burn_max_supply_underflow", owner, u(5), u(3), u(4), false, true)
@@ -540,6 +554,9 @@ func vecSupplyCases(t *testing.T, params *common.ProtocolParams) []vecInput {
 	burn("160_burn_mintable_total_underflow", owner, u(3), u(100), u(4), true, true)
 	burn("160_burn_mintable_max_below_amount", owner, u(5), u(3), u(4), true, true)
 	burn("160_burn_denied_before_underflow", benef, u(3), u(3), u(4), false, false)
+
+	// The VM credits the send before the method runs, so only this harness gets here.
+	burnHolding(u(3), "v1_burn_more_than_balance", owner, u(9), u(9), u(4), false, true)
 
 	// A credit past 2^256-1 inside a method is an ordinary method error in v1.
 	mintM, _ := token.NewContract(params).GetMethod(token.SelectorMint)

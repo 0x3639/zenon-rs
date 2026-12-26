@@ -29,6 +29,23 @@ use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
 use crate::vm_context::EmbeddedVmCtx;
 
+/// Credits newly created tokens to the token contract.
+///
+/// A balance past 2^256 is an ordinary method error in Go (`chain.ErrBalanceOverflow`), so the call
+/// is reverted, whereas the VM's own credits through [`EmbeddedVmCtx::add_balance`] abort.
+fn credit_created_tokens(
+    ctx: &mut EmbeddedVmCtx<'_>,
+    zts: ZenonTokenStandard,
+    amount: U256,
+) -> ExecResult<()> {
+    if ctx.get_balance(zts)?.checked_add(amount).is_none() {
+        return Err(ExecError::revert_msg(
+            "chain: token balance uint256 overflow",
+        ));
+    }
+    ctx.add_balance(&zts, amount)
+}
+
 #[inline]
 fn i512_to_u256(val: I512, label: &str) -> ExecResult<U256> {
     if val.is_negative() {
@@ -249,7 +266,7 @@ impl EmbeddedMethod for IssueMethod {
             .map_err(ExecError::from_dwe_def)?;
 
         // Add minted token to TokenContract.
-        ctx.add_balance(&token_standard, total_supply_u256)?;
+        credit_created_tokens(ctx, token_standard, total_supply_u256)?;
         zdebug!(target: targets::EMBEDDED, &format!("issued ZTS: contract=token token={:?}", token_info));
 
         Ok(vec![AccountBlock {
@@ -371,7 +388,7 @@ impl EmbeddedMethod for MintMethod {
             .map_err(ExecError::from_dwe_def)?;
 
         // Add minted token to TokenContract.
-        ctx.add_balance(&param.token_standard, mint_u256)?;
+        credit_created_tokens(ctx, param.token_standard, mint_u256)?;
         zdebug!(target: targets::EMBEDDED, &format!("minted ZTS: contract=token token={:?} minted_amount={} to_address={}", token_info, param.amount, param.receive_address));
 
         let data = if is_embedded_address(param.receive_address) {
@@ -463,7 +480,11 @@ impl EmbeddedMethod for BurnMethod {
             .save(&mut ctx.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
 
-        // Remove received token from TokenContract.
+        // Remove received token from TokenContract. A shortfall is a method error in Go, while
+        // `sub_balance` would abort the block.
+        if ctx.get_balance(send_block.token_standard)? < burn_u256 {
+            return Err(VmError::InsufficientBalance.into());
+        }
         ctx.sub_balance(&send_block.token_standard, burn_u256)?;
         zdebug!(target: targets::EMBEDDED, &format!("burned ZTS: contract=token token={:?} burned_amount={}", token_info, send_block.amount));
         Ok(Vec::new())

@@ -440,3 +440,8 @@ fn pillar_settlement_matches_go() {
 fn unhardened_sites_still_wrap() {
     replay_cases(&["wraps_"]);
 }
+
+#[test]
+fn token_balance_errors_match_go() {
+    replay_cases(&["v1_mint_", "v1_issue_", "v1_burn_"]);
+}
