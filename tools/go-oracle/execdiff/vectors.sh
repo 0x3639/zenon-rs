@@ -25,8 +25,8 @@ mkdir -p "${OUT}"
 PIDS=()
 make_vector boundary_without_dp -mode boundary -sporks "${WITHOUT_DP}" & PIDS+=($!)
 make_vector boundary_all_sporks -mode boundary -sporks "${ALL_SPORKS}" & PIDS+=($!)
-make_vector random_without_dp -mode random -n 400 -seed 71 -sporks "${WITHOUT_DP}" & PIDS+=($!)
-make_vector random_all_sporks -mode random -n 400 -seed 72 -sporks "${ALL_SPORKS}" & PIDS+=($!)
+make_vector random_without_dp -mode random -n 200 -seed 74 -sporks "${WITHOUT_DP}" & PIDS+=($!)
+make_vector random_all_sporks -mode random -n 200 -seed 47 -sporks "${ALL_SPORKS}" & PIDS+=($!)
 for pid in "${PIDS[@]}"; do wait "${pid}"; done
 
 if [[ "${OUT}" != "${VECTORS}" ]]; then

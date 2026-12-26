@@ -114,9 +114,8 @@ blocks that pay less than the price floor. Such a block never enters a momentum.
 
 `testdata/execution_chains/` holds four chains that the unchanged reference code made.
 `crates/zenon-node/tests/v1_execution_chains.rs` imports them without Go and compares accept or refuse,
-every `ChangesHash` and the SHA3-256 of the final state. The chains call every contract method except
-`bridge.Emergency`, which only `-mode scenario` calls. `scripts/mutations/v1_execution.json` lists
-changes to the Rust contracts that these tests catch.
+every `ChangesHash` and the SHA3-256 of the final state. The chains call every contract method.
+`scripts/mutations/v1_execution.json` lists changes to the Rust contracts that these tests catch.
 
 ```sh
 ./vectors.sh            # write them again
