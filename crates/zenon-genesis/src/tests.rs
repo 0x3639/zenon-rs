@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenon_abi::abi::GoString;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT, PILLAR_STAKE_AMOUNT};
-use zenon_abi::definition::{LegacyPillarEntry, LEGACY_PILLAR_TYPE};
+use zenon_abi::definition::{LegacyPillarEntry, PlasmaVariables, LEGACY_PILLAR_TYPE};
 use zenon_common::encoding::base64::decode_base64;
 use zenon_common::math::{WireInt, U256, U512};
 use zenon_common::types::{
@@ -327,6 +327,7 @@ fn valid_check_config() -> GenesisConfig {
                 expiration_height: 0,
                 beneficiary: user_a,
             })],
+            variables: None,
         }),
         swap_config: Some(SwapContractConfig {
             entries: vec![Some(GenesisSwapAssets {
@@ -399,6 +400,54 @@ fn test_check_genesis_accepts_valid_config() {
         .unwrap()
         .expect("expected a genesis store");
     assert_eq!(store.chain_identifier(), 100);
+}
+
+/// Port of go-zenon-v1 `TestGenesisPlasmaConfigVariablesRoundTripAndValidation`.
+#[test]
+fn test_genesis_plasma_config_variables_round_trip_and_validation() {
+    let flat = PlasmaVariables {
+        max_base_plasma_in_momentum: 25_200_000,
+        fused_plasma_target: 21_000_000,
+        pow_plasma_target: 1_050_000,
+        max_price_change_percent: 10,
+        price_change_denominator: 20,
+    };
+    let with_variables = |chain_identifier, variables| {
+        let mut g = valid_check_config();
+        g.chain_identifier = chain_identifier;
+        g.plasma_config.as_mut().unwrap().variables = variables;
+        g
+    };
+    let hash = |g: &GenesisConfig| crate::new_genesis_concrete(g).momentum().hash;
+
+    let base = with_variables(73404, None);
+    check_genesis(Some(&base)).unwrap();
+    assert!(!serde_json::to_string(&base)
+        .unwrap()
+        .contains("\"Variables\""));
+
+    let high = with_variables(73404, Some(flat));
+    check_genesis(Some(&high)).unwrap();
+    assert_ne!(hash(&high), hash(&base));
+
+    let parsed = crate::decode_genesis_config_json(&serde_json::to_vec(&high).unwrap()).unwrap();
+    assert_eq!(parsed, high);
+    assert_eq!(hash(&parsed), hash(&high));
+
+    let too_small = PlasmaVariables {
+        max_base_plasma_in_momentum: 100,
+        fused_plasma_target: 50,
+        pow_plasma_target: 50,
+        ..flat
+    };
+    for bad in [
+        with_variables(1, Some(flat)),
+        with_variables(100, Some(too_small)),
+    ] {
+        let err = check_genesis(Some(&bad)).unwrap_err();
+        assert_eq!(err.kind(), GenesisErrorKind::InvalidPlasmaVariables);
+        assert!(std::panic::catch_unwind(|| crate::new_genesis_concrete(&bad)).is_err());
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, FUSE_MIN_AMOUNT, PILLAR_STAKE_AMOUNT};
 use zenon_common::math::{WireInt, I512, U256, U512};
+use zenon_common::params::ALPHANET_CHAIN_IDENTIFIER;
 use zenon_common::types::{
     Address, Hash, ZenonTokenStandard, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     SWAP_CONTRACT, ZNN_TOKEN_STANDARD,
@@ -356,6 +357,26 @@ pub fn check_pillar_stakes(g: &GenesisConfig) -> Result<(), GenesisError> {
     Ok(())
 }
 
+/// Refuses `PlasmaConfig.Variables` on Alphanet, whose genesis predates the field, and any value
+/// outside the `SetVariables` limits on other chains.
+pub(crate) fn check_plasma_variables(g: &GenesisConfig) -> Result<(), GenesisError> {
+    let Some(variables) = g.plasma_config.as_ref().and_then(|c| c.variables) else {
+        return Ok(());
+    };
+    if g.chain_identifier == ALPHANET_CHAIN_IDENTIFIER {
+        return Err(GenesisError::InvalidPlasmaVariables(format!(
+            "PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier={})",
+            g.chain_identifier
+        )));
+    }
+    if !variables.within_limits() {
+        return Err(GenesisError::InvalidPlasmaVariables(
+            "forbidden parameter".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies that no fusion entry is nil and that the plasma contract's QSR balance equals the
 /// total fused amount (`genesis.CheckPlasmaInfo`).
 pub fn check_plasma_info(g: &GenesisConfig) -> Result<(), GenesisError> {
@@ -377,6 +398,8 @@ pub fn check_plasma_info(g: &GenesisConfig) -> Result<(), GenesisError> {
             .ok_or_else(|| GenesisError::NilAmount(format!("fusion {}", fusion.id)))?;
         add_wire_to_i512(&mut total_amount, amount, &format!("fusion {}", fusion.id))?;
     }
+
+    check_plasma_variables(g)?;
 
     let mut required = BTreeMap::new();
     required.insert(QSR_TOKEN_STANDARD, total_amount);

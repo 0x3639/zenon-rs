@@ -1,0 +1,558 @@
+{
+  "embedded": [
+    {
+      "name": "alphanet",
+      "chain_identifier": 1,
+      "variables": null,
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "9e204601d1b7b1427fe12bc82622e610d8a6ad43c40abf020eb66e538bb8eeb0",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "no-variables",
+      "chain_identifier": 99,
+      "variables": null,
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "ac144eb9479e41e32ada8a5d967e6a625aa71b2acf2aa59a081e0baf04b364ae",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "default",
+      "chain_identifier": 99,
+      "variables": {
+        "MaxBasePlasmaInMomentum": 4200000,
+        "FusedPlasmaTarget": 1050000,
+        "PowPlasmaTarget": 1050000,
+        "MaxPriceChangePercent": 10,
+        "PriceChangeDenominator": 20
+      },
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "903bc8cdac7f0fb640400d24d55aeb8006feaccbfdd48c5c24daf9b3240cdadb",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": "000000000000000000000000000000000000000000000000000000000040164000000000000000000000000000000000000000000000000000000000001005900000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "flat",
+      "chain_identifier": 99,
+      "variables": {
+        "MaxBasePlasmaInMomentum": 25200000,
+        "FusedPlasmaTarget": 21000000,
+        "PowPlasmaTarget": 1050000,
+        "MaxPriceChangePercent": 10,
+        "PriceChangeDenominator": 20
+      },
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "ca90a6383fab0e1997db5d20cc3c7c50d59ae2a06325d231af2e586125d62396",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": "00000000000000000000000000000000000000000000000000000000018085800000000000000000000000000000000000000000000000000000000001406f400000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "stress",
+      "chain_identifier": 99,
+      "variables": {
+        "MaxBasePlasmaInMomentum": 25200000,
+        "FusedPlasmaTarget": 10500000,
+        "PowPlasmaTarget": 1050000,
+        "MaxPriceChangePercent": 10,
+        "PriceChangeDenominator": 20
+      },
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "b914a496f68a55064bdf3a04f9196a13672e6bc46b380df067856ff7e8659377",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": "00000000000000000000000000000000000000000000000000000000018085800000000000000000000000000000000000000000000000000000000000a037a00000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "high",
+      "chain_identifier": 99,
+      "variables": {
+        "MaxBasePlasmaInMomentum": 31500000,
+        "FusedPlasmaTarget": 25200000,
+        "PowPlasmaTarget": 1050000,
+        "MaxPriceChangePercent": 10,
+        "PriceChangeDenominator": 20
+      },
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "fa8f63ba29b1cd99f9624dccf4ea8326545e945143173aa2440963e323e3a993",
+      "spork_address": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
+      "plasma_variables_hex": "0000000000000000000000000000000000000000000000000000000001e0a6e000000000000000000000000000000000000000000000000000000000018085800000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "alphanet-flat",
+      "chain_identifier": 1,
+      "variables": {
+        "MaxBasePlasmaInMomentum": 25200000,
+        "FusedPlasmaTarget": 21000000,
+        "PowPlasmaTarget": 1050000,
+        "MaxPriceChangePercent": 10,
+        "PriceChangeDenominator": 20
+      },
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=1)",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    }
+  ],
+  "generator": "tools/go-v1-genesis/run.sh",
+  "profiles": [
+    {
+      "name": "default",
+      "max_base_plasma_in_momentum": 4200000,
+      "fused_plasma_target": 1050000,
+      "pow_plasma_target": 1050000,
+      "max_price_change_percent": 10,
+      "price_change_denominator": 20
+    },
+    {
+      "name": "flat",
+      "max_base_plasma_in_momentum": 25200000,
+      "fused_plasma_target": 21000000,
+      "pow_plasma_target": 1050000,
+      "max_price_change_percent": 10,
+      "price_change_denominator": 20
+    },
+    {
+      "name": "stress",
+      "max_base_plasma_in_momentum": 25200000,
+      "fused_plasma_target": 10500000,
+      "pow_plasma_target": 1050000,
+      "max_price_change_percent": 10,
+      "price_change_denominator": 20
+    },
+    {
+      "name": "high",
+      "max_base_plasma_in_momentum": 31500000,
+      "fused_plasma_target": 25200000,
+      "pow_plasma_target": 1050000,
+      "max_price_change_percent": 10,
+      "price_change_denominator": 20
+    }
+  ],
+  "shape_documents": [
+    {
+      "name": "canonical",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "blocks-array",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "blocks-array-empty",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":[]}",
+      "error_stage": "check",
+      "error": "genesis: PlasmaContract QSR balance does not equal sum of fusions: contract=0 fusions=2000000000",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "blocks-string",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":\"x\"}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid genesis JSON: GenesisBlocks must be array or object",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "blocks-array-no-spork",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}",
+      "error_stage": "check",
+      "error": "genesis: missing spork address",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "nested-spork-only",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfn2c4fx\",\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfn2c4fx",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "nested-spork-top-level-null",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":null,\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}],\"sporkaddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfn2c4fx\"}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfn2c4fx",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "nested-spork-top-level-wins",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfn2c4fx\",\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "nested-spork-malformed",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"SporkAddress\":\"z1bad\",\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: crypto: invalid bech32 string length",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "legacy-aliases",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyPillars\":[{\"KeyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"NumPillars\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "fusion-aliases",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"Owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"Id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"Amount\":2000000000,\"ExpirationHeight\":7,\"Beneficiary\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "swap-object",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":{\"6262626262626262626262626262626262626262626262626262626262626262\":{\"znn\":10,\"qsr\":20},\"6161616161616161616161616161616161616161616161616161616161616161\":{\"znn\":1,\"qsr\":2},\"6161616161616161616161616161616161616161616161616161616161616161\":{\"Znn\":999,\"Qsr\":888}}},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "swap-object-bad-key",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":{\"61\":{\"znn\":1,\"qsr\":2}}},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid genesis JSON: invalid swap keyIdHash \"61\": types: invalid 64-character hex hash",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "swap-string",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":\"x\"},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid genesis JSON: SwapConfig.Entries must be array or object",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amounts",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":\"500\",\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":\"3000000000\",\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":\"2000000000\",\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":\"999\",\"qsr\":\"888\"},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":\"10\",\"qsr\":\"20\"}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"500\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-empty",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid uint256 amount: jsonx: invalid decimal amount",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-hex",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"0x1f4\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid uint256 amount: jsonx: invalid decimal amount",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-negative",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"-500\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid uint256 amount: negative value cannot be represented as uint256",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-spaces",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\" 500 \",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: genesis: invalid uint256 amount: jsonx: invalid decimal amount",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-leading-zero",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"0500\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "string-amount-plus",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":\"+500\",\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    }
+  ],
+  "source": "github.com/0x3639/go-zenon-v1@5bc3368fc87ada94394dfddb98320757bac3db65",
+  "variable_documents": [
+    {
+      "name": "no-variables",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-null",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":null},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "15939c792094b43409338a7713525607e1aaa913db679b957e0617e925425b3b",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-empty",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-min",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":1,\"PriceChangeDenominator\":1}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "3b0b4e76af2f46c45ab00af00409284c5b5ae8594dfebde299d7ccf4e453c1cf",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": "00000000000000000000000000000000000000000000000000000000000334500000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "name": "variables-max",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":2100000000,\"FusedPlasmaTarget\":2099999999,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":100,\"PriceChangeDenominator\":100}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "f9d00cf362ef3b1a2172203c31cae4fb2b1dcb3f7110ba895facdd201c44f6cb",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": "000000000000000000000000000000000000000000000000000000007d2b7500000000000000000000000000000000000000000000000000000000007d2b74ff000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000640000000000000000000000000000000000000000000000000000000000000064"
+    },
+    {
+      "name": "variables-key-case",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"variables\":{\"maxbaseplasmainmomentum\":25200000,\"FUSEDPLASMATARGET\":21000000,\"powPlasmaTarget\":1050000,\"maxPriceChangePercent\":10,\"priceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "62fcbdd3d4200274a6a71bc9abcc1b64288bf4c02ad7ccc90ba44461580ce178",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": "00000000000000000000000000000000000000000000000000000000018085800000000000000000000000000000000000000000000000000000000001406f400000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "variables-repeated-key",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":25200000,\"FusedPlasmaTarget\":21000000},\"Variables\":{\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "62fcbdd3d4200274a6a71bc9abcc1b64288bf4c02ad7ccc90ba44461580ce178",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": "00000000000000000000000000000000000000000000000000000000018085800000000000000000000000000000000000000000000000000000000001406f400000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "variables-max-too-low",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":209999,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-max-too-high",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":2100000001,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-fused-above-max",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":210001,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-pow-above-rest",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":105000,\"PowPlasmaTarget\":105001,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-pow-u64-max",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":105000,\"PowPlasmaTarget\":18446744073709551615,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-fused-zero",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":0,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-pow-zero",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":0,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-percent-zero",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":0,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-percent-101",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":101,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-denominator-zero",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":0}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-denominator-101",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":101}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-percent-256",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":256,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: json: cannot unmarshal number 256 into Go struct field .PlasmaConfig.Variables.MaxPriceChangePercent of type uint8",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-not-object",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":[]},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "parse",
+      "error": "genesis: invalid genesis JSON: json: cannot unmarshal array into Go struct field .PlasmaConfig.Variables of type genesis.PlasmaVariablesGenesisInfo",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-valid-on-alphanet",
+      "json": "{\"ChainIdentifier\":1,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=1)",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-invalid-on-alphanet",
+      "json": "{\"ChainIdentifier\":1,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":1,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=1)",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "variables-chain-id-zero",
+      "json": "{\"ChainIdentifier\":0,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":2000000000,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{\"MaxBasePlasmaInMomentum\":210000,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "",
+      "error": "",
+      "genesis_hash": "dadc458ace67702d4c0c1f9c2f129282585285191ffdfd329b7167df76aa328a",
+      "spork_address": "z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm",
+      "plasma_variables_hex": "000000000000000000000000000000000000000000000000000000000003345000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "order-fusion-before-variables",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[{\"owner\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzrdf0ey\",\"id\":\"2121212121212121212121212121212121212121212121212121212121212121\",\"amount\":1,\"withdrawHeight\":7,\"beneficiaryAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr7ma6yk\"}],\"Variables\":{}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: fusion amount must be >= 10 QSR and a multiple of 1 QSR: fusion 2121212121212121212121212121212121212121212121212121212121212121 has 1",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    },
+    {
+      "name": "order-variables-before-balance",
+      "json": "{\"ChainIdentifier\":99,\"ExtraData\":\"go-zenon-v1 shapes\",\"GenesisTimestampSec\":1700000000,\"SporkAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpd7uehm\",\"PillarConfig\":{\"Pillars\":[],\"Delegations\":[],\"LegacyEntries\":[{\"keyIdHash\":\"3131313131313131313131313131313131313131313131313131313131313131\",\"pillarCount\":4}]},\"TokenConfig\":{\"Tokens\":[{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":500,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1znnxxxxxxxxxxxxx9z4ulx\"},{\"owner\":\"z1qxemdeddedxt0kenxxxxxxxxxxxxxxxxh9amk0\",\"tokenName\":\"T\",\"tokenSymbol\":\"T\",\"tokenDomain\":\"zenon.network\",\"totalSupply\":3000000000,\"maxSupply\":100000000000,\"decimals\":8,\"isMintable\":true,\"isBurnable\":true,\"isUtility\":true,\"tokenStandard\":\"zts1qsrxxxxxxxxxxxxxmrhjll\"}]},\"PlasmaConfig\":{\"Fusions\":[],\"Variables\":{}},\"SwapConfig\":{\"Entries\":[{\"keyIdHash\":\"6161616161616161616161616161616161616161616161616161616161616161\",\"znn\":999,\"qsr\":888},{\"keyIdHash\":\"6262626262626262626262626262626262626262626262626262626262626262\",\"znn\":10,\"qsr\":20}]},\"GenesisBlocks\":{\"Blocks\":[{\"Address\":\"z1qxemdeddedxpyllarxxxxxxxxxxxxxxxsy3fmg\",\"BalanceList\":{}},{\"Address\":\"z1qxemdeddedxplasmaxxxxxxxxxxxxxxxxsctrp\",\"BalanceList\":{\"zts1qsrxxxxxxxxxxxxxmrhjll\":2000000000}},{\"Address\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqylz229n\",\"BalanceList\":{\"zts1znnxxxxxxxxxxxxx9z4ulx\":500,\"zts1qsrxxxxxxxxxxxxxmrhjll\":1000000000}}]}}",
+      "error_stage": "check",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter",
+      "genesis_hash": "",
+      "spork_address": "",
+      "plasma_variables_hex": ""
+    }
+  ]
+}

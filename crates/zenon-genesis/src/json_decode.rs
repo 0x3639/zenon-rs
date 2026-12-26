@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use zenon_abi::abi::GoString;
-use zenon_abi::definition::{DelegationInfo, LegacyPillarEntry, Spork};
+use zenon_abi::definition::{DelegationInfo, LegacyPillarEntry, PlasmaVariables, Spork};
 use zenon_common::go_json::{
     go_json_key_eq, scan_one_json_value, GoJsonError, GoSliceBuf, JsonCursor,
 };
@@ -84,6 +84,7 @@ impl GenesisConfigBuf {
             }),
             plasma_config: self.plasma_config.map(|c| PlasmaContractConfig {
                 fusions: c.fusions.into_vec(),
+                variables: c.variables,
             }),
             swap_config: self.swap_config.map(|c| SwapContractConfig {
                 entries: c.entries.into_vec(),
@@ -113,6 +114,7 @@ struct TokenContractConfigBuf {
 #[derive(Default)]
 struct PlasmaContractConfigBuf {
     fusions: GoSliceBuf<GenesisFusionInfo>,
+    variables: Option<PlasmaVariables>,
 }
 
 #[derive(Default)]
@@ -510,6 +512,41 @@ fn decode_plasma_contract_config(
     decode_object(c, |cur, key| {
         if go_json_key_eq(key, "Fusions") {
             decode_ptr_slice(cur, &mut dst.fusions, decode_fusion_info)
+        } else if go_json_key_eq(key, "Variables") {
+            decode_opt_struct_with(
+                cur,
+                &mut dst.variables,
+                // Omitted keys are Go zero values, not the protocol defaults, and fail the check.
+                || PlasmaVariables {
+                    max_base_plasma_in_momentum: 0,
+                    fused_plasma_target: 0,
+                    pow_plasma_target: 0,
+                    max_price_change_percent: 0,
+                    price_change_denominator: 0,
+                },
+                decode_plasma_variables,
+            )
+        } else {
+            cur.skip_value()
+        }
+    })
+}
+
+fn decode_plasma_variables(
+    c: &mut JsonCursor<'_>,
+    dst: &mut PlasmaVariables,
+) -> Result<(), GoJsonError> {
+    decode_object(c, |cur, key| {
+        if go_json_key_eq(key, "MaxBasePlasmaInMomentum") {
+            decode_u64(cur, &mut dst.max_base_plasma_in_momentum)
+        } else if go_json_key_eq(key, "FusedPlasmaTarget") {
+            decode_u64(cur, &mut dst.fused_plasma_target)
+        } else if go_json_key_eq(key, "PowPlasmaTarget") {
+            decode_u64(cur, &mut dst.pow_plasma_target)
+        } else if go_json_key_eq(key, "MaxPriceChangePercent") {
+            decode_u8(cur, &mut dst.max_price_change_percent)
+        } else if go_json_key_eq(key, "PriceChangeDenominator") {
+            decode_u8(cur, &mut dst.price_change_denominator)
         } else {
             cur.skip_value()
         }

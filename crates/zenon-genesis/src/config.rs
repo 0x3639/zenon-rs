@@ -15,7 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use zenon_abi::abi::GoString;
 use zenon_abi::definition::{
-    DelegationInfo, FusionInfo, LegacyPillarEntry, PillarInfo, Spork, SwapAssets, TokenInfo,
+    DelegationInfo, FusionInfo, LegacyPillarEntry, PillarInfo, PlasmaVariables, Spork, SwapAssets,
+    TokenInfo,
 };
 use zenon_chain::store::Genesis;
 use zenon_common::logs::targets;
@@ -739,6 +740,10 @@ impl From<FusionInfo> for GenesisFusionInfo {
 pub struct PlasmaContractConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fusions: Vec<Option<GenesisFusionInfo>>,
+    /// Initial Dynamic Plasma variables stored in the plasma contract at height 1. Left out of
+    /// the genesis state and of the JSON when absent; refused on Alphanet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<PlasmaVariables>,
 }
 
 /// Swap entry inside [`SwapContractConfig`], preserving Go's nullable `Znn` and `Qsr` (`*big.Int`)

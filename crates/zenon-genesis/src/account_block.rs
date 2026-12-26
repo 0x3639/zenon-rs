@@ -17,6 +17,7 @@ use zenon_nom::{AccountBlock, AccountBlockTransaction, BLOCK_TYPE_GENESIS_RECEIV
 use zenon_store::{stream_patch_hash, Patch};
 use zenon_vm::vm_context::{new_genesis_account_context_with_params, GenesisVmCtx};
 
+use crate::check::check_plasma_variables;
 use crate::config::GenesisConfig;
 
 /// In-memory pool of synthesized height-1 genesis account-block transactions and their
@@ -298,6 +299,13 @@ fn genesis_plasma_contract_config(
             }
             .save(&mut storage)
             .expect("in-memory genesis fused amount save must succeed");
+        }
+        if let Some(variables) = &config.variables {
+            // A caller that skipped `check_genesis` must not get an Alphanet genesis with this key.
+            check_plasma_variables(cfg).expect("genesis plasma variables must be valid");
+            variables
+                .save(&mut storage)
+                .expect("in-memory genesis plasma variables save must succeed");
         }
     }
 

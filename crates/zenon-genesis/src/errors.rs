@@ -25,6 +25,7 @@ pub enum GenesisErrorKind {
     DuplicateAddress,
     ZeroLegacySlots,
     PillarStakeAmount,
+    InvalidPlasmaVariables,
 
     CheckFailed,
 }
@@ -73,6 +74,8 @@ pub enum GenesisError {
     ZeroLegacySlots(String),
     /// `ErrGenesisPillarStakeAmount`: `"genesis pillar stake is not the pillar stake amount"`.
     PillarStakeAmount(String),
+    /// go-zenon-v1 `ErrInvalidPlasmaVariables`: `"genesis: invalid PlasmaConfig.Variables"`.
+    InvalidPlasmaVariables(String),
 
     /// Aggregate / structural check failure (missing section, balance mismatch, supply mismatch,
     /// checksum mismatch).
@@ -99,6 +102,7 @@ impl GenesisError {
             Self::DuplicateAddress(_) => GenesisErrorKind::DuplicateAddress,
             Self::ZeroLegacySlots(_) => GenesisErrorKind::ZeroLegacySlots,
             Self::PillarStakeAmount(_) => GenesisErrorKind::PillarStakeAmount,
+            Self::InvalidPlasmaVariables(_) => GenesisErrorKind::InvalidPlasmaVariables,
             Self::CheckFailed(_) => GenesisErrorKind::CheckFailed,
         }
     }
@@ -161,6 +165,10 @@ impl GenesisError {
                     GenesisErrorKind::PillarStakeAmount,
                     GenesisErrorKind::PillarStakeAmount
                 )
+                | (
+                    GenesisErrorKind::InvalidPlasmaVariables,
+                    GenesisErrorKind::InvalidPlasmaVariables
+                )
                 | (GenesisErrorKind::CheckFailed, GenesisErrorKind::CheckFailed)
         )
     }
@@ -211,6 +219,9 @@ impl fmt::Display for GenesisError {
                 ctx,
                 "genesis pillar stake is not the pillar stake amount",
             ),
+            Self::InvalidPlasmaVariables(detail) => {
+                write!(f, "genesis: invalid PlasmaConfig.Variables: {detail}")
+            }
             Self::CheckFailed(msg) => f.write_str(msg),
         }
     }

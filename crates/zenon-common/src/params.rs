@@ -19,6 +19,8 @@ use crate::types::{
     PTLC_SPORK, ZNN_TOKEN_STANDARD,
 };
 
+/// Chain identifier of the Alphanet mainnet.
+pub const ALPHANET_CHAIN_IDENTIFIER: u64 = 1;
 /// Default Alphanet seconds per day (`constants.SecsInDay`).
 pub const DEFAULT_SECS_IN_DAY: i64 = 24 * 60 * 60;
 /// Default Alphanet momentums per hour (`constants.MomentumsPerHour = 3600 / 10`).

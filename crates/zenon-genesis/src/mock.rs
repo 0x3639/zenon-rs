@@ -497,6 +497,7 @@ pub static EMBEDDED_GENESIS: LazyLock<GenesisConfig> = LazyLock::new(|| GenesisC
                 beneficiary: USER5.address,
             }),
         ],
+        variables: None,
     }),
     swap_config: Some(SwapContractConfig {
         entries: vec![Some(GenesisSwapAssets {
