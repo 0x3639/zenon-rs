@@ -1146,7 +1146,10 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                     let info = s_shared.local_identify_info(s_session.remote_addr);
                     let _ = serve_identify(&mut stream, &info).await;
                 }
-                IDENTIFY_PUSH_PROTOCOL_ID if s_session.take_push(Instant::now()) => {
+                IDENTIFY_PUSH_PROTOCOL_ID => {
+                    if !s_session.take_push(Instant::now()) {
+                        return stream.reset();
+                    }
                     let read = read_identify(&mut stream);
                     if let Ok(Ok(info)) = tokio::time::timeout(IDENTIFY_TIMEOUT, read).await {
                         s_shared.apply_identify(&s_session, info);

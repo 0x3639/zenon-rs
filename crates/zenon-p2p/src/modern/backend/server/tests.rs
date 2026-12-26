@@ -2410,3 +2410,31 @@ async fn a_dead_address_does_not_hold_up_the_live_one() {
     srv.stop_server().await;
     target.stop_server().await;
 }
+
+/// Refused streams take up nothing on the connection, even if the remote never ends its side, and
+/// every one of them is told why.
+#[tokio::test]
+async fn refused_streams_do_not_use_up_the_connection() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let adopted = raw.open(&srv).await;
+    raw.shake(&adopted).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    let handles = srv.handles.read().clone().unwrap();
+    let ours = handles.transport.server.session(&raw.pid).unwrap();
+    ours.identified().await;
+
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        let refused = raw.open(&srv).await;
+        let reason = disc_reason(&refused).await;
+        assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
+        held.push(refused);
+    }
+    eventually("only the adopted stream is left", || {
+        ours.yamux().active_streams() == 1
+    })
+    .await;
+    assert!(ours.ping().await.is_ok());
+    srv.stop_server().await;
+}

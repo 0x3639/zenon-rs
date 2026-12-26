@@ -694,6 +694,44 @@ async fn identify_pushes_complete_what_is_known_about_a_peer() {
     server.stop().await;
 }
 
+/// A push over the limit is reset (`rate.Limiter.Limit`) and takes up none of the connection's
+/// streams, whatever the remote does with its side.
+#[tokio::test]
+async fn identify_pushes_over_the_limit_are_reset() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let remote = bind(ed(), ModernConfig::default()).await;
+    let session = remote
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    session.identified().await;
+    wait_until("the server has the session", || server.peer_count() == 1).await;
+    let ours = server.session(remote.local_peer_id()).unwrap();
+    ours.identified().await;
+
+    let mut open = Vec::new();
+    for _ in 0..IDENTIFY_PUSH_BURST {
+        let push = session.open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID);
+        open.push(push.await.unwrap());
+    }
+    for _ in 0..20 {
+        let push = session.open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID);
+        let mut push = push.await.unwrap();
+        let end = tokio::io::AsyncReadExt::read_u8(&mut push);
+        let end = tokio::time::timeout(Duration::from_secs(2), end).await;
+        let err = end.expect("the push is refused").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        open.push(push);
+    }
+    let accepted = IDENTIFY_PUSH_BURST as usize;
+    wait_until("the refused pushes are gone", || {
+        ours.yamux().active_streams() == accepted
+    })
+    .await;
+    remote.stop().await;
+    server.stop().await;
+}
+
 /// One connection may push ten times at once, then every 5 s.
 #[tokio::test]
 async fn identify_pushes_are_rate_limited() {

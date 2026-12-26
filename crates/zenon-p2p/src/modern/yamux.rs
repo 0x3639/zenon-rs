@@ -19,7 +19,8 @@
 //! - Lossless `FIN` on `Drop`: a `FIN` that does not fit in the bounded data queue is parked in a
 //!   deferred FIFO that the writer (and every later dropper) moves into the data queue as soon as a
 //!   slot frees, keeping it behind the stream's earlier `Data` frames. No Tokio runtime is needed,
-//!   so dropping a stream from a non-runtime thread never panics and never loses its `FIN`.
+//!   so dropping a stream from a non-runtime thread never panics and never loses its `FIN`. Only
+//!   when `MAX_ACTIVE_STREAMS` of them are waiting already is a stream reset instead.
 //! - Peer-keyed stream map uses explicit `std::collections::hash_map::RandomState` (C6).
 
 #![forbid(unsafe_code)]
@@ -280,8 +281,25 @@ impl SessionShared {
 
     /// Parks a `Drop` `FIN` for `stream_id` that did not fit in `data_tx`, then immediately tries
     /// to move parked FINs into `data_tx` (closing the race with a writer that just emptied it).
+    /// When too many are parked already the stream is reset instead.
     fn defer_fin(&self, stream_id: u32) {
-        self.deferred_fins.lock().push_back(stream_id);
+        let parked = {
+            let mut deferred = self.deferred_fins.lock();
+            let room = deferred.len() < MAX_ACTIVE_STREAMS;
+            if room {
+                deferred.push_back(stream_id);
+            }
+            room
+        };
+        if !parked {
+            self.send_ctrl(YamuxFrame {
+                frame_type: TYPE_WINDOW_UPDATE,
+                flags: FLAG_RST,
+                stream_id,
+                length: 0,
+                payload: Vec::new(),
+            });
+        }
         self.flush_deferred_fins();
     }
 
@@ -328,6 +346,18 @@ impl SessionShared {
 
     fn is_closed_inner(inner: &StreamInner) -> bool {
         inner.reset || (inner.local_fin && inner.remote_fin)
+    }
+
+    /// Takes `inner` out of the table. The entry may belong to a newer stream by now: a remote can
+    /// use an id again once it has reset the stream.
+    fn remove_stream(&self, stream_id: u32, inner: &Arc<Mutex<StreamInner>>) {
+        let mut streams = self.streams.lock();
+        if streams
+            .get(&stream_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, inner))
+        {
+            streams.remove(&stream_id);
+        }
     }
 }
 
@@ -456,6 +486,12 @@ impl YamuxSession {
     #[must_use]
     pub fn go_away_received(&self) -> bool {
         self.shared.go_away_received.load(Ordering::Acquire)
+    }
+
+    /// Streams that take up one of the session's [`MAX_ACTIVE_STREAMS`] slots.
+    #[cfg(test)]
+    pub(crate) fn active_streams(&self) -> usize {
+        self.shared.streams.lock().len()
     }
 
     /// Accepts the next inbound peer-opened Yamux stream, returning `None` when the session closes.
@@ -651,19 +687,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
                 }
             }
             TYPE_DATA | TYPE_WINDOW_UPDATE => {
-                let mut payload = Vec::new();
-                if frame_type == TYPE_DATA && length > 0 {
-                    if length > INITIAL_WINDOW_SIZE * 4 {
-                        // Remote violated any sane window bound.
-                        let _ = shared.queue_go_away(1);
-                        break;
-                    }
-                    payload.resize(length as usize, 0);
-                    if reader.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
-                }
-
                 // Handle inbound SYN (new peer-initiated stream).
                 if flags & FLAG_SYN != 0 {
                     let valid_remote_parity = match role {
@@ -689,7 +712,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             }) {
                                 break;
                             }
-                            continue;
+                            None
                         } else {
                             let inner =
                                 Arc::new(Mutex::with_rank(StreamInner::new(), lock_rank::L6));
@@ -707,7 +730,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             })
                             .is_err()
                         {
-                            shared.streams.lock().remove(&stream_id);
+                            // Dropping the stream took it out of the table.
                             if !shared.send_ctrl(YamuxFrame {
                                 frame_type: TYPE_WINDOW_UPDATE,
                                 flags: FLAG_RST,
@@ -717,10 +740,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             }) {
                                 break;
                             }
-                            continue;
                         }
                         // Acknowledge inbound stream immediately.
-                        if !shared.send_ctrl(YamuxFrame {
+                        else if !shared.send_ctrl(YamuxFrame {
                             frame_type: TYPE_WINDOW_UPDATE,
                             flags: FLAG_ACK,
                             stream_id,
@@ -734,21 +756,31 @@ async fn run_reader<R: AsyncRead + Unpin>(
 
                 let stream_opt = shared.streams.lock().get(&stream_id).cloned();
                 let Some(stream_arc) = stream_opt else {
-                    // Unknown/already-closed stream: ignore FIN/RST/ACK, else send RST.
-                    if flags & (FLAG_FIN | FLAG_RST | FLAG_ACK) == 0
-                        && frame_type == TYPE_DATA
-                        && !shared.send_ctrl(YamuxFrame {
-                            frame_type: TYPE_WINDOW_UPDATE,
-                            flags: FLAG_RST,
-                            stream_id,
-                            length: 0,
-                            payload: Vec::new(),
-                        })
-                    {
-                        break;
+                    // As in go-yamux, what arrives for a stream that has ended or was refused is
+                    // read and dropped, and grants no window. An RST could overtake the last
+                    // message we sent on the stream.
+                    if frame_type == TYPE_DATA && length > 0 {
+                        let mut rest = (&mut reader).take(u64::from(length));
+                        let dropped = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+                        if !matches!(dropped, Ok(n) if n == u64::from(length)) {
+                            break;
+                        }
                     }
                     continue;
                 };
+
+                let mut payload = Vec::new();
+                if frame_type == TYPE_DATA && length > 0 {
+                    if length > INITIAL_WINDOW_SIZE * 4 {
+                        // Remote violated any sane window bound.
+                        let _ = shared.queue_go_away(1);
+                        break;
+                    }
+                    payload.resize(length as usize, 0);
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                }
 
                 let mut should_cleanup = false;
                 let mut send_rst = false;
@@ -803,7 +835,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     break;
                 }
                 if should_cleanup {
-                    shared.streams.lock().remove(&stream_id);
+                    shared.remove_stream(stream_id, &stream_arc);
                 }
             }
             _ => {
@@ -850,19 +882,20 @@ impl YamuxStream {
             }
         };
         if should_remove {
-            self.shared.streams.lock().remove(&self.stream_id);
+            self.shared.remove_stream(self.stream_id, &self.inner);
         }
     }
 }
 
+/// Closes the stream in both directions, as go-yamux's `Stream.Close`: the remote gets a `FIN`, and
+/// the stream is gone at once, whether or not the remote ever ends its side.
 impl Drop for YamuxStream {
     fn drop(&mut self) {
-        let (fin_to_send, should_remove) = {
+        let fin_to_send = {
             let mut inner = self.inner.lock();
-            let fin = if !inner.local_fin
-                && !inner.reset
-                && !self.shared.closed.load(Ordering::Acquire)
-            {
+            // Unread data goes too, also when the reader task still holds the stream.
+            inner.recv_buf = VecDeque::new();
+            if !inner.local_fin && !inner.reset && !self.shared.closed.load(Ordering::Acquire) {
                 inner.local_fin = true;
                 Some(YamuxFrame {
                     frame_type: TYPE_DATA,
@@ -873,13 +906,12 @@ impl Drop for YamuxStream {
                 })
             } else {
                 None
-            };
-            (fin, SessionShared::is_closed_inner(&inner))
+            }
         };
         if let Some(frame) = fin_to_send {
             // Non-blocking `try_send` first (works inside or outside a Tokio runtime). When the
             // bounded data queue is full the FIN is parked in the writer-drained deferred FIFO
-            // (at most one entry per stream), which needs no runtime handle and never drops it.
+            // (at most one entry per stream), which needs no runtime handle.
             let pending_earlier = !self.shared.deferred_fins.lock().is_empty();
             if pending_earlier {
                 // Keep FIN order behind FINs parked earlier.
@@ -889,9 +921,7 @@ impl Drop for YamuxStream {
                 self.shared.defer_fin(self.stream_id);
             }
         }
-        if should_remove {
-            self.shared.streams.lock().remove(&self.stream_id);
-        }
+        self.shared.remove_stream(self.stream_id, &self.inner);
     }
 }
 
@@ -1061,7 +1091,7 @@ impl AsyncWrite for YamuxStream {
             SessionShared::is_closed_inner(&inner)
         };
         if should_remove {
-            this.shared.streams.lock().remove(&this.stream_id);
+            this.shared.remove_stream(this.stream_id, &this.inner);
         }
         Poll::Ready(Ok(()))
     }
@@ -1112,6 +1142,144 @@ mod tests {
             client.close().await;
             server.close().await;
         }
+    }
+
+    /// Writes one frame as a peer that has no session logic of its own.
+    async fn raw_frame<W: AsyncWrite + Unpin>(
+        io: &mut W,
+        kind: u8,
+        flags: u16,
+        id: u32,
+        data: &[u8],
+    ) {
+        let frame = YamuxFrame {
+            frame_type: kind,
+            flags,
+            stream_id: id,
+            length: data.len() as u32,
+            payload: Vec::new(),
+        };
+        io.write_all(&frame.encode_header()).await.unwrap();
+        io.write_all(data).await.unwrap();
+    }
+
+    /// Reads one frame: `(type, flags, stream id, payload)`.
+    async fn raw_read<R: AsyncRead + Unpin>(io: &mut R) -> (u8, u16, u32, Vec<u8>) {
+        let mut h = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), io.read_exact(&mut h))
+            .await
+            .expect("no frame")
+            .unwrap();
+        let mut data = Vec::new();
+        if h[1] == TYPE_DATA {
+            data.resize(u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as usize, 0);
+            io.read_exact(&mut data).await.unwrap();
+        }
+        let id = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+        (h[1], u16::from_be_bytes([h[2], h[3]]), id, data)
+    }
+
+    /// A stream we have closed is gone at once, as in go-yamux, even if the remote never ends its
+    /// side: it takes up no slot, and what still arrives for it is dropped. The remote gets
+    /// everything we wrote before and no `RST` that could overtake it.
+    #[tokio::test]
+    async fn yamux_closed_streams_do_not_wait_for_the_remote() {
+        let (io, mut raw) = tokio::io::duplex(4 * 1024 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Server);
+        let ids = || (0..MAX_ACTIVE_STREAMS as u32).map(|i| i * 2 + 1);
+        let mut gone = Vec::new();
+        for id in ids() {
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, id, &[]).await;
+            raw_frame(&mut raw, TYPE_DATA, 0, id, &[7; 1024]).await;
+            let mut stream = session.accept_stream().await.unwrap();
+            stream.write_all(b"disc").await.unwrap();
+            // `StreamRw` shuts a refused stream down first; the router just drops some.
+            if id % 4 == 1 {
+                stream.shutdown().await.unwrap();
+            }
+            gone.push(Arc::downgrade(&stream.inner));
+        }
+        assert_eq!(session.active_streams(), 0);
+
+        // Late frames neither bring a stream back nor are kept. go-yamux takes any length here.
+        for id in ids() {
+            raw_frame(&mut raw, TYPE_DATA, 0, id, &[7; 4096]).await;
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_ACK, id, &[]).await;
+        }
+        raw_frame(&mut raw, TYPE_DATA, 0, 1, &vec![7; 1536 * 1024]).await;
+        raw_frame(&mut raw, TYPE_DATA, FLAG_FIN, 3, &[7; 16]).await;
+        raw_frame(&mut raw, TYPE_PING, FLAG_SYN, 0, &[]).await;
+        let mut got: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+        loop {
+            let (kind, flags, id, data) = raw_read(&mut raw).await;
+            assert_eq!(flags & FLAG_RST, 0, "stream {id} was reset");
+            assert_ne!(kind, TYPE_GO_AWAY);
+            if kind == TYPE_PING {
+                break;
+            }
+            if kind == TYPE_DATA {
+                assert_eq!(flags & FLAG_FIN != 0, data.is_empty());
+                got.entry(id).or_default().push(data);
+            }
+        }
+        for id in ids() {
+            assert_eq!(got[&id], [b"disc".to_vec(), Vec::new()], "stream {id}");
+        }
+        assert_eq!(session.active_streams(), 0);
+        assert!(gone.iter().all(|inner| inner.strong_count() == 0));
+
+        let mut fresh = session.open_stream().await.unwrap();
+        fresh.write_all(b"hi").await.unwrap();
+        assert_eq!(raw_read(&mut raw).await.1, FLAG_SYN);
+        assert_eq!(raw_read(&mut raw).await.3, b"hi");
+        assert_eq!(session.active_streams(), 1);
+        session.close().await;
+    }
+
+    /// A stream leaves the table by identity: once the remote has reset one and used its id again,
+    /// dropping the old handle does not end the new stream.
+    #[tokio::test]
+    async fn yamux_a_stale_handle_does_not_remove_a_newer_stream() {
+        let (io, mut raw) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Server);
+        raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, 1, &[]).await;
+        let old = session.accept_stream().await.unwrap();
+        raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_RST, 1, &[]).await;
+        raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, 1, &[]).await;
+        let mut new = session.accept_stream().await.unwrap();
+        drop(old);
+        raw_frame(&mut raw, TYPE_DATA, 0, 1, b"hi").await;
+        let mut got = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), new.read_exact(&mut got))
+            .await
+            .expect("the new stream is still in the table")
+            .unwrap();
+        assert_eq!(&got, b"hi");
+        session.close().await;
+    }
+
+    /// Closed streams give their slot back at once, so the slots no longer bound how many `FIN`s
+    /// can wait for a remote that reads just enough to stay connected.
+    #[tokio::test]
+    async fn yamux_waiting_fins_are_bounded() {
+        let (io, _raw) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        let mut fill = session.open_stream().await.unwrap();
+        let full = tokio::time::timeout(Duration::from_millis(200), async {
+            while fill.write_all(&[0; 64]).await.is_ok() {}
+        });
+        assert!(full.await.is_err(), "the data queue fills up");
+        for id in 0..1000 {
+            session.shared.defer_fin(id * 2 + 1);
+        }
+        assert_eq!(
+            session.shared.deferred_fins.lock().len(),
+            MAX_ACTIVE_STREAMS
+        );
+        session.close().await;
     }
 
     #[tokio::test]
