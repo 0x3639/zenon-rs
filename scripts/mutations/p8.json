@@ -29,21 +29,19 @@
   {
     "name": "p8a_yamux_open_stream_rechecks_go_away_after_reserve",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if self.shared.go_away_received.load(Ordering::Acquire) {\n            return Err(YamuxError::GoAway(0));\n        }\n",
-    "replace": "",
+    "find": "            .map_err(|_| YamuxError::Closed)?;\n\n        if self.shared.go_away_received.load(Ordering::Acquire) {\n            return Err(YamuxError::GoAway(0));\n        }\n",
+    "replace": "            .map_err(|_| YamuxError::Closed)?;\n\n",
     "package": "zenon-p2p",
     "lib": true,
-    "occurrence": 2,
     "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
   },
   {
     "name": "p8a_yamux_open_stream_rechecks_closed_after_reserve",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "        if self.shared.closed.load(Ordering::Acquire) {\n            return Err(YamuxError::Closed);\n        }\n",
-    "replace": "",
+    "find": "        if self.shared.closed.load(Ordering::Acquire) {\n            return Err(YamuxError::Closed);\n        }\n\n        let inner = Arc::new(Mutex::with_rank(StreamInner::new()",
+    "replace": "\n        let inner = Arc::new(Mutex::with_rank(StreamInner::new()",
     "package": "zenon-p2p",
     "lib": true,
-    "occurrence": 2,
     "test": "modern::yamux::tests::yamux_open_stream_rechecks_go_away_and_closed_after_reserve"
   },
   {
