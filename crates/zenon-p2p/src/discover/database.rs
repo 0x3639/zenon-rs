@@ -1006,10 +1006,23 @@ fn backup_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Moves a corrupt database directory or stray file aside so a fresh store can be opened cleanly.
+/// Moves a corrupt database directory aside so a fresh store can be opened cleanly.
 pub(crate) fn quarantine_corrupt_path(path: &Path) -> io::Result<PathBuf> {
     let backup = backup_path(path);
     fs::rename(path, &backup)?;
+    Ok(backup)
+}
+
+/// Moves the file `path` aside, but never a directory: that is the store of another process, which
+/// has moved the file already.
+fn move_file_aside(path: &Path) -> io::Result<PathBuf> {
+    let backup = backup_path(path);
+    // A directory cannot take the place of a file.
+    fs::File::create_new(&backup)?;
+    if let Err(err) = fs::rename(path, &backup) {
+        let _ = fs::remove_file(&backup);
+        return Err(err);
+    }
     Ok(backup)
 }
 
@@ -1091,8 +1104,13 @@ fn open_snapshot(path: &Path) -> Result<(StoredEntries, bool, Snapshot), P2pErro
             "corrupt node database detected; moved aside and recreating fresh"
         );
     };
-    if path.exists() && !path.is_dir() {
-        warn(&quarantine_corrupt_path(path)?, &"not a directory");
+    let stray = || path.exists() && !path.is_dir();
+    if stray() {
+        match move_file_aside(path) {
+            Ok(backup) => warn(&backup, &"not a directory"),
+            Err(err) if stray() => return Err(err.into()),
+            Err(_) => {}
+        }
     }
     // Locked first, so that a store in use is never taken for a corrupt one.
     let lock = DirLock::acquire(path, NODEDB_LOCK_FILE)
@@ -2209,6 +2227,30 @@ mod tests {
                 (ours, theirs.join().unwrap())
             });
             assert_ne!(ours.is_ok(), theirs.is_some(), "round {round}");
+        }
+    }
+
+    /// Of two that find a file in place of the store, one moves it aside and opens the store. The
+    /// other does not move that store aside in turn.
+    #[test]
+    fn a_stray_file_is_moved_aside_once() {
+        for round in 0..100 {
+            let scratch = ScratchDir::new("p2p_nodedb_stray").unwrap();
+            let path = scratch.path().join("nodedb");
+            fs::write(&path, b"stray").unwrap();
+            let start = std::sync::Barrier::new(2);
+            let open = || {
+                start.wait();
+                open_snapshot(&path)
+            };
+            let opened = std::thread::scope(|threads| {
+                let other = threads.spawn(open);
+                [open(), other.join().unwrap()]
+            });
+            let winners = opened.iter().filter(|o| o.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}");
+            assert_eq!(quarantined(scratch.path()), 1, "round {round}");
+            assert!(path.join(NODEDB_LOCK_FILE).exists(), "round {round}");
         }
     }
 
