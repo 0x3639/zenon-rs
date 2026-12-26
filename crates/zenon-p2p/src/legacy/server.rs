@@ -29,6 +29,7 @@ use super::peer::{count_matching_protocols, LegacyPeer, ProtoHandshake, BASE_PRO
 use super::rlpx::{Rlpx, HANDSHAKE_TIMEOUT};
 use crate::config::{
     generate_key, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS, DEFAULT_MIN_PEERS,
+    DEFAULT_NODE_NAME,
 };
 use crate::discover::clock::{Clock, SystemClock};
 use crate::discover::database::is_exempt_ip;
@@ -41,7 +42,7 @@ use crate::message::{BoxFuture, MsgReadWriter};
 use crate::modern::InboundListener;
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{DiscReason, P2pError};
-use crate::protocol::{sort_caps_by_name_and_version, Protocol};
+use crate::protocol::{sort_caps_by_name_and_version, Cap, Protocol};
 use crate::server::Server;
 
 /// Bounds the inbound handshakes under way unless the configuration says otherwise.
@@ -74,14 +75,15 @@ pub struct Conn {
     pub transport: Arc<dyn Transport>,
     pub inbound: bool,
     pub id: NodeId,
-    pub caps: Vec<crate::protocol::Cap>,
+    pub caps: Vec<Cap>,
     pub name: String,
     pub remote_addr: RemoteAddr,
 }
 
 pub type NewPeerHook = Arc<dyn Fn(Arc<LegacyPeer>) -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// Configuration of a [`LegacyServer`]. A number or address left at zero selects its default.
+/// Configuration of a [`LegacyServer`]. A number, duration, address or name left empty selects its
+/// default.
 #[derive(Clone)]
 pub struct LegacyServerConfig {
     pub private_key: Option<SigningKey>,
@@ -120,8 +122,8 @@ impl Default for LegacyServerConfig {
             protocols: Vec::new(),
             listen_addr: String::new(),
             nat: None,
-            dial_interval: DIAL_INTERVAL,
-            handshake_timeout: HANDSHAKE_TIMEOUT,
+            dial_interval: Duration::ZERO,
+            handshake_timeout: Duration::ZERO,
             clock: Arc::new(SystemClock),
             new_peer_hook: None,
         }
@@ -139,17 +141,19 @@ pub struct LegacyServer {
 
 impl LegacyServer {
     pub fn new(mut cfg: LegacyServerConfig) -> Arc<Self> {
-        let or_default = |n: &mut usize, default| {
-            if *n == 0 {
-                *n = default;
+        fn or_default<T: Default + PartialEq>(setting: &mut T, default: T) {
+            if *setting == T::default() {
+                *setting = default;
             }
-        };
+        }
+        or_default(&mut cfg.name, DEFAULT_NODE_NAME.into());
         or_default(&mut cfg.min_peers, DEFAULT_MIN_PEERS);
         or_default(&mut cfg.max_peers, DEFAULT_MAX_PEERS);
         or_default(&mut cfg.max_pending_peers, DEFAULT_MAX_PENDING);
-        if cfg.listen_addr.is_empty() {
-            cfg.listen_addr = format!("{DEFAULT_LISTEN_HOST}:{DEFAULT_LISTEN_PORT}");
-        }
+        let any = format!("{DEFAULT_LISTEN_HOST}:{DEFAULT_LISTEN_PORT}");
+        or_default(&mut cfg.listen_addr, any);
+        or_default(&mut cfg.dial_interval, DIAL_INTERVAL);
+        or_default(&mut cfg.handshake_timeout, HANDSHAKE_TIMEOUT);
         Arc::new(Self {
             cfg,
             lifecycle: AsyncMutex::new(()),
@@ -198,6 +202,11 @@ impl LegacyServer {
             false => None,
         };
 
+        let mut caps: Vec<Cap> = cfg.protocols.iter().map(Protocol::cap).collect();
+        if caps.is_empty() {
+            // As go-zenon-v1 says, though it does not run it either.
+            caps.push(Cap::new("eth", 61));
+        }
         let id = privkey_id(&key);
         let self_node = match &table {
             Some(table) => table.self_node().clone(),
@@ -207,7 +216,7 @@ impl LegacyServer {
             hello: ProtoHandshake {
                 version: BASE_PROTOCOL_VERSION,
                 name: cfg.name.clone(),
-                caps: cfg.protocols.iter().map(Protocol::cap).collect(),
+                caps,
                 listen_port: port.into(),
                 id,
             },
@@ -736,7 +745,6 @@ mod tests {
     use crate::legacy::rlpx::{make_proto_handshake, new_rlpx_tcp};
     use crate::message::{Msg, MsgReader, MsgWriter};
     use crate::peer_error::decode_disc_reason;
-    use crate::protocol::Cap;
 
     mod admission;
     mod dialing;

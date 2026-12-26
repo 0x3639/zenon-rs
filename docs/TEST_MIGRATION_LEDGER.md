@@ -695,6 +695,6 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/legacy/server/tests/dialing.rs` | 8 | Seeds, stored nodes and back-off of the dial loop, outbound bound, prompt stop |
 | `src/legacy/admission.rs` | 3 | #108: what counts as one origin, its share of the slots; slots kept for outbound peers |
 | `src/legacy/server/tests/admission.rs` | 9 | #108: idle and slow clients, the queue, stop; accept errors; the bounds on inbound peers |
-| `src/legacy/server/tests/listening.rs` | 5 | The ports we name in the hello, in PINGs and in our record; a taken UDP port; a wildcard address; a lookup that finds more peers; a store that does not open |
+| `src/legacy/server/tests/listening.rs` | 6 | The ports we name in the hello, in PINGs and in our record; a taken UDP port; a wildcard address; a lookup that finds more peers; a store that does not open; the defaults of empty settings |
 | `src/legacy/server/tests/panics.rs` | 3 | A protocol, a new-peer hook or a dial that panics leaves no peer, dial or slot behind |
 | `src/legacy/server/tests/reasons.rs` | 3 | The reason sent for every unacceptable hello and for every end of a session; a hello with extra fields |

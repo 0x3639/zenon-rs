@@ -145,3 +145,25 @@ async fn the_udp_port_is_taken() {
     // Nor does the failed start keep the TCP port.
     TcpListener::bind(addr).await.unwrap();
 }
+
+/// What Go `NewServer` puts in place of settings left empty.
+#[tokio::test]
+async fn settings_left_empty_have_defaults() {
+    let srv = started(LegacyServerConfig {
+        dial_interval: Duration::ZERO,
+        handshake_timeout: Duration::ZERO,
+        ..config()
+    })
+    .await;
+    assert_eq!(srv.cfg.dial_interval, Duration::from_secs(5));
+    assert_eq!(srv.cfg.handshake_timeout, Duration::from_secs(5));
+
+    let (key, node) = (generate_key(), srv.self_node());
+    let client = new_rlpx_tcp(TcpStream::connect(node.tcp_addr()).await.unwrap());
+    client.do_enc_handshake(&key, Some(&node)).await.unwrap();
+    let ours = make_proto_handshake(&key, BASE_PROTOCOL_VERSION, "probe", vec![]);
+    let theirs = client.do_proto_handshake(&ours).await.unwrap();
+    assert_eq!(theirs.name, "znn-node");
+    assert_eq!(theirs.caps, [Cap::new("eth", 61)]);
+    srv.stop_server().await;
+}
