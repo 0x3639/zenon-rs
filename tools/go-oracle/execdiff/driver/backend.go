@@ -329,6 +329,9 @@ func (n *GoNode) Dump(path string) (int, error) {
 		fmt.Fprintf(w, "%x %x\n", it.Key(), it.Value())
 		c++
 	}
+	if err := it.Error(); err != nil {
+		return 0, err
+	}
 	return c, w.Flush()
 }
 

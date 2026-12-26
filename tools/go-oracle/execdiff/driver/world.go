@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -535,45 +538,90 @@ func (w *World) steps(n int, slots uint64) error {
 // jump advances time by sec seconds with a single momentum, then one more slot.
 func (w *World) jump(sec uint64) error { return w.step((sec + 9) / 10) }
 
-// dumpCompare compares the whole committed state key by key.
+// dumpCompare compares the whole committed state: first the two dumps byte for byte, then key by key
+// to describe a difference.
 func (w *World) dumpCompare() error {
 	gp, rp := filepath.Join(w.dir, "state.go"), filepath.Join(w.dir, "state.rust")
-	a, b := w.prod, w.imp
-	if a.Name() != "go" {
-		a, b = b, a
+	var n [2]int
+	for i, d := range []struct {
+		node Backend
+		path string
+	}{{w.g, gp}, {w.rust(), rp}} {
+		if err := os.Remove(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		var err error
+		if n[i], err = d.node.Dump(d.path); err != nil {
+			return fmt.Errorf("state dump of %s after momentum %d: %w", d.node.Name(), w.height, err)
+		}
 	}
-	n1, err := a.Dump(gp)
+	a, err := os.ReadFile(gp)
 	if err != nil {
 		return err
 	}
-	n2, err := b.Dump(rp)
+	b, err := os.ReadFile(rp)
 	if err != nil {
 		return err
+	}
+	// A dump that is no list of the whole state says nothing, even if both nodes write the same one.
+	goErr, rustErr := checkDump(a, n[0]), checkDump(b, n[1])
+	if goErr != nil {
+		return fmt.Errorf("state dump of go after momentum %d: %w", w.height, goErr)
+	}
+	if !bytes.Equal(a, b) || rustErr != nil {
+		d := diffDumps(a, b)
+		if rustErr != nil {
+			d = append([]string{"dump of rust: " + rustErr.Error()}, d...)
+		}
+		return &Divergence{fmt.Sprintf("state differs at height %d (%d vs %d keys): %s", w.height, n[0], n[1], strings.Join(d, "; "))}
 	}
 	w.st.Dumps++
-	w.st.StateKeys = n1
-	if d := diffDumps(gp, rp); len(d) > 0 {
-		return &Divergence{fmt.Sprintf("state differs at height %d (%d vs %d keys): %s", w.height, n1, n2, strings.Join(d, "; "))}
+	w.st.StateKeys = n[0]
+	return nil
+}
+
+// rust returns the node that is not w.g.
+func (w *World) rust() Backend {
+	if w.prod.Name() == "rust" {
+		return w.prod
+	}
+	return w.imp
+}
+
+// checkDump verifies that dump has n > 0 lines "hexkey hexvalue" with strictly rising keys.
+func checkDump(dump []byte, n int) error {
+	last, lines := "", 0
+	for line := range bytes.Lines(dump) {
+		lines++
+		key, value, found := strings.Cut(string(line), " ")
+		value, ended := strings.CutSuffix(value, "\n")
+		_, keyErr := hex.DecodeString(key)
+		_, valueErr := hex.DecodeString(value)
+		switch {
+		case !found || !ended || key == "" || keyErr != nil || valueErr != nil:
+			return fmt.Errorf("line %d is no key and value: %q", lines, trimErr(string(line)))
+		case key <= last:
+			return fmt.Errorf("line %d: key %s does not follow %s", lines, key, last)
+		}
+		last = key
+	}
+	if lines == 0 || lines != n {
+		return fmt.Errorf("%d lines, but the node counted %d keys", lines, n)
 	}
 	return nil
 }
 
-func readDump(p string) map[string]string {
-	f, err := os.Open(p)
-	must(err)
-	defer f.Close()
+func readDump(dump []byte) map[string]string {
 	m := map[string]string{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<28)
-	for sc.Scan() {
-		k, v, _ := strings.Cut(sc.Text(), " ")
+	for line := range bytes.Lines(dump) {
+		k, v, _ := strings.Cut(strings.TrimSuffix(string(line), "\n"), " ")
 		m[k] = v
 	}
 	return m
 }
 
-func diffDumps(gp, rp string) []string {
-	g, r := readDump(gp), readDump(rp)
+func diffDumps(a, b []byte) []string {
+	g, r := readDump(a), readDump(b)
 	var out []string
 	keys := map[string]struct{}{}
 	for k := range g {

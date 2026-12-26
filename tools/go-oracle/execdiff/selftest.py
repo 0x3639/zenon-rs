@@ -39,6 +39,12 @@ CASES = [
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
     ("gossip-on-last-block", "-mode boundary -sporks none -gossip", "submit 323 refuse", DIVERGED, "send admission differs"),
+    # The state is compared line by line, and a dump that is no sorted list of all keys is an error.
+    ("dump-repeats-line", SHORT, "dump 2 repeat-line", DIVERGED, "line 2: key .* does not follow"),
+    ("dump-swaps-lines", SHORT, "dump 2 swap-lines", DIVERGED, "line 2: key .* does not follow"),
+    ("dump-drops-line", SHORT, "dump 2 drop-line", DIVERGED, "rust=<absent>"),
+    ("dump-without-value", SHORT, "dump 2 no-value", DIVERGED, "line 8 is no key and value"),
+    ("dump-miscounted", SHORT, "dump 2 miscount", DIVERGED, "1516 lines, but the node counted 1517"),
     ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
     # Flags that a run would ignore.
     ("unknown-mode", "-mode boundry", NO_FAULT, BROKEN, "unknown mode"),
