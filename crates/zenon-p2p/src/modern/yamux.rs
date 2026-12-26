@@ -692,15 +692,9 @@ async fn written(limit: Duration, write: impl Future<Output = io::Result<()>>) -
 /// `limit` and that silence has lasted: the remote is gone (go-yamux `startMeasureRTT`,
 /// `startKeepalive`).
 async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
-    let mut rounds = tokio::time::interval(period);
+    let mut rounds = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     for id in (0..=u32::MAX).cycle() {
-        // On a quick connection both are due at almost the same time; one ping is enough.
-        tokio::select! {
-            biased;
-            _ = rounds.tick() => {}
-            () = shared.silent_for(period) => {}
-        }
         let mut silent = false;
         let ping = shared.ping(id, limit);
         tokio::pin!(ping);
@@ -712,6 +706,12 @@ async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
         };
         if silent && outcome.is_err() {
             break;
+        }
+        // On a quick connection both are due at almost the same time; one ping is enough.
+        tokio::select! {
+            biased;
+            _ = rounds.tick() => {}
+            () = shared.silent_for(period) => {}
         }
     }
 }
@@ -1247,6 +1247,11 @@ mod tests {
             let server = YamuxSession::new(br, bw, YamuxRole::Server);
             let mut local = client.open_stream().await.unwrap();
             let mut remote = server.accept_stream().await.expect("remote stream");
+            // Once both are answered, so are the first pings of the sessions. One that cannot be
+            // sent any more because the other side is gone ends the session, with what is unread.
+            for session in [&client, &server] {
+                session.ping(77).await.unwrap();
+            }
 
             // No await point between the write and the reset / close, so the writer task sees both
             // frames queued at once.
