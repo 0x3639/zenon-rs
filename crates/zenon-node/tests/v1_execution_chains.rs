@@ -219,6 +219,10 @@ fn a_node_with_a_damaged_history_refuses_nothing() {
     for (wire, detailed) in momentums.by_ref().take(100) {
         node.import(wire, slot(&detailed)).expect("a momentum");
     }
+    // The node reads a momentum from memory until it is written, and from its cache afterwards.
+    node.chain.drain_storage().expect("write the history");
+    let cache = node.chain.hot_cache();
+    cache.clear_at_tx(cache.shard_tx_id(0));
     let segment = node.dir.path().join("history/seg_000000.dat");
     let length = std::fs::metadata(&segment).expect("the history").len();
     let mut file = std::fs::OpenOptions::new()
@@ -226,10 +230,10 @@ fn a_node_with_a_damaged_history_refuses_nothing() {
         .open(&segment)
         .expect("open the history");
     std::io::copy(&mut std::io::repeat(0).take(length), &mut file).expect("overwrite the history");
-    let failure = momentums
-        .find_map(|(wire, detailed)| node.import(wire, slot(&detailed)).err())
-        .expect("a momentum that needs the history");
-    assert!(matches!(failure, Failure::Broken(_)), "{failure:?}");
+    drop(file);
+    let (wire, next) = momentums.next().expect("one more momentum");
+    let verdict = node.import(wire, slot(&next));
+    assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
 }
 
 /// An error that the verifier calls internal can be a verdict: no pillar is elected between two slots.
