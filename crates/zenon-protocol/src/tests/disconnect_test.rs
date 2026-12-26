@@ -1,10 +1,11 @@
 //! What ends a peer's session and the reason it is told (go-zenon-v1
 //! `internal/protocol/manager.go` `HandlePeer` / `handleMessage`).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use tokio::time::{sleep, timeout, Duration, Instant};
-use zenon_common::types::{Hash, ZERO_HASH};
+use zenon_common::types::{Hash, HashHeight, ZERO_HASH};
 use zenon_nom::{
     encode_account_blocks, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
     DetailedMomentum, Momentum,
@@ -13,9 +14,11 @@ use zenon_p2p::{
     disc_reason_for_error, msg_pipe, BoxFuture, DiscReason, Msg, MsgPipeRw, MsgReadWriter,
     MsgReader, MsgWriter, P2pError,
 };
+use zenon_vm::verifier::VerifierError;
 
 use crate::clock::SteppedClock;
 use crate::downloader::MAX_HASH_FETCH;
+use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager};
 use crate::protocol::{
@@ -23,6 +26,7 @@ use crate::protocol::{
     BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG,
     NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG,
 };
+use crate::quarantine::PEER_QUARANTINE_MAX_PER_SUBNET;
 use crate::request_budget::{REQUEST_LOOKUP_BURST, REQUEST_MISS_COST};
 use crate::tests::announce_test::{linked_chain, MemChain};
 use crate::tests::{StubChainBridge, StubP2pPeer};
@@ -493,4 +497,39 @@ async fn reconnecting_does_not_refill_the_request_budget() {
         let _ = session.await;
     }
     pm.stop().await;
+}
+
+/// A verdict puts a peer into the bucket of the subnet it connected from, also when it has left
+/// since.
+#[tokio::test]
+async fn quarantine_knows_where_a_peer_came_from() {
+    let verdict = ProtocolError::side_chain_rejected(
+        HashHeight::default(),
+        VerifierError::MSignatureInvalid.into(),
+    );
+    for gone in [false, true] {
+        let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
+        pm.start();
+        let peer = StubP2pPeer::at(1, "203.0.113.7:40001");
+        let id = peer.id.to_string();
+        let (app, session) = connect(&pm, peer).await;
+        if gone {
+            app.close();
+            let _ = session.await;
+            assert!(pm.peers.peer(&id).is_none());
+        }
+        pm.reject_peer(&id, &verdict);
+        assert!(pm.quarantined(&id));
+        for i in 0..PEER_QUARANTINE_MAX_PER_SUBNET {
+            assert!(pm.quarantined(&id), "gone: {gone}, {i} others");
+            let ip = Some(IpAddr::from([203, 0, 1, i as u8]));
+            pm.quarantine.add_from(&i.to_string(), ip);
+        }
+        assert!(
+            !pm.quarantined(&id),
+            "gone: {gone}: not in the bucket of its subnet"
+        );
+        app.close();
+        pm.stop().await;
+    }
 }

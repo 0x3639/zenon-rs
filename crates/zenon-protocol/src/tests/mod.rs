@@ -85,6 +85,7 @@ impl ChainManager for StubChainBridge {
 /// Stub `p2p::Peer` with a fixed node ID and optional disconnect channel/hook.
 pub struct StubP2pPeer {
     pub id: NodeId,
+    pub addr: String,
     pub discs: Option<mpsc::UnboundedSender<DiscReason>>,
     pub on_disc: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -105,6 +106,17 @@ impl StubP2pPeer {
     pub fn new(id_byte: u8) -> Arc<Self> {
         Arc::new(Self {
             id: node_id_of(id_byte),
+            addr: "0.0.0.0:0".into(),
+            discs: None,
+            on_disc: Mutex::with_rank(None, lock_rank::L6),
+        })
+    }
+
+    /// A peer connected from `addr`.
+    pub fn at(id_byte: u8, addr: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: node_id_of(id_byte),
+            addr: addr.into(),
             discs: None,
             on_disc: Mutex::with_rank(None, lock_rank::L6),
         })
@@ -118,6 +130,7 @@ impl StubP2pPeer {
         (
             Arc::new(Self {
                 id: node_id_of(id_byte),
+                addr: "0.0.0.0:0".into(),
                 discs: Some(tx),
                 on_disc: Mutex::with_rank(on_disc, lock_rank::L6),
             }),
@@ -139,7 +152,7 @@ impl P2pPeer for StubP2pPeer {
     fn remote_addr(&self) -> RemoteAddr {
         RemoteAddr::Custom {
             network: "tcp".into(),
-            addr: "0.0.0.0:0".into(),
+            addr: self.addr.clone(),
         }
     }
     fn disconnect(&self, reason: DiscReason) {

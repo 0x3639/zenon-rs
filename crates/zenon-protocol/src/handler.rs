@@ -3,6 +3,7 @@
 //! (`protocol/handler.go`).
 
 mod integrated {
+    use std::net::IpAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Weak};
@@ -295,9 +296,10 @@ mod integrated {
             if !err.quarantines_peer() {
                 return;
             }
+            let ip = self.last_ip(id);
             let peer = {
                 let _guard = self.admission.lock();
-                self.quarantine.add(id);
+                self.quarantine.add_from(id, ip);
                 self.unregister_locked(id)
             };
             zinfo!(
@@ -310,6 +312,15 @@ mod integrated {
             if let Some(peer) = peer {
                 peer.p2p.disconnect(DiscReason::USELESS_PEER);
             }
+        }
+
+        /// The address a peer is connected from, or was last (`peerRemoteAddr`): a verdict can
+        /// come after the peer has left.
+        fn last_ip(&self, id: &str) -> Option<IpAddr> {
+            let connected = self.peers.peer(id);
+            connected
+                .and_then(|peer| peer.p2p.remote_addr().ip())
+                .or_else(|| self.budgets.last_ip(id))
         }
 
         pub fn report_import_failure(&self, id: &str, err: &ProtocolError) {
@@ -457,7 +468,8 @@ mod integrated {
                 "peer connected"
             );
 
-            let budget = self.budgets.open(&p.id, p.closed.clone());
+            let ip = p.p2p.remote_addr().ip();
+            let budget = self.budgets.open(&p.id, ip, p.closed.clone());
             p.set_request_budget(Some(Arc::new(budget)));
 
             let (td, head, genesis) = self.chainman.status();
@@ -523,7 +535,7 @@ mod integrated {
             let _ = msg.discard();
             if let Err(err) = &res {
                 if err.is_request_budget_exceeded() {
-                    self.quarantine.add(&p.id);
+                    self.quarantine.add_from(&p.id, self.last_ip(&p.id));
                     zinfo!(
                         target: targets::PROTOCOL,
                         peer_id = %p.id,

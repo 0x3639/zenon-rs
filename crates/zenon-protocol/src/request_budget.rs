@@ -9,6 +9,7 @@
 //! - Reply-byte bucket: `16 MiB/s`, `64 MiB` burst.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -286,12 +287,18 @@ impl RequestBudget {
     }
 }
 
+struct KnownPeer {
+    buckets: Arc<Buckets>,
+    /// Where it connected from last.
+    ip: Option<IpAddr>,
+}
+
 /// The budgets of the [`PEER_BUDGET_CACHE_CAP`] peers that connected last (`getOrCreateBudget`).
 ///
 /// A peer could otherwise refill its budget by connecting again. `peers` is an `L6` lock held for
 /// the lookup only.
 pub struct PeerBudgets {
-    peers: Mutex<LruMap<String, Arc<Buckets>>>,
+    peers: Mutex<LruMap<String, KnownPeer>>,
     now: NowFn,
 }
 
@@ -303,14 +310,25 @@ impl PeerBudgets {
         }
     }
 
-    /// The budget `id` left behind, or a full one, for a connection that ends when `closed` fires.
-    pub fn open(&self, id: &str, closed: Option<CancellationToken>) -> RequestBudget {
+    /// The budget `id` left behind, or a full one, for a connection from `ip` that ends when
+    /// `closed` fires.
+    pub fn open(
+        &self,
+        id: &str,
+        ip: Option<IpAddr>,
+        closed: Option<CancellationToken>,
+    ) -> RequestBudget {
         let mut peers = self.peers.lock();
-        let buckets = if let Some(known) = peers.get(id) {
-            Arc::clone(known)
+        let buckets = if let Some(known) = peers.get_mut(id) {
+            known.ip = ip.or(known.ip);
+            Arc::clone(&known.buckets)
         } else {
             let buckets = Buckets::new_default(Some(Arc::clone(&self.now)));
-            peers.put(id.to_string(), Arc::clone(&buckets));
+            let known = KnownPeer {
+                buckets: Arc::clone(&buckets),
+                ip,
+            };
+            peers.put(id.to_string(), known);
             buckets
         };
         RequestBudget {
@@ -318,6 +336,11 @@ impl PeerBudgets {
             buckets,
             wait: sleep_unless_closed(closed),
         }
+    }
+
+    /// The address `id` connected from last (`peerRemoteAddr`).
+    pub fn last_ip(&self, id: &str) -> Option<IpAddr> {
+        self.peers.lock().peek(id).and_then(|known| known.ip)
     }
 }
 
@@ -434,7 +457,7 @@ mod tests {
     fn peer_budgets_outlive_the_connection() {
         let clock = FakeClock::new();
         let budgets = PeerBudgets::new(clock.now_fn());
-        let first = budgets.open("a", None);
+        let first = budgets.open("a", None, None);
         assert_eq!(
             first.reserve_lookups(REQUEST_LOOKUP_BURST),
             Some(Duration::ZERO)
@@ -443,12 +466,12 @@ mod tests {
         assert_eq!(first.reserve_lookups(8192.0), Some(Duration::from_secs(1)));
         drop(first);
 
-        let again = budgets.open("a", None);
+        let again = budgets.open("a", None, None);
         assert_eq!(again.lookup_tokens(), -8192.0);
         clock.advance(Duration::from_secs(2));
         assert_eq!(again.reserve_lookups(8192.0), Some(Duration::ZERO));
         assert_eq!(again.lookup_tokens(), 0.0);
-        let other = budgets.open("b", None);
+        let other = budgets.open("b", None, None);
         assert_eq!(other.lookup_tokens(), REQUEST_LOOKUP_BURST);
     }
 
@@ -457,11 +480,11 @@ mod tests {
     async fn peer_budgets_wait_for_the_connection_at_hand() {
         let budgets = PeerBudgets::new(tokio_now());
         let (gone, open) = (CancellationToken::new(), CancellationToken::new());
-        let first = budgets.open("a", Some(gone.clone()));
+        let first = budgets.open("a", None, Some(gone.clone()));
         first.admit_lookups(REQUEST_LOOKUP_BURST).await.unwrap();
         gone.cancel();
         assert!(first.admit_lookups(1.0).await.is_err());
-        let again = budgets.open("a", Some(open.clone()));
+        let again = budgets.open("a", None, Some(open.clone()));
         again.admit_lookups(1.0).await.expect("paced, not refused");
         open.cancel();
         assert!(again.admit_lookups(8192.0).await.is_err());
@@ -470,8 +493,8 @@ mod tests {
     #[test]
     fn peer_budgets_forget_who_connected_longest_ago() {
         let budgets = PeerBudgets::new(FakeClock::new().now_fn());
-        let spend = |id: &str| budgets.open(id, None).reserve_lookups(1.0);
-        let left = |id: &str| budgets.open(id, None).lookup_tokens();
+        let spend = |id: &str| budgets.open(id, None, None).reserve_lookups(1.0);
+        let left = |id: &str| budgets.open(id, None, None).lookup_tokens();
         for i in 0..PEER_BUDGET_CACHE_CAP {
             spend(&i.to_string());
         }
@@ -485,6 +508,22 @@ mod tests {
         assert_eq!(left("0"), REQUEST_LOOKUP_BURST - 1.0);
         assert_eq!(left("2"), REQUEST_LOOKUP_BURST - 1.0);
         assert_eq!(left("1"), REQUEST_LOOKUP_BURST);
+    }
+
+    #[test]
+    fn peer_budgets_remember_the_last_address() {
+        let budgets = PeerBudgets::new(FakeClock::new().now_fn());
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        assert_eq!(budgets.last_ip("a"), None);
+        for (connected_from, last) in [
+            (None, None),
+            (ip("10.0.0.1"), ip("10.0.0.1")),
+            (None, ip("10.0.0.1")),
+            (ip("2001:db8::1"), ip("2001:db8::1")),
+        ] {
+            budgets.open("a", connected_from, None);
+            assert_eq!(budgets.last_ip("a"), last);
+        }
     }
 
     /// `TestTokenBucket_BackwardClockDoesNotRefill`.
