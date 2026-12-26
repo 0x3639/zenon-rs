@@ -46,9 +46,17 @@ cd "${TREE}"
 python3 "${HERE}/hook.py" "${TREE}" "${WORK}/hook"
 "${GO[@]}" -overlay "${WORK}/hook/overlay.json" -tags hook -o "${WORK}/bin/execdiff-hook" ./cmd/execdiff
 
-# The same dependency versions as the product: cargo only drops the packages that rsnode does not use.
-cp "${REPO}/Cargo.lock" "${HERE}/rsnode/Cargo.lock"
+# rsnode is built from a copy, because cargo writes a Cargo.lock next to it. The copy lies as deep below
+# STAGE as the original below the repository, so its relative paths lead to the links. The lock file is
+# the one of the product: cargo only drops the packages that rsnode does not use.
+STAGE="${WORK}/stage"
+RSNODE="${STAGE}/tools/go-oracle/execdiff/rsnode"
+mkdir -p "${RSNODE}/src"
+ln -sfn "${REPO}/crates" "${STAGE}/crates"
+ln -sfn "${REPO}/Cargo.toml" "${STAGE}/Cargo.toml"
+cp "${HERE}/rsnode/Cargo.toml" "${REPO}/Cargo.lock" "${RSNODE}/"
+cp "${HERE}/rsnode/src/main.rs" "${RSNODE}/src/"
 CARGO_TARGET_DIR="${WORK}/cargo" cargo build --release --jobs "${JOBS}" \
-  --manifest-path "${HERE}/rsnode/Cargo.toml"
+  --manifest-path "${RSNODE}/Cargo.toml"
 cp "${WORK}/cargo/release/execdiff-rsnode" "${WORK}/bin/rsnode"
 echo "built ${WORK}/bin/{execdiff,execdiff-hook,rsnode} (go-zenon-v1@${REFERENCE:0:12})"
