@@ -241,13 +241,16 @@ impl LegacyPeer {
             });
         }
 
-        let err = tokio::select! {
-            biased;
-            err = end_rx.recv() => err.expect("we hold a sender"),
-            // A task that does not panic says why it ends.
-            Some(Err(panic)) = tasks.join_next() => {
-                zerror!(target: targets::P2P, peer = %self, error = %panic, "peer task panicked");
-                P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR)
+        let err = loop {
+            tokio::select! {
+                biased;
+                err = end_rx.recv() => break err.expect("we hold a sender"),
+                Some(ended) = tasks.join_next() => {
+                    // A task that does not panic says itself why it ends, if that ends the session.
+                    let Err(panic) = ended else { continue };
+                    zerror!(target: targets::P2P, peer = %self, error = %panic, "peer task panicked");
+                    break P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR);
+                }
             }
         };
         zdebug!(target: targets::P2P, peer = %self, error = %err, "session ends");
