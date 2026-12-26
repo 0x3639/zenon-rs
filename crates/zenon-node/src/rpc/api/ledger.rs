@@ -1,22 +1,23 @@
 //! `"ledger"` JSON-RPC namespace (`rpc/api/ledger.go`).
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
-use zenon_abi::definition::{get_token_info, read_all_sporks, DefinitionError};
+use zenon_abi::definition::{get_token_info, DefinitionError};
 use zenon_chain::account::AccountStore;
-use zenon_chain::{Chain, ChainError, Genesis as _};
+use zenon_chain::{
+    AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis as _, ParkSlots, PriceGrace,
+    MAX_ADMISSION_REORG_WAIT,
+};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::storage::KvRead;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::{
-    is_embedded_address, Address, Hash, ZenonTokenStandard, SPORK_CONTRACT, TOKEN_CONTRACT,
-};
+use zenon_common::types::{is_embedded_address, Address, Hash, ZenonTokenStandard, TOKEN_CONTRACT};
 use zenon_nom::AccountBlock as NomAccountBlock;
-use zenon_vm::verifier::VerifierError;
-use zenon_vm::VmExecError;
+use zenon_vm::{VerifierError, VmExecError};
 
 use crate::rpc::api::block_param::parse_block_param;
 use crate::rpc::api::errors::{
@@ -48,6 +49,16 @@ pub const UNRECEIVED_MAX_OFFSET: u64 = 10_000;
 /// a timestamp within this distance of `i64::MAX` wraps around to a time before the epoch.
 const GO_ZERO_TIME_TO_UNIX: i64 = 62_135_596_800;
 
+/// Publishes that may wait for a reorg to end at the same time (`DefaultMaxParkedPublishes`).
+pub const MAX_PARKED_PUBLISHES: usize = 64;
+
+/// How long publishes wait for a momentum reorg (`publishAdmissionLimits`), so that a slow one
+/// can neither outlive the client's request nor tie up every RPC worker.
+struct PublishLimits {
+    max_wait: Duration,
+    park_slots: ParkSlots,
+}
+
 /// Implements the `"ledger"` JSON-RPC namespace.
 pub struct LedgerApi {
     z: Arc<dyn Zenon>,
@@ -56,25 +67,7 @@ pub struct LedgerApi {
     oversized: Arc<OversizedMomentums<(DetailedMomentum, usize)>>,
     /// The call being served: long reads end with it.
     ctx: RpcContext,
-}
-
-/// The refusal of a block acknowledging the momentum at `height`, which names the latest spork
-/// that momentum predates.
-fn stale_acknowledgement(store: &FrontierStore, height: u64) -> RpcCallError {
-    let refusal = "account-block momentum-acknowledged predates a spork enforced at the frontier \
-                   momentum";
-    let frontier = store.identifier().map_or(0, |id| id.height);
-    let sporks = read_all_sporks(&store.account_storage(SPORK_CONTRACT)).unwrap_or_default();
-    let latest = sporks
-        .into_iter()
-        .filter(|spork| spork.activated && spork.enforcement_height <= frontier)
-        // Genesis predates every spork.
-        .filter(|spork| height <= 1 || height < spork.enforcement_height)
-        .min_by_key(|spork| (Reverse(spork.enforcement_height), spork.id));
-    RpcCallError::default_code(match latest {
-        Some(spork) => format!("{refusal} (spork {})", spork.id),
-        None => refusal.to_owned(),
-    })
+    publish_limits: Arc<PublishLimits>,
 }
 
 impl LedgerApi {
@@ -86,6 +79,10 @@ impl LedgerApi {
             detailed_momentums_byte_budget: DETAILED_MOMENTUMS_BYTE_BUDGET,
             oversized: Arc::default(),
             ctx: RpcContext::default(),
+            publish_limits: Arc::new(PublishLimits {
+                max_wait: MAX_ADMISSION_REORG_WAIT,
+                park_slots: ParkSlots::new(MAX_PARKED_PUBLISHES),
+            }),
         }
     }
 
@@ -124,6 +121,15 @@ impl LedgerApi {
     }
 
     #[cfg(test)]
+    pub fn with_publish_limits(mut self, max_wait: Duration, max_parked: usize) -> Self {
+        self.publish_limits = Arc::new(PublishLimits {
+            max_wait,
+            park_slots: ParkSlots::new(max_parked),
+        });
+        self
+    }
+
+    #[cfg(test)]
     pub fn with_detailed_budget(mut self, budget: usize) -> Self {
         self.detailed_momentums_byte_budget = budget;
         self
@@ -146,47 +152,121 @@ impl LedgerApi {
         "LedgerApi"
     }
 
-    /// `ledger.publishRawTransaction`
-    pub fn publish_raw_transaction(&self, mut block: NomAccountBlock) -> Result<(), RpcCallError> {
-        let store = self.momentum_store()?;
-        let node_chain_id = self.chain.chain_identifier();
-        // The verifier refuses a missing chain identifier in its turn.
+    /// `ledger.publishRawTransaction`. Stops waiting when `cancel` fires.
+    pub fn publish_raw_transaction(
+        &self,
+        cancel: &CancellationToken,
+        block: &NomAccountBlock,
+    ) -> Result<(), RpcCallError> {
+        let policy = AdmissionWaitPolicy {
+            no_wait: false,
+            max_wait: self.publish_limits.max_wait,
+            park_slots: Some(&self.publish_limits.park_slots),
+            cancel: Some(cancel),
+        };
+        self.chain
+            .admit_account_block(policy, |attempt| Ok(self.publish_attempt(attempt, block)))
+            .unwrap_or_else(|err: ChainError| Err(self.publish_error(block, &err)))
+    }
+
+    /// One attempt of a publish (`publishRawTransactionAttempt`). Everything the answer depends
+    /// on is read in here, so that nothing seen in the middle of a reorg reaches the client.
+    fn publish_attempt(
+        &self,
+        attempt: &AdmissionAttempt<'_>,
+        block: &NomAccountBlock,
+    ) -> Result<(), RpcCallError> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
+        let node_chain_id = store
+            .get_frontier_momentum()
+            .ok()
+            .flatten()
+            .map(|momentum| momentum.chain_identifier)
+            .filter(|&id| id != 0)
+            .unwrap_or_else(|| self.chain.chain_identifier());
         if block.chain_identifier != 0 && block.chain_identifier != node_chain_id {
             return Err(RpcCallError::default_code(format!(
-                "the block has a different network Id ({}) from the node ({})",
-                block.chain_identifier, node_chain_id
+                "the block has a different network Id ({}) from the node ({node_chain_id})",
+                block.chain_identifier
             )));
         }
         if is_embedded_address(block.address) {
             return Err(err_embedded_address_not_allowed().into());
         }
-        check_token_id_valid(&self.chain, Some(block.token_standard))?;
+        if check_token_id_valid(&self.chain, Some(block.token_standard)).is_err() {
+            return Err(RpcCallError::default_code("data non existent"));
+        }
 
         // The node's single shared supervisor (no per-transaction VM supervisor allocation).
-        let acknowledged = block.momentum_acknowledged.height;
         let transaction = self
             .z
             .supervisor()
-            .apply_block(&mut block)
+            .apply_block(&mut block.copy())
             .map_err(|err| match err {
                 VmExecError::Verifier(VerifierError::AbMaStale(_)) => {
-                    stale_acknowledgement(&store, acknowledged)
+                    self.stale_acknowledgement_error(block)
                 }
-                other => RpcCallError::from_display(other),
+                VmExecError::Chain(err) => self.publish_error(block, &err),
+                err => RpcCallError::from_display(err),
             })?;
-
-        self.z
-            .broadcaster()
-            .create_account_block(transaction)
-            .map_err(|err| match err {
-                ChainError::PlasmaRatioIsWorse | ChainError::BlockPriceWorse => {
-                    RpcCallError::default_code("block has a worse price")
+        let applied = transaction.block.clone();
+        match attempt.insert("ledger - publish", transaction, PriceGrace::Strict) {
+            Ok(()) => {
+                if let Some(protocol) = self.z.protocol() {
+                    protocol.broadcast_account_block(&applied);
                 }
-                ChainError::HashTieBreak => RpcCallError::default_code(
-                    "chain: competing block lost uncommitted fork tie-break",
-                ),
-                other => RpcCallError::from_display(other),
+                Ok(())
+            }
+            // Submitted before: nothing to do, and peers have it.
+            Err(ChainError::BlockAlreadyInPool) => Ok(()),
+            Err(err) => Err(self.publish_error(block, &err)),
+        }
+    }
+
+    /// What a client is told about `err` (`formatPublishTxError`).
+    fn publish_error(&self, block: &NomAccountBlock, err: &ChainError) -> RpcCallError {
+        if err.is_stale_momentum_acknowledged() {
+            self.stale_acknowledgement_error(block)
+        } else if err.is_momentum_acknowledged_not_canonical() {
+            RpcCallError::from_display(VerifierError::AbMaMissing)
+        } else if matches!(err, ChainError::MomentumPoolClosed) {
+            RpcCallError::default_code("momentum pool closed")
+        } else {
+            RpcCallError::from_display(err)
+        }
+    }
+
+    /// Names the spork that the block's acknowledged momentum predates.
+    fn stale_acknowledgement_error(&self, block: &NomAccountBlock) -> RpcCallError {
+        const TEXT: &str = "account-block momentum-acknowledged predates a spork enforced at the \
+                            frontier momentum";
+        let acknowledged = block.momentum_acknowledged.height;
+        let spork_index = self.chain.spork_index();
+        let frontier = spork_index.frontier_height();
+        let enforced: Vec<_> = spork_index
+            .all_sporks()
+            .into_iter()
+            .filter(|spork| frontier > 1 && spork.activated && spork.enforcement_height <= frontier)
+            .collect();
+        let offending = enforced
+            .iter()
+            .rev()
+            .filter(|spork| acknowledged <= 1 || acknowledged < spork.enforcement_height)
+            // The first of several enforced at the same height.
+            .max_by_key(|spork| spork.enforcement_height)
+            .or_else(|| {
+                enforced
+                    .iter()
+                    .find(|spork| !spork_index.is_spork_active(&spork.id, acknowledged))
             })
+            .or(enforced.first());
+        RpcCallError::default_code(match offending {
+            Some(spork) => format!("{TEXT} (spork {})", spork.id),
+            None => TEXT.to_owned(),
+        })
     }
 
     /// `ledger.getUnconfirmedBlocksByAddress`
@@ -477,12 +557,14 @@ impl RpcService for LedgerApi {
         let z = Arc::clone(&self.z);
         let budget = self.detailed_momentums_byte_budget;
         let oversized = Arc::clone(&self.oversized);
+        let publish_limits = Arc::clone(&self.publish_limits);
         let make = move |ctx| LedgerApi {
             chain: z.chain(),
             z: Arc::clone(&z),
             detailed_momentums_byte_budget: budget,
             oversized: Arc::clone(&oversized),
             ctx,
+            publish_limits: Arc::clone(&publish_limits),
         };
 
         builder.method_inline("string", |_ctx, params| {
@@ -494,7 +576,8 @@ impl RpcService for LedgerApi {
         builder.method("publishRawTransaction", move |ctx, params| {
             let args = decode_params(&params, 0, 1)?;
             let block = parse_block_param(args.get(0).unwrap_or("null").as_bytes())?;
-            m(ctx).publish_raw_transaction(block)?;
+            let cancel = ctx.cancel.clone();
+            m(ctx).publish_raw_transaction(&cancel, &block)?;
             Ok(serde_json::Value::Null)
         });
 

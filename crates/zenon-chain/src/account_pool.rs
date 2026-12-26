@@ -9,8 +9,7 @@
 //! - **C6 hash-flooding safety**: all address/hash maps use [`PeerHashMap`]/[`PeerHashSet`]
 //!   (`RandomState` / SipHash-1-3).
 //! - **Lock-free `uncommitted_count: AtomicUsize` IBD fast-path**: when `uncommitted_count == 0`,
-//!   reads (`get_frontier_account_store`, `get_patch`, `get_all_uncommitted_account_blocks`,
-//!   `get_uncommitted_account_blocks_by_address`, `get_new_momentum_content`) bypass `ap_mu`,
+//!   reads (`get_frontier_account_store`, `get_patch`, `get_new_momentum_content`) bypass `ap_mu`,
 //!   `insert_momentum` skips manager rebuild/eviction, and `snapshot_uncommitted` skips
 //!   `AccountManager` cloning while keeping DP, recency, and `StableAccountView` 100%
 //!   observationally identical to the slow path.
@@ -19,10 +18,14 @@
 //! - **Atomic batch stack with explicit monotonic `batch_id: u64`**: groups `ContractReceive` +
 //!   `descendant_blocks` atomically so `add`, `pop`, `rebase`, and replacement drop or preserve
 //!   whole batches atomically with zero `Arc<dyn Db>` / `MergedDb` indirection.
+//!
+//! Admission, capacity and expiry follow go-zenon-v1 `internal/chain/account_pool.go`. They are
+//! this node's policy, not consensus: a block of a momentum goes through
+//! [`AccountPool::force_add_account_block_transaction`], which applies none of them.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -37,16 +40,20 @@ use zenon_common::types::{is_embedded_address, Address, Hash, HashHeight};
 use zenon_common::{zdebug, zerror, zinfo, zwarn};
 use zenon_nom::{
     account_block_rlp_length, encode_momentum, AccountBlock, AccountBlockTransaction,
-    DetailedMomentum, Momentum, MomentumContent, BLOCK_TYPE_CONTRACT_SEND,
-    BLOCK_TYPE_GENESIS_RECEIVE,
+    DetailedMomentum, Momentum, MomentumContent, BLOCK_TYPE_CONTRACT_RECEIVE,
+    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
 };
 use zenon_pow::dp::{DpError, DynamicPlasma};
-use zenon_store::{entry_by_height_key, height_by_hash_key, Patch, FRONTIER_IDENTIFIER_KEY};
+use zenon_store::{
+    entry_by_height_key, height_by_hash_key, Patch, ENTRY_BY_HEIGHT_PREFIX,
+    FRONTIER_IDENTIFIER_KEY, HEIGHT_BY_HASH_PREFIX,
+};
 
 use crate::account::AccountStore;
 use crate::acknowledgement_recency::{
     check_opt_requirement, AcknowledgementRequirement, CacheStoreAt,
 };
+use crate::admission_fence::{AdmissionFence, AdmissionTicket, AdmissionWaitPolicy};
 use crate::error::{is_acknowledgement_rejection, ChainError};
 use crate::indexes::{SporkIndex, BIT_DYNAMIC_PLASMA};
 use crate::interface::{InsertGuard, MomentumEventListener};
@@ -369,6 +376,19 @@ pub(crate) struct PoolLayer {
     pub(crate) patch: Arc<Patch>,
     /// Cumulative overlay map over `stable` up to and including this batch.
     pub(crate) cumulative: Arc<OverlayMap>,
+    /// Age and rebroadcast bookkeeping, kept while the batch stays pending.
+    pub(crate) progress: LayerProgress,
+}
+
+/// Local bookkeeping of one pending batch; never sent, hashed or validated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LayerProgress {
+    /// Committed momentum height at which the batch entered the pool.
+    pub(crate) admitted_at: u64,
+    /// Momentum height of the latest rebroadcast (`0` = never).
+    pub(crate) rebroadcast_last_sent: u64,
+    /// Rebroadcasts so far, capped by the caller's limit.
+    pub(crate) rebroadcast_attempts: u8,
 }
 
 pub(crate) struct AccountManager {
@@ -377,6 +397,11 @@ pub(crate) struct AccountManager {
     pub(crate) next_batch_id: u64,
     pub(crate) layers: Vec<PoolLayer>,
     pub(crate) blocks: PeerHashMap<u64, AccountBlock>,
+    /// Momentum height at which the oldest pending batch became the oldest: the start of the
+    /// expiry clock (`accountManager.headSinceHeight`). `0` never expires.
+    pub(crate) head_since: u64,
+    /// Position in [`PoolState::order`]; `0` for embedded contracts, which are never evicted.
+    pub(crate) order_seq: u64,
     /// Incremented whenever `rebuild_locked` publishes a rebased manager so callers (and
     /// failure-isolation tests) can distinguish rebuilt entries from untouched ones.
     pub(crate) generation: u64,
@@ -393,10 +418,18 @@ impl AccountManager {
             next_batch_id: 1,
             layers: Vec::new(),
             blocks: PeerHashMap::default(),
+            head_since: 0,
+            order_seq: 0,
             generation: 0,
             #[cfg(test)]
             hide_patches: false,
         })
+    }
+
+    /// Pending `(blocks, batches)`; a batch counts once however many descendants it has.
+    #[inline]
+    fn counts(&self) -> (usize, usize) {
+        (self.blocks.len(), self.layers.len())
     }
 
     #[inline]
@@ -448,9 +481,42 @@ impl AccountManager {
         None
     }
 
+    /// The state changes of the pending batch `identifier`, without the entries [`Self::push`]
+    /// adds for its blocks (`chain.extractAccountStatePatch`).
+    fn get_state_changes(&self, identifier: HashHeight) -> Option<Patch> {
+        let mut changes = Patch::new();
+        for (key, value) in self.get_patch(identifier)?.iter() {
+            if [
+                FRONTIER_IDENTIFIER_KEY,
+                HEIGHT_BY_HASH_PREFIX,
+                ENTRY_BY_HEIGHT_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            {
+                continue;
+            }
+            match value {
+                Some(value) => changes.put(key, value),
+                None => changes.delete(key),
+            }
+        }
+        Some(changes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn add(
         &mut self,
         transaction: &mut AccountBlockTransaction,
+    ) -> Result<(), ChainError> {
+        self.push(transaction, LayerProgress::default())
+    }
+
+    /// Appends one atomic batch on top of the account's frontier.
+    fn push(
+        &mut self,
+        transaction: &mut AccountBlockTransaction,
+        progress: LayerProgress,
     ) -> Result<(), ChainError> {
         let mut patch = transaction.steal_changes();
         let commits = transaction.blocks();
@@ -502,6 +568,7 @@ impl AccountManager {
             heights,
             patch: Arc::new(patch),
             cumulative: Arc::new(next_cum),
+            progress,
         });
 
         let block = transaction.block.copy();
@@ -589,8 +656,6 @@ impl AccountManager {
         }
 
         // Validate contiguous chaining and zero partial-batch splits BEFORE mutating `self`.
-        let mut cur_cum = OverlayMap::new();
-        let mut rebuilt_layers = Vec::with_capacity(self.layers.len() - surviving_start);
         let mut expected_prev = new_stable_id;
 
         for layer in &self.layers[surviving_start..] {
@@ -600,25 +665,48 @@ impl AccountManager {
                     layer.identifier, layer.previous, expected_prev
                 )));
             }
-            for (k, opt_v) in layer.patch.iter() {
-                cur_cum.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
-            }
             expected_prev = layer.identifier;
-            rebuilt_layers.push(PoolLayer {
-                batch_id: layer.batch_id,
-                identifier: layer.identifier,
-                previous: layer.previous,
-                descendant_ids: layer.descendant_ids.clone(),
-                heights: layer.heights.clone(),
-                patch: Arc::clone(&layer.patch),
-                cumulative: Arc::new(cur_cum.clone()),
-            });
         }
 
-        self.stable = new_stable;
-        self.stable_id = new_stable_id;
-        self.layers = rebuilt_layers;
+        self.retain_batches(
+            surviving_start..self.layers.len(),
+            new_stable,
+            new_stable_id,
+        );
         Ok(())
+    }
+
+    /// Keeps only the pending batches `range`, on top of `stable`, which the first of them must
+    /// link to.
+    fn retain_batches(
+        &mut self,
+        range: Range<usize>,
+        stable: Arc<dyn KvRead + Send + Sync>,
+        stable_id: HashHeight,
+    ) {
+        self.layers.truncate(range.end);
+        if range.start > 0 {
+            let mut cumulative = OverlayMap::new();
+            self.layers = self
+                .layers
+                .drain(range.start..)
+                .map(|layer| {
+                    for (k, opt_v) in layer.patch.iter() {
+                        cumulative.insert(k.to_vec(), opt_v.map(|v| v.to_vec()));
+                    }
+                    PoolLayer {
+                        batch_id: layer.batch_id,
+                        cumulative: Arc::new(cumulative.clone()),
+                        ..layer
+                    }
+                })
+                .collect();
+        }
+        self.stable = stable;
+        self.stable_id = stable_id;
+        let top = self.frontier_identifier().height;
+        self.blocks
+            .retain(|&height, _| height > stable_id.height && height <= top);
     }
 
     #[cfg(test)]
@@ -642,6 +730,8 @@ impl AccountManager {
             next_batch_id: self.next_batch_id,
             layers: self.layers.clone(),
             blocks,
+            head_since: self.head_since,
+            order_seq: self.order_seq,
             generation: self.generation,
             #[cfg(test)]
             hide_patches: self.hide_patches,
@@ -663,10 +753,129 @@ enum SnapshotKind {
 /// undone after a failed insertion (`chain.UncommittedSnapshot`).
 pub struct UncommittedSnapshot {
     kind: SnapshotKind,
+    /// Taken while a reorg was running, so of a pool in an intermediate state.
+    during_reorg: bool,
+}
+
+/// The pool as it was when the running reorg started (`AccountPool.BeginReorgWindow`).
+pub(crate) struct ReorgWindow {
+    /// Committed momentum at that time, if it could be read.
+    frontier: Option<HashHeight>,
+    managers: PeerHashMap<Address, AccountManager>,
+    /// Index of the first batch of an account that is still pending for readers; 0 if absent.
+    first_listed: PeerHashMap<Address, usize>,
+}
+
+impl ReorgWindow {
+    /// Stops listing what a momentum with `blocks` confirmed or put another block in place of
+    /// (`AccountPool.reconcileMomentumCommittedAt`).
+    fn confirm(&mut self, blocks: &[AccountBlock]) {
+        let mut confirmed: PeerHashMap<Address, HashHeight> = PeerHashMap::default();
+        for block in blocks {
+            let highest = confirmed.entry(block.address).or_default();
+            if block.height > highest.height {
+                *highest = block.identifier();
+            }
+        }
+        for (address, confirmed) in confirmed {
+            let Some(manager) = self.managers.get(&address) else {
+                continue;
+            };
+            let first = self.first_listed.entry(address).or_default();
+            *first += manager.layers[*first..]
+                .iter()
+                .take_while(|layer| layer.identifier.height <= confirmed.height)
+                .count();
+            if manager
+                .layers
+                .get(*first)
+                .is_some_and(|layer| layer.previous != confirmed)
+            {
+                *first = manager.layers.len();
+            }
+        }
+    }
+
+    /// The pending blocks of `address` above `confirmed_height`, for readers.
+    fn listed(&self, address: Address, confirmed_height: u64) -> Vec<AccountBlock> {
+        let Some(manager) = self.managers.get(&address) else {
+            return Vec::new();
+        };
+        let first = self.first_listed.get(&address).copied().unwrap_or(0);
+        manager.layers[first..]
+            .iter()
+            .flat_map(|layer| &layer.heights)
+            .filter(|&&height| height > confirmed_height)
+            .filter_map(|height| manager.blocks.get(height))
+            .map(AccountBlock::copy)
+            .collect()
+    }
+}
+
+/// Price floor a user block must meet when it is appended to its account's pending chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceGrace {
+    /// Only the frontier momentum's prices.
+    Strict,
+    /// Also the prices of the frontier's parent. For gossip: a block sent just before the price
+    /// rose reaches this node just after, and refusing it would lose it.
+    ParentMomentum,
+}
+
+/// Which rules an insertion is subject to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// A block of a momentum being applied: only its link to the account chain is checked.
+    Forced,
+    /// A block from a user, a peer or this node: every pool rule applies.
+    Checked {
+        grace: PriceGrace,
+        /// Taken before the block was checked; `None` from callers that hold no ticket.
+        ticket: Option<AdmissionTicket>,
+    },
+}
+
+/// A pending block and the committed momentum height at which it entered the pool
+/// (`chain.UncommittedBlockMeta`).
+#[derive(Debug, Clone)]
+pub struct UncommittedBlockMeta {
+    pub block: AccountBlock,
+    pub admitted_at_height: u64,
+}
+
+/// What a rebroadcaster needs to know about a user account's oldest pending block, without
+/// copying the block (`chain.UncommittedHeadPeek`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UncommittedHeadPeek {
+    pub address: Address,
+    pub hash: Hash,
+    pub height: u64,
+    pub momentum_acknowledged: HashHeight,
+    pub fused_plasma: u64,
+    pub difficulty: u64,
+    pub base_plasma: u64,
+    pub admitted_at_height: u64,
+    pub rebroadcast_last_sent: u64,
+    pub rebroadcast_attempts: u8,
+}
+
+/// Names a user account's oldest pending block (`chain.UncommittedHeadRef`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UncommittedHeadRef {
+    pub address: Address,
+    pub hash: Hash,
 }
 
 pub(crate) struct PoolState {
     pub(crate) managers: PeerHashMap<Address, AccountManager>,
+    /// User accounts in `managers` by the order they entered the pool, oldest first
+    /// (`AccountPool.evictOrder`).
+    order: BTreeMap<u64, Address>,
+    last_order_seq: u64,
+    /// Set while a reorg is running.
+    window: Option<ReorgWindow>,
+    /// The last [`AccountPool::prune_after_rollback_locked`] could not read all it needed.
+    prune_again: bool,
     pub(crate) dynamic_plasma: Option<DynamicPlasma>,
     pub(crate) cache_at: Option<CacheStoreAt>,
     pub(crate) spork_index: Option<Arc<SporkIndex>>,
@@ -675,6 +884,27 @@ pub(crate) struct PoolState {
     pub(crate) oversized_reported: LruMap<Hash, ()>,
     #[cfg(test)]
     pub(crate) warning_sink: Option<Vec<String>>,
+}
+
+impl PoolState {
+    /// Stores `manager`, keeping its place in the eviction order if it already had one.
+    fn attach_manager(&mut self, address: Address, mut manager: AccountManager) {
+        self.detach_manager(address);
+        if !is_embedded_address(address) {
+            if manager.order_seq == 0 {
+                self.last_order_seq += 1;
+                manager.order_seq = self.last_order_seq;
+            }
+            self.order.insert(manager.order_seq, address);
+        }
+        self.managers.insert(address, manager);
+    }
+
+    fn detach_manager(&mut self, address: Address) -> Option<AccountManager> {
+        let manager = self.managers.remove(&address)?;
+        self.order.remove(&manager.order_seq);
+        Some(manager)
+    }
 }
 
 /// Concrete in-memory account-block pool layering per-address atomic batch overlays on top of a
@@ -688,6 +918,11 @@ pub struct AccountPool {
     /// Exact count of uncommitted blocks currently held across all managers; enables the
     /// lock-free `uncommitted_count == 0` IBD fast-path.
     uncommitted_count: AtomicUsize,
+    /// Pending batches across all managers, what the pool-wide block cap counts
+    /// (`AccountPool.totalBlocks`). Written only under `ap_mu`.
+    uncommitted_batches: AtomicUsize,
+    /// Changes under `ap_mu`, together with `PoolState::window`.
+    fence: AdmissionFence,
 }
 
 /// Type alias preserving the v1 name for ergonomic migration.
@@ -708,6 +943,10 @@ impl AccountPool {
             ap_mu: Mutex::with_rank(
                 PoolState {
                     managers: PeerHashMap::default(),
+                    order: BTreeMap::new(),
+                    last_order_seq: 0,
+                    window: None,
+                    prune_again: false,
                     dynamic_plasma: None,
                     cache_at: None,
                     spork_index: None,
@@ -720,6 +959,8 @@ impl AccountPool {
                 lock_rank::L4,
             ),
             uncommitted_count: AtomicUsize::new(0),
+            uncommitted_batches: AtomicUsize::new(0),
+            fence: AdmissionFence::new(),
         })
     }
 
@@ -770,16 +1011,34 @@ impl AccountPool {
         };
         manager.pop()?;
         if manager.blocks.is_empty() && manager.layers.is_empty() {
-            state.managers.remove(&address);
+            state.detach_manager(address);
         }
         self.sync_uncommitted_count(&state);
         Ok(())
     }
 
-    #[inline]
+    /// Recounts every manager; for changes that may touch any number of accounts.
     fn sync_uncommitted_count(&self, state: &PoolState) {
-        let total: usize = state.managers.values().map(|m| m.blocks.len()).sum();
-        self.uncommitted_count.store(total, Ordering::Release);
+        let (blocks, batches) = state
+            .managers
+            .values()
+            .map(AccountManager::counts)
+            .fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+        self.uncommitted_count.store(blocks, Ordering::Release);
+        self.uncommitted_batches.store(batches, Ordering::Release);
+    }
+
+    /// Accounts for one manager going from `before` to `after`, both as [`AccountManager::counts`],
+    /// so that a single admission does not cost a walk over the whole pool.
+    fn adjust_uncommitted_count(&self, before: (usize, usize), after: (usize, usize)) {
+        for (total, before, after) in [
+            (&self.uncommitted_count, before.0, after.0),
+            (&self.uncommitted_batches, before.1, after.1),
+        ] {
+            // Only ever written under `ap_mu`, so load + store is not a lost update.
+            let next = total.load(Ordering::Acquire) + after - before;
+            total.store(next, Ordering::Release);
+        }
     }
 
     /// Recomputes the cached Dynamic Plasma pricing context from the committed frontier momentum
@@ -877,14 +1136,14 @@ impl AccountPool {
         state: &'a mut PoolState,
         address: Address,
     ) -> Result<&'a mut AccountManager, ChainError> {
-        match state.managers.entry(address) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let stable_kv = self.stable.get_stable_account_kv(address);
-                let mgr = AccountManager::new(stable_kv)?;
-                Ok(entry.insert(mgr))
-            }
+        if !state.managers.contains_key(&address) {
+            let stable_kv = self.stable.get_stable_account_kv(address);
+            state.attach_manager(address, AccountManager::new(stable_kv)?);
         }
+        Ok(state
+            .managers
+            .get_mut(&address)
+            .expect("manager was just attached"))
     }
 
     /// Returns a lightweight read-only [`PoolAccountStore`] directly over `address`'s confirmed
@@ -908,133 +1167,24 @@ impl AccountPool {
         AccountStore::new(address, manager.frontier_view())
     }
 
-    fn can_rollback_locked(
-        &self,
+    /// Checks that `previous` is a point the pending chain can be cut at.
+    ///
+    /// `previous` MUST land on either the stable base or an existing atomic batch head;
+    /// forking strictly inside a multi-block ContractReceive+descendants layer cannot be
+    /// popped atomically and must be refused BEFORE mutating the pool (Bend pool_recency Laws 8/10).
+    fn check_fork_point_locked(
         state: &PoolState,
-        block: &AccountBlock,
+        address: Address,
+        previous: HashHeight,
     ) -> Result<(), ChainError> {
-        let address = block.address;
-        let identifier = block.identifier();
-        let previous = block.previous();
-
-        let stable = self.get_stable_account_store(address);
-        let stable_identifier = stable.identifier()?;
-
-        // Can't insert at all since it's too old.
-        if stable_identifier.height >= identifier.height {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = "older than stable identifier",
-                stable_identifier = ?stable_identifier,
-                "failed to insert account-block-transaction"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:older than stable identifier; stable-identifier:{stable_identifier:?}; identifier:{identifier:?}"
-            )));
-        }
-
-        // A batch may start below the block's own height, so check previous against stable too.
-        if previous.height < stable_identifier.height {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = "previous below stable identifier",
-                stable_identifier = ?stable_identifier,
-                "failed to insert account-block-transaction"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:previous below stable identifier; stable-identifier:{stable_identifier:?}; identifier:{identifier:?}"
-            )));
-        }
-
-        let frontier = self.get_frontier_account_store_locked(state, address);
-        let frontier_identifier = frontier.identifier()?;
-
-        // The zero identifier opens an account and has no predecessor block to match.
-        if previous.height == 0 {
-            if previous != HashHeight::ZERO {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    header = ?block.header(),
-                    reason = "previous mismatch",
-                    frontier_identifier = ?frontier_identifier,
-                    "failed to insert account-block-transaction"
-                );
-                return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                    "reason:missing previous; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                )));
-            }
-            return Ok(());
-        }
-
-        let true_previous = frontier.by_height(previous.height).map_err(|err| {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = %err,
-                frontier_identifier = ?frontier_identifier,
-                "failed to insert account-block-transaction"
-            );
-            ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:{err}; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-            ))
-        })?;
-        let Some(true_previous) = true_previous else {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = "no previous",
-                frontier_identifier = ?frontier_identifier,
-                "failed to insert account-block-transaction"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:missing previous; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-            )));
-        };
-        if true_previous.identifier() != previous {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = "previous mismatch",
-                frontier_identifier = ?frontier_identifier,
-                "failed to insert account-block-transaction"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:previous mismatch; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-            )));
-        }
-
-        // `previous` MUST land on either the stable base or an existing atomic batch head;
-        // forking strictly inside a multi-block ContractReceive+descendants layer cannot be
-        // popped atomically and must be refused BEFORE mutating the pool (Bend pool_recency Laws 8/10).
-        let is_batch_boundary = match Self::lookup_account_manager_locked(state, address) {
-            Some(mgr) => {
+        let is_batch_boundary =
+            Self::lookup_account_manager_locked(state, address).is_some_and(|mgr| {
                 previous == mgr.stable_id
                     || mgr.layers.iter().any(|layer| layer.identifier == previous)
-            }
-            None => previous == stable_identifier,
-        };
+            });
         if !is_batch_boundary {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?block.header(),
-                reason = "previous inside atomic batch",
-                frontier_identifier = ?frontier_identifier,
-                "failed to insert account-block-transaction"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:previous inside atomic batch; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-            )));
+            return Err(ChainError::AccountBlockGap);
         }
-
         Ok(())
     }
 
@@ -1047,12 +1197,12 @@ impl AccountPool {
             return higher_priced_block(dp, a, b);
         }
 
-        let a_lhs = a.total_plasma.wrapping_mul(b.base_plasma);
-        let b_rhs = b.total_plasma.wrapping_mul(a.base_plasma);
+        let a_lhs = u128::from(a.total_plasma) * u128::from(b.base_plasma);
+        let b_rhs = u128::from(b.total_plasma) * u128::from(a.base_plasma);
         if a_lhs < b_rhs {
-            return Err(ChainError::PlasmaRatioIsWorse);
+            return Err(ChainError::BlockPriceWorse);
         } else if a_lhs == b_rhs && a.hash.bytes() >= b.hash.bytes() {
-            return Err(ChainError::HashTieBreak);
+            return Err(ChainError::ForkLostTieBreak);
         }
         Ok(())
     }
@@ -1064,18 +1214,62 @@ impl AccountPool {
         Self::higher_priority_with_dp(plasma, a, b)
     }
 
+    /// Applies the momentum-acknowledged recency rule to a block entering the pool.
+    ///
+    /// A rule that could not be read is read again for every block, so one failed read does not
+    /// keep refusing user blocks until the next momentum.
     fn check_acknowledgement_locked(
+        &self,
         state: &mut PoolState,
         block: &AccountBlock,
     ) -> Result<(), ChainError> {
+        if is_embedded_address(block.address) {
+            return Ok(());
+        }
+        if state.acknowledgement_err.is_some() {
+            self.refresh_acknowledgement_locked(state);
+        }
         if let Some(ref err) = state.acknowledgement_err {
-            if !is_embedded_address(block.address) {
-                return Err(ChainError::Other(format!(
-                    "momentum-acknowledged recency rule unreadable at the frontier: {err}"
-                )));
-            }
+            return Err(ChainError::Shared(Arc::clone(err)));
         }
         check_opt_requirement(state.acknowledgement.as_mut(), block)
+    }
+
+    /// Prices of the frontier's parent momentum, under the frontier's plasma configuration
+    /// (`MomentumStore.FrontierParentPrices`). `None` when there is no readable parent.
+    fn parent_dynamic_plasma(&self, frontier_plasma: DynamicPlasma) -> Option<DynamicPlasma> {
+        let store = self.stable.get_frontier_momentum_store()?;
+        let frontier = store.get_frontier_momentum().ok()??;
+        if frontier.height <= 1 {
+            return None;
+        }
+        let parent = store.get_momentum_by_height(frontier.height - 1).ok()??;
+        (parent.hash == frontier.previous_hash)
+            .then(|| DynamicPlasma::new(&parent, *frontier_plasma.config()))
+    }
+
+    /// Refuses a user block that pays less than the floor price: it could never be confirmed
+    /// at the current price and would only block its account until it expires.
+    fn check_append_price_locked(
+        &self,
+        state: &PoolState,
+        block: &AccountBlock,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        let Some(plasma) = state.dynamic_plasma else {
+            return Ok(());
+        };
+        if block.base_plasma == 0 || plasma.valid_price(block) {
+            return Ok(());
+        }
+        if grace == PriceGrace::ParentMomentum
+            && self
+                .parent_dynamic_plasma(plasma)
+                .is_some_and(|parent| parent.valid_price(block))
+        {
+            return Ok(());
+        }
+        Err(ChainError::BlockPriceTooSmall)
     }
 
     pub(crate) fn check_uncommitted_blocks_count_locked(
@@ -1083,268 +1277,262 @@ impl AccountPool {
         state: &PoolState,
         address: Address,
     ) -> Result<(), ChainError> {
-        let frontier = self
-            .get_frontier_account_store_locked(state, address)
-            .frontier()
-            .map_err(|err| {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = %err,
-                    "failed to get frontier block"
-                );
-                ChainError::FailedToAddAccountBlockTransaction(format!(
-                    "reason:{err}; address:{address}"
-                ))
-            })?;
-        let stable_frontier = self
-            .get_stable_account_store(address)
-            .frontier()
-            .map_err(|err| {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    reason = %err,
-                    "failed to get stable frontier block"
-                );
-                ChainError::FailedToAddAccountBlockTransaction(format!(
-                    "reason:{err}; address:{address}"
-                ))
-            })?;
-        let Some(frontier) = frontier else {
-            return Ok(());
-        };
-        // A never-committed account has no stable frontier yet; treat it as height 0.
-        let stable_height = stable_frontier.map_or(0, |b| b.height);
-        let uncommitted_block_count = frontier.height.saturating_sub(stable_height);
-        if uncommitted_block_count.saturating_add(1)
-            > self.params.max_uncommitted_blocks_per_account
-            || uncommitted_block_count >= self.params.max_uncommitted_blocks_per_account
-        {
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                address = %address,
-                "max uncommitted blocks per account reached"
-            );
-            return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason: max uncommitted blocks per account reached; address:{address}"
-            )));
+        let pending = state
+            .managers
+            .get(&address)
+            .map_or(0, |manager| manager.layers.len() as u64);
+        if pending >= self.params.max_uncommitted_blocks_per_account {
+            return Err(ChainError::UncommittedPoolFull);
         }
         Ok(())
+    }
+
+    /// Makes room for one more block of the user account `incoming` under the pool-wide caps by
+    /// dropping whole user accounts, oldest first (`AccountPool.evictForUserAdmissionLocked`).
+    ///
+    /// Embedded contracts count against the caps but are never dropped. If dropping every other
+    /// user account were not enough, nothing is dropped and the block is refused.
+    fn make_room_for_user_block_locked(
+        &self,
+        state: &mut PoolState,
+        incoming: Address,
+    ) -> Result<(), ChainError> {
+        let needs_account = !state.managers.contains_key(&incoming);
+        let mut accounts = state.managers.len();
+        let mut batches = self.uncommitted_batches.load(Ordering::Acquire);
+        let full = |accounts: usize, batches: usize| {
+            (needs_account && accounts >= self.params.max_uncommitted_accounts)
+                || batches >= self.params.max_uncommitted_blocks_total
+        };
+
+        let mut victims = Vec::new();
+        for &address in state.order.values() {
+            if !full(accounts, batches) {
+                break;
+            }
+            if address == incoming {
+                continue;
+            }
+            let Some(manager) = state.managers.get(&address) else {
+                continue;
+            };
+            victims.push(address);
+            accounts -= 1;
+            batches -= manager.layers.len();
+        }
+        if full(accounts, batches) {
+            return Err(ChainError::UncommittedPoolFull);
+        }
+        for address in victims {
+            self.evict_account_locked(state, address, "account pool is full");
+        }
+        Ok(())
+    }
+
+    fn evict_account_locked(&self, state: &mut PoolState, address: Address, reason: &str) {
+        let Some(manager) = state.detach_manager(address) else {
+            return;
+        };
+        self.adjust_uncommitted_count(manager.counts(), (0, 0));
+        zinfo!(
+            target: targets::CHAIN,
+            module = "account-pool",
+            address = %address,
+            num_uncommitted = manager.blocks.len(),
+            head_since = manager.head_since,
+            reason = reason,
+            "evicting pending account-blocks"
+        );
+    }
+
+    /// Drops user accounts whose oldest pending block has not been confirmed for
+    /// `uncommitted_user_block_ttl` momentums (`AccountPool.pruneExpiredLocked`).
+    ///
+    /// Only under Dynamic Plasma, where a block below a rising price floor would otherwise stay,
+    /// and block its account, forever.
+    fn evict_expired_user_accounts_locked(&self, state: &mut PoolState, frontier_height: u64) {
+        let ttl = self.params.uncommitted_user_block_ttl;
+        if ttl == 0 || frontier_height <= 1 || state.dynamic_plasma.is_none() {
+            return;
+        }
+        let expired: Vec<Address> = state
+            .order
+            .values()
+            .copied()
+            .filter(|address| {
+                state.managers.get(address).is_some_and(|manager| {
+                    manager.head_since != 0
+                        && frontier_height.saturating_sub(manager.head_since) >= ttl
+                })
+            })
+            .collect();
+        for address in expired {
+            self.evict_account_locked(state, address, "unconfirmed for too long");
+        }
     }
 
     pub(crate) fn add_account_block_transaction_locked(
         &self,
         state: &mut PoolState,
-        mut transaction: AccountBlockTransaction,
-        force_add: bool,
+        transaction: AccountBlockTransaction,
+        admission: Admission,
     ) -> Result<(), ChainError> {
         let address = transaction.block.address;
-        let identifier = transaction.block.identifier();
-        let previous = transaction.block.previous();
         let header = transaction.block.header();
+        let before = state
+            .managers
+            .get(&address)
+            .map_or((0, 0), AccountManager::counts);
+        let res = self.insert_transaction_locked(state, transaction, admission);
 
-        if !force_add {
-            if let Err(err) = Self::check_acknowledgement_locked(state, &transaction.block) {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    header = ?header,
-                    reason = %err,
-                    "rejecting account-block that fails the momentum-acknowledged recency rule"
-                );
-                return Err(err);
-            }
+        let after = state
+            .managers
+            .get(&address)
+            .map_or((0, 0), AccountManager::counts);
+        self.adjust_uncommitted_count(before, after);
+        if after.1 == 0 {
+            state.detach_manager(address);
         }
-
-        let frontier = self.get_frontier_account_store_locked(state, address);
-        let frontier_identifier = frontier.identifier()?;
-
-        // Fast-forward insert on top of chain.
-        if previous == frontier_identifier {
-            if !force_add && !is_embedded_address(address) {
-                self.check_uncommitted_blocks_count_locked(state, address)?;
-            }
-            zinfo!(
+        match res {
+            Ok(()) => zinfo!(
                 target: targets::CHAIN,
                 module = "account-pool",
                 header = ?header,
-                "fast-forward inserting account-block"
-            );
-            let res = self
-                .get_account_manager_locked(state, address)?
-                .add(&mut transaction);
-            self.sync_uncommitted_count(state);
-            return res;
-        }
-
-        // Already inserted check.
-        let true_block = frontier.by_height(identifier.height).map_err(|err| {
-            zinfo!(
+                forced = (admission == Admission::Forced),
+                "inserted account-block"
+            ),
+            Err(ref err) => zinfo!(
                 target: targets::CHAIN,
                 module = "account-pool",
                 header = ?header,
                 reason = %err,
-                frontier_identifier = ?frontier_identifier,
                 "failed to insert account-block-transaction"
-            );
-            ChainError::FailedToAddAccountBlockTransaction(format!(
-                "reason:{err}; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-            ))
-        })?;
+            ),
+        }
+        res
+    }
+
+    /// Checks run in go-zenon-v1's order, so that a block breaking several rules is refused with
+    /// the same error (`AccountPool.addAccountBlockTransaction`).
+    fn insert_transaction_locked(
+        &self,
+        state: &mut PoolState,
+        mut transaction: AccountBlockTransaction,
+        admission: Admission,
+    ) -> Result<(), ChainError> {
+        let force_add = admission == Admission::Forced;
+        let address = transaction.block.address;
+        let identifier = transaction.block.identifier();
+        let previous = check_block_links(&transaction.block)?;
+        let is_user = !is_embedded_address(address);
+        match admission {
+            // The reorg itself inserts the blocks of the momentums it applies.
+            Admission::Forced => self.fence.halted_error().map_or(Ok(()), Err)?,
+            Admission::Checked { ticket, .. } => self.fence.validate(ticket)?,
+        }
+
+        let committed = self.get_stable_account_store(address).identifier()?;
+        if previous.height < committed.height {
+            return Err(ChainError::AccountHeightAlreadyConfirmed);
+        }
+        if !force_add {
+            self.check_acknowledgement_locked(state, &transaction.block)?;
+        }
+
+        let admitted_at = self.committed_frontier().map_or(0, |id| id.height);
+        let progress = LayerProgress {
+            admitted_at,
+            ..LayerProgress::default()
+        };
+        let frontier = self.get_frontier_account_store_locked(state, address);
+
+        // Fast-forward insert on top of chain.
+        if previous == frontier.identifier()? {
+            if let Admission::Checked { grace, .. } = admission {
+                if is_user {
+                    self.check_append_price_locked(state, &transaction.block, grace)?;
+                    self.check_uncommitted_blocks_count_locked(state, address)?;
+                    self.make_room_for_user_block_locked(state, address)?;
+                }
+            }
+            let manager = self.get_account_manager_locked(state, address)?;
+            if manager.layers.is_empty() {
+                manager.head_since = admitted_at;
+            }
+            return manager.push(&mut transaction, progress);
+        }
+
+        // Already inserted check. Comes before the fork point check: applying a momentum adds the
+        // descendants of a pending batch again on their own.
+        let true_block = frontier.by_height(identifier.height)?;
         let is_same_identifier = true_block
             .as_ref()
             .is_some_and(|tb| tb.identifier() == identifier);
         if is_same_identifier {
-            let same_bytes = true_block
+            let true_block = true_block
                 .as_ref()
-                .is_some_and(|tb| tb.equal_bytes(&transaction.block));
-            if !force_add || same_bytes {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    header = ?header,
-                    "account-block is already inserted"
-                );
-                return Ok(());
-            }
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?header,
-                "replacing account-block with different bytes but same identifier"
-            );
-        }
-
-        self.can_rollback_locked(state, &transaction.block)?;
-
-        // Competitor is the pool block at the first height the incoming block occupies
-        // (Batch.head vs Batch.first fork-point priority).
-        let competitor = frontier
-            .by_height(previous.height.wrapping_add(1))
-            .map_err(|err| {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    header = ?header,
-                    reason = %err,
-                    frontier_identifier = ?frontier_identifier,
-                    "failed to insert account-block-transaction"
-                );
-                ChainError::FailedToAddAccountBlockTransaction(format!(
-                    "reason:{err}; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                ))
-            })?;
-        if let Some(ref competitor) = competitor {
-            if let Err(err) =
-                Self::higher_priority_with_dp(state.dynamic_plasma, &transaction.block, competitor)
-            {
-                if !force_add {
-                    zinfo!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        header = ?header,
-                        reason = %err,
-                        frontier_identifier = ?frontier_identifier,
-                        "failed to insert account-block-transaction"
-                    );
-                    return Err(err);
+                .filter(|tb| tb.previous() == previous)
+                .ok_or(ChainError::AccountBlockGap)?;
+            if force_add {
+                if true_block.equal_bytes(&transaction.block) {
+                    return Ok(());
                 }
+            } else if !corrects_contract_plasma(&transaction.block, true_block) {
+                return Err(ChainError::BlockAlreadyInPool);
             }
         }
+        Self::check_fork_point_locked(state, address, previous)?;
+        if !is_same_identifier && !force_add {
+            // Competitor is the pool block at the first height the incoming block occupies
+            // (Batch.head vs Batch.first fork-point priority).
+            if let Some(competitor) = frontier.by_height(previous.height.wrapping_add(1))? {
+                let replaced = Self::lookup_account_manager_locked(state, address)
+                    .and_then(|mgr| mgr.layers.iter().find(|layer| layer.previous == previous))
+                    .and_then(|layer| frontier.by_height(layer.identifier.height).transpose())
+                    .transpose()?;
+                if !is_user && replaced.is_some_and(|b| b.changes_hash != Hash::ZERO) {
+                    return Err(ChainError::EmbeddedBlockImmutable);
+                }
+                Self::higher_priority_with_dp(
+                    state.dynamic_plasma,
+                    &transaction.block,
+                    &competitor,
+                )?;
+            }
+        }
+
+        // The expiry clock restarts when another block becomes the account's oldest one, unless
+        // that block does not pay the current price: equally underpriced blocks with ever
+        // smaller hashes could otherwise hold the account's place forever.
+        let restarts_clock = !is_same_identifier
+            && (force_add
+                || transaction.block.base_plasma == 0
+                || state
+                    .dynamic_plasma
+                    .is_none_or(|plasma| plasma.valid_price(&transaction.block)));
 
         let manager = self.get_account_manager_locked(state, address)?;
+        let is_oldest = previous == manager.stable_id;
 
         // A same-identifier replacement leaves the hash later uncommitted blocks chain onto
         // unchanged: collect them top down with deep-copied patches, then re-add bottom up.
-        let mut keep: Vec<AccountBlockTransaction> = Vec::new();
+        let mut progress = progress;
+        let mut keep: Vec<(AccountBlockTransaction, LayerProgress)> = Vec::new();
         if is_same_identifier {
-            let mut height = frontier_identifier.height;
-            while height > identifier.height {
-                let later = match frontier.by_height(height) {
-                    Ok(Some(b)) => b,
-                    Ok(None) => {
-                        zinfo!(
-                            target: targets::CHAIN,
-                            module = "account-pool",
-                            header = ?header,
-                            reason = "can't read later pending block",
-                            height = height,
-                            "failed to insert account-block-transaction"
-                        );
-                        return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                            "reason:can't read later pending block; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                        )));
-                    }
-                    Err(err) => {
-                        zinfo!(
-                            target: targets::CHAIN,
-                            module = "account-pool",
-                            header = ?header,
-                            reason = "can't read later pending block",
-                            height = height,
-                            err = %err,
-                            "failed to insert account-block-transaction"
-                        );
-                        return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                            "reason:can't read later pending block; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                        )));
-                    }
+            if let Some(layer) = manager.layers.iter().find(|l| l.identifier == identifier) {
+                progress = LayerProgress {
+                    admitted_at: match layer.progress.admitted_at {
+                        0 => admitted_at,
+                        kept => kept,
+                    },
+                    ..progress
                 };
-
-                // Loop-termination guard BEFORE any patch read or allocation:
-                // each block's previous must sit strictly below the block itself.
-                if later.previous().height >= later.height {
-                    zinfo!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        header = ?header,
-                        reason = "non-descending previous height",
-                        height = later.previous().height,
-                        block_height = later.height,
-                        "failed to insert account-block-transaction"
-                    );
-                    return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                        "reason:non-descending previous height; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                    )));
-                }
-
-                let Some(stored) = manager.get_patch(later.identifier()) else {
-                    zinfo!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        header = ?header,
-                        reason = "missing later pending patch",
-                        height = later.height,
-                        "failed to insert account-block-transaction"
-                    );
-                    return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
-                        "reason:missing later pending patch; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                    )));
-                };
-
-                // Deep-copy the patch bytes so re-add never aliases stored or snapshotted patches.
-                let copied_bytes = stored.dump().to_vec();
-                let patch = Patch::from_dump(&copied_bytes).map_err(|err| {
-                    zinfo!(
-                        target: targets::CHAIN,
-                        module = "account-pool",
-                        header = ?header,
-                        reason = "can't copy later pending patch",
-                        height = later.height,
-                        err = %err,
-                        "failed to insert account-block-transaction"
-                    );
-                    ChainError::FailedToAddAccountBlockTransaction(format!(
-                        "reason:can't copy later pending patch; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
-                    ))
-                })?;
-                let next_height = later.previous().height;
-                keep.push(AccountBlockTransaction::new(later, patch));
-                height = next_height;
             }
-            keep.reverse();
+            if !force_add && transaction.changes.is_none() {
+                // Only the plasma fields differ, so the state changes still hold.
+                transaction.changes = manager.get_state_changes(identifier);
+            }
+            keep = later_transactions(manager, &frontier, identifier)?;
         }
 
         // Roll back batches atomically until the frontier equals `previous`, then insert.
@@ -1353,43 +1541,20 @@ impl AccountPool {
             if current_identifier == previous {
                 break;
             }
-            zinfo!(
-                target: targets::CHAIN,
-                module = "account-pool",
-                header = ?header,
-                current_identifier = ?current_identifier,
-                "rolling back account-block-transaction"
-            );
-            if let Err(err) = manager.pop() {
-                zinfo!(
-                    target: targets::CHAIN,
-                    module = "account-pool",
-                    header = ?header,
-                    reason = %err,
-                    frontier_identifier = ?current_identifier,
-                    "failed to insert account-block-transaction. can't pop manager"
-                );
-                self.sync_uncommitted_count(state);
-                return Err(ChainError::FailedToAddAccountBlockTransaction(format!(
+            manager.pop().map_err(|err| {
+                ChainError::FailedToAddAccountBlockTransaction(format!(
                     "can't pop manager; reason:{err}; frontier-identifier:{current_identifier:?}; identifier:{identifier:?}"
-                )));
-            }
+                ))
+            })?;
         }
 
-        zinfo!(
-            target: targets::CHAIN,
-            module = "account-pool",
-            header = ?header,
-            "inserting account-block after rollback"
-        );
-        let add_res = manager.add(&mut transaction);
-        if let Err(err) = add_res {
-            self.sync_uncommitted_count(state);
-            return Err(err);
+        manager.push(&mut transaction, progress)?;
+        if is_oldest && restarts_clock {
+            manager.head_since = admitted_at;
         }
 
-        for mut later in keep {
-            if let Err(err) = manager.add(&mut later) {
+        for (mut later, progress) in keep {
+            if let Err(err) = manager.push(&mut later, progress) {
                 zwarn!(
                     target: targets::CHAIN,
                     module = "account-pool",
@@ -1400,8 +1565,6 @@ impl AccountPool {
                 break;
             }
         }
-
-        self.sync_uncommitted_count(state);
         Ok(())
     }
 
@@ -1541,7 +1704,7 @@ impl AccountPool {
                 }
             }
             if drop_manager || manager.blocks.is_empty() {
-                state.managers.remove(&address);
+                state.detach_manager(address);
             }
         }
         state.acknowledgement = Some(requirement);
@@ -1568,7 +1731,7 @@ impl AccountPool {
                 address = %address,
                 "start rebuilding"
             );
-            let Some(mut old_manager) = state.managers.remove(&address) else {
+            let Some(mut old_manager) = state.detach_manager(address) else {
                 continue;
             };
             let new_stable = self.stable.get_stable_account_kv(address);
@@ -1602,6 +1765,7 @@ impl AccountPool {
                 continue;
             }
 
+            let old_batches = old_manager.layers.len();
             if let Err(err) = old_manager.rebase(new_stable) {
                 zerror!(
                     target: targets::CHAIN,
@@ -1616,6 +1780,11 @@ impl AccountPool {
                     )));
                 }
                 continue;
+            }
+
+            if old_manager.layers.len() < old_batches {
+                // Part of the chain was confirmed: the account is making progress.
+                old_manager.head_since = detailed.momentum.height;
             }
 
             let mut invalid_from = 0u64;
@@ -1688,7 +1857,7 @@ impl AccountPool {
 
             let num_uncommitted = old_manager.blocks.len();
             old_manager.generation = old_manager.generation.wrapping_add(1);
-            state.managers.insert(address, old_manager);
+            state.attach_manager(address, old_manager);
             zdebug!(
                 target: targets::CHAIN,
                 module = "account-pool",
@@ -1710,6 +1879,240 @@ impl AccountPool {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Reorg window
+    // ------------------------------------------------------------------------
+
+    fn committed_frontier(&self) -> Option<HashHeight> {
+        self.stable.get_frontier_momentum_store()?.identifier().ok()
+    }
+
+    /// Opens a reorg window unless one is open: from here on no block is admitted, and what is
+    /// pending now is what [`Self::end_reorg_window`] starts from.
+    pub(crate) fn begin_reorg_window(&self) {
+        let mut state = self.ap_mu.lock();
+        if state.window.is_some() || self.fence.halted_error().is_some() {
+            return;
+        }
+        let managers = state
+            .managers
+            .iter()
+            .map(|(&address, manager)| (address, manager.clone_manager()))
+            .collect();
+        state.window = Some(ReorgWindow {
+            frontier: self.committed_frontier(),
+            managers,
+            first_listed: PeerHashMap::default(),
+        });
+        self.fence.open_window();
+    }
+
+    /// Closes the open reorg window, if there is one (`AccountPool.EndReorgWindow`).
+    ///
+    /// What happened to the pool in between does not count. If the chain is back where it was,
+    /// so is the pool; otherwise the blocks that were pending before the reorg stay pending as
+    /// far as they are valid on the chain as it is now.
+    pub(crate) fn end_reorg_window(&self) {
+        if !self.fence.is_window_open() {
+            return;
+        }
+        // Declared before the pool lock is taken, so that it runs after its release.
+        let _halt = HaltOnPanic(self);
+        if std::thread::panicking() {
+            return;
+        }
+        let mut state = self.ap_mu.lock();
+        let Some(window) = state.window.take() else {
+            return;
+        };
+        state.managers.clear();
+        state.order.clear();
+        for (address, manager) in window.managers {
+            state.attach_manager(address, manager);
+        }
+        let frontier = self.committed_frontier();
+        if frontier.is_none() || frontier != window.frontier {
+            self.refresh_acknowledgement_locked(&mut state);
+            self.prune_after_rollback_locked(&mut state);
+        }
+        self.sync_uncommitted_count(&state);
+        if let Some(frontier) = frontier {
+            self.evict_expired_user_accounts_locked(&mut state, frontier.height);
+        }
+        self.fence.close_window();
+    }
+
+    /// Refuses every block from now on, because the chain could not be brought back to a known
+    /// state (`AccountPool.FailReorgWindow`). Only the first cause is kept, and readers go on
+    /// seeing the pool as during the reorg.
+    pub(crate) fn halt_admissions(&self, cause: impl std::fmt::Display) {
+        zerror!(
+            target: targets::CHAIN,
+            module = "account-pool",
+            reason = %cause,
+            "not admitting account-blocks any more"
+        );
+        let _state = self.ap_mu.lock();
+        self.fence.halt(cause.to_string());
+    }
+
+    pub(crate) fn fence(&self) -> &AdmissionFence {
+        &self.fence
+    }
+
+    /// Reports whether a momentum reorg is running (`AccountPool.ReorgWindowOpen`).
+    pub fn reorg_window_open(&self) -> bool {
+        self.fence.is_window_open()
+    }
+
+    /// The error every admission gets since a reorg failed for good, if one did
+    /// (`AccountPool.AdmissionHaltedError`).
+    pub fn admission_halted_error(&self) -> Option<ChainError> {
+        self.fence.halted_error()
+    }
+
+    /// Admissions currently waiting for a reorg to end (`AccountPool.AdmissionsWaitingOnReorg`).
+    pub fn admissions_waiting_on_reorg(&self) -> usize {
+        self.fence.waiting()
+    }
+
+    /// Reports whether no reorg began since `ticket` was issued, so that a verdict reached under
+    /// it stands (`AccountPool.ValidateAdmissionTicket`).
+    pub fn validate_admission_ticket(&self, ticket: AdmissionTicket) -> Result<(), ChainError> {
+        self.fence.validate(Some(ticket))
+    }
+
+    /// Returns a ticket to check a block under, waiting for a running reorg as `policy` allows
+    /// (`AccountPool.AwaitAdmissionTicketWith`). The caller must hold no lock, and must read the
+    /// chain only after this returned.
+    pub fn await_admission_ticket(
+        &self,
+        policy: AdmissionWaitPolicy<'_>,
+    ) -> Result<AdmissionTicket, ChainError> {
+        self.fence.await_ticket(&policy.into())
+    }
+
+    /// Drops what is no longer valid on the committed chain as it is now
+    /// (`AccountPool.planPruneAfterRollbackLocked`). See [`Self::prune_manager`].
+    fn prune_after_rollback_locked(&self, state: &mut PoolState) {
+        state.prune_again = false;
+        if state.managers.is_empty() {
+            return;
+        }
+        let Some((store, frontier)) = self
+            .stable
+            .get_frontier_momentum_store()
+            .and_then(|store| store.identifier().ok().map(|id| (store, id)))
+        else {
+            state.prune_again = true;
+            return;
+        };
+
+        let mut requirement = state.acknowledgement.take();
+        let mut complete = state.acknowledgement_err.is_none();
+        let addresses: Vec<Address> = state.managers.keys().copied().collect();
+        for address in addresses {
+            let Some(manager) = state.detach_manager(address) else {
+                continue;
+            };
+            let before = manager.layers.len();
+            let kept = if frontier.height == 0 {
+                None
+            } else {
+                self.prune_manager(
+                    &store,
+                    frontier.height,
+                    requirement.as_mut(),
+                    address,
+                    manager,
+                    &mut complete,
+                )
+            };
+            let after = kept.as_ref().map_or(0, |manager| manager.layers.len());
+            if after < before {
+                zinfo!(
+                    target: targets::CHAIN,
+                    module = "account-pool",
+                    address = %address,
+                    num_dropped = before - after,
+                    num_kept = after,
+                    "dropped pending account-blocks after a momentum rollback"
+                );
+            }
+            if let Some(manager) = kept {
+                state.attach_manager(address, manager);
+            }
+        }
+        state.acknowledgement = requirement;
+        state.prune_again = !complete;
+        self.sync_uncommitted_count(state);
+    }
+
+    /// Returns what is left of `manager`: without the batches that are confirmed by now, nothing
+    /// if the next one does not link to the confirmed chain, and otherwise everything up to the
+    /// first batch that became invalid. Clears `complete` if a read failed; the batch in question
+    /// is kept.
+    fn prune_manager<S: KvRead>(
+        &self,
+        store: &MomentumStore<S>,
+        frontier_height: u64,
+        mut requirement: Option<&mut AcknowledgementRequirement>,
+        address: Address,
+        mut manager: AccountManager,
+        complete: &mut bool,
+    ) -> Option<AccountManager> {
+        let stable = self.stable.get_stable_account_kv(address);
+        let Ok(confirmed) = read_frontier_identifier(&*stable) else {
+            *complete = false;
+            return Some(manager);
+        };
+        let start = manager
+            .layers
+            .iter()
+            .take_while(|layer| layer.identifier.height <= confirmed.height)
+            .count();
+        if manager.layers.get(start)?.previous != confirmed {
+            return None;
+        }
+
+        let mut end = start;
+        for layer in &manager.layers[start..] {
+            let block = manager.blocks.get(&layer.identifier.height)?;
+            match is_invalid_on(store, requirement.as_deref_mut(), block) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    *complete = false;
+                    zwarn!(
+                        target: targets::CHAIN,
+                        module = "account-pool",
+                        block = ?block.header(),
+                        reason = %err,
+                        "keeping pending account-block that can't be checked after a momentum rollback"
+                    );
+                }
+            }
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        manager.retain_batches(start..end, stable, confirmed);
+        if start > 0 && !is_embedded_address(address) {
+            // Part of the chain was confirmed: the account made progress then.
+            let confirmed_at = store.get_block_confirmation_height(confirmed.hash);
+            *complete &= confirmed_at.is_ok();
+            manager.head_since = confirmed_at
+                .ok()
+                .filter(|&height| height > 0)
+                .unwrap_or(frontier_height);
+        }
+        Some(manager)
+    }
+
+    /// Takes out everything that may rest on a momentum that was just removed, so that nothing
+    /// does while a reorg goes on. This may drop too much; [`Self::end_reorg_window`] decides
+    /// what stays.
     pub(crate) fn delete_momentum_opt(&self, detailed: Option<&DetailedMomentum>) {
         let spork_index = self.ap_mu.lock().spork_index.clone();
         let plasma = self.compute_dynamic_plasma_with(spork_index.as_deref());
@@ -1728,7 +2131,7 @@ impl AccountPool {
                     }
                 }
                 for address in touched {
-                    state.managers.remove(&address);
+                    state.detach_manager(address);
                 }
 
                 if !rolled_back_sends.is_empty() {
@@ -1745,7 +2148,7 @@ impl AccountPool {
                         })
                         .collect();
                     for address in orphaned {
-                        state.managers.remove(&address);
+                        state.detach_manager(address);
                     }
                 }
 
@@ -1795,7 +2198,7 @@ impl AccountPool {
                         }
                     }
                     if drop_manager || manager.blocks.is_empty() {
-                        state.managers.remove(&address);
+                        state.detach_manager(address);
                     }
                 }
                 self.sync_uncommitted_count(&state);
@@ -1935,13 +2338,18 @@ impl AccountPool {
         state: &PoolState,
         address: Address,
     ) -> Vec<AccountBlock> {
+        let stable_height = || {
+            self.get_stable_account_store(address)
+                .identifier()
+                .map_or(0, |id| id.height)
+        };
+        if let Some(ref window) = state.window {
+            return window.listed(address, stable_height());
+        }
         let Some(manager) = Self::lookup_account_manager_locked(state, address) else {
             return Vec::new();
         };
-        let stable_height = self
-            .get_stable_account_store(address)
-            .identifier()
-            .map_or(0, |id| id.height);
+        let stable_height = stable_height();
         let frontier_height = manager.frontier_identifier().height;
 
         if frontier_height <= stable_height || !manager.blocks.contains_key(&frontier_height) {
@@ -1971,26 +2379,74 @@ impl AccountPool {
     // Public AccountPool Operations
     // ------------------------------------------------------------------------
 
-    /// Inserts an unconfirmed account-block transaction subject to acknowledgement recency,
-    /// uncommitted-per-account cap, and replacement priority rules.
+    /// Inserts an unconfirmed account-block transaction, accepting the parent momentum's prices
+    /// as well ([`PriceGrace::ParentMomentum`]).
+    ///
+    /// Gossip and this node's own blocks both come through here, and gossip needs the grace.
     pub fn add_account_block_transaction(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+    ) -> Result<(), ChainError> {
+        self.add_account_block_transaction_with_grace(
+            insert_guard,
+            transaction,
+            PriceGrace::ParentMomentum,
+        )
+    }
+
+    /// Inserts an unconfirmed account-block transaction under every pool rule
+    /// (`AccountPool.AddAccountBlockTransactionWithGrace`). `grace` applies only when the block
+    /// extends its account's chain; a competing block is always priced at the frontier.
+    ///
+    /// An identical pending block is reported as [`ChainError::BlockAlreadyInPool`].
+    pub fn add_account_block_transaction_with_grace(
         &self,
         _insert_guard: &InsertGuard<'_>,
         transaction: AccountBlockTransaction,
+        grace: PriceGrace,
     ) -> Result<(), ChainError> {
         let mut state = self.ap_mu.lock();
-        self.add_account_block_transaction_locked(&mut state, transaction, false)
+        self.add_account_block_transaction_locked(
+            &mut state,
+            transaction,
+            Admission::Checked {
+                grace,
+                ticket: None,
+            },
+        )
     }
 
-    /// Force-inserts an account-block transaction (bypassing recency, cap, and priority checks
-    /// while preserving exact same-identifier no-op and byte-different keep-later semantics).
+    /// Like [`Self::add_account_block_transaction_with_grace`], but refuses the block if a reorg
+    /// began after `ticket` was issued (`AccountPool.AddAccountBlockTransactionWithTicket`).
+    pub fn add_account_block_transaction_with_ticket(
+        &self,
+        _insert_guard: &InsertGuard<'_>,
+        ticket: AdmissionTicket,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        let mut state = self.ap_mu.lock();
+        self.add_account_block_transaction_locked(
+            &mut state,
+            transaction,
+            Admission::Checked {
+                grace,
+                ticket: Some(ticket),
+            },
+        )
+    }
+
+    /// Inserts a block of a momentum being applied. No pool rule can refuse it; only a block that
+    /// does not link to its account's chain is refused. An identical pending block is a no-op, and
+    /// one with the same identifier but other bytes is replaced without losing later blocks.
     pub fn force_add_account_block_transaction(
         &self,
         _insert_guard: &InsertGuard<'_>,
         transaction: AccountBlockTransaction,
     ) -> Result<(), ChainError> {
         let mut state = self.ap_mu.lock();
-        self.add_account_block_transaction_locked(&mut state, transaction, true)
+        self.add_account_block_transaction_locked(&mut state, transaction, Admission::Forced)
     }
 
     /// Returns an independent copy of the stored uncommitted [`Patch`] for `(address, identifier)`,
@@ -2085,13 +2541,15 @@ impl AccountPool {
         self.filter_blocks_to_commit(&all)
     }
 
-    /// Returns all uncommitted account blocks across all pooled addresses.
+    /// Returns all uncommitted account blocks across all pooled addresses; during a reorg those
+    /// from before it that no momentum of the new chain settled.
     pub fn get_all_uncommitted_account_blocks(&self) -> Vec<AccountBlock> {
-        if self.uncommitted_count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
         let state = self.ap_mu.lock();
-        let addresses: Vec<Address> = state.managers.keys().copied().collect();
+        let managers = match state.window {
+            Some(ref window) => &window.managers,
+            None => &state.managers,
+        };
+        let addresses: Vec<Address> = managers.keys().copied().collect();
         let mut blocks = Vec::new();
         for address in addresses {
             blocks.extend(self.get_uncommitted_account_blocks_by_address_locked(&state, address));
@@ -2099,13 +2557,139 @@ impl AccountPool {
         blocks
     }
 
-    /// Returns uncommitted account blocks buffered for `address` in ascending height order.
+    /// Returns uncommitted account blocks buffered for `address` in ascending height order; during
+    /// a reorg like [`Self::get_all_uncommitted_account_blocks`].
     pub fn get_uncommitted_account_blocks_by_address(&self, address: Address) -> Vec<AccountBlock> {
-        if self.uncommitted_count.load(Ordering::Acquire) == 0 {
+        let state = self.ap_mu.lock();
+        self.get_uncommitted_account_blocks_by_address_locked(&state, address)
+    }
+
+    /// Reports whether any account has a pending block.
+    #[inline]
+    pub fn has_any_uncommitted(&self) -> bool {
+        self.uncommitted_count() > 0
+    }
+
+    /// Reports whether any user (non-embedded) account has a pending block.
+    pub fn has_any_uncommitted_user_blocks(&self) -> bool {
+        self.has_any_uncommitted() && !self.ap_mu.lock().order.is_empty()
+    }
+
+    /// Reports whether `address` has a pending block.
+    pub fn has_uncommitted_blocks(&self, address: Address) -> bool {
+        self.batch_count(address) > 0
+    }
+
+    /// Reports whether the batch headed by `identifier` is pending for `address`
+    /// (`AccountPool.HasUncommittedBlock`); a descendant inside a batch does not count.
+    pub fn has_uncommitted_block(&self, address: Address, identifier: HashHeight) -> bool {
+        self.has_any_uncommitted()
+            && self.ap_mu.lock().managers.get(&address).is_some_and(|m| {
+                m.layers
+                    .binary_search_by_key(&identifier.height, |layer| layer.identifier.height)
+                    .is_ok_and(|i| m.layers[i].identifier == identifier)
+            })
+    }
+
+    /// Accounts with pending blocks, in ascending address order.
+    pub fn get_all_uncommitted_addresses(&self) -> Vec<Address> {
+        let mut addresses: Vec<Address> = self.ap_mu.lock().managers.keys().copied().collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    /// User accounts with pending blocks, in ascending address order.
+    pub fn get_all_uncommitted_user_addresses(&self) -> Vec<Address> {
+        let mut addresses: Vec<Address> = self.ap_mu.lock().order.values().copied().collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    /// The first `max_blocks` pending blocks of the user account `address`, oldest first; empty
+    /// for an embedded contract (`AccountPool.SnapshotUncommittedUserBlocks`).
+    pub fn snapshot_uncommitted_user_blocks(
+        &self,
+        address: Address,
+        max_blocks: usize,
+    ) -> Vec<UncommittedBlockMeta> {
+        if is_embedded_address(address) || !self.has_any_uncommitted() {
             return Vec::new();
         }
         let state = self.ap_mu.lock();
-        self.get_uncommitted_account_blocks_by_address_locked(&state, address)
+        let Some(manager) = state.managers.get(&address) else {
+            return Vec::new();
+        };
+        manager
+            .layers
+            .iter()
+            .take(max_blocks)
+            .filter_map(|layer| {
+                let block = manager.blocks.get(&layer.identifier.height)?;
+                Some(UncommittedBlockMeta {
+                    block: block.copy(),
+                    admitted_at_height: layer.progress.admitted_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Describes the oldest pending block of the user account `address`; `None` for an embedded
+    /// contract (`AccountPool.PeekUncommittedUserHead`).
+    pub fn peek_uncommitted_user_head(&self, address: Address) -> Option<UncommittedHeadPeek> {
+        if is_embedded_address(address) || !self.has_any_uncommitted() {
+            return None;
+        }
+        let state = self.ap_mu.lock();
+        let manager = state.managers.get(&address)?;
+        let layer = manager.layers.first()?;
+        let block = manager.blocks.get(&layer.identifier.height)?;
+        Some(UncommittedHeadPeek {
+            address,
+            hash: block.hash,
+            height: block.height,
+            momentum_acknowledged: block.momentum_acknowledged,
+            fused_plasma: block.fused_plasma,
+            difficulty: block.difficulty,
+            base_plasma: block.base_plasma,
+            admitted_at_height: layer.progress.admitted_at,
+            rebroadcast_last_sent: layer.progress.rebroadcast_last_sent,
+            rebroadcast_attempts: layer.progress.rebroadcast_attempts,
+        })
+    }
+
+    /// Records that the oldest pending blocks `heads` were sent again at momentum height
+    /// `sent_at_height`, counting at most `max_attempts` per block
+    /// (`AccountPool.RecordUncommittedHeadRebroadcasts`). A block that is no longer its account's
+    /// oldest one is skipped, and the record goes away with the block.
+    pub fn record_uncommitted_head_rebroadcasts(
+        &self,
+        heads: &[UncommittedHeadRef],
+        sent_at_height: u64,
+        max_attempts: u8,
+    ) {
+        if heads.is_empty() {
+            return;
+        }
+        let mut state = self.ap_mu.lock();
+        for head in heads {
+            if is_embedded_address(head.address) {
+                continue;
+            }
+            let Some(layer) = state
+                .managers
+                .get_mut(&head.address)
+                .and_then(|manager| manager.layers.first_mut())
+            else {
+                continue;
+            };
+            if layer.identifier.hash != head.hash {
+                continue;
+            }
+            layer.progress.rebroadcast_last_sent = sent_at_height;
+            if layer.progress.rebroadcast_attempts < max_attempts {
+                layer.progress.rebroadcast_attempts += 1;
+            }
+        }
     }
 
     /// Captures an independent snapshot of `addresses` for rollback after a failed insertion.
@@ -2118,9 +2702,11 @@ impl AccountPool {
         addresses: &[Address],
     ) -> UncommittedSnapshot {
         let state = self.ap_mu.lock();
+        let during_reorg = state.window.is_some();
         if state.managers.is_empty() {
             return UncommittedSnapshot {
                 kind: SnapshotKind::EmptyPool(addresses.to_vec()),
+                during_reorg,
             };
         }
         let mut managers =
@@ -2140,10 +2726,13 @@ impl AccountPool {
         }
         UncommittedSnapshot {
             kind: SnapshotKind::Captured(managers),
+            during_reorg,
         }
     }
 
     /// Restores a previously captured [`UncommittedSnapshot`].
+    ///
+    /// During a reorg, one from before it also replaces what the end of the reorg starts from.
     pub fn restore_uncommitted(
         &self,
         _insert_guard: &InsertGuard<'_>,
@@ -2153,27 +2742,37 @@ impl AccountPool {
             return Ok(());
         };
         let mut state = self.ap_mu.lock();
-        match snapshot.kind {
-            SnapshotKind::EmptyPool(addrs) => {
-                for address in addrs {
-                    state.managers.remove(&address);
-                }
+        let accounts: Vec<(Address, Option<AccountManager>)> = match snapshot.kind {
+            SnapshotKind::EmptyPool(addrs) => addrs.into_iter().map(|a| (a, None)).collect(),
+            SnapshotKind::Captured(managers) => managers.into_iter().collect(),
+        };
+        for (address, manager) in accounts {
+            if let Some(window) = state.window.as_mut().filter(|_| !snapshot.during_reorg) {
+                window.first_listed.remove(&address);
+                match manager {
+                    Some(ref mgr) => window.managers.insert(address, mgr.clone_manager()),
+                    None => window.managers.remove(&address),
+                };
             }
-            SnapshotKind::Captured(managers) => {
-                for (address, manager) in managers {
-                    match manager {
-                        None => {
-                            state.managers.remove(&address);
-                        }
-                        Some(mgr) => {
-                            state.managers.insert(address, mgr);
-                        }
-                    }
-                }
+            match manager {
+                Some(mgr) => state.attach_manager(address, mgr),
+                None => drop(state.detach_manager(address)),
             }
         }
         self.sync_uncommitted_count(&state);
         Ok(())
+    }
+}
+
+/// Halts admission when dropped by a panic: neither the chain nor the pool is known to be whole
+/// then.
+struct HaltOnPanic<'a>(&'a AccountPool);
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.halt_admissions("panic inside momentum reorg window");
+        }
     }
 }
 
@@ -2190,6 +2789,126 @@ pub fn new_account_pool_with_params(
     AccountPool::with_params(stable, params)
 }
 
+/// Returns the identifier `block` (or its first descendant) must be appended to, after checking
+/// that the descendants form one unbroken chain of the block's own account (`chain.blockLinkInfo`).
+fn check_block_links(block: &AccountBlock) -> Result<HashHeight, ChainError> {
+    let first = block.descendant_blocks.first().unwrap_or(block);
+    if block.height == 0 || first.height == 0 {
+        return Err(ChainError::InvalidBlockHeight);
+    }
+    if first.address != block.address {
+        return Err(ChainError::AccountAddressMismatch);
+    }
+    let mut below = first;
+    for next in block.descendant_blocks.iter().chain([block]).skip(1) {
+        if below.height.checked_add(1) != Some(next.height) || next.previous_hash != below.hash {
+            return Err(ChainError::AccountBlockGap);
+        }
+        if next.address != block.address {
+            return Err(ChainError::AccountAddressMismatch);
+        }
+        below = next;
+    }
+    Ok(HashHeight::new(first.previous_hash, first.height - 1))
+}
+
+/// Reports whether `incoming` is the pending contract receive `pending` without its plasma
+/// fields. Those must be zero but are not covered by the hash, so a peer can forge them; the
+/// correct copy then has to take the forged one's place.
+fn corrects_contract_plasma(incoming: &AccountBlock, pending: &AccountBlock) -> bool {
+    is_embedded_address(incoming.address)
+        && incoming.block_type == BLOCK_TYPE_CONTRACT_RECEIVE
+        && pending.changes_hash == incoming.changes_hash
+        && (pending.base_plasma != 0 || pending.total_plasma != 0)
+        && incoming.base_plasma == 0
+        && incoming.total_plasma == 0
+}
+
+/// Reports whether `block` can no longer be confirmed on the chain that ends with `store`: its
+/// acknowledged momentum was replaced, the send it receives is not confirmed early enough or
+/// was received already, or its acknowledgement is too old for a spork enforced by now.
+fn is_invalid_on<S: KvRead>(
+    store: &MomentumStore<S>,
+    requirement: Option<&mut AcknowledgementRequirement>,
+    block: &AccountBlock,
+) -> Result<bool, ChainError> {
+    let acknowledged = block.momentum_acknowledged;
+    if acknowledged != HashHeight::ZERO
+        && store
+            .get_momentum_by_height(acknowledged.height)?
+            .is_none_or(|momentum| momentum.hash != acknowledged.hash)
+    {
+        return Ok(true);
+    }
+    if block.is_receive_block() && !block.from_block_hash.is_zero() {
+        let sent_at = store.get_block_confirmation_height(block.from_block_hash)?;
+        if sent_at == 0 || (acknowledged.height > 0 && sent_at > acknowledged.height) {
+            return Ok(true);
+        }
+        if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE
+            && store
+                .account_store(block.address)
+                .is_received(block.from_block_hash)?
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(requirement) = requirement.filter(|_| !is_embedded_address(block.address)) {
+        match requirement.check(block) {
+            Err(err) if is_acknowledgement_rejection(&err) => return Ok(true),
+            res => res?,
+        }
+    }
+    Ok(false)
+}
+
+/// Copies every pending transaction above `identifier`, lowest first, for re-adding after the
+/// block at `identifier` was exchanged.
+fn later_transactions(
+    manager: &AccountManager,
+    frontier: &PoolAccountStore,
+    identifier: HashHeight,
+) -> Result<Vec<(AccountBlockTransaction, LayerProgress)>, ChainError> {
+    let frontier_identifier = manager.frontier_identifier();
+    let fail = |reason: &str| {
+        ChainError::FailedToAddAccountBlockTransaction(format!(
+            "reason:{reason}; frontier-identifier:{frontier_identifier:?}; identifier:{identifier:?}"
+        ))
+    };
+
+    let mut keep = Vec::new();
+    let mut height = frontier_identifier.height;
+    while height > identifier.height {
+        let later = frontier
+            .by_height(height)
+            .ok()
+            .flatten()
+            .ok_or_else(|| fail("can't read later pending block"))?;
+
+        // Loop-termination guard BEFORE any patch read or allocation:
+        // each block's previous must sit strictly below the block itself.
+        if later.previous().height >= later.height {
+            return Err(fail("non-descending previous height"));
+        }
+
+        let later_identifier = later.identifier();
+        // Adding the block again adds its frontier entries again.
+        let changes = manager
+            .get_state_changes(later_identifier)
+            .ok_or_else(|| fail("missing later pending patch"))?;
+        let progress = manager
+            .layers
+            .iter()
+            .find(|layer| layer.identifier == later_identifier)
+            .map_or_else(LayerProgress::default, |layer| layer.progress);
+
+        height = later.previous().height;
+        keep.push((AccountBlockTransaction::new(later, changes), progress));
+    }
+    keep.reverse();
+    Ok(keep)
+}
+
 /// Reports whether `a` should replace `b` under Dynamic Plasma pricing (`chain.higherPricedBlock`).
 ///
 /// An exact price tie is resolved by strictly smallest hash (`a.hash < b.hash`).
@@ -2202,7 +2921,7 @@ pub fn higher_priced_block(
         Ok(()) => Ok(()),
         Err(DpError::BlockPriceSame) => {
             if a.hash.bytes() >= b.hash.bytes() {
-                Err(ChainError::HashTieBreak)
+                Err(ChainError::ForkLostTieBreak)
             } else {
                 Ok(())
             }
@@ -2271,6 +2990,9 @@ impl MomentumEventListener for AccountPool {
 
         let mut state = self.ap_mu.lock();
         state.dynamic_plasma = plasma;
+        if let Some(ref mut window) = state.window {
+            window.confirm(&detailed.account_blocks);
+        }
 
         // IBD fast-path: when zero uncommitted blocks exist, skip manager rebuild & eviction
         // while keeping DP and acknowledgement recency 100% observationally identical.
@@ -2284,8 +3006,13 @@ impl MomentumEventListener for AccountPool {
                 );
             }
             self.refresh_acknowledgement_locked(&mut state);
+            // Not in the middle of a reorg: what counts is the pool its end brings back.
+            if state.prune_again && state.window.is_none() {
+                self.prune_after_rollback_locked(&mut state);
+            }
             self.evict_failing_acknowledgements_locked(&mut state);
             self.sync_uncommitted_count(&state);
+            self.evict_expired_user_accounts_locked(&mut state, detailed.momentum.height);
         } else {
             self.refresh_acknowledgement_locked(&mut state);
         }
@@ -2299,3 +3026,11 @@ impl MomentumEventListener for AccountPool {
 #[cfg(test)]
 #[path = "account_pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "account_pool_liveness_tests.rs"]
+mod liveness_tests;
+
+#[cfg(test)]
+#[path = "account_pool_reorg_tests.rs"]
+mod reorg_tests;

@@ -336,7 +336,7 @@
 | N77 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/sha1.rs` | `inline_cfg_test` | 2 | 42 | FIPS 180 SHA-1 vectors & padding boundaries (WebSocket accept key) |
 | N78 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/url.rs` | `inline_cfg_test` | 1 | 29 | Endpoint URL parsing replacing `url` |
 | N79 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/transport/ws.rs` | `inline_cfg_test` | 7 | 230 | RFC 6455 accept-key example, gorilla-compatible handshake validation, masked roundtrip + fragmentation, protocol violations -> close codes (replacing `tokio-tungstenite`); P7 Iter 1 (`+3`): RSV1..3 on data/control frames (`1002`), new data frame mid-fragment (`1002`), cumulative fragment budget (`1009`, exact-limit accepted) |
-| N80 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs` | `inline_cfg_test` | 1 | 50 | OBSOLETE with the module (go-zenon-v1 has no such cache) -> `pillar::tests::callers_at_one_frontier_share_one_ranking` (§14.1) |
+| N80 | Phase 7 | `zenon-node` | `crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs` | `inline_cfg_test` | 1 | 50 | OBSOLETE with the module (go-zenon-v1 has no such cache) -> `pillar::tests::callers_at_one_frontier_share_one_ranking` (§15.1) |
 | N81 | Phase 7 | `zenon-node` | `crates/zenon-node/tests/bend_selector_rpc.rs` | `integration_test` | 3 | 702 | Layer-local live Bend 2.0.40 `selector_rpc/trace.bend` `QRpc` differential parity against the real `Server` (HTTP body path + persistent `StreamCodec` path) with the real `1000`-item cap and `25_000_000`-byte budget: exact boundary, strict crossing, post-overflow `-32003` unexecuted calls, dropped notifications, `-32600` invalid elements, empty batch, 36 seeded batches (native + docker) |
 | N82 | Phase 7 | `zenon-app` | `crates/zenon-app/src/error.rs` | `inline_cfg_test` | 1 | 32 | Zero-`anyhow` `AppError` display & `source()` chain |
 | N83 | Phase 8 | `zenon-node` | `crates/zenon-node/tests/pillar_epoch_parity.rs` | `integration_test` | 2 | 199 | Port of go-zenon `vm/embedded/tests/pillar_test.go` `TestConsensus_1`/`TestConsensus_2` under the Go package `init()` constants: every `PillarEpochHistory` tuple plus the uncollected pillar rewards of all 8 genesis accounts, values produced by go-zenon `175f3056`; binds per-tick epoch delegation averaging (`p8c_epoch_delegations_end_of_epoch_snapshot`) (§13) |
@@ -677,11 +677,37 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
 
-## 14. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
+## 14. go-zenon-v1 Sync: Account Pool, Reorg Fence & Spork Gate (On `dev` `f46fa25`)
+
+Behaviour follows go-zenon-v1 `dev` `5bc3368`. No test was deleted or ignored.
+
+### 14.1 Changed Tests
+
+| Test | Crate / file | Old expectation | New expectation and why |
+|---|---|---|---|
+| `momentum_pool::tests::add_momentum_transaction_pop_fails_is_unrecoverable` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | A corrupt spork record failed after staging, then the rollback failed | go-zenon-v1 #131 checks sporks before staging, so the post-staging failure is now a corrupt pillar record (delegation index). Same `CanonicalStateUncertain` and `source()` assertions |
+| `momentum_pool::tests::add_momentum_transaction_stopped_store_and_post_stage_rollback_error` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Case 2 used an unimplemented spork as the post-staging failure | Same reason and same replacement; also asserts the rollback error itself |
+| `momentum_pool::tests::add_momentum_transaction_unimplemented_spork_rolls_back` (`#24`) | `zenon-chain` `src/momentum_pool.rs` | Read the durable frontier that the rollback's own drain had flushed | The refused insert commits nothing, so the test drains its seed first; also pins go-zenon-v1's error text |
+| `chain_bridge::tests::insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain` | `zenon-protocol` `src/chain_bridge/tests.rs` | Reached `CanonicalStateUncertain` through an unimplemented spork | Reaches it through a refused timestamp index update; assertions unchanged |
+| `tests::handler_lifecycle_test::broadcaster_create_momentum_calls_fatal_on_canonical_state_uncertain` | `zenon-protocol` `src/tests/handler_lifecycle_test.rs` | Same | Same |
+| `account_pool::tests::replacement_and_duplicate_accepted_at_cap` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Resubmitting a pending block returned `Ok` | go-zenon-v1 #146 reports it as `BlockAlreadyInPool`; still not counted against the cap and nothing changes |
+| `account_pool::tests::add_keeps_first_variant_of_same_identifier` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | The second variant returned `Ok` without being stored | Same error; still asserts that the first variant is kept |
+| `account_pool::tests::duplicate_pending_descendant_is_noop_in_forced_and_non_forced_add` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Both modes returned `Ok` | The non-forced mode reports `BlockAlreadyInPool`; the pool stays untouched in both modes |
+| `account_pool::tests::batched_receive_against_competing_chain` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | The competing receive lost on hash priority | A pending contract block with a changes hash is immutable, so the error is `EmbeddedBlockImmutable`; the same block stays |
+| `account_pool::tests::refuses_insert_forking_inside_atomic_batch_without_mutating_pool` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Error text "previous inside atomic batch" | go-zenon-v1 returns `AccountBlockGap` for every block that does not link; the untouched-pool assertions are unchanged |
+| `account_pool::tests::unreadable_acknowledgement_kept` (`#19`) | `zenon-chain` `src/account_pool_tests.rs` | Acknowledged height 90, below the enforcement height 100 | go-zenon-v1 calls that stale without reading history, so the test now acknowledges height 120 at frontier 150, which does need the unreadable state |
+| `bend_laws` harness `PlasmaHarness::do_submit` | `zenon-node` `tests/bend_laws.rs` | Submitted underpriced blocks through the pool's normal admission | The pool now refuses those (go-zenon-v1 #146). The model's `Submit` means "is pending", so the harness checks that the refused block really is underpriced and then adds it the way a momentum does. No law, model, mutant or pinned evidence changed |
+| `rpc::api::publish_tests::block_already_in_the_pool_is_accepted_without_inserting_it_again` | `zenon-node` `src/rpc/api/publish_tests.rs` | Counted the mock broadcaster's `AccountBlockInserted` events | go-zenon-v1 #107 inserts a published block through its admission attempt, not through the broadcaster, so the test counts the pending blocks |
+
+The error variants `PlasmaRatioIsWorse`, `HashTieBreak` and the generic `FailedToAddAccountBlockTransaction`
+refusals were replaced by go-zenon-v1's sentinels; assertions that only name a variant
+(`zenon-chain` `src/account_pool_tests.rs`, `zenon-node` `tests/chain_tests.rs`) follow the rename.
+
+## 15. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
 
 The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 
-### 14.1 Changed Assertions
+### 15.1 Changed Assertions
 
 | Test (file) | Pinned before | Pins now | Reason |
 |---|---|---|---|
@@ -717,7 +743,7 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `test_stopped_batch_keeps_what_it_ran` (`.../tests_go_parity.rs`), `test_marshal_error_does_not_tear_down_codec` (`.../tests_go_parity_2.rs`) | a batch stopped by the end of its connection still flushes its notifications; `notify` reports what cannot be encoded | they are dropped with the connection; only encoded JSON can be handed over | go-zenon-v1 `serveConn`: the writer ends with the connection |
 | `cold_start_refreshes_synchronously_once_for_concurrent_callers` (`crates/zenon-node/src/rpc/api/embedded/consensus_cache.rs`, row N80) is OBSOLETE | weights and statistics of the pillars are refreshed every 5 minutes, the first time by one of the concurrent callers | `callers_at_one_frontier_share_one_ranking` (`.../embedded/pillar.rs`): the ranking is computed once at every new frontier, by one of the concurrent callers | go-zenon-v1 `pillarRankingCache` |
 
-### 14.2 Net-New Tests
+### 15.2 Net-New Tests
 
 | Test | Crate / file | What it binds |
 |---|---|---|

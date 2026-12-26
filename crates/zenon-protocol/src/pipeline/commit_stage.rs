@@ -338,8 +338,14 @@ impl Stage4bBatchTracker {
             } else {
                 items[committed_prefix - 1].1.momentum.identifier()
             };
-            chain.rollback_to(insert, target)?;
-            chain.rollback_cache_to(insert, target)?;
+            let rewound = chain
+                .rollback_to(insert, target)
+                .and_then(|()| chain.rollback_cache_to(insert, target));
+            if let Err(err) = rewound {
+                // Refused momentums are still there, or the cache does not match the chain.
+                chain.halt_admissions(insert, &err);
+                return Err(err.into());
+            }
         }
 
         // Idle flush: flush ONLY the verified prefix `0..committed_prefix` to Stage 5!

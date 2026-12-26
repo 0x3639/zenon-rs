@@ -695,7 +695,12 @@ FAULTS: List[Fault] = [
         "splits an atomic contract-receive batch at a non-boundary block (AccountPool)",
         "crates/zenon-chain/src/account_pool.rs",
         "        if !is_batch_boundary {",
-        "        if !is_batch_boundary && !@@ARMED_TRUE@@ {",
+        "        let splits_batch = Self::lookup_account_manager_locked(state, address).is_some_and(|mgr| {\n"
+        "            AccountStore::new(address, mgr.frontier_view())\n"
+        "                .by_height(previous.height)\n"
+        "                .is_ok_and(|block| block.is_some_and(|block| block.identifier() == previous))\n"
+        "        });\n"
+        "        if !is_batch_boundary && !(splits_batch && @@ARMED_TRUE@@) {",
         "zenon-chain", "bend_pool_recency", "bend_pool_recency_pool_replacement_batch_and_force_add_parity",
         Failure(
             'assertion `left == right` failed: QPool mismatch at scenario #20: stable_h=2 stable_bal=99 acts=[',

@@ -6,7 +6,7 @@
 //! and `TableId::ChainCacheRb`, `L6` `last_plasma`) under a single chain-wide insert lock
 //! ([`InsertGuard`], rank **`L1`**).
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
-use zenon_common::sync::{lock_rank, Mutex};
+use zenon_common::sync::{lock_rank, Mutex, MutexGuard};
 use zenon_common::types::{Address, Hash, HashHeight, ImplementedSpork, PillarDelegationDetail};
 use zenon_common::{zerror, zinfo};
 use zenon_nom::{
@@ -23,8 +23,10 @@ use zenon_nom::{
 use zenon_store::{Patch, PinnedStagedView, StoreConfig, TableWrite, VersionedStore};
 
 use crate::account_pool::{
-    new_account_pool_with_params, AccountPool, PoolAccountStore, Stable, UncommittedSnapshot,
+    new_account_pool_with_params, AccountPool, PoolAccountStore, PriceGrace, Stable,
+    UncommittedSnapshot,
 };
+use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
@@ -188,7 +190,7 @@ impl Chain {
 
     /// Acquires the outermost chain-wide insert lock (`L1`, `chain.AcquireInsert`).
     pub fn acquire_insert(&self, reason: &str) -> InsertGuard<'_> {
-        InsertGuard::acquire(&self.insert, reason)
+        InsertGuard::acquire(&self.insert, reason).with_pool(&self.account_pool)
     }
 
     /// Registers a [`MomentumEventListener`].
@@ -311,8 +313,13 @@ impl Chain {
         if let Some(ref hooks) = hooks {
             hooks.before_commit(momentum)?;
         }
-        self.momentum_pool
-            .add_momentum_transaction(insert_guard, transaction)?;
+        let res = self
+            .momentum_pool
+            .add_momentum_transaction(insert_guard, transaction);
+        if self.account_pool.reorg_window_open() {
+            self.halt_if_uncertain(&res);
+        }
+        res?;
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = hooks {
             hooks.after_commit(momentum)?;
@@ -329,6 +336,11 @@ impl Chain {
             .capture_branch_above(insert_guard, identifier)
     }
 
+    /// Removes every momentum above `identifier`.
+    ///
+    /// From the first call under `insert_guard` until that guard is released a reorg is running:
+    /// no account block is admitted, and at the end the pool keeps those blocks pending before
+    /// it that are valid on the chain as it is then (see [`crate::admission_fence`]).
     pub fn rollback_to(
         &self,
         insert_guard: &InsertGuard<'_>,
@@ -338,7 +350,25 @@ impl Chain {
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_rollback_to();
         }
-        self.momentum_pool.rollback_to(insert_guard, identifier)
+        self.account_pool.begin_reorg_window();
+        let res = self.momentum_pool.rollback_to(insert_guard, identifier);
+        self.halt_if_uncertain(&res);
+        res
+    }
+
+    fn halt_if_uncertain(&self, res: &Result<(), ChainError>) {
+        if let Err(err) = res {
+            if err.is_canonical_state_uncertain() {
+                self.account_pool.halt_admissions(err);
+            }
+        }
+    }
+
+    /// Refuses every account block from now on. For a reorg that could not put the old branch
+    /// back: the chain is then in a state no block may be checked against
+    /// (`AccountPool.FailReorgWindow`).
+    pub fn halt_admissions(&self, _insert_guard: &InsertGuard<'_>, cause: &dyn fmt::Display) {
+        self.account_pool.halt_admissions(cause);
     }
 
     // === AccountPool delegation ===
@@ -350,6 +380,61 @@ impl Chain {
     ) -> Result<(), ChainError> {
         self.account_pool
             .add_account_block_transaction(insert_guard, transaction)
+    }
+
+    /// See [`AccountPool::add_account_block_transaction_with_grace`].
+    pub fn add_account_block_transaction_with_grace(
+        &self,
+        insert_guard: &InsertGuard<'_>,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.account_pool
+            .add_account_block_transaction_with_grace(insert_guard, transaction, grace)
+    }
+
+    /// Inserts a block that was checked under `ticket`, taking the insert lock for it, for which
+    /// it waits as `policy` allows. Fails with [`ChainError::AdmissionReorgInProgress`] once a
+    /// reorg voids the ticket, also while waiting. The caller must hold no lock.
+    pub fn add_account_block_transaction_with_ticket(
+        &self,
+        ticket: AdmissionTicket,
+        policy: AdmissionWaitPolicy<'_>,
+        reason: &str,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.insert_with_ticket(ticket, &policy.into(), reason, transaction, grace)
+    }
+
+    pub(crate) fn insert_with_ticket(
+        &self,
+        ticket: AdmissionTicket,
+        budget: &WaitBudget<'_>,
+        reason: &str,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        let lock = self
+            .account_pool
+            .fence()
+            .lock_with_ticket(ticket, budget, || self.try_lock_insert())?;
+        let insert_guard = InsertGuard::from_lock(lock, reason).with_pool(&self.account_pool);
+        self.account_pool.add_account_block_transaction_with_ticket(
+            &insert_guard,
+            ticket,
+            transaction,
+            grace,
+        )
+    }
+
+    fn try_lock_insert(&self) -> Option<MutexGuard<'_, ()>> {
+        let lock = self.insert.try_lock();
+        #[cfg(feature = "test-hooks")]
+        if let (None, Some(hooks)) = (&lock, self.test_hooks.get()) {
+            hooks.on_admission_blocked();
+        }
+        lock
     }
 
     pub fn force_add_account_block_transaction(
@@ -600,8 +685,8 @@ impl Chain {
         Ok(())
     }
 
-    /// Unregisters `AccountPool`, marks `ChainCache` stopped, and stops `VersionedStore`
-    /// (`chain.Stop`).
+    /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
+    /// (`chain.Stop`), and ends every waiting admission.
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =
@@ -613,6 +698,7 @@ impl Chain {
         if let Err(err) = self.momentum_pool.stop() {
             errs.push(err);
         }
+        self.account_pool.fence().stop();
 
         zinfo!(target: targets::CHAIN, "stopped");
         ChainError::join(errs)

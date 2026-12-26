@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, SystemTime};
 
-use zenon_abi::definition::Spork;
 use zenon_chain::{Chain, Genesis, MomentumEventListener};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
@@ -12,8 +11,7 @@ use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::ticker::{FixedTicker, Ticker};
 use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::{
-    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, SPORK_CONTRACT,
-    ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
@@ -1129,6 +1127,7 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         err.is_canonical_state_uncertain(),
         "expected CanonicalStateUncertain, got {err}"
     );
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1136,6 +1135,10 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         "fatal handler must be invoked on uncertain side-chain rollback"
     );
     assert!(fatals[0].0.contains("failed side-chain rollback"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+        "no account block may be admitted on a chain its cache does not match"
+    );
 }
 
 struct StopCacheOnInsertHashListener {
@@ -1171,6 +1174,7 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
     assert!(err.is_some(), "expected restore failure error");
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1178,6 +1182,10 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
         "fatal handler must be invoked on failed side-chain restore"
     );
     assert!(fatals[0].0.contains("failed side-chain restore"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().contains(&fatals[0].1)),
+        "no account block may be admitted on a half-restored chain"
+    );
 }
 
 /// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
@@ -1185,33 +1193,8 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
     let (f, backend) = BridgeFixture::with_fault_store();
 
-    // Commit height 2 carrying an unimplemented Spork whose enforcement_height is 3
-    // (admitted cleanly at height 2 because 3 > 2).
     let frontier1 = f.momentum_at(1);
-    let unknown_spork_id = Hash::new(b"unimplemented-fatal-test-spork");
-    let spork = Spork {
-        id: unknown_spork_id,
-        name: "unimpl".into(),
-        description: "unimpl".into(),
-        activated: true,
-        enforcement_height: 3,
-    };
-    let mut spork_kv = zenon_common::storage::MemKv::new();
-    let mut spork_acc = zenon_chain::account::AccountStore::new(SPORK_CONTRACT, &mut spork_kv);
-    {
-        let mut s = spork_acc.storage_mut();
-        spork.save(&mut s).unwrap();
-    }
-    let mut spork_prefix = Vec::with_capacity(21);
-    spork_prefix.push(0x03);
-    spork_prefix.extend_from_slice(SPORK_CONTRACT.bytes());
-    let mut patch2 = Patch::new();
-    for item in zenon_common::storage::KvRead::iter_prefix(&spork_kv, &[]).unwrap() {
-        let (k, v) = item.unwrap();
-        let mut full_k = spork_prefix.clone();
-        full_k.extend_from_slice(&k);
-        patch2.put(&full_k, &v);
-    }
+    let patch2 = Patch::new();
     let mut m2 = Momentum {
         version: 1,
         chain_identifier: f.chain.chain_identifier(),
@@ -1225,23 +1208,28 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     m2.signature = USER1.sign(m2.hash.bytes()).to_vec();
     m2.public_key = USER1.public.to_vec();
     let d2 = DetailedMomentum::new(m2.clone(), Vec::new());
-    let insert = f.chain.acquire_insert("seed unimpl spork at h=2");
+    let insert = f.chain.acquire_insert("seed h=2");
     f.chain
         .add_momentum_transaction(
             &insert,
             MomentumTransaction::new(m2.clone(), patch2.clone()),
         )
-        .expect("height 2 must succeed before enforcement_height 3");
+        .expect("height 2");
     f.chain
         .update_cache(&insert, &d2, Some(&patch2))
         .expect("update_cache h=2");
     drop(insert);
     f.chain.drain_storage().unwrap();
 
-    // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
-    // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
-    // and 2nd commit_batch (`rollback_failed_insert -> pop_to(2)`) FAILS ->
-    // `CanonicalStateUncertain` -> fatal handler MUST fire!
+    // Give the timestamp index a later time for h=2 than the momentum itself carries, so h=3
+    // passes the verifier and is staged, then fails its index update.
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(frontier1.identifier());
+    index.push_with_hash(m2.identifier(), u64::MAX).unwrap();
+
+    // 1st commit_batch (staging h=3 with max_count=1) succeeds; the 2nd one, from
+    // `rollback_failed_insert -> pop_to(2)`, FAILS -> `CanonicalStateUncertain` -> fatal handler
+    // MUST fire!
     backend.arm_fail_after(1, "injected pop_to failure");
 
     let empty_ch = Patch::new().hash();
