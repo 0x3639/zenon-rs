@@ -9,7 +9,9 @@ use zenon_abi::abi::go_utf8_lossy;
 use zenon_chain::{Genesis, PLASMA_PROFILE_METADATA_KEY, SPORK_ADDRESS_METADATA_KEY};
 use zenon_common::go_fmt::{go_quote, go_strings_to_lower};
 use zenon_common::logs::targets;
-use zenon_common::params::{PlasmaProfile, ProtocolParams, ALPHANET_CHAIN_IDENTIFIER};
+use zenon_common::params::{
+    chain_of_genesis, PlasmaProfile, ProtocolParams, ALPHANET_CHAIN_IDENTIFIER,
+};
 use zenon_common::types::{Address, Hash, ADDRESS_SIZE};
 use zenon_common::zinfo;
 use zenon_genesis::{
@@ -57,17 +59,15 @@ pub(crate) fn resolve_network(
         None => Source::Stored(StoredGenesis::read(store, height)?),
     };
     let (chain_identifier, spork_address) = match &source {
-        Source::Config(config) => (config.chain_identifier, config.spork_address),
+        Source::Config(config) => {
+            let chain_identifier = chain_of_genesis(config.chain_identifier);
+            (chain_identifier, config.spork_address)
+        }
         Source::Stored(genesis) => (genesis.chain_identifier(), genesis.get_spork_address()),
     };
     let mut params = match &cfg.params {
         Some(params) => ProtocolParams::clone(params),
         None => {
-            // `check_genesis` refuses the identifier 0; until then it stands for the default.
-            let chain_identifier = match chain_identifier {
-                0 => ALPHANET_CHAIN_IDENTIFIER,
-                id => id,
-            };
             check_plasma_profile(cfg, profile, chain_identifier, store, height)?;
             ProtocolParams::default().with_plasma_profile(profile)
         }
@@ -243,7 +243,7 @@ impl StoredGenesis {
 
 impl Genesis for StoredGenesis {
     fn chain_identifier(&self) -> u64 {
-        self.momentum.chain_identifier
+        chain_of_genesis(self.momentum.chain_identifier)
     }
 
     fn is_genesis_momentum(&self, hash: Hash) -> bool {
@@ -613,6 +613,46 @@ mod tests {
         seed_height_one(dir.path(), &genesis);
         start(node_config(dir.path(), Some(&genesis), ""), |_| {}).expect("re-bind");
         start(node_config(dir.path(), None, ""), |_| {}).expect("restart");
+    }
+
+    /// A genesis for chain 0 is accepted and runs as chain 1, like in go-zenon-v1 `resolveParams`:
+    /// no choice of plasma profile, no record of it, and blocks are for chain 1. The genesis
+    /// momentum itself keeps the 0, which is part of its hash.
+    #[test]
+    fn genesis_for_chain_zero_runs_as_chain_one() {
+        let dir = scratch();
+        let zero = network(0);
+        let runs_as_one = |z: &ZenonImpl| {
+            assert_eq!(z.chain().chain_identifier(), 1);
+            assert_eq!(z.chain().get_genesis_momentum().chain_identifier, 0);
+        };
+        assert!(refused(node_config(dir.path(), Some(&zero), "flat"))
+            .starts_with("node: non-default PlasmaProfile is forbidden on Alphanet mainnet: "));
+        start(node_config(dir.path(), Some(&zero), ""), runs_as_one).expect("first start");
+        let address = zero.spork_address.map(|a| a.bytes().to_vec());
+        assert_eq!(stored(dir.path()), (1, None, address));
+        start(node_config(dir.path(), None, ""), runs_as_one).expect("restart");
+        assert!(refused(node_config(dir.path(), None, "flat"))
+            .starts_with("node: non-default PlasmaProfile is forbidden on Alphanet mainnet: "));
+
+        let z = MockZenonImpl::new_with_genesis_and_params(&zero, ProtocolParams::default());
+        z.insert_send_block(
+            AccountBlock {
+                address: mock::USER1.address,
+                to_address: mock::USER2.address,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from(1_i64),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        );
+        z.insert_new_momentum();
+        let store = z.chain().get_frontier_momentum_store().expect("store");
+        let momentum = store.get_frontier_momentum().unwrap().expect("momentum");
+        assert_eq!((momentum.height, momentum.chain_identifier), (2, 1));
+        assert_eq!(momentum.content.0.len(), 1);
+        z.stop_panic();
     }
 
     /// go-zenon-v1 `TestNodeRejectsNegativeGenesisTimestampSec`.

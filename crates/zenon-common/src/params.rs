@@ -22,6 +22,17 @@ use crate::types::{
 
 /// Chain identifier of the Alphanet mainnet.
 pub const ALPHANET_CHAIN_IDENTIFIER: u64 = 1;
+
+/// The chain that a genesis with this `ChainIdentifier` starts. 0 leaves the default, Alphanet
+/// (go-zenon-v1 `resolveParams`); only the genesis momentum and its blocks keep the 0.
+#[must_use]
+pub const fn chain_of_genesis(chain_identifier: u64) -> u64 {
+    match chain_identifier {
+        0 => ALPHANET_CHAIN_IDENTIFIER,
+        id => id,
+    }
+}
+
 /// Default Alphanet seconds per day (`constants.SecsInDay`).
 pub const DEFAULT_SECS_IN_DAY: i64 = 24 * 60 * 60;
 /// Default Alphanet momentums per hour (`constants.MomentumsPerHour = 3600 / 10`).
