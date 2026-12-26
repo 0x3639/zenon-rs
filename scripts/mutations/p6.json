@@ -155,8 +155,8 @@
   {
     "name": "protocol_request_budget_8x_miss_cost",
     "file": "crates/zenon-protocol/src/request_budget.rs",
-    "find": "pub const REQUEST_MISS_COST: f64 = 8.0;",
-    "replace": "pub const REQUEST_MISS_COST: f64 = 1.0;",
+    "find": "pub const REQUEST_MISS_COST: u64 = 8;",
+    "replace": "pub const REQUEST_MISS_COST: u64 = 1;",
     "package": "zenon-protocol",
     "lib": true,
     "test": "pipeline::tests::request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults"
@@ -245,8 +245,8 @@
   {
     "name": "protocol_request_budget_reserve_deducts_deficit",
     "file": "crates/zenon-protocol/src/request_budget.rs",
-    "find": "        let deficit = n - self.tokens;\n        self.tokens -= n;",
-    "replace": "        let deficit = n - self.tokens;",
+    "find": "        self.tokens = after.max(floor) as i64;",
+    "replace": "        if after >= 0 {\n            self.tokens = after as i64;\n        }",
     "package": "zenon-protocol",
     "test_target": "bend_sync_reorg",
     "test": "bend_sync_reorg_s5_request_budget_8x_miss_penalty"

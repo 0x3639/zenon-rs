@@ -3,6 +3,7 @@
 //! (`protocol/handler.go`).
 
 mod integrated {
+    use std::collections::HashSet;
     use std::net::IpAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +43,7 @@ mod integrated {
         PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
     };
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
-    use crate::request_budget::{err_resp, PeerBudgets};
+    use crate::request_budget::{err_resp, PeerBudgets, REQUEST_MISS_COST};
     use crate::sync::TxSync;
 
     struct PeerTeardownGuard<'a> {
@@ -563,7 +564,7 @@ mod integrated {
                         request.amount = MAX_HASH_FETCH as u64;
                     }
                     let budget = p.request_budget();
-                    budget.admit_lookups(1.0 + request.amount as f64).await?;
+                    budget.admit_or_pace(1 + request.amount, 0).await?;
                     let hashes = self
                         .chainman
                         .get_block_hashes_from_hash(request.hash, request.amount)?;
@@ -575,9 +576,8 @@ mod integrated {
                             "invalid block hash"
                         );
                     }
-                    budget
-                        .admit_reply_bytes(hashes.len() * (HASH_SIZE + 1))
-                        .await?;
+                    let reply_bytes = hashes.len() * (HASH_SIZE + 1);
+                    budget.settle_post_work(0, reply_bytes as u64).await?;
                     p.send_block_hashes(&hashes).await
                 }
 
@@ -588,15 +588,20 @@ mod integrated {
                     if request.amount > MAX_HASH_FETCH as u64 {
                         request.amount = MAX_HASH_FETCH as u64;
                     }
+                    // One hash from height 0 is answered with as many as fit a message.
+                    let lookups = if request.number == 0 && request.amount == 1 {
+                        MAX_HASH_FETCH as u64
+                    } else {
+                        request.amount
+                    };
                     let budget = p.request_budget();
-                    budget.admit_lookups(2.0).await?;
+                    budget.admit_or_pace(1 + lookups, 0).await?;
                     if request.amount == 0 {
                         return p.send_block_hashes(&[]).await;
                     }
                     let endpoint = request.number.wrapping_add(request.amount).wrapping_sub(1);
                     let mut last = self.chainman.get_block_by_number(endpoint)?;
                     if last.is_none() {
-                        budget.admit_lookups(1.0).await?;
                         let frontier = self.chainman.current_block();
                         if frontier.height < request.number {
                             return p.send_block_hashes(&[]).await;
@@ -612,14 +617,12 @@ mod integrated {
                         }
                     }
                     let last = last.expect("set above");
-                    budget.admit_lookups(request.amount as f64).await?;
                     let mut hashes = self
                         .chainman
                         .get_block_hashes_from_hash(last.hash, request.amount)?;
                     hashes.reverse();
-                    budget
-                        .admit_reply_bytes(hashes.len() * (HASH_SIZE + 1))
-                        .await?;
+                    let reply_bytes = hashes.len() * (HASH_SIZE + 1);
+                    budget.settle_post_work(0, reply_bytes as u64).await?;
                     p.send_block_hashes(&hashes).await
                 }
 
@@ -635,11 +638,10 @@ mod integrated {
                     let raw = msg.read_all();
                     let hashes = decode_hash_list(&raw, MAX_BLOCKS_REQUEST)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
+                    let unique = hashes.iter().collect::<HashSet<_>>().len();
                     let budget = p.request_budget();
-                    budget.admit_lookups(1.0).await?;
-                    let reply =
-                        build_blocks_reply(&hashes, |h| self.chainman.get_block(h), Some(&budget))
-                            .await?;
+                    budget.admit_or_pace(1 + unique as u64, 0).await?;
+                    let reply = build_blocks_reply(&hashes, |h| self.chainman.get_block(h))?;
                     if reply.momentums == 0 && reply.lookups > 0 {
                         zdebug!(
                             target: targets::PROTOCOL,
@@ -648,7 +650,11 @@ mod integrated {
                             "no blocks found for requested hashes"
                         );
                     }
-                    budget.admit_reply_bytes(reply.payload.len()).await?;
+                    // A lookup that missed has paid one unit already.
+                    let misses = (REQUEST_MISS_COST - 1) * reply.misses as u64;
+                    budget
+                        .settle_post_work(misses, reply.payload.len() as u64)
+                        .await?;
                     p.send_blocks(reply.payload).await
                 }
 

@@ -829,10 +829,12 @@ FAULTS: List[Fault] = [
         "request-budget-reserve-keeps-tokens", "sync_reorg",
         "reserving past the request budget records the deficit but never spends the tokens (RequestBudget)",
         "crates/zenon-protocol/src/request_budget.rs",
-        "        let deficit = n - self.tokens;\n"
-        "        self.tokens -= n;",
-        "        let deficit = n - self.tokens;\n"
-        "        @@ARMED@@",
+        "        self.tokens = after.max(floor) as i64;",
+        "        if after >= 0 {\n"
+        "            self.tokens = after as i64;\n"
+        "        } else {\n"
+        "            @@ARMED@@\n"
+        "        }",
         "zenon-protocol", "bend_sync_reorg", "bend_sync_reorg_s5_request_budget_8x_miss_penalty",
         Failure(
             'paced reserve must deduct into negative debt, got 7',

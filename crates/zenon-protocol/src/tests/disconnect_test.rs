@@ -27,7 +27,7 @@ use crate::protocol::{
     NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG,
 };
 use crate::quarantine::PEER_QUARANTINE_MAX_PER_SUBNET;
-use crate::request_budget::{REQUEST_LOOKUP_BURST, REQUEST_MISS_COST};
+use crate::request_budget::{REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_MAX_DEBT, REQUEST_MISS_COST};
 use crate::tests::announce_test::{linked_chain, MemChain};
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
@@ -465,7 +465,7 @@ async fn refused_peers_are_told_why() {
 }
 
 /// Port of go-zenon-v1 `TestProtocolManagerPersistentRequestBudgetAndQuarantineOnReconnect` up to
-/// the exceeded budget, which `handler_budget_test` covers.
+/// the exceeded budget, which the next test covers.
 #[tokio::test]
 async fn reconnecting_does_not_refill_the_request_budget() {
     // The clock stands still, so nothing is refilled.
@@ -477,7 +477,7 @@ async fn reconnecting_does_not_refill_the_request_budget() {
         peer.expect("connected").request_budget().lookup_tokens()
     };
     let unknown: Vec<Hash> = (0..256u32).map(|i| Hash::new(&i.to_be_bytes())).collect();
-    let cost = 1.0 + 256.0 * REQUEST_MISS_COST;
+    let cost = 1 + 256 * REQUEST_MISS_COST;
 
     let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
     for _ in 0..10 {
@@ -489,13 +489,106 @@ async fn reconnecting_does_not_refill_the_request_budget() {
     session.await.unwrap().expect_err("closed");
 
     let (again, session) = connect(&pm, StubP2pPeer::new(1)).await;
-    assert_eq!(left(1), REQUEST_LOOKUP_BURST - 10.0 * cost);
+    assert_eq!(left(1), (REQUEST_LOOKUP_BURST - 10 * cost) as i64);
     let (other, other_session) = connect(&pm, StubP2pPeer::new(2)).await;
-    assert_eq!(left(2), REQUEST_LOOKUP_BURST);
+    assert_eq!(left(2), REQUEST_LOOKUP_BURST as i64);
     for (app, session) in [(again, session), (other, other_session)] {
         app.close();
         let _ = session.await;
     }
+    pm.stop().await;
+}
+
+/// The rest of it, with the default limits. A request that takes a peer past the largest debt it
+/// left behind ends the session, and the node stays out.
+#[tokio::test]
+async fn a_peer_past_its_request_budget_is_quarantined() {
+    let unknown: Vec<Hash> = (0..256u32).map(|i| Hash::new(&i.to_be_bytes())).collect();
+    let hashes = GetBlockHashesData {
+        hash: ZERO_HASH,
+        amount: 512,
+    };
+    let from_number = GetBlockHashesFromNumberData {
+        number: 1,
+        amount: 512,
+    };
+    for (code, request, cost) in [
+        (GET_BLOCKS_MSG, encode_hash_list(&unknown), 1 + 256),
+        (GET_BLOCK_HASHES_MSG, hashes.rlp_encode_to_vec(), 1 + 512),
+        (
+            GET_BLOCK_HASHES_FROM_NUMBER_MSG,
+            from_number.rlp_encode_to_vec(),
+            1 + 512,
+        ),
+    ] {
+        let now = SteppedClock::new().now_fn();
+        let pm = ProtocolManager::new_with_clock(1, 1, Arc::new(StubChainBridge), now);
+        pm.start();
+        let id = StubP2pPeer::new(1).id.to_string();
+        let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
+        let budget = pm.peers.peer(&id).expect("connected").request_budget();
+        // One unit short of what the request may still borrow.
+        let floor = REQUEST_LOOKUP_BURST + REQUEST_LOOKUP_MAX_DEBT;
+        budget.charge(floor + 1 - cost, 0).unwrap();
+        app.close();
+        let _ = session.await;
+
+        let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
+        app.write_msg(Msg::from_bytes(code, request)).await.unwrap();
+        let err = timeout(Duration::from_secs(2), session)
+            .await
+            .expect("the session went on")
+            .unwrap()
+            .expect_err("past the budget");
+        assert_eq!(disc_reason_for_error(&err), DiscReason::USELESS_PEER);
+        assert!(pm.quarantined(&id));
+        assert_eq!(budget.lookup_tokens(), -(REQUEST_LOOKUP_MAX_DEBT as i64));
+
+        let (_refused, session) = run(&pm);
+        assert_eq!(reason_of(session).await, DiscReason::USELESS_PEER);
+        pm.stop().await;
+    }
+}
+
+/// A peer that leaves while its request waits for the refill does not pay for it: nothing was read
+/// for it. Otherwise one with a bad line ran up a debt that no wait covers.
+#[tokio::test]
+async fn an_abandoned_request_costs_nothing() {
+    // The clock stands still, so nothing is refilled.
+    let now = SteppedClock::new().now_fn();
+    let pm = ProtocolManager::new_with_clock(1, 1, Arc::new(StubChainBridge), now);
+    pm.start();
+    let id = StubP2pPeer::new(1).id.to_string();
+    let left = || {
+        let peer = pm.peers.peer(&id).expect("connected");
+        peer.request_budget().lookup_tokens()
+    };
+    let request = || {
+        let request = GetBlockHashesData {
+            hash: ZERO_HASH,
+            amount: 511,
+        };
+        Msg::from_bytes(GET_BLOCK_HASHES_MSG, request.rlp_encode_to_vec())
+    };
+
+    let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
+    for _ in 0..REQUEST_LOOKUP_BURST / 512 {
+        app.write_msg(request()).await.unwrap();
+        app.read_msg().await.expect("reply").read_all();
+    }
+    assert_eq!(left(), 0);
+    app.close();
+    let _ = session.await;
+
+    for _ in 0..100 {
+        let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
+        app.write_msg(request()).await.unwrap();
+        app.close();
+        let _ = session.await;
+    }
+    let (_app, _session) = connect(&pm, StubP2pPeer::new(1)).await;
+    assert_eq!(left(), 0);
+    assert!(!pm.quarantined(&id));
     pm.stop().await;
 }
 

@@ -29,8 +29,8 @@
 //!    (`committed > removed_len`), and non-blocking `ImportDeferred` via `Stage4bBatchTracker` +
 //!    `DeferSyncSchedule`.
 //! 5. `bend_sync_reorg_s5_request_budget_8x_miss_penalty`:
-//!    Real `TokenBucket` & `RequestBudget` (`REQUEST_LOOKUP_RATE = 8192`,
-//!    `REQUEST_LOOKUP_BURST = 32768`, `REQUEST_MISS_COST = 8.0`) with `SteppedClock` verifying 8x
+//!    Real `TokenBucket` (`REQUEST_LOOKUP_RATE = 8192`,
+//!    `REQUEST_LOOKUP_BURST = 32768`, `REQUEST_MISS_COST = 8`) verifying 8x
 //!    miss cost, immediate-admit boundaries (`7` vs `8`), and burst-cap clamping.
 
 #![forbid(unsafe_code)]
@@ -2066,9 +2066,9 @@ fn bend_sync_reorg_s4_reorg_cap_restore_and_import_deferred() {
 
 #[test]
 fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
-    assert_eq!(REQUEST_LOOKUP_RATE, 8192.0);
-    assert_eq!(REQUEST_LOOKUP_BURST, 32768.0);
-    assert_eq!(REQUEST_MISS_COST, 8.0);
+    assert_eq!(REQUEST_LOOKUP_RATE, 8192);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32768);
+    assert_eq!(REQUEST_MISS_COST, 8);
 
     let cases: Vec<(u64, u64, u64, u64, bool)> = vec![
         // (initial_tokens, elapsed_secs, rate, cap, is_miss)
@@ -2097,29 +2097,23 @@ fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
             bend_bool(is_miss),
         ));
 
-        let clock = SteppedClock::new();
-        let mut bucket = TokenBucket::new(rate as f64, cap as f64, Some(clock.now_fn()));
-        let drain = cap - init_tokens;
-        if drain > 0 {
-            assert_eq!(bucket.reserve(drain as f64), Some(Duration::ZERO));
+        let mut bucket = TokenBucket::new(rate, cap, cap);
+        assert!(bucket.charge(cap - init_tokens));
+        bucket.refill(Duration::from_secs(elapsed));
+        let refilled = bucket.tokens();
+        let cost = if is_miss { REQUEST_MISS_COST } else { 1 };
+        // The model's `reserve` decides and deducts in one step. Here that is the wait a cost
+        // needs and, if there is one that covers it, the charge.
+        let reserved = bucket.wait_needed(cost);
+        if reserved.is_some() {
+            assert!(bucket.charge(cost), "within the largest debt");
         }
-        if elapsed > 0 {
-            clock.advance(Duration::from_secs(elapsed));
-            assert_eq!(bucket.reserve(0.0), Some(Duration::ZERO));
-        }
-        let refilled = bucket.tokens().round() as u64;
-        let cost = if is_miss {
-            REQUEST_MISS_COST as u64
-        } else {
-            1u64
-        };
-        let reserved = bucket.reserve(cost as f64);
         // Observe the ACTUAL post-reserve signed balance from `TokenBucket::tokens()`!
-        let post_balance = bucket.tokens().round() as i64;
+        let post_balance = bucket.tokens();
         let out_str = match reserved {
             None => {
                 assert_eq!(
-                    post_balance, refilled as i64,
+                    post_balance, refilled,
                     "refused reserve must leave token balance unchanged"
                 );
                 format!("refused:{post_balance}")
@@ -2137,7 +2131,7 @@ fn bend_sync_reorg_s5_request_budget_8x_miss_penalty() {
                     "paced reserve must deduct into negative debt, got {post_balance}"
                 );
                 let debt = (-post_balance) as u64;
-                let expected_nanos = (debt as f64 / rate as f64 * 1e9) as u64;
+                let expected_nanos = (debt * 1_000_000_000).div_ceil(rate);
                 assert_eq!(wait, Duration::from_nanos(expected_nanos));
                 format!("paced:{debt}")
             }

@@ -6457,8 +6457,8 @@ impl KvRead for CountedKv {
 
 /// Port of go-zenon-v1 `test/protocolgenesis` `TestBuildBlocksResponseMainnetGenesis`, which has
 /// the length and SHA-256 of the reply: none of the 14,094 genesis account-blocks is read for it.
-#[tokio::test]
-async fn test_mainnet_genesis_is_served_without_its_blocks() {
+#[test]
+fn test_mainnet_genesis_is_served_without_its_blocks() {
     let genesis = make_embedded_genesis_config().expect("embedded genesis");
     let transaction = genesis.get_genesis_transaction();
     let momentum = &transaction.momentum;
@@ -6482,10 +6482,8 @@ async fn test_mainnet_genesis_is_served_without_its_blocks() {
     assert_eq!(account_reads(), 14_094, "the counter sees account-blocks");
 
     let get_block = |hash| Ok(read_served_momentum(&store, hash)?.map(Arc::new));
-    let reply = build_blocks_reply(&[momentum.hash], get_block, None)
-        .await
-        .expect("genesis reply");
-    assert_eq!((reply.momentums, reply.lookups), (1, 1));
+    let reply = build_blocks_reply(&[momentum.hash], get_block).expect("genesis reply");
+    assert_eq!((reply.momentums, reply.lookups, reply.misses), (1, 1, 0));
     assert_eq!(account_reads(), 0);
     assert_eq!(reply.payload.len(), 222);
     let sha256: String = Sha256::digest(&reply.payload)

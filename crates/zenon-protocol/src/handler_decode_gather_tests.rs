@@ -33,13 +33,11 @@ fn unknown_hashes(n: usize) -> Vec<Hash> {
 }
 
 /// Builds the reply to `hashes`. Returns the momentums in it and how many hashes were looked up.
-async fn reply_to(
+fn reply_to(
     hashes: &[Hash],
     mut get_block: impl FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
 ) -> (Vec<DetailedMomentum>, usize) {
-    let reply = build_blocks_reply(hashes, |h| Ok(get_block(h)), None)
-        .await
-        .expect("build reply");
+    let reply = build_blocks_reply(hashes, |h| Ok(get_block(h))).expect("build reply");
     let momentums = decode_detailed_momentums(&reply.payload).expect("decode reply");
     assert_eq!(momentums.len(), reply.momentums);
     (momentums, reply.lookups)
@@ -128,8 +126,8 @@ fn decode_detailed_momentum_valid_round_trip() {
 // --- handler_gather_near_limit_test.go ---------------------------------------
 
 /// `TestGatherBlocks_NearSoftLimit`.
-#[tokio::test]
-async fn gather_blocks_near_soft_limit() {
+#[test]
+fn gather_blocks_near_soft_limit() {
     const NUM_BLOCKS: usize = 5;
     let probe_m = Momentum {
         height: 2,
@@ -184,8 +182,7 @@ async fn gather_blocks_near_soft_limit() {
             .iter()
             .find(|b| b.momentum.hash == h)
             .cloned()
-    })
-    .await;
+    });
     assert_eq!(got1.len(), NUM_BLOCKS - 1);
     assert_eq!(hash_count1, NUM_BLOCKS - 1);
     let reply_size1: usize = got1
@@ -205,8 +202,7 @@ async fn gather_blocks_near_soft_limit() {
             return None;
         }
         blocks.iter().find(|b| b.momentum.hash == h).cloned()
-    })
-    .await;
+    });
     assert!(
         !sentinel_looked_up,
         "sentinel hash was looked up — soft-limit stop broken"
@@ -227,8 +223,8 @@ async fn gather_blocks_near_soft_limit() {
 // --- handler_getblocks_test.go gather unit tests -----------------------------
 
 /// `TestGatherBlocks_DeduplicatesHashes`.
-#[tokio::test]
-async fn gather_blocks_deduplicates_hashes() {
+#[test]
+fn gather_blocks_deduplicates_hashes() {
     let hash1 = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let hash2 = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
 
@@ -236,16 +232,15 @@ async fn gather_blocks_deduplicates_hashes() {
     let (blocks, hash_count) = reply_to(&[hash1, hash1, hash1, hash2], |h| {
         lookup_count += 1;
         Some(make_test_momentum(h))
-    })
-    .await;
+    });
     assert_eq!(hash_count, 2);
     assert_eq!(lookup_count, 2);
     assert_eq!(blocks.len(), 2);
 }
 
 /// `TestGatherBlocks_ReplySizeCap`.
-#[tokio::test]
-async fn gather_blocks_reply_size_cap() {
+#[test]
+fn gather_blocks_reply_size_cap() {
     let large_hash = hash_hex("ff00000000000000000000000000000000000000000000000000000000000000");
     let large_block = make_large_momentum(large_hash, 3 * 1024 * 1024);
     let encoded = encode_detailed_momentum(&large_block).unwrap();
@@ -262,16 +257,15 @@ async fn gather_blocks_reply_size_cap() {
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
+    });
     assert_eq!(blocks.len(), 1);
     assert_eq!(hash_count, 1);
     assert_eq!(lookup_count, 1);
 }
 
 /// `TestGatherBlocks_CapAccumulates`.
-#[tokio::test]
-async fn gather_blocks_cap_accumulates() {
+#[test]
+fn gather_blocks_cap_accumulates() {
     let small_hash = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let medium_hash = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
     let trailing_hash =
@@ -296,16 +290,15 @@ async fn gather_blocks_cap_accumulates() {
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
+    });
     assert_eq!(blocks.len(), 2);
     assert_eq!(hash_count, 2);
     assert_eq!(lookup_count, 2);
 }
 
 /// `TestGatherBlocks_MaxBlockFetchLimit`.
-#[tokio::test]
-async fn gather_blocks_max_block_fetch_limit() {
+#[test]
+fn gather_blocks_max_block_fetch_limit() {
     let hashes: Vec<Hash> = (0..200u16)
         .map(|i| {
             let mut b = [0u8; 32];
@@ -314,41 +307,39 @@ async fn gather_blocks_max_block_fetch_limit() {
             Hash::from_bytes(&b).unwrap()
         })
         .collect();
-    let (blocks, hash_count) = reply_to(&hashes, |h| Some(make_test_momentum(h))).await;
+    let (blocks, hash_count) = reply_to(&hashes, |h| Some(make_test_momentum(h)));
     assert_eq!(blocks.len(), 128);
     assert_eq!(hash_count, 128);
 }
 
 /// `TestGatherBlocks_MaxBlocksRequestBound`.
-#[tokio::test]
-async fn gather_blocks_max_blocks_request_bound() {
+#[test]
+fn gather_blocks_max_blocks_request_bound() {
     let hashes = unknown_hashes(MAX_BLOCKS_REQUEST + 10);
 
     let mut lookup_count = 0usize;
     let (blocks, hash_count) = reply_to(&hashes, |_| {
         lookup_count += 1;
         None
-    })
-    .await;
+    });
     assert_eq!(hash_count, MAX_BLOCKS_REQUEST);
     assert_eq!(lookup_count, MAX_BLOCKS_REQUEST);
     assert!(blocks.is_empty());
 }
 
 /// `TestGatherBlocks_EmptyRequest`.
-#[tokio::test]
-async fn gather_blocks_empty_request() {
+#[test]
+fn gather_blocks_empty_request() {
     let (blocks, hash_count) = reply_to(&[], |_| {
         panic!("get_block called for empty request");
-    })
-    .await;
+    });
     assert!(blocks.is_empty());
     assert_eq!(hash_count, 0);
 }
 
 /// `TestGatherBlocks_MissingBlocksSkipped`.
-#[tokio::test]
-async fn gather_blocks_missing_blocks_skipped() {
+#[test]
+fn gather_blocks_missing_blocks_skipped() {
     let hash1 = hash_hex("0100000000000000000000000000000000000000000000000000000000000000");
     let hash2 = hash_hex("0200000000000000000000000000000000000000000000000000000000000000");
     let hash3 = hash_hex("0300000000000000000000000000000000000000000000000000000000000000");
@@ -359,8 +350,7 @@ async fn gather_blocks_missing_blocks_skipped() {
         } else {
             Some(make_test_momentum(h))
         }
-    })
-    .await;
+    });
     assert_eq!(blocks.len(), 2);
     assert_eq!(hash_count, 3);
 }

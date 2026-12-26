@@ -14,7 +14,6 @@ use zenon_nom::{encode_detailed_momentum, DetailedMomentum};
 use crate::downloader::MAX_BLOCK_FETCH;
 use crate::error::ProtocolError;
 use crate::protocol::{MAX_BLOCKS_REQUEST, PROTOCOL_MAX_MSG_SIZE, SOFT_RESPONSE_LIMIT};
-use crate::request_budget::RequestBudget;
 
 /// Room left in a message for the header of the list around the momentums.
 const REPLY_HEADER_ROOM: usize = 16;
@@ -57,6 +56,8 @@ pub struct BlocksReply {
     pub momentums: usize,
     /// Different hashes looked up for it.
     pub lookups: usize,
+    /// Those of them that name no momentum.
+    pub misses: usize,
 }
 
 /// Collects the momentums a `GetBlocksMsg` asks for, in the order asked, each hash once.
@@ -64,29 +65,24 @@ pub struct BlocksReply {
 /// The reply ends with the 128th momentum, with the one that takes it past
 /// [`SOFT_RESPONSE_LIMIT`], before one that does not fit a message, and with genesis. `get_block`
 /// returns momentums as [`read_served_momentum`] does; an error of it fails the request.
-pub async fn build_blocks_reply<F>(
+pub fn build_blocks_reply<F>(
     hashes: &[Hash],
     mut get_block: F,
-    budget: Option<&RequestBudget>,
 ) -> Result<BlocksReply, ProtocolError>
 where
     F: FnMut(Hash) -> Result<Option<Arc<DetailedMomentum>>, ProtocolError>,
 {
     let mut body = Vec::new();
     let mut momentums = 0usize;
+    let mut misses = 0usize;
     let mut seen: HashSet<Hash, RandomState> = HashSet::with_hasher(RandomState::new());
 
     for &hash in hashes.iter().take(MAX_BLOCKS_REQUEST) {
         if !seen.insert(hash) {
             continue;
         }
-        if let Some(budget) = budget {
-            budget.admit_lookups(1.0).await?;
-        }
         let Some(detailed) = get_block(hash)? else {
-            if let Some(budget) = budget {
-                budget.charge_miss().await?;
-            }
+            misses += 1;
             continue;
         };
         let encoded = encode_detailed_momentum(&detailed)
@@ -111,5 +107,6 @@ where
         payload,
         momentums,
         lookups: seen.len(),
+        misses,
     })
 }

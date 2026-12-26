@@ -145,10 +145,10 @@ impl Fixture {
         detailed
     }
 
-    async fn reply_to(&self, hashes: &[Hash]) -> Result<BlocksReply, Error> {
+    fn reply_to(&self, hashes: &[Hash]) -> Result<BlocksReply, Error> {
         self.store.kv().reads.borrow_mut().clear();
         let get_block = |hash| Ok(read_served_momentum(&self.store, hash)?.map(Arc::new));
-        build_blocks_reply(hashes, get_block, None).await
+        build_blocks_reply(hashes, get_block)
     }
 
     fn account_reads(&self) -> usize {
@@ -172,29 +172,32 @@ fn entry_key(block: &AccountBlock) -> Vec<u8> {
 
 /// Port of `TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes` and
 /// `TestBuildBlocksResponseNonGenesisLoadsAllAccountBlocks`.
-#[tokio::test]
-async fn blocks_reply_carries_what_was_asked_and_ends_with_genesis() {
+#[test]
+fn blocks_reply_carries_what_was_asked_and_ends_with_genesis() {
     let f = Fixture::new(&[5, 5, 5]);
     let (g, h2, h3, h4) = (f.hash(1), f.hash(2), f.hash(3), f.hash(4));
     let unknown = hash_of(0xde);
-    let cases: [(&str, &[Hash], &[u64], usize); 9] = [
-        ("genesis", &[g], &[1], 1),
-        ("genesis twice", &[g, g], &[1], 1),
-        ("genesis first ends the reply", &[g, h2, h3], &[1], 1),
-        ("genesis in the middle", &[h3, g, h4], &[3, 1], 2),
-        ("unknown, then genesis", &[unknown, g], &[1], 2),
+    // The hashes asked for, the heights sent, how many are looked up and how many of those miss.
+    type Case<'a> = (&'a str, &'a [Hash], &'a [u64], usize, usize);
+    let cases: [Case; 9] = [
+        ("genesis", &[g], &[1], 1, 0),
+        ("genesis twice", &[g, g], &[1], 1, 0),
+        ("genesis first ends the reply", &[g, h2, h3], &[1], 1, 0),
+        ("genesis in the middle", &[h3, g, h4], &[3, 1], 2, 0),
+        ("unknown, then genesis", &[unknown, g], &[1], 2, 1),
         (
             "duplicates and unknown",
-            &[h4, h3, unknown, h3, h2, g],
+            &[h4, h3, unknown, h3, unknown, h2, g],
             &[4, 3, 2, 1],
             5,
+            1,
         ),
-        ("without genesis", &[h2, h3, h4], &[2, 3, 4], 3),
-        ("only unknown", &[unknown], &[], 1),
-        ("empty", &[], &[], 0),
+        ("without genesis", &[h2, h3, h4], &[2, 3, 4], 3, 0),
+        ("only unknown", &[unknown], &[], 1, 1),
+        ("empty", &[], &[], 0, 0),
     ];
-    for (name, hashes, want, lookups) in cases {
-        let reply = f.reply_to(hashes).await.expect(name);
+    for (name, hashes, want, lookups, misses) in cases {
+        let reply = f.reply_to(hashes).expect(name);
         let want: Vec<DetailedMomentum> = want.iter().map(|&h| f.on_wire(h)).collect();
         assert_eq!(
             reply.payload,
@@ -202,8 +205,8 @@ async fn blocks_reply_carries_what_was_asked_and_ends_with_genesis() {
             "{name}"
         );
         assert_eq!(
-            (reply.momentums, reply.lookups),
-            (want.len(), lookups),
+            (reply.momentums, reply.lookups, reply.misses),
+            (want.len(), lookups, misses),
             "{name}"
         );
         let blocks: usize = want.iter().map(|d| d.account_blocks.len()).sum();
@@ -213,15 +216,15 @@ async fn blocks_reply_carries_what_was_asked_and_ends_with_genesis() {
 
 /// Port of `TestBuildBlocksResponseSoftLimitBoundaryBeforeGenesis`: a reply of exactly the limit
 /// goes on, one byte more ends it.
-#[tokio::test]
-async fn blocks_reply_soft_limit_is_strict() {
+#[test]
+fn blocks_reply_soft_limit_is_strict() {
     assert_eq!(SOFT_RESPONSE_LIMIT, 2_097_152);
     let mut f = Fixture::new(&[]);
     let at_limit = f.commit_with_wire_len(SOFT_RESPONSE_LIMIT);
     let over_limit = f.commit_with_wire_len(SOFT_RESPONSE_LIMIT + 1);
     let genesis = f.hash(1);
     for (first, want, lookups) in [(at_limit, &[2, 1][..], 1), (over_limit, &[3][..], 0)] {
-        let reply = f.reply_to(&[first, genesis]).await.unwrap();
+        let reply = f.reply_to(&[first, genesis]).unwrap();
         let want: Vec<DetailedMomentum> = want.iter().map(|&h| f.on_wire(h)).collect();
         assert_eq!(reply.payload, encode_detailed_momentums(&want).unwrap());
         assert_eq!(reply.momentums, want.len());
@@ -231,22 +234,22 @@ async fn blocks_reply_soft_limit_is_strict() {
 }
 
 /// A momentum that does not fit a message with what is there already ends the reply before it.
-#[tokio::test]
-async fn blocks_reply_never_outgrows_a_message() {
+#[test]
+fn blocks_reply_never_outgrows_a_message() {
     let mut f = Fixture::new(&[1]);
     let small = f.hash(2);
     let small_len = encode_detailed_momentum(&f.on_wire(2)).unwrap().len();
     let fits = f.commit_with_wire_len(PROTOCOL_MAX_MSG_SIZE - 16 - small_len);
     let too_big = f.commit_with_wire_len(PROTOCOL_MAX_MSG_SIZE - 16 - small_len + 1);
 
-    let reply = f.reply_to(&[small, fits, small]).await.unwrap();
+    let reply = f.reply_to(&[small, fits, small]).unwrap();
     assert_eq!(reply.momentums, 2);
     let mut payload = &reply.payload[..];
     let body = decode_list_payload(&mut payload).unwrap();
     assert_eq!(body.len(), PROTOCOL_MAX_MSG_SIZE - 16);
     assert!(reply.payload.len() <= PROTOCOL_MAX_MSG_SIZE);
 
-    let reply = f.reply_to(&[small, too_big, f.hash(1)]).await.unwrap();
+    let reply = f.reply_to(&[small, too_big, f.hash(1)]).unwrap();
     assert_eq!(
         reply.payload,
         encode_detailed_momentums(&[f.on_wire(2)]).unwrap()
@@ -256,8 +259,8 @@ async fn blocks_reply_never_outgrows_a_message() {
 
 /// Port of `TestBuildBlocksResponseGenesisStoreFaults`. An account-block that cannot be read fails
 /// the request unless it belongs to genesis, which goes out without its blocks.
-#[tokio::test]
-async fn blocks_reply_store_faults() {
+#[test]
+fn blocks_reply_store_faults() {
     let garbage = || Some(vec![0xff, 0x00, 0xff]);
     let mut f = Fixture::new(&[5]);
     let (genesis, second) = (f.hash(1), f.hash(2));
@@ -336,7 +339,7 @@ async fn blocks_reply_store_faults() {
     ];
     for (name, key, value, hashes, want) in cases {
         f.store.kv_mut().faults = HashMap::from([(key, value)]);
-        match (f.reply_to(hashes).await, want) {
+        match (f.reply_to(hashes), want) {
             (Ok(reply), Some(want)) => {
                 assert_eq!(reply.payload, want, "{name}");
                 assert_eq!(f.account_reads(), 0, "{name}");

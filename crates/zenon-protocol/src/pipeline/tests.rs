@@ -33,8 +33,9 @@ use crate::pipeline::{
     HEADER_WINDOW_SIZE,
 };
 use crate::request_budget::{
-    RequestBudget, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_RATE, REQUEST_MISS_COST,
-    REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_RATE,
+    MAX_PACE_WAIT, REQUEST_LOOKUP_BURST, REQUEST_LOOKUP_MAX_DEBT, REQUEST_LOOKUP_RATE,
+    REQUEST_MISS_COST, REQUEST_REPLY_BYTE_BURST, REQUEST_REPLY_BYTE_MAX_DEBT,
+    REQUEST_REPLY_BYTE_RATE,
 };
 use crate::sidechain_rejection::{
     account_block_failure, candidate_key, is_uncommitted_body_error, rememberable,
@@ -886,27 +887,14 @@ fn c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash() 
 
 #[test]
 fn request_budget_v2_8x_miss_penalty_and_pipeline_config_defaults() {
-    assert_eq!(REQUEST_LOOKUP_RATE, 8_192.0);
-    assert_eq!(REQUEST_LOOKUP_BURST, 32_768.0);
-    assert_eq!(REQUEST_MISS_COST, 8.0);
-    assert_eq!(REQUEST_REPLY_BYTE_RATE, 16.0 * 1024.0 * 1024.0);
-    assert_eq!(REQUEST_REPLY_BYTE_BURST, 64.0 * 1024.0 * 1024.0);
-
-    let budget = RequestBudget::new(
-        "peer-miss",
-        REQUEST_LOOKUP_RATE,
-        REQUEST_LOOKUP_BURST,
-        REQUEST_REPLY_BYTE_RATE,
-        REQUEST_REPLY_BYTE_BURST,
-        None,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-    );
-    let before = budget.lookup_tokens();
-    assert_eq!(
-        budget.reserve_lookups(REQUEST_MISS_COST),
-        Some(Duration::ZERO)
-    );
-    assert!((before - budget.lookup_tokens() - 8.0).abs() < 1e-6);
+    assert_eq!(REQUEST_LOOKUP_RATE, 8_192);
+    assert_eq!(REQUEST_LOOKUP_BURST, 32_768);
+    assert_eq!(REQUEST_LOOKUP_MAX_DEBT, 32_768);
+    assert_eq!(REQUEST_MISS_COST, 8);
+    assert_eq!(REQUEST_REPLY_BYTE_RATE, 16 * 1024 * 1024);
+    assert_eq!(REQUEST_REPLY_BYTE_BURST, 64 * 1024 * 1024);
+    assert_eq!(REQUEST_REPLY_BYTE_MAX_DEBT, 64 * 1024 * 1024);
+    assert_eq!(MAX_PACE_WAIT, Duration::from_secs(4));
 
     let cfg = PipelineConfig::default();
     assert_eq!(cfg.header_windows, 4);
