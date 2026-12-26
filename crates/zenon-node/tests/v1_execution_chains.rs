@@ -13,8 +13,8 @@ use serde_json::Value;
 use zenon_common::crypto::{sha3_256, Sha3Stream};
 use zenon_common::encoding::hex::encode_hex;
 use zenon_nom::{
-    decode_detailed_momentum, encode_account_block, encode_detailed_momentum, DetailedMomentum,
-    BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
+    decode_account_block, decode_detailed_momentum, encode_account_block, encode_detailed_momentum,
+    AccountBlock, DetailedMomentum, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_USER_SEND,
 };
 use zenon_wallet::KeyPair;
 
@@ -55,6 +55,12 @@ impl Chain {
             .unwrap_or_else(|| panic!("{key} missing"))
     }
 
+    /// The momentums of the chain, without the refused blocks between them.
+    fn momentums(&self) -> impl Iterator<Item = (&[u8], DetailedMomentum)> {
+        let records = self.records.iter().filter(|(kind, _)| *kind == MOMENTUM);
+        records.map(|(_, wire)| (wire.as_slice(), read_momentum(wire).expect("momentum")))
+    }
+
     fn start(&self) -> Node {
         let genesis = self.header["genesis"].as_str().expect("genesis");
         Node::start(&self.header["params"], genesis).expect("node at genesis")
@@ -66,6 +72,9 @@ impl Chain {
         let (mut momentums, mut refused, mut accepted, mut reverted) = (0, 0, 0, 0);
         for (kind, wire) in &self.records {
             if *kind == REFUSED_BLOCK {
+                // The verdict has to be one on a block, not on bytes that are none.
+                read_block(wire)
+                    .ok_or_else(|| format!("record of no readable block: {}", encode_hex(wire)))?;
                 match node.submit(wire) {
                     Err(Failure::Refused(_)) => {}
                     Err(Failure::Broken(e)) => return Err(e),
@@ -81,13 +90,11 @@ impl Chain {
                 continue;
             }
             assert_eq!(*kind, MOMENTUM, "record kind");
-            node.import(wire, slot(wire))
+            let detailed = read_momentum(wire).ok_or("record of no readable momentum")?;
+            node.import(wire, slot(&detailed))
                 .map_err(|e| format!("momentum {}: {e}", momentums + 2))?;
             momentums += 1;
-            for block in &decode_detailed_momentum(wire)
-                .map_err(|e| e.to_string())?
-                .account_blocks
-            {
+            for block in &detailed.account_blocks {
                 if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE {
                     match block.data.as_slice() {
                         [0, 0, 0, 0, 0, 0, 0, 1] => accepted += 1,
@@ -117,9 +124,20 @@ impl Chain {
     }
 }
 
+/// The momentum in `wire`, or `None` if these are not exactly the bytes of one.
+fn read_momentum(wire: &[u8]) -> Option<DetailedMomentum> {
+    let detailed = decode_detailed_momentum(wire).ok()?;
+    (encode_detailed_momentum(&detailed).ok()? == wire).then_some(detailed)
+}
+
+/// The user block in `wire`, or `None` if these are not exactly the bytes of one.
+fn read_block(wire: &[u8]) -> Option<AccountBlock> {
+    let block = decode_account_block(wire).ok()?;
+    (encode_account_block(&block).ok()? == wire).then_some(block)
+}
+
 /// The slot of a recorded momentum: the time at which the Go node made it.
-fn slot(wire: &[u8]) -> i64 {
-    let detailed = decode_detailed_momentum(wire).expect("momentum");
+fn slot(detailed: &DetailedMomentum) -> i64 {
     i64::try_from(detailed.momentum.timestamp_unix).expect("Unix time")
 }
 
@@ -163,8 +181,8 @@ fn random_chain_with_all_sporks_matches_go() {
 fn a_dropped_node_leaves_nothing_behind() {
     let chain = Chain::load("boundary_all_sporks");
     let node = chain.start();
-    let wire = &chain.records[0].1;
-    node.import(wire, slot(wire)).expect("the first momentum");
+    let (wire, first) = chain.momentums().next().expect("a momentum");
+    node.import(wire, slot(&first)).expect("the first momentum");
     let dir = node.dir.path().to_owned();
     assert!(dir.exists());
     let store_owner = Arc::downgrade(&node.chain.momentum_pool());
@@ -183,29 +201,33 @@ fn reseal(detailed: &mut DetailedMomentum) {
     detailed.momentum.signature = producer.sign(detailed.momentum.hash.as_bytes()).to_vec();
 }
 
-/// One changed byte is refused, whether it is any byte of the wire, one of a contract receive's
-/// `ChangesHash` or one of the `ChangesHash` of a correctly signed momentum. The unchanged chain
-/// still imports afterwards.
+/// One changed byte is refused, whether it is any byte that leaves a readable momentum, one of a
+/// contract receive's `ChangesHash` or one of the `ChangesHash` of a correctly signed momentum. The
+/// unchanged chain still imports afterwards.
 #[test]
 fn a_changed_byte_in_a_chain_is_caught() {
     let chain = Chain::load("boundary_all_sporks");
     let node = chain.start();
     let mut changed_receives = 0;
-    for (i, (_, wire)) in chain.records.iter().enumerate() {
-        let refusal = |what: &str, changed: &[u8]| match node.import(changed, slot(wire)) {
+    for (i, (wire, genuine)) in chain.momentums().enumerate() {
+        let refusal = |what: &str, changed: &[u8]| match node.import(changed, slot(&genuine)) {
             Ok(()) => panic!("momentum {}: a change of {what} was not noticed", i + 2),
             Err(Failure::Refused(reason)) => reason,
             Err(Failure::Broken(e)) => panic!("momentum {}: {e}", i + 2),
         };
         if i % 25 == 24 {
             for part in 1..8 {
-                let position = wire.len() * part / 8;
-                let mut changed = wire.clone();
-                changed[position] ^= 1;
+                let (position, changed) = (wire.len() * part / 8..)
+                    .map(|position| {
+                        let mut changed = wire.to_vec();
+                        changed[position] ^= 1;
+                        (position, changed)
+                    })
+                    .find(|(_, changed)| read_momentum(changed).is_some())
+                    .expect("a byte that can change");
                 refusal(&format!("byte {position}"), &changed);
             }
 
-            let genuine = decode_detailed_momentum(wire).expect("momentum");
             let mut changed = genuine.clone();
             changed.momentum.changes_hash.0[31] ^= 1;
             reseal(&mut changed);
@@ -216,7 +238,7 @@ fn a_changed_byte_in_a_chain_is_caught() {
                 "{reason}"
             );
 
-            let mut changed = genuine;
+            let mut changed = genuine.clone();
             let mut blocks = changed.account_blocks.iter_mut();
             if let Some(block) = blocks.find(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE) {
                 block.changes_hash.0[31] ^= 1;
@@ -229,7 +251,7 @@ fn a_changed_byte_in_a_chain_is_caught() {
                 changed_receives += 1;
             }
         }
-        node.import(wire, slot(wire))
+        node.import(wire, slot(&genuine))
             .unwrap_or_else(|e| panic!("momentum {}: {e}", i + 2));
     }
     assert!(
@@ -239,7 +261,8 @@ fn a_changed_byte_in_a_chain_is_caught() {
     assert_eq!(chain.header["state_sha3_256"], state(&node).1);
 }
 
-/// A user block that Go accepted, recorded as refused, is reported; so is another final state.
+/// A user block that Go accepted, recorded as refused, is reported; so are a refused record that is no
+/// block at all and another final state.
 #[test]
 fn a_wrong_verdict_or_state_is_caught() {
     let mut chain = Chain::load("boundary_all_sporks");
@@ -247,12 +270,11 @@ fn a_wrong_verdict_or_state_is_caught() {
         .records
         .iter()
         .enumerate()
+        .filter(|(_, (kind, _))| *kind == MOMENTUM)
         .find_map(|(i, (_, wire))| {
-            let blocks = decode_detailed_momentum(wire)
-                .expect("momentum")
-                .account_blocks;
+            let detailed = read_momentum(wire).expect("momentum");
+            let mut blocks = detailed.account_blocks.into_iter();
             blocks
-                .into_iter()
                 .find(|b| b.block_type == BLOCK_TYPE_USER_SEND)
                 .map(|b| (i, b))
         })
@@ -261,6 +283,10 @@ fn a_wrong_verdict_or_state_is_caught() {
     chain.records.insert(at, (REFUSED_BLOCK, wire));
     let error = chain.check().expect_err("the block is valid");
     assert!(error.contains("was accepted"), "{error}");
+
+    chain.records[at].1 = vec![1, 2, 3];
+    let error = chain.check().expect_err("this is no block");
+    assert!(error.contains("no readable block"), "{error}");
 
     chain.records.remove(at);
     chain.header["state_sha3_256"] = "00".repeat(32).into();
