@@ -762,11 +762,14 @@ fn contract_receive_corrected_without_changes_keeps_its_state() {
         (&next, changes(b"\x03next")),
     ]);
 
-    let patch = |pool: &AccountPool| {
-        let patch = pool.get_patch(TOKEN_CONTRACT, canonical.identifier());
-        patch.unwrap().dump()
-    };
-    assert_eq!(patch(&corrected), patch(&undisturbed));
+    // Those of the block above it neither.
+    for block in [&canonical, &next] {
+        let patch = |pool: &AccountPool| {
+            let patch = pool.get_patch(TOKEN_CONTRACT, block.identifier());
+            patch.unwrap().dump()
+        };
+        assert_eq!(patch(&corrected), patch(&undisturbed));
+    }
     let store = corrected.get_frontier_account_store(TOKEN_CONTRACT);
     assert_eq!(store.identifier().unwrap(), next.identifier());
 }

@@ -484,9 +484,8 @@ impl AccountManager {
     /// The state changes of the pending batch `identifier`, without the entries [`Self::push`]
     /// adds for its blocks (`chain.extractAccountStatePatch`).
     fn get_state_changes(&self, identifier: HashHeight) -> Option<Patch> {
-        let layer = self.layers.iter().find(|l| l.identifier == identifier)?;
         let mut changes = Patch::new();
-        for (key, value) in layer.patch.iter() {
+        for (key, value) in self.get_patch(identifier)?.iter() {
             if [
                 FRONTIER_IDENTIFIER_KEY,
                 HEIGHT_BY_HASH_PREFIX,
@@ -2893,8 +2892,9 @@ fn later_transactions(
         }
 
         let later_identifier = later.identifier();
-        let stored = manager
-            .get_patch(later_identifier)
+        // Adding the block again adds its frontier entries again.
+        let changes = manager
+            .get_state_changes(later_identifier)
             .ok_or_else(|| fail("missing later pending patch"))?;
         let progress = manager
             .layers
@@ -2902,11 +2902,8 @@ fn later_transactions(
             .find(|layer| layer.identifier == later_identifier)
             .map_or_else(LayerProgress::default, |layer| layer.progress);
 
-        // Deep-copy the patch bytes so re-add never aliases stored or snapshotted patches.
-        let patch =
-            Patch::from_dump(&stored.dump()).map_err(|_| fail("can't copy later pending patch"))?;
         height = later.previous().height;
-        keep.push((AccountBlockTransaction::new(later, patch), progress));
+        keep.push((AccountBlockTransaction::new(later, changes), progress));
     }
     keep.reverse();
     Ok(keep)
