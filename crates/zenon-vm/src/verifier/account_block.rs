@@ -36,7 +36,9 @@ use zenon_store::PinnedStagedView;
 use super::embedded_refund::{
     canonical_cache_stores_with, embedded_refund_recovery_height_with_spork,
 };
-use super::errors::{descendant_verify_error, internal_error, VerifierError};
+use super::errors::{
+    descendant_verify_error, internal_error, uncommitted_body_error, VerifierError,
+};
 use super::PreverifiedFlags;
 
 /// Default mainnet height from which a receive block must name the send's recipient
@@ -950,9 +952,9 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockTxCheck<'
         descendant.signature()?;
         descendant.producer()?;
         if !d_block.changes_hash.is_zero() {
-            return Err(VerifierError::Other(
+            return Err(uncommitted_body_error(VerifierError::Other(
                 "account-block changes-hash must be zero".into(),
-            ));
+            )));
         }
         if d_block.base_plasma != 0 || d_block.total_plasma != 0 {
             return Err(VerifierError::AbPlasmaMustBeZero);
@@ -2390,9 +2392,9 @@ mod tests {
                     r.descendant_blocks[1].base_plasma = 10;
                 },
                 Ok(()),
-                wrapped(VerifierError::Other(
+                wrapped(uncommitted_body_error(VerifierError::Other(
                     "account-block changes-hash must be zero".into(),
-                )),
+                ))),
             ),
             (
                 "bad hash",

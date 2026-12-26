@@ -35,6 +35,9 @@ use super::PreverifiedMomentum;
 /// (`verifier.MaxMomentumContentBytes = 8 MiB`).
 pub const MAX_MOMENTUM_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_SIGNATURE_LEN: usize = 64;
+
 /// Recomputes an account block's canonical base plasma against chain state
 /// (`verifier.CanonicalBasePlasmaFunc`).
 pub type CanonicalBasePlasmaFunc =
@@ -223,6 +226,20 @@ fn max_content_under_plasma(config: &PlasmaVariables) -> u64 {
 #[inline]
 fn is_batched(block: &AccountBlock) -> bool {
     block.is_send_block() && is_embedded_address(block.address)
+}
+
+/// Whether a served block, or a descendant of one, is not what its hash names or carries more key
+/// or signature bytes than any valid block (go-zenon-v1 `wrapIfBodyTampered`). A verdict on such a
+/// body says nothing about the momentum that lists it.
+pub fn body_tampered(blocks: &[AccountBlock]) -> bool {
+    let tampered = |b: &AccountBlock| {
+        b.public_key.len() > ED25519_PUBLIC_KEY_LEN
+            || b.signature.len() > ED25519_SIGNATURE_LEN
+            || b.compute_hash() != b.hash
+    };
+    blocks
+        .iter()
+        .any(|b| tampered(b) || b.descendant_blocks.iter().any(tampered))
 }
 
 struct RawMomentumCheck<'a, S: KvRead + Clone + Send + Sync + 'static> {
@@ -1265,6 +1282,64 @@ mod tests {
             VerifierError::MContractBlocksTooMany { count: 3, max: 2 }
         ));
         assert!(is_validation_error(&err));
+    }
+
+    /// go-zenon-v1 `wrapIfBodyTampered`: looks at each block and one level of descendants.
+    #[test]
+    fn body_tampered_looks_at_hashes_and_key_sizes() {
+        type Alter = fn(&mut AccountBlock);
+        let send = |height: u64| {
+            let mut b = AccountBlock {
+                block_type: BLOCK_TYPE_CONTRACT_SEND,
+                address: PLASMA_CONTRACT,
+                height,
+                ..Default::default()
+            };
+            b.hash = b.compute_hash();
+            b
+        };
+        let mut inner = send(1);
+        inner.descendant_blocks = vec![send(9)].into();
+        inner.hash = inner.compute_hash();
+        let mut block = AccountBlock {
+            block_type: BLOCK_TYPE_CONTRACT_RECEIVE,
+            address: PLASMA_CONTRACT,
+            height: 2,
+            descendant_blocks: vec![inner].into(),
+            public_key: vec![1; 32],
+            signature: vec![1; 64],
+            ..Default::default()
+        };
+        block.hash = block.compute_hash();
+
+        assert!(!body_tampered(&[]));
+        let cases: [(&str, Alter, bool); 12] = [
+            ("nothing", |_| {}, false),
+            ("changes hash", |b| b.changes_hash = Hash::new(b"c"), false),
+            ("plasma", |b| b.total_plasma = 7, false),
+            ("other key", |b| b.public_key = vec![2; 32], false),
+            ("other signature", |b| b.signature = vec![2; 64], false),
+            ("hashed field", |b| b.fused_plasma = 7, true),
+            ("hash", |b| b.hash = Hash::new(b"h"), true),
+            ("long key", |b| b.public_key = vec![1; 33], true),
+            ("long signature", |b| b.signature = vec![1; 65], true),
+            ("descendant", |b| b.descendant_blocks[0].height = 5, true),
+            (
+                "long descendant signature",
+                |b| b.descendant_blocks[0].signature = vec![1; 65],
+                true,
+            ),
+            (
+                "nested descendant",
+                |b| b.descendant_blocks[0].descendant_blocks[0].height = 5,
+                false,
+            ),
+        ];
+        for (name, alter, want) in cases {
+            let mut altered = block.clone();
+            alter(&mut altered);
+            assert_eq!(body_tampered(&[block.clone(), altered]), want, "{name}");
+        }
     }
 
     #[test]

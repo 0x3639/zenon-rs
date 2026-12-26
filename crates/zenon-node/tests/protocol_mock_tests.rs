@@ -3752,6 +3752,160 @@ async fn test_insert_chain_refuses_stray_contract_send_before_applying_blocks() 
     z.stop_panic();
 }
 
+/// No hash covers a descendant's `changes_hash`, plasma, public key or signature, and a served
+/// descendant need not match its own hash. go-zenon-v1 blames the peer for such a body and never
+/// remembers it.
+#[tokio::test]
+async fn test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_body() {
+    let mut params = ProtocolParams::alphanet();
+    params.epoch_duration = Duration::from_secs(3600);
+    params.fuse_expiration = 10;
+    params.community_spork_address_renewal_start_height = 1;
+    let z = new_mock_zenon_with_params(params);
+    let fuse_send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::USER1.address,
+                to_address: PLASMA_CONTRACT,
+                data: ABI_PLASMA
+                    .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                    .unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from(100 * g::ZEXP),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_momentums_to(45);
+    z.insert_send_block(
+        AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(CANCEL_FUSE_METHOD_NAME, &[AbiValue::Hash(fuse_send.hash)])
+                .unwrap(),
+            ..AccountBlock::default()
+        },
+        None,
+        SKIP_VM_CHANGES,
+    )
+    .unwrap();
+    z.insert_new_momentum();
+    z.insert_new_momentum();
+
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    let momentum = store.get_frontier_momentum().unwrap().unwrap();
+    let honest = Arc::new(store.prefetch_momentum(&momentum).unwrap());
+    let receive = honest
+        .account_blocks
+        .iter()
+        .position(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE)
+        .expect("contract receive");
+    assert_eq!(
+        honest.account_blocks[receive].descendant_blocks.len(),
+        1,
+        "the cancelled fusion is refunded"
+    );
+    {
+        let chain = z.chain();
+        let insert = chain.acquire_insert("test rollback");
+        fail_if_err(chain.rollback_to(&insert, momentum.previous()));
+        insert.unlock();
+    }
+    let before = snapshot_chain(&z.chain());
+
+    type Alter = fn(&mut AccountBlock);
+    let wrapped = |err| VerifierError::descendant_verify(err).to_string();
+    let cases: Vec<(&str, Alter, String)> = vec![
+        (
+            "changes hash",
+            |d| d.changes_hash = Hash::new(b"changes"),
+            wrapped(VerifierError::Other(
+                "account-block changes-hash must be zero".into(),
+            )),
+        ),
+        (
+            "base plasma",
+            |d| d.base_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "total plasma",
+            |d| d.total_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "public key",
+            |d| d.public_key = vec![1],
+            wrapped(VerifierError::AbPublicKeyMustBeZero),
+        ),
+        (
+            "signature",
+            |d| d.signature = vec![1],
+            wrapped(VerifierError::AbSignatureMustBeZero),
+        ),
+        (
+            "amount",
+            |d| d.amount = WireInt::from(1_i64),
+            wrapped(VerifierError::AbHashInvalid),
+        ),
+        (
+            "version",
+            |d| d.version = 99,
+            wrapped(VerifierError::AbVersionInvalid),
+        ),
+        (
+            "block type",
+            |d| d.block_type = BLOCK_TYPE_USER_SEND,
+            VerifierError::AbTypeInvalidExternal.to_string(),
+        ),
+        (
+            "momentum acknowledged",
+            |d| d.momentum_acknowledged.height += 1,
+            VerifierError::AbMaMustBeTheSame.to_string(),
+        ),
+    ];
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let mut wrong = Vec::new();
+    for (name, alter, want) in cases {
+        let altered = clone_detailed_with(&honest, |d| {
+            alter(&mut d.account_blocks[receive].descendant_blocks[0])
+        });
+        for delivery in 1..=2 {
+            let (_, err) = bridge.insert_chain(&[Arc::clone(&altered)]);
+            let err = err.unwrap_or_else(|| panic!("{name}: imported"));
+            if uncommitted_body(&err).is_none() || !err.to_string().contains(&want) {
+                wrong.push(format!("{name}, delivery {delivery}: {err:?}"));
+            } else {
+                expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true)
+                    .await;
+            }
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A descendant that does not link keeps its own verdict and is not remembered either.
+    let unlinked = clone_detailed_with(&honest, |d| {
+        d.account_blocks[receive].descendant_blocks[0].previous_hash = Hash::new(b"elsewhere");
+    });
+    let (_, err) = bridge.insert_chain(&[unlinked]);
+    let err = err.expect("unlinked descendant");
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbPreviousMissing.to_string()),
+        "{err:?}"
+    );
+    assert!(!err.poisons_candidate_hash(), "{err:?}");
+
+    let (_, err) = bridge.insert_chain(&[Arc::clone(&honest)]);
+    assert!(err.is_none(), "honest momentum refused: {err:?}");
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_extension_with_nil_cached_timestamp_imports_cleanly() {
     let z = new_mock_zenon();

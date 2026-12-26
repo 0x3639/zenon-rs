@@ -1608,6 +1608,8 @@ fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
 ///   [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`,
 ///   `quarantines_peer() == true`) WITHOUT inserting into `rejected`.
 /// - If `!rememberable(&cause)` (context verdict or `VmRunPanic`) -> returns `cause` unchanged.
+/// - If the served body is not what its hashes name (go-zenon-v1 `wrapIfBodyTampered`) -> returns
+///   [`ProtocolError::UncommittedBody`] as well: another body may satisfy the same momentum.
 /// - Otherwise -> inserts `candidate_key(detailed)` into `rejected` and returns
 ///   [`ProtocolError::SideChainRejected`].
 pub(crate) fn reject_with(
@@ -1623,6 +1625,9 @@ pub(crate) fn reject_with(
     }
     if !rememberable(&cause) {
         return cause;
+    }
+    if verifier::body_tampered(&detailed.account_blocks) {
+        return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
     if let Some(key) = candidate_key(detailed) {
         rejected.add(key);
