@@ -26,7 +26,6 @@ use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
 
 pub const PEER_DB_VERSION: i32 = 1;
-pub const PEER_DB_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const PEER_DB_MAX_FAIL_COUNT: i32 = 16;
 pub const PEER_DB_MAX_ADDRS_PER_PEER: usize = 8;
 pub const PEER_DB_CLEANUP_CYCLE: Duration = Duration::from_secs(60 * 60);
@@ -370,7 +369,6 @@ impl PeerDb {
     /// origin and interleaved round-robin (`peerDB.seeds`).
     pub fn seeds(&self, n: usize) -> Vec<AddrInfo> {
         let mut inner = self.mu.lock();
-        let cutoff = system_time_to_unix((inner.now)()) - PEER_DB_MAX_AGE.as_secs() as i64;
 
         struct Candidate {
             info: AddrInfo,
@@ -388,10 +386,7 @@ impl PeerDb {
                     continue;
                 }
             };
-            if rec.last_seen < cutoff
-                || rec.fail_count > PEER_DB_MAX_FAIL_COUNT
-                || rec.addrs.is_empty()
-            {
+            if rec.fail_count > PEER_DB_MAX_FAIL_COUNT || rec.addrs.is_empty() {
                 continue;
             }
             let Ok(pid) = ModernPeerId::from_bytes(k.clone()) else {
@@ -456,7 +451,7 @@ impl PeerDb {
         out
     }
 
-    /// Expires aged/failed/invalid records and evicts survivors down to [`PEER_DB_MAX_RECORDS`]
+    /// Expires failed/invalid records and evicts survivors down to [`PEER_DB_MAX_RECORDS`]
     /// (`peerDB.expire`).
     pub fn expire(&self) {
         let mut inner = self.mu.lock();
@@ -475,16 +470,12 @@ impl PeerDb {
         }
 
         let now_secs = system_time_to_unix((inner.now)());
-        let cutoff = now_secs - PEER_DB_MAX_AGE.as_secs() as i64;
 
         let mut survivors = Vec::new();
         let mut to_delete = Vec::new();
         for (k, v) in &inner.map {
             if let Ok(rec) = serde_json::from_slice::<PeerDbRecord>(v) {
-                if rec.version == PEER_DB_VERSION
-                    && rec.last_seen >= cutoff
-                    && rec.fail_count <= PEER_DB_MAX_FAIL_COUNT
-                {
+                if rec.version == PEER_DB_VERSION && rec.fail_count <= PEER_DB_MAX_FAIL_COUNT {
                     survivors.push(Kept {
                         key: k.clone(),
                         group: record_group(&rec),
@@ -824,6 +815,21 @@ mod tests {
             assert_eq!(seeds[0].id, pid);
             d2.close().unwrap();
         }
+    }
+
+    /// Age never removes a record or hides it as a dial seed: `peerdb.go` only evicts to stay
+    /// within its record limit.
+    #[test]
+    fn peerdb_keeps_records_of_any_age() {
+        let (_dir, d, clock) = open_test_peerdb();
+        let pid = rand_peer_id();
+        let addr = must_addr("/ip4/10.1.2.3/tcp/35995");
+        d.record_connected(&pid, std::slice::from_ref(&addr), Some(&addr));
+        advance(&clock, Duration::from_secs(400 * 24 * 60 * 60));
+        assert_eq!(d.seeds(0).len(), 1);
+        d.expire();
+        assert_eq!(d.count_records(), 1);
+        d.close().unwrap();
     }
 
     #[test]
