@@ -16,6 +16,44 @@ pub fn go_filepath_clean(path: &str) -> String {
     }
 }
 
+/// Go `filepath.Join`: the result is cleaned, and an empty part leaves the other one.
+#[must_use]
+pub fn go_filepath_join(dir: &str, name: &str) -> String {
+    if cfg!(windows) {
+        join_windows(dir, name)
+    } else {
+        join_slashed(dir, name)
+    }
+}
+
+/// `filepath.Join` where `/` is the only separator.
+fn join_slashed(dir: &str, name: &str) -> String {
+    match (dir, name) {
+        ("", "") => String::new(),
+        ("", _) => clean_slashed(name),
+        _ => clean_slashed(&format!("{dir}/{name}")),
+    }
+}
+
+/// `filepath.Join` of Windows: joining must not make a volume of parts that have none.
+fn join_windows(dir: &str, name: &str) -> String {
+    let separators = ['/', '\\'];
+    let path = if dir.ends_with(separators) {
+        let name = name.trim_start_matches(separators);
+        let device = matches!(name.split(separators).next(), Some("??"));
+        let dot = if dir.len() == 1 && device { r".\" } else { "" };
+        format!("{dir}{dot}{name}")
+    } else if dir.is_empty() || dir.ends_with(':') {
+        format!("{dir}{name}")
+    } else {
+        format!(r"{dir}\{name}")
+    };
+    if path.is_empty() {
+        return path;
+    }
+    clean_windows(&path)
+}
+
 /// `filepath.Clean` where `/` is the only separator.
 fn clean_slashed(path: &str) -> String {
     let rooted = path.starts_with('/');
@@ -233,6 +271,54 @@ mod tests {
             (r"/??/", r"/??/."),
         ] {
             assert_eq!(clean_windows(path), clean, "{path:?}");
+        }
+    }
+
+    /// `jointests`, `nonwinjointests` and `winjointests` of Go 1.26 `path/filepath`, as far as
+    /// they join two parts.
+    #[test]
+    fn go_filepath_join_matches_the_tests_of_go() {
+        let both = [
+            ("a", "b", "a/b"),
+            ("a", "", "a"),
+            ("", "b", "b"),
+            ("/", "a", "/a"),
+            ("/", "a/b", "/a/b"),
+            ("/", "", "/"),
+            ("/a", "b", "/a/b"),
+            ("a", "/b", "a/b"),
+            ("/a", "/b", "/a/b"),
+            ("a/", "b", "a/b"),
+            ("a/", "", "a"),
+            ("", "", ""),
+        ];
+        for (dir, name, joined) in both {
+            assert_eq!(join_slashed(dir, name), joined, "{dir:?} {name:?}");
+            let joined = joined.replace('/', r"\");
+            assert_eq!(join_windows(dir, name), joined, "{dir:?} {name:?}");
+        }
+        assert_eq!(join_slashed("//", "a"), "/a");
+        for (dir, name, joined) in [
+            (r"directory", r"file", r"directory\file"),
+            (r"C:\Windows\", r"System32", r"C:\Windows\System32"),
+            (r"C:\Windows\", r"", r"C:\Windows"),
+            (r"C:\", r"Windows", r"C:\Windows"),
+            (r"C:", r"a", r"C:a"),
+            (r"C:", r"a\b", r"C:a\b"),
+            (r"C:", r"", r"C:."),
+            (r"C:", r"\a", r"C:\a"),
+            (r"C:.", r"a", r"C:a"),
+            (r"C:a", r"b", r"C:a\b"),
+            (r"\\host\share", r"foo", r"\\host\share\foo"),
+            (r"//host/share", r"foo/bar", r"\\host\share\foo\bar"),
+            (r"\", r"", r"\"),
+            (r"\", r"a", r"\a"),
+            (r"\\", r"a", r"\\a"),
+            (r"//", r"a", r"\\a"),
+            (r"a:\b\c", r"x\..\y:\..\..\z", r"a:\b\z"),
+            (r"\", r"??\a", r"\.\??\a"),
+        ] {
+            assert_eq!(join_windows(dir, name), joined, "{dir:?} {name:?}");
         }
     }
 

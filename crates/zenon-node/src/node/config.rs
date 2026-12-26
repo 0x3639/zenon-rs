@@ -3,11 +3,11 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::go_fmt::go_quote;
-use zenon_common::go_fs::go_filepath_clean;
+use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
 use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
@@ -382,32 +382,30 @@ impl Config {
         Ok(Some(key_pair))
     }
 
-    /// The wallet directory; `<DataPath>/wallet` unless configured.
+    /// The wallet directory; `<DataPath>/wallet` unless configured. The default one is cleaned even
+    /// where `DataPath` is not yet, because it is compared with the configured one.
     pub fn wallet_dir(&self) -> String {
         if self.wallet_path.is_empty() {
-            let dir = Path::new(&self.data_path).join(DEFAULT_WALLET_DIR);
-            return dir.to_string_lossy().into_owned();
+            return go_filepath_join(&self.data_path, DEFAULT_WALLET_DIR);
         }
         self.wallet_path.clone()
     }
 
     /// Derives the P2P networking configuration (`Config.makeNetConfig`).
     pub fn make_net_config(&self) -> Net {
-        let private_key_file = PathBuf::from(&self.data_path).join(DEFAULT_NET_PRIVATE_KEY_FILE);
-
         let node_database = match &self.net.peerstore_dir {
-            Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(&self.data_path).join(DEFAULT_NET_DIR_NAME),
+            Some(dir) => dir.clone(),
+            None => go_filepath_join(&self.data_path, DEFAULT_NET_DIR_NAME),
         };
-        let peerstore_dir = if node_database.as_os_str().is_empty() {
-            PathBuf::new()
+        let peerstore_dir = if node_database.is_empty() {
+            String::new()
         } else {
-            node_database.join(DEFAULT_PEERSTORE_DIR_NAME)
+            go_filepath_join(&node_database, DEFAULT_PEERSTORE_DIR_NAME)
         };
 
         Net {
             private_key: None,
-            private_key_file: private_key_file.to_string_lossy().into_owned(),
+            private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
             max_peers: self.net.max_peers.max(0) as usize,
             max_pending_peers: self.net.max_pending_peers.max(0) as usize,
             min_connected_peers: self.net.min_connected_peers.max(0) as usize,
@@ -415,8 +413,8 @@ impl Config {
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
             nat_port_map: self.net.nat_port_map,
-            peerstore_dir: peerstore_dir.to_string_lossy().into_owned(),
-            node_database: node_database.to_string_lossy().into_owned(),
+            peerstore_dir,
+            node_database,
             p2p_backend: P2pBackend::from(self.net.p2p_backend.as_str()),
             listen_addr: self.net.listen_host.clone(),
             listen_port: self.net.listen_port.clamp(0, i64::from(u16::MAX)) as u16,
@@ -479,8 +477,10 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::net::ToSocketAddrs;
+    use std::path::Path;
+
+    use super::*;
 
     const SENTINEL: &str = "sentinel-producer-password-7f3a";
 
@@ -532,6 +532,11 @@ mod tests {
                 ..ProducerConfig::default()
             });
             cfg.normalize_paths_in(home);
+            let net = cfg.make_net_config();
+            let mut defaults = Config::zero();
+            defaults.data_path = if path.is_empty() { "d/" } else { path }.into();
+            defaults.normalize_paths_in(home);
+            let default_net = defaults.make_net_config();
             serde_json::json!({
                 "path": path,
                 "expanded": expand_path_in(path, home),
@@ -540,6 +545,14 @@ mod tests {
                 "genesis_file": cfg.genesis_file,
                 "key_file_path": cfg.producer.unwrap().key_file_path,
                 "peerstore_dir": cfg.net.peerstore_dir,
+                "node_db_dir": net.node_database,
+                "peer_db_dir": net.peerstore_dir,
+                "defaults": {
+                    "wallet_path": defaults.wallet_path,
+                    "node_db_dir": default_net.node_database,
+                    "peer_db_dir": default_net.peerstore_dir,
+                    "network_key": default_net.private_key_file,
+                },
             })
         };
         let home = fixture["home"].as_str().unwrap();

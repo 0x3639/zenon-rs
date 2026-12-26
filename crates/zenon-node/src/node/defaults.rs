@@ -3,9 +3,8 @@
 use std::env;
 #[cfg(target_os = "windows")]
 use std::fs;
-use std::path::PathBuf;
 
-use zenon_common::go_fs::go_filepath_clean;
+use zenon_common::go_fs::go_filepath_join;
 use zenon_p2p::{
     DEFAULT_BOOTSTRAP_PEERS, DEFAULT_HTTP_PORT, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT,
     DEFAULT_MAX_PEERS, DEFAULT_MAX_PENDING_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_MIN_PEERS,
@@ -91,43 +90,28 @@ pub fn default_node_config() -> Config {
 /// - Linux/other Unix: `$HOME/.znn`
 pub fn default_data_dir() -> String {
     let home = home_dir();
-    if !home.is_empty() {
-        #[cfg(target_os = "macos")]
-        {
-            return PathBuf::from(&home)
-                .join("Library")
-                .join("znn")
-                .to_string_lossy()
-                .into_owned();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let fallback = PathBuf::from(&home)
-                .join("AppData")
-                .join("Roaming")
-                .join("znn");
-            let appdata = env::var("LOCALAPPDATA").unwrap_or_default();
-            if appdata.is_empty() || is_non_empty_dir(&fallback) {
-                return fallback.to_string_lossy().into_owned();
-            }
-            return PathBuf::from(appdata)
-                .join("znn")
-                .to_string_lossy()
-                .into_owned();
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            return PathBuf::from(&home)
-                .join(".znn")
-                .to_string_lossy()
-                .into_owned();
-        }
+    if home.is_empty() {
+        return String::new();
     }
-    String::new()
+    #[cfg(target_os = "macos")]
+    let dir = go_filepath_join(&home, "Library/znn");
+    #[cfg(target_os = "windows")]
+    let dir = {
+        let fallback = go_filepath_join(&home, r"AppData\Roaming\znn");
+        let appdata = env::var("LOCALAPPDATA").unwrap_or_default();
+        if appdata.is_empty() || is_non_empty_dir(&fallback) {
+            fallback
+        } else {
+            go_filepath_join(&appdata, "znn")
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let dir = go_filepath_join(&home, ".znn");
+    dir
 }
 
 #[cfg(target_os = "windows")]
-fn is_non_empty_dir(dir: &std::path::Path) -> bool {
+fn is_non_empty_dir(dir: &str) -> bool {
     fs::read_dir(dir)
         .ok()
         .and_then(|mut rd| rd.next())
@@ -150,7 +134,7 @@ pub(crate) fn expand_path_in(path: &str, home: &str) -> String {
     let below = path.strip_prefix("~/").or(path.strip_prefix(r"~\"));
     match below {
         _ if home.is_empty() => path.into(),
-        Some(below) => go_filepath_clean(&format!("{home}/{below}")),
+        Some(below) => go_filepath_join(home, below),
         None if path == "~" => home.into(),
         None => path.into(),
     }

@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
+use zenon_common::go_fs::go_filepath_join;
 use zenon_common::logs::{self, targets, LogInitError};
 use zenon_common::{zerror, zinfo, zwarn};
 use zenon_node::node::{default_node_config, expand_path, Config, DEFAULT_WALLET_DIR};
@@ -137,8 +138,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
 
     if flags.is_set(DATA_PATH_FLAG) {
         // A wallet directory that is the default one of the old data directory moves along.
-        let default = Path::new(&cfg.data_path).join(DEFAULT_WALLET_DIR);
-        let follows = Path::new(&cfg.wallet_path) == default;
+        let default = go_filepath_join(&cfg.data_path, DEFAULT_WALLET_DIR);
+        let follows = cfg.wallet_path == default;
         cfg.data_path = flags.string(DATA_PATH_FLAG);
         if follows {
             cfg.wallet_path.clear();
@@ -266,8 +267,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
     }
 
     // Second: read default settings from `<data_path>/config.json`.
-    let config_path = Path::new(&cfg.data_path).join(DEFAULT_NODE_CONFIG_FILE_NAME);
-    let config_path_display = config_path.display().to_string();
+    let config_path = go_filepath_join(&cfg.data_path, DEFAULT_NODE_CONFIG_FILE_NAME);
 
     let json_conf = match fs::read(&config_path) {
         Ok(bytes) => bytes,
@@ -278,7 +278,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
                 Err(lstat_err) if lstat_err.kind() == io::ErrorKind::NotFound => {
                     zwarn!(
                         target: targets::ZENON,
-                        configPath = %config_path_display,
+                        configPath = %config_path,
                         "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
                     );
                     cfg.normalize_paths();
@@ -286,12 +286,11 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
                 }
                 _ => {
                     let wrapped = app_err!(
-                        "config file {} exists but cannot be read (a symlink to a missing target?): {err}",
-                        config_path_display
+                        "config file {config_path} exists but cannot be read (a symlink to a missing target?): {err}"
                     );
                     zerror!(
                         target: targets::ZENON,
-                        configPath = %config_path_display,
+                        configPath = %config_path,
                         error = %wrapped,
                         "Config file exists but cannot be read"
                     );
@@ -302,11 +301,11 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
         Err(err) => {
             zerror!(
                 target: targets::ZENON,
-                configPath = %config_path_display,
+                configPath = %config_path,
                 error = %err,
                 "Config file exists but cannot be read"
             );
-            return Err(app_err!("read {config_path_display}: {err}"));
+            return Err(app_err!("read {config_path}: {err}"));
         }
     };
 
@@ -316,7 +315,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             error = %err,
             "Config malformed: please check"
         );
-        app_err!("parse {config_path_display}: {err}")
+        app_err!("parse {config_path}: {err}")
     })?;
     Ok(cfg.validate()?)
 }
@@ -809,6 +808,86 @@ mod tests {
         cfg.normalize_paths();
         assert_eq!(cfg.data_path, below_home);
         assert_eq!(cfg.wallet_path, wallet);
+    }
+
+    /// Every spelling of the data directory, combined with the DataPath and WalletPath of the config
+    /// file and the other path flags, against the real go-zenon-v1 (`tools/go-v1-config/run.sh`).
+    /// The last field of an outcome tells whether the config file was read.
+    #[cfg(unix)]
+    #[test]
+    fn startup_paths_match_go_v1() {
+        use std::os::unix::fs::symlink;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/go_v1_startup_paths.json"))
+                .unwrap();
+        let texts = |list: &serde_json::Value| -> Vec<String> {
+            let list = list.as_array().unwrap().iter();
+            list.map(|text| text.as_str().unwrap().to_owned()).collect()
+        };
+        let lists = |field: &str| -> Vec<Vec<String>> {
+            fixture[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(texts)
+                .collect()
+        };
+        let outcomes = texts(&fixture["outcomes"]);
+        let mut expected = fixture["cases"].as_str().unwrap().split(',');
+
+        // As prepared by `tools/go-v1-config/startup_paths_test.go`.
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let root = dir.path().to_str().unwrap();
+        for sub in ["a/sub", "b/sub"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        symlink("../b/sub", dir.path().join("a/link")).unwrap();
+        symlink("../a/sub", dir.path().join("b/link")).unwrap();
+        let default_dir = default_node_config().data_path;
+        assert!(!default_dir.is_empty(), "this test needs a home directory");
+
+        let mut wrong = Vec::new();
+        let mut count = 0;
+        let (sources, extras) = (lists("sources"), lists("extras"));
+        for source in &sources {
+            for data_path in texts(&fixture["data_paths"]) {
+                for wallet_path in texts(&fixture["wallet_paths"]) {
+                    let mut file = json!({"Name": "read", "GenesisFile": "file/../genesis.json"});
+                    for (field, path) in [("DataPath", &data_path), ("WalletPath", &wallet_path)] {
+                        if path != "-" {
+                            let path = path.replace("%DEFAULT%", &default_dir);
+                            file[field] = path.replace("%DIR%", root).into();
+                        }
+                    }
+                    fs::write(dir.path().join("a/config.json"), file.to_string()).unwrap();
+                    for extra in &extras {
+                        let args = source.iter().chain(extra);
+                        let args: Vec<_> = args.map(|arg| arg.replace("%DIR%", root)).collect();
+                        let flags = parse_root_flags(args.iter().map(String::as_str)).unwrap();
+                        let cfg = make_config_inner(&flags, &mut Vec::new(), LoggingMode::None);
+                        let cfg = cfg.unwrap();
+                        let read = if cfg.name == "read" { "read" } else { "-" };
+                        let got = [&cfg.data_path, &cfg.wallet_path, &cfg.genesis_file, read]
+                            .join("|")
+                            .replace(&default_dir, "%DEFAULT%")
+                            .replace(root, "%DIR%");
+                        let want = &outcomes[expected.next().unwrap().parse::<usize>().unwrap()];
+                        if got != *want {
+                            wrong.push(format!("{args:?} {file}\n  rust: {got}\n  go:   {want}"));
+                        }
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(expected.next(), None);
+        assert!(
+            wrong.is_empty(),
+            "{} of {count} cases differ:\n{}",
+            wrong.len(),
+            wrong[..wrong.len().min(8)].join("\n")
+        );
     }
 
     #[test]

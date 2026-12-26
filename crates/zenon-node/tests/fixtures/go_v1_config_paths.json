@@ -9,7 +9,15 @@
    "wallet_path": "~",
    "genesis_file": "~",
    "key_file_path": "~",
-   "peerstore_dir": "~"
+   "peerstore_dir": "~",
+   "node_db_dir": "~",
+   "peer_db_dir": "~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/wallet",
+    "node_db_dir": "~/network",
+    "peer_db_dir": "~/network/libp2p-peerstore",
+    "network_key": "~/network-private-key"
+   }
   },
   {
    "path": "~/",
@@ -18,7 +26,15 @@
    "wallet_path": "~",
    "genesis_file": "~",
    "key_file_path": "~",
-   "peerstore_dir": "~"
+   "peerstore_dir": "~",
+   "node_db_dir": "~",
+   "peer_db_dir": "~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/wallet",
+    "node_db_dir": "~/network",
+    "peer_db_dir": "~/network/libp2p-peerstore",
+    "network_key": "~/network-private-key"
+   }
   },
   {
    "path": "~//",
@@ -27,7 +43,15 @@
    "wallet_path": "~",
    "genesis_file": "~",
    "key_file_path": "~",
-   "peerstore_dir": "~"
+   "peerstore_dir": "~",
+   "node_db_dir": "~",
+   "peer_db_dir": "~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/wallet",
+    "node_db_dir": "~/network",
+    "peer_db_dir": "~/network/libp2p-peerstore",
+    "network_key": "~/network-private-key"
+   }
   },
   {
    "path": "~\\",
@@ -36,7 +60,15 @@
    "wallet_path": "~\\",
    "genesis_file": "~\\",
    "key_file_path": "~\\",
-   "peerstore_dir": "~\\"
+   "peerstore_dir": "~\\",
+   "node_db_dir": "~\\",
+   "peer_db_dir": "~\\/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~\\/wallet",
+    "node_db_dir": "~\\/network",
+    "peer_db_dir": "~\\/network/libp2p-peerstore",
+    "network_key": "~\\/network-private-key"
+   }
   },
   {
    "path": "~/a",
@@ -45,7 +77,15 @@
    "wallet_path": "~/a",
    "genesis_file": "~/a",
    "key_file_path": "~/a",
-   "peerstore_dir": "~/a"
+   "peerstore_dir": "~/a",
+   "node_db_dir": "~/a",
+   "peer_db_dir": "~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/a/wallet",
+    "node_db_dir": "~/a/network",
+    "peer_db_dir": "~/a/network/libp2p-peerstore",
+    "network_key": "~/a/network-private-key"
+   }
   },
   {
    "path": "~//a/",
@@ -54,7 +94,15 @@
    "wallet_path": "~/a",
    "genesis_file": "~/a",
    "key_file_path": "~/a",
-   "peerstore_dir": "~/a"
+   "peerstore_dir": "~/a",
+   "node_db_dir": "~/a",
+   "peer_db_dir": "~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/a/wallet",
+    "node_db_dir": "~/a/network",
+    "peer_db_dir": "~/a/network/libp2p-peerstore",
+    "network_key": "~/a/network-private-key"
+   }
   },
   {
    "path": "~\\a",
@@ -63,7 +111,15 @@
    "wallet_path": "~\\a",
    "genesis_file": "~\\a",
    "key_file_path": "~\\a",
-   "peerstore_dir": "~\\a"
+   "peerstore_dir": "~\\a",
+   "node_db_dir": "~\\a",
+   "peer_db_dir": "~\\a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~\\a/wallet",
+    "node_db_dir": "~\\a/network",
+    "peer_db_dir": "~\\a/network/libp2p-peerstore",
+    "network_key": "~\\a/network-private-key"
+   }
   },
   {
    "path": "~\\/a",
@@ -72,7 +128,15 @@
    "wallet_path": "~\\/a",
    "genesis_file": "~\\/a",
    "key_file_path": "~\\/a",
-   "peerstore_dir": "~\\/a"
+   "peerstore_dir": "~\\/a",
+   "node_db_dir": "~\\/a",
+   "peer_db_dir": "~\\/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~\\/a/wallet",
+    "node_db_dir": "~\\/a/network",
+    "peer_db_dir": "~\\/a/network/libp2p-peerstore",
+    "network_key": "~\\/a/network-private-key"
+   }
   },
   {
    "path": "~/..",
@@ -81,7 +145,15 @@
    "wallet_path": ".",
    "genesis_file": ".",
    "key_file_path": ".",
-   "peerstore_dir": "."
+   "peerstore_dir": ".",
+   "node_db_dir": ".",
+   "peer_db_dir": "libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "wallet",
+    "node_db_dir": "network",
+    "peer_db_dir": "network/libp2p-peerstore",
+    "network_key": "network-private-key"
+   }
   },
   {
    "path": "~/../b",
@@ -90,7 +162,15 @@
    "wallet_path": "b",
    "genesis_file": "b",
    "key_file_path": "b",
-   "peerstore_dir": "b"
+   "peerstore_dir": "b",
+   "node_db_dir": "b",
+   "peer_db_dir": "b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "b/wallet",
+    "node_db_dir": "b/network",
+    "peer_db_dir": "b/network/libp2p-peerstore",
+    "network_key": "b/network-private-key"
+   }
   },
   {
    "path": "~/~",
@@ -99,7 +179,15 @@
    "wallet_path": "~/~",
    "genesis_file": "~/~",
    "key_file_path": "~/~",
-   "peerstore_dir": "~/~"
+   "peerstore_dir": "~/~",
+   "node_db_dir": "~/~",
+   "peer_db_dir": "~/~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/~/wallet",
+    "node_db_dir": "~/~/network",
+    "peer_db_dir": "~/~/network/libp2p-peerstore",
+    "network_key": "~/~/network-private-key"
+   }
   },
   {
    "path": "~a",
@@ -108,7 +196,15 @@
    "wallet_path": "~a",
    "genesis_file": "~a",
    "key_file_path": "~a",
-   "peerstore_dir": "~a"
+   "peerstore_dir": "~a",
+   "node_db_dir": "~a",
+   "peer_db_dir": "~a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~a/wallet",
+    "node_db_dir": "~a/network",
+    "peer_db_dir": "~a/network/libp2p-peerstore",
+    "network_key": "~a/network-private-key"
+   }
   },
   {
    "path": "~a/b",
@@ -117,7 +213,15 @@
    "wallet_path": "~a/b",
    "genesis_file": "~a/b",
    "key_file_path": "~a/b",
-   "peerstore_dir": "~a/b"
+   "peerstore_dir": "~a/b",
+   "node_db_dir": "~a/b",
+   "peer_db_dir": "~a/b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~a/b/wallet",
+    "node_db_dir": "~a/b/network",
+    "peer_db_dir": "~a/b/network/libp2p-peerstore",
+    "network_key": "~a/b/network-private-key"
+   }
   },
   {
    "path": "~~/a",
@@ -126,7 +230,15 @@
    "wallet_path": "~~/a",
    "genesis_file": "~~/a",
    "key_file_path": "~~/a",
-   "peerstore_dir": "~~/a"
+   "peerstore_dir": "~~/a",
+   "node_db_dir": "~~/a",
+   "peer_db_dir": "~~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~~/a/wallet",
+    "node_db_dir": "~~/a/network",
+    "peer_db_dir": "~~/a/network/libp2p-peerstore",
+    "network_key": "~~/a/network-private-key"
+   }
   },
   {
    "path": "./~/a",
@@ -135,7 +247,15 @@
    "wallet_path": "~/a",
    "genesis_file": "~/a",
    "key_file_path": "~/a",
-   "peerstore_dir": "~/a"
+   "peerstore_dir": "~/a",
+   "node_db_dir": "~/a",
+   "peer_db_dir": "~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/a/wallet",
+    "node_db_dir": "~/a/network",
+    "peer_db_dir": "~/a/network/libp2p-peerstore",
+    "network_key": "~/a/network-private-key"
+   }
   },
   {
    "path": "a/~",
@@ -144,7 +264,15 @@
    "wallet_path": "a/~",
    "genesis_file": "a/~",
    "key_file_path": "a/~",
-   "peerstore_dir": "a/~"
+   "peerstore_dir": "a/~",
+   "node_db_dir": "a/~",
+   "peer_db_dir": "a/~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/~/wallet",
+    "node_db_dir": "a/~/network",
+    "peer_db_dir": "a/~/network/libp2p-peerstore",
+    "network_key": "a/~/network-private-key"
+   }
   },
   {
    "path": " ~/a",
@@ -153,7 +281,15 @@
    "wallet_path": " ~/a",
    "genesis_file": " ~/a",
    "key_file_path": " ~/a",
-   "peerstore_dir": " ~/a"
+   "peerstore_dir": " ~/a",
+   "node_db_dir": " ~/a",
+   "peer_db_dir": " ~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": " ~/a/wallet",
+    "node_db_dir": " ~/a/network",
+    "peer_db_dir": " ~/a/network/libp2p-peerstore",
+    "network_key": " ~/a/network-private-key"
+   }
   },
   {
    "path": "a",
@@ -162,7 +298,15 @@
    "wallet_path": "a",
    "genesis_file": "a",
    "key_file_path": "a",
-   "peerstore_dir": "a"
+   "peerstore_dir": "a",
+   "node_db_dir": "a",
+   "peer_db_dir": "a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/wallet",
+    "node_db_dir": "a/network",
+    "peer_db_dir": "a/network/libp2p-peerstore",
+    "network_key": "a/network-private-key"
+   }
   },
   {
    "path": "a/",
@@ -171,7 +315,15 @@
    "wallet_path": "a",
    "genesis_file": "a",
    "key_file_path": "a",
-   "peerstore_dir": "a"
+   "peerstore_dir": "a",
+   "node_db_dir": "a",
+   "peer_db_dir": "a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/wallet",
+    "node_db_dir": "a/network",
+    "peer_db_dir": "a/network/libp2p-peerstore",
+    "network_key": "a/network-private-key"
+   }
   },
   {
    "path": "./a//b/../c",
@@ -180,7 +332,15 @@
    "wallet_path": "a/c",
    "genesis_file": "a/c",
    "key_file_path": "a/c",
-   "peerstore_dir": "a/c"
+   "peerstore_dir": "a/c",
+   "node_db_dir": "a/c",
+   "peer_db_dir": "a/c/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/c/wallet",
+    "node_db_dir": "a/c/network",
+    "peer_db_dir": "a/c/network/libp2p-peerstore",
+    "network_key": "a/c/network-private-key"
+   }
   },
   {
    "path": "../a",
@@ -189,7 +349,15 @@
    "wallet_path": "../a",
    "genesis_file": "../a",
    "key_file_path": "../a",
-   "peerstore_dir": "../a"
+   "peerstore_dir": "../a",
+   "node_db_dir": "../a",
+   "peer_db_dir": "../a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "../a/wallet",
+    "node_db_dir": "../a/network",
+    "peer_db_dir": "../a/network/libp2p-peerstore",
+    "network_key": "../a/network-private-key"
+   }
   },
   {
    "path": ".",
@@ -198,7 +366,15 @@
    "wallet_path": ".",
    "genesis_file": ".",
    "key_file_path": ".",
-   "peerstore_dir": "."
+   "peerstore_dir": ".",
+   "node_db_dir": ".",
+   "peer_db_dir": "libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "wallet",
+    "node_db_dir": "network",
+    "peer_db_dir": "network/libp2p-peerstore",
+    "network_key": "network-private-key"
+   }
   },
   {
    "path": "/",
@@ -207,7 +383,15 @@
    "wallet_path": "/",
    "genesis_file": "/",
    "key_file_path": "/",
-   "peerstore_dir": "/"
+   "peerstore_dir": "/",
+   "node_db_dir": "/",
+   "peer_db_dir": "/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/wallet",
+    "node_db_dir": "/network",
+    "peer_db_dir": "/network/libp2p-peerstore",
+    "network_key": "/network-private-key"
+   }
   },
   {
    "path": "/a/../b/",
@@ -216,7 +400,15 @@
    "wallet_path": "/b",
    "genesis_file": "/b",
    "key_file_path": "/b",
-   "peerstore_dir": "/b"
+   "peerstore_dir": "/b",
+   "node_db_dir": "/b",
+   "peer_db_dir": "/b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/b/wallet",
+    "node_db_dir": "/b/network",
+    "peer_db_dir": "/b/network/libp2p-peerstore",
+    "network_key": "/b/network-private-key"
+   }
   },
   {
    "path": "/~/a",
@@ -225,7 +417,15 @@
    "wallet_path": "/~/a",
    "genesis_file": "/~/a",
    "key_file_path": "/~/a",
-   "peerstore_dir": "/~/a"
+   "peerstore_dir": "/~/a",
+   "node_db_dir": "/~/a",
+   "peer_db_dir": "/~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/~/a/wallet",
+    "node_db_dir": "/~/a/network",
+    "peer_db_dir": "/~/a/network/libp2p-peerstore",
+    "network_key": "/~/a/network-private-key"
+   }
   }
  ],
  "paths": [
@@ -236,7 +436,15 @@
    "wallet_path": "/home/op",
    "genesis_file": "/home/op",
    "key_file_path": "/home/op",
-   "peerstore_dir": "/home/op"
+   "peerstore_dir": "/home/op",
+   "node_db_dir": "/home/op",
+   "peer_db_dir": "/home/op/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/wallet",
+    "node_db_dir": "/home/op/network",
+    "peer_db_dir": "/home/op/network/libp2p-peerstore",
+    "network_key": "/home/op/network-private-key"
+   }
   },
   {
    "path": "~/",
@@ -245,7 +453,15 @@
    "wallet_path": "/home/op",
    "genesis_file": "/home/op",
    "key_file_path": "/home/op",
-   "peerstore_dir": "/home/op"
+   "peerstore_dir": "/home/op",
+   "node_db_dir": "/home/op",
+   "peer_db_dir": "/home/op/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/wallet",
+    "node_db_dir": "/home/op/network",
+    "peer_db_dir": "/home/op/network/libp2p-peerstore",
+    "network_key": "/home/op/network-private-key"
+   }
   },
   {
    "path": "~//",
@@ -254,7 +470,15 @@
    "wallet_path": "/home/op",
    "genesis_file": "/home/op",
    "key_file_path": "/home/op",
-   "peerstore_dir": "/home/op"
+   "peerstore_dir": "/home/op",
+   "node_db_dir": "/home/op",
+   "peer_db_dir": "/home/op/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/wallet",
+    "node_db_dir": "/home/op/network",
+    "peer_db_dir": "/home/op/network/libp2p-peerstore",
+    "network_key": "/home/op/network-private-key"
+   }
   },
   {
    "path": "~\\",
@@ -263,7 +487,15 @@
    "wallet_path": "/home/op",
    "genesis_file": "/home/op",
    "key_file_path": "/home/op",
-   "peerstore_dir": "/home/op"
+   "peerstore_dir": "/home/op",
+   "node_db_dir": "/home/op",
+   "peer_db_dir": "/home/op/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/wallet",
+    "node_db_dir": "/home/op/network",
+    "peer_db_dir": "/home/op/network/libp2p-peerstore",
+    "network_key": "/home/op/network-private-key"
+   }
   },
   {
    "path": "~/a",
@@ -272,7 +504,15 @@
    "wallet_path": "/home/op/a",
    "genesis_file": "/home/op/a",
    "key_file_path": "/home/op/a",
-   "peerstore_dir": "/home/op/a"
+   "peerstore_dir": "/home/op/a",
+   "node_db_dir": "/home/op/a",
+   "peer_db_dir": "/home/op/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/a/wallet",
+    "node_db_dir": "/home/op/a/network",
+    "peer_db_dir": "/home/op/a/network/libp2p-peerstore",
+    "network_key": "/home/op/a/network-private-key"
+   }
   },
   {
    "path": "~//a/",
@@ -281,7 +521,15 @@
    "wallet_path": "/home/op/a",
    "genesis_file": "/home/op/a",
    "key_file_path": "/home/op/a",
-   "peerstore_dir": "/home/op/a"
+   "peerstore_dir": "/home/op/a",
+   "node_db_dir": "/home/op/a",
+   "peer_db_dir": "/home/op/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/a/wallet",
+    "node_db_dir": "/home/op/a/network",
+    "peer_db_dir": "/home/op/a/network/libp2p-peerstore",
+    "network_key": "/home/op/a/network-private-key"
+   }
   },
   {
    "path": "~\\a",
@@ -290,7 +538,15 @@
    "wallet_path": "/home/op/a",
    "genesis_file": "/home/op/a",
    "key_file_path": "/home/op/a",
-   "peerstore_dir": "/home/op/a"
+   "peerstore_dir": "/home/op/a",
+   "node_db_dir": "/home/op/a",
+   "peer_db_dir": "/home/op/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/a/wallet",
+    "node_db_dir": "/home/op/a/network",
+    "peer_db_dir": "/home/op/a/network/libp2p-peerstore",
+    "network_key": "/home/op/a/network-private-key"
+   }
   },
   {
    "path": "~\\/a",
@@ -299,7 +555,15 @@
    "wallet_path": "/home/op/a",
    "genesis_file": "/home/op/a",
    "key_file_path": "/home/op/a",
-   "peerstore_dir": "/home/op/a"
+   "peerstore_dir": "/home/op/a",
+   "node_db_dir": "/home/op/a",
+   "peer_db_dir": "/home/op/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/a/wallet",
+    "node_db_dir": "/home/op/a/network",
+    "peer_db_dir": "/home/op/a/network/libp2p-peerstore",
+    "network_key": "/home/op/a/network-private-key"
+   }
   },
   {
    "path": "~/..",
@@ -308,7 +572,15 @@
    "wallet_path": "/home",
    "genesis_file": "/home",
    "key_file_path": "/home",
-   "peerstore_dir": "/home"
+   "peerstore_dir": "/home",
+   "node_db_dir": "/home",
+   "peer_db_dir": "/home/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/wallet",
+    "node_db_dir": "/home/network",
+    "peer_db_dir": "/home/network/libp2p-peerstore",
+    "network_key": "/home/network-private-key"
+   }
   },
   {
    "path": "~/../b",
@@ -317,7 +589,15 @@
    "wallet_path": "/home/b",
    "genesis_file": "/home/b",
    "key_file_path": "/home/b",
-   "peerstore_dir": "/home/b"
+   "peerstore_dir": "/home/b",
+   "node_db_dir": "/home/b",
+   "peer_db_dir": "/home/b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/b/wallet",
+    "node_db_dir": "/home/b/network",
+    "peer_db_dir": "/home/b/network/libp2p-peerstore",
+    "network_key": "/home/b/network-private-key"
+   }
   },
   {
    "path": "~/~",
@@ -326,7 +606,15 @@
    "wallet_path": "/home/op/~",
    "genesis_file": "/home/op/~",
    "key_file_path": "/home/op/~",
-   "peerstore_dir": "/home/op/~"
+   "peerstore_dir": "/home/op/~",
+   "node_db_dir": "/home/op/~",
+   "peer_db_dir": "/home/op/~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/home/op/~/wallet",
+    "node_db_dir": "/home/op/~/network",
+    "peer_db_dir": "/home/op/~/network/libp2p-peerstore",
+    "network_key": "/home/op/~/network-private-key"
+   }
   },
   {
    "path": "~a",
@@ -335,7 +623,15 @@
    "wallet_path": "~a",
    "genesis_file": "~a",
    "key_file_path": "~a",
-   "peerstore_dir": "~a"
+   "peerstore_dir": "~a",
+   "node_db_dir": "~a",
+   "peer_db_dir": "~a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~a/wallet",
+    "node_db_dir": "~a/network",
+    "peer_db_dir": "~a/network/libp2p-peerstore",
+    "network_key": "~a/network-private-key"
+   }
   },
   {
    "path": "~a/b",
@@ -344,7 +640,15 @@
    "wallet_path": "~a/b",
    "genesis_file": "~a/b",
    "key_file_path": "~a/b",
-   "peerstore_dir": "~a/b"
+   "peerstore_dir": "~a/b",
+   "node_db_dir": "~a/b",
+   "peer_db_dir": "~a/b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~a/b/wallet",
+    "node_db_dir": "~a/b/network",
+    "peer_db_dir": "~a/b/network/libp2p-peerstore",
+    "network_key": "~a/b/network-private-key"
+   }
   },
   {
    "path": "~~/a",
@@ -353,7 +657,15 @@
    "wallet_path": "~~/a",
    "genesis_file": "~~/a",
    "key_file_path": "~~/a",
-   "peerstore_dir": "~~/a"
+   "peerstore_dir": "~~/a",
+   "node_db_dir": "~~/a",
+   "peer_db_dir": "~~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~~/a/wallet",
+    "node_db_dir": "~~/a/network",
+    "peer_db_dir": "~~/a/network/libp2p-peerstore",
+    "network_key": "~~/a/network-private-key"
+   }
   },
   {
    "path": "./~/a",
@@ -362,7 +674,15 @@
    "wallet_path": "~/a",
    "genesis_file": "~/a",
    "key_file_path": "~/a",
-   "peerstore_dir": "~/a"
+   "peerstore_dir": "~/a",
+   "node_db_dir": "~/a",
+   "peer_db_dir": "~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "~/a/wallet",
+    "node_db_dir": "~/a/network",
+    "peer_db_dir": "~/a/network/libp2p-peerstore",
+    "network_key": "~/a/network-private-key"
+   }
   },
   {
    "path": "a/~",
@@ -371,7 +691,15 @@
    "wallet_path": "a/~",
    "genesis_file": "a/~",
    "key_file_path": "a/~",
-   "peerstore_dir": "a/~"
+   "peerstore_dir": "a/~",
+   "node_db_dir": "a/~",
+   "peer_db_dir": "a/~/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/~/wallet",
+    "node_db_dir": "a/~/network",
+    "peer_db_dir": "a/~/network/libp2p-peerstore",
+    "network_key": "a/~/network-private-key"
+   }
   },
   {
    "path": " ~/a",
@@ -380,7 +708,15 @@
    "wallet_path": " ~/a",
    "genesis_file": " ~/a",
    "key_file_path": " ~/a",
-   "peerstore_dir": " ~/a"
+   "peerstore_dir": " ~/a",
+   "node_db_dir": " ~/a",
+   "peer_db_dir": " ~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": " ~/a/wallet",
+    "node_db_dir": " ~/a/network",
+    "peer_db_dir": " ~/a/network/libp2p-peerstore",
+    "network_key": " ~/a/network-private-key"
+   }
   },
   {
    "path": "a",
@@ -389,7 +725,15 @@
    "wallet_path": "a",
    "genesis_file": "a",
    "key_file_path": "a",
-   "peerstore_dir": "a"
+   "peerstore_dir": "a",
+   "node_db_dir": "a",
+   "peer_db_dir": "a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/wallet",
+    "node_db_dir": "a/network",
+    "peer_db_dir": "a/network/libp2p-peerstore",
+    "network_key": "a/network-private-key"
+   }
   },
   {
    "path": "a/",
@@ -398,7 +742,15 @@
    "wallet_path": "a",
    "genesis_file": "a",
    "key_file_path": "a",
-   "peerstore_dir": "a"
+   "peerstore_dir": "a",
+   "node_db_dir": "a",
+   "peer_db_dir": "a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/wallet",
+    "node_db_dir": "a/network",
+    "peer_db_dir": "a/network/libp2p-peerstore",
+    "network_key": "a/network-private-key"
+   }
   },
   {
    "path": "./a//b/../c",
@@ -407,7 +759,15 @@
    "wallet_path": "a/c",
    "genesis_file": "a/c",
    "key_file_path": "a/c",
-   "peerstore_dir": "a/c"
+   "peerstore_dir": "a/c",
+   "node_db_dir": "a/c",
+   "peer_db_dir": "a/c/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "a/c/wallet",
+    "node_db_dir": "a/c/network",
+    "peer_db_dir": "a/c/network/libp2p-peerstore",
+    "network_key": "a/c/network-private-key"
+   }
   },
   {
    "path": "../a",
@@ -416,7 +776,15 @@
    "wallet_path": "../a",
    "genesis_file": "../a",
    "key_file_path": "../a",
-   "peerstore_dir": "../a"
+   "peerstore_dir": "../a",
+   "node_db_dir": "../a",
+   "peer_db_dir": "../a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "../a/wallet",
+    "node_db_dir": "../a/network",
+    "peer_db_dir": "../a/network/libp2p-peerstore",
+    "network_key": "../a/network-private-key"
+   }
   },
   {
    "path": ".",
@@ -425,7 +793,15 @@
    "wallet_path": ".",
    "genesis_file": ".",
    "key_file_path": ".",
-   "peerstore_dir": "."
+   "peerstore_dir": ".",
+   "node_db_dir": ".",
+   "peer_db_dir": "libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "wallet",
+    "node_db_dir": "network",
+    "peer_db_dir": "network/libp2p-peerstore",
+    "network_key": "network-private-key"
+   }
   },
   {
    "path": "/",
@@ -434,7 +810,15 @@
    "wallet_path": "/",
    "genesis_file": "/",
    "key_file_path": "/",
-   "peerstore_dir": "/"
+   "peerstore_dir": "/",
+   "node_db_dir": "/",
+   "peer_db_dir": "/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/wallet",
+    "node_db_dir": "/network",
+    "peer_db_dir": "/network/libp2p-peerstore",
+    "network_key": "/network-private-key"
+   }
   },
   {
    "path": "/a/../b/",
@@ -443,7 +827,15 @@
    "wallet_path": "/b",
    "genesis_file": "/b",
    "key_file_path": "/b",
-   "peerstore_dir": "/b"
+   "peerstore_dir": "/b",
+   "node_db_dir": "/b",
+   "peer_db_dir": "/b/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/b/wallet",
+    "node_db_dir": "/b/network",
+    "peer_db_dir": "/b/network/libp2p-peerstore",
+    "network_key": "/b/network-private-key"
+   }
   },
   {
    "path": "/~/a",
@@ -452,7 +844,15 @@
    "wallet_path": "/~/a",
    "genesis_file": "/~/a",
    "key_file_path": "/~/a",
-   "peerstore_dir": "/~/a"
+   "peerstore_dir": "/~/a",
+   "node_db_dir": "/~/a",
+   "peer_db_dir": "/~/a/libp2p-peerstore",
+   "defaults": {
+    "wallet_path": "/~/a/wallet",
+    "node_db_dir": "/~/a/network",
+    "peer_db_dir": "/~/a/network/libp2p-peerstore",
+    "network_key": "/~/a/network-private-key"
+   }
   }
  ],
  "unset": {
@@ -462,6 +862,14 @@
   "wallet_path": "d/wallet",
   "genesis_file": "",
   "key_file_path": "",
-  "peerstore_dir": ""
+  "peerstore_dir": "",
+  "node_db_dir": "",
+  "peer_db_dir": "",
+  "defaults": {
+   "wallet_path": "d/wallet",
+   "node_db_dir": "d/network",
+   "peer_db_dir": "d/network/libp2p-peerstore",
+   "network_key": "d/network-private-key"
+  }
  }
 }

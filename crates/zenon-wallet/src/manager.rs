@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zenon_common::go_fs::{go_filepath_clean, path_error};
+use zenon_common::go_fs::{go_filepath_clean, go_filepath_join, path_error};
 use zenon_common::types::Address;
 
 use crate::errors::WalletError;
@@ -69,7 +69,7 @@ impl Manager {
         if Path::new(path).is_absolute() {
             go_filepath_clean(path)
         } else {
-            go_filepath_clean(&format!("{}/{path}", self.dir))
+            go_filepath_join(&self.dir, path)
         }
     }
 

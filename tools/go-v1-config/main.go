@@ -7,8 +7,10 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 
 	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
 )
 
 const home = "/home//op"
@@ -21,6 +23,27 @@ type pathCase struct {
 	GenesisFile string `json:"genesis_file"`
 	KeyFilePath string `json:"key_file_path"`
 	Peerstore   string `json:"peerstore_dir"`
+	// Directories of the two peer databases, below the peerstore directory above.
+	NodeDB string `json:"node_db_dir"`
+	PeerDB string `json:"peer_db_dir"`
+	// The same with `path` as DataPath and nothing else configured.
+	Defaults defaultPaths `json:"defaults"`
+}
+
+type defaultPaths struct {
+	WalletPath string `json:"wallet_path"`
+	NodeDB     string `json:"node_db_dir"`
+	PeerDB     string `json:"peer_db_dir"`
+	NetworkKey string `json:"network_key"`
+}
+
+func defaults(dataPath string) defaultPaths {
+	cfg := &node.Config{DataPath: dataPath}
+	cfg.Normalize()
+	return defaultPaths{
+		cfg.WalletPath, cfg.EffectivePeerstoreDir(), cfg.EffectiveLibp2pPeerstoreDir(),
+		filepath.Join(cfg.DataPath, p2p.NetworkPrivateKeyFilename), // as in node.New
+	}
 }
 
 func main() {
@@ -42,7 +65,7 @@ func main() {
 			cfg.Normalize()
 			cases = append(cases, pathCase{
 				p, node.ExpandPath(p), cfg.DataPath, cfg.WalletPath, cfg.GenesisFile, cfg.Producer.KeyFilePath,
-				*cfg.Net.PeerstoreDir,
+				*cfg.Net.PeerstoreDir, cfg.EffectivePeerstoreDir(), cfg.EffectiveLibp2pPeerstoreDir(), defaults(p),
 			})
 		}
 		return cases
@@ -61,7 +84,8 @@ func main() {
 		"no_home": run(""),
 		"unset": pathCase{
 			"", node.ExpandPath(""), unset.DataPath, unset.WalletPath, unset.GenesisFile,
-			unset.Producer.KeyFilePath, *unset.Net.PeerstoreDir,
+			unset.Producer.KeyFilePath, *unset.Net.PeerstoreDir, unset.EffectivePeerstoreDir(),
+			unset.EffectiveLibp2pPeerstoreDir(), defaults("d/"),
 		},
 	}); err != nil {
 		panic(err)
