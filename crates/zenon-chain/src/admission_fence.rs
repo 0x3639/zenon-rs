@@ -123,10 +123,11 @@ impl WaitBudget<'_> {
         (!left.is_zero()).then_some(left)
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.policy
-            .cancel
-            .is_some_and(CancellationToken::is_cancelled)
+    fn check_cancelled(&self) -> Result<(), ChainError> {
+        match self.policy.cancel {
+            Some(cancel) if cancel.is_cancelled() => Err(ChainError::AdmissionCancelled),
+            _ => Ok(()),
+        }
     }
 
     /// Completes when the admission is cancelled.
@@ -273,9 +274,7 @@ impl AdmissionFence {
             if let Some(found) = ready(&state) {
                 return Ok(found);
             }
-            if budget.is_cancelled() {
-                return Err(ChainError::AdmissionCancelled);
-            }
+            budget.check_cancelled()?;
             let left = budget.left().ok_or(ChainError::AdmissionReorgInProgress)?;
             self.0.changed.wait_for(&mut state, left);
         }
@@ -304,9 +303,7 @@ impl AdmissionFence {
         let ticket = self.wait_until(budget, FenceState::ticket);
         self.0.state.lock().waiting -= 1;
         let ticket = ticket??;
-        if budget.is_cancelled() {
-            return Err(ChainError::AdmissionCancelled);
-        }
+        budget.check_cancelled()?;
         Ok(ticket)
     }
 
@@ -322,6 +319,7 @@ impl AdmissionFence {
         try_lock: impl Fn() -> Option<T>,
     ) -> Result<T, ChainError> {
         loop {
+            budget.check_cancelled()?;
             let seen = {
                 let state = self.0.state.lock();
                 state.validate(Some(ticket))?;
@@ -329,6 +327,9 @@ impl AdmissionFence {
             };
             if let Some(lock) = try_lock() {
                 return Ok(lock);
+            }
+            if budget.left().is_none() {
+                return Err(ChainError::AdmissionReorgInProgress);
             }
             // A release after `seen` was read is not missed: the count has moved then.
             self.wait_until(budget, |state| {
@@ -385,9 +386,7 @@ impl Chain {
         let pool = self.account_pool();
         let budget = WaitBudget::from(policy);
         for _ in 0..MAX_ADMISSION_REORG_ATTEMPTS {
-            if budget.is_cancelled() {
-                return Err(ChainError::AdmissionCancelled.into());
-            }
+            budget.check_cancelled()?;
             let attempt = AdmissionAttempt {
                 chain: self,
                 budget: &budget,

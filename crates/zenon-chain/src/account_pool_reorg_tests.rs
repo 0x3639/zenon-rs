@@ -1,6 +1,7 @@
 //! What a momentum reorg does to [`AccountPool`] (go-zenon-v1 `internal/chain`:
 //! `account_pool_reorg_fence_test.go`, `account_pool_dp_test.go`, `recency_prune_rearm_test.go`).
 
+use std::cell::Cell;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -498,6 +499,46 @@ fn waiting_needs_no_pool_lock_and_ends_when_cancelled() {
     // Nothing to wait for, and so nothing to cancel.
     f.pool.end_reorg_window();
     f.pool.await_admission_ticket(policy).unwrap();
+}
+
+/// Whoever finds the insert lock taken may see it released, and taken by another, before going
+/// to sleep. That must not hide that the time is up or the caller gone.
+#[test]
+fn insert_lock_that_keeps_changing_hands_does_not_prolong_the_wait() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let fence = f.pool.fence();
+    let ticket = fence
+        .await_ticket(&AdmissionWaitPolicy::NO_WAIT.into())
+        .unwrap();
+    // The lock is taken at the first try and free at the second.
+    let lock = |max_wait, cancel_at_try: Option<usize>| {
+        let cancel = CancellationToken::new();
+        if cancel_at_try == Some(0) {
+            cancel.cancel();
+        }
+        let policy = AdmissionWaitPolicy {
+            max_wait,
+            cancel: Some(&cancel),
+            ..AdmissionWaitPolicy::default()
+        };
+        let tries = Cell::new(0);
+        let locked = fence.lock_with_ticket(ticket, &policy.into(), || {
+            tries.set(tries.get() + 1);
+            if cancel_at_try == Some(tries.get()) {
+                cancel.cancel();
+            }
+            fence.insert_lock_released();
+            (tries.get() == 2).then_some(())
+        });
+        (locked.map_err(|err| err.to_string()), tries.get())
+    };
+    let long = Duration::from_secs(60);
+    let cancelled = Err(ChainError::AdmissionCancelled.to_string());
+    let too_late = Err(ChainError::AdmissionReorgInProgress.to_string());
+    assert_eq!(lock(long, None), (Ok(()), 2));
+    assert_eq!(lock(Duration::ZERO, None), (too_late, 1));
+    assert_eq!(lock(long, Some(0)), (cancelled.clone(), 0));
+    assert_eq!(lock(long, Some(1)), (cancelled, 1));
 }
 
 /// Neither does getting a ticket while no reorg is running.
