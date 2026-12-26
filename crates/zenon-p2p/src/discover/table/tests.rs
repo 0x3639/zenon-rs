@@ -16,9 +16,10 @@ use super::super::throttle::{FINDNODE_BURST, FINDNODE_COOLDOWN};
 use super::super::udp::{encode_packet, listen_udp};
 use super::*;
 use crate::config::generate_key;
-use crate::message::RlpEncode;
+use crate::message::{BoxFuture, RlpEncode};
 
 mod buckets;
+mod lookup;
 
 const LOCAL: &str = "127.0.0.1:30303";
 
@@ -134,8 +135,8 @@ impl Lab {
     }
 
     fn entry(&self, id: NodeId) -> Option<Node> {
-        let st = self.tab.state.lock();
-        let mut nodes = st.buckets.iter().flat_map(Bucket::nodes);
+        let buckets = self.tab.buckets.lock();
+        let mut nodes = buckets.iter().flat_map(Bucket::nodes);
         nodes.find(|n| n.id == id).map(|n| (**n).clone())
     }
 
@@ -1392,7 +1393,7 @@ async fn live_loopback_lookup_returns_partial_neighbors() {
     b.bond(c.self_node()).await.unwrap();
     a.bond(b.self_node()).await.unwrap();
     bonded_in_return(&b, &a).await;
-    let found = Arc::clone(&a).lookup(c.self_node().id, false);
+    let found = a.lookup(c.self_node().id, false);
     let found = tokio::time::timeout(Duration::from_secs(10), found)
         .await
         .expect("lookup timed out");
@@ -1409,9 +1410,9 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
         .unwrap();
     let us = tab.self_node().clone();
     assert_ne!(us.udp, 0);
-    let mut clients = vec![("127.0.0.1:0", ip("127.0.0.1"))];
-    if us.ip.is_ipv6() {
-        assert_eq!(us.ip, ip("::"));
+    assert_eq!(us.ip, ip("127.0.0.1"));
+    let mut clients = vec![("127.0.0.1:0", us.ip)];
+    if tab.endpoint.ip.len() == 16 {
         clients.push(("[::1]:0", ip("::1")));
     }
     for (listen, target) in clients {

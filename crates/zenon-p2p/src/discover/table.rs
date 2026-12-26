@@ -9,14 +9,14 @@
 //! What a full bucket does is described in [`super::bucket`].
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
-//! - `state` protects the buckets. The identity store may be read under it (`state` before
-//!   `NodeDb`); the store never calls back.
-//! - `throttle` and the task group's lock are leaves.
+//! - The identity store may be read under `buckets` (`buckets` before `NodeDb`); the store never
+//!   calls back.
+//! - `seeds`, `throttle` and the task group's lock are leaves.
 //! - None of these synchronous mutexes is held across `.await`.
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -44,10 +44,11 @@ use super::udp::{
     RESP_TIMEOUT, VERSION,
 };
 use crate::legacy::nat::{self, Nat};
-use crate::message::BoxFuture;
 use crate::peer_error::P2pError;
 
+/// A lookup asks this many peers per round, one after the other.
 pub const ALPHA: usize = 3;
+const LOOKUP_ROUNDS: usize = 3;
 pub const HASH_BITS: usize = 32 * 8;
 pub const N_BUCKETS: usize = HASH_BITS + 1;
 
@@ -63,7 +64,8 @@ pub const MAX_TAIL_PROBES: usize = 16;
 /// PING may still be on its way, and until our PONG arrives it does not answer.
 const FINDNODE_RETRY: Duration = Duration::from_millis(40);
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// How many peers of an earlier run enter the table at the start.
+const MAX_STORED_PEERS: usize = 32;
 /// How often stale identities are expired.
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often changes to the identity store are persisted.
@@ -154,23 +156,6 @@ impl TaskGroup {
     }
 }
 
-struct TableState {
-    buckets: Vec<Bucket>,
-    nursery: Vec<Node>,
-}
-
-impl TableState {
-    fn closest(&self, target: &[u8; 32], nresults: usize) -> NodesByDistance {
-        let mut close = NodesByDistance::new(*target);
-        for b in &self.buckets {
-            for n in b.nodes() {
-                close.push((**n).clone(), nresults);
-            }
-        }
-        close
-    }
-}
-
 /// What a [`Table`] runs on.
 pub(crate) struct Config {
     pub(crate) priv_key: SigningKey,
@@ -209,7 +194,9 @@ struct Reply {
 
 /// UDP v4 discovery: routing table, bonds and packet handlers (`OWNERSHIP.tsv` rows 34 and 35).
 pub struct Table {
-    state: Mutex<TableState>,
+    buckets: Mutex<Vec<Bucket>>,
+    /// The configured seeds, where a lookup starts when the table is empty.
+    seeds: Mutex<Vec<Node>>,
     throttle: Mutex<Throttle>,
     bond_slots: Semaphore,
     inbound_slots: Arc<Semaphore>,
@@ -252,11 +239,13 @@ impl Table {
         }
 
         let self_id = privkey_id(&cfg.priv_key);
+        let self_ip = match addr.ip() {
+            ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ip => ip,
+        };
         let table = Arc::new(Self {
-            state: Mutex::new(TableState {
-                buckets: (0..N_BUCKETS).map(|_| Bucket::default()).collect(),
-                nursery: Vec::new(),
-            }),
+            buckets: Mutex::new((0..N_BUCKETS).map(|_| Bucket::default()).collect()),
+            seeds: Mutex::default(),
             throttle: Mutex::new(Throttle::default()),
             bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_BONDS)),
@@ -264,18 +253,17 @@ impl Table {
             db: Arc::new(db),
             clock: cfg.clock,
             udp: UdpTransport::new(cfg.conn, cfg.priv_key),
-            self_node: Node::new(self_id, addr.ip(), addr.port(), addr.port()),
+            self_node: Node::new(self_id, self_ip, addr.port(), addr.port()),
             endpoint: make_endpoint(addr, addr.port()),
             tasks,
             nat_task: AsyncMutex::new(nat_task),
         });
         table.tasks.spawn(Arc::clone(&table).read_loop());
         table.tasks.spawn(Arc::clone(&table).store_loop());
-        table.tasks.spawn(Arc::clone(&table).refresh_loop());
         Ok(table)
     }
 
-    /// Returns the local node metadata (`Table.Self`).
+    /// Returns this node's record. On a wildcard socket its IP is the loopback address.
     pub fn self_node(&self) -> &Node {
         &self.self_node
     }
@@ -315,7 +303,7 @@ impl Table {
             tokio::select! {
                 _ = self.tasks.closing.cancelled() => return,
                 _ = expire.tick() => {
-                    self.db.expire_nodes(NODE_DB_NODE_EXPIRATION, &HashSet::new());
+                    self.expire_nodes();
                 }
                 _ = flush.tick() => {
                     let db = Arc::clone(&self.db);
@@ -325,14 +313,9 @@ impl Table {
         }
     }
 
-    async fn refresh_loop(self: Arc<Self>) {
-        let mut refresh = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
-        loop {
-            tokio::select! {
-                _ = self.tasks.closing.cancelled() => return,
-                _ = refresh.tick() => self.refresh(false).await,
-            }
-        }
+    fn expire_nodes(&self) -> usize {
+        let seeds = self.seeds.lock().iter().map(|n| n.id).collect();
+        self.db.expire_nodes(NODE_DB_NODE_EXPIRATION, &seeds)
     }
 
     pub(crate) async fn handle_packet(self: &Arc<Self>, from: SocketAddr, datagram: &[u8]) {
@@ -701,11 +684,10 @@ impl Table {
         let Some(dist) = self.bucket_of(n) else {
             return false;
         };
-        let mut st = self.state.lock();
+        let bucket = &mut self.buckets.lock()[dist];
         if !valid() {
             return false;
         }
-        let bucket = &mut st.buckets[dist];
         if bucket.upsert(Arc::new(n.clone())) {
             self.start_tail_probe(dist, bucket, n.id);
         }
@@ -741,14 +723,10 @@ impl Table {
     /// [`close`](Self::close), changes nothing.
     async fn probe_tail(self: &Arc<Self>, dist: usize, tail: &Arc<Node>, since: u64) {
         let outcome = self.ping_tail(tail, since).await;
-        let mut st = self.state.lock();
-        let bucket = &mut st.buckets[dist];
+        let bucket = &mut self.buckets.lock()[dist];
         match outcome {
             Ok(()) => bucket.move_to_front(tail.id),
-            Err(DiscoverError::PongTimeout) => bucket.replace(tail, |n| {
-                self.db
-                    .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
-            }),
+            Err(DiscoverError::PongTimeout) => bucket.replace(tail, |n| self.is_bonded(n)),
             Err(_) => {}
         }
         bucket.probe_ended();
@@ -762,7 +740,7 @@ impl Table {
     /// peer is alive.
     async fn ping_tail(self: &Arc<Self>, n: &Arc<Node>, since: u64) -> Result<(), DiscoverError> {
         let (ip, sent) = self.ping_pong(n).await?;
-        let current = |dist: usize| self.state.lock().buckets[dist].holds(n);
+        let current = |dist: usize| self.buckets.lock()[dist].holds(n);
         if !self.bucket_of(n).is_some_and(current) {
             return Ok(());
         }
@@ -783,12 +761,24 @@ impl Table {
     /// it; otherwise it is the record of a live bond.
     fn append_candidate(&self, n: &Node, rumour: bool) {
         if let Some(dist) = self.bucket_of(n) {
-            self.state.lock().buckets[dist].append(n, rumour);
+            self.buckets.lock()[dist].append(n, rumour);
         }
     }
 
-    fn closest(&self, target: &[u8; 32], nresults: usize) -> Vec<Node> {
-        self.state.lock().closest(target, nresults).entries
+    /// Whether exactly `n`'s UDP endpoint holds a bond.
+    fn is_bonded(&self, n: &Node) -> bool {
+        self.db
+            .has_bond_with_endpoint(n.id, n.ip, n.udp, BOND_EXPIRATION)
+    }
+
+    /// Returns up to `max` nodes of the table, the closest to `target` first.
+    fn closest(&self, target: &[u8; 32], max: usize) -> Vec<Node> {
+        let mut nodes: Vec<Arc<Node>> = {
+            let buckets = self.buckets.lock();
+            buckets.iter().flat_map(Bucket::nodes).cloned().collect()
+        };
+        nodes.sort_by(|a, b| distcmp(target, &a.sha, &b.sha));
+        nodes.iter().take(max).map(|n| (**n).clone()).collect()
     }
 
     /// Fills up to `max_count` distinct random nodes from the routing table (`Table.ReadRandomNodes`).
@@ -797,8 +787,8 @@ impl Table {
             return Vec::new();
         }
         let mut buckets: Vec<Vec<Node>> = {
-            let st = self.state.lock();
-            st.buckets
+            let buckets = self.buckets.lock();
+            buckets
                 .iter()
                 .map(|b| b.nodes().map(|n| (**n).clone()).collect::<Vec<_>>())
                 .filter(|nodes| !nodes.is_empty())
@@ -832,174 +822,61 @@ impl Table {
         out
     }
 
-    /// Sets the bootstrap nursery nodes and performs an initial table refresh (`Table.Bootstrap`).
-    pub async fn bootstrap(self: &Arc<Self>, nodes: &[Node]) {
-        {
-            let mut st = self.state.lock();
-            st.nursery = nodes
-                .iter()
-                .map(|n| Node::new(n.id, n.ip, n.udp, n.tcp))
-                .collect();
+    /// Sets the configured seeds. They stay in the store, but are no proof of their endpoints: a
+    /// seed neither replaces a bond nor counts as one.
+    fn set_seeds(&self, seeds: &[Node]) {
+        let others = seeds.iter().filter(|n| n.id != self.self_node.id);
+        let seeds: Vec<Node> = others.cloned().collect();
+        for n in &seeds {
+            self.db.protect_node(n.id);
+            let _ = self.db.update_node_if_unbonded(n, BOND_EXPIRATION);
         }
-        self.refresh(false).await;
+        *self.seeds.lock() = seeds;
     }
 
-    /// Performs a Kademlia lookup for nodes close to `target_id` (`Table.Lookup`).
-    pub fn lookup(
-        self: Arc<Self>,
-        target_id: NodeId,
-        force_seed: bool,
-    ) -> BoxFuture<'static, Vec<Node>> {
-        Box::pin(async move {
-            let target = keccak256(&[&target_id.0]);
-            let mut asked: HashSet<NodeId> = HashSet::new();
-            let mut seen: HashSet<NodeId> = HashSet::new();
-            asked.insert(self.self_node.id);
+    /// Fills the table at the start: with peers that answered in an earlier run, and with what a
+    /// lookup finds that begins at `seeds`.
+    pub async fn bootstrap(self: &Arc<Self>, seeds: &[Node]) {
+        self.set_seeds(seeds);
+        for n in self.db.query_seeds(MAX_STORED_PEERS, BOND_EXPIRATION) {
+            self.append_candidate(&n, !self.is_bonded(&n));
+        }
+        self.lookup(self.self_node.id, true).await;
+    }
 
-            let mut result = self.state.lock().closest(&target, BUCKET_SIZE);
-
-            if result.entries.is_empty() {
-                self.refresh(force_seed).await;
-                return Vec::new();
+    /// Returns the nodes closest to `target_id` that [`LOOKUP_ROUNDS`] rounds of FINDNODE turn up,
+    /// the start set included, whether or not they answered (`DiscoveryV4.Lookup`).
+    ///
+    /// The start set are the closest nodes of the table or, if it is empty, the configured seeds.
+    /// With `from_seeds` it is both, seeds first.
+    pub async fn lookup(self: &Arc<Self>, target_id: NodeId, from_seeds: bool) -> Vec<Node> {
+        let target = keccak256(&[&target_id.0]);
+        let known = self.closest(&target, BUCKET_SIZE);
+        let mut candidates = Vec::new();
+        if from_seeds || known.is_empty() {
+            candidates.clone_from(&self.seeds.lock());
+        }
+        candidates.extend(known);
+        let mut asked = HashSet::new();
+        for _ in 0..LOOKUP_ROUNDS {
+            let new = candidates.iter().filter(|n| asked.insert(n.id));
+            let batch: Vec<Node> = new.take(ALPHA).cloned().collect();
+            if batch.is_empty() {
+                break;
             }
-
-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<Node>>(ALPHA);
-            let mut pending_queries = 0usize;
-
-            loop {
-                for n in &result.entries {
-                    if pending_queries >= ALPHA {
-                        break;
-                    }
-                    if asked.insert(n.id) {
-                        pending_queries += 1;
-                        let tab = Arc::clone(&self);
-                        let node = n.clone();
-                        let tx = reply_tx.clone();
-                        self.tasks.spawn(async move {
-                            let found = tab.find_node(&node, target_id).await;
-                            let bonded = tab.bondall(&found.unwrap_or_default()).await;
-                            let _ = tx.send(bonded).await;
-                        });
-                    }
-                }
-                if pending_queries == 0 {
+            for n in &batch {
+                if self.tasks.is_closed() {
                     break;
                 }
-                let batch = tokio::select! {
-                    _ = self.tasks.closing.cancelled() => break,
-                    batch = reply_rx.recv() => batch,
-                };
-                if let Some(batch) = batch {
-                    for n in batch {
-                        if seen.insert(n.id) {
-                            result.push(n, BUCKET_SIZE);
-                        }
-                    }
-                }
-                pending_queries -= 1;
-            }
-            result.entries
-        })
-    }
-
-    /// Performs a random lookup to refresh buckets, or seeds the table if empty (`Table.refresh`).
-    pub fn refresh(self: &Arc<Self>, force_seed: bool) -> BoxFuture<'_, ()> {
-        let this = Arc::clone(self);
-        Box::pin(async move {
-            let mut seed = {
-                let st = this.state.lock();
-                st.buckets.iter().all(|b| b.nodes().next().is_none())
-            };
-
-            if !seed && !force_seed {
-                let mut target = [0u8; 64];
-                WyRand::from_entropy().fill_bytes(&mut target);
-                let result = Arc::clone(&this).lookup(NodeId(target), !force_seed).await;
-                if result.is_empty() {
-                    seed = true;
+                if let Ok(found) = self.find_node(n, target_id).await {
+                    candidates.extend(found);
                 }
             }
-
-            if seed || force_seed {
-                let seeds = this.db.query_seeds(32, NODE_DB_NODE_EXPIRATION);
-                let mut nodes = {
-                    let st = this.state.lock();
-                    st.nursery.clone()
-                };
-                nodes.extend(seeds);
-
-                if nodes.len() > 1 {
-                    let mut rng = WyRand::from_entropy();
-                    for i in (1..nodes.len()).rev() {
-                        let j = rng.next_usize(i);
-                        nodes.swap(i, j);
-                    }
-                }
-
-                let bonded = this.bondall(&nodes).await;
-                if !bonded.is_empty() {
-                    let _ = Arc::clone(&this)
-                        .lookup(this.self_node.id, !force_seed)
-                        .await;
-                }
-            }
-        })
-    }
-
-    /// Bonds with all given nodes concurrently and returns those that bonded (`Table.bondall`).
-    pub async fn bondall(self: &Arc<Self>, nodes: &[Node]) -> Vec<Node> {
-        if nodes.is_empty() {
-            return Vec::new();
+            candidates.sort_by(|a, b| distcmp(&target, &a.sha, &b.sha));
+            candidates.dedup_by_key(|n| n.id);
+            candidates.truncate(BUCKET_SIZE);
         }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(nodes.len());
-        for n in nodes {
-            let tab = Arc::clone(self);
-            let node = n.clone();
-            let tx = tx.clone();
-            self.tasks.spawn(async move {
-                let bonded = tab.bond(&node).await;
-                let _ = tx.send(bonded.ok().map(|(n, _, _)| n)).await;
-            });
-        }
-        drop(tx);
-
-        let mut out = Vec::new();
-        while let Some(maybe) = rx.recv().await {
-            if let Some(n) = maybe {
-                out.push(n);
-            }
-        }
-        out
-    }
-}
-
-/// List of nodes ordered by ascending XOR distance to `target` (`discover.nodesByDistance`).
-pub(crate) struct NodesByDistance {
-    pub(crate) entries: Vec<Node>,
-    pub(crate) target: [u8; 32],
-}
-
-impl NodesByDistance {
-    pub(crate) fn new(target: [u8; 32]) -> Self {
-        Self {
-            entries: Vec::new(),
-            target,
-        }
-    }
-
-    pub(crate) fn push(&mut self, n: Node, max_elems: usize) {
-        let ix = self
-            .entries
-            .partition_point(|e| distcmp(&self.target, &e.sha, &n.sha).is_le());
-        if ix < max_elems {
-            if self.entries.len() < max_elems {
-                self.entries.insert(ix, n);
-            } else {
-                self.entries.pop();
-                self.entries.insert(ix, n);
-            }
-        }
+        candidates
     }
 }
 

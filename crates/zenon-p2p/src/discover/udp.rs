@@ -556,6 +556,9 @@ fn try_bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(std_sock)
 }
 
+/// Binds the discovery socket. `SO_BROADCAST` must stay off, as it is by default: a relayed record
+/// can name the broadcast address of an attached network, which looks like any other host, and the
+/// operating system then refuses to send there.
 pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
     if let Some(port) = parse_wildcard_port(laddr) {
         match try_bind_dual_stack_udp(port) {

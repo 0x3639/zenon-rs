@@ -64,7 +64,7 @@ impl Lab {
     }
 
     fn bucket<T>(&self, dist: usize, read: impl FnOnce(&Bucket) -> T) -> T {
-        read(&self.tab.state.lock().buckets[dist])
+        read(&self.tab.buckets.lock()[dist])
     }
 
     fn ids(&self, dist: usize) -> Vec<NodeId> {
