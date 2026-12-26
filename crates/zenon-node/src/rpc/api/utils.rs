@@ -4,13 +4,14 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
+use zenon_abi::definition::get_token_info;
 use zenon_chain::account::{AccountStore, STORAGE_KEY_PREFIX};
 use zenon_chain::momentum::{get_account_store_prefix, MomentumStore};
 use zenon_chain::{CacheReader, Chain};
 use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::{KvRead, PrefixedKv};
-use zenon_common::types::{Address, HashHeight, ZenonTokenStandard};
+use zenon_common::types::{Address, HashHeight, ZenonTokenStandard, TOKEN_CONTRACT};
 use zenon_nom::Momentum;
 use zenon_store::PinnedStagedView;
 use zenon_vm::PlasmaVmCtx;
@@ -273,7 +274,8 @@ pub fn get_frontier_context(
     Ok((frontier, ctx))
 }
 
-/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry.
+/// Checks that a non-zero `ZenonTokenStandard` exists in the token registry, in which the blocks
+/// of the token contract that wait in the pool count as well.
 pub fn check_token_id_valid(
     chain: &Arc<Chain>,
     ts: Option<ZenonTokenStandard>,
@@ -284,11 +286,8 @@ pub fn check_token_id_valid(
     if ts == ZenonTokenStandard::ZERO {
         return Ok(());
     }
-    let store = chain
-        .get_frontier_momentum_store()
-        .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))?;
-    store
-        .get_token_info_by_ts(ts)
+    let contract = chain.get_frontier_account_store(TOKEN_CONTRACT);
+    get_token_info(&contract.storage(), ts)
         .map(|_| ())
         // go-zenon-v1 does not tell a failed read from a token that does not exist.
         .map_err(|_| RpcCallError::from_display(ERR_DATA_NON_EXISTENT))

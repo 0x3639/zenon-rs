@@ -11,11 +11,13 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
 )
 
 func init() {
 	vecResults["publish"] = vecPublish
 	vecResults["publish_after_sporks"] = vecPublishAfterSporks
+	vecResults["publish_pooled_token"] = vecPublishPooledToken
 }
 
 // vecChange sets the member key of a block to value; a nil value removes it.
@@ -193,5 +195,51 @@ func vecPublishAfterSporks(t *testing.T) *vecScenario {
 		e.publish(b)
 		e.publish(b, vecChange{"amount", "-1"})
 	}
+	return e.out
+}
+
+// vecPublishPooledToken sends a token while the block that issues it is not made yet, waits in the
+// pool, and is committed.
+func vecPublishPooledToken(t *testing.T) *vecScenario {
+	alice, bob, prod := makeKey(10), makeKey(11), makeKey(1)
+	gen := vecLedgerGenesis(t, alice, bob, prod)
+	e := newVecEnv(t, gen.Detailed.Momentum, gen.MomentumPatch)
+	defer e.close()
+	e.growing = true
+	e.out.SporkAddress = vecHex(makeKey(40).addr.Bytes())
+	ms, rel := e.mp.GetFrontierMomentumStore()
+	aliceTip, err := ms.GetAccountStore(alice.addr).Identifier()
+	vecOK(t, err)
+	rel()
+	issue, err := token.ABI().PackMethod("IssueToken", "Pooled", "POOL", "", u256(500), u256(1000), uint8(8), true, true, false)
+	vecOK(t, err)
+	a2 := e.userBlock(alice, 2, aliceTip.Hash, gen.Detailed.Momentum, nom.AccountBlock{
+		BlockType: nom.BlockTypeUserSend, ToAddress: types.TokenContract, Amount: u256(100_000_000),
+		TokenStandard: types.ZnnTokenStandard, Data: issue, FusedPlasma: 105_000,
+	})
+	m2 := e.commit(10, a2)
+	issued := e.contractReceive(types.TokenContract, a2.Hash, m2)
+	mint := issued.Block.DescendantBlocks[0]
+	send := func(height uint64, prev types.Hash, ack *nom.Momentum) *nom.AccountBlock {
+		return e.userBlock(alice, height, prev, ack, nom.AccountBlock{
+			BlockType: nom.BlockTypeUserSend, ToAddress: bob.addr, Amount: u256(5), TokenStandard: mint.TokenStandard, FusedPlasma: 21_000,
+		})
+	}
+	ask := func(b *nom.AccountBlock) {
+		e.publish(b)
+		e.publish(b, vecChange{"tokenStandard", vecToken.String()})
+		e.publish(b, vecChange{"tokenStandard", types.ZenonTokenStandard{0xaa, 1}.String()})
+		e.ok("embedded.token.getByZts", mint.TokenStandard.String())
+		e.ok("embedded.token.getAll", 0, 10)
+		e.ok("ledger.getUnreceivedBlocksByAddress", alice.addr.String(), 0, 10)
+	}
+	ask(send(3, a2.Hash, m2))
+	e.pool(issued)
+	ask(send(3, a2.Hash, m2))
+	m3 := e.commit(10, issued.Block)
+	ask(send(3, a2.Hash, m3))
+	a3 := e.userBlock(alice, 3, a2.Hash, m3, nom.AccountBlock{BlockType: nom.BlockTypeUserReceive, FromBlockHash: mint.Hash, FusedPlasma: 21_000})
+	e.publishOK(a3)
+	e.publishOK(send(4, a3.Hash, m3))
 	return e.out
 }
