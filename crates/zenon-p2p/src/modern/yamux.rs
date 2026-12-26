@@ -442,7 +442,6 @@ impl SessionShared {
         for s in stream_arcs {
             let mut inner = s.lock();
             inner.reset = true;
-            inner.remote_fin = true;
             inner.wake_all();
         }
         self.pings.lock().clear();
@@ -957,7 +956,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     }
                     if flags & FLAG_RST != 0 {
                         inner.reset = true;
-                        inner.remote_fin = true;
                         inner.wake_all();
                         should_cleanup = true;
                     }
@@ -1102,13 +1100,14 @@ impl AsyncRead for YamuxStream {
                         inner.recv_window_remaining.saturating_add(window_grant);
                 }
                 Poll::Ready(Ok(()))
-            } else if inner.reset {
+            } else if inner.remote_fin {
+                // Also if the stream was reset or the session ended after that.
+                Poll::Ready(Ok(()))
+            } else if inner.reset || this.shared.closed.load(Ordering::Acquire) {
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
-                    "yamux stream reset",
+                    "yamux stream reset or session closed",
                 )))
-            } else if inner.remote_fin || this.shared.closed.load(Ordering::Acquire) {
-                Poll::Ready(Ok(()))
             } else {
                 // Flush any pending consumed window if the remote is potentially blocked.
                 if inner.recv_consumed > 0 && inner.recv_window_remaining < WINDOW_UPDATE_THRESHOLD
@@ -1552,6 +1551,45 @@ mod tests {
             raw_frame(&mut rw, TYPE_PING, FLAG_SYN, 0, &[]).await;
             frames.await.unwrap();
             assert_eq!(session.accept_stream().await.unwrap().id(), more);
+            session.close().await;
+        }
+    }
+
+    /// A stream the remote has ended reads as ended, whatever happens to it or to the session after
+    /// that. One the remote has not ended is cut off (go-yamux `Stream.forceClose`,
+    /// `Stream.processFlags`, `Stream.ResetWithError`).
+    #[tokio::test]
+    async fn yamux_an_end_stays_an_end() {
+        for then in ["go away", "end of the connection", "reset", "our reset"] {
+            let (io, mut raw) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(io);
+            let session = YamuxSession::new(r, w, YamuxRole::Server);
+            let mut streams = Vec::new();
+            for (id, flags) in [(1, FLAG_FIN), (3, 0)] {
+                raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, id, &[]).await;
+                raw_frame(&mut raw, TYPE_DATA, flags, id, b"all").await;
+                let mut stream = session.accept_stream().await.unwrap();
+                stream.read_exact(&mut [0; 3]).await.unwrap();
+                streams.push(stream);
+            }
+            match then {
+                "go away" => raw
+                    .write_all(&go_away_frame(0).encode_header())
+                    .await
+                    .unwrap(),
+                "end of the connection" => raw.shutdown().await.unwrap(),
+                "reset" => {
+                    for id in [1, 3] {
+                        raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_RST, id, &[]).await;
+                    }
+                }
+                _ => streams.iter().for_each(YamuxStream::reset),
+            }
+            // The one that is cut off tells when the rest has arrived.
+            let cut_off = streams[1].read(&mut [0]).await.expect_err(then);
+            assert_eq!(cut_off.kind(), io::ErrorKind::ConnectionReset, "{then}");
+            assert_eq!(streams[0].read(&mut [0]).await.expect(then), 0);
+            streams[0].write_all(b"more").await.expect_err(then);
             session.close().await;
         }
     }
