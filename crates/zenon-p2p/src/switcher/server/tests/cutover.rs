@@ -1,6 +1,9 @@
 //! Known peers are handed over at the switch (go-zenon-v1 #120).
 
 use super::*;
+use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
+use zenon_common::time::RealClock;
+
 use crate::discover::privkey_id;
 use crate::modern::backend::{peer_id_from_ecdsa, ModernBackend};
 
@@ -103,7 +106,7 @@ async fn nodes_without_bootstrap_peers_find_each_other_again() {
 async fn a_seeder_that_moved_is_found_where_it_was_last_seen() {
     let seeder = Fixture::started(|_| {}).await;
     let stale = Node::new(seeder.node.id, seeder.node.ip, 0, free_port());
-    let srv = Fixture::started(|cfg| cfg.legacy_bootstrap_nodes = vec![stale]).await;
+    let srv = Fixture::started(|cfg| cfg.seeders = vec![stale.to_string()]).await;
     seeder.srv.add_peer(srv.node.clone());
     wait_for_condition(Duration::from_secs(20), "the legacy session", || {
         srv.srv.peer_count() == 1 && seeder.srv.peer_count() == 1
@@ -147,17 +150,82 @@ async fn seeders_are_dialed_by_a_start_after_the_switch() {
     let seeder = Fixture::new(|_| {});
     seeder.oracle.set_active(true);
     seeder.srv.start_server().await.unwrap();
-    let srv = Fixture::new(|cfg| cfg.legacy_bootstrap_nodes = vec![seeder.node.clone()]);
+    let srv = Fixture::new(|cfg| cfg.seeders = vec![seeder.node.to_string()]);
     srv.oracle.set_active(true);
     srv.srv.start_server().await.unwrap();
     srv.dials(&seeder.node).await;
     tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
 
     let srv = Fixture::new(|cfg| {
-        cfg.legacy_bootstrap_nodes = vec![seeder.node.clone()];
+        cfg.seeders = vec![seeder.node.to_string()];
         cfg.p2p_backend = P2pBackend::libp2p();
     });
     assert!(srv.srv.libp2p_config(&[]).bootstrap_peers.is_empty());
+}
+
+/// go-zenon-v1 logs the same, except that Go words the error of the seeder with spaces around in
+/// another way. The legacy server takes that one for invalid, the switch does not.
+#[test]
+fn an_invalid_entry_is_logged_once_by_the_server_it_is_meant_for() {
+    let clock = Arc::new(RealClock);
+    let saved = SaveLogs::new(Arc::clone(&clock) as _);
+    let logger = ChannelLogger::with_sink(Level::WARN, clock, Arc::new(saved.clone()));
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    let test = invalid_entries_are_logged_once(&logger, &saved);
+    with_logger(Arc::clone(&logger), || runtime.block_on(test));
+}
+
+async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLogs) {
+    let log = || {
+        logger.flush();
+        saved.contents()
+    };
+    let about_entries = || -> Vec<String> {
+        let log = log();
+        let lines = log.lines().filter(|line| line.contains("p2p: "));
+        lines
+            .map(|l| l[l.find("msg=").unwrap()..].to_owned())
+            .collect()
+    };
+    let invalid_seeder = |raw: &str, scheme: &str| {
+        let err =
+            format!(r#"p2p: invalid enode URL: invalid scheme \"{scheme}\" (want \"enode\")"#);
+        format!(r#"msg="legacy p2p: ignoring invalid seeder" raw={raw} err="{err}""#)
+    };
+
+    let seeder = Fixture::started(|cfg| cfg.p2p_backend = P2pBackend::libp2p()).await;
+    let spaced = format!(" {} ", seeder.node);
+    let srv = Fixture::started(|cfg| {
+        cfg.seeders = vec!["nonsense".to_owned(), spaced.clone()];
+        cfg.bootstrap_peers = vec!["nonsense".to_owned()];
+        cfg.swap_retry_base = Duration::from_millis(20);
+        cfg.swap_retry_cap = Duration::from_millis(20);
+    })
+    .await;
+    let mut expected = vec![
+        invalid_seeder("nonsense", ""),
+        invalid_seeder(&format!("\"{spaced}\""), " enode"),
+    ];
+    assert_eq!(about_entries(), expected);
+
+    // The first attempts to start the other server fail.
+    srv.srv.active_backend().unwrap().stop().await;
+    let port_in_use = TcpListener::bind(srv.node.tcp_addr()).unwrap();
+    srv.oracle.set_active(true);
+    let failed = "failed to start libp2p backend";
+    wait_for_condition(Duration::from_secs(20), "failed attempts", || {
+        log().matches(failed).count() > 1
+    })
+    .await;
+    drop(port_in_use);
+    srv.dials(&seeder.node).await;
+    let err = r#"failed to parse multiaddr \"nonsense\": must begin with /"#;
+    expected.push(format!(
+        r#"msg="libp2p: ignoring invalid bootstrap multiaddr" addr=nonsense err="{err}""#
+    ));
+    assert_eq!(about_entries(), expected);
+    tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
 }
 
 /// Ports of `TestBuildCutoverBootstrapPeersInboundOutboundAndSeeders` and
@@ -181,11 +249,11 @@ fn only_configured_nodes_are_exempt_after_the_switch() {
     };
     let srv = Fixture::new(|cfg| {
         cfg.private_key = Some(ours.clone());
-        cfg.libp2p_bootstrap_peers = vec![libp2p.clone()];
-        cfg.legacy_bootstrap_nodes = vec![
-            at(&seeder, "192.0.2.33:35997"),
-            at(&generate_key(), "192.0.2.34:0"),
-            at(&ours, "192.0.2.35:35997"),
+        cfg.bootstrap_peers = vec![format!("{}/p2p/{}", libp2p.addrs[0], libp2p.id)];
+        cfg.seeders = vec![
+            at(&seeder, "192.0.2.33:35997").to_string(),
+            at(&generate_key(), "192.0.2.34:0").to_string(),
+            at(&ours, "192.0.2.35:35997").to_string(),
         ];
     });
     let mut known = vec![

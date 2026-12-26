@@ -320,7 +320,7 @@ impl FromStr for Multiaddr {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let Some(rest) = s.strip_prefix('/') else {
-            return Err(err(format!("{s:?} must begin with '/'")));
+            return Err(err("must begin with /"));
         };
         let mut parts = Vec::new();
         let mut it = rest.split('/');

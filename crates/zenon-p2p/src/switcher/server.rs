@@ -30,11 +30,11 @@ use zenon_common::{zerror, zinfo, zwarn};
 
 use super::oracle::SporkOracle;
 use crate::config::P2pBackend;
-use crate::discover::{privkey_id, Node, NodeId};
+use crate::discover::{parse_node, privkey_id, Node, NodeId};
 use crate::legacy::{LegacyServerConfig, LegacyServerHandle};
 use crate::message::BoxFuture;
 use crate::modern::backend::{
-    node_to_addr_info, AddrInfo, ModernBackendConfig, ModernBackendHandle,
+    node_to_addr_info, parse_bootstrap_peers, AddrInfo, ModernBackendConfig, ModernBackendHandle,
 };
 use crate::peer::Peer;
 use crate::peer_error::P2pError;
@@ -70,13 +70,14 @@ pub struct SwitcherConfig {
     pub protocols: Vec<Protocol>,
 
     // ---- legacy backend config ----
-    /// The seeds. The libp2p backend uses them as well, unless it was chosen by the
-    /// configuration.
-    pub legacy_bootstrap_nodes: Vec<Node>,
+    /// The enode URLs of the seeds. The libp2p backend uses them as well, unless it was chosen by
+    /// the configuration.
+    pub seeders: Vec<String>,
     pub node_database: String,
 
     // ---- libp2p backend config ----
-    pub libp2p_bootstrap_peers: Vec<AddrInfo>,
+    /// Multiaddrs.
+    pub bootstrap_peers: Vec<String>,
     pub nat_port_map: bool,
     pub peerstore_dir: String,
 
@@ -108,9 +109,9 @@ impl Default for SwitcherConfig {
             max_pending_peers: 0,
             listen_addr: String::new(),
             protocols: Vec::new(),
-            legacy_bootstrap_nodes: Vec::new(),
+            seeders: Vec::new(),
             node_database: String::new(),
-            libp2p_bootstrap_peers: Vec::new(),
+            bootstrap_peers: Vec::new(),
             nat_port_map: false,
             peerstore_dir: String::new(),
             oracle: None,
@@ -341,7 +342,7 @@ impl SwitcherServer {
     }
 
     async fn start_libp2p_locked(&self, state: &mut SwitcherLifecycle) -> Result<(), P2pError> {
-        let backend = self.build_libp2p(&[]);
+        let backend = self.build_libp2p(&self.libp2p_config(&[]));
         if let Err(err) = backend.start().await {
             backend.stop().await;
             return Err(P2pError::other(format!(
@@ -361,7 +362,7 @@ impl SwitcherServer {
             max_pending_peers: self.cfg.max_pending_peers,
             discovery: true,
             name: self.cfg.name.clone(),
-            bootstrap_nodes: self.cfg.legacy_bootstrap_nodes.clone(),
+            bootstrap_nodes: parse_seeders(&self.cfg.seeders),
             node_database: self.cfg.node_database.clone(),
             protocols: self.cfg.protocols.clone(),
             listen_addr: self.cfg.listen_addr.clone(),
@@ -370,10 +371,10 @@ impl SwitcherServer {
     }
 
     /// Builds the post-spork P2P-A backend (the only libp2p-protocol implementation).
-    fn build_libp2p(&self, known: &[Node]) -> Arc<dyn Server> {
+    fn build_libp2p(&self, config: &ModernBackendConfig) -> Arc<dyn Server> {
         match &self.cfg.new_libp2p {
             Some(factory) => factory(),
-            None => Arc::new(ModernBackendHandle::new(self.libp2p_config(known))),
+            None => Arc::new(ModernBackendHandle::new(config.clone())),
         }
     }
 
@@ -388,9 +389,12 @@ impl SwitcherServer {
             let others = nodes.iter().filter(|n| Some(n.id) != ourselves);
             others.filter_map(libp2p_addr).collect()
         };
-        let mut bootstrap_peers = self.cfg.libp2p_bootstrap_peers.clone();
+        let mut bootstrap_peers = parse_bootstrap_peers(&self.cfg.bootstrap_peers);
         if self.cfg.p2p_backend.as_str() != P2pBackend::LIBP2P {
-            bootstrap_peers.extend(addrs(&self.cfg.legacy_bootstrap_nodes));
+            // The legacy backend logs the invalid ones, and takes one with spaces around for
+            // invalid.
+            let seeders = self.cfg.seeders.iter().map(|raw| parse_node(raw.trim()));
+            bootstrap_peers.extend(addrs(&seeders.flatten().collect::<Vec<_>>()));
         }
         let mut dial_hints = addrs(known);
         dial_hints.retain(|hint| !bootstrap_peers.contains(hint));
@@ -500,11 +504,13 @@ impl SwitcherServer {
             self.cfg.swap_retry_cap
         };
 
+        // Once, as it logs the invalid entries.
+        let config = self.libp2p_config(&known);
         let mut delay = base;
         let mut attempt = 0u64;
         let new_backend: Arc<dyn Server> = loop {
             attempt += 1;
-            let candidate = self.build_libp2p(&known);
+            let candidate = self.build_libp2p(&config);
             match candidate.start().await {
                 Ok(()) => {
                     if attempt > 1 {
@@ -556,6 +562,23 @@ impl SwitcherServer {
 
         zinfo!(target: targets::P2P, "libp2p swap complete");
     }
+}
+
+/// The valid seeders, the others are logged (`LegacyServer.Start`).
+fn parse_seeders(seeders: &[String]) -> Vec<Node> {
+    let mut nodes = Vec::with_capacity(seeders.len());
+    for raw in seeders {
+        match parse_node(raw) {
+            Ok(node) => nodes.push(node),
+            Err(err) => zwarn!(
+                target: targets::P2P,
+                raw = raw,
+                err = %err,
+                "legacy p2p: ignoring invalid seeder"
+            ),
+        }
+    }
+    nodes
 }
 
 /// Where the libp2p server of a legacy node is, as both use the same key and the same port
@@ -1314,10 +1337,10 @@ mod tests {
             port_b,
             port_b,
         );
-        let b_libp2p = AddrInfo {
-            id: crate::modern::backend::peer_id_from_ecdsa(&key_b),
-            addrs: vec![format!("/ip4/127.0.0.1/tcp/{port_b}").parse().unwrap()],
-        };
+        let b_libp2p = format!(
+            "/ip4/127.0.0.1/tcp/{port_b}/p2p/{}",
+            crate::modern::backend::peer_id_from_ecdsa(&key_b)
+        );
 
         let srv_b = SwitcherServer::new(SwitcherConfig {
             private_key: Some(key_b),
@@ -1336,7 +1359,7 @@ mod tests {
             min_connected_peers: 1,
             listen_addr: format!("127.0.0.1:{port_a}"),
             protocols: vec![relay_protocol("a", tx_a)],
-            libp2p_bootstrap_peers: vec![b_libp2p],
+            bootstrap_peers: vec![b_libp2p],
             oracle: Some(Arc::clone(&oracle_a) as Arc<dyn SporkOracle>),
             poll_interval: Duration::from_millis(20),
             ..SwitcherConfig::default()

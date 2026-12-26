@@ -48,6 +48,8 @@ use crate::rpc::transport::http::{header, Body, Method, Request, StatusCode};
 use crate::rpc::transport::ws::{Message as WsMessage, WebSocket, WsError};
 use crate::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
 
+mod invalid_peers;
+
 const PING_REQ: &str = r#"{"jsonrpc":"2.0","id":7,"method":"probe.ping","params":[]}"#;
 const MODULES_REQ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"rpc.modules","params":[]}"#;
 

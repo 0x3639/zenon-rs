@@ -22,7 +22,6 @@ use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
 use zenon_common::{zerror, zinfo, zwarn};
-use zenon_p2p::modern::backend::parse_bootstrap_peers;
 use zenon_p2p::switcher::{SporkOracle, SwitcherConfig, SwitcherServer, SwitcherServerHandle};
 use zenon_p2p::Server as P2pServer;
 use zenon_wallet::Manager as WalletManager;
@@ -154,13 +153,8 @@ impl Node {
         };
         cleanup.zenon = Some(Arc::clone(&z_impl));
 
-        // Build P2P switcher server, validating both bootstrap lists up front.
+        // Build P2P switcher server.
         let net_config = conf.make_net_config();
-        let legacy_bootstrap = net_config
-            .nodes()
-            .map_err(|e| NodeError::Other(format!("parse legacy seeders: {e}")))?;
-        let libp2p_bootstrap = parse_bootstrap_peers(&net_config.bootstrap_peers)
-            .map_err(|e| NodeError::Other(format!("parse libp2p bootstrap peers: {e}")))?;
         let listen_addr =
             join_host_port(&net_config.listen_addr, i64::from(net_config.listen_port))
                 .map_err(|e| NodeError::Other(format!("invalid p2p listen address: {e}")))?;
@@ -182,9 +176,9 @@ impl Node {
                 .protocol()
                 .map(|p| p.sub_protocols.clone())
                 .unwrap_or_default(),
-            legacy_bootstrap_nodes: legacy_bootstrap,
+            seeders: net_config.seeders.clone(),
             node_database: net_config.node_database.clone(),
-            libp2p_bootstrap_peers: libp2p_bootstrap,
+            bootstrap_peers: net_config.bootstrap_peers.clone(),
             nat_port_map: net_config.nat_port_map,
             peerstore_dir: net_config.peerstore_dir.clone(),
             p2p_backend: net_config.p2p_backend.clone(),
