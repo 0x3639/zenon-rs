@@ -22,6 +22,8 @@
 //!   so dropping a stream from a non-runtime thread never panics and never loses its `FIN`. Only
 //!   when `MAX_ACTIVE_STREAMS` of them are waiting already is a stream reset instead, and when the
 //!   control queue has no room for that `RST` either the session ends.
+//! - A remote that takes no frame for `CONNECTION_WRITE_TIMEOUT` ends the session, so whatever waits
+//!   for the queues ends with it.
 //! - Peer-keyed stream map uses explicit `std::collections::hash_map::RandomState` (C6).
 
 #![forbid(unsafe_code)]
@@ -29,6 +31,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -68,6 +71,10 @@ const MAX_DATA_CHUNK: usize = 16 * 1024;
 /// `ARCHITECTURE_UPGRADE_PLAN.md`). go-libp2p's resource manager counts the two directions apart
 /// too, so a remote that takes all of its own does not keep us from opening ours.
 const MAX_ACTIVE_STREAMS: usize = 256;
+
+/// How long the connection may take to accept one frame before the session ends (go-yamux
+/// `Config.ConnectionWriteTimeout`).
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounded capacity for high-priority control frames (prevents ping-flood OOM).
 const CTRL_QUEUE_CAP: usize = 256;
@@ -347,8 +354,8 @@ impl SessionShared {
         }
     }
 
-    /// Ends the session from outside its tasks. Needed when both queues are full and the remote
-    /// would never hear that a stream is gone.
+    /// Ends the session by stopping the reader task: when nothing can be written any more, or when
+    /// both queues are full and the remote would never hear that a stream is gone.
     fn end(&self) {
         self.closed.store(true, Ordering::Release);
         self.ended.notify_one();
@@ -403,6 +410,14 @@ impl YamuxSession {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::start(reader, writer, role, CONNECTION_WRITE_TIMEOUT)
+    }
+
+    fn start<R, W>(reader: R, writer: W, role: YamuxRole, write_timeout: Duration) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAP);
@@ -433,7 +448,9 @@ impl YamuxSession {
 
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
-            run_writer(writer, ctrl_rx, data_rx, Arc::clone(&writer_shared)).await;
+            let shared = Arc::clone(&writer_shared);
+            run_writer(writer, ctrl_rx, data_rx, shared, write_timeout).await;
+            writer_shared.end();
             writer_shared.mark_all_closed();
         });
 
@@ -608,13 +625,19 @@ impl Drop for YamuxSession {
     }
 }
 
+/// Whether `write` succeeds within `limit`.
+async fn written(limit: Duration, write: impl Future<Output = io::Result<()>>) -> bool {
+    matches!(tokio::time::timeout(limit, write).await, Ok(Ok(())))
+}
+
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut ctrl_rx: mpsc::Receiver<YamuxFrame>,
     mut data_rx: mpsc::Receiver<YamuxFrame>,
     shared: Arc<SessionShared>,
+    write_timeout: Duration,
 ) {
-    'outer: loop {
+    loop {
         // Lossless coalesced `WindowUpdate` grants first (they overflowed `ctrl_tx`).
         for (stream_id, delta) in shared.take_pending_grants() {
             let hdr = YamuxFrame {
@@ -625,8 +648,8 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 payload: Vec::new(),
             }
             .encode_header();
-            if writer.write_all(&hdr).await.is_err() {
-                break 'outer;
+            if !written(write_timeout, writer.write_all(&hdr)).await {
+                return;
             }
         }
 
@@ -651,20 +674,21 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         let is_go_away = frame.frame_type == TYPE_GO_AWAY;
 
         let hdr = frame.encode_header();
-        if writer.write_all(&hdr).await.is_err() {
-            break;
-        }
-        if !frame.payload.is_empty() && writer.write_all(&frame.payload).await.is_err() {
-            break;
+        let write = async {
+            writer.write_all(&hdr).await?;
+            writer.write_all(&frame.payload).await
+        };
+        if !written(write_timeout, write).await {
+            return;
         }
         // Flush immediately on GoAway or when no further queued frames are waiting.
         if (is_go_away
             || (ctrl_rx.is_empty()
                 && data_rx.is_empty()
                 && shared.pending_grants.lock().is_empty()))
-            && writer.flush().await.is_err()
+            && !written(write_timeout, writer.flush()).await
         {
-            break;
+            return;
         }
         if is_go_away {
             break;
@@ -1428,6 +1452,49 @@ mod tests {
             assert_eq!(session.accept_stream().await.unwrap().id(), over + 2);
             session.close().await;
         }
+    }
+
+    /// go-yamux gives the connection 10 s to take a frame. A remote that stops reading holds its
+    /// streams, their buffers and both tasks no longer than that.
+    #[tokio::test]
+    async fn yamux_a_remote_that_stops_reading_ends_the_session() {
+        let (io, _raw) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(io);
+        let limit = Duration::from_millis(200);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit);
+        let mut stream = session.open_stream().await.unwrap();
+        let cut = tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.write_all(&[0; 64]).await.is_ok() {}
+        });
+        cut.await.expect("the write waits for good");
+        assert_ends(&session).await;
+        assert!(session.reader_task.is_finished() && session.writer_task.is_finished());
+        session.close().await;
+    }
+
+    /// A slow remote is not cut off: the time counts for one frame, not for all of them.
+    #[tokio::test]
+    async fn yamux_a_slow_remote_keeps_its_session() {
+        let (io, mut raw) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(io);
+        let limit = Duration::from_secs(1);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit);
+        let mut stream = session.open_stream().await.unwrap();
+        let started = Instant::now();
+        let read = async {
+            let mut buf = [0; 64];
+            while started.elapsed() < limit * 3 / 2 {
+                raw.read_exact(&mut buf).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let write = async { while stream.write_all(&[0; 64]).await.is_ok() {} };
+        tokio::select! {
+            () = read => {}
+            () = write => panic!("cut off after {:?}", started.elapsed()),
+        }
+        assert!(!session.is_closed());
+        session.close().await;
     }
 
     #[tokio::test]
