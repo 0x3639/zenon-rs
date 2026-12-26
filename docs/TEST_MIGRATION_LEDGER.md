@@ -804,6 +804,8 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 
 `internal/protocol/reorg.go` (`isValidationRejection`, `shouldBlacklistMomentumHash`) quarantines the peer for more failures than the upstream port did. Bend `sync_reorg` law 11 was restated with it.
 
+`protocol_mock_tests.rs::test_insert_chain_content_count_at_the_plasma_budget` is unchanged in the end: `9ca7420` raised the last count of header checks from 0 to 1, and the merge `4f3ea8a` brought it back to 0, as the supervisor checks the header since then.
+
 | Test | Before | Now |
 |---|---|---|
 | `sidechain_rejection::tests::rememberable_excludes_context_verdicts` | Returned unchanged: no quarantine | `rememberable_excludes_what_can_change`: the peer is quarantined, nothing is remembered; a missing parent is remembered if the momentum is what its hash names |
