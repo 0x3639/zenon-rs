@@ -220,10 +220,7 @@ fn test_account_pool_priority() {
         &inserted_high.hash.to_string(),
     );
 
-    z.insert_send_block_rejected(
-        low_priority_block,
-        &ChainError::PlasmaRatioIsWorse.to_string(),
-    );
+    z.insert_send_block_rejected(low_priority_block, &ChainError::BlockPriceWorse.to_string());
 
     let uncommitted = z.chain().get_all_uncommitted_account_blocks();
     assert_eq!(uncommitted.len(), 1);

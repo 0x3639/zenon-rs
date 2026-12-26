@@ -30,6 +30,7 @@ pub struct ChainTestHooks {
     snapshots: AtomicUsize,
     restores: AtomicUsize,
     get_momentum_store_calls: AtomicUsize,
+    admissions_blocked: AtomicUsize,
     get_momentum_store_by_id: Mutex<HashMap<HashHeight, usize>>,
     force_added: Mutex<Vec<HashHeight>>,
     fail_commit_of: Mutex<Option<Hash>>,
@@ -80,12 +81,19 @@ impl ChainTestHooks {
             .unwrap_or(0)
     }
 
+    /// Times an account block checked under a ticket found the insert lock taken. The block has
+    /// passed all of its checks then.
+    pub fn admissions_blocked(&self) -> usize {
+        self.admissions_blocked.load(Ordering::SeqCst)
+    }
+
     /// Resets every counter (armed faults are kept).
     pub fn reset_counts(&self) {
         self.rollbacks.store(0, Ordering::SeqCst);
         self.snapshots.store(0, Ordering::SeqCst);
         self.restores.store(0, Ordering::SeqCst);
         self.get_momentum_store_calls.store(0, Ordering::SeqCst);
+        self.admissions_blocked.store(0, Ordering::SeqCst);
         self.get_momentum_store_by_id.lock().clear();
         self.force_added.lock().clear();
     }
@@ -111,6 +119,10 @@ impl ChainTestHooks {
 
     pub(crate) fn on_rollback_to(&self) {
         self.rollbacks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn on_admission_blocked(&self) {
+        self.admissions_blocked.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn on_snapshot_uncommitted(&self) {

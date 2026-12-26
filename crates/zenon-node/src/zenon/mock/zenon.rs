@@ -232,6 +232,7 @@ pub struct MockZenonImpl {
     self_weak: Weak<Self>,
     /// Leaf lock for test-only fault injection (`hold_inserts_for`).
     pub(crate) fail_insert_for: Mutex<Option<Address>>,
+    pub(crate) peer_inserts_first_for: Mutex<Option<Address>>,
     stopped: Mutex<bool>,
 }
 
@@ -322,6 +323,7 @@ impl MockZenonImpl {
             events: Mutex::new(Vec::new()),
             self_weak: weak.clone(),
             fail_insert_for: Mutex::new(None),
+            peer_inserts_first_for: Mutex::new(None),
             stopped: Mutex::new(false),
         });
 
@@ -550,6 +552,14 @@ impl Broadcaster for MockZenonImpl {
             }
 
             let insert = self.chain.acquire_insert("mock-zenon create-account-block");
+            let mut peer_first_for = self.peer_inserts_first_for.lock();
+            if *peer_first_for == Some(header.address) {
+                *peer_first_for = None;
+                self.chain
+                    .add_account_block_transaction(&insert, account_block_transaction.clone())
+                    .expect("peer's copy");
+            }
+            drop(peer_first_for);
             let res = self
                 .chain
                 .add_account_block_transaction(&insert, account_block_transaction);
@@ -986,8 +996,8 @@ mod tests {
     use zenon_abi::definition::{
         get_ptlc_info, get_ptlc_unlock_message, DefinitionError, ABI_COMMON, ABI_PILLARS,
         ABI_PLASMA, ABI_PTLC, ABI_SPORK, COLLECT_REWARD_METHOD_NAME, CREATE_PTLC_METHOD_NAME,
-        FUSE_METHOD_NAME, POINT_TYPE_ED25519, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
-        UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME,
+        DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, POINT_TYPE_ED25519, SPORK_ACTIVATE_METHOD_NAME,
+        SPORK_CREATE_METHOD_NAME, UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME,
     };
     use zenon_chain::Genesis as _;
     use zenon_common::errors::expect_bytes;
@@ -1320,6 +1330,64 @@ mod tests {
         assert_eq!(update_sends(&events), vec![(producer, PILLAR_CONTRACT)]);
 
         z.stop_panic();
+    }
+
+    /// A peer's copy of a contract receive that comes first counts as nothing to receive, so the
+    /// contract is tried again only if another one received something in between. This is what
+    /// `AutoReceiver.GenerateRoundRobin` (go-zenon-v1 `internal/pillar/updater.go`) does.
+    #[test]
+    fn test_producer_after_a_peer_inserted_the_same_receive() {
+        let amount = WireInt::from_u64(10 * 100_000_000);
+        for other_contract_has_work in [false, true] {
+            let z = new_mock_zenon();
+            z.insert_new_momentum();
+            for _ in 0..3 {
+                z.insert_send_block(
+                    AccountBlock {
+                        address: g::USER1.address,
+                        to_address: PLASMA_CONTRACT,
+                        token_standard: QSR_TOKEN_STANDARD,
+                        amount: amount.clone(),
+                        data: ABI_PLASMA
+                            .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                            .unwrap(),
+                        ..AccountBlock::default()
+                    },
+                    None,
+                    SKIP_VM_CHANGES,
+                );
+            }
+            if other_contract_has_work {
+                z.insert_send_block(
+                    AccountBlock {
+                        address: g::USER1.address,
+                        to_address: PILLAR_CONTRACT,
+                        token_standard: QSR_TOKEN_STANDARD,
+                        amount: amount.clone(),
+                        data: ABI_COMMON
+                            .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
+                            .unwrap(),
+                        ..AccountBlock::default()
+                    },
+                    None,
+                    SKIP_VM_CHANGES,
+                );
+            }
+            z.clear_events();
+            z.peer_inserts_first(PLASMA_CONTRACT);
+            z.insert_new_momentum();
+
+            let mut expected = vec![(PLASMA_CONTRACT, false)];
+            if other_contract_has_work {
+                expected.extend([
+                    (PILLAR_CONTRACT, true),
+                    (PLASMA_CONTRACT, true),
+                    (PLASMA_CONTRACT, true),
+                ]);
+            }
+            assert_eq!(contract_receives(&z.events()), expected);
+            z.stop_panic();
+        }
     }
 
     /// Port of Go `TestStopRestoresGlobalState` (`zenon/mock/zenon_test.go:141-162`):

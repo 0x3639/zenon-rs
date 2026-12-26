@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use zenon_chain::{Chain, Genesis};
+use zenon_chain::{Chain, Genesis, MomentumEventListener};
 use zenon_common::math::WireInt;
 use zenon_common::params::ProtocolParams;
 use zenon_common::time::MockClock;
@@ -663,6 +663,55 @@ fn stage4b_strict_ordering_rewind_and_c3_split_disposition() {
     assert!(err_ab.quarantines_peer());
 
     tracker.shutdown();
+}
+
+struct StopCacheOnDelete(Arc<Chain>);
+
+impl MomentumEventListener for StopCacheOnDelete {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        self.0.chain_cache().stop();
+    }
+}
+
+/// A batch that can't be taken back leaves refused momentums on the chain, or a cache that does
+/// not match it. No account block may be admitted on top of that.
+#[test]
+fn rewind_that_fails_ends_block_admission() {
+    for cache_fails in [true, false] {
+        let (_dir, chain) = test_chain_with_momentums(4);
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let momentum = |height| store.get_momentum_by_height(height).unwrap().unwrap();
+        let mut base = momentum(1).identifier();
+        if cache_fails {
+            chain.register(Arc::new(StopCacheOnDelete(Arc::clone(&chain))));
+        } else {
+            base.hash = Hash::new(b"not on this chain");
+        }
+        let items = [2, 3, 4].map(|height| {
+            let refused = ProtocolError::msg("refused");
+            (
+                "peer-a".to_string(),
+                DetailedMomentum::new(momentum(height), Vec::new()),
+                Stage4ItemOutcome::PreChangesHashErr(refused),
+            )
+        });
+        let rejected =
+            RejectedCandidates::new(Duration::from_secs(60), 16, SteppedClock::new().now_fn());
+
+        let mut tracker = Stage4bBatchTracker::new(1);
+        let insert = chain.acquire_insert("stage4b reconcile");
+        let err = tracker
+            .reconcile_and_commit(&chain, &insert, &rejected, base, &items, 3, false)
+            .unwrap_err();
+        insert.unlock();
+        let halted = chain.account_pool().admission_halted_error();
+        assert!(
+            halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+            "cache_fails={cache_fails}: {err}"
+        );
+        tracker.shutdown();
+    }
 }
 
 #[test]
