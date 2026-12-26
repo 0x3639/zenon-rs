@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{self, RlpError};
 
+use crate::legacy::MAX_MESSAGE_SIZE;
 use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::Peer;
 use crate::peer_error::{P2pError, PeerError, PeerErrorCode};
@@ -212,6 +213,10 @@ impl MsgWriter for ProtoRw {
                     PeerErrorCode::InvalidMsgCode,
                     "not handled",
                 )));
+            }
+            // For the protocol to deal with: nothing is wrong with the connection.
+            if msg.size > MAX_MESSAGE_SIZE {
+                return Err(P2pError::MsgTooLarge);
             }
             if self.closed.is_cancelled() {
                 return Err(P2pError::other("shutting down"));

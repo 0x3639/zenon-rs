@@ -626,6 +626,7 @@ mod tests {
 
     use super::*;
     use crate::config::generate_key;
+    use crate::message::Msg;
 
     struct FakeOracle {
         active: AtomicBool,
@@ -1383,5 +1384,57 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), srv_b.stop_server())
             .await
             .expect("stop B");
+    }
+
+    /// Go refuses such a message in `WriteMsg` of either transport and leaves it to the protocol
+    /// what to do then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_over_the_limit_does_not_end_the_session() {
+        use crate::legacy::MAX_MESSAGE_SIZE;
+
+        for backend in [P2pBackend::legacy(), P2pBackend::libp2p()] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let protocol = Protocol {
+                name: "znn".to_owned(),
+                version: 61,
+                length: 9,
+                run: Arc::new(move |_, rw| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        for size in [MAX_MESSAGE_SIZE + 1, MAX_MESSAGE_SIZE] {
+                            let msg = Msg::from_bytes(3, vec![0x80; size as usize]);
+                            let sent = rw.write_msg(msg).await;
+                            let refused = matches!(sent, Err(P2pError::MsgTooLarge));
+                            assert_eq!(refused, size > MAX_MESSAGE_SIZE, "{sent:?}");
+                        }
+                        let got = rw.read_msg().await?;
+                        let _ = tx.send((got.code, got.size));
+                        rw.read_msg().await.map(drop)
+                    })
+                }),
+            };
+            let node = |protocol| {
+                SwitcherServer::new(SwitcherConfig {
+                    private_key: Some(generate_key()),
+                    max_peers: 8,
+                    listen_addr: format!("127.0.0.1:{}", free_port()),
+                    protocols: vec![protocol],
+                    p2p_backend: backend.clone(),
+                    ..SwitcherConfig::default()
+                })
+            };
+            let (a, b) = (node(protocol.clone()), node(protocol));
+            a.start_server().await.unwrap();
+            b.start_server().await.unwrap();
+            a.add_peer(b.self_node());
+            for _ in 0..2 {
+                let got = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+                let got = got.unwrap_or_else(|_| panic!("{backend:?}: nothing came"));
+                assert_eq!(got, Some((3, MAX_MESSAGE_SIZE)), "{backend:?}");
+            }
+            assert_eq!((a.peer_count(), b.peer_count()), (1, 1), "{backend:?}");
+            a.stop_server().await;
+            b.stop_server().await;
+        }
     }
 }
