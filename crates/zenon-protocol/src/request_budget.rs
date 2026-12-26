@@ -271,6 +271,9 @@ impl RequestBudget {
     /// Waits for the refill if the buckets are short. When that takes longer than the longest
     /// wait, it does not wait at all and lets the request into debt.
     pub async fn admit_or_pace(&self, lookups: u64, reply_bytes: u64) -> Result<(), ProtocolError> {
+        if self.max_pace_wait.is_zero() {
+            return self.charge(lookups, reply_bytes);
+        }
         let wait = {
             let mut buckets = self.refilled();
             let (Some(for_lookups), Some(for_reply_bytes)) = (
@@ -560,6 +563,10 @@ mod tests {
             max_pace_wait: Duration::from_secs(1),
             ..default
         };
+        let no_pacing = BudgetConfig {
+            max_pace_wait: Duration::ZERO,
+            ..default
+        };
         // The refill takes 4 s for either burst.
         let four = Duration::from_secs(4);
         let unit = Duration::from_nanos(122_071); // 1 / 8,192 s, rounded up
@@ -574,7 +581,7 @@ mod tests {
         );
         // What is left, what is asked for, the wait, and what is left then. `None` is a refusal.
         #[rustfmt::skip]
-        let cases: [Case; 12] = [
+        let cases: [Case; 15] = [
             ("covered", default, (BURST, BYTE_BURST), (513, 7), none, Some((BURST - 513, BYTE_BURST - 7))),
             ("all of it", default, (513, BYTE_BURST), (513, 0), none, Some((0, BYTE_BURST))),
             ("one short", default, (512, BYTE_BURST), (513, 0), unit, Some((0, BYTE_BURST))),
@@ -588,6 +595,10 @@ mod tests {
             // It does not wait, but the debt has room for it.
             ("too long, into debt", one_second, (0, BYTE_BURST), (8_193, 0), none, Some((-8_193, BYTE_BURST))),
             ("too long, to the floor", one_second, (-1, BYTE_BURST), (REQUEST_LOOKUP_BURST - 1, 0), none, Some((-BURST, BYTE_BURST))),
+            // Then the debt alone decides, also on more than the bucket holds.
+            ("no pacing", no_pacing, (BURST, BYTE_BURST), (REQUEST_LOOKUP_BURST + 1, 0), none, Some((-1, BYTE_BURST))),
+            ("no pacing, to the floor", no_pacing, (BURST, BYTE_BURST), (1, 2 * REQUEST_REPLY_BYTE_BURST), none, Some((BURST - 1, -BYTE_BURST))),
+            ("no pacing, past the floor", no_pacing, (BURST, BYTE_BURST), (2 * REQUEST_LOOKUP_BURST + 1, 0), none, None),
         ];
         for (name, config, (lookups, reply_bytes), (n, bytes), wait, after) in cases {
             let paced = Paced::left(config, lookups, reply_bytes);
@@ -619,6 +630,10 @@ mod tests {
             reply_byte_max_debt: 1024,
             ..default
         };
+        let no_pacing = BudgetConfig {
+            max_pace_wait: Duration::ZERO,
+            ..default
+        };
         let second = REQUEST_REPLY_BYTE_RATE as i64;
         let none = Duration::ZERO;
         type Case = (
@@ -630,7 +645,7 @@ mod tests {
             Option<(i64, i64)>,
         );
         #[rustfmt::skip]
-        let cases: [Case; 12] = [
+        let cases: [Case; 14] = [
             ("nothing", default, (-5, -5), (0, 0), none, Some((-5, -5))),
             ("misses", default, (0, 0), (7 * 256, 0), none, Some((-7 * 256, 0))),
             ("misses and bytes", default, (0, 0), (7, 5), none, Some((-7, -5))),
@@ -641,6 +656,8 @@ mod tests {
             ("bytes past the floor", default, (0, -BYTE_BURST), (0, 1), none, None),
             ("both bursts at once", default, (0, BYTE_BURST), (0, 2 * REQUEST_REPLY_BYTE_BURST), none, Some((0, -BYTE_BURST))),
             ("more than that", default, (0, BYTE_BURST), (0, 2 * REQUEST_REPLY_BYTE_BURST + 1), none, None),
+            ("no pacing", no_pacing, (0, 0), (0, REQUEST_REPLY_BYTE_BURST), none, Some((0, -BYTE_BURST))),
+            ("no pacing, past the floor", no_pacing, (0, 0), (0, REQUEST_REPLY_BYTE_BURST + 1), none, None),
             ("bytes wait", little_debt, (0, 0), (0, 1024 + second as u64), Duration::from_nanos(1_000_061_036), Some((8_192, 0))),
             ("bytes to the small floor", little_debt, (0, 0), (0, 1024), none, Some((0, -1024))),
         ];
