@@ -181,7 +181,12 @@ async fn hints_are_bounded() {
 async fn hints_expire_by_themselves() {
     let go = (Duration::from_secs(600), Duration::from_secs(5));
     assert_eq!((DIAL_HINT_TTL, REFRESH_PEERS_INTERVAL), go);
-    for (dial_hint_ttl, kept) in [(Duration::from_nanos(1), false), (Duration::ZERO, true)] {
+    let ttls = [
+        (Duration::from_nanos(1), false),
+        (Duration::ZERO, true),
+        (Duration::MAX, true),
+    ];
+    for (dial_hint_ttl, kept) in ttls {
         let srv = start_node(ModernBackendConfig {
             dial_hints: vec![unreachable(node_pid())],
             dial_hint_ttl,

@@ -1588,7 +1588,8 @@ impl ModernBackend {
             Duration::ZERO => DIAL_HINT_TTL,
             ttl => ttl,
         };
-        DialHints::new(hints, Instant::now() + ttl)
+        // `None`, so never, for one that is too long for the clock.
+        DialHints::new(hints, Instant::now().checked_add(ttl))
     }
 
     /// See [`DialHints::targets`].
