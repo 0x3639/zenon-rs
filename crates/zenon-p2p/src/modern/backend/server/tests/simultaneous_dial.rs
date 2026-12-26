@@ -783,6 +783,56 @@ async fn a_simultaneous_open_is_dialed_once_more() {
     }
 }
 
+/// If the wait uses up the 15 s of the whole dial it is not repeated, and that does not count
+/// against the peer (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn a_dial_is_not_repeated_after_its_time() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&high).await;
+    let raw = RawHost::with_key(low, true).await;
+    let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+    };
+    let dialing = tokio::spawn({
+        let srv = Arc::clone(&srv);
+        async move { srv.dial_peer(info).await }
+    });
+    drop(way.accept().await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    tokio::time::advance(DIAL_TIMEOUT).await;
+    tokio::time::resume();
+    assert!(dialing.await.unwrap().is_err());
+    let again = tokio::time::timeout(Duration::from_millis(200), way.accept()).await;
+    assert!(again.is_err(), "it was repeated");
+    assert_eq!(attempts(&srv, &raw), None);
+    srv.stop_server().await;
+}
+
+/// Connecting ends with the time of the whole dial, of which a repeated one has only the rest.
+#[tokio::test]
+async fn connecting_ends_at_the_deadline() {
+    let srv = start_node(quiet(4)).await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: RawHost::new().await.pid.clone(),
+        addrs: vec![socket_to_multiaddr(silent.local_addr().unwrap())],
+    };
+    let handles = srv.handles.read().clone().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    let (outcome, ()) = tokio::join!(handles.transport.connect(&info, deadline), async {
+        let mut dialed = silent.accept().await.unwrap().0;
+        let mut said = Vec::new();
+        let gone = tokio::io::AsyncReadExt::read_to_end(&mut dialed, &mut said);
+        let gone = tokio::time::timeout(Duration::from_secs(2), gone).await;
+        let _ = gone.expect("the attempt goes on");
+    });
+    assert!(matches!(*outcome.unwrap_err(), ModernError::Timeout));
+    srv.stop_server().await;
+}
+
 /// A stop does not wait until such a dial is repeated.
 #[tokio::test]
 async fn a_stop_ends_the_wait_after_a_simultaneous_open() {

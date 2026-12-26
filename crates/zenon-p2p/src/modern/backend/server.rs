@@ -152,6 +152,19 @@ impl Default for ModernBackendConfig {
     }
 }
 
+/// Why a dial has not led to a connection.
+enum DialError {
+    Failed(P2pError),
+    /// Its time was over while it waited to be repeated. That is not held against the peer.
+    NotRepeated,
+}
+
+impl From<P2pError> for DialError {
+    fn from(err: P2pError) -> Self {
+        Self::Failed(err)
+    }
+}
+
 /// The connection a dial has made, or `None` if there was one already.
 type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, Arc<ModernError>>>;
 
@@ -159,6 +172,7 @@ enum TransportCmd {
     Dial {
         peer_id: ModernPeerId,
         addrs: Vec<Multiaddr>,
+        deadline: tokio::time::Instant,
         reply: DialReply,
     },
     DialDone {
@@ -262,12 +276,17 @@ impl TransportShared {
 
     /// Connects to `info` unless it is connected, and waits for Identify on a new connection only
     /// (`Host.Connect`).
-    async fn connect(&self, info: &AddrInfo) -> Result<(), Arc<ModernError>> {
+    async fn connect(
+        &self,
+        info: &AddrInfo,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Arc<ModernError>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(TransportCmd::Dial {
                 peer_id: info.id.clone(),
                 addrs: info.addrs.clone(),
+                deadline,
                 reply: tx,
             })
             .map_err(|_| ModernError::Stopped)?;
@@ -1462,11 +1481,14 @@ impl ModernBackend {
     /// (`dialAddrInfoClaimed`).
     async fn dial(self: &Arc<Self>, info: AddrInfo, claim: Option<Mark>) -> Result<(), P2pError> {
         let key = info.id.to_string();
-        let res = self.connect_and_setup(info, &key, claim).await;
-        if res.is_err() {
-            self.record_dial_failure(&key);
-        }
-        res
+        let dialed = self.connect_and_setup(info, &key, claim).await;
+        dialed.map_err(|err| match err {
+            DialError::Failed(err) => {
+                self.record_dial_failure(&key);
+                err
+            }
+            DialError::NotRepeated => P2pError::other("dial timeout"),
+        })
     }
 
     async fn connect_and_setup(
@@ -1474,18 +1496,18 @@ impl ModernBackend {
         info: AddrInfo,
         key: &str,
         claim: Option<Mark>,
-    ) -> Result<(), P2pError> {
+    ) -> Result<(), DialError> {
         let Some(handles) = self.handles.read().clone() else {
-            return Err(P2pError::ServerStopped);
+            return Err(P2pError::ServerStopped.into());
         };
         let expected_id = node_id_from_peer_id(&info.id)?;
         if expected_id == handles.our_handshake.id {
-            return Err(P2pError::other("dial to self"));
+            return Err(P2pError::other("dial to self").into());
         }
         {
             let pt = self.peer_mu.read();
             if pt.shutting_down {
-                return Err(P2pError::ServerStopped);
+                return Err(P2pError::ServerStopped.into());
             }
             if pt.peer_map.contains_key(key) {
                 return Ok(());
@@ -1495,7 +1517,7 @@ impl ModernBackend {
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         let timed_out = |_| P2pError::other("dial timeout");
         let connect = || async {
-            let connect = handles.transport.connect(&info);
+            let connect = handles.transport.connect(&info, deadline);
             let done = tokio::time::timeout_at(deadline, connect).await;
             done.unwrap_or_else(|_| Err(ModernError::Timeout.into()))
         };
@@ -1510,7 +1532,11 @@ impl ModernBackend {
                 SIMULTANEOUS_OPEN_RETRY_HIGH_ID
             };
             tokio::select! {
-                () = handles.ctx_cancel.cancelled() => return Err(P2pError::ServerStopped),
+                biased;
+                () = handles.ctx_cancel.cancelled() => {
+                    return Err(P2pError::ServerStopped.into());
+                }
+                () = tokio::time::sleep_until(deadline) => return Err(DialError::NotRepeated),
                 () = tokio::time::sleep(wait) => {}
             }
             connected = connect().await;
@@ -1547,7 +1573,7 @@ impl ModernBackend {
             {
                 let mut pt = self.peer_mu.write();
                 if pt.shutting_down {
-                    return Err(P2pError::ServerStopped);
+                    return Err(P2pError::ServerStopped.into());
                 }
                 if tie_break || !pt.has_peer_or_inbound(key) {
                     *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
@@ -1563,8 +1589,8 @@ impl ModernBackend {
             learned = true;
         };
         let role = StreamRole::Outbound { claim };
-        self.setup_stream(handles, rw, info.id, expected_id, mark, role)
-            .await
+        let setup = self.setup_stream(handles, rw, info.id, expected_id, mark, role);
+        Ok(setup.await?)
     }
 
     /// The configured hints, at most as many as there can be peers.
@@ -2248,13 +2274,13 @@ impl ObservedAddrTracker {
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at all its TCP addresses, names resolved first (`Host.Connect`).
+/// Dials `peer_id` at all its TCP addresses by `deadline`, names resolved first (`Host.Connect`).
 async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
+    deadline: tokio::time::Instant,
 ) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
-    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
         for addr in addrs {
@@ -2311,7 +2337,7 @@ async fn run_transport_driver(
                 match cmd {
                     // Transport/DHT closes strictly on Shutdown (sent AFTER discovery_wg drains).
                     None | Some(TransportCmd::Shutdown) => break,
-                    Some(TransportCmd::Dial { peer_id, addrs, reply }) => {
+                    Some(TransportCmd::Dial { peer_id, addrs, deadline, reply }) => {
                         if server.is_connected(&peer_id) {
                             let _ = reply.send(Ok(None));
                             continue;
@@ -2325,7 +2351,7 @@ async fn run_transport_driver(
                         let srv = Arc::clone(&server);
                         let done_tx = shared.cmd_tx.clone();
                         tokio::spawn(async move {
-                            let result = dial_any(&srv, &peer_id, &addrs).await;
+                            let result = dial_any(&srv, &peer_id, &addrs, deadline).await;
                             let _ = done_tx.send(TransportCmd::DialDone { peer_id, result });
                         });
                     }

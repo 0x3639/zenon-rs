@@ -700,7 +700,9 @@ async fn failed_handshake_closes_unadopted_peer_under_lock() {
         addrs: srv_a.listen_multiaddrs(),
     };
     let handles_b = srv_b.handles.read().clone().unwrap();
-    handles_b.transport.connect(&info_a).await.unwrap();
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let connect = handles_b.transport.connect(&info_a, deadline);
+    connect.await.unwrap();
     let rw = handles_b.transport.open_zenon_stream(&pid_a).await.unwrap();
     crate::message::send_empty_list(&*rw, crate::legacy::PING_MSG)
         .await
