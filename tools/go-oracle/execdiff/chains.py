@@ -24,11 +24,12 @@ class Chains:
         self.lock = threading.Lock()
         self.running = set()
         self.closed = False
+        self.before = {}  # what the signals did outside the block
 
     def __enter__(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(number) is not signal.SIG_IGN:
-                signal.signal(number, self.stop)
+                self.before[number] = signal.signal(number, self.stop)
         return self
 
     def stop(self, number, _frame):
@@ -46,6 +47,8 @@ class Chains:
         if kind is Stopped:
             print(f"stopped by {error}")
             sys.exit(2)
+        for number, action in self.before.items():
+            signal.signal(number, action)
 
     def map(self, function, items):
         return self.pool.map(function, items)

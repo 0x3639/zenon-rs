@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -181,7 +182,10 @@ def stop(chains, case):
     log, env = fault_env("import 5 hang", work)
 
     def send(process):
+        end = time.monotonic() + 30
         while process.poll() is None and log.read_text().count("hit") < nodes:
+            if time.monotonic() > end:
+                raise subprocess.TimeoutExpired(process.args, 30)
             time.sleep(0.05)
         process.send_signal(number)
 
