@@ -140,15 +140,18 @@ impl Default for ModernBackendConfig {
     }
 }
 
+/// The connection a dial has made, or `None` if there was one already.
+type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, P2pError>>;
+
 enum TransportCmd {
     Dial {
         peer_id: ModernPeerId,
         addrs: Vec<Multiaddr>,
-        reply: oneshot::Sender<Result<(), P2pError>>,
+        reply: DialReply,
     },
     DialDone {
         peer_id: ModernPeerId,
-        result: Result<(), String>,
+        result: Result<Arc<ModernPeerSession>, String>,
     },
     Protect {
         peer_id: ModernPeerId,
@@ -245,6 +248,8 @@ impl TransportShared {
         self.peer_origins.read().get(peer_id).cloned()
     }
 
+    /// Connects to `info` unless it is connected, and waits for Identify on a new connection only
+    /// (`Host.Connect`).
     async fn connect(&self, info: &AddrInfo) -> Result<(), P2pError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -254,7 +259,10 @@ impl TransportShared {
                 reply: tx,
             })
             .map_err(|_| P2pError::ServerStopped)?;
-        rx.await.map_err(|_| P2pError::ServerStopped)?
+        if let Some(dialed) = rx.await.map_err(|_| P2pError::ServerStopped)?? {
+            dialed.identified().await;
+        }
+        Ok(())
     }
 
     async fn open_zenon_stream(&self, peer_id: &ModernPeerId) -> Result<Arc<StreamRw>, P2pError> {
@@ -1504,27 +1512,46 @@ impl ModernBackend {
             .await
             .map_err(timed_out)??;
 
-        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`).
         let server = &handles.transport.server;
-        if let Some(session) = server.session(&info.id) {
-            tokio::time::timeout_at(deadline, session.identified())
-                .await
-                .map_err(timed_out)?;
-        }
+        let ours_wins = handles.outbound_wins(expected_id);
         let sessions = server.sessions(&info.id);
         let has_rule = handles.learn_tie_break(&info.id, &sessions).await;
+        {
+            // The peer came in while we were connecting. Open a second stream only if both sides
+            // will prefer it: a peer without the rule keeps whichever it adopts first.
+            let pt = self.peer_mu.read();
+            if pt.peer_map.contains_key(key)
+                || pt.inbound_handshaking.contains_key(key) && !(has_rule && ours_wins)
+            {
+                return Ok(());
+            }
+        }
+
+        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`). There
+        // is no mark for our handshake until then, so the peer's own stream is still welcome.
+        if let Some(session) = server.session(&info.id) {
+            let identified = tokio::time::timeout_at(deadline, session.identified()).await;
+            if let Err(err) = identified {
+                let connected = self.peer_mu.read().has_peer_or_inbound(key);
+                return if connected {
+                    Ok(())
+                } else {
+                    Err(timed_out(err))
+                };
+            }
+        }
 
         let mark = {
             let mut pt = self.peer_mu.write();
             if pt.shutting_down {
                 return Err(P2pError::ServerStopped);
             }
-            // The peer came in while we were connecting. Open a second stream only if both sides
-            // will prefer it: a peer without the rule keeps whichever it adopts first.
-            let ours_wins = has_rule && handles.outbound_wins(expected_id);
-            if pt.peer_map.contains_key(key)
-                || pt.inbound_handshaking.contains_key(key) && !ours_wins
-            {
+            let ours_wins = ours_wins && server.known_protocols(&info.id).tie_break;
+            let yields = match pt.peer_map.get(key) {
+                Some(old) => !(ours_wins && old.can_be_superseded(false, true, Instant::now())),
+                None => pt.inbound_handshaking.contains_key(key) && !ours_wins,
+            };
+            if yields {
                 return Ok(());
             }
             *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
@@ -2221,7 +2248,7 @@ async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
-) -> Result<(), String> {
+) -> Result<Arc<ModernPeerSession>, String> {
     let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
@@ -2234,7 +2261,7 @@ async fn dial_any(
         .await
         .map_err(|_| String::from("dial timeout"))?;
     let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
-    dialed.map(drop).map_err(|err| err.to_string())
+    dialed.map_err(|err| err.to_string())
 }
 
 async fn run_transport_driver(
@@ -2244,8 +2271,7 @@ async fn run_transport_driver(
     mut events_rx: mpsc::UnboundedReceiver<ModernEvent>,
     limits: ConnMgrLimits,
 ) {
-    let mut pending_dials: HashMap<ModernPeerId, Vec<oneshot::Sender<Result<(), P2pError>>>> =
-        HashMap::new();
+    let mut pending_dials: HashMap<ModernPeerId, Vec<DialReply>> = HashMap::new();
     let mut conn_mgr = BasicConnMgr::new(limits.low, limits.high, limits.grace);
     let mut obs_tracker = ObservedAddrTracker::new(OBSERVED_ADDR_TTL);
     let server = Arc::clone(&shared.server);
@@ -2282,7 +2308,7 @@ async fn run_transport_driver(
                     None | Some(TransportCmd::Shutdown) => break,
                     Some(TransportCmd::Dial { peer_id, addrs, reply }) => {
                         if server.is_connected(&peer_id) {
-                            let _ = reply.send(Ok(()));
+                            let _ = reply.send(Ok(None));
                             continue;
                         }
                         // `DisconnectedAndNotDialing`: attach to an in-flight dial.
@@ -2299,6 +2325,9 @@ async fn run_transport_driver(
                         });
                     }
                     Some(TransportCmd::DialDone { peer_id, result }) => {
+                        // The peer may have connected to us while its addresses failed
+                        // (`dialWorker.dispatchError`).
+                        let result = result.or_else(|err| server.session(&peer_id).ok_or(err));
                         if let Err(ref err) = result {
                             // Like libp2p-kad: forget a peer whose every address failed.
                             server.remove_kad_peer(&peer_id);
@@ -2309,6 +2338,7 @@ async fn run_transport_driver(
                                 let _ = tx.send(
                                     result
                                         .clone()
+                                        .map(Some)
                                         .map_err(|e| P2pError::other(format!("connect: {e}"))),
                                 );
                             }

@@ -7,11 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::super::super::peer::LIBP2P_BASE_PROTOCOL_LENGTH;
 use super::*;
 use crate::message::send_empty_list;
+use crate::modern::dialer::dial_first;
+use crate::modern::multistream::{dialer_select, listener_select};
 use crate::modern::protocol_book::KnownProtocols;
 use crate::modern::protocols::{
     serve_identify, IdentifyInfo, IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID,
     TIE_BREAK_PROTOCOL_ID,
 };
+use crate::modern::yamux::{YamuxRole, YamuxSession, YamuxStream};
 
 /// Two keys, lower node id first. Their libp2p peer ids sort the other way round, so a rule that
 /// compares those fails here. The node with the lower id keeps the stream it opened.
@@ -96,16 +99,20 @@ fn backing_off(srv: &ModernBackend, raw: &RawHost) -> bool {
     !srv.should_dial(&raw.pid.to_string())
 }
 
-/// Changes what `raw` said about itself by an Identify push on its connection to `srv`.
-async fn push_protocols(raw: &RawHost, srv: &ModernBackend, protocols: &[&str]) {
-    let session = raw.host.session(&srv.local_peer_id().unwrap()).unwrap();
-    let info = IdentifyInfo {
+fn identify_info(raw: &RawHost, protocols: &[&str]) -> IdentifyInfo {
+    IdentifyInfo {
         public_key_pb: ecdsa_to_modern_identity(&raw.key)
             .public_key()
             .encode_protobuf(),
         protocols: protocols.iter().map(|p| (*p).to_owned()).collect(),
         ..IdentifyInfo::default()
-    };
+    }
+}
+
+/// Changes what `raw` said about itself by an Identify push on its connection to `srv`.
+async fn push_protocols(raw: &RawHost, srv: &ModernBackend, protocols: &[&str]) {
+    let session = raw.host.session(&srv.local_peer_id().unwrap()).unwrap();
+    let info = identify_info(raw, protocols);
     let mut stream = session
         .open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID)
         .await
@@ -580,6 +587,115 @@ async fn a_colliding_stream_waits_for_a_delayed_marker() {
     let reason = disc_reason(&loser).await;
     assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
     assert!(adopted(&srv, &raw).unwrap().inbound);
+    srv.stop_server().await;
+}
+
+/// A connection `raw` made to `srv` on which the test answers every stream itself, and the
+/// Identify request that `srv` sends first.
+async fn slow_connection(raw: &RawHost, srv: &ModernBackend) -> (YamuxSession, YamuxStream) {
+    let (ip, port) = parse_multiaddr_ip_port(&srv.listen_multiaddrs()[0]).unwrap();
+    let conn = dial_first(&raw.host.shared, &[SocketAddr::new(ip, port)], None)
+        .await
+        .unwrap();
+    let (reader, writer) = conn.stream.into_split();
+    let session = YamuxSession::new(reader, writer, YamuxRole::Client);
+    let identify = accept_on(&session, IDENTIFY_PROTOCOL_ID).await;
+    (session, identify)
+}
+
+async fn accept_on(session: &YamuxSession, protocol: &str) -> YamuxStream {
+    let mut stream = tokio::time::timeout(WAIT, session.accept_stream())
+        .await
+        .expect("no incoming stream")
+        .unwrap();
+    listener_select(&mut stream, &[protocol]).await.unwrap();
+    stream
+}
+
+async fn open_on(session: &YamuxSession) -> Arc<StreamRw> {
+    let mut stream = session.open_stream().await.unwrap();
+    dialer_select(&mut stream, &[PROTO_ID]).await.unwrap();
+    StreamRw::new(stream, StreamMeta::default())
+}
+
+/// `Host.Connect` returns at once when there is a connection, whether or not the peer has answered
+/// Identify on it. A peer that opens its stream meanwhile ends the dial.
+#[tokio::test]
+async fn a_dial_does_not_wait_for_identify_of_a_connected_peer() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let (session, _unanswered) = slow_connection(&raw, &srv).await;
+
+    let started = Instant::now();
+    let dial = start_dial(&srv, &raw);
+    let rw = open_on(&session).await;
+    raw.shake(&rw).await;
+    dial.await.unwrap().unwrap();
+    // Identify has 5 s.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(adopted(&srv, &raw).unwrap().inbound);
+    assert!(!backing_off(&srv, &raw));
+    srv.stop_server().await;
+}
+
+/// `Host.NewStream` waits for Identify, and the peer may open a stream of its own until then. Ours
+/// is only opened if it can still replace that one.
+#[tokio::test]
+async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
+    let (low, high) = low_high();
+    for marker in [false, true] {
+        let (srv, _received) = node(&low).await;
+        let raw = RawHost::with_key(high.clone(), marker).await;
+        let (session, mut identify) = slow_connection(&raw, &srv).await;
+        let dial = start_dial(&srv, &raw);
+        tokio::time::sleep(IDENTIFY_TIE_BREAK_WAIT + Duration::from_millis(100)).await;
+        let theirs = open_on(&session).await;
+        raw.shake(&theirs).await;
+        wait_for_peers(&srv, 1, WAIT).await;
+        assert!(adopted(&srv, &raw).unwrap().inbound);
+
+        let protocols = [PROTO_ID, TIE_BREAK_PROTOCOL_ID];
+        let info = identify_info(&raw, &protocols[..1 + usize::from(marker)]);
+        serve_identify(&mut identify, &info).await.unwrap();
+        let mut ours = None;
+        if marker {
+            let stream = accept_on(&session, PROTO_ID).await;
+            let rw = ours.insert(StreamRw::new(stream, StreamMeta::default()));
+            raw.shake(rw).await;
+            let reason = disc_reason(&theirs).await;
+            assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
+        }
+        dial.await.unwrap().unwrap();
+        assert_eq!(adopted(&srv, &raw).unwrap().inbound, !marker);
+        assert!(!backing_off(&srv, &raw));
+        srv.stop_server().await;
+    }
+}
+
+/// A dial that fails after the peer has connected to us succeeds with that connection
+/// (`dialWorker.dispatchError`).
+#[tokio::test]
+async fn a_failed_dial_uses_a_connection_that_came_in_meanwhile() {
+    let srv = start_node(quiet(4)).await;
+    let raw = RawHost::new().await;
+    let dead_end = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(dead_end.local_addr().unwrap())],
+    };
+    let dial = tokio::spawn({
+        let srv = Arc::clone(&srv);
+        async move { srv.dial_peer(info).await }
+    });
+    let (dialled, _) = dead_end.accept().await.unwrap();
+    let rw = raw.open(&srv).await;
+    raw.shake(&rw).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    drop(dialled);
+    dial.await.unwrap().unwrap();
+    assert!(adopted(&srv, &raw).unwrap().inbound);
+    assert!(!backing_off(&srv, &raw));
     srv.stop_server().await;
 }
 
