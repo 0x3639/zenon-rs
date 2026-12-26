@@ -163,9 +163,9 @@
 | 124 | `zenon-p2p` | `crates/zenon-p2p/src/legacy/nat/natupnp.rs` | `inline_cfg_test` | 1 | 25 | `PORTED_V2` | Phase 6: ported 1/1 unchanged |
 | 125 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/bootstrap.rs` | `inline_cfg_test` | 1 | 65 | `PORTED_V2` | Phase 6: ported 1/1 (reference `rust-libp2p` kept intact through Phase 7 alongside `P2P-A` `modern/` for Phase 8 3-way interop). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/bootstrap.rs` (`bootstrap_parsing_cases`, unchanged assertions on the hand-rolled `Multiaddr`/base58 PeerId; §11) |
 | 126 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/identity.rs` | `inline_cfg_test` | 1 | 37 | `PORTED_V2` | Phase 6: ported 1/1 (reference `rust-libp2p` kept intact through Phase 7). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/identity.rs` (`identity_conversions_and_roundtrips`; the `libp2p::identity::Keypair` round trip became a `ModernIdentity` round trip, plus `16Uiu2` text-form and off-curve `NodeId` rejection assertions; §11) |
-| 127 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/peer.rs` | `inline_cfg_test` | 2 | 412 | `PORTED_V2` | Phase 6: ported 2/2 onto unified `ProtoRw` (reference `rust-libp2p` kept intact through Phase 7). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/peer.rs` (2/2, test stream adapters moved from `futures::io` to `tokio::io`; §11) |
-| 128 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/peerdb.rs` | `inline_cfg_test` | 7 | 436 | `PORTED_V2` | Phase 6: ported 7/7 from `fjall` onto `zenon_store::AtomicSnapFile` + `DirLock`. Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/peerdb.rs` (7/7, on-disk format unchanged; §11) |
-| 129 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/server.rs` | `inline_cfg_test` | 18 | 1879 | `PORTED_V2` | Phase 6: ported 18/18 onto `AtomicView` & `zenon_common::{sync, cancel}` (reference `rust-libp2p` kept intact through Phase 7). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/server/tests.rs` (18/18 names kept; raw `rust-libp2p` attacker/probe clients replaced by raw P2P-A `ModernServer` clients; §11.2) |
+| 127 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/peer.rs` | `inline_cfg_test` | 2 | 412 | `PORTED_V2` | Phase 6: ported 2/2 onto unified `ProtoRw` (reference `rust-libp2p` kept intact through Phase 7). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/peer.rs` (2/2, test stream adapters moved from `futures::io` to `tokio::io`; §11); go-zenon-v1 parity: §14 |
+| 128 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/peerdb.rs` | `inline_cfg_test` | 7 | 436 | `PORTED_V2` | Phase 6: ported 7/7 from `fjall` onto `zenon_store::AtomicSnapFile` + `DirLock`. Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/peerdb.rs` (7/7, on-disk format unchanged; §11); go-zenon-v1 parity: `+1`, §14 |
+| 129 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/server.rs` | `inline_cfg_test` | 18 | 1879 | `PORTED_V2` | Phase 6: ported 18/18 onto `AtomicView` & `zenon_common::{sync, cancel}` (reference `rust-libp2p` kept intact through Phase 7). Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/server/tests.rs` (18/18 names kept; raw `rust-libp2p` attacker/probe clients replaced by raw P2P-A `ModernServer` clients; §11.2); go-zenon-v1 parity: two of the 18 pinned go-zenon behaviour and are replaced, §14.1 |
 | 130 | `zenon-p2p` | `crates/zenon-p2p/src/libp2p/stream_rw.rs` | `inline_cfg_test` | 2 | 232 | `PORTED_V2` | Phase 6: ported 2/2 onto `zenon_common::rlp`. Phase 8 Wave A: `PORTED -> crates/zenon-p2p/src/modern/backend/stream_rw.rs` (the module now holds 4 tests: these 2 + `limit_write_deadline_cuts_short_stalled_write` + `burst_write_while_reading_does_not_lose_wakeup`, adapters moved to `tokio::io`; §11) |
 | 131 | `zenon-p2p` | `crates/zenon-p2p/tests/oracle_parity.rs` | `integration_test` | 8 | 1247 | `PORTED_V2` | Phase 6: ported 8/8 `p2p.json` + `rlp.json` golden-vector suites onto `zenon_common::rlp` (0 assertions weakened) |
 | 132 | `zenon-pillar` | `crates/zenon-pillar/src/content_selector.rs` | `inline_cfg_test` | 3 | 102 | `PORTED_V2` | Phase 7: ported 3/3 unchanged (`go_heap` `Init`/`Pop`/`Fix` sift-order parity) |
@@ -676,3 +676,35 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 `BEND_MODE=native cargo test --locked --workspace --all-targets`: `2,044` passed, `0` failed, `0` ignored in `59` test binaries (Wave B2 `+4`: `zenon-chain` `181` / `3`, `zenon-store` `95` / `5`, `zenon-node` `544` / `8`; plus Iter 2/3 B1/B2/N1/R1/R2 `+5` in `zenon-p2p` `185` / `3`), plus `1` doctest (`cargo test --locked --workspace --doc`).
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
+
+## 14. Modern Transport Parity with go-zenon-v1 (`fix/p2p-modern-tiebreak`)
+
+The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/libp2p`, go-libp2p v0.52.0), not go-zenon. Where an older test pinned go-zenon behaviour that go-zenon-v1 does not have, the test was changed on purpose.
+
+### 14.1 Replaced Tests (`5`, all `PORTED`)
+
+| Old test | New test | Why |
+|---|---|---|
+| `modern::backend::peer::tests::peer_run_joins_protocols_exposes_closed_and_coalesces_pongs` | `…::peer_run_joins_protocols_exposes_closed_and_answers_pings` | go-zenon-v1 answers every Ping with its own Pong. The old test never covered Pong coalescing; the count is pinned by `control_frames_are_handled_while_the_read_queue_is_full`. |
+| `modern::backend::server::tests::duplicate_stream_at_capacity_is_reset_not_closed` | `…::duplicate_stream_at_capacity_is_refused_not_closed` | Same scenario and the same "the connection survives" assertion. go-zenon-v1 names the reason (Disc `AlreadyConnected`) where go-zenon only resets the stream. |
+| `modern::backend::server::tests::failed_handshake_skips_close_while_dial_in_flight` | `…::inbound_stream_during_our_dial_is_refused_and_the_dial_completes` | go-zenon-v1 refuses a stream that arrives during our own handshake instead of running a second handshake. The guarantee is kept: refusing it never closes the connection the dial runs on. |
+| `modern::tests::dial_enforces_max_peers_and_closes_displaced_session` | `…::dial_enforces_max_peers_and_connections_per_peer` | go-libp2p allows a peer 8 connections and refuses the next one. We kept 2 and closed the oldest, which could carry the stream in use. The `max_peers` half is unchanged. |
+| `modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected` | `…::admit_session_emits_connected_before_disconnected` | Nothing is evicted any more. The event order is still pinned, for a session that ends as soon as it is in the table. |
+
+`modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes` keeps its name and now pins go-libp2p's limit (8 per address, an IPv6 neighbour in the same `/56` counts too) for a listener that reports a public source address, because go-libp2p exempts loopback.
+
+### 14.2 Net-New Tests
+
+| File (`crates/zenon-p2p/src/modern/`) | Tests | What they bind |
+|---|---|---|
+| `backend/server/tests/simultaneous_dial.rs` | `19` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
+| `backend/server/tests.rs` | `+12`, `2` of them replacements | Refusal reasons, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one |
+| `backend/peer.rs` | `+7`, `1` of them a replacement | Read budget, control frames while the queue is full, Disc decoding and session end reasons |
+| `backend/peerdb.rs` | `+1` | Records of any age are kept |
+| `conn_limiter.rs`, `dialer.rs` | `4`, `2` | Connection limits, dial order and delays, private address ranges: all compared with output of the real go-libp2p code |
+| `tests.rs` | `+9`, `2` of them replacements | Connection limits over the wire, Identify pushes, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed |
+| `multistream.rs`, `protocol_book.rs`, `yamux.rs` | `+1` each | Header and proposal in one write, how long a peer's protocols are remembered, RST and closing GoAway behind queued data |
+
+### 14.3 Mutation Binding
+
+`scripts/mutations/p8.json` keeps its 48 mutations. `p8a_inbound_per_ip_cap` moved to `conn_limiter.rs`. `p8a_dial_evicts_oldest_displaced_session` became `p8a_sessions_per_peer_cap`, and `p8f_admit_session_emits_connected_before_eviction_close` became `p8f_admit_session_emits_connected_under_the_table_lock`; both are bound to the replacement tests in §14.1.

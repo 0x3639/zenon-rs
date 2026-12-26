@@ -159,7 +159,7 @@ All four `.proto` schemas are encoded by hand-written message codecs over the in
 
 All P2P wire messages (both legacy devp2p/RLPx and the post-`Libp2pSpork` stream protocol **`"/znn/eth/1"`**) and account-pool byte-budget calculations (`chain/account_pool.go`, `pillar/content_selector.go`) encode Go structs with `github.com/ethereum/go-ethereum/rlp`. Rust uses the in-tree canonical iterative codec `zenon_common::rlp` (`L0`, replacing `alloy-rlp`), with the `nom` layouts hand-coded in `zenon_nom::rlp`.
 
-- **Libp2p stream framing** (`p2p/libp2p/stream_rw.go:26-33`): `[be_u32(msg_code) || be_u32(payload_len) || RLP(payload)]` over raw stream protocol **`"/znn/eth/1"`**, implemented by `zenon_p2p::modern::backend::stream_rw::StreamRw` over P2P-A Yamux substreams. Custom Kademlia DHT protocol prefix is **`"/znn/kad/1.0.0"`** (`p2p/libp2p/server.go:773`), served by `zenon_p2p::modern::protocols`.
+- **Libp2p stream framing** (`p2p/libp2p/stream_rw.go:26-33`): `[be_u32(msg_code) || be_u32(payload_len) || RLP(payload)]` over raw stream protocol **`"/znn/eth/1"`**, implemented by `zenon_p2p::modern::backend::stream_rw::StreamRw` over P2P-A Yamux substreams. Identify also lists the marker **`"/znn/eth/1/tiebreak"`** (go-zenon-v1), which is never spoken: it says that of two streams opened against each other this node keeps the one opened by the lower node id. Custom Kademlia DHT protocol prefix is **`"/znn/kad/1.0.0"`** (`p2p/libp2p/server.go:773`), served by `zenon_p2p::modern::protocols`.
 - **Stack-safe RLP decoding**: Because `AccountBlock.DescendantBlocks` is recursive and P2P frames can be up to 10 MB, the `AccountBlock` RLP decoder MUST be **iterative (heap work-stack) and depth-bounded**: `zenon_nom::rlp` walks descendants with a heap stack and rejects nesting deeper than `MAX_DESCENDANT_DEPTH` (`10_000`) with a decode error, and `zenon_common::rlp` validates/skips frames iteratively under `MAX_RLP_DEPTH` (`10_000`) and `MAX_RLP_FRAME` (10 MiB), so an adversarial nested RLP payload can never overflow a Rust thread stack.
 - **Never derive the RLP layout from Rust struct field order** — `zenon_nom::rlp` hand-codes Go's exact reflection layout:
   1. **`Momentum`**:
@@ -421,8 +421,8 @@ v2 collapses the v1 per-subsystem orderings into **eight strictly ascending rank
 | `L2` | `ConsensusImpl::lifecycle` |
 | `L3` | Stage-1 fetcher `active_windows` (`zenon_protocol::pipeline::fetcher_stage`) |
 | `L4` | `AccountPool::ap_mu` (single `PoolState` lock; also guards Dynamic Plasma state, so the v1 `accountPool.changes` vs `plasmaMu` ordering hazard is gone), `ProtocolManager::admission` |
-| `L5` | `MomentumPool::store` (`Mutex<VersionedStore>`), `ConsensusDb` / `ElectionManager` LRU caches, protocol `PeerSet` and downloader peer/queue tables, `ModernServer` peer and Kademlia tables, Yamux session stream tables |
-| `L6` | leaf state: `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`, `MomentumEventHub` / `ConsensusEventManager` listener slices, per-peer protocol state, pillar `Worker` / `PillarManager` state, Yamux per-stream state |
+| `L5` | `MomentumPool::store` (`Mutex<VersionedStore>`), `ConsensusDb` / `ElectionManager` LRU caches, protocol `PeerSet` and downloader peer/queue tables, `ModernServer` peer and Kademlia tables and its connection limiter, Yamux session stream tables |
+| `L6` | leaf state: `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`, `MomentumEventHub` / `ConsensusEventManager` listener slices, per-peer protocol state, pillar `Worker` / `PillarManager` state, what modern peers speak (`ProtocolBook`), Yamux per-stream state |
 | `L7` | terminal leaves (e.g. the protocol `SteppedClock`) |
 
 The async lifecycle locks (`Node::state`, `SwitcherServer::lifecycle`, `ModernBackend::lock`) are `tokio::sync` locks outside the debug rank checker; they are never acquired while a ranked lock is held.
