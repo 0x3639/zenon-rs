@@ -20,7 +20,8 @@
 //!   deferred FIFO that the writer (and every later dropper) moves into the data queue as soon as a
 //!   slot frees, keeping it behind the stream's earlier `Data` frames. No Tokio runtime is needed,
 //!   so dropping a stream from a non-runtime thread never panics and never loses its `FIN`. Only
-//!   when `MAX_ACTIVE_STREAMS` of them are waiting already is a stream reset instead.
+//!   when `MAX_ACTIVE_STREAMS` of them are waiting already is a stream reset instead, and when the
+//!   control queue has no room for that `RST` either the session ends.
 //! - Peer-keyed stream map uses explicit `std::collections::hash_map::RandomState` (C6).
 
 #![forbid(unsafe_code)]
@@ -193,6 +194,8 @@ struct SessionShared {
     ctrl_tx: mpsc::Sender<YamuxFrame>,
     data_tx: mpsc::Sender<YamuxFrame>,
     closed: AtomicBool,
+    /// Stops the reader task, and with it the session ([`SessionShared::end`]).
+    ended: tokio::sync::Notify,
     go_away_received: AtomicBool,
     /// Set once a local `GoAway` was enqueued (so `close()` waits for the writer to flush it).
     go_away_queued: AtomicBool,
@@ -279,35 +282,41 @@ impl SessionShared {
         pending.drain().collect()
     }
 
-    /// Parks a `Drop` `FIN` for `stream_id` that did not fit in `data_tx`, then immediately tries
-    /// to move parked FINs into `data_tx` (closing the race with a writer that just emptied it).
-    /// When too many are parked already the stream is reset instead.
+    /// Queues the `Drop` `FIN` of `stream_id` behind the ones parked in `deferred_fins`, and moves
+    /// what fits into `data_tx` (closing the race with a writer that just emptied it). When too
+    /// many are parked already the stream is reset instead.
     fn defer_fin(&self, stream_id: u32) {
         let parked = {
             let mut deferred = self.deferred_fins.lock();
+            self.move_fins(&mut deferred);
             let room = deferred.len() < MAX_ACTIVE_STREAMS;
             if room {
                 deferred.push_back(stream_id);
+                self.move_fins(&mut deferred);
             }
             room
         };
-        if !parked {
-            self.send_ctrl(YamuxFrame {
+        if !parked
+            && !self.send_ctrl(YamuxFrame {
                 frame_type: TYPE_WINDOW_UPDATE,
                 flags: FLAG_RST,
                 stream_id,
                 length: 0,
                 payload: Vec::new(),
-            });
+            })
+        {
+            self.end();
         }
-        self.flush_deferred_fins();
+    }
+
+    fn flush_deferred_fins(&self) {
+        self.move_fins(&mut self.deferred_fins.lock());
     }
 
     /// Moves parked FINs (oldest first) into `data_tx` while it has free slots. Because `data_tx`
     /// is FIFO and a FIN is parked only after its stream's last `Data` frame was enqueued, a moved
     /// FIN always reaches the wire after that stream's data.
-    fn flush_deferred_fins(&self) {
-        let mut deferred = self.deferred_fins.lock();
+    fn move_fins(&self, deferred: &mut VecDeque<u32>) {
         while let Some(&stream_id) = deferred.front() {
             match self.data_tx.try_send(YamuxFrame {
                 frame_type: TYPE_DATA,
@@ -326,6 +335,13 @@ impl SessionShared {
                 }
             }
         }
+    }
+
+    /// Ends the session from outside its tasks. Needed when both queues are full and the remote
+    /// would never hear that a stream is gone.
+    fn end(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ended.notify_one();
     }
 
     fn mark_all_closed(&self) {
@@ -398,6 +414,7 @@ impl YamuxSession {
             ctrl_tx,
             data_tx,
             closed: AtomicBool::new(false),
+            ended: tokio::sync::Notify::new(),
             go_away_received: AtomicBool::new(false),
             go_away_queued: AtomicBool::new(false),
             next_stream_id: AtomicU32::new(first_id),
@@ -411,7 +428,10 @@ impl YamuxSession {
 
         let reader_shared = Arc::clone(&shared);
         let reader_task = tokio::spawn(async move {
-            run_reader(reader, reader_shared.clone(), incoming_tx, role).await;
+            tokio::select! {
+                () = run_reader(reader, Arc::clone(&reader_shared), incoming_tx, role) => {}
+                () = reader_shared.ended.notified() => {}
+            }
             reader_shared.mark_all_closed();
         });
 
@@ -862,20 +882,22 @@ impl YamuxStream {
     }
 
     /// Resets this substream: local reads and writes fail at once; the `RST` is sent after the data
-    /// this session already queued.
+    /// this session already queued. If it cannot be sent the session ends.
     pub fn reset(&self) {
         let should_remove = {
             let mut inner = self.inner.lock();
             if !inner.reset {
                 inner.reset = true;
                 inner.wake_all();
-                let _ = self.shared.send_after_data(YamuxFrame {
+                if !self.shared.send_after_data(YamuxFrame {
                     frame_type: TYPE_WINDOW_UPDATE,
                     flags: FLAG_RST,
                     stream_id: self.stream_id,
                     length: 0,
                     payload: Vec::new(),
-                });
+                }) {
+                    self.shared.end();
+                }
                 SessionShared::is_closed_inner(&inner)
             } else {
                 false
@@ -1260,11 +1282,9 @@ mod tests {
         session.close().await;
     }
 
-    /// Closed streams give their slot back at once, so the slots no longer bound how many `FIN`s
-    /// can wait for a remote that reads just enough to stay connected.
-    #[tokio::test]
-    async fn yamux_waiting_fins_are_bounded() {
-        let (io, _raw) = tokio::io::duplex(64);
+    /// A session whose remote reads nothing, with a full data queue and a stream to hold it so.
+    async fn stalled() -> (YamuxSession, YamuxStream, tokio::io::DuplexStream) {
+        let (io, raw) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(io);
         let session = YamuxSession::new(r, w, YamuxRole::Client);
         let mut fill = session.open_stream().await.unwrap();
@@ -1272,13 +1292,66 @@ mod tests {
             while fill.write_all(&[0; 64]).await.is_ok() {}
         });
         assert!(full.await.is_err(), "the data queue fills up");
-        for id in 0..1000 {
-            session.shared.defer_fin(id * 2 + 1);
+        (session, fill, raw)
+    }
+
+    async fn assert_ends(session: &YamuxSession) {
+        let end = tokio::time::timeout(Duration::from_secs(2), session.accept_stream()).await;
+        assert!(end.expect("the session goes on").is_none());
+        assert!(session.is_closed());
+        assert_eq!(session.active_streams(), 0);
+    }
+
+    /// Closed streams give their slot back at once, so the slots no longer bound how many `FIN`s
+    /// can wait for a remote that reads just enough to stay connected. Too many become `RST`s, and
+    /// once those do not fit either the session is over: the remote would never hear of the end.
+    #[tokio::test]
+    async fn yamux_waiting_fins_are_bounded() {
+        let (session, _fill, _raw) = stalled().await;
+        let mut ids = (1..).map(|i| i * 2 + 1);
+        for id in ids.by_ref().take(MAX_ACTIVE_STREAMS + CTRL_QUEUE_CAP) {
+            session.shared.defer_fin(id);
         }
         assert_eq!(
             session.shared.deferred_fins.lock().len(),
             MAX_ACTIVE_STREAMS
         );
+        assert!(!session.is_closed());
+        session.shared.defer_fin(ids.next().unwrap());
+        assert_ends(&session).await;
+        session.close().await;
+    }
+
+    /// `FIN`s that wait only because the writer has not come to them yet are not in the way.
+    #[tokio::test]
+    async fn yamux_a_fin_that_fits_is_not_a_reset() {
+        let (io, mut raw) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        let ids: Vec<u32> = (0..=MAX_ACTIVE_STREAMS as u32).map(|i| i * 2 + 1).collect();
+        let (last, waiting) = ids.split_last().unwrap();
+        session.shared.deferred_fins.lock().extend(waiting);
+        session.shared.defer_fin(*last);
+        for id in ids {
+            let frame = raw_read(&mut raw).await;
+            assert_eq!(frame, (TYPE_DATA, FLAG_FIN, id, Vec::new()));
+        }
+        session.close().await;
+    }
+
+    /// The same holds for a stream that is reset.
+    #[tokio::test]
+    async fn yamux_a_reset_the_remote_cannot_hear_of_ends_the_session() {
+        let (session, fill, _raw) = stalled().await;
+        while session.shared.send_ctrl(YamuxFrame {
+            frame_type: TYPE_PING,
+            flags: FLAG_ACK,
+            stream_id: 0,
+            length: 0,
+            payload: Vec::new(),
+        }) {}
+        fill.reset();
+        assert_ends(&session).await;
         session.close().await;
     }
 
