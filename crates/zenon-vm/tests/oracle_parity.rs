@@ -54,10 +54,10 @@ use zenon_common::storage::KvRead;
 use zenon_common::time::{unix_secs_to_system_time, Clock, MockClock};
 use zenon_common::types::{
     is_embedded_address, AccountHeader, Address, Hash, HashHeight, ImplementedSpork,
-    ZenonTokenStandard, ADDRESS_SIZE, BRIDGE_CONTRACT, EMBEDDED_CONTRACTS, EMBEDDED_W_UPDATE,
-    HTLC_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT, QSR_TOKEN_STANDARD,
-    SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT, TOKEN_CONTRACT,
-    ZNN_TOKEN_STANDARD,
+    ZenonTokenStandard, ACCELERATOR_CONTRACT, ADDRESS_SIZE, BRIDGE_CONTRACT, EMBEDDED_CONTRACTS,
+    EMBEDDED_W_UPDATE, HTLC_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT, PTLC_CONTRACT,
+    QSR_TOKEN_STANDARD, SENTINEL_CONTRACT, SPORK_CONTRACT, STAKE_CONTRACT, SWAP_CONTRACT,
+    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::{chain_ticker::ConsensusMomentumStore, Consensus, ConsensusImpl};
 use zenon_nom::{
@@ -1316,7 +1316,15 @@ impl MockVmHarness {
             None
         };
 
+        // go-zenon-v1's updater leaves the Accelerator alone until its spork is active, also where
+        // a later spork already makes the contract callable (`contractNeedsUpdate`).
+        let accelerator_active = frontier_store
+            .is_spork_active(&self.params.spork_ids.accelerator)
+            .unwrap();
         for contract in EMBEDDED_W_UPDATE {
+            if contract == ACCELERATOR_CONTRACT && !accelerator_active {
+                continue;
+            }
             if self
                 .with_frontier_embedded_ctx(contract, can_perform_update)
                 .is_ok()
@@ -2165,6 +2173,9 @@ fn setup_bridge_for_pr347(h: &mut MockVmHarness) {
     .unwrap();
     h.insert_n_momentums(2);
 }
+
+#[path = "oracle_parity/hardening.rs"]
+mod hardening;
 
 // =========================================================================
 // All 16 Oracle Parity Scenarios
