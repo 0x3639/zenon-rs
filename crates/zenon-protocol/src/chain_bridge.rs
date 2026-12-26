@@ -693,6 +693,11 @@ impl ChainBridgeImpl {
 
             let (failed, committed, err) = self.insert_momentums(insert, momentums, pv_slice);
             if let Some(err) = err {
+                // Putting the old branch back would write on top of a state nobody knows. The
+                // node is told to stop and takes no blocks already.
+                if err.is_canonical_state_uncertain() {
+                    return (failed + start, Some(err));
+                }
                 if committed > removed.len() {
                     zinfo!(
                         target: targets::PROTOCOL,
@@ -855,6 +860,9 @@ impl ChainBridgeImpl {
             };
 
             if let Err(err) = self.insert_momentum(insert, &mut detailed, frontier_before, pv) {
+                if err.is_canonical_state_uncertain() {
+                    return (index, index, Some(err));
+                }
                 if self
                     .chain
                     .get_frontier_momentum_store()

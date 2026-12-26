@@ -1588,6 +1588,42 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     assert!(fatals[0].0.contains("failed momentum insertion"));
 }
 
+/// Once an import leaves the chain in an unknown state nothing is written any more, not even to put
+/// the replaced branch back (go-zenon-v1 `applyLocked`). It matters where the fatal handler returns.
+#[test]
+fn insert_chain_writes_nothing_after_canonical_state_uncertain() {
+    let (f, backend) = BridgeFixture::with_fault_store();
+    f.insert_momentums_to(3, 10);
+    f.chain.drain_storage().unwrap();
+    let fork = build_fork_branch(2, 4, 10, 20);
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+
+    // As above: the first momentum of the fork is staged, fails its index update, and can't be
+    // removed again.
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(f.momentum_at(1).identifier());
+    index
+        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .unwrap();
+    backend.arm_fail_after(2, "injected pop_to failure");
+
+    let (failed, _moved, err) = f.bridge.insert_chain_moved(&fork);
+    let err = err.expect("expected CanonicalStateUncertain");
+    assert!(err.is_canonical_state_uncertain(), "got {err}");
+    assert!(!err.quarantines_peer());
+    assert_eq!(failed, 0);
+    assert_eq!(
+        backend.commit_calls.load(Ordering::SeqCst),
+        backend.fail_on_call.load(Ordering::SeqCst),
+        "the store was written to after the failed rollback"
+    );
+    assert_eq!(f.bridge.rejected_candidates().len(), 0);
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(fatals.len(), 1, "got {fatals:?}");
+    assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
 /// A momentum enforcing a spork this node does not implement stops the node. The momentum is
 /// valid, so it is neither remembered as rejected nor held against anyone.
 #[test]
