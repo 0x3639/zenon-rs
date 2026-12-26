@@ -326,6 +326,8 @@ impl AdmissionFence {
     ///
     /// Gives up when `ticket` is void: a reorg holds that lock for as long as it runs, and the
     /// block has to be checked again anyway.
+    /// A free lock is taken even for a caller that is gone, as go-zenon-v1 does: only waiting ends
+    /// with the caller.
     pub(crate) fn lock_with_ticket<T>(
         &self,
         ticket: AdmissionTicket,
@@ -333,7 +335,6 @@ impl AdmissionFence {
         try_lock: impl Fn() -> Option<T>,
     ) -> Result<T, ChainError> {
         loop {
-            budget.check_cancelled()?;
             let seen = {
                 let state = self.0.state.lock();
                 state.validate(Some(ticket))?;
@@ -342,6 +343,7 @@ impl AdmissionFence {
             if let Some(lock) = try_lock() {
                 return Ok(lock);
             }
+            budget.check_cancelled()?;
             if budget.left().is_none() {
                 return Err(ChainError::AdmissionReorgInProgress);
             }

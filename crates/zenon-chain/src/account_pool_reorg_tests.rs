@@ -503,6 +503,9 @@ fn waiting_needs_no_pool_lock_and_ends_when_cancelled() {
 
 /// Whoever finds the insert lock taken may see it released, and taken by another, before going
 /// to sleep. That must not hide that the time is up or the caller gone.
+///
+/// A free lock is taken whatever the time and the caller: go-zenon-v1 looks at neither once a block
+/// has been checked, so a client that sends its block and hangs up gets it into the pool.
 #[test]
 fn insert_lock_that_keeps_changing_hands_does_not_prolong_the_wait() {
     let f = Fixture::new(ProtocolParams::default(), 0);
@@ -510,8 +513,7 @@ fn insert_lock_that_keeps_changing_hands_does_not_prolong_the_wait() {
     let ticket = fence
         .await_ticket(&AdmissionWaitPolicy::NO_WAIT.into())
         .unwrap();
-    // The lock is taken at the first try and free at the second.
-    let lock = |max_wait, cancel_at_try: Option<usize>| {
+    let lock = |free_at_try, max_wait, cancel_at_try: Option<usize>| {
         let cancel = CancellationToken::new();
         if cancel_at_try == Some(0) {
             cancel.cancel();
@@ -528,17 +530,18 @@ fn insert_lock_that_keeps_changing_hands_does_not_prolong_the_wait() {
                 cancel.cancel();
             }
             fence.insert_lock_released();
-            (tries.get() == 2).then_some(())
+            (tries.get() == free_at_try).then_some(())
         });
         (locked.map_err(|err| err.to_string()), tries.get())
     };
     let long = Duration::from_secs(60);
     let cancelled = Err(ChainError::AdmissionCancelled.to_string());
     let too_late = Err(ChainError::AdmissionReorgInProgress.to_string());
-    assert_eq!(lock(long, None), (Ok(()), 2));
-    assert_eq!(lock(Duration::ZERO, None), (too_late, 1));
-    assert_eq!(lock(long, Some(0)), (cancelled.clone(), 0));
-    assert_eq!(lock(long, Some(1)), (cancelled, 1));
+    assert_eq!(lock(1, Duration::ZERO, Some(0)), (Ok(()), 1));
+    assert_eq!(lock(2, long, None), (Ok(()), 2));
+    assert_eq!(lock(2, Duration::ZERO, None), (too_late, 1));
+    assert_eq!(lock(2, long, Some(0)), (cancelled.clone(), 1));
+    assert_eq!(lock(2, long, Some(1)), (cancelled, 1));
 }
 
 /// Neither does getting a ticket while no reorg is running.
