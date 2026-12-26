@@ -706,8 +706,8 @@ The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/lib
 | `backend/peer.rs` | `+7`, `1` of them a replacement | Read budget, control frames while the queue is full, Disc decoding and session end reasons |
 | `backend/peerdb.rs` | `+5` | Records of any age are kept, inbound connections only refresh known peers, dialable addresses, the order of seeds |
 | `conn_limiter.rs`, `dialer.rs` | `4`, `2` | Connection limits, dial order and delays, private address ranges: all compared with output of the real go-libp2p code |
-| `tests.rs` | `+10`, `2` of them replacements | Connection limits over the wire, Identify pushes and their rate limit, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed |
-| `yamux.rs` | `+4` | RST and closing GoAway behind queued data, a closed stream frees its place and its memory without the remote's help, reused stream ids, a limit on waiting FINs |
+| `tests.rs` | `+19`, `2` of them replacements | Connection limits over the wire, Identify pushes and their rate limit, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed, how long a remote may keep a stream waiting before and after its protocol is agreed (also when it reads nothing), streams per peer, reset codes, refused Kademlia requests (compared with a live go-zenon-v1 node) |
+| `yamux.rs` | `+10` | RST and closing GoAway behind queued data, a closed stream frees its place and its memory without the remote's help, reused stream ids, a limit on waiting FINs, the end of a session whose remote cannot be told about a stream or takes no frame, refusing with one RST, a stream limit for each side |
 | `multistream.rs`, `protocol_book.rs`, `protocols.rs` | `+1` each | Header and proposal in one write, how long a peer's protocols are remembered, the exact bytes of Identify with empty version fields |
 
 ### 14.3 Mutation Binding
