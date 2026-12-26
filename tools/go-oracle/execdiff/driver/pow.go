@@ -297,7 +297,7 @@ func (w *World) wrappingDelay() error {
 // emptyLegacyEntry is recorded difference 1.7: no node starts from a genesis with a legacy entry of zero
 // pillars, and the contract deletes an entry that reaches zero. Both nodes first start from the same
 // genesis with the entry as it was, so the empty entry is the only reason to refuse the second one.
-func emptyLegacyEntry(cfg *genesis.GenesisConfig, p *Profile, k *Keys, bin string) error {
+func emptyLegacyEntry(cfg *genesis.GenesisConfig, p *Profile, k *Keys, bin, dir string) error {
 	entry := cfg.PillarConfig.LegacyPillars[0]
 	for _, count := range []uint8{entry.PillarCount, 0} {
 		entry.PillarCount = count
@@ -307,7 +307,7 @@ func emptyLegacyEntry(cfg *genesis.GenesisConfig, p *Profile, k *Keys, bin strin
 		if goErr == nil {
 			_ = g.Close()
 		}
-		r, rustHash, rustErr := NewRustNode(bin, gj, p.rustParams(), k.producers())
+		r, rustHash, rustErr := NewRustNode(bin, dir, gj, p.rustParams(), k.producers())
 		var closeErr error
 		if rustErr == nil {
 			closeErr = r.Close()

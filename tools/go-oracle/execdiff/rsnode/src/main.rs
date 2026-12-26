@@ -95,12 +95,24 @@ impl Broadcaster for LocalBroadcaster {
 }
 
 struct Node {
-    core: v1_execution::Node,
-    broadcaster: Arc<LocalBroadcaster>,
     pillars: Vec<Arc<dyn Manager>>,
+    runtime: tokio::runtime::Runtime,
+    broadcaster: Arc<LocalBroadcaster>,
     /// Hash of the send and the reason its contract receive reverted, for the current momentum.
     reasons: Arc<Mutex<Vec<(Hash, String)>>>,
-    runtime: tokio::runtime::Runtime,
+    /// After the pillars, because they work on this chain.
+    core: v1_execution::Node,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        for pillar in &self.pillars {
+            let stopped = self.runtime.block_on(pillar.stop());
+            if !std::thread::panicking() {
+                stopped.expect("stop a pillar");
+            }
+        }
+    }
 }
 
 fn broken(reason: impl std::fmt::Display) -> Failure {
@@ -161,11 +173,11 @@ impl Node {
         }
         drop(_guard);
         Ok(Self {
-            core,
-            broadcaster,
             pillars,
-            reasons,
             runtime,
+            broadcaster,
+            reasons,
+            core,
         })
     }
 
@@ -380,6 +392,4 @@ fn main() {
             .and_then(|()| answers.flush())
             .expect("answer");
     }
-    // The store is in memory: there is nothing to shut down in order.
-    std::process::exit(0);
 }

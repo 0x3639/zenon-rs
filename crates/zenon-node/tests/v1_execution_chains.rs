@@ -7,6 +7,7 @@
 //! `ChangesHash`, so a chain that imports was executed with the same results as in Go.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::Value;
 use zenon_common::crypto::{sha3_256, Sha3Stream};
@@ -155,6 +156,21 @@ fn random_chain_without_dynamic_plasma_matches_go() {
 #[test]
 fn random_chain_with_all_sporks_matches_go() {
     import_and_compare("random_all_sporks");
+}
+
+/// A dropped node frees its store, whose thread writes to its folder, and then removes the folder.
+#[test]
+fn a_dropped_node_leaves_nothing_behind() {
+    let chain = Chain::load("boundary_all_sporks");
+    let node = chain.start();
+    let wire = &chain.records[0].1;
+    node.import(wire, slot(wire)).expect("the first momentum");
+    let dir = node.dir.path().to_owned();
+    assert!(dir.exists());
+    let store_owner = Arc::downgrade(&node.chain.momentum_pool());
+    drop(node);
+    assert_eq!(store_owner.strong_count(), 0, "the store is still in use");
+    assert!(!dir.exists(), "{} is still there", dir.display());
 }
 
 /// Signs a changed momentum again, so that only its content can be the reason to refuse it.

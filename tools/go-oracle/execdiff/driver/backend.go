@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -393,12 +394,13 @@ func (n *GoNode) Explain(raw []byte) ([]explainRow, error) {
 // ---------------------------------------------------------------- Rust child
 
 type RustNode struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	pipe   *os.File
-	out    *bufio.Reader
-	exited chan struct{} // closed when the process has ended
-	dead   error         // set by the first failure; there are no answers after it
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	pipe    *os.File
+	out     *bufio.Reader
+	exited  chan struct{} // closed when the process has ended
+	dead    error         // set by the first failure; there are no answers after it
+	scratch string        // the TMPDIR of the process, removed with it
 }
 
 type rsResp struct {
@@ -416,9 +418,14 @@ type rsResp struct {
 // exitLimit is the time a node gets to end by itself before it is killed.
 const exitLimit = time.Minute
 
-func NewRustNode(bin string, gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
+func NewRustNode(bin, dir string, gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
 	var zero types.Hash
+	scratch, err := filepath.Abs(filepath.Join(dir, "scratch"))
+	must(err)
+	must(os.RemoveAll(scratch))
+	must(os.MkdirAll(scratch, 0o755))
 	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -435,7 +442,7 @@ func NewRustNode(bin string, gjson []byte, rsParams map[string]any, keys []*wall
 		so.Close()
 		return nil, zero, &nodeFailure{"rust", err}
 	}
-	r := &RustNode{cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{})}
+	r := &RustNode{cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{}), scratch: scratch}
 	go func() {
 		_ = cmd.Wait() // the status is in cmd.ProcessState
 		close(r.exited)
@@ -504,6 +511,9 @@ func (r *RustNode) end() string {
 		<-r.exited
 	}
 	_ = r.pipe.Close()
+	if err := os.RemoveAll(r.scratch); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
 	return r.cmd.ProcessState.String()
 }
 

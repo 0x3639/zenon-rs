@@ -160,7 +160,7 @@ func run() int {
 	p.forCase(*kcase)
 	cfg := buildGenesis(k, p, genesisSporks)
 	if *kcase == "1.7" {
-		return verdict(emptyLegacyEntry(cfg, p, k, *bin), "genesis with an empty legacy entry")
+		return verdict(emptyLegacyEntry(cfg, p, k, *bin, *dir), "genesis with an empty legacy entry")
 	}
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
@@ -169,7 +169,7 @@ func run() int {
 	must(os.WriteFile(filepath.Join(*dir, "meta.json"), mb, 0o644))
 	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
-	r, rh, err := NewRustNode(*bin, gj, p.rustParams(), k.producers())
+	r, rh, err := NewRustNode(*bin, *dir, gj, p.rustParams(), k.producers())
 	if err == nil && gh != rh {
 		err = errors.New("another genesis hash: " + rh.String())
 	}
@@ -316,7 +316,7 @@ func replay(dir, bin string) error {
 	must(err)
 	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
-	r, _, err := NewRustNode(bin, gj, p.rustParams(), k.producers())
+	r, _, err := NewRustNode(bin, dir, gj, p.rustParams(), k.producers())
 	if err != nil {
 		return err
 	}

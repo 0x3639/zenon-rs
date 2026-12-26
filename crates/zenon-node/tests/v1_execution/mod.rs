@@ -55,7 +55,6 @@ fn broken(reason: impl Display) -> Failure {
 // The import test uses only a part of what the lockstep node needs.
 #[allow(dead_code)]
 pub struct Node {
-    _dir: ScratchDir,
     pub params: Arc<ProtocolParams>,
     pub clock: Arc<MockClock>,
     pub chain: Arc<Chain>,
@@ -64,6 +63,21 @@ pub struct Node {
     bridge: Box<dyn ChainManager>,
     /// Set when the node reports that it cannot go on; a real node stops then.
     fatal: Arc<Mutex<Option<String>>>,
+    /// The last field, because the store writes here until everything above is gone.
+    pub dir: ScratchDir,
+}
+
+/// The pools of a chain refer to each other until the chain is stopped, so without this the store
+/// and its thread would live as long as the process.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let consensus = self.consensus.stop();
+        let chain = self.chain.stop();
+        if !std::thread::panicking() {
+            consensus.expect("stop the consensus");
+            chain.expect("stop the chain");
+        }
+    }
 }
 
 /// Protocol parameters as `rustParams` in `tools/go-oracle/execdiff/driver/setup.go` writes them.
@@ -177,7 +191,6 @@ impl Node {
             tokio_now(),
         ));
         let node = Self {
-            _dir: dir,
             params,
             clock,
             chain,
@@ -185,6 +198,7 @@ impl Node {
             supervisor,
             bridge,
             fatal,
+            dir,
         };
         node.chain.init().map_err(broken)?;
         node.consensus.init().map_err(broken)?;
