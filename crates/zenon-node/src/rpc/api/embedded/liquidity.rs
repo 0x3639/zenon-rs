@@ -178,13 +178,13 @@ impl RpcService for LiquidityApi {
         let api = self.clone();
         builder.method_inline("getLiquidityInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_liquidity_info()?)?)
+            api.get_liquidity_info()
         });
 
         let api = self.clone();
         builder.method_inline("getSecurityInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_security_info()?)?)
+            api.get_security_info()
         });
 
         let api = self.clone();
@@ -193,16 +193,14 @@ impl RpcService for LiquidityApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_liquidity_stake_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            api.get_liquidity_stake_entries_by_address(addr, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
@@ -211,15 +209,13 @@ impl RpcService for LiquidityApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_time_challenges_info()?)?)
+            api.get_time_challenges_info()
         });
     }
 }

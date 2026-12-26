@@ -695,3 +695,4 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `test_detailed_momentum_enrichment_reads_each_momentum_and_token_once`, `test_detailed_momentum_scan_stops_reading_when_the_call_ends`, `test_ledger_reads_do_not_occupy_async_workers` | `zenon-node` `src/rpc/api/tests.rs` | Enriching N blocks costs O(N) reads, ends with its call, and runs outside the async workers |
 | `api::oversized::tests::*` (4) | `zenon-node` `src/rpc/api/oversized.rs` | Single flight and LRU of oversized momentums (`TestPhase7_P740`, `P749`) |
 | `raw::tests::go_len_counter_matches_the_compacted_text` | `zenon-node` `src/rpc/server/raw.rs` | The byte budget counts Go's HTML escapes |
+| `results_*`, `every_recorded_scenario_is_replayed` | `zenon-node` `tests/rpc_v1_parity.rs` | Raw response bytes of every recorded request against `testdata/vectors/rpc_v1_results.json`, which `tools/rpc-oracle-v1` takes from the go-zenon-v1 server |

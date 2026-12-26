@@ -57,7 +57,7 @@ impl RpcService for SporkApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(api.get_all(page_index, page_size)?)?)
+            api.get_all(page_index, page_size)
         });
     }
 }

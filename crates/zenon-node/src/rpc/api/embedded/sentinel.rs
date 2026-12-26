@@ -140,7 +140,7 @@ impl RpcService for SentinelApi {
         builder.method_inline("getByOwner", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let owner: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_owner(owner)?)?)
+            api.get_by_owner(owner)
         });
 
         let api = self.clone();
@@ -148,23 +148,21 @@ impl RpcService for SentinelApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_all_active(page_index, page_size)?,
-            )?)
+            api.get_all_active(page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getDepositedQsr", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_deposited_qsr(addr)?)?)
+            api.get_deposited_qsr(addr)
         });
 
         let api = self.clone();
         builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
@@ -173,9 +171,7 @@ impl RpcService for SentinelApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
     }
 }

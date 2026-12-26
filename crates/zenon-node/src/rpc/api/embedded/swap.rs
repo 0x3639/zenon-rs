@@ -204,19 +204,19 @@ impl RpcService for SwapApi {
         builder.method_inline("getAssetsByKeyIdHash", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_assets_by_key_id_hash(hash)?)?)
+            api.get_assets_by_key_id_hash(hash)
         });
 
         let api = self.clone();
         builder.method_inline("getAssets", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_assets()?)?)
+            api.get_assets()
         });
 
         let api = self.clone();
         builder.method_inline("getLegacyPillars", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_legacy_pillars()?)?)
+            api.get_legacy_pillars()
         });
     }
 }

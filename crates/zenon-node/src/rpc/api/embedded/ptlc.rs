@@ -44,14 +44,14 @@ impl RpcService for PtlcApi {
         builder.method_inline("getById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_id(id)?)?)
+            api.get_by_id(id)
         });
 
         let api = self.clone();
         builder.method_inline("getReclaimLockById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_reclaim_lock_by_id(id)?)?)
+            api.get_reclaim_lock_by_id(id)
         });
     }
 }

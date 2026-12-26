@@ -1,0 +1,451 @@
+//! Byte-for-byte JSON-RPC parity with go-zenon-v1 (`testdata/vectors/rpc_v1_*.json`).
+//!
+//! `tools/rpc-oracle-v1` lets the real go-zenon-v1 node commit a chain and records the raw
+//! responses of its RPC server together with every momentum and its state patch. This suite
+//! commits the same momentums and patches to a zenon-rs chain, sends the same raw requests and
+//! compares the raw response bytes. Nothing is parsed before comparing: key order, escaping,
+//! number formatting, error codes and messages are all part of the contract.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use zenon_chain::{Chain, ChainError, Genesis};
+use zenon_common::cancel::CancellationToken;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::metadata;
+use zenon_common::params::ProtocolParams;
+use zenon_common::types::{Address, Hash};
+use zenon_consensus::{Consensus, ConsensusImpl};
+use zenon_node::rpc::server::RpcContext;
+use zenon_node::rpc::{get_apis, Server};
+use zenon_node::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
+use zenon_nom::{
+    deserialize_account_block, deserialize_momentum, AccountBlockTransaction, DetailedMomentum,
+    Momentum, MomentumTransaction,
+};
+use zenon_p2p::discover::{Node as P2pNode, NodeId};
+use zenon_p2p::{Cap, DiscReason, P2pError, Peer, RemoteAddr, Server as P2pServer};
+use zenon_pillar::Manager as PillarManager;
+use zenon_protocol::{Broadcaster, ProtocolManager, SyncInfo, SyncState};
+use zenon_store::{FlushPolicy, Patch, StoreConfig, VersionedStore};
+use zenon_vm::verifier::Verifier;
+use zenon_vm::{new_supervisor_with_params, Supervisor};
+
+// ---------------------------------------------------------------------------
+// Vector files
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct VectorFile {
+    scenarios: BTreeMap<String, Scenario>,
+}
+
+#[derive(Deserialize)]
+struct Scenario {
+    #[serde(default)]
+    spork_address: String,
+    momentums: Vec<CommittedMomentum>,
+    #[serde(default)]
+    pool: Option<Vec<PoolBlock>>,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct CommittedMomentum {
+    momentum: String,
+    changes: String,
+}
+
+#[derive(Deserialize)]
+struct PoolBlock {
+    block: String,
+    changes: String,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    #[serde(default)]
+    request: String,
+    #[serde(default)]
+    request_hex: String,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    response_len: usize,
+    #[serde(default)]
+    response_sha256: String,
+    #[serde(default)]
+    no_reply: bool,
+}
+
+impl Case {
+    fn request_bytes(&self) -> Vec<u8> {
+        if self.request_hex.is_empty() {
+            self.request.clone().into_bytes()
+        } else {
+            unhex(&self.request_hex)
+        }
+    }
+
+    /// `None` when `reply` is exactly what go-zenon-v1 answered, else what differs.
+    fn mismatch(&self, reply: Option<&[u8]>) -> Option<String> {
+        let Some(got) = reply else {
+            return (!self.no_reply).then(|| format!("no reply, want {}", clip(&self.response)));
+        };
+        if self.no_reply {
+            return Some(format!("want no reply, got {}", clip_bytes(got)));
+        }
+        if !self.response_sha256.is_empty() {
+            let sum = encode_hex(&Sha256::digest(got));
+            return (got.len() != self.response_len || sum != self.response_sha256).then(|| {
+                format!(
+                    "want {} bytes with SHA-256 {}, got {} bytes with {sum}: {}",
+                    self.response_len,
+                    self.response_sha256,
+                    got.len(),
+                    clip_bytes(got)
+                )
+            });
+        }
+        // The build version and commit are this binary's own.
+        let want = self
+            .response
+            .replace("v1.0.0-test", metadata::VERSION)
+            .replace("deadbeef", metadata::commit_hash());
+        if want.as_bytes() == got {
+            return None;
+        }
+        let at = want
+            .bytes()
+            .zip(got.iter().copied())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let from = at.saturating_sub(60);
+        Some(format!(
+            "differs at byte {at}\n    want …{}\n    got  …{}",
+            clip_bytes(&want.as_bytes()[from..]),
+            clip_bytes(&got[from.min(got.len())..])
+        ))
+    }
+}
+
+fn clip(s: &str) -> String {
+    clip_bytes(s.as_bytes())
+}
+
+fn clip_bytes(b: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&b[..b.len().min(260)]).into_owned();
+    if b.len() > 260 {
+        text + "…"
+    } else {
+        text
+    }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    decode_hex(s).expect("vector hex")
+}
+
+fn load(name: &str) -> VectorFile {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/vectors")
+        .join(name);
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_slice(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// A node serving the committed chain
+// ---------------------------------------------------------------------------
+
+struct VectorGenesis {
+    transaction: MomentumTransaction,
+    spork_address: Option<Address>,
+}
+
+impl Genesis for VectorGenesis {
+    fn chain_identifier(&self) -> u64 {
+        self.transaction.momentum.chain_identifier
+    }
+    fn is_genesis_momentum(&self, hash: Hash) -> bool {
+        hash == self.transaction.momentum.hash
+    }
+    fn get_genesis_momentum(&self) -> Momentum {
+        self.transaction.momentum.clone()
+    }
+    fn get_genesis_transaction(&self) -> MomentumTransaction {
+        self.transaction.clone()
+    }
+    fn get_spork_address(&self) -> Option<Address> {
+        self.spork_address
+    }
+}
+
+/// The peers `rpcTestEnv` reports on the Go side.
+#[derive(Debug)]
+struct VectorPeer {
+    id: u8,
+    addr: SocketAddr,
+    name: &'static str,
+}
+
+impl fmt::Display for VectorPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl Peer for VectorPeer {
+    fn id(&self) -> NodeId {
+        NodeId([self.id; 64])
+    }
+    fn name(&self) -> String {
+        self.name.to_owned()
+    }
+    fn caps(&self) -> Vec<Cap> {
+        Vec::new()
+    }
+    fn remote_addr(&self) -> RemoteAddr {
+        RemoteAddr::Tcp(self.addr)
+    }
+    fn disconnect(&self, _reason: DiscReason) {}
+}
+
+struct VectorP2p;
+
+impl P2pServer for VectorP2p {
+    fn start(&self) -> zenon_node::zenon::BoxFuture<'_, Result<(), P2pError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop(&self) -> zenon_node::zenon::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn peers(&self) -> Vec<Arc<dyn Peer>> {
+        vec![
+            Arc::new(VectorPeer {
+                id: 0xab,
+                addr: "10.0.0.2:35995".parse().expect("peer address"),
+                name: "peer-1",
+            }),
+            Arc::new(VectorPeer {
+                id: 0x01,
+                addr: "[2001:db8::7]:35995".parse().expect("peer address"),
+                name: "peer <2> & \u{2028}",
+            }),
+        ]
+    }
+    fn peer_count(&self) -> usize {
+        2
+    }
+    fn add_peer(&self, _node: P2pNode) {}
+    fn self_node(&self) -> P2pNode {
+        P2pNode::new(NodeId([0xcd; 64]), IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0)
+    }
+}
+
+struct VectorBroadcaster;
+
+impl Broadcaster for VectorBroadcaster {
+    fn sync_info(&self) -> SyncInfo {
+        SyncInfo {
+            state: SyncState::SyncDone,
+            current_height: 7,
+            target_height: 9,
+        }
+    }
+    fn ready_to_produce(&self) -> bool {
+        false
+    }
+    fn create_momentum(&self, _transaction: MomentumTransaction, _detailed: DetailedMomentum) {
+        unreachable!("the vectors never produce")
+    }
+    fn create_account_block(&self, _tx: AccountBlockTransaction) -> Result<(), ChainError> {
+        unreachable!("the vectors never publish")
+    }
+}
+
+struct VectorNode {
+    chain: Arc<Chain>,
+    consensus: Arc<ConsensusImpl>,
+    supervisor: Arc<Supervisor>,
+    _dir: ScratchDir,
+}
+
+impl VectorNode {
+    fn replay(scenario: &Scenario) -> Arc<Self> {
+        let dir = ScratchDir::new("zenon-rpc-v1").expect("scratch dir");
+        let store = VersionedStore::open_mem(
+            dir.path(),
+            StoreConfig {
+                hot_cache_bytes: 64 * 1024,
+                redb_cache_bytes: 1024 * 1024,
+                flush_policy: FlushPolicy {
+                    max_count: 1,
+                    ..FlushPolicy::default()
+                },
+                ..StoreConfig::default()
+            },
+        )
+        .expect("store");
+
+        let mut transactions = scenario.momentums.iter().map(|m| {
+            MomentumTransaction::new(
+                deserialize_momentum(&unhex(&m.momentum)).expect("momentum"),
+                Patch::from_dump(&unhex(&m.changes)).expect("momentum patch"),
+            )
+        });
+        let genesis = VectorGenesis {
+            transaction: transactions.next().expect("genesis momentum"),
+            spork_address: (!scenario.spork_address.is_empty()).then(|| {
+                Address::from_bytes(&unhex(&scenario.spork_address)).expect("spork address")
+            }),
+        };
+        let chain = Chain::new(store, "", false, Some(Arc::new(genesis)));
+        chain.init().expect("chain init");
+        {
+            let guard = chain.acquire_insert("vectors");
+            for transaction in transactions {
+                let height = transaction.momentum.height;
+                chain
+                    .add_momentum_transaction(&guard, transaction)
+                    .unwrap_or_else(|e| panic!("commit momentum {height}: {e}"));
+            }
+            for (i, pooled) in scenario.pool.iter().flatten().enumerate() {
+                let transaction = AccountBlockTransaction::new(
+                    deserialize_account_block(&unhex(&pooled.block)).expect("pool block"),
+                    Patch::from_dump(&unhex(&pooled.changes)).expect("pool patch"),
+                );
+                chain
+                    .force_add_account_block_transaction(&guard, transaction)
+                    .unwrap_or_else(|e| panic!("pool block {i}: {e}"));
+            }
+        }
+
+        let consensus = ConsensusImpl::from_chain(Arc::clone(&chain), false);
+        let supervisor = Arc::new(new_supervisor_with_params(
+            Some(Arc::clone(&chain)),
+            Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
+            Arc::clone(chain.params()),
+        ));
+        Arc::new(Self {
+            chain,
+            consensus,
+            supervisor,
+            _dir: dir,
+        })
+    }
+
+    fn serve(self: &Arc<Self>) -> Arc<Server> {
+        let z: Arc<dyn Zenon> = Arc::clone(self) as Arc<dyn Zenon>;
+        let server = Server::new();
+        let p2p: Arc<dyn P2pServer> = Arc::new(VectorP2p);
+        for api in get_apis(&z, Some(p2p), &["ledger", "embedded", "stats"]) {
+            server
+                .register_name(&api.namespace, &*api.service)
+                .expect("register namespace");
+        }
+        server
+    }
+}
+
+impl Zenon for VectorNode {
+    fn init(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn start(&self) -> Result<(), ZenonError> {
+        Ok(())
+    }
+    fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn chain(&self) -> Arc<Chain> {
+        Arc::clone(&self.chain)
+    }
+    fn consensus(&self) -> Arc<dyn Consensus> {
+        Arc::clone(&self.consensus) as Arc<dyn Consensus>
+    }
+    fn verifier(&self) -> Option<Arc<dyn Verifier>> {
+        None
+    }
+    fn protocol(&self) -> Option<Arc<ProtocolManager>> {
+        None
+    }
+    fn producer(&self) -> Option<Arc<dyn PillarManager>> {
+        None
+    }
+    fn config(&self) -> Option<&ZenonConfig> {
+        None
+    }
+    fn broadcaster(&self) -> Arc<dyn Broadcaster> {
+        Arc::new(VectorBroadcaster)
+    }
+    fn supervisor(&self) -> Arc<Supervisor> {
+        Arc::clone(&self.supervisor)
+    }
+    fn params(&self) -> Arc<ProtocolParams> {
+        Arc::clone(self.chain.params())
+    }
+}
+
+/// Sends every request of `scenario` and fails listing all differing responses.
+async fn assert_scenario(file: &str, name: &str) {
+    let vectors = load(file);
+    let scenario = vectors
+        .scenarios
+        .get(name)
+        .unwrap_or_else(|| panic!("{file} has no scenario {name}"));
+    assert!(!scenario.cases.is_empty(), "{name} has no cases");
+    let node = VectorNode::replay(scenario);
+    let server = node.serve();
+
+    let mut failures = Vec::new();
+    for case in &scenario.cases {
+        let request = case.request_bytes();
+        let reply = server
+            .serve_single_request_bytes(RpcContext::new(CancellationToken::new()), &request)
+            .await;
+        // The transport ends each HTTP reply with a newline that the dispatcher does not write.
+        let reply = reply.as_deref().map(|r| r.strip_suffix(b"\n").unwrap_or(r));
+        if let Some(diff) = case.mismatch(reply) {
+            failures.push(format!("{}\n  {diff}", clip_bytes(&request)));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{name}: {} of {} responses differ from go-zenon-v1:\n{}",
+        failures.len(),
+        scenario.cases.len(),
+        failures.join("\n")
+    );
+}
+
+macro_rules! scenario_tests {
+    ($file:literal: $($test:ident => $scenario:literal),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $test() {
+                assert_scenario($file, $scenario).await;
+            }
+        )+
+
+        #[test]
+        fn every_recorded_scenario_is_replayed() {
+            let recorded: Vec<String> = load($file).scenarios.into_keys().collect();
+            let mut replayed = vec![$($scenario.to_owned()),+];
+            replayed.sort();
+            assert_eq!(recorded, replayed);
+        }
+    };
+}
+
+scenario_tests! { "rpc_v1_results.json":
+    results_on_a_fresh_chain => "fresh",
+    results_under_dynamic_plasma => "dynamic_plasma",
+    results_cut_at_the_response_budget => "budget",
+}

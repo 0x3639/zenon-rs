@@ -2,7 +2,7 @@
 //!
 //! 1:1 port of Go `rpc/server/server.go`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -137,7 +137,7 @@ impl Server {
     }
 
     /// Returns registered modules (`name -> "1.0"`).
-    pub fn modules(&self) -> HashMap<String, String> {
+    pub fn modules(&self) -> BTreeMap<String, String> {
         self.services.modules()
     }
 
@@ -291,8 +291,7 @@ impl RpcService for RpcMetadataService {
         let services = Arc::clone(&self.services);
         builder.method("modules", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            let modules = services.modules();
-            Ok(serde_json::to_value(modules)?)
+            Ok(services.modules())
         });
     }
 }

@@ -206,7 +206,7 @@ impl RpcService for StakeApi {
         builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
@@ -215,9 +215,7 @@ impl RpcService for StakeApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
         let api = self.clone();
@@ -226,9 +224,7 @@ impl RpcService for StakeApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            api.get_entries_by_address(addr, page_index, page_size)
         });
     }
 }

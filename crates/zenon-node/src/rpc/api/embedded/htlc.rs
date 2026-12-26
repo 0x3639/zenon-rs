@@ -50,14 +50,14 @@ impl RpcService for HtlcApi {
         builder.method_inline("getById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_id(id)?)?)
+            api.get_by_id(id)
         });
 
         let api = self.clone();
         builder.method_inline("getProxyUnlockStatus", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_proxy_unlock_status(addr)?)?)
+            api.get_proxy_unlock_status(addr)
         });
     }
 }

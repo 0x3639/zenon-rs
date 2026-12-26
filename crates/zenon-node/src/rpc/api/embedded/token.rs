@@ -92,7 +92,7 @@ impl RpcService for TokenApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(api.get_all(page_index, page_size)?)?)
+            api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
@@ -101,16 +101,14 @@ impl RpcService for TokenApi {
             let owner: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_by_owner(owner, page_index, page_size)?,
-            )?)
+            api.get_by_owner(owner, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getByZts", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_zts(zts)?)?)
+            api.get_by_zts(zts)
         });
     }
 }

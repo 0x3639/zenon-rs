@@ -472,14 +472,14 @@ impl RpcService for PillarApi {
         builder.method_inline("getDepositedQsr", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_deposited_qsr(addr)?)?)
+            api.get_deposited_qsr(addr)
         });
 
         let api = self.clone();
         builder.method_inline("getUncollectedReward", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_uncollected_reward(addr)?)?)
+            api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
@@ -488,15 +488,13 @@ impl RpcService for PillarApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_frontier_reward_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getQsrRegistrationCost", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_qsr_registration_cost()?)?)
+            api.get_qsr_registration_cost()
         });
 
         let api = self.clone();
@@ -504,35 +502,35 @@ impl RpcService for PillarApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(api.get_all(page_index, page_size)?)?)
+            api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getByOwner", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_owner(addr)?)?)
+            api.get_by_owner(addr)
         });
 
         let api = self.clone();
         builder.method_inline("getByName", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let name: String = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_by_name(&name)?)?)
+            api.get_by_name(&name)
         });
 
         let api = self.clone();
         builder.method_inline("checkNameAvailability", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let name: String = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.check_name_availability(&name)?)?)
+            api.check_name_availability(&name)
         });
 
         let api = self.clone();
         builder.method_inline("getDelegatedPillar", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_delegated_pillar(addr)?)?)
+            api.get_delegated_pillar(addr)
         });
 
         let api = self.clone();
@@ -541,9 +539,7 @@ impl RpcService for PillarApi {
             let name: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_pillar_epoch_history(&name, page_index, page_size)?,
-            )?)
+            api.get_pillar_epoch_history(&name, page_index, page_size)
         });
 
         let api = self.clone();
@@ -552,9 +548,7 @@ impl RpcService for PillarApi {
             let epoch: u64 = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(api.get_pillars_history_by_epoch(
-                epoch, page_index, page_size,
-            )?)?)
+            api.get_pillars_history_by_epoch(epoch, page_index, page_size)
         });
     }
 }

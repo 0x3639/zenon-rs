@@ -142,13 +142,18 @@ impl JsonRpcMessage {
 
     pub fn response(&self, result: &impl Serialize) -> Self {
         match RawJson::from_serialize(result) {
-            Ok(enc) => Self {
-                version: VSN.to_owned(),
-                id: self.id.clone(),
-                result: Some(enc),
-                ..Self::default()
-            },
+            Ok(enc) => self.raw_response(enc),
             Err(err) => self.error_response(&RpcCallError::default_code(err.to_string())),
+        }
+    }
+
+    /// Answers with an already encoded result.
+    pub fn raw_response(&self, result: RawJson) -> Self {
+        Self {
+            version: VSN.to_owned(),
+            id: self.id.clone(),
+            result: Some(result),
+            ..Self::default()
         }
     }
 

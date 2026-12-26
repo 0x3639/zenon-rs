@@ -13,8 +13,8 @@ use zenon_common::types::{AccountHeader, Address, Hash, HashHeight, ZenonTokenSt
 use zenon_nom::{
     is_send_block, AccountBlock as NomAccountBlock, AccountBlockMarshal as NomAccountBlockMarshal,
     DetailedMomentum as NomDetailedMomentum, Momentum as NomMomentum,
-    MomentumHeader as NomMomentumHeader, BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
-    MAX_AMOUNT_DIGITS,
+    MomentumHeader as NomMomentumHeader, NullDataAccountBlock, BLOCK_TYPE_CONTRACT_SEND,
+    BLOCK_TYPE_GENESIS_RECEIVE, MAX_AMOUNT_DIGITS,
 };
 
 use crate::rpc::api::errors::err_detailed_momentum_too_large;
@@ -290,9 +290,9 @@ pub struct AccountBlockMarshal {
 impl Serialize for AccountBlockMarshal {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
-        struct Wire<'a> {
+        struct Wire<'a, B: Serialize> {
             #[serde(flatten)]
-            block: &'a NomAccountBlockMarshal,
+            block: B,
             #[serde(rename = "token")]
             token_info: &'a Option<TokenMarshal>,
             #[serde(rename = "confirmationDetail")]
@@ -300,20 +300,24 @@ impl Serialize for AccountBlockMarshal {
             #[serde(rename = "pairedAccountBlock")]
             paired_account_block: &'a Option<Box<AccountBlockMarshal>>,
         }
-        let wire = Wire {
-            block: &self.block,
-            token_info: &self.token_info,
-            confirmation_detail: &self.confirmation_detail,
-            paired_account_block: &self.paired_account_block,
-        };
-        if !self.data_is_null || !self.block.data.is_empty() {
-            return wire.serialize(serializer);
+        fn write<S: Serializer>(
+            ab: &AccountBlockMarshal,
+            block: impl Serialize,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            Wire {
+                block,
+                token_info: &ab.token_info,
+                confirmation_detail: &ab.confirmation_detail,
+                paired_account_block: &ab.paired_account_block,
+            }
+            .serialize(serializer)
         }
-        let mut val = serde_json::to_value(&wire).map_err(serde::ser::Error::custom)?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("data".to_owned(), serde_json::Value::Null);
+        if self.data_is_null {
+            write(self, NullDataAccountBlock(&self.block), serializer)
+        } else {
+            write(self, &self.block, serializer)
         }
-        val.serialize(serializer)
     }
 }
 
@@ -654,8 +658,21 @@ pub struct AccountInfo {
     pub address: Address,
     #[serde(rename = "accountHeight")]
     pub account_height: u64,
-    #[serde(rename = "balanceInfoMap")]
+    #[serde(rename = "balanceInfoMap", serialize_with = "ordered_by_token_text")]
     pub balance_info_map: BTreeMap<ZenonTokenStandard, BalanceInfo>,
+}
+
+/// Go orders the keys of an encoded map by their text; a token standard's bech32 text
+/// does not sort like its bytes.
+fn ordered_by_token_text<S: Serializer>(
+    map: &BTreeMap<ZenonTokenStandard, BalanceInfo>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let by_text: BTreeMap<String, &BalanceInfo> = map
+        .iter()
+        .map(|(zts, info)| (zts.to_string(), info))
+        .collect();
+    by_text.serialize(serializer)
 }
 
 /// One entry of `AccountInfo.balanceInfoMap`.

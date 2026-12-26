@@ -408,7 +408,7 @@ impl RpcService for PlasmaApi {
         builder.method_inline("get", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get(addr)?)?)
+            api.get(addr)
         });
 
         let api = self.clone();
@@ -417,24 +417,20 @@ impl RpcService for PlasmaApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_entries_by_address(addr, page_index, page_size)?,
-            )?)
+            api.get_entries_by_address(addr, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getRequiredPoWForAccountBlock", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let param: GetRequiredParam = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(
-                api.get_required_pow_for_account_block(param)?,
-            )?)
+            api.get_required_pow_for_account_block(param)
         });
 
         let api = self.clone();
         builder.method_inline("getVariables", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_variables()?)?)
+            api.get_variables()
         });
     }
 }

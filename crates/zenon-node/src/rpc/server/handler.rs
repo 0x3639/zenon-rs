@@ -430,7 +430,7 @@ impl Handler {
             .call_method(cp.ctx.clone(), &msg.method, Args::new(args))
             .await
         {
-            Ok(res) => msg.response(&res),
+            Ok(res) => msg.raw_response(res),
             Err(err) => msg.error_response(&err),
         };
         self.metrics.inc_request(answer.error.is_none());

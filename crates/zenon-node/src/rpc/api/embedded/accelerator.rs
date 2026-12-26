@@ -247,28 +247,28 @@ impl RpcService for AcceleratorApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(api.get_all(page_index, page_size)?)?)
+            api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getProjectById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_project_by_id(id)?)?)
+            api.get_project_by_id(id)
         });
 
         let api = self.clone();
         builder.method_inline("getPhaseById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_phase_by_id(id)?)?)
+            api.get_phase_by_id(id)
         });
 
         let api = self.clone();
         builder.method_inline("getVoteBreakdown", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_vote_breakdown(id)?)?)
+            api.get_vote_breakdown(id)
         });
 
         let api = self.clone();
@@ -276,7 +276,7 @@ impl RpcService for AcceleratorApi {
             check_max_args(&args, 2)?;
             let name: String = decode_arg(&args, 0)?;
             let hashes: Vec<Hash> = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(api.get_pillar_votes(&name, &hashes)?)?)
+            api.get_pillar_votes(&name, &hashes)
         });
     }
 }

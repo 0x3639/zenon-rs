@@ -579,27 +579,21 @@ impl RpcService for LedgerApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_unconfirmed_blocks_by_address(addr, page_index, page_size)?,
-            )?)
+            m(ctx).get_unconfirmed_blocks_by_address(addr, page_index, page_size)
         });
 
         let m = make.clone();
         builder.method("getFrontierAccountBlock", move |ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_frontier_account_block(addr)?,
-            )?)
+            m(ctx).get_frontier_account_block(addr)
         });
 
         let m = make.clone();
         builder.method("getAccountBlockByHash", move |ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_account_block_by_hash(hash)?,
-            )?)
+            m(ctx).get_account_block_by_hash(hash)
         });
 
         let m = make.clone();
@@ -608,9 +602,7 @@ impl RpcService for LedgerApi {
             let addr: Address = decode_arg(&args, 0)?;
             let height: u64 = decode_arg(&args, 1)?;
             let count: u64 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_account_blocks_by_height(addr, height, count)?,
-            )?)
+            m(ctx).get_account_blocks_by_height(addr, height, count)
         });
 
         let m = make.clone();
@@ -619,18 +611,14 @@ impl RpcService for LedgerApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(m(ctx).get_account_blocks_by_page(
-                addr, page_index, page_size,
-            )?)?)
+            m(ctx).get_account_blocks_by_page(addr, page_index, page_size)
         });
 
         let m = make.clone();
         builder.method("getAccountInfoByAddress", move |ctx, args| {
             check_max_args(&args, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_account_info_by_address(addr)?,
-            )?)
+            m(ctx).get_account_info_by_address(addr)
         });
 
         let m = make.clone();
@@ -639,29 +627,27 @@ impl RpcService for LedgerApi {
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_unreceived_blocks_by_address(addr, page_index, page_size)?,
-            )?)
+            m(ctx).get_unreceived_blocks_by_address(addr, page_index, page_size)
         });
 
         let m = make.clone();
         builder.method("getFrontierMomentum", move |ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(m(ctx).get_frontier_momentum()?)?)
+            m(ctx).get_frontier_momentum()
         });
 
         let m = make.clone();
         builder.method("getMomentumBeforeTime", move |ctx, args| {
             check_max_args(&args, 1)?;
             let ts: i64 = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(m(ctx).get_momentum_before_time(ts)?)?)
+            m(ctx).get_momentum_before_time(ts)
         });
 
         let m = make.clone();
         builder.method("getMomentumByHash", move |ctx, args| {
             check_max_args(&args, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(m(ctx).get_momentum_by_hash(hash)?)?)
+            m(ctx).get_momentum_by_hash(hash)
         });
 
         let m = make.clone();
@@ -669,9 +655,7 @@ impl RpcService for LedgerApi {
             check_max_args(&args, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_momentums_by_height(height, count)?,
-            )?)
+            m(ctx).get_momentums_by_height(height, count)
         });
 
         let m = make.clone();
@@ -679,9 +663,7 @@ impl RpcService for LedgerApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_momentums_by_page(page_index, page_size)?,
-            )?)
+            m(ctx).get_momentums_by_page(page_index, page_size)
         });
 
         let m = make;
@@ -689,9 +671,7 @@ impl RpcService for LedgerApi {
             check_max_args(&args, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                m(ctx).get_detailed_momentums_by_height(height, count)?,
-            )?)
+            m(ctx).get_detailed_momentums_by_height(height, count)
         });
     }
 }

@@ -784,25 +784,25 @@ impl RpcService for BridgeApi {
         let api = self.clone();
         builder.method_inline("getBridgeInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_bridge_info()?)?)
+            api.get_bridge_info()
         });
 
         let api = self.clone();
         builder.method_inline("getSecurityInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_security_info()?)?)
+            api.get_security_info()
         });
 
         let api = self.clone();
         builder.method_inline("getOrchestratorInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_orchestrator_info()?)?)
+            api.get_orchestrator_info()
         });
 
         let api = self.clone();
         builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(api.get_time_challenges_info()?)?)
+            api.get_time_challenges_info()
         });
 
         let api = self.clone();
@@ -810,9 +810,7 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let network_class: u32 = decode_arg(&args, 0)?;
             let chain_id: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_network_info(network_class, chain_id)?,
-            )?)
+            api.get_network_info(network_class, chain_id)
         });
 
         let api = self.clone();
@@ -820,16 +818,14 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_all_networks(page_index, page_size)?,
-            )?)
+            api.get_all_networks(page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getWrapTokenRequestById", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_wrap_token_request_by_id(id)?)?)
+            api.get_wrap_token_request_by_id(id)
         });
 
         let api = self.clone();
@@ -837,9 +833,7 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_all_wrap_token_requests(page_index, page_size)?,
-            )?)
+            api.get_all_wrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
@@ -848,9 +842,7 @@ impl RpcService for BridgeApi {
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_all_wrap_token_requests_by_to_address(&to_address, page_index, page_size)?,
-            )?)
+            api.get_all_wrap_token_requests_by_to_address(&to_address, page_index, page_size)
         });
 
         let api = self.clone();
@@ -863,15 +855,13 @@ impl RpcService for BridgeApi {
                 let chain_id: u32 = decode_arg(&args, 2)?;
                 let page_index: u32 = decode_arg(&args, 3)?;
                 let page_size: u32 = decode_arg(&args, 4)?;
-                Ok(serde_json::to_value(
-                    api.get_all_wrap_token_requests_by_to_address_network_class_and_chain_id(
-                        &to_address,
-                        network_class,
-                        chain_id,
-                        page_index,
-                        page_size,
-                    )?,
-                )?)
+                api.get_all_wrap_token_requests_by_to_address_network_class_and_chain_id(
+                    &to_address,
+                    network_class,
+                    chain_id,
+                    page_index,
+                    page_size,
+                )
             },
         );
 
@@ -880,9 +870,7 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_all_unsigned_wrap_token_requests(page_index, page_size)?,
-            )?)
+            api.get_all_unsigned_wrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
@@ -890,9 +878,7 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let tx_hash: Hash = decode_arg(&args, 0)?;
             let log_index: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_unwrap_token_request_by_hash_and_log(tx_hash, log_index)?,
-            )?)
+            api.get_unwrap_token_request_by_hash_and_log(tx_hash, log_index)
         });
 
         let api = self.clone();
@@ -900,9 +886,7 @@ impl RpcService for BridgeApi {
             check_max_args(&args, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
-            Ok(serde_json::to_value(
-                api.get_all_unwrap_token_requests(page_index, page_size)?,
-            )?)
+            api.get_all_unwrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
@@ -911,20 +895,14 @@ impl RpcService for BridgeApi {
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
-            Ok(serde_json::to_value(
-                api.get_all_unwrap_token_requests_by_to_address(
-                    &to_address,
-                    page_index,
-                    page_size,
-                )?,
-            )?)
+            api.get_all_unwrap_token_requests_by_to_address(&to_address, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method_inline("getFeeTokenPair", move |_ctx, args| {
             check_max_args(&args, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
-            Ok(serde_json::to_value(api.get_fee_token_pair(zts)?)?)
+            api.get_fee_token_pair(zts)
         });
     }
 }

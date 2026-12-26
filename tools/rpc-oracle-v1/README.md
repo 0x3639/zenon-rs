@@ -1,0 +1,24 @@
+# rpc-oracle-v1
+
+Generates `testdata/vectors/rpc_v1_*.json`: raw JSON-RPC requests with the exact bytes the
+go-zenon-v1 server (`dev`, `5bc3368`) answers. `crates/zenon-node/tests/rpc_v1_parity.rs` replays
+them against the Rust server and fails on any byte that differs.
+
+```sh
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/rpc-oracle-v1/run.sh                # write the vectors
+GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/rpc-oracle-v1/run.sh --check-repro  # 0 diff against them
+```
+
+The `*_test.go` files belong to package `rpc_test` of go-zenon-v1 and only build inside its
+`internal/rpc` directory; `run.sh` exports the pinned commit to a temporary directory and copies
+them there. They reuse that package's own test environment.
+
+A scenario is a chain that go-zenon-v1 committed itself, dumped as momentum protobufs and state
+patches, plus account blocks left in the pool and a list of request/response pairs. Contract
+state that would take thousands of transactions to build is written straight into the genesis
+patch with go-zenon-v1's own ABI encoders and key builders. Responses above 128 KiB are recorded
+as length and SHA-256. Requests and responses are stored as text, or as hex when they are not
+valid UTF-8.
+
+The values that depend on the build (`version` and `commit` in `stats.processInfo`) are the test
+binary's; the Rust test substitutes its own.

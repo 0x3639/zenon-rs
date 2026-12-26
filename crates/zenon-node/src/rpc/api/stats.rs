@@ -182,7 +182,7 @@ impl RpcService for StatsApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         builder.method_async("osInfo", move |_ctx, args| async move {
             check_max_args(&args, 0)?;
-            Ok(serde_json::to_value(StatsApi::os_info().await)?)
+            Ok(StatsApi::os_info().await)
         });
 
         let z = Arc::clone(&self.z);
@@ -190,7 +190,7 @@ impl RpcService for StatsApi {
         builder.method_inline("processInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
-            Ok(serde_json::to_value(api.process_info())?)
+            Ok(api.process_info())
         });
 
         let z = Arc::clone(&self.z);
@@ -198,7 +198,7 @@ impl RpcService for StatsApi {
         builder.method_inline("networkInfo", move |_ctx, args| {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
-            Ok(serde_json::to_value(api.network_info()?)?)
+            api.network_info()
         });
 
         let z = Arc::clone(&self.z);
@@ -207,7 +207,7 @@ impl RpcService for StatsApi {
             check_max_args(&args, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             let wire: SyncInfoWire = api.sync_info().into();
-            Ok(serde_json::to_value(wire)?)
+            Ok(wire)
         });
     }
 }

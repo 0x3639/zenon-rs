@@ -62,7 +62,7 @@ impl RpcService for TestEchoService {
             let b: i64 = decode_arg(&args, 1)?;
             Ok(json!(a + b))
         });
-        builder.method("panicMethod", |_ctx, _args| {
+        builder.method("panicMethod", |_ctx, _args| -> Result<(), RpcCallError> {
             panic!("boom in handler");
         });
         builder.method_async("slow", |ctx, args| async move {

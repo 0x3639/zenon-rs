@@ -2,7 +2,7 @@
 //!
 //! 1:1 port of Go `rpc/server/service.go`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 
 use crate::BoxFuture;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::Value;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
@@ -117,9 +118,11 @@ impl Args {
     }
 }
 
-/// Async method handler function type.
-pub type MethodHandlerFn =
-    Arc<dyn Fn(RpcContext, Args) -> BoxFuture<'static, Result<Value, RpcCallError>> + Send + Sync>;
+/// Async method handler function type. The result is already encoded: Go writes an object's
+/// members in struct declaration order, which any detour over a `serde_json::Value` loses.
+pub type MethodHandlerFn = Arc<
+    dyn Fn(RpcContext, Args) -> BoxFuture<'static, Result<RawJson, RpcCallError>> + Send + Sync,
+>;
 
 /// Async subscription handler function type.
 pub type SubscriptionHandlerFn = Arc<
@@ -141,7 +144,7 @@ impl Callback {
         ctx: RpcContext,
         method: &str,
         args: Args,
-    ) -> Result<Value, RpcCallError> {
+    ) -> Result<RawJson, RpcCallError> {
         let Self::Method(f) = self else {
             return Err(RpcCallError::method_not_found(method));
         };
@@ -187,6 +190,10 @@ impl Callback {
     }
 }
 
+fn encode_result<R: Serialize>(result: Result<R, RpcCallError>) -> Result<RawJson, RpcCallError> {
+    Ok(RawJson::from_serialize(&result?)?)
+}
+
 /// Polls a boxed future, turning a panic inside `poll` into `Err(payload)`.
 struct CatchUnwind<F>(F);
 
@@ -228,19 +235,20 @@ impl ServiceBuilder {
     /// Registers a synchronous RPC method.
     ///
     /// Synchronous handlers (ledger/database reads such as
-    /// `ledger.getDetailedMomentumsByHeight`) run on Tokio's blocking pool via
-    /// `spawn_blocking`, so heavy calls never starve the async worker threads that serve
-    /// timers, WebSocket pings, P2P, and trivial calls. Panics are re-raised on the
+    /// `ledger.getDetailedMomentumsByHeight`) and the encoding of their results run on Tokio's
+    /// blocking pool via `spawn_blocking`, so heavy calls never starve the async worker threads
+    /// that serve timers, WebSocket pings, P2P, and trivial calls. Panics are re-raised on the
     /// awaiting task and caught by [`Callback::call_method`].
-    pub fn method<F>(&mut self, name: impl Into<String>, f: F)
+    pub fn method<F, R>(&mut self, name: impl Into<String>, f: F)
     where
-        F: Fn(RpcContext, Args) -> Result<Value, RpcCallError> + Send + Sync + 'static,
+        F: Fn(RpcContext, Args) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        R: Serialize,
     {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
             let f = Arc::clone(&f);
             Box::pin(async move {
-                match tokio::task::spawn_blocking(move || f(ctx, args)).await {
+                match tokio::task::spawn_blocking(move || encode_result(f(ctx, args))).await {
                     Ok(res) => res,
                     Err(join_err) if join_err.is_panic() => {
                         std::panic::resume_unwind(join_err.into_panic())
@@ -257,29 +265,31 @@ impl ServiceBuilder {
     /// (no `spawn_blocking` hop). Use it only for handlers of small constant cost: while one runs,
     /// its worker thread serves nothing else. A handler whose cost grows with the chain or with
     /// its arguments belongs in [`Self::method`].
-    pub fn method_inline<F>(&mut self, name: impl Into<String>, f: F)
+    pub fn method_inline<F, R>(&mut self, name: impl Into<String>, f: F)
     where
-        F: Fn(RpcContext, Args) -> Result<Value, RpcCallError> + Send + Sync + 'static,
+        F: Fn(RpcContext, Args) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        R: Serialize,
     {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
             let f = Arc::clone(&f);
-            Box::pin(async move { f(ctx, args) })
+            Box::pin(async move { encode_result(f(ctx, args)) })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
     }
 
     /// Registers an asynchronous RPC method.
-    pub fn method_async<F, Fut>(&mut self, name: impl Into<String>, f: F)
+    pub fn method_async<F, Fut, R>(&mut self, name: impl Into<String>, f: F)
     where
         F: Fn(RpcContext, Args) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Value, RpcCallError>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<R, RpcCallError>> + Send + 'static,
+        R: Serialize,
     {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
             let f = Arc::clone(&f);
-            Box::pin(async move { f(ctx, args).await })
+            Box::pin(async move { encode_result(f(ctx, args).await) })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
@@ -462,8 +472,8 @@ impl ServiceRegistry {
             .cloned()
     }
 
-    /// Lists registered namespace names mapped to `"1.0"`.
-    pub fn modules(&self) -> HashMap<String, String> {
+    /// Lists registered namespace names mapped to `"1.0"`, in name order like a Go map in JSON.
+    pub fn modules(&self) -> BTreeMap<String, String> {
         let services = self.services.lock();
         services
             .keys()
