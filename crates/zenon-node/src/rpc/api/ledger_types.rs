@@ -20,6 +20,7 @@ use zenon_nom::{
 
 use crate::rpc::api::errors::err_detailed_momentum_too_large;
 use crate::rpc::api::oversized::OversizedMomentums;
+use crate::rpc::api::utils::newest_page;
 use crate::rpc::server::{GoLenCounter, RpcCallError, RpcContext};
 
 /// Momentum-store reads behind the ledger RPC wire conversions (implemented by every
@@ -32,12 +33,6 @@ pub trait LedgerReads {
         &self,
         height: u64,
     ) -> Result<Option<NomMomentumHeader>, ChainError>;
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError>;
     fn get_account_block(
         &self,
         header: AccountHeader,
@@ -70,14 +65,6 @@ impl<S: KvRead> LedgerReads for MomentumStore<S> {
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
         MomentumStore::get_momentum_by_height(self, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        MomentumStore::get_momentums_by_height(self, height, higher, count)
     }
     fn get_account_block(
         &self,
@@ -826,10 +813,6 @@ pub fn ledger_momentum_to_rpc(m: NomMomentum) -> Momentum {
     Momentum { inner: m, producer }
 }
 
-pub fn ledger_momentums_to_rpc(list: Vec<NomMomentum>) -> Vec<Momentum> {
-    list.into_iter().map(ledger_momentum_to_rpc).collect()
-}
-
 /// Enriches the account blocks of one RPC call with their token, confirmation and paired block
 /// (go-zenon-v1 `accountBlockFormatCache`).
 ///
@@ -982,6 +965,51 @@ pub fn ledger_account_blocks_to_rpc(
         list.push(formatter.format(block));
     }
     Ok(list)
+}
+
+/// `count` momentums from `height` on.
+pub(crate) fn momentums_by_height(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    height: u64,
+    count: u64,
+) -> Result<MomentumList, RpcCallError> {
+    momentum_list(ctx, store, |total| (height..=total).take(count as usize))
+}
+
+/// One page of momentums, the newest first.
+pub(crate) fn momentums_by_page(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    index: u32,
+    size: u32,
+) -> Result<MomentumList, RpcCallError> {
+    momentum_list(ctx, store, |total| newest_page(total, index, size).rev())
+}
+
+/// The momentums at the heights that `select` picks below the frontier, up to the first one that
+/// the store has lost.
+fn momentum_list<H: Iterator<Item = u64>>(
+    ctx: &RpcContext,
+    store: &dyn LedgerReads,
+    select: impl FnOnce(u64) -> H,
+) -> Result<MomentumList, RpcCallError> {
+    let frontier = store
+        .get_frontier_identifier()
+        .map_err(RpcCallError::from_display)?;
+    let mut list = Vec::new();
+    for height in select(frontier.height) {
+        ctx.check()?;
+        let momentum = store.get_momentum_by_height(height);
+        let Some(momentum) = momentum.map_err(RpcCallError::from_display)? else {
+            break;
+        };
+        list.push(ledger_momentum_to_rpc(momentum));
+    }
+    Ok(MomentumList {
+        list,
+        count: frontier.height as usize,
+    })
 }
 
 /// Bytes reserved for `{"list":[],"count":...,"more":true}` in the byte budget.

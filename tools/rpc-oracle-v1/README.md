@@ -27,6 +27,9 @@ valid UTF-8.
 the block that go-zenon-v1's parser makes of them, as protobuf, or its error.
 `rpc_vectors_block_param_test.go` belongs to package `rpc` to reach that parser.
 
+`rpc_v1_lost_momentum.json` is one more scenario, whose chain has lost a momentum. The Rust node's
+append-only momentum log cannot lose one, so a unit test replays it on a store in memory.
+
 `rpc_v1_http.json` has whole HTTP connections: the bytes sent, the bytes that come back with the
 `Date` value masked, and whether the connection is kept. A gzip reply is stored by its head and
 uncompressed body. The same file lists how Go writes dates and takes request targets apart.

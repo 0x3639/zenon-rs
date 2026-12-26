@@ -12,26 +12,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zenon_abi::definition::TokenInfo;
+use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError};
+use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::WireInt;
+use zenon_common::storage::{KvWrite as _, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
     AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
 };
 use zenon_genesis::mock as g;
 use zenon_nom::{
-    AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
+    deserialize_momentum, AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
     Momentum as NomMomentum, MomentumHeader, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
     MAX_AMOUNT_DIGITS,
 };
 use zenon_p2p::RemoteAddr;
+use zenon_store::Patch;
 
 use crate::rpc::api::errors::err_detailed_momentum_too_large;
 use crate::rpc::api::ledger::{LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE};
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
-    AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentum, DetailedMomentumList,
-    LedgerReads, MomentumList, DETAILED_MOMENTUMS_ENVELOPE_BYTES,
+    momentums_by_height, momentums_by_page, AccountBlock, AccountBlockList, BalanceInfo,
+    DetailedMomentum, DetailedMomentumList, LedgerReads, MomentumList,
+    DETAILED_MOMENTUMS_BYTE_BUDGET, DETAILED_MOMENTUMS_ENVELOPE_BYTES,
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
@@ -492,7 +497,6 @@ const RECEIVE_MOMENTUM_HEIGHT: u64 = 2 + BUDGET_FIXTURE_MOMENTUMS as u64;
 #[derive(Default)]
 struct BudgetCounts {
     momentums: usize,
-    bulk: usize,
     read: usize,
     paired: usize,
     prefetched: usize,
@@ -521,15 +525,6 @@ impl LedgerReads for CountingReads {
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
         self.counts.lock().momentums += 1;
         LedgerReads::get_momentum_by_height(&self.inner, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        self.counts.lock().bulk += 1;
-        LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)
     }
     fn get_account_block(
         &self,
@@ -727,7 +722,6 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
             assert!(got.more, "budget={budget}");
             let c = counts.lock();
             assert_eq!(c.momentums, want + 1);
-            assert_eq!(c.bulk, 0);
             assert_eq!(c.prefetched, 0);
             let encoded = serde_json::to_vec(&got.list).unwrap();
             assert!(encoded.len() <= budget);
@@ -749,8 +743,77 @@ fn test_detailed_momentums_by_height_stops_at_byte_budget() {
     assert_eq!(got.list.len(), BUDGET_FIXTURE_MOMENTUMS);
     assert!(!got.more);
     assert_eq!(counts.lock().momentums, BUDGET_FIXTURE_MOMENTUMS);
-    assert_eq!(counts.lock().bulk, 0);
     mock.stop_panic();
+}
+
+/// Like go-zenon-v1, every list of momentums ends where the store has lost one, whichever way it
+/// runs. The node's own store cannot lose one, so this chain is in memory.
+#[test]
+fn test_momentum_lists_end_at_a_lost_momentum() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/vectors/rpc_v1_lost_momentum.json"
+    );
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let recorded = &file["scenarios"]["lost_momentum"];
+    let hex = |v: &serde_json::Value| decode_hex(v.as_str().unwrap()).unwrap();
+
+    let mut kv = MemKv::new();
+    for committed in recorded["momentums"].as_array().unwrap() {
+        let bytes = hex(&committed["momentum"]);
+        let mut store = MomentumStore::new(None, kv);
+        let id = deserialize_momentum(&bytes).unwrap().identifier();
+        store.set_frontier(id, &bytes).unwrap();
+        kv = store.into_inner();
+        for (key, value) in Patch::from_dump(&hex(&committed["changes"]))
+            .unwrap()
+            .iter()
+        {
+            match value {
+                Some(value) => kv.put(key, value).unwrap(),
+                None => kv.delete(key).unwrap(),
+            }
+        }
+    }
+    let store = MomentumStore::new(None, kv);
+    assert_eq!(store.get_momentum_by_height(3).unwrap(), None);
+
+    let ctx = RpcContext::default();
+    let mut compared = 0;
+    for case in recorded["cases"].as_array().unwrap() {
+        let request: serde_json::Value =
+            serde_json::from_str(case["request"].as_str().unwrap()).unwrap();
+        let param = |i: usize| request["params"][i].as_u64().unwrap();
+        let (a, b) = (param(0), param(1));
+        let got = match request["method"].as_str().unwrap() {
+            "ledger.getMomentumsByPage" => {
+                serde_json::to_string(&momentums_by_page(&ctx, &store, a as u32, b as u32).unwrap())
+            }
+            // Refused before the store is read.
+            _ if a == 0 => continue,
+            "ledger.getMomentumsByHeight" => {
+                serde_json::to_string(&momentums_by_height(&ctx, &store, a, b).unwrap())
+            }
+            "ledger.getDetailedMomentumsByHeight" => {
+                let (oversized, budget) = (
+                    OversizedMomentums::default(),
+                    DETAILED_MOMENTUMS_BYTE_BUDGET,
+                );
+                serde_json::to_string(
+                    &detailed_momentums_by_height(&ctx, &store, &oversized, a, b, budget).unwrap(),
+                )
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        let reply = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+            request["id"],
+            got.unwrap()
+        );
+        assert_eq!(reply, case["response"].as_str().unwrap(), "{request}");
+        compared += 1;
+    }
+    assert_eq!(compared, 7 * 4 * 2 + 8 * 5);
 }
 
 #[test]
@@ -964,14 +1027,6 @@ impl LedgerReads for WideReads {
         assert_eq!(height, WIDE_MOMENTUM_HEIGHT);
         self.counts.lock().full_momentums += 1;
         Ok(Some(self.momentum.clone()))
-    }
-    fn get_momentums_by_height(
-        &self,
-        _: u64,
-        _: bool,
-        _: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        unreachable!("momentums are read one at a time")
     }
     fn get_account_block(
         &self,
@@ -1193,14 +1248,6 @@ impl LedgerReads for UnreceivedReads {
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_momentum_by_height(&self.inner, height)
-    }
-    fn get_momentums_by_height(
-        &self,
-        height: u64,
-        higher: bool,
-        count: u64,
-    ) -> Result<Vec<NomMomentum>, ChainError> {
-        LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)
     }
     fn get_account_block(
         &self,

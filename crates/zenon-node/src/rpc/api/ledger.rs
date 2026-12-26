@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{get_token_info, read_all_sporks, DefinitionError};
+use zenon_chain::account::AccountStore;
 use zenon_chain::{Chain, ChainError, Genesis as _};
 use zenon_common::math::WireInt;
+use zenon_common::storage::KvRead;
 use zenon_common::time::unix_secs_to_system_time;
 use zenon_common::types::{
     is_embedded_address, Address, Hash, ZenonTokenStandard, SPORK_CONTRACT, TOKEN_CONTRACT,
@@ -23,14 +25,14 @@ use crate::rpc::api::errors::{
 };
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
-    ledger_momentums_to_rpc, ledger_token_info_to_rpc, AccountBlock, AccountBlockList, AccountInfo,
-    BalanceInfo, BlockFormatter, DetailedMomentum, DetailedMomentumList, LedgerReads, Momentum,
-    MomentumList, DETAILED_MOMENTUMS_BYTE_BUDGET,
+    ledger_token_info_to_rpc, momentums_by_height, momentums_by_page, AccountBlock,
+    AccountBlockList, AccountInfo, BalanceInfo, BlockFormatter, DetailedMomentum,
+    DetailedMomentumList, LedgerReads, Momentum, MomentumList, DETAILED_MOMENTUMS_BYTE_BUDGET,
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::utils::{
-    check_token_id_valid, get_frontier_context, get_range, FrontierStore, RPC_MAX_COUNT_SIZE,
-    RPC_MAX_PAGE_SIZE,
+    check_token_id_valid, get_frontier_context, get_range, newest_page, FrontierStore,
+    RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{
     decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
@@ -91,6 +93,26 @@ impl LedgerApi {
         self.chain
             .get_frontier_momentum_store()
             .ok_or_else(|| RpcCallError::default_code("momentum pool closed"))
+    }
+
+    /// The first `count` blocks found at `heights`. One that the store has lost is passed over,
+    /// as go-zenon-v1 iterates over what there is.
+    fn account_blocks_from<S: KvRead>(
+        &self,
+        store: &AccountStore<S>,
+        heights: impl Iterator<Item = u64>,
+        count: u64,
+    ) -> Result<Vec<AccountBlock>, RpcCallError> {
+        let mut blocks = Vec::new();
+        for height in heights {
+            if blocks.len() as u64 >= count {
+                break;
+            }
+            self.ctx.check()?;
+            let block = store.by_height(height);
+            blocks.extend(block.map_err(RpcCallError::from_display)?);
+        }
+        self.blocks_to_rpc(&blocks)
     }
 
     fn blocks_to_rpc(&self, blocks: &[NomAccountBlock]) -> Result<Vec<AccountBlock>, RpcCallError> {
@@ -228,26 +250,11 @@ impl LedgerApi {
     ) -> Result<AccountBlockList, RpcCallError> {
         check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
 
-        let account_store = self.chain.get_frontier_account_store(address);
-        let Some(frontier) = account_store
-            .frontier()
-            .map_err(RpcCallError::from_display)?
-        else {
-            return Ok(AccountBlockList {
-                list: Vec::new(),
-                count: 0,
-                more: false,
-            });
-        };
-
-        let blocks = account_store
-            .more_by_height(height, count)
-            .map_err(RpcCallError::from_display)?;
-        let list = self.blocks_to_rpc(&blocks)?;
-
+        let store = self.chain.get_frontier_account_store(address);
+        let total = store.identifier().map_err(RpcCallError::from_display)?;
         Ok(AccountBlockList {
-            list,
-            count: frontier.height as usize,
+            list: self.account_blocks_from(&store, height..=total.height, count)?,
+            count: total.height as usize,
             more: false,
         })
     }
@@ -261,39 +268,17 @@ impl LedgerApi {
     ) -> Result<AccountBlockList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
-        let account_store = self.chain.get_frontier_account_store(address);
-        let Some(frontier) = account_store
-            .frontier()
-            .map_err(RpcCallError::from_display)?
-        else {
-            return Ok(AccountBlockList {
-                list: Vec::new(),
-                count: 0,
-                more: false,
-            });
-        };
-
-        let mut start_height =
-            (frontier.height as i64) - ((page_index as i64) + 1) * (page_size as i64) + 1;
-        let mut count = page_size as i64;
-        let too_much = 1 - start_height;
-        if too_much > 0 {
-            start_height = 1;
-            count -= too_much;
-        }
-        if count < 1 {
-            return Ok(AccountBlockList {
-                count: frontier.height as usize,
-                more: false,
-                list: Vec::new(),
-            });
-        }
-
-        let mut ans =
-            self.get_account_blocks_by_height(address, start_height as u64, count as u64)?;
-        ans.list.reverse();
-        ans.more = start_height > 1;
-        Ok(ans)
+        let store = self.chain.get_frontier_account_store(address);
+        let total = store.identifier().map_err(RpcCallError::from_display)?;
+        let page = newest_page(total.height, page_index, page_size);
+        let count = page.end - page.start;
+        let mut list = self.account_blocks_from(&store, page.start..=total.height, count)?;
+        list.reverse();
+        Ok(AccountBlockList {
+            list,
+            count: total.height as usize,
+            more: page.start > 1,
+        })
     }
 
     /// `ledger.getAccountInfoByAddress`
@@ -455,20 +440,7 @@ impl LedgerApi {
     ) -> Result<MomentumList, RpcCallError> {
         check_height_and_count(height, count, RPC_MAX_COUNT_SIZE)?;
 
-        let store = self.momentum_store()?;
-        let frontier = store
-            .get_frontier_momentum()
-            .map_err(RpcCallError::from_display)?
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-
-        let momentums = store
-            .get_momentums_by_height(height, true, count)
-            .map_err(RpcCallError::from_display)?;
-
-        Ok(MomentumList {
-            list: ledger_momentums_to_rpc(momentums),
-            count: frontier.height as usize,
-        })
+        momentums_by_height(&self.ctx, &self.momentum_store()?, height, count)
     }
 
     /// `ledger.getMomentumsByPage`
@@ -479,30 +451,7 @@ impl LedgerApi {
     ) -> Result<MomentumList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
-        let store = self.momentum_store()?;
-        let frontier = store
-            .get_frontier_momentum()
-            .map_err(RpcCallError::from_display)?
-            .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-
-        let mut start_height =
-            (frontier.height as i64) - ((page_index as i64) + 1) * (page_size as i64) + 1;
-        let mut count = page_size as i64;
-        let too_much = 1 - start_height;
-        if too_much > 0 {
-            start_height = 1;
-            count -= too_much;
-        }
-        if count < 1 {
-            return Ok(MomentumList {
-                count: frontier.height as usize,
-                list: Vec::new(),
-            });
-        }
-
-        let mut ans = self.get_momentums_by_height(start_height as u64, count as u64)?;
-        ans.list.reverse();
-        Ok(ans)
+        momentums_by_page(&self.ctx, &self.momentum_store()?, page_index, page_size)
     }
 
     /// `ledger.getDetailedMomentumsByHeight`

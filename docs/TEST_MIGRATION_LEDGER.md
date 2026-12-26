@@ -717,6 +717,8 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | `test_get_unreceived_blocks_by_address_counts_a_send_it_cannot_read` | `zenon-node` `src/rpc/api/tests.rs` | A pending send that cannot be read leaves the page, not the count |
 | `raw::tests::go_len_counter_matches_the_compacted_text` | `zenon-node` `src/rpc/server/raw.rs` | The byte budget counts Go's HTML escapes |
 | `results_*`, `every_recorded_scenario_is_replayed` | `zenon-node` `tests/rpc_v1_parity.rs` | Raw response bytes of every recorded request against `testdata/vectors/rpc_v1_results.json`, which `tools/rpc-oracle-v1` takes from the go-zenon-v1 server |
+| `results_without_a_lost_account_block` | `zenon-node` `tests/rpc_v1_parity.rs` | The lists by height and by page pass over an account block that the store has lost |
+| `test_momentum_lists_end_at_a_lost_momentum` | `zenon-node` `src/rpc/api/tests.rs` | The lists of momentums end where one is lost, each reply byte for byte (`testdata/vectors/rpc_v1_lost_momentum.json`) |
 | `api::block_param::tests::*` (6) | `zenon-node` `src/rpc/api/block_param_tests.rs` | Over a thousand `publishRawTransaction` parameters read as go-zenon-v1 reads them (`testdata/vectors/rpc_v1_block_params.json`); the block budget, depth limit and linear work of `TestParseIncomingAccountBlockJSONDescendant*` |
 | `results_of_publishing`, `results_of_publishing_after_sporks` | `zenon-node` `tests/rpc_v1_parity.rs` | Order and text of every refusal of `publishRawTransaction` |
 | `results_around_the_limits` | `zenon-node` `tests/rpc_v1_parity.rs` | Every paged method and every method by height at, below and above its limits, and which of two faults is reported |

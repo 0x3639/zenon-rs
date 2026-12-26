@@ -1,18 +1,30 @@
 package rpc_test
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
 )
 
-func init() { vecResults["ledger"] = vecLedger }
+func init() {
+	vecResults["ledger"] = vecLedger
+	vecResults["lost_account_block"] = func(t *testing.T) *vecScenario { return vecLedgerLoss(t, false) }
+}
+
+// zenon-rs keeps momentums in a log, from which a patch cannot delete one. This scenario has its
+// own file because it is not replayed through a node.
+func TestWriteRPCLostMomentumVectors(t *testing.T) {
+	vecWrite(t, "rpc_v1_lost_momentum.json", map[string]*vecScenario{"lost_momentum": vecLedgerLoss(t, true)})
+}
 
 func vecLedgerGenesis(t *testing.T, alice, bob, prod testKey) *genesis.GenesisResult {
 	t.Helper()
@@ -228,5 +240,62 @@ func vecLedger(t *testing.T) *vecScenario {
 	e.ok("embedded.plasma.get", none)
 	e.ok("embedded.plasma.getEntriesByAddress", B, 0, 10)
 	e.ok("embedded.token.getAll", 0, 10)
+	return e.out
+}
+
+// vecLedgerLoss is a chain whose store has lost the third momentum or alice's third block.
+func vecLedgerLoss(t *testing.T, momentum bool) *vecScenario {
+	alice, bob, prod := makeKey(10), makeKey(11), makeKey(1)
+	gen := vecLedgerGenesis(t, alice, bob, prod)
+	e := newVecEnv(t, gen.Detailed.Momentum, gen.MomentumPatch)
+	defer e.close()
+	e.out.SporkAddress = vecHex(makeKey(40).addr.Bytes())
+
+	ms, rel := e.mp.GetFrontierMomentumStore()
+	first, err := ms.GetAccountStore(alice.addr).Identifier()
+	rel()
+	vecOK(t, err)
+	last, prev := gen.Detailed.Momentum, first.Hash
+	blocks := []types.Hash{prev}
+	for h := uint64(2); h <= 5; h++ {
+		b := e.userBlock(alice, h, prev, last, nom.AccountBlock{
+			BlockType: nom.BlockTypeUserSend, ToAddress: bob.addr, Amount: u256(h),
+			TokenStandard: types.ZnnTokenStandard, FusedPlasma: 21_000,
+		})
+		last, prev = e.commit(10, b), b.Hash
+		blocks = append(blocks, prev)
+	}
+	var key []byte
+	if !momentum {
+		key = append([]byte{0x03}, alice.addr[:]...)
+	}
+	lost := storage.NewPatch()
+	lost.Delete(binary.BigEndian.AppendUint64(append(key, chain.PrefixEntryByHeight), 3))
+	e.commitRaw(&nom.Momentum{Version: 1}, lost)
+
+	for height := 0; height <= 7; height++ {
+		for _, count := range []int{0, 1, 2, 10} {
+			if momentum {
+				e.call("ledger.getMomentumsByHeight", height, count)
+				e.call("ledger.getDetailedMomentumsByHeight", height, count)
+			} else {
+				e.call("ledger.getAccountBlocksByHeight", alice.addr, height, count)
+			}
+		}
+	}
+	for size := 0; size <= 7; size++ {
+		for index := 0; index <= 4; index++ {
+			if momentum {
+				e.call("ledger.getMomentumsByPage", index, size)
+			} else {
+				e.call("ledger.getAccountBlocksByPage", alice.addr, index, size)
+			}
+		}
+	}
+	if !momentum {
+		for _, hash := range blocks {
+			e.call("ledger.getAccountBlockByHash", hash)
+		}
+	}
 	return e.out
 }
