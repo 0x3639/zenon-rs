@@ -12,10 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zenon_abi::definition::TokenInfo;
-use zenon_chain::account::AccountStore;
 use zenon_chain::{Chain, ChainError};
 use zenon_common::math::WireInt;
-use zenon_common::storage::MemKv;
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
     AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
@@ -31,9 +29,7 @@ use zenon_p2p::RemoteAddr;
 use crate::rpc::api::errors::{
     err_detailed_momentum_too_large, err_page_index_param_too_big, err_page_size_param_too_big,
 };
-use crate::rpc::api::ledger::{
-    LedgerApi, ReceivedLookup, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
-};
+use crate::rpc::api::ledger::{LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE};
 use crate::rpc::api::ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentum, DetailedMomentumList,
@@ -1162,25 +1158,23 @@ struct UnreceivedFixture {
     mock: Arc<MockZenonImpl>,
     api: LedgerApi,
     pending: Vec<Hash>,
+    /// Sends that blocks in the pool receive.
     received: HashSet<Hash>,
     recipient: Address,
-    account_lookups: Arc<AtomicUsize>,
     next_advances: Arc<AtomicUsize>,
     block_reads: Arc<AtomicUsize>,
     momentum_pins: Arc<AtomicUsize>,
-    account_pins: Arc<AtomicUsize>,
-    tombstones: Arc<Mutex<HashSet<Hash>>>,
+    pool_reads: Arc<AtomicUsize>,
     blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
 }
 
-/// Momentum reads serving the recipient's mailbox from `pending` (skipping `tombstones`,
-/// counting every advance) and its send blocks from `blocks` (counting reads); everything else
-/// is read from the real frontier store (Go `unreceivedMomentumStore` + `unreceivedMailbox`).
+/// Momentum reads serving the recipient's mailbox from `pending` (counting every advance) and
+/// its send blocks from `blocks` (counting reads); everything else is read from the real
+/// frontier store.
 struct UnreceivedReads {
     inner: FrontierStore,
     recipient: Address,
     pending: Vec<Hash>,
-    tombstones: Arc<Mutex<HashSet<Hash>>>,
     next_advances: Arc<AtomicUsize>,
     blocks: Arc<BTreeMap<Hash, NomAccountBlock>>,
     block_reads: Arc<AtomicUsize>,
@@ -1238,32 +1232,13 @@ impl LedgerReads for UnreceivedReads {
         f: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
     ) -> Result<(), ChainError> {
         assert_eq!(address, self.recipient, "mailbox of an unexpected address");
-        let tombs = self.tombstones.lock().clone();
         for &h in &self.pending {
             self.next_advances.fetch_add(1, Ordering::AcqRel);
-            if tombs.contains(&h) {
-                continue;
-            }
             if !f(h)? {
                 break;
             }
         }
         Ok(())
-    }
-}
-
-/// Recipient account answering `is_received` from a fixed set, counting lookups (Go
-/// `unreceivedAccount`); everything else lives in an empty in-memory account store.
-struct UnreceivedAccount {
-    _inner: AccountStore<MemKv>,
-    received: HashSet<Hash>,
-    lookups: Arc<AtomicUsize>,
-}
-
-impl ReceivedLookup for UnreceivedAccount {
-    fn is_received(&self, h: Hash) -> Result<bool, ChainError> {
-        self.lookups.fetch_add(1, Ordering::AcqRel);
-        Ok(self.received.contains(&h))
     }
 }
 
@@ -1308,12 +1283,10 @@ impl UnreceivedFixture {
             pending,
             received,
             recipient,
-            account_lookups: Arc::new(AtomicUsize::new(0)),
             next_advances: Arc::new(AtomicUsize::new(0)),
             block_reads: Arc::new(AtomicUsize::new(0)),
             momentum_pins: Arc::new(AtomicUsize::new(0)),
-            account_pins: Arc::new(AtomicUsize::new(0)),
-            tombstones: Arc::new(Mutex::new(HashSet::new())),
+            pool_reads: Arc::new(AtomicUsize::new(0)),
             blocks: Arc::new(blocks),
         }
     }
@@ -1330,12 +1303,14 @@ impl UnreceivedFixture {
             page_index,
             page_size,
             || {
-                self.account_pins.fetch_add(1, Ordering::AcqRel);
-                UnreceivedAccount {
-                    _inner: AccountStore::new(self.recipient, MemKv::default()),
-                    received: self.received.clone(),
-                    lookups: Arc::clone(&self.account_lookups),
-                }
+                self.pool_reads.fetch_add(1, Ordering::AcqRel);
+                self.received
+                    .iter()
+                    .map(|&from_block_hash| NomAccountBlock {
+                        from_block_hash,
+                        ..Default::default()
+                    })
+                    .collect()
             },
             || {
                 self.momentum_pins.fetch_add(1, Ordering::AcqRel);
@@ -1343,7 +1318,6 @@ impl UnreceivedFixture {
                     inner: chain.get_frontier_momentum_store().expect("frontier store"),
                     recipient: self.recipient,
                     pending: self.pending.clone(),
-                    tombstones: Arc::clone(&self.tombstones),
                     next_advances: Arc::clone(&self.next_advances),
                     blocks: Arc::clone(&self.blocks),
                     block_reads: Arc::clone(&self.block_reads),
@@ -1353,15 +1327,14 @@ impl UnreceivedFixture {
     }
 
     fn reset_counters(&self) {
-        self.account_lookups.store(0, Ordering::Release);
         self.next_advances.store(0, Ordering::Release);
         self.block_reads.store(0, Ordering::Release);
         self.momentum_pins.store(0, Ordering::Release);
-        self.account_pins.store(0, Ordering::Release);
+        self.pool_reads.store(0, Ordering::Release);
     }
 
-    fn unreceived(&self, slice: &[Hash]) -> Vec<Hash> {
-        slice
+    fn unreceived(&self) -> Vec<Hash> {
+        self.pending
             .iter()
             .copied()
             .filter(|h| !self.received.contains(h))
@@ -1378,7 +1351,12 @@ impl UnreceivedFixture {
         for page_index in 0u32.. {
             let res = self.get(page_index, page_size);
             all.extend(res.list.iter().map(|b| b.block.hash));
-            if !res.more && ((page_index as u64 + 1) * page_size as u64) >= res.count as u64 {
+            assert_eq!(
+                res.more,
+                (page_index as usize + 1) * (page_size as usize) < res.count
+            );
+            assert!(self.block_reads.load(Ordering::Acquire) <= page_size as usize);
+            if !res.more {
                 return (all, res);
             }
             assert_eq!(res.list.len(), page_size as usize);
@@ -1388,76 +1366,58 @@ impl UnreceivedFixture {
     }
 }
 
+fn hashes(list: &AccountBlockList) -> Vec<Hash> {
+    list.list.iter().map(|b| b.block.hash).collect()
+}
+
 #[test]
 fn test_get_unreceived_blocks_by_address_pages_past_first_500() {
     let f = UnreceivedFixture::new(1200, |pos| pos % 5 == 2);
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
     assert_eq!(want.len(), 960);
 
     for page_size in [50u32, 37, 1] {
         let (got, last) = f.walk(page_size);
         assert_eq!(got, want);
         assert_eq!(last.count, want.len());
-        assert!(!last.more);
     }
 
     let first = f.get(0, 50);
-    let want_first_count = f
-        .unreceived(&f.pending[..UNRECEIVED_QUERY_SIZE as usize])
-        .len();
-    assert_eq!(first.count, want_first_count);
+    assert_eq!(first.count, 960);
     assert!(first.more);
-    assert_eq!(
-        first.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[..50]
-    );
-    assert_eq!(
-        f.account_lookups.load(Ordering::Acquire),
-        UNRECEIVED_QUERY_SIZE as usize
-    );
+    assert_eq!(hashes(&first), want[..50]);
 
     let deep = f.get(15, 50);
-    assert_eq!(
-        deep.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[750..800]
-    );
+    assert_eq!(hashes(&deep), want[750..800]);
     assert!(deep.more);
-    assert_eq!(deep.count, 800);
-    assert_eq!(f.account_lookups.load(Ordering::Acquire), 1000);
+    assert_eq!(deep.count, 960);
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 50);
     f.mock.stop_panic();
 }
 
 #[test]
 fn test_get_unreceived_blocks_by_address_widens_past_received_entries() {
     let f = UnreceivedFixture::new(2000, |pos| (450..600).contains(&pos));
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
 
     let page = f.get(9, 50);
-    assert_eq!(
-        page.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[450..500]
-    );
+    assert_eq!(hashes(&page), want[450..500]);
     assert!(page.more);
-    assert_eq!(page.count, 500);
-    assert_eq!(f.account_lookups.load(Ordering::Acquire), 650);
+    assert_eq!(page.count, 1850);
 
     let (got, last) = f.walk(50);
     assert_eq!(got, want);
     assert_eq!(last.count, want.len());
-    assert!(!last.more);
     f.mock.stop_panic();
 }
 
 #[test]
 fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
     let f = UnreceivedFixture::new(30, |pos| pos % 6 == 0);
-    let want = f.unreceived(&f.pending);
+    let want = f.unreceived();
 
     let page = f.get(2, 10);
-    assert_eq!(
-        page.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[20..25]
-    );
+    assert_eq!(hashes(&page), want[20..25]);
     assert_eq!(page.count, 25);
     assert!(!page.more);
 
@@ -1466,100 +1426,74 @@ fn test_get_unreceived_blocks_by_address_small_mailbox_unchanged() {
     assert_eq!(past.count, 25);
     assert!(!past.more);
 
-    let twelfth = f.get(12, 2);
-    assert_eq!(
-        twelfth
-            .list
-            .iter()
-            .map(|b| b.block.hash)
-            .collect::<Vec<_>>(),
-        want[24..25]
-    );
+    assert_eq!(hashes(&f.get(12, 2)), want[24..25]);
+
+    // No page, only the count, whatever the index.
+    for page_index in [0, u32::MAX] {
+        let none = f.get(page_index, 0);
+        assert!(none.list.is_empty());
+        assert_eq!(none.count, 25);
+        assert!(!none.more);
+    }
 
     let err = f.query(0, UNRECEIVED_MAX_PAGE_SIZE + 1).unwrap_err();
     assert_eq!(err.message(), err_page_size_param_too_big().message());
     f.mock.stop_panic();
-
-    let full = UnreceivedFixture::new(UNRECEIVED_QUERY_SIZE as usize, |_| false);
-    let res = full.get(0, 50);
-    assert_eq!(res.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(res.more);
-    let after = full.get(10, 50);
-    assert!(after.list.is_empty());
-    assert_eq!(after.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(!after.more);
-    full.mock.stop_panic();
 }
 
 #[test]
-fn test_get_unreceived_blocks_by_address_stops_before_trailing_tombstones() {
-    let f = UnreceivedFixture::new(2000, |_| false);
-    for &h in &f.pending[UNRECEIVED_QUERY_SIZE as usize..] {
-        f.tombstones.lock().insert(h);
-    }
-    let res = f.get(0, 50);
-    assert_eq!(
-        res.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        f.pending[..50]
-    );
-    assert_eq!(res.count, UNRECEIVED_QUERY_SIZE as usize);
-    assert!(res.more);
-    assert_eq!(
-        f.next_advances.load(Ordering::Acquire),
-        UNRECEIVED_QUERY_SIZE as usize
-    );
+fn test_get_unreceived_blocks_by_address_counts_a_send_it_cannot_read() {
+    let mut f = UnreceivedFixture::new(30, |_| false);
+    let mut blocks = (*f.blocks).clone();
+    blocks.remove(&f.pending[3]);
+    f.blocks = Arc::new(blocks);
+
+    let page = f.get(0, 10);
+    let mut want = f.pending[..10].to_vec();
+    want.remove(3);
+    assert_eq!(hashes(&page), want);
+    assert_eq!(page.count, 30);
+    assert!(page.more);
     f.mock.stop_panic();
 }
 
 #[test]
-fn test_get_unreceived_blocks_by_address_scan_bound() {
-    let f = UnreceivedFixture::new(UNRECEIVED_MAX_SCAN as usize + 200, |pos| pos % 100 == 0);
-    let want = f.unreceived(&f.pending[..UNRECEIVED_MAX_SCAN as usize]);
-    assert_eq!(want.len(), 9900);
-
-    let last = f.get(197, 50);
-    assert_eq!(
-        last.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        want[9850..9900]
-    );
-    assert_eq!(last.count, 9900);
-    assert!(last.more);
-    assert_eq!(
-        f.account_lookups.load(Ordering::Acquire),
-        UNRECEIVED_MAX_SCAN as usize
-    );
-
-    f.reset_counters();
-    let err = f.query(198, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
-    assert!(f.account_lookups.load(Ordering::Acquire) <= UNRECEIVED_MAX_SCAN as usize);
+fn test_get_unreceived_blocks_by_address_stops_when_the_call_ends() {
+    let mut f = UnreceivedFixture::new(2000, |_| false);
+    let ctx = RpcContext::default();
+    ctx.cancel.cancel();
+    f.api = LedgerApi::new(f.mock.clone()).with_context(ctx);
+    let err = f.query(0, 50).unwrap_err();
+    assert_eq!(err.message(), "context canceled");
+    assert_eq!(f.next_advances.load(Ordering::Acquire), 1);
     assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
-
-    // Page whose offset alone is past the bound is rejected before touching any store.
-    f.reset_counters();
-    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
-    assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
-    assert_eq!(f.account_pins.load(Ordering::Acquire), 0);
-
-    let err = f.query(u32::MAX, UNRECEIVED_MAX_PAGE_SIZE).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
     f.mock.stop_panic();
 }
 
 #[test]
-fn test_get_unreceived_blocks_by_address_exactly_at_scan_bound() {
-    let f = UnreceivedFixture::new(UNRECEIVED_MAX_SCAN as usize, |_| false);
-    let last = f.get((UNRECEIVED_MAX_SCAN / 50 - 1) as u32, 50);
-    assert_eq!(
-        last.list.iter().map(|b| b.block.hash).collect::<Vec<_>>(),
-        f.pending[UNRECEIVED_MAX_SCAN as usize - 50..]
-    );
-    assert_eq!(last.count, UNRECEIVED_MAX_SCAN as usize);
-    assert!(last.more);
+fn test_get_unreceived_blocks_by_address_offset_bound() {
+    let f = UnreceivedFixture::new(UNRECEIVED_MAX_OFFSET as usize + 200, |pos| pos % 100 == 0);
+    let want = f.unreceived();
+    assert_eq!(want.len(), 10_098);
 
-    let err = f.query((UNRECEIVED_MAX_SCAN / 50) as u32, 50).unwrap_err();
-    assert_eq!(err.message(), err_page_index_param_too_big().message());
+    let last = f.get((UNRECEIVED_MAX_OFFSET / 50 - 1) as u32, 50);
+    assert_eq!(hashes(&last), want[9950..10_000]);
+    assert_eq!(last.count, 10_098);
+    assert!(last.more);
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 50);
+
+    // A page that starts at the bound is refused before anything is read.
+    for (page_index, page_size) in [
+        ((UNRECEIVED_MAX_OFFSET / 50) as u32, 50),
+        (UNRECEIVED_MAX_OFFSET as u32, 1),
+        (u32::MAX, UNRECEIVED_MAX_PAGE_SIZE),
+    ] {
+        f.reset_counters();
+        let err = f.query(page_index, page_size).unwrap_err();
+        assert_eq!(err.message(), err_page_index_param_too_big().message());
+        assert_eq!(f.momentum_pins.load(Ordering::Acquire), 0);
+        assert_eq!(f.pool_reads.load(Ordering::Acquire), 0);
+    }
     f.mock.stop_panic();
 }
 

@@ -15,9 +15,7 @@ pub mod utils;
 mod tests;
 
 pub use errors::*;
-pub use ledger::{
-    LedgerApi, ReceivedLookup, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
-};
+pub use ledger::{LedgerApi, UNRECEIVED_MAX_OFFSET, UNRECEIVED_MAX_PAGE_SIZE};
 pub use ledger_types::{
     detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     ledger_momentums_to_rpc, ledger_token_info_to_rpc, ledger_token_infos_to_rpc, AccountBlock,

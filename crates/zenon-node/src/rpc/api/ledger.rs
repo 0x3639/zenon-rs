@@ -1,14 +1,14 @@
 //! `"ledger"` JSON-RPC namespace (`rpc/api/ledger.go`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use zenon_chain::account::AccountStore;
-use zenon_chain::{Chain, ChainError, Genesis as _};
+use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
+use zenon_abi::definition::{get_token_info, DefinitionError};
+use zenon_chain::{Chain, Genesis as _};
 use zenon_common::math::WireInt;
-use zenon_common::storage::KvRead;
 use zenon_common::time::unix_secs_to_system_time;
-use zenon_common::types::{is_embedded_address, Address, Hash};
+use zenon_common::types::{is_embedded_address, Address, Hash, ZenonTokenStandard, TOKEN_CONTRACT};
 use zenon_nom::AccountBlock as NomAccountBlock;
 
 use crate::rpc::api::errors::{
@@ -23,7 +23,8 @@ use crate::rpc::api::ledger_types::{
 };
 use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::utils::{
-    check_token_id_valid, get_range, FrontierStore, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE,
+    check_token_id_valid, get_frontier_context, get_range, FrontierStore, RPC_MAX_COUNT_SIZE,
+    RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{
     check_max_args, decode_arg, decode_opt_arg_with, RpcCallError, RpcContext, RpcService,
@@ -33,8 +34,12 @@ use crate::zenon::Zenon;
 
 /// Limits specific to `ledger.getUnreceivedBlocksByAddress`.
 pub const UNRECEIVED_MAX_PAGE_SIZE: u32 = 50;
-pub const UNRECEIVED_QUERY_SIZE: u64 = 500;
-pub const UNRECEIVED_MAX_SCAN: u64 = 10_000;
+/// The first `page_index * page_size` that is refused.
+pub const UNRECEIVED_MAX_OFFSET: u64 = 10_000;
+
+/// Seconds between Go's zero time and the Unix epoch. `time.Unix` adds them to its argument, so
+/// a timestamp within this distance of `i64::MAX` wraps around to a time before the epoch.
+const GO_ZERO_TIME_TO_UNIX: i64 = 62_135_596_800;
 
 /// Implements the `"ledger"` JSON-RPC namespace.
 pub struct LedgerApi {
@@ -75,6 +80,12 @@ impl LedgerApi {
     #[cfg(test)]
     pub fn with_detailed_budget(mut self, budget: usize) -> Self {
         self.detailed_momentums_byte_budget = budget;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_context(mut self, ctx: RpcContext) -> Self {
+        self.ctx = ctx;
         self
     }
 
@@ -276,7 +287,6 @@ impl LedgerApi {
         &self,
         address: Address,
     ) -> Result<AccountInfo, RpcCallError> {
-        let momentum_store = self.momentum_store()?;
         let account_store = self.chain.get_frontier_account_store(address);
         let frontier_block = account_store
             .frontier()
@@ -286,17 +296,24 @@ impl LedgerApi {
         let balance_map = account_store
             .get_balance_map()
             .map_err(RpcCallError::from_display)?;
+        let (_, tokens) = get_frontier_context(&self.chain, &self.z.params(), TOKEN_CONTRACT)?;
         let mut balance_info_map = BTreeMap::new();
         for (zts, balance) in balance_map {
-            if let Ok(token_info) = momentum_store.get_token_info_by_ts(zts) {
-                balance_info_map.insert(
-                    zts,
-                    BalanceInfo {
-                        token_info: Some(ledger_token_info_to_rpc(&token_info)),
-                        balance: WireInt::from_u256(balance),
-                    },
-                );
+            if zts == ZenonTokenStandard::ZERO {
+                continue;
             }
+            let token_info = match get_token_info(&*tokens.storage(), zts) {
+                Ok(info) => ledger_token_info_to_rpc(&info),
+                Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            balance_info_map.insert(
+                zts,
+                BalanceInfo {
+                    token_info: Some(token_info),
+                    balance: WireInt::from_u256(balance),
+                },
+            );
         }
 
         Ok(AccountInfo {
@@ -313,76 +330,74 @@ impl LedgerApi {
         page_index: u32,
         page_size: u32,
     ) -> Result<AccountBlockList, RpcCallError> {
-        let chain = Arc::clone(&self.chain);
         self.get_unreceived_blocks_by_address_with(
             address,
             page_index,
             page_size,
-            || chain.get_frontier_account_store(address),
             || {
-                chain.get_frontier_momentum_store().ok_or_else(|| {
-                    RpcCallError::default_code("frontier momentum store is unavailable")
-                })
+                self.chain
+                    .get_uncommitted_account_blocks_by_address(address)
             },
+            || self.momentum_store(),
         )
     }
 
-    /// [`LedgerApi::get_unreceived_blocks_by_address`] over explicit store pins (parameters
-    /// are validated before either store is pinned; the account store is pinned FIRST, then the
-    /// momentum store, matching Go `ledger.go:419-420`).
-    pub fn get_unreceived_blocks_by_address_with<A, M, PA, PM>(
+    /// [`LedgerApi::get_unreceived_blocks_by_address`] over explicit reads, made only once the
+    /// parameters are valid. The pool is read first: a receive that is committed in between is
+    /// then missing from the mailbox as well.
+    pub fn get_unreceived_blocks_by_address_with<M: LedgerReads>(
         &self,
         address: Address,
         page_index: u32,
         page_size: u32,
-        pin_account: PA,
-        pin_momentum: PM,
-    ) -> Result<AccountBlockList, RpcCallError>
-    where
-        A: ReceivedLookup,
-        M: LedgerReads,
-        PA: FnOnce() -> A,
-        PM: FnOnce() -> Result<M, RpcCallError>,
-    {
+        uncommitted: impl FnOnce() -> Vec<NomAccountBlock>,
+        pin_momentum: impl FnOnce() -> Result<M, RpcCallError>,
+    ) -> Result<AccountBlockList, RpcCallError> {
         if page_size > UNRECEIVED_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let offset = (page_index as u64) * (page_size as u64);
-        if offset >= UNRECEIVED_MAX_SCAN {
+        let start = u64::from(page_index) * u64::from(page_size);
+        if start >= UNRECEIVED_MAX_OFFSET {
             return Err(err_page_index_param_too_big().into());
         }
+        let end = start + u64::from(page_size);
 
-        let account_store = pin_account();
-        let momentum_store = pin_momentum()?;
+        let received: HashSet<Hash> = uncommitted()
+            .iter()
+            .flat_map(|b| std::iter::once(b).chain(&b.descendant_blocks))
+            .map(|b| b.from_block_hash)
+            .collect();
+        let store = pin_momentum()?;
 
-        let (unreceived, more) = scan_unreceived(
-            &momentum_store,
-            address,
-            &account_store,
-            offset + (page_size as u64),
-        )?;
+        let mut total = 0u64;
+        let mut page = Vec::new();
+        let mut ended = Ok(());
+        store
+            .for_each_unreceived(address, &mut |hash| {
+                ended = self.ctx.check();
+                if ended.is_err() {
+                    return Ok(false);
+                }
+                if !received.contains(&hash) {
+                    if (start..end).contains(&total) {
+                        page.push(hash);
+                    }
+                    total += 1;
+                }
+                Ok(true)
+            })
+            .map_err(RpcCallError::from_display)?;
+        ended?;
 
-        if page_size > 0 && (unreceived.len() as u64) <= offset && more {
-            return Err(err_page_index_param_too_big().into());
-        }
-
-        let (start, end) = get_range(page_index, page_size, unreceived.len() as u32);
-        let mut block_list = Vec::with_capacity(end - start);
-        for &hash in &unreceived[start..end] {
-            if let Some(block) = momentum_store
-                .get_account_block_by_hash(hash)
-                .map_err(RpcCallError::from_display)?
-            {
-                block_list.push(block);
-            }
-        }
-
-        let list = ledger_account_blocks_to_rpc(&self.ctx, &momentum_store, &block_list)?;
-
+        // A send that cannot be read is left out of the page but still counted.
+        let blocks: Vec<NomAccountBlock> = page
+            .into_iter()
+            .filter_map(|hash| store.get_account_block_by_hash(hash).ok().flatten())
+            .collect();
         Ok(AccountBlockList {
-            list,
-            count: unreceived.len(),
-            more,
+            list: ledger_account_blocks_to_rpc(&self.ctx, &store, &blocks)?,
+            count: total as usize,
+            more: page_size > 0 && end < total,
         })
     }
 
@@ -400,10 +415,10 @@ impl LedgerApi {
         &self,
         timestamp: i64,
     ) -> Result<Option<Momentum>, RpcCallError> {
-        let store = self.momentum_store()?;
-        if timestamp < 0 {
+        if timestamp <= 0 || timestamp.checked_add(GO_ZERO_TIME_TO_UNIX).is_none() {
             return Ok(None);
         }
+        let store = self.momentum_store()?;
         let target = unix_secs_to_system_time(timestamp);
         let m = store
             .get_momentum_before_time(target)
@@ -506,44 +521,6 @@ impl LedgerApi {
             self.detailed_momentums_byte_budget,
         )
     }
-}
-
-/// Receive-status lookups of an account store (decorated in unit tests).
-pub trait ReceivedLookup {
-    fn is_received(&self, hash: Hash) -> Result<bool, ChainError>;
-}
-
-impl<S: KvRead> ReceivedLookup for AccountStore<S> {
-    fn is_received(&self, hash: Hash) -> Result<bool, ChainError> {
-        AccountStore::is_received(self, hash)
-    }
-}
-
-fn scan_unreceived(
-    reads: &dyn LedgerReads,
-    address: Address,
-    account_store: &dyn ReceivedLookup,
-    need: u64,
-) -> Result<(Vec<Hash>, bool), RpcCallError> {
-    let mut unreceived = Vec::new();
-    let mut examined = 0u64;
-    let mut more = false;
-    reads
-        .for_each_unreceived(address, &mut |hash| {
-            examined += 1;
-            if !account_store.is_received(hash)? {
-                unreceived.push(hash);
-            }
-            if examined == UNRECEIVED_MAX_SCAN
-                || (examined >= UNRECEIVED_QUERY_SIZE && (unreceived.len() as u64) >= need)
-            {
-                more = true;
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .map_err(RpcCallError::from_display)?;
-    Ok((unreceived, more))
 }
 
 impl RpcService for LedgerApi {

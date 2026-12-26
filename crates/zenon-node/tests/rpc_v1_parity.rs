@@ -446,6 +446,7 @@ macro_rules! scenario_tests {
 
 scenario_tests! { "rpc_v1_results.json":
     results_on_a_fresh_chain => "fresh",
+    results_of_the_ledger_namespace => "ledger",
     results_of_the_embedded_namespaces => "embedded",
     results_under_dynamic_plasma => "dynamic_plasma",
     results_cut_at_the_response_budget => "budget",
