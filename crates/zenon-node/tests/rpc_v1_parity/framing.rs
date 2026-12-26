@@ -17,7 +17,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_node::node::{HttpConfig, HttpServer};
 use zenon_node::rpc::server::HttpTimeouts;
 use zenon_node::rpc::transport::conn::{
-    serve_connection, BodyError, ConnConfig, ConnInfo, Handler, RequestHead,
+    serve_connection, BodyError, ClientCancel, ConnConfig, ConnInfo, Handler, RequestHead,
 };
 use zenon_node::rpc::transport::http::{
     canonical_header_name, header, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard,
@@ -74,8 +74,8 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().copied().map(char::from).collect()
 }
 
-/// Answers with the request as the transport hands it to a handler, and leaves the body of a
-/// request for `/skip` unread.
+/// Answers with the request as the transport hands it to a handler. It leaves the body of a request
+/// for `/skip` unread, and says for one to `/wait` whether it is cancelled within two seconds.
 struct Echo;
 
 impl Echo {
@@ -141,9 +141,21 @@ impl Handler for Echo {
             seen.extend_from_slice(req.body().as_bytes());
             StatusCode::OK
         };
-        // A line end at the end of a long answer would go out on its own.
-        seen.push(b'|');
-        Box::pin(async move { Self::reply(status, seen) })
+        let cancelled = req.extensions().get::<ClientCancel>().cloned();
+        let cancelled = cancelled.filter(|_| req.uri().path() == "/wait");
+        Box::pin(async move {
+            if let Some(ClientCancel(cancelled)) = cancelled {
+                let two_seconds = Duration::from_secs(2);
+                let ended = tokio::time::timeout(two_seconds, cancelled.cancelled()).await;
+                seen.extend_from_slice(match ended {
+                    Ok(()) => b"|cancelled",
+                    Err(_) => b"|not cancelled",
+                });
+            }
+            // A line end at the end of a long answer would go out on its own.
+            seen.push(b'|');
+            Self::reply(status, seen)
+        })
     }
 }
 

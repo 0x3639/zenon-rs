@@ -1056,20 +1056,15 @@ impl<I: Io + 'static> Conn<I> {
         ended && sink.len() < LIMIT
     }
 
-    /// Reads (and buffers) further client bytes while a request is being handled, reporting
-    /// how the client side ended: a clean `FIN` (half-close after a complete request) or a
-    /// read error (reset).
+    /// Waits for the client to go while its request is being handled: a clean `FIN` (half-close after
+    /// a complete request) or a read error (reset). Go reads a single byte to find out. If one comes,
+    /// the client has begun with its next request, and whether it goes is not seen before that is
+    /// read. So a client cannot fill our memory meanwhile either.
     async fn watch_client_gone(&mut self) -> ClientEnd {
-        let cap = self.cfg.max_header_bytes.saturating_add(4096);
-        loop {
-            if self.ahead.unread().len() >= cap {
-                std::future::pending::<()>().await;
-            }
-            match self.fill().await {
-                Ok(0) => return ClientEnd::HalfClosed,
-                Err(_) => return ClientEnd::Reset,
-                Ok(_) => {}
-            }
+        match self.ahead.fill(&mut self.io, 1).await {
+            Ok(0) => ClientEnd::HalfClosed,
+            Ok(_) => std::future::pending().await,
+            Err(_) => ClientEnd::Reset,
         }
     }
 
@@ -1750,6 +1745,15 @@ mod tests {
             "{} bytes",
             conn.ahead.capacity()
         );
+    }
+
+    #[tokio::test]
+    async fn one_byte_is_read_while_a_request_is_served() {
+        let mut conn = conn_after("GET ".repeat(1 << 18));
+        let wait = Duration::from_millis(20);
+        let watch = tokio::time::timeout(wait, conn.watch_client_gone());
+        assert!(watch.await.is_err(), "the client is still there");
+        assert_eq!(conn.ahead.unread(), b"G");
     }
 
     /// How often `fut` lets others run before it is done.

@@ -1910,6 +1910,162 @@
    }
   },
   {
+   "name": "the end during a request",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 138\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|cancelled|"
+   }
+  },
+  {
+   "name": "the end during a request that came with another",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 138\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|cancelled|HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|"
+   }
+  },
+  {
+   "name": "the end during a request that came with a byte",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}x"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 138\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|cancelled|"
+   }
+  },
+  {
+   "name": "the end during a request that a byte follows",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}",
+    "x"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 142\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|not cancelled|"
+   }
+  },
+  {
+   "name": "the end during a request that another follows",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}",
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 142\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|not cancelled|HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|"
+   }
+  },
+  {
+   "name": "the end during a request that another follows in two pieces",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}",
+    "POST / HT",
+    "TP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 142\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|not cancelled|HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|"
+   }
+  },
+  {
+   "name": "the end during the second request, which came with the first",
+   "send": [
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\nHTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 138\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|cancelled|"
+   }
+  },
+  {
+   "name": "the end during the second request, which another follows",
+   "send": [
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}",
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\nHTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 108\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 142\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|not cancelled|HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST / 1.1=true host=localhost|Content-Length=39|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"a.b\"}|"
+   }
+  },
+  {
+   "name": "the end during a request with chunks",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n27\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a.b\"}\r\n0\r\n\r\n"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 120\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a.b\"}|cancelled|"
+   }
+  },
+  {
+   "name": "the end during a request with chunks that a byte follows",
+   "send": [
+    "POST /wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n27\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a.b\"}\r\n0\r\n\r\n",
+    "x"
+   ],
+   "node": {
+    "reply": "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\n\r\n404 page not found\n",
+    "open": true
+   },
+   "echo": {
+    "reply": "",
+    "open": true,
+    "rest": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nDate: <date>\r\nContent-Length: 124\r\n\r\nPOST /wait 1.1=true host=localhost|Content-Type=application/json|body={\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a.b\"}|not cancelled|"
+   }
+  },
+  {
    "name": "timeout: nothing",
    "send": [
     ""

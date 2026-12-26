@@ -70,7 +70,7 @@ func vecBytes(latin1 string) []byte {
 }
 
 // vecEcho answers with the request as net/http hands it to a handler. It leaves the body of a
-// request for /skip unread.
+// request for /skip unread, and says for one to /wait whether it is cancelled within two seconds.
 func vecEcho(w http.ResponseWriter, r *http.Request) {
 	var b bytes.Buffer
 	target := strings.Map(func(r rune) rune {
@@ -107,6 +107,14 @@ func vecEcho(w http.ResponseWriter, r *http.Request) {
 		} else {
 			b.WriteString("|body=")
 			b.Write(body)
+		}
+	}
+	if r.URL.Path == "/wait" {
+		select {
+		case <-r.Context().Done():
+			b.WriteString("|cancelled")
+		case <-time.After(2 * time.Second):
+			b.WriteString("|not cancelled")
 		}
 	}
 	// The Rust transport writes a line end at the end of a long answer on its own, as the JSON-RPC
@@ -505,6 +513,20 @@ func vecFramingPicked() []*vecFraming {
 	add("no end of the head", "GET / HTTP/1.1\r\nHost: localhost\r\n")
 	add("only line ends", "\r\n\r\n\r\n")
 	add("line ends between requests", next+"\r\n\r\n"+next+"\n\n\n\n"+next+"\n\n\n\n\n"+next)
+
+	// A client that ends its side cancels its request, unless it has begun with the next one while
+	// the first was served.
+	wait := strings.Replace(next, "/ ", "/wait ", 1)
+	add("the end during a request", wait)
+	add("the end during a request that came with another", wait+next)
+	add("the end during a request that came with a byte", wait+"x")
+	add("the end during a request that a byte follows", wait, "x")
+	add("the end during a request that another follows", wait, next)
+	add("the end during a request that another follows in two pieces", wait, next[:9], next[9:])
+	add("the end during the second request, which came with the first", next+wait)
+	add("the end during the second request, which another follows", next+wait, next)
+	add("the end during a request with chunks", strings.Replace(head, "/ ", "/wait ", 1)+data+"0\r\n\r\n")
+	add("the end during a request with chunks that a byte follows", strings.Replace(head, "/ ", "/wait ", 1)+data+"0\r\n\r\n", "x")
 
 	const big = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n"
 	skip := strings.Replace(big, "/", "/skip", 1)
