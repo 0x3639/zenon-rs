@@ -1835,6 +1835,15 @@ impl EmbeddedMethod for SetTokenPairMethod {
 // 8. RemoveTokenPairMethod
 // =========================================================================
 
+/// Dynamic-Plasma-spork rule for `RemoveTokenPair`, on send and on receive: rejects the zero token
+/// standard, which no pair can hold (go-zenon-v1 #151).
+fn check_removed_token_standard(token_standard: ZenonTokenStandard) -> ExecResult<()> {
+    if token_standard == ZenonTokenStandard::ZERO {
+        return Err(VmError::ForbiddenParam.into());
+    }
+    Ok(())
+}
+
 /// `RemoveTokenPair` embedded method (`implementation.RemoveTokenPairMethod`).
 #[derive(Debug, Clone, Copy)]
 pub struct RemoveTokenPairMethod {
@@ -1902,6 +1911,15 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         Ok(CalldataCheck::compare(&block.data, packed))
     }
 
+    fn validate_send_block_dynamic_plasma(
+        &self,
+        block: &AccountBlock,
+        _params: &ProtocolParams,
+    ) -> ExecResult<()> {
+        let (_, _, token_standard, _) = self.unpack(&block.data)?;
+        check_removed_token_standard(token_standard)
+    }
+
     fn receive_block(
         &self,
         context: &mut EmbeddedVmCtx<'_>,
@@ -1910,6 +1928,9 @@ impl EmbeddedMethod for RemoveTokenPairMethod {
         self.validate_send_block(send_block, context.params())?;
         let (network_class, chain_id, token_standard, token_address) =
             self.unpack(&send_block.data)?;
+        if context.is_dynamic_plasma_spork_enforced()? {
+            check_removed_token_standard(token_standard)?;
+        }
 
         let bridge_info =
             definition::get_bridge_info_variable_with_params(&context.storage(), context.params())

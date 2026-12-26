@@ -31,11 +31,11 @@ use zenon_abi::definition::{
     HASH_TYPE_SHA3, ISSUE_METHOD_NAME, MINT_METHOD_NAME, NOMINATE_GUARDIANS_METHOD_NAME, NOM_CLASS,
     PILLAR_EPOCH_HISTORY_VARIABLE_NAME, POINT_TYPE_BIP340, POINT_TYPE_ED25519,
     RECLAIM_HTLC_METHOD_NAME, RECLAIM_PTLC_METHOD_NAME, REGISTER_METHOD_NAME,
-    REGISTER_SENTINEL_METHOD_NAME, REVOKE_METHOD_NAME, REWARD_DEPOSIT_HISTORY_VARIABLE_NAME,
-    SET_ALLOW_KEYGEN_METHOD_NAME, SET_NETWORK_METHOD_NAME, SET_ORCHESTRATOR_INFO_METHOD_NAME,
-    SET_TOKEN_PAIR_METHOD, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME,
-    UNDELEGATE_METHOD_NAME, UNLOCK_HTLC_METHOD_NAME, UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME,
-    WRAP_TOKEN_METHOD_NAME,
+    REGISTER_SENTINEL_METHOD_NAME, REMOVE_TOKEN_PAIR_METHOD_NAME, REVOKE_METHOD_NAME,
+    REWARD_DEPOSIT_HISTORY_VARIABLE_NAME, SET_ALLOW_KEYGEN_METHOD_NAME, SET_NETWORK_METHOD_NAME,
+    SET_ORCHESTRATOR_INFO_METHOD_NAME, SET_TOKEN_PAIR_METHOD, SPORK_ACTIVATE_METHOD_NAME,
+    SPORK_CREATE_METHOD_NAME, STAKE_METHOD_NAME, UNDELEGATE_METHOD_NAME, UNLOCK_HTLC_METHOD_NAME,
+    UNLOCK_PTLC_METHOD_NAME, UPDATE_METHOD_NAME, WRAP_TOKEN_METHOD_NAME,
 };
 use zenon_abi::GoString;
 use zenon_chain::acknowledgement_recency::filter_opt_requirement;
@@ -4097,4 +4097,44 @@ fn scenario_16_multi_epoch_rewards_settlement_and_collect() {
         Some(&col_again_cr),
         None,
     );
+}
+
+/// `RemoveTokenPair` sends naming the zero token standard are refused once the spork is active
+/// (go-zenon-v1 #151, `checkSporkGatedSendRules`).
+#[test]
+fn remove_token_pair_zero_token_standard_send_rule_is_spork_gated() {
+    let k = mock_keys();
+    let mut h = MockVmHarness::new(|_| {});
+    h.activate_spork(
+        SporkSlot::BridgeAndLiquidity,
+        "spork-bridge",
+        "activate bridge",
+    );
+    let remove = |token_standard: ZenonTokenStandard| AccountBlock {
+        address: k.users[0].address(),
+        to_address: BRIDGE_CONTRACT,
+        data: ABI_BRIDGE.pack_method_panic(
+            REMOVE_TOKEN_PAIR_METHOD_NAME,
+            &[
+                1u32.into(),
+                1u32.into(),
+                token_standard.into(),
+                AbiValue::from("0x1111111111111111111111111111111111111111"),
+            ],
+        ),
+        ..Default::default()
+    };
+
+    h.insert_send_block(remove(ZenonTokenStandard::ZERO))
+        .unwrap();
+    h.activate_spork(
+        SporkSlot::DynamicPlasma,
+        "dynamic-plasma",
+        "Activates Dynamic Plasma",
+    );
+    let err = h
+        .insert_send_block(remove(ZenonTokenStandard::ZERO))
+        .unwrap_err();
+    assert!(err.is_vm_error(VmError::ForbiddenParam), "{err}");
+    h.insert_send_block(remove(ZNN_TOKEN_STANDARD)).unwrap();
 }
