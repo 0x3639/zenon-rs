@@ -1870,8 +1870,9 @@ impl AccountPool {
         if !self.fence.is_window_open() {
             return;
         }
+        // Declared before the pool lock is taken, so that it runs after its release.
+        let _halt = HaltOnPanic(self);
         if std::thread::panicking() {
-            self.halt_admissions("panic inside momentum reorg window");
             return;
         }
         let mut state = self.ap_mu.lock();
@@ -2709,6 +2710,18 @@ impl AccountPool {
         }
         self.sync_uncommitted_count(&state);
         Ok(())
+    }
+}
+
+/// Halts admission when dropped by a panic: neither the chain nor the pool is known to be whole
+/// then.
+struct HaltOnPanic<'a>(&'a AccountPool);
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.halt_admissions("panic inside momentum reorg window");
+        }
     }
 }
 

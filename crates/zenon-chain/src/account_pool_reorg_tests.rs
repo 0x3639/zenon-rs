@@ -362,6 +362,34 @@ fn reorg_that_fails_for_good_ends_all_admission() {
     assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
 }
 
+/// A reorg that panics while it ends has failed for good (`runReorg`'s deferred `failWindow` in
+/// go-zenon-v1 `internal/protocol/reorg.go`).
+#[test]
+fn panic_at_the_end_of_a_reorg_ends_all_admission() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        park_slots: None,
+    };
+    f.pool.begin_reorg_window();
+    f.panic_on_read();
+    let halted = thread::scope(|scope| {
+        let waiting = scope.spawn(|| f.pool.await_admission_ticket(policy));
+        wait_for_waiters(&f.pool, 1);
+        let reorg = || drop(InsertGuard::standalone("reorg").with_pool(&f.pool));
+        assert!(scope.spawn(reorg).join().is_err());
+        waiting.join().unwrap().unwrap_err().to_string()
+    });
+
+    assert_eq!(
+        halted,
+        "chain: account-block admissions halted after an unrecoverable momentum reorg failure: \
+         panic inside momentum reorg window"
+    );
+    assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
+    assert_eq!(f.add(&send(user(1), None, 21_000, 1)), Err(halted));
+}
+
 // Port of TestAccountPoolReorgFenceAwaitNeverBlocksOnPoolLock.
 #[test]
 fn tickets_are_issued_while_the_pool_is_busy() {

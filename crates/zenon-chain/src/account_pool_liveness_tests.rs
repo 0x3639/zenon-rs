@@ -39,6 +39,8 @@ struct LedgerStable {
     received: Mutex<HashSet<(Address, Hash)>>,
     /// Whether the committed chain can be read at all.
     readable: AtomicBool,
+    /// Whether reading the committed chain panics.
+    panics: AtomicBool,
 }
 
 impl LedgerStable {
@@ -61,6 +63,7 @@ impl Stable for LedgerStable {
     }
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        assert!(!self.panics.load(Ordering::SeqCst), "unreadable chain");
         if !self.readable.load(Ordering::SeqCst) {
             return None;
         }
@@ -117,6 +120,7 @@ impl Fixture {
             accounts: Mutex::new(HashMap::new()),
             received: Mutex::new(HashSet::new()),
             readable: AtomicBool::new(true),
+            panics: AtomicBool::new(false),
         });
         let pool = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
         let f = Self { stable, pool };
@@ -135,6 +139,10 @@ impl Fixture {
 
     pub(super) fn set_readable(&self, readable: bool) {
         self.stable.readable.store(readable, Ordering::SeqCst);
+    }
+
+    pub(super) fn panic_on_read(&self) {
+        self.stable.panics.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn mark_received(&self, contract: Address, send: Hash) {
