@@ -72,6 +72,9 @@ const MAX_DATA_CHUNK: usize = 16 * 1024;
 /// too, so a remote that takes all of its own does not keep us from opening ours.
 const MAX_ACTIVE_STREAMS: usize = 256;
 
+/// Error code of an `RST` for a stream over a limit (go-libp2p `StreamResourceLimitExceeded`).
+pub(super) const STREAM_LIMIT_EXCEEDED: u32 = 0x1002;
+
 /// How long the connection may take to accept one frame before the session ends (go-yamux
 /// `Config.ConnectionWriteTimeout`).
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -544,6 +547,12 @@ impl YamuxSession {
         self.shared.go_away_received.load(Ordering::Acquire)
     }
 
+    /// Live streams the remote has opened.
+    pub(super) fn inbound_streams(&self) -> usize {
+        let ours = side(self.shared.next_stream_id.load(Ordering::Relaxed));
+        self.shared.streams.lock()[1 - ours].len()
+    }
+
     /// Streams that take up a slot, whichever side has opened them.
     #[cfg(test)]
     pub(crate) fn active_streams(&self) -> usize {
@@ -770,7 +779,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                                 frame_type: TYPE_WINDOW_UPDATE,
                                 flags: FLAG_RST,
                                 stream_id,
-                                length: 0,
+                                length: STREAM_LIMIT_EXCEEDED,
                                 payload: Vec::new(),
                             }) {
                                 break;
@@ -1642,6 +1651,7 @@ mod tests {
                 extra_sid
             );
             assert_eq!(u16::from_be_bytes([rst_hdr[2], rst_hdr[3]]), FLAG_RST);
+            assert_eq!(rst_hdr[8..], STREAM_LIMIT_EXCEEDED.to_be_bytes());
             drop(held);
             server.close().await;
         }

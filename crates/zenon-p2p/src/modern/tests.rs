@@ -1165,3 +1165,53 @@ async fn resets_carry_the_error_code_of_go_libp2p() {
     session.close().await;
     server.stop().await;
 }
+
+/// The streams of one peer count together, over all its connections (go-libp2p
+/// `PeerBaseLimit.StreamsInbound`). Eight connections do not get it eight times the memory.
+#[tokio::test]
+async fn the_streams_of_a_peer_count_together() {
+    let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(60))).await;
+    let [server, remote] = &servers;
+    let pid = Some(server.local_peer_id());
+    let second = remote.dial(server.listen_addr(), pid).await.unwrap();
+    second.identified().await;
+    wait_until("two sessions", || {
+        let peers = server.shared.peers.lock();
+        peers[remote.local_peer_id()].len() == 2
+    })
+    .await;
+    let sessions = server.shared.peers.lock()[remote.local_peer_id()].clone();
+    let open = || {
+        let streams = sessions.iter().map(|s| s.yamux().active_streams());
+        streams.sum::<usize>()
+    };
+    wait_until("identified", || open() == 0).await;
+
+    let mut first = Vec::new();
+    for _ in 0..200 {
+        first.push(theirs.yamux().open_stream().await.unwrap());
+    }
+    wait_until("the first 200", || open() == 200).await;
+    let mut more = Vec::new();
+    for _ in 0..56 {
+        more.push(second.yamux().open_stream().await.unwrap());
+    }
+    wait_until("the other 56", || open() == 256).await;
+    for session in [&theirs, &second] {
+        let mut over = session.yamux().open_stream().await.unwrap();
+        assert_eq!(end_of(&mut over).await, Err(io::ErrorKind::ConnectionReset));
+    }
+    assert_eq!(open(), 256);
+
+    // Neither our own streams nor another peer's count.
+    ours.ping().await.expect("our own streams");
+    let other = bind(ed(), ModernConfig::default()).await;
+    let session = other.dial(server.listen_addr(), pid).await.unwrap();
+    session.ping().await.expect("another peer");
+    drop(first.pop());
+    wait_until("room for one", || open() == 255).await;
+    second.ping().await.expect("the next stream");
+    for server in servers.iter().chain([&other]) {
+        server.stop().await;
+    }
+}

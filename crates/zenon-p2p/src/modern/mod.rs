@@ -64,7 +64,9 @@ use self::protocols::{
     KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
     ZENON_P2P_A_AGENT_VERSION,
 };
-use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
+use self::yamux::{
+    YamuxError, YamuxRole, YamuxSession, YamuxStream, STREAM_LIMIT_EXCEEDED, YAMUX_PROTOCOL_ID,
+};
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
 /// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
@@ -87,6 +89,10 @@ pub const KAD_ALPHA: usize = 3;
 /// Sessions one peer may have at once (go-libp2p's `PeerBaseLimit.Conns`). One more is refused,
 /// so that a new connection never costs the peer a stream it is using.
 pub const MAX_SESSIONS_PER_PEER: usize = 8;
+
+/// Streams one peer may have open to us at once, over all its connections (go-libp2p's
+/// `PeerBaseLimit.StreamsInbound`). Each may keep 256 KiB of unread data.
+const MAX_INBOUND_STREAMS_PER_PEER: usize = 256;
 
 /// Why a stream is reset, as go-libp2p tells the remote (`network.StreamErrorCode`).
 const STREAM_NEGOTIATION_FAILED: u32 = 0x1001;
@@ -639,6 +645,12 @@ impl ServerShared {
         drop(peers);
     }
 
+    /// Streams `peer_id` has open to us, over all its sessions.
+    fn inbound_streams(&self, peer_id: &ModernPeerId) -> usize {
+        let sessions = self.peers.lock().get(peer_id).cloned().unwrap_or_default();
+        sessions.iter().map(|s| s.yamux.inbound_streams()).sum()
+    }
+
     fn newest_session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
         self.peers
             .lock()
@@ -1169,6 +1181,10 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
     while let Some(stream) = session.yamux.accept_stream().await {
         if shared.cancel.is_cancelled() {
             break;
+        }
+        if shared.inbound_streams(&session.remote_peer_id) > MAX_INBOUND_STREAMS_PER_PEER {
+            stream.reset_with(STREAM_LIMIT_EXCEEDED);
+            continue;
         }
         tokio::spawn(serve_inbound_stream(
             Arc::clone(&shared),
