@@ -518,6 +518,19 @@ fn test_manager_lists_possible_key_files() {
     );
 }
 
+/// Go's `filepath.Join` puts no `./` in front of the names in the working directory, which is the
+/// root of this crate during the test.
+#[test]
+fn test_manager_lists_the_working_directory_without_a_prefix() {
+    for dir in [".", "./", "", "src/.."] {
+        let files = Manager::new(dir).list_key_files().expect("list");
+        assert!(files.contains(&PathBuf::from("Cargo.toml")), "{files:?}");
+        assert!(files.iter().all(|f| f.components().count() == 1), "{dir:?}");
+    }
+    let files = Manager::new("./src/").list_key_files().expect("list");
+    assert!(files.contains(&PathBuf::from("src/lib.rs")), "{files:?}");
+}
+
 /// The file at the path is what counts: not the `Path` written inside, nor its name, nor what
 /// the path held when it was opened before.
 #[test]

@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zenon_common::go_fmt::go_path_error;
-use zenon_common::go_fs::go_filepath_clean;
+use zenon_common::go_fs::{go_filepath_clean, path_error};
 use zenon_common::types::Address;
 
 use crate::errors::WalletError;
@@ -46,10 +45,7 @@ impl Manager {
     /// hidden and temporary files and `~` backups; what the files hold is not looked at.
     pub fn list_key_files(&self) -> Result<Vec<PathBuf>, WalletError> {
         let dir = Path::new(&self.dir);
-        let read_error = |err| {
-            let text = go_path_error("open", dir, &err);
-            WalletError::Io(std::io::Error::new(err.kind(), text))
-        };
+        let read_error = |err| WalletError::Io(path_error("open", dir, &err));
         let mut paths = Vec::new();
         for entry in fs::read_dir(dir).map_err(read_error)? {
             let entry = entry.map_err(read_error)?;
@@ -57,7 +53,11 @@ impl Manager {
             let name = name.as_encoded_bytes();
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if !is_dir && !name.starts_with(b".") && !name.ends_with(b"~") {
-                paths.push(entry.path());
+                // Go's `filepath.Join` has no `./` in front.
+                paths.push(match self.dir.as_str() {
+                    "." => entry.file_name().into(),
+                    _ => entry.path(),
+                });
             }
         }
         paths.sort();
