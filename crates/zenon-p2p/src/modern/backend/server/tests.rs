@@ -1084,67 +1084,52 @@ async fn dht_discovery_connects_indirect_peer() {
     srv_a.stop_server().await;
 }
 
-/// Regression test (#112.3): `do_proto_handshake` fails fast when remote sends an invalid
-/// frame even if the write side is completely stalled (never waiting 20s FRAME_WRITE_TIMEOUT).
+/// Our own half of the handshake has to be out before the remote's is judged (`setupStream` awaits
+/// `writeErrCh`), and a stream that breaks under it is no fault of the remote's.
 #[tokio::test]
-async fn do_proto_handshake_fails_fast_on_bad_frame_with_stalled_write() {
-    struct PendingWriter;
-    impl tokio::io::AsyncWrite for PendingWriter {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Pending
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    let (mut raw_tx, raw_rx) = tokio::io::duplex(256);
-    let rw = StreamRw::from_parts(
-        Box::new(raw_rx),
-        Box::new(PendingWriter),
-        StreamMeta::default(),
-    );
-    // Send an invalid non-handshake code (PING_MSG = 2, empty list 0xc0).
-    let mut frame = Vec::with_capacity(9);
-    frame.extend_from_slice(&(crate::legacy::PING_MSG as u32).to_be_bytes());
-    frame.extend_from_slice(&1u32.to_be_bytes());
-    frame.push(0xc0);
-    use tokio::io::AsyncWriteExt as _;
-    raw_tx.write_all(&frame).await.unwrap();
-
-    let key = generate_key();
-    let srv = ModernBackend::new(ModernBackendConfig {
-        private_key: Some(key.clone()),
-        max_peers: 8,
-        ..Default::default()
-    });
+async fn our_handshake_is_sent_before_theirs_is_judged() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let srv = ModernBackend::new(quiet(4));
     let our = ModernProtoHandshake {
         version: LIBP2P_BASE_PROTOCOL_VERSION,
-        name: "fast-fail".into(),
+        name: "slow writer".into(),
         caps: Vec::new(),
         listen_port: 0,
-        id: pubkey_to_node_id(key.verifying_key()),
+        id: pubkey_to_node_id(generate_key().verifying_key()),
     };
+    for write_ends in [true, false] {
+        let (mut to_us, reader) = tokio::io::duplex(256);
+        // Our frame does not fit until the other end reads.
+        let (writer, mut from_us) = tokio::io::duplex(1);
+        let rw = StreamRw::from_parts(Box::new(reader), Box::new(writer), StreamMeta::default());
+        // An empty Ping (code 2) instead of a handshake.
+        to_us
+            .write_all(&[0, 0, 0, 2, 0, 0, 0, 1, 0xc0])
+            .await
+            .unwrap();
 
-    let t0 = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(2), srv.do_proto_handshake(&rw, &our))
-        .await
-        .expect("do_proto_handshake stalled on write side despite immediate invalid read");
-    assert!(res.is_err());
-    assert!(t0.elapsed() < Duration::from_secs(1));
+        let handshake = srv.do_proto_handshake(&rw, &our);
+        tokio::pin!(handshake);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut handshake).await;
+        assert!(early.is_err(), "judged before our write was over");
+        if write_ends {
+            let mut header = [0u8; 8];
+            let read = async {
+                from_us.read_exact(&mut header).await.unwrap();
+                let size = u32::from_be_bytes(header[4..].try_into().unwrap());
+                let mut payload = vec![0; size as usize];
+                from_us.read_exact(&mut payload).await.unwrap();
+            };
+            let (res, ()) = tokio::join!(handshake, read);
+            let Err(HandshakeError::Refused(reason)) = res else {
+                panic!("a Ping must be refused");
+            };
+            assert_eq!(reason, DiscReason::PROTOCOL_ERROR);
+        } else {
+            drop(from_us);
+            assert!(matches!(handshake.await, Err(HandshakeError::Broken(_))));
+        }
+    }
 }
 
 /// M3: Exact Go `BasicConnMgr` trim math (`go-libp2p/p2p/net/connmgr/connmgr.go:465-540`)

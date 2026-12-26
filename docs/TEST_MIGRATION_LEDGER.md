@@ -681,13 +681,14 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 
 The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/libp2p`, go-libp2p v0.52.0), not go-zenon. Where an older test pinned go-zenon behaviour that go-zenon-v1 does not have, the test was changed on purpose.
 
-### 14.1 Replaced Tests (`5`, all `PORTED`)
+### 14.1 Replaced Tests (`6`, all `PORTED`)
 
 | Old test | New test | Why |
 |---|---|---|
 | `modern::backend::peer::tests::peer_run_joins_protocols_exposes_closed_and_coalesces_pongs` | `…::peer_run_joins_protocols_exposes_closed_and_answers_pings` | go-zenon-v1 answers every Ping with its own Pong. The old test never covered Pong coalescing; the count is pinned by `control_frames_are_handled_while_the_read_queue_is_full`. |
 | `modern::backend::server::tests::duplicate_stream_at_capacity_is_reset_not_closed` | `…::duplicate_stream_at_capacity_is_refused_not_closed` | Same scenario and the same "the connection survives" assertion. go-zenon-v1 names the reason (Disc `AlreadyConnected`) where go-zenon only resets the stream. |
 | `modern::backend::server::tests::failed_handshake_skips_close_while_dial_in_flight` | `…::inbound_stream_during_our_dial_is_refused_and_the_dial_completes` | go-zenon-v1 refuses a stream that arrives during our own handshake instead of running a second handshake. The guarantee is kept: refusing it never closes the connection the dial runs on. |
+| `modern::backend::server::tests::do_proto_handshake_fails_fast_on_bad_frame_with_stalled_write` | `…::our_handshake_is_sent_before_theirs_is_judged` | go-zenon-v1 waits for its own write, at most 20 s, before it looks at what the remote sent, and does not blame the remote if that write fails. The old test (#112.3) pinned an answer that did not wait. |
 | `modern::tests::dial_enforces_max_peers_and_closes_displaced_session` | `…::dial_enforces_max_peers_and_connections_per_peer` | go-libp2p allows a peer 8 connections and refuses the next one. We kept 2 and closed the oldest, which could carry the stream in use. The `max_peers` half is unchanged. |
 | `modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected` | `…::admit_session_emits_connected_before_disconnected` | Nothing is evicted any more. The event order is still pinned, for a session that ends as soon as it is in the table. |
 

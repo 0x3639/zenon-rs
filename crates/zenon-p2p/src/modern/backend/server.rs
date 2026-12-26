@@ -1387,24 +1387,14 @@ impl ModernBackend {
         let broken = |what: &str, err: P2pError| {
             HandshakeError::Broken(P2pError::other(format!("{what} handshake: {err}")))
         };
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let send_fut = send(rw, LIBP2P_HANDSHAKE_MSG, our);
-        let read_fut = rw.read_msg_limited_timeout(LIBP2P_HANDSHAKE_MAX_SIZE, HANDSHAKE_TIMEOUT);
-        tokio::pin!(send_fut);
-        tokio::pin!(read_fut);
-
-        let mut send_done: Option<Result<(), P2pError>> = None;
-        let read_res = loop {
-            tokio::select! {
-                biased;
-                r = &mut read_fut => break r,
-                s = &mut send_fut, if send_done.is_none() => {
-                    send_done = Some(s);
-                }
-            }
-        };
-
-        let mut msg = read_res.map_err(|e| broken("read", e))?;
+        // Writes have the same time limit. go-zenon-v1 waits for its own before it looks at what
+        // came in.
+        let (sent, received) = tokio::join!(
+            send(rw, LIBP2P_HANDSHAKE_MSG, our),
+            rw.read_msg_limited_timeout(LIBP2P_HANDSHAKE_MAX_SIZE, HANDSHAKE_TIMEOUT),
+        );
+        let mut msg = received.map_err(|e| broken("read", e))?;
+        sent.map_err(|e| broken("send", e))?;
         if msg.code == LIBP2P_DISC_MSG {
             return Err(HandshakeError::Broken(P2pError::Disc(decode_remote_disc(
                 &msg.read_all(),
@@ -1414,21 +1404,11 @@ impl ModernBackend {
         if msg.code != LIBP2P_HANDSHAKE_MSG {
             return Err(malformed);
         }
-        let phs = match msg.decode::<ModernProtoHandshake>() {
+        match msg.decode::<ModernProtoHandshake>() {
             // A node id is a public key, so one off the curve is malformed (`NodeIDFromBytes`).
-            Ok(phs) if phs.id.pubkey().is_ok() => phs,
-            _ => return Err(malformed),
-        };
-
-        // Bound our write by what is left of the shared deadline.
-        let send_res = match send_done {
-            Some(res) => res,
-            None => tokio::time::timeout_at(deadline.into(), send_fut)
-                .await
-                .unwrap_or_else(|_| Err(P2pError::other("timeout"))),
-        };
-        send_res.map_err(|e| broken("send", e))?;
-        Ok(phs)
+            Ok(phs) if phs.id.pubkey().is_ok() => Ok(phs),
+            _ => Err(malformed),
+        }
     }
 
     /// Starts dialling `info` in the background unless it is connected, being dialled or backing
