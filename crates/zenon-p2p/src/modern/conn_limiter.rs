@@ -257,6 +257,8 @@ mod tests {
             let got = [held[0].len(), held[1].len(), held[2].len(), mixed.len()];
             assert_eq!(got, want, "{mib} MiB");
             assert!(fill(&d, 1, true, true).is_empty(), "no room for either");
+            let dials = fill(&a, 1, false, false).len();
+            assert_eq!(dials, 1, "they do not wait for handshakes of others");
 
             // Every place comes back, once.
             drop((held, mixed));
