@@ -9,16 +9,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
+use zenon_abi::definition::RewardDeposit;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
 use zenon_common::ticker::Ticker;
-use zenon_common::types::{Address, Hash, PillarDelegationDetail};
+use zenon_common::types::{Address, Hash, PillarDelegationDetail, PILLAR_CONTRACT};
 use zenon_consensus::{ConsensusError, EpochPillarStats, EpochStats, PillarReader};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_SEND};
 use zenon_store::{MemEngine, StateBackend, StateSnapshot, StateView, TableId, WriteBatch};
 
 use crate::embedded::get_embedded_method;
+use crate::embedded::implementation::common::add_reward;
 use crate::embedded::implementation::group_a::test_support::{
     make_test_env_over, TestPillarReader,
 };
@@ -101,10 +103,24 @@ struct VecCase {
     spork_on: Outcome,
 }
 
+/// One `AddReward` call on the pillar contract at height 10.
+#[derive(Deserialize)]
+struct VecReward {
+    name: String,
+    seed: Vec<VecKv>,
+    epoch: u64,
+    address: String,
+    znn: String,
+    qsr: String,
+    spork_off: Outcome,
+    spork_on: Outcome,
+}
+
 #[derive(Deserialize)]
 struct VecFile {
     genesis_unix: i64,
     cases: Vec<VecCase>,
+    add_reward: Vec<VecReward>,
 }
 
 fn vectors() -> &'static VecFile {
@@ -306,6 +322,15 @@ fn replay(case: &VecCase, spork: bool) -> Outcome {
     outcome(&mut ctx, result)
 }
 
+fn assert_no_failures(failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "{} replays differ from go-zenon-v1:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Replays every case whose name starts with one of `prefixes`, with the spork off and on.
 fn replay_cases(prefixes: &[&str]) {
     let mut failures = Vec::new();
@@ -320,12 +345,7 @@ fn replay_cases(prefixes: &[&str]) {
         }
     }
     assert!(unused.is_empty(), "no vectors for {unused:?}");
-    assert!(
-        failures.is_empty(),
-        "{} replays differ from go-zenon-v1:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    assert_no_failures(&failures);
 }
 
 #[test]
@@ -341,6 +361,62 @@ fn redeem_matches_go() {
 #[test]
 fn bridge_signature_length_matches_go() {
     replay_cases(&["156_"]);
+}
+
+#[test]
+fn token_burn_matches_go() {
+    replay_cases(&["160_burn_"]);
+}
+
+#[test]
+fn cancel_fuse_matches_go() {
+    replay_cases(&["160_cancel_fuse_"]);
+}
+
+#[test]
+fn deposit_qsr_matches_go() {
+    replay_cases(&["160_deposit_qsr_"]);
+}
+
+#[test]
+fn add_reward_matches_go() {
+    let genesis_unix = vectors().genesis_unix;
+    let mut failures = Vec::new();
+    for case in &vectors().add_reward {
+        let reward = RewardDeposit {
+            address: address(&case.address),
+            znn: i512(&case.znn),
+            qsr: i512(&case.qsr),
+        };
+        for (spork, want) in [(false, &case.spork_off), (true, &case.spork_on)] {
+            let params = Arc::new(ProtocolParams::alphanet());
+            let base = seeded_base(&case.seed);
+            let reader = TestPillarReader::new(genesis_unix, params.epoch_duration);
+            let (mut ctx, _, _) = make_test_env_over(
+                StateView::Snapshot(&*base),
+                Arc::new(reader),
+                PILLAR_CONTRACT,
+                10,
+                genesis_unix + 100,
+                genesis_unix,
+                spork,
+                params,
+            );
+            let result = add_reward(&mut ctx, case.epoch, &reward).map(|()| Vec::new());
+            let got = outcome(&mut ctx, result);
+            // Neither record may be written when any of the four sums is refused.
+            if got.class == "revert" && got.changes != want.changes {
+                failures.push(format!("{}: partial write {}", case.name, got.changes));
+            }
+            check(&case.name, spork, &got, want, &mut failures);
+        }
+    }
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn reward_overflow_in_epoch_updates_matches_go() {
+    replay_cases(&["160_liquidity_update_", "160_pillar_update_"]);
 }
 
 #[test]

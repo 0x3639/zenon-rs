@@ -24,6 +24,7 @@ use zenon_common::types::{
 use zenon_common::zdebug;
 use zenon_nom::{AccountBlock, BLOCK_TYPE_CONTRACT_SEND};
 
+use crate::embedded::implementation::common::check_u256_after_spork;
 use crate::embedded::{CalldataCheck, EmbeddedMethod};
 use crate::error::{ExecError, ExecResult};
 use crate::vm_context::EmbeddedVmCtx;
@@ -451,11 +452,13 @@ impl EmbeddedMethod for BurnMethod {
                 .max_supply
                 .checked_sub(burn_i512)
                 .ok_or_else(|| ExecError::vm_panic("token max_supply underflow on burn"))?;
+            check_u256_after_spork(ctx, &token_info.max_supply, VmError::TokenInvalidAmount)?;
         }
         token_info.total_supply = token_info
             .total_supply
             .checked_sub(burn_i512)
             .ok_or_else(|| ExecError::vm_panic("token total_supply underflow on burn"))?;
+        check_u256_after_spork(ctx, &token_info.total_supply, VmError::TokenInvalidAmount)?;
         token_info
             .save(&mut ctx.storage_mut())
             .map_err(ExecError::from_dwe_def)?;
