@@ -9,7 +9,11 @@ VECTORS="${REPO}/testdata/execution_chains"
 OUT="${VECTORS}"
 case "${1:-}" in
   "") ;;
-  --check) OUT="$(mktemp -d "${TMPDIR:-/tmp}/execdiff-vectors.XXXXXX")" ;;
+  --check)
+    mkdir -p "${WORK}"
+    OUT="$(mktemp -d "${WORK}/vectors.XXXXXX")"
+    trap 'rm -r "${OUT}"' EXIT
+    ;;
   *) echo "usage: $0 [--check]" >&2; exit 2 ;;
 esac
 
@@ -27,10 +31,12 @@ make_vector boundary_without_dp -mode boundary -sporks "${WITHOUT_DP}" & PIDS+=(
 make_vector boundary_all_sporks -mode boundary -sporks "${ALL_SPORKS}" & PIDS+=($!)
 make_vector random_without_dp -mode random -n 200 -seed 74 -sporks "${WITHOUT_DP}" & PIDS+=($!)
 make_vector random_all_sporks -mode random -n 200 -seed 47 -sporks "${ALL_SPORKS}" & PIDS+=($!)
-for pid in "${PIDS[@]}"; do wait "${pid}"; done
+# Wait for all of them: none may still write when the script ends.
+FAILED=0
+for pid in "${PIDS[@]}"; do wait "${pid}" || FAILED=$?; done
+[[ "${FAILED}" == 0 ]] || exit "${FAILED}"
 
 if [[ "${OUT}" != "${VECTORS}" ]]; then
   diff -r "${VECTORS}" "${OUT}"
-  rm -r "${OUT}"
   echo "the checked-in chains match a fresh generation"
 fi

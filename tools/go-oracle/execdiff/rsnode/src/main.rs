@@ -282,8 +282,9 @@ impl Node {
         }))
     }
 
-    /// Applies the blocks of a refused momentum one by one to the pool and reports, for every
-    /// contract receive, what this node generates for the same send.
+    /// Applies the blocks of a refused momentum one by one to the pool, under the rules for blocks
+    /// inside a momentum, and reports, for every contract receive, what this node generates for the
+    /// same send.
     fn explain(&self, wire: &[u8]) -> Result<Value, Failure> {
         let detailed =
             decode_detailed_momentum(wire).map_err(|e| Refused(format!("decode: {e}")))?;
@@ -301,7 +302,11 @@ impl Node {
             row["block"] = json!(encode_hex(block.hash.as_bytes()));
             row["addr"] = json!(block.address.to_string());
             row["type"] = json!(block.block_type);
-            match self.core.supervisor.apply_block(&mut block.clone()) {
+            let applied = self
+                .core
+                .supervisor
+                .apply_block_in_momentum(&mut block.clone(), detailed.momentum.height);
+            match applied {
                 Ok(transaction) => {
                     let insert = self.core.chain.acquire_insert("execdiff explain");
                     if let Err(e) = self
