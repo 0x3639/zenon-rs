@@ -422,7 +422,7 @@ v2 collapses the v1 per-subsystem orderings into **eight strictly ascending rank
 | `L3` | Stage-1 fetcher `active_windows` (`zenon_protocol::pipeline::fetcher_stage`) |
 | `L4` | `AccountPool::ap_mu` (single `PoolState` lock; also guards Dynamic Plasma state, so the v1 `accountPool.changes` vs `plasmaMu` ordering hazard is gone), `ProtocolManager::admission` |
 | `L5` | `MomentumPool::store` (`Mutex<VersionedStore>`), `ConsensusDb` / `ElectionManager` LRU caches, protocol `PeerSet` and downloader peer/queue tables, `ModernServer` peer and Kademlia tables and its connection limiter, Yamux session stream tables |
-| `L6` | leaf state: `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`, `MomentumEventHub` / `ConsensusEventManager` listener slices, per-peer protocol state, pillar `Worker` / `PillarManager` state, what modern peers speak (`ProtocolBook`), Yamux per-stream state |
+| `L6` | leaf state: `SporkIndex`, `TimestampIndex`, `DelegationIndex`, `ChainCache::last_plasma`, `MomentumEventHub` / `ConsensusEventManager` listener slices, per-peer protocol state, pillar `Worker` / `PillarManager` state, what modern peers speak (`ProtocolBook`) and where they can be reached (`AddrBook`), Yamux per-stream state |
 | `L7` | terminal leaves (e.g. the protocol `SteppedClock`) |
 
 The async lifecycle locks (`Node::state`, `SwitcherServer::lifecycle`, `ModernBackend::lock`) are `tokio::sync` locks outside the debug rank checker; they are never acquired while a ranked lock is held.

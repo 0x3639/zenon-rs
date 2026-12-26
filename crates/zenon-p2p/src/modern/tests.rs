@@ -752,6 +752,116 @@ async fn identify_pushes_over_the_limit_are_reset() {
     server.stop().await;
 }
 
+/// Who is in the answer to a `FIND_NODE`, printed by the real go-libp2p-kad-dht v0.43.1 with the
+/// options of go-zenon-v1: `(asker, target, answer)`, where `*` marks those it is connected with. The
+/// peers have the SHA-256 of their names as keys. `server` and `client` are connected, `hidden` as
+/// well but without an address, and two others have left; a `server` speaks Kademlia. The numbers and
+/// `no address` are in the routing table, and `heard of` was only dialed.
+#[tokio::test]
+async fn find_node_answers_match_go_libp2p_kad_dht() {
+    use sha2::{Digest as _, Sha256};
+    let key = |name: &str| ModernIdentity::Ed25519(Sha256::digest(name).into());
+    let id = |name: &str| key(name).peer_id();
+    let node = bind(key("node"), ModernConfig::default()).await;
+    let mut peers = HashMap::new();
+    for name in ["server", "client", "hidden", "gone server", "gone client"] {
+        let enable_kad = name.ends_with("server");
+        let config = ModernConfig {
+            enable_kad,
+            ..ModernConfig::default()
+        };
+        let peer = bind(key(name), config).await;
+        let session = peer.dial(node.listen_addr(), Some(node.local_peer_id()));
+        let session = session.await.unwrap();
+        wait_until("the node knows the peer", || node.is_connected(&id(name))).await;
+        let ours = node.session(&id(name)).unwrap();
+        ours.identified().await;
+        if name == "hidden" {
+            let mut info = peer.shared.local_identify_info(node.listen_addr());
+            info.listen_addrs.clear();
+            node.shared.apply_identify(&ours, info);
+        }
+        if name.starts_with("gone") {
+            peer.stop().await;
+            wait_until("the peer has left", || !node.is_connected(&id(name))).await;
+        }
+        peers.insert(name, (peer, session));
+    }
+    let addr = encode_tcp_multiaddr("192.0.2.1:1".parse().unwrap());
+    for i in 0..20 {
+        node.add_kad_peer(id(&i.to_string()), vec![addr.clone()]);
+    }
+    node.add_kad_peer(id("no address"), Vec::new());
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = unused.local_addr().unwrap();
+    drop(unused);
+    node.dial(nobody, Some(&id("heard of"))).await.unwrap_err();
+
+    let mut names: HashMap<ModernPeerId, String> = (0..20)
+        .map(|i| (id(&i.to_string()), i.to_string()))
+        .collect();
+    for name in [
+        "node",
+        "server",
+        "client",
+        "gone server",
+        "gone client",
+        "heard of",
+    ] {
+        names.insert(id(name), name.to_owned());
+    }
+    #[rustfmt::skip]
+    let answers = [
+        ("server", "node", "node, 16, 19, 7, 12, 15, 14, 13, 9, 11, 5, 2, 1, 0, 3, 18, 17"),
+        ("server", "server", "server*, 17, 18, 6, 8, 4, 10, gone server, 9, 13, 14, 12, 15, 19, 7, 16"),
+        ("server", "client", "client*, 8, 4, 6, gone server, 10, 18, 17, 0, 1, 3, 2, 5, 11, 14, 15"),
+        ("server", "hidden", "18, 17, 10, gone server, 6, 8, 4, 7, 19, 16, 9, 13, 14, 12, 15"),
+        ("server", "gone server", "gone server, 10, 8, 4, 6, 18, 17, 2, 5, 11, 0, 1, 3, 16, 7"),
+        ("server", "gone client", "gone client, 9, 13, 14, 15, 12, 19, 7, 16, 3, 0, 1, 2, 5, 11, 17, 18"),
+        ("server", "0", "0, 1, 3, 2, 5, 11, 14, 15, 12, 9, 13, 16, 19, 7, 8, 4"),
+        ("server", "heard of", "heard of, 19, 7, 16, 13, 9, 12, 15, 14, 11, 5, 2, 3, 1, 0, 17, 18"),
+        ("server", "no address", "gone server, 10, 8, 4, 6, 18, 17, 2, 5, 11, 0, 1, 3, 16, 7"),
+        ("server", "unknown", "6, 4, 8, 10, gone server, 17, 18, 3, 1, 0, 11, 2, 5, 13, 9"),
+        ("server", "", "18, 17, 10, gone server, 6, 8, 4, 7, 19, 16, 9, 13, 14, 12, 15"),
+        ("client", "node", "node, 16, 19, 7, 12, 15, 14, 13, 9, 11, 5, 2, 1, 0, 3, 18, 17"),
+        ("client", "server", "server*, 17, 18, 6, 8, 4, 10, gone server, 9, 13, 14, 12, 15, 19, 7"),
+        ("client", "client", "client*, 8, 4, 6, gone server, 10, server*, 18, 17, 0, 1, 3, 2, 5, 11, 14"),
+        ("client", "hidden", "server*, 18, 17, 10, gone server, 6, 8, 4, 7, 19, 16, 9, 13, 14, 12"),
+        ("client", "gone server", "gone server, 10, 8, 4, 6, server*, 18, 17, 2, 5, 11, 0, 1, 3, 16"),
+        ("client", "gone client", "gone client, 9, 13, 14, 15, 12, 19, 7, 16, 3, 0, 1, 2, 5, 11, server*, 17"),
+        ("client", "0", "0, 1, 3, 2, 5, 11, 14, 15, 12, 9, 13, 16, 19, 7, 8, 4"),
+        ("client", "heard of", "heard of, 19, 7, 16, 13, 9, 12, 15, 14, 11, 5, 2, 3, 1, 0, 17, 18"),
+        ("client", "no address", "gone server, 10, 8, 4, 6, server*, 18, 17, 2, 5, 11, 0, 1, 3, 16"),
+        ("client", "unknown", "6, 4, 8, 10, gone server, 17, 18, server*, 3, 1, 0, 11, 2, 5, 13"),
+        ("client", "", "server*, 18, 17, 10, gone server, 6, 8, 4, 7, 19, 16, 9, 13, 14, 12"),
+    ];
+    for (asker, target, answer) in answers {
+        let key = match target {
+            "" => b"key".to_vec(),
+            name => id(name).into_bytes(),
+        };
+        let found = peers[asker].1.find_node(&key).await.unwrap();
+        let found = found.iter().map(|peer| {
+            assert_eq!(peer.addrs.len(), 1);
+            let connected = if peer.connection == KAD_CONN_CONNECTED {
+                "*"
+            } else {
+                ""
+            };
+            format!("{}{connected}", names[&peer.peer_id])
+        });
+        assert_eq!(
+            found.collect::<Vec<_>>().join(", "),
+            answer,
+            "{asker}: {target}"
+        );
+    }
+    for (peer, _) in peers.values() {
+        peer.stop().await;
+    }
+    node.stop().await;
+}
+
 /// A lookup reaches a peer whose first known address is dead.
 #[tokio::test]
 async fn kad_lookup_passes_over_a_dead_address() {

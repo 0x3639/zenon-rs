@@ -101,8 +101,8 @@
   {
     "name": "p8a_identify_gates_kad_insertion",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)\n",
-    "replace": "",
+    "find": "        if self.config.enable_kad && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID) {\n",
+    "replace": "        if self.config.enable_kad {\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::backend::server::tests::dht_discovery_connects_indirect_peer"

@@ -46,7 +46,7 @@ pub(super) struct Upgraded {
 }
 
 /// `manet.IsPrivateAddr`, which does not look into an IPv4-mapped IPv6 address.
-fn is_private(ip: IpAddr) -> bool {
+pub(super) fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;

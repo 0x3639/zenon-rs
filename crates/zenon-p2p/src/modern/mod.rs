@@ -19,6 +19,7 @@
 //! - `conn_limiter`, `stream_limiter`: how many connections and streams remotes may have
 //! - `limits`: how those limits grow with the memory of the machine
 //! - `protocol_book`: which protocols each peer is known to speak
+//! - `addr_book`: which addresses each peer is known to have
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
 //! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer, identify-on-connect,
@@ -26,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+mod addr_book;
 pub mod backend;
 mod black_hole;
 pub mod chacha20poly1305;
@@ -56,6 +58,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
+use self::addr_book::AddrBook;
 use self::black_hole::BlackHole;
 use self::conn_limiter::{ConnLimiter, ConnPermit};
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
@@ -69,8 +72,8 @@ use self::protocols::{
     encode_tcp_multiaddr, read_identify, request_find_node, request_identify, request_ping,
     serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream,
     ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID,
-    KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
-    ZENON_P2P_A_AGENT_VERSION,
+    KAD_CONN_CONNECTED, KAD_CONN_NOT_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID,
+    TIE_BREAK_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
 };
 use self::stream_limiter::{StreamLimiter, StreamPermit};
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
@@ -439,6 +442,8 @@ struct ServerShared {
     peers: Mutex<HashMap<ModernPeerId, Vec<Arc<ModernPeerSession>>, RandomState>>,
     /// What connected peers speak. Locked after `peers`.
     protocols: Mutex<ProtocolBook>,
+    /// Where peers can be reached. Locked after `peers`.
+    addr_book: Mutex<AddrBook>,
     /// Bumped after every change to `protocols`.
     protocols_changed: watch::Sender<()>,
     conn_limiter: Arc<ConnLimiter>,
@@ -496,11 +501,22 @@ impl ServerShared {
         };
         self.update_protocols(&session.remote_peer_id, |entry| *entry = known);
 
+        let from = session.remote_addr.ip();
+        info.listen_addrs
+            .retain(|raw| addr_book::is_useful(raw, from));
         info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
-        if self.config.enable_kad
-            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)
-            && !info.listen_addrs.is_empty()
         {
+            // Under the lock, so that a peer that leaves now is not taken for connected.
+            let peers = self.peers.lock();
+            let connected = peers.contains_key(&session.remote_peer_id);
+            self.addr_book.lock().identified(
+                &session.remote_peer_id,
+                &info.listen_addrs,
+                connected,
+                Instant::now(),
+            );
+        }
+        if self.config.enable_kad && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID) {
             self.kad_table.write().upsert(
                 session.remote_peer_id.clone(),
                 info.listen_addrs.clone(),
@@ -655,11 +671,56 @@ impl ServerShared {
             self.protocols
                 .lock()
                 .disconnected(&session.remote_peer_id, now);
+            self.addr_book
+                .lock()
+                .disconnected(&session.remote_peer_id, now);
             self.emit(ModernEvent::Disconnected {
                 peer_id: session.remote_peer_id.clone(),
             });
         }
         drop(peers);
+    }
+
+    /// Remembers for a while where `peer_id` may be reached.
+    fn heard_of(&self, peer_id: &ModernPeerId, addrs: &[Vec<u8>]) {
+        let mut book = self.addr_book.lock();
+        book.heard_of(peer_id, addrs, Instant::now());
+    }
+
+    /// The answer to a `FIND_NODE` of `asker`: the `limit` peers of the routing table closest to
+    /// `key` but the asker, and before them the peer whose id is `key`, whoever that is. Those we
+    /// know no address of are left out then (go-libp2p-kad-dht `handleFindPeer`).
+    fn find_node(&self, asker: &ModernPeerId, key: &[u8], limit: usize) -> Vec<KadPeer> {
+        let closest = self.kad_table.read().closest_peers(key, limit + 1);
+        let closest = closest.into_iter().map(|p| p.peer_id);
+        let others = closest.filter(|id| id != asker && *id != self.local_peer_id);
+        let mut found: Vec<ModernPeerId> = others.take(limit).collect();
+        if let Ok(target) = ModernPeerId::from_bytes(key.to_vec()) {
+            if found.first() != Some(&target) {
+                found.insert(0, target);
+            }
+        }
+        let own = self.advertised_addrs();
+        let peers = self.peers.lock();
+        let book = self.addr_book.lock();
+        let now = Instant::now();
+        let entries = found.into_iter().map(|peer_id| {
+            let sessions = peers.get(&peer_id).map(Vec::as_slice).unwrap_or_default();
+            KadPeer {
+                addrs: if peer_id == self.local_peer_id {
+                    own.clone()
+                } else {
+                    book.addrs(&peer_id, now)
+                },
+                connection: if sessions.iter().any(|s| !s.is_closed()) {
+                    KAD_CONN_CONNECTED
+                } else {
+                    KAD_CONN_NOT_CONNECTED
+                },
+                peer_id,
+            }
+        });
+        entries.filter(|peer| !peer.addrs.is_empty()).collect()
     }
 
     /// The open sessions with `peer_id`, newest last.
@@ -728,6 +789,7 @@ impl ModernServer {
             kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
+            addr_book: Mutex::with_rank(AddrBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
             dial_slots: Semaphore::new(dialer::DIALS),
             black_hole: BlackHole::new(),
@@ -778,6 +840,7 @@ impl ModernServer {
 
     /// Adds a known peer to this server's Kademlia routing table (served to `FIND_NODE` callers).
     pub fn add_kad_peer(&self, peer_id: ModernPeerId, addrs: Vec<Vec<u8>>) {
+        self.shared.heard_of(&peer_id, &addrs);
         self.shared
             .kad_table
             .write()
@@ -967,6 +1030,8 @@ impl ModernServer {
             return Err(ModernError::Stopped);
         }
         if let Some(pid) = expected_peer_id {
+            let raw: Vec<Vec<u8>> = addrs.iter().copied().map(encode_tcp_multiaddr).collect();
+            self.shared.heard_of(pid, &raw);
             let known = self.shared.peers.lock().contains_key(pid);
             if !known && self.shared.distinct_peer_count() >= self.shared.config.max_peers {
                 return Err(ModernError::MaxPeers);
@@ -1045,11 +1110,15 @@ impl ModernServer {
                     if !known.contains_key(&kp.peer_id) {
                         learned_any = true;
                     }
-                    self.shared.kad_table.write().upsert(
-                        kp.peer_id.clone(),
-                        kp.addrs.clone(),
-                        protocols::KAD_CONN_NOT_CONNECTED,
-                    );
+                    // A connected peer has said itself what is right (`maybeAddAddrs`).
+                    if !self.is_connected(&kp.peer_id) {
+                        self.shared.heard_of(&kp.peer_id, &kp.addrs);
+                        self.shared.kad_table.write().upsert(
+                            kp.peer_id.clone(),
+                            kp.addrs.clone(),
+                            KAD_CONN_NOT_CONNECTED,
+                        );
+                    }
                     known.insert(kp.peer_id.clone(), kp);
                 }
             }
@@ -1299,11 +1368,7 @@ async fn serve_inbound_stream(
         }
         KAD_PROTOCOL_ID => {
             let served = serve_kad(&mut stream, limits.kad_idle, |key, limit| {
-                let asker = &session.remote_peer_id;
-                let mut peers = shared.kad_table.read().closest_peers(key, limit + 1);
-                peers.retain(|p| p.peer_id != *asker || asker.as_bytes() == key);
-                peers.truncate(limit);
-                peers
+                shared.find_node(&session.remote_peer_id, key, limit)
             });
             if served.await.is_err() {
                 stream.reset();
