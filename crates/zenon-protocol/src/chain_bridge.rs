@@ -198,6 +198,13 @@ impl EmbeddedReceiveCache {
         self.inner.lock().patches.get(key).cloned()
     }
 
+    /// Whether the patch of `block` is kept, whatever the patch before it was.
+    fn has_patch(&self, bound: &EmbeddedReceiveBoundKey, block: &AccountBlock) -> bool {
+        self.inner.lock().patches.iter().any(|(key, _)| {
+            key.bound == *bound && key.changes_hash == block.changes_hash && key.hash == block.hash
+        })
+    }
+
     fn put_patch(&self, key: EmbeddedReceivePatchKey, dump: Vec<u8>) {
         self.inner.lock().patches.put(key, dump);
     }
@@ -971,17 +978,8 @@ impl ChainBridgeImpl {
                     // Known to be wrong, so there is nothing to wait for.
                     return None;
                 }
-                let cached = || {
-                    // The patch before it only exists once the momentum is being imported.
-                    let follows = |b: &AccountBlock| {
-                        b.address == block.address && b.identifier() == bound.previous
-                    };
-                    detailed.account_blocks.iter().any(follows)
-                        || self
-                            .embedded_receives
-                            .get_patch(&self.receive_patch_key(bound, block))
-                            .is_some()
-                };
+                // The patch before it may only exist once the momentum is being imported.
+                let cached = || self.embedded_receives.has_patch(&bound, block);
                 let until =
                     entry.wait_until(block, self.embedded_receives.current_time(), cached)?;
                 Some((index, deferred_receive(block, until)))

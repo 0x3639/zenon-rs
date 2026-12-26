@@ -24,7 +24,7 @@ use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{ACCOUNT_BLOCK_BASE_PLASMA, PILLAR_QSR_STAKE_BASE_AMOUNT};
 use zenon_abi::definition::{
     ABI_BRIDGE, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, CANCEL_FUSE_METHOD_NAME,
-    COLLECT_REWARD_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME,
+    COLLECT_REWARD_METHOD_NAME, DELEGATE_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME,
     MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT, REMOVE_TOKEN_PAIR_METHOD_NAME,
     SET_VARIABLES_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
     UPDATE_WRAP_REQUEST_METHOD_NAME,
@@ -4776,20 +4776,28 @@ struct CoolingReceive {
     carrier: Arc<DetailedMomentum>,
 }
 
-/// Patches of up to `patch_bytes` are kept, which spares executing a receive again.
-fn new_cooling_receive(patch_bytes: usize) -> CoolingReceive {
+/// Patches of up to `limit` bytes are kept, which spares executing a receive again. It is given
+/// the sizes of both.
+fn new_cooling_receive(limit: impl FnOnce([usize; 2]) -> usize) -> CoolingReceive {
     let z = new_mock_zenon();
     z.hold_inserts_for(Some(PILLAR_CONTRACT));
-    let sends = [(); 2].map(|()| {
+    // The second one changes more.
+    let calls = [
+        (DEPOSIT_QSR_METHOD_NAME, vec![], 10 * g::ZEXP),
+        (
+            DELEGATE_METHOD_NAME,
+            vec![AbiValue::String(g::PILLAR1_NAME.into())],
+            0,
+        ),
+    ];
+    let sends = calls.map(|(method, arguments, amount)| {
         z.insert_send_block(
             AccountBlock {
                 address: g::PILLAR4.address,
                 to_address: PILLAR_CONTRACT,
-                data: ABI_PILLARS
-                    .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
-                    .unwrap(),
+                data: ABI_PILLARS.pack_method(method, &arguments).unwrap(),
                 token_standard: QSR_TOKEN_STANDARD,
-                amount: WireInt::from(10 * g::ZEXP),
+                amount: WireInt::from(amount),
                 ..AccountBlock::default()
             },
             None,
@@ -4811,7 +4819,7 @@ fn new_cooling_receive(patch_bytes: usize) -> CoolingReceive {
         Some(z.consensus()),
         z.params(),
     ));
-    let [first, second] = {
+    let ([first, second], sizes) = {
         let chain = z.chain();
         let insert = chain.acquire_insert("generate the receives");
         let pool = chain.snapshot_uncommitted(&insert, &[PILLAR_CONTRACT]);
@@ -4822,8 +4830,11 @@ fn new_cooling_receive(patch_bytes: usize) -> CoolingReceive {
         });
         fail_if_err(chain.restore_uncommitted(&insert, Some(pool)));
         insert.unlock();
-        receives
+        let size = |r: &AccountBlockTransaction| r.changes.as_ref().unwrap().dump().len();
+        let sizes = [size(&receives[0]), size(&receives[1])];
+        (receives, sizes)
     };
+    let patch_bytes = limit(sizes);
     let mut template = AccountBlock {
         block_type: BLOCK_TYPE_USER_SEND,
         address: g::USER1.address,
@@ -4898,7 +4909,7 @@ impl CoolingReceive {
 /// the current branch is touched for a side chain that has to wait.
 #[test]
 fn test_insert_chain_side_chain_that_has_to_wait_does_not_roll_back() {
-    let f = new_cooling_receive(1);
+    let f = new_cooling_receive(|_| 1);
     let height = f.carrier.momentum.height;
     f.z.insert_momentums_to(height);
     assert_ne!(
@@ -4953,7 +4964,7 @@ fn test_insert_chain_side_chain_that_has_to_wait_does_not_roll_back() {
 /// Receives whose results are at hand are not executed again, so their branch need not wait.
 #[test]
 fn test_insert_chain_side_chain_with_the_patches_at_hand_does_not_wait() {
-    let f = new_cooling_receive(64 * 1024);
+    let f = new_cooling_receive(|_| 64 * 1024);
     f.z.insert_momentums_to(f.carrier.momentum.height);
     let (idx, err) = f.bridge.insert_chain(&f.side_chain());
     let err = err.expect("the tail claims another state");
@@ -4962,11 +4973,30 @@ fn test_insert_chain_side_chain_with_the_patches_at_hand_does_not_wait() {
     f.z.stop_panic();
 }
 
+/// The result of the first receive does not spare executing the one behind it.
+#[test]
+fn test_insert_chain_side_chain_with_one_patch_at_hand_waits() {
+    let f = new_cooling_receive(|[first, second]| {
+        assert!(first < second, "{first} {second}");
+        first
+    });
+    f.z.insert_momentums_to(f.carrier.momentum.height);
+    let before = snapshot_chain(&f.z.chain());
+    f.hooks.reset_counts();
+    let (idx, err) = f.bridge.insert_chain(&f.side_chain());
+    let err = err.expect("the second receive is cooling down");
+    assert_eq!(idx, 0);
+    assert!(err.is_import_deferred(), "{err:?}");
+    assert_eq!(f.hooks.rollbacks(), 0);
+    expect_chain_equals(&f.z.chain(), &before);
+    f.z.stop_panic();
+}
+
 /// go-zenon-v1 `TestReorgDeferredCooldownOnCanonicalLeadDoesNotBlockReorg`: what is on the chain
 /// already is not executed again.
 #[test]
 fn test_insert_chain_cooldown_on_the_canonical_lead_does_not_hold_back_a_side_chain() {
-    let f = new_cooling_receive(1);
+    let f = new_cooling_receive(|_| 1);
     let height = f.carrier.momentum.height;
     assert!(f.other.insert_chain(&[Arc::clone(&f.carrier)]).1.is_none());
     f.z.insert_momentums_to(height + 1);

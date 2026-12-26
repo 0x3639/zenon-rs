@@ -896,3 +896,4 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | A peer quarantined again without an address was counted for the subnet of its expired entry | `quarantine::tests::peer_quarantine_expired_entry_lends_no_subnet` |
 | The peer that listed an empty momentum was blamed when another one served a block with it | `protocol_mock_tests::test_insert_chain_unlisted_block_is_the_verdict_before_the_prices` |
 | A batch with a momentum of height 0 was misplaced, which quarantines nobody | `chain_bridge::tests::insert_chain_height_zero_does_not_chain` |
+| A receive behind another one of its contract counted as cached without its patch, so a side chain that had to wait was rolled in and out | `protocol_mock_tests::test_insert_chain_side_chain_with_one_patch_at_hand_waits` |
