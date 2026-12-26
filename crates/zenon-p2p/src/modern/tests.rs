@@ -175,6 +175,48 @@ async fn dial_enforces_max_peers_and_connections_per_peer() {
     t2.stop().await;
 }
 
+/// The connections of a peer count from when it has proved who it is, before it has agreed on a
+/// multiplexer (`connectionScope.SetPeer` in go-libp2p's upgrader).
+#[tokio::test]
+async fn connections_of_a_peer_count_before_they_are_ready() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let (peer, other) = (ed(), ed());
+    let connect = |identity: &ModernIdentity| {
+        let (identity, to) = (identity.clone(), node.listen_addr());
+        async move {
+            let mut tcp = TcpStream::connect(to).await.unwrap();
+            let noise = dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await;
+            noise.unwrap();
+            let secured = noise::handshake_initiator(tcp, &identity, None).await;
+            secured.unwrap().stream
+        }
+    };
+    let mut held = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_PEER {
+        let mut stream = connect(&peer).await;
+        // The node has greeted us, so it has counted the connection.
+        stream.read_exact(&mut [0; 20]).await.unwrap();
+        held.push(stream);
+    }
+    let mut one_more = connect(&peer).await;
+    let refused = dialer_select(&mut one_more, &[YAMUX_PROTOCOL_ID]).await;
+    assert!(matches!(refused, Err(MultistreamError::Io(_))));
+    let mut stream = connect(&other).await;
+    let agreed = dialer_select(&mut stream, &[YAMUX_PROTOCOL_ID]).await;
+    assert_eq!(agreed.unwrap(), YAMUX_PROTOCOL_ID);
+
+    held.pop();
+    wait_until("the place is free", || {
+        node.shared.conn_limiter.pending_inbound() == 0
+            && node.shared.conn_limiter.open_with_peer(&peer.peer_id()) == 7
+    })
+    .await;
+    let mut stream = connect(&peer).await;
+    let agreed = dialer_select(&mut stream, &[YAMUX_PROTOCOL_ID]).await;
+    assert_eq!(agreed.unwrap(), YAMUX_PROTOCOL_ID);
+    node.stop().await;
+}
+
 /// Listener that reports every connection as coming from `from`: loopback addresses are exempt from
 /// the connection limits.
 struct ListenerFrom {

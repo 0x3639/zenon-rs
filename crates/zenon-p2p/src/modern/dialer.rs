@@ -125,10 +125,13 @@ async fn dial_addr(
     expected_peer_id: Option<&ModernPeerId>,
     connected: &mpsc::UnboundedSender<SocketAddr>,
 ) -> Result<Upgraded, ModernError> {
-    let permit = shared
+    let mut permit = shared
         .conn_limiter
         .open(addr.ip(), false, std::time::Instant::now())
         .ok_or(ModernError::TooManyConnections)?;
+    if expected_peer_id.is_some_and(|peer| !permit.set_peer(peer)) {
+        return Err(ModernError::TooManyConnections);
+    }
     let mut limit = shared.config.handshake_timeout;
     if is_private(addr.ip()) {
         limit = limit.min(PRIVATE_DIAL_TIMEOUT);
@@ -152,6 +155,9 @@ async fn dial_addr(
                 err
             }
         })?;
+        if !permit.set_peer(&hs.remote_peer_id) {
+            return Err(ModernError::TooManyConnections);
+        }
         let mut stream = hs.stream;
         dialer_select(&mut stream, &[YAMUX_PROTOCOL_ID]).await?;
         Ok(Upgraded {

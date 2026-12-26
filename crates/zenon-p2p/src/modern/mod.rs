@@ -91,8 +91,9 @@ const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Kademlia lookup parallelism (`alpha`).
 pub const KAD_ALPHA: usize = 3;
 
-/// Sessions one peer may have at once (go-libp2p's `PeerBaseLimit.Conns`). One more is refused,
-/// so that a new connection never costs the peer a stream it is using.
+/// Sessions one peer may have at once, with the connections that are to become one (go-libp2p's
+/// `PeerBaseLimit.Conns`). One more is refused, so that a new connection never costs the peer a
+/// stream it is using.
 pub const MAX_SESSIONS_PER_PEER: usize = 8;
 
 /// Why a stream is reset, as go-libp2p tells the remote (`network.StreamErrorCode`).
@@ -606,9 +607,9 @@ impl ServerShared {
         self.peers.lock().len()
     }
 
-    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers and
-    /// [`MAX_SESSIONS_PER_PEER`] on this one, and emits `Connected` while `peers` is held, so that
-    /// event order strictly matches table-transition order. A refused session is closed.
+    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, and emits
+    /// `Connected` while `peers` is held, so that event order strictly matches table-transition
+    /// order. A refused session is closed.
     async fn admit_session(&self, session: &Arc<ModernPeerSession>) -> Result<(), ModernError> {
         let admitted = {
             let mut peers = self.peers.lock();
@@ -620,24 +621,20 @@ impl ServerShared {
             } else {
                 let list = peers.entry(session.remote_peer_id.clone()).or_default();
                 list.retain(|s| !s.is_closed());
-                if list.len() >= MAX_SESSIONS_PER_PEER {
-                    Err(ModernError::TooManyConnections)
-                } else {
-                    let first = list.is_empty();
-                    let now = Instant::now();
-                    self.protocols
-                        .lock()
-                        .connected(&session.remote_peer_id, now);
-                    list.push(Arc::clone(session));
-                    self.emit(ModernEvent::Connected {
-                        peer_id: session.remote_peer_id.clone(),
-                        remote_addr: session.remote_addr,
-                        local_addr: session.local_addr,
-                        inbound: session.inbound,
-                        first,
-                    });
-                    Ok(())
-                }
+                let first = list.is_empty();
+                let now = Instant::now();
+                self.protocols
+                    .lock()
+                    .connected(&session.remote_peer_id, now);
+                list.push(Arc::clone(session));
+                self.emit(ModernEvent::Connected {
+                    peer_id: session.remote_peer_id.clone(),
+                    remote_addr: session.remote_addr,
+                    local_addr: session.local_addr,
+                    inbound: session.inbound,
+                    first,
+                });
+                Ok(())
             }
         };
         if admitted.is_err() {
@@ -1018,8 +1015,8 @@ impl ModernServer {
 
     /// Dials a remote libp2p / P2P-A peer over TCP at any of `addrs`, completing Multistream ->
     /// Noise XX -> Multistream -> Yamux v0 by `deadline`, admitting the session under `max_peers`
-    /// and [`MAX_SESSIONS_PER_PEER`] (closing the new session cleanly when a cap refuses it), and
-    /// spawning the inbound substream router plus the identify-on-connect exchange.
+    /// (closing the new session cleanly when that refuses it), and spawning the inbound substream
+    /// router plus the identify-on-connect exchange.
     pub async fn dial_any(
         &self,
         addrs: &[SocketAddr],
@@ -1270,7 +1267,9 @@ async fn handle_inbound_connection(
     let fut = async {
         let _ = listener_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
         let hs = handshake_responder(tcp, &shared.identity).await?;
-        permit.established();
+        if !permit.set_peer(&hs.remote_peer_id) {
+            return Err(ModernError::TooManyConnections);
+        }
         let mut noise_stream = hs.stream;
         let _ = listener_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
         let (nr, nw) = noise_stream.into_split();

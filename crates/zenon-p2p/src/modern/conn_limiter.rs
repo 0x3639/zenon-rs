@@ -2,6 +2,8 @@
 //! go-libp2p's resource manager, and so go-zenon-v1, applies by default
 //! (`p2p/host/resource-manager/{conn_limiter,conn_rate_limiter,limit_defaults}.go`).
 
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,6 +12,8 @@ use zenon_common::sync::{lock_rank, Mutex};
 
 use super::limits::Limit;
 use super::net_limits::{NetLimit, Networks};
+use super::noise::ModernPeerId;
+use super::MAX_SESSIONS_PER_PEER;
 
 const IPV4_LIMITS: &[NetLimit] = &[NetLimit {
     prefix: 32,
@@ -41,6 +45,8 @@ const ALL: Limit = Limit::new(128, 128);
 
 struct State {
     networks: Networks,
+    /// Connections with each peer, also those that are not ready yet.
+    peers: HashMap<ModernPeerId, usize, RandomState>,
     pending_inbound: usize,
     inbound: usize,
     outbound: usize,
@@ -56,6 +62,7 @@ impl ConnLimiter {
     pub(super) fn new(memory_mib: usize) -> Arc<Self> {
         let state = State {
             networks: Networks::new(IPV4_LIMITS, IPV6_LIMITS),
+            peers: HashMap::with_hasher(RandomState::new()),
             pending_inbound: 0,
             inbound: 0,
             outbound: 0,
@@ -97,6 +104,7 @@ impl ConnLimiter {
         Some(ConnPermit {
             limiter: Arc::clone(self),
             ip,
+            peer: None,
             inbound,
             pending_inbound: inbound,
         })
@@ -106,6 +114,12 @@ impl ConnLimiter {
     #[cfg(test)]
     pub(super) fn open_with(&self, ip: &str) -> usize {
         self.state.lock().networks.open_with(ip.parse().unwrap())
+    }
+
+    /// Connections that count for `peer`.
+    #[cfg(test)]
+    pub(super) fn open_with_peer(&self, peer: &ModernPeerId) -> usize {
+        self.state.lock().peers.get(peer).copied().unwrap_or(0)
     }
 
     /// Inbound connections that have not proved who they are.
@@ -119,13 +133,32 @@ impl ConnLimiter {
 pub(super) struct ConnPermit {
     limiter: Arc<ConnLimiter>,
     ip: IpAddr,
+    peer: Option<ModernPeerId>,
     inbound: bool,
     pending_inbound: bool,
 }
 
 impl ConnPermit {
-    /// The remote has proved who it is (`connectionScope.SetPeer`).
-    pub(super) fn established(&mut self) {
+    /// The connection is with `peer`: the remote has proved it, or we are about to dial that one
+    /// (`connectionScope.SetPeer`). `false` if the peer has [`MAX_SESSIONS_PER_PEER`] already; the
+    /// connection has to go then.
+    #[must_use]
+    pub(super) fn set_peer(&mut self, peer: &ModernPeerId) -> bool {
+        if self.peer.is_none() {
+            let peers = &mut self.limiter.state.lock().peers;
+            let open = peers.entry(peer.clone()).or_insert(0);
+            if *open >= MAX_SESSIONS_PER_PEER {
+                return false;
+            }
+            *open += 1;
+            self.peer = Some(peer.clone());
+        }
+        self.established();
+        true
+    }
+
+    /// The handshake no longer counts as one in progress.
+    fn established(&mut self) {
         if std::mem::take(&mut self.pending_inbound) {
             self.limiter.state.lock().pending_inbound -= 1;
         }
@@ -137,6 +170,13 @@ impl Drop for ConnPermit {
         self.established();
         let state = &mut *self.limiter.state.lock();
         state.networks.closed(self.ip);
+        if let Some(peer) = self.peer.take() {
+            let open = state.peers.get_mut(&peer).expect("counted by `set_peer`");
+            *open -= 1;
+            if *open == 0 {
+                state.peers.remove(&peer);
+            }
+        }
         if self.inbound {
             state.inbound -= 1;
         } else {

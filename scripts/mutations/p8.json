@@ -73,9 +73,9 @@
   },
   {
     "name": "p8a_sessions_per_peer_cap",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                if list.len() >= MAX_SESSIONS_PER_PEER {",
-    "replace": "                if list.len() > MAX_SESSIONS_PER_PEER {",
+    "file": "crates/zenon-p2p/src/modern/conn_limiter.rs",
+    "find": "            if *open >= MAX_SESSIONS_PER_PEER {",
+    "replace": "            if *open > MAX_SESSIONS_PER_PEER {",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::dial_enforces_max_peers_and_connections_per_peer"
@@ -416,8 +416,8 @@
   {
     "name": "p8f_admit_session_emits_connected_under_the_table_lock",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                    self.emit(ModernEvent::Connected {\n                        peer_id: session.remote_peer_id.clone(),\n                        remote_addr: session.remote_addr,\n                        local_addr: session.local_addr,\n                        inbound: session.inbound,\n                        first,\n                    });\n                    Ok(())\n                }\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
-    "replace": "                    let _ = first;\n                    Ok(())\n                }\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
+    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
+    "replace": "                let _ = first;\n                Ok(())\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::admit_session_emits_connected_before_disconnected"
