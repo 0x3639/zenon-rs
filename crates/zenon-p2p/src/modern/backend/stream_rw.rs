@@ -29,6 +29,7 @@ use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
 use crate::modern::noise::ModernPeerId;
 use crate::modern::yamux::YamuxStream;
+use crate::modern::ModernPeerSession;
 use crate::peer_error::{encode_disc_reason, DiscReason, P2pError};
 
 /// Maximum payload size accepted in a single `/znn/eth/1` frame (10 MiB).
@@ -46,6 +47,8 @@ pub struct StreamMeta {
     pub remote_peer: Option<ModernPeerId>,
     pub remote_addr: Option<Multiaddr>,
     pub local_addr: Option<Multiaddr>,
+    /// The connection the stream runs on (`stream.Conn()`).
+    pub conn: Option<Arc<ModernPeerSession>>,
 }
 
 pub type BoxReader = Box<dyn AsyncRead + Unpin + Send + 'static>;
@@ -698,6 +701,14 @@ impl StreamRw {
     pub fn reset(&self) {
         self.reset_token.cancel();
         self.limit_write_deadline(Instant::now());
+    }
+
+    /// Closes the connection under the stream (`stream.Conn().Close()`), behind anything already
+    /// queued on it.
+    pub(crate) fn close_conn(&self) {
+        if let Some(conn) = &self.meta.conn {
+            conn.yamux().begin_close();
+        }
     }
 
     /// Resets the stream and awaits release of the underlying stream so the wire stream

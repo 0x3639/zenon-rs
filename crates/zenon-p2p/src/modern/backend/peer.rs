@@ -15,12 +15,12 @@ use zenon_common::logs::targets;
 use zenon_common::rlp;
 use zenon_common::zdebug;
 
-use super::server::FRAME_READ_TIMEOUT;
+use super::server::{FRAME_READ_TIMEOUT, SIMULTANEOUS_DIAL_WINDOW};
 use super::stream_rw::{StreamEnd, StreamRw, MAX_MESSAGE_SIZE};
 use crate::discover::NodeId;
 use crate::legacy::peer::{
-    ProtoHandshake, BASE_PROTOCOL_LENGTH, BASE_PROTOCOL_MAX_MSG_SIZE, BASE_PROTOCOL_VERSION,
-    DISC_MSG, HANDSHAKE_MSG, PING_MSG, PONG_MSG,
+    ProtoHandshake, BASE_PROTOCOL_LENGTH, BASE_PROTOCOL_VERSION, DISC_MSG, HANDSHAKE_MSG, PING_MSG,
+    PONG_MSG,
 };
 use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
@@ -35,7 +35,8 @@ use crate::protocol::{
 
 pub const LIBP2P_BASE_PROTOCOL_VERSION: u64 = BASE_PROTOCOL_VERSION;
 pub const LIBP2P_BASE_PROTOCOL_LENGTH: u64 = BASE_PROTOCOL_LENGTH;
-pub const LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE: u32 = BASE_PROTOCOL_MAX_MSG_SIZE;
+/// Longest handshake payload (`HandshakePayloadCap`).
+pub const LIBP2P_HANDSHAKE_MAX_SIZE: u32 = 2057;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Bound on one best-effort `Disc` frame (`discWriteTimeout`).
 pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -76,9 +77,32 @@ enum Ending {
     Remote,
 }
 
+/// Whether the reason marks a peer to stay away from: its connections are closed and dialling it
+/// backs off (`isBadPeerDiscReason`).
+pub(crate) fn is_bad_peer_reason(reason: DiscReason) -> bool {
+    matches!(
+        reason,
+        DiscReason::PROTOCOL_ERROR
+            | DiscReason::USELESS_PEER
+            | DiscReason::TOO_MANY_PEERS
+            | DiscReason::INCOMPATIBLE_VERSION
+            | DiscReason::INVALID_IDENTITY
+            | DiscReason::UNEXPECTED_IDENTITY
+    )
+}
+
+/// Whether ending a session may also close its connection (`canCloseConn`).
+pub(crate) type CanCloseConn = Box<dyn Fn(&ModernPeer) -> bool + Send + Sync>;
+
+/// Set when the server adopts the peer.
+struct Admission {
+    at: Instant,
+    can_close_conn: CanCloseConn,
+}
+
 /// Decodes the payload of a remote `Disc` (`p2p.DecodeDiscReason`): `[reason, ...]` or a bare
 /// integer, at most 255. Anything malformed is a protocol error.
-fn decode_remote_disc(raw: &[u8]) -> DiscReason {
+pub(crate) fn decode_remote_disc(raw: &[u8]) -> DiscReason {
     let mut rest = raw;
     let decoded = match rlp::decode_header(&mut rest) {
         Ok(hdr) if hdr.payload_len != rest.len() => return DiscReason::PROTOCOL_ERROR,
@@ -103,6 +127,9 @@ pub struct ModernPeer {
     ending: OnceLock<(DiscReason, Ending)>,
     /// Cancelled once `ending` is set.
     ending_set: CancellationToken,
+    admission: OnceLock<Admission>,
+    /// Cancelled once the stream has been ended on the wire.
+    stream_ended: CancellationToken,
     werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -164,6 +191,8 @@ impl ModernPeer {
             closed,
             ending: OnceLock::new(),
             ending_set: CancellationToken::new(),
+            admission: OnceLock::new(),
+            stream_ended: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -238,6 +267,8 @@ impl ModernPeer {
             closed,
             ending: OnceLock::new(),
             ending_set: CancellationToken::new(),
+            admission: OnceLock::new(),
+            stream_ended: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -268,6 +299,33 @@ impl ModernPeer {
     #[cfg(test)]
     pub(crate) async fn set_ping_rx(&self, rx: mpsc::Receiver<()>) {
         *self.ping_rx.lock().await = Some(rx);
+    }
+
+    /// Records the adoption by the server. Call before the peer becomes visible to others.
+    pub(crate) fn admit(&self, at: Instant, can_close_conn: CanCloseConn) {
+        let _ = self.admission.set(Admission { at, can_close_conn });
+    }
+
+    /// Resolves once the stream has been ended on the wire.
+    pub(crate) async fn stream_ended(&self) {
+        self.stream_ended.cancelled().await;
+    }
+
+    /// Whether ending the session with `reason` also closes its connection (`shouldCloseConn`).
+    fn should_close_conn(&self, reason: DiscReason) -> bool {
+        if reason == DiscReason::ALREADY_CONNECTED {
+            return false;
+        }
+        let Some(admission) = self.admission.get() else {
+            return true;
+        };
+        // Right after adoption a broken stream may be the remote dropping the loser of a
+        // simultaneous dial, whose winner can run on the same connection.
+        if reason == DiscReason::NETWORK_ERROR && admission.at.elapsed() <= SIMULTANEOUS_DIAL_WINDOW
+        {
+            return false;
+        }
+        (admission.can_close_conn)(self)
     }
 
     /// Ends the session with `reason` unless something already ended it.
@@ -345,10 +403,16 @@ impl ModernPeer {
         self.closed.cancel();
         if let Some(ref rw) = self.rw.rw {
             match how {
-                Ending::Local => rw.end_with_disc(reason, StreamEnd::Reset).await,
+                Ending::Local => {
+                    rw.end_with_disc(reason, StreamEnd::Reset).await;
+                    if self.should_close_conn(reason) {
+                        rw.close_conn();
+                    }
+                }
                 Ending::Remote => rw.reset_and_drop().await,
             }
         }
+        self.stream_ended.cancel();
         reason
     }
 

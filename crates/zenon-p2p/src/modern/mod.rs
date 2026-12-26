@@ -186,9 +186,8 @@ pub enum ModernEvent {
 
 /// An incoming `/znn/eth/1` stream accepted by [`ModernServer`].
 pub struct IncomingEthStream {
-    pub remote_peer_id: ModernPeerId,
-    pub remote_addr: SocketAddr,
-    pub local_addr: SocketAddr,
+    /// The connection the stream runs on.
+    pub session: Arc<ModernPeerSession>,
     pub stream: ModernEthStream<YamuxStream>,
 }
 
@@ -200,6 +199,16 @@ pub struct ModernPeerSession {
     local_addr: SocketAddr,
     inbound: bool,
     yamux: Arc<YamuxSession>,
+}
+
+impl fmt::Debug for ModernPeerSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModernPeerSession")
+            .field("remote_peer_id", &self.remote_peer_id)
+            .field("remote_addr", &self.remote_addr)
+            .field("inbound", &self.inbound)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ModernPeerSession {
@@ -1035,9 +1044,7 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                 }
                 ETH_PROTOCOL_ID => {
                     let _ = s_shared.eth_tx.try_send(IncomingEthStream {
-                        remote_peer_id: s_session.remote_peer_id.clone(),
-                        remote_addr: s_session.remote_addr,
-                        local_addr: s_session.local_addr,
+                        session: s_session,
                         stream: ModernEthStream::new(stream),
                     });
                 }

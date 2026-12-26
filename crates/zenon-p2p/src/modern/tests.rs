@@ -56,7 +56,7 @@ async fn modern_server_full_loopback_secp256k1_and_ed25519() {
 
     let eth_srv = tokio::spawn(async move {
         let mut inc = server.accept_eth_stream().await.expect("inbound eth");
-        assert_eq!(inc.remote_peer_id, cli_id.peer_id());
+        assert_eq!(*inc.session.remote_peer_id(), cli_id.peer_id());
         let (code, data) = inc.stream.read_msg().await.unwrap();
         assert_eq!(code, 0x07);
         assert_eq!(data, expected_big);
