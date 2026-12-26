@@ -3,11 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
 use zenon_common::cancel::CancellationToken;
@@ -16,20 +15,23 @@ use zenon_common::logs::targets;
 use zenon_common::rlp;
 use zenon_common::zdebug;
 
-use super::stream_rw::{StreamEnd, StreamRw};
+use super::server::FRAME_READ_TIMEOUT;
+use super::stream_rw::{StreamEnd, StreamRw, MAX_MESSAGE_SIZE};
 use crate::discover::NodeId;
 use crate::legacy::peer::{
     ProtoHandshake, BASE_PROTOCOL_LENGTH, BASE_PROTOCOL_MAX_MSG_SIZE, BASE_PROTOCOL_VERSION,
     DISC_MSG, HANDSHAKE_MSG, PING_MSG, PONG_MSG,
 };
-use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgReader, MsgWriter};
+use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
 use crate::modern::noise::ModernPeerId;
 use crate::peer::{Peer, RemoteAddr};
-use crate::peer_error::{disc_reason_for_error, DiscReason, P2pError, PeerError, PeerErrorCode};
+use crate::peer_error::{disc_reason_for_error, DiscReason, P2pError};
 pub(crate) use crate::protocol::count_matching_protocols;
 pub use crate::protocol::ProtoRw;
-use crate::protocol::{compute_matched_protocols, sort_caps_by_name_and_version, Cap, Protocol};
+use crate::protocol::{
+    compute_matched_protocols, sort_caps_by_name_and_version, Cap, Protocol, QueuedMsg,
+};
 
 pub const LIBP2P_BASE_PROTOCOL_VERSION: u64 = BASE_PROTOCOL_VERSION;
 pub const LIBP2P_BASE_PROTOCOL_LENGTH: u64 = BASE_PROTOCOL_LENGTH;
@@ -37,6 +39,20 @@ pub const LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE: u32 = BASE_PROTOCOL_MAX_MSG_SIZE;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Bound on one best-effort `Disc` frame (`discWriteTimeout`).
 pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Longest `Disc` payload that is read; `RLP([uint8])` takes at most 3 bytes
+/// (`maxDiscPayloadSize`).
+const MAX_DISC_PAYLOAD: u32 = 1024;
+/// Messages (`libp2pReadQueueSize`) and payload bytes (`libp2pReadQueueByteCap`) a peer may have
+/// waiting for its subprotocol. The byte bound includes the frame being read; past it the stream
+/// is not read, so flow control holds the sender back.
+const READ_QUEUE_LEN: usize = 64;
+const READ_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// Pongs waiting to be written before the read loop holds back (`libp2pWriteQueueSize`).
+const PONG_QUEUE_LEN: usize = 64;
+
+// A frame larger than the whole budget could never be admitted.
+const _: () = assert!(MAX_MESSAGE_SIZE as usize <= READ_QUEUE_BYTES);
 
 pub type ModernProtoHandshake = ProtoHandshake;
 
@@ -90,6 +106,8 @@ pub struct ModernPeer {
     werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Free bytes of the read queue ([`READ_QUEUE_BYTES`]).
+    read_budget: Arc<Semaphore>,
     ping_rx: Mutex<Option<mpsc::Receiver<()>>>,
     pub(crate) inbound: bool,
     pub(crate) origin_group: String,
@@ -125,7 +143,7 @@ impl ModernPeer {
         let closed = CancellationToken::new();
         closed.cancel();
         let (_, werr_rx) = mpsc::channel(1);
-        let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
+        let (pong_pending_tx, pong_pending_rx) = mpsc::channel(PONG_QUEUE_LEN);
         Arc::new(Self {
             rw: PeerConn {
                 rw: None,
@@ -149,6 +167,7 @@ impl ModernPeer {
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
+            read_budget: Arc::new(Semaphore::new(READ_QUEUE_BYTES)),
             ping_rx: Mutex::new(None),
             inbound: false,
             origin_group: String::new(),
@@ -186,7 +205,7 @@ impl ModernPeer {
 
         let closed = CancellationToken::new();
         let (werr_tx, werr_rx) = mpsc::channel(1);
-        let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
+        let (pong_pending_tx, pong_pending_rx) = mpsc::channel(PONG_QUEUE_LEN);
 
         let matched = compute_matched_protocols(protocols, &caps, LIBP2P_BASE_PROTOCOL_LENGTH);
         let writer: Arc<dyn MsgWriter> = Arc::clone(&rw) as Arc<dyn MsgWriter>;
@@ -194,12 +213,13 @@ impl ModernPeer {
         for (pname, mp) in matched {
             running.insert(
                 pname,
-                ProtoRw::new(
+                ProtoRw::with_read_queue(
                     mp.protocol,
                     mp.offset,
                     closed.clone(),
                     werr_tx.clone(),
                     Arc::clone(&writer),
+                    READ_QUEUE_LEN,
                 ),
             );
         }
@@ -221,6 +241,7 @@ impl ModernPeer {
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
+            read_budget: Arc::new(Semaphore::new(READ_QUEUE_BYTES)),
             ping_rx: Mutex::new(None),
             inbound,
             origin_group,
@@ -247,18 +268,6 @@ impl ModernPeer {
     #[cfg(test)]
     pub(crate) async fn set_ping_rx(&self, rx: mpsc::Receiver<()>) {
         *self.ping_rx.lock().await = Some(rx);
-    }
-
-    fn get_proto(&self, code: u64) -> Result<Arc<ProtoRw>, P2pError> {
-        for proto in self.running.values() {
-            if code >= proto.offset && code < proto.offset + proto.protocol.length {
-                return Ok(Arc::clone(proto));
-            }
-        }
-        Err(P2pError::Peer(PeerError::new(
-            PeerErrorCode::InvalidMsgCode,
-            code.to_string(),
-        )))
     }
 
     /// Ends the session with `reason` unless something already ended it.
@@ -409,55 +418,98 @@ impl ModernPeer {
 
     async fn read_loop(&self) {
         let Some(ref rw) = self.rw.rw else {
-            self.end(DiscReason::NETWORK_ERROR, Ending::Local);
-            return;
+            return self.end(DiscReason::NETWORK_ERROR, Ending::Local);
         };
-        loop {
-            let res = match rw.read_msg().await {
-                Ok(mut msg) => {
-                    msg.received_at = SystemTime::now();
-                    self.handle(msg).await
-                }
-                Err(err) => Err(err),
-            };
-            match res {
-                Ok(()) => {}
-                Err(P2pError::Disc(reason)) => {
-                    zdebug!(target: targets::P2P, peer = %self, reason = %reason, "remote requested disconnect");
-                    return self.end(reason, Ending::Remote);
-                }
-                Err(err) => {
-                    zdebug!(target: targets::P2P, peer = %self, error = %err, "read error");
-                    return self.end(DiscReason::NETWORK_ERROR, Ending::Local);
-                }
+        while !self.closed.is_cancelled() {
+            if let Err((reason, how)) = self.read_frame(rw, FRAME_READ_TIMEOUT).await {
+                zdebug!(target: targets::P2P, peer = %self, reason = %reason, ending = ?how, "read loop ended");
+                return self.end(reason, how);
             }
         }
     }
 
-    async fn handle(&self, mut msg: Msg) -> Result<(), P2pError> {
-        if msg.code == PING_MSG {
-            let _ = msg.discard();
-            let _ = self.pong_pending_tx.try_send(());
-            return Ok(());
+    /// Reads and dispatches one frame. The remote has `timeout` for header and payload together.
+    async fn read_frame(
+        &self,
+        rw: &StreamRw,
+        timeout: Duration,
+    ) -> Result<(), (DiscReason, Ending)> {
+        let network = |_| (DiscReason::NETWORK_ERROR, Ending::Local);
+        let mut deadline = Instant::now() + timeout;
+        let (code, size) = rw
+            .read_frame_header(MAX_MESSAGE_SIZE, deadline)
+            .await
+            .map_err(network)?;
+        if code < LIBP2P_BASE_PROTOCOL_LENGTH {
+            return self.read_control_frame(rw, code, size, deadline).await;
         }
-        if msg.code == DISC_MSG {
-            let raw = msg.read_all();
-            return Err(P2pError::Disc(decode_remote_disc(&raw)));
-        }
-        if msg.code < LIBP2P_BASE_PROTOCOL_LENGTH {
-            return msg.discard();
-        }
-        let proto = self
-            .get_proto(msg.code)
-            .map_err(|_| P2pError::other(format!("msg code out of range: {}", msg.code)))?;
+        let Some(proto) = self
+            .running
+            .values()
+            .find(|p| code >= p.offset && code < p.offset + p.protocol.length)
+        else {
+            return Err((DiscReason::PROTOCOL_ERROR, Ending::Local));
+        };
+
+        // Reserve the payload before allocating or reading it. Waiting here is our stall, not the
+        // remote's, so it does not count against its deadline.
+        let parked = Instant::now();
+        let reserved = tokio::select! {
+            biased;
+            () = self.closed.cancelled() => return Ok(()),
+            permit = Arc::clone(&self.read_budget).acquire_many_owned(size) => permit.ok(),
+        };
+        deadline += parked.elapsed();
+        let payload = rw
+            .read_frame_payload(size, deadline)
+            .await
+            .map_err(network)?;
+        let msg = QueuedMsg::with_reservation(Msg::from_bytes(code, payload), reserved);
         tokio::select! {
             biased;
-            _ = self.closed.cancelled() => {
-                Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
+            () = self.closed.cancelled() => {}
+            _ = proto.in_tx.send(msg) => {}
+        }
+        Ok(())
+    }
+
+    /// Handles a base-protocol frame (`handleControlFrame`). It never waits for the read budget,
+    /// so a full read queue cannot delay a Pong or a remote `Disc`, and it keeps at most
+    /// [`MAX_DISC_PAYLOAD`] payload bytes.
+    async fn read_control_frame(
+        &self,
+        rw: &StreamRw,
+        code: u64,
+        size: u32,
+        deadline: Instant,
+    ) -> Result<(), (DiscReason, Ending)> {
+        let network = |_| (DiscReason::NETWORK_ERROR, Ending::Local);
+        match code {
+            DISC_MSG if size > MAX_DISC_PAYLOAD => {
+                Err((DiscReason::PROTOCOL_ERROR, Ending::Remote))
             }
-            res = proto.in_tx.send(msg) => {
-                res.map_err(|_| P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
+            DISC_MSG => {
+                let raw = rw
+                    .read_frame_payload(size, deadline)
+                    .await
+                    .map_err(network)?;
+                Err((decode_remote_disc(&raw), Ending::Remote))
             }
+            PING_MSG | PONG_MSG => {
+                rw.discard_frame_payload(size, deadline)
+                    .await
+                    .map_err(network)?;
+                if code == PING_MSG {
+                    tokio::select! {
+                        biased;
+                        () = self.closed.cancelled() => {}
+                        _ = self.pong_pending_tx.send(()) => {}
+                    }
+                }
+                Ok(())
+            }
+            // Nothing else is valid after the handshake; do not read its payload.
+            _ => Err((DiscReason::PROTOCOL_ERROR, Ending::Local)),
         }
     }
 }
@@ -490,20 +542,20 @@ pub const LIBP2P_DISC_MSG: u64 = DISC_MSG;
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::time::Instant;
 
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::message::send;
+    use crate::message::{send, MsgReader};
     use crate::modern::backend::stream_rw::StreamMeta;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Port of Go `peer_lifecycle_test.go` and `peer_pong_test.go`.
     #[tokio::test]
-    async fn peer_run_joins_protocols_exposes_closed_and_coalesces_pongs() {
+    async fn peer_run_joins_protocols_exposes_closed_and_answers_pings() {
         // 1. Peer::run waits for protocol handler cleanup before returning, and ProtoRw exposes closed().
         {
             let (c1, c2) = tokio::io::duplex(4096);
@@ -1103,6 +1155,147 @@ mod tests {
             };
             (reason, me.frames_written())
         }
+    }
+
+    /// Ports `TestLibp2pPeerReadByteCapReadsNoPayloadBeforeAdmission` and
+    /// `...StallsReadLoopUntilReadMsg`: queued payload bytes never exceed 16 MiB. A frame that
+    /// does not fit is parked after its header, before any of its payload is read.
+    #[tokio::test]
+    async fn read_queue_is_capped_at_16_mib_before_reading_the_payload() {
+        let h = ReadHarness::new().await;
+        let big = vec![0x5au8; MAX_FRAME];
+        h.send(0x10, &big);
+        h.send(0x11, &big);
+        h.send(0x12, &[1]);
+        // All of the first frame, then only the header of the second.
+        h.assert_parked_at(8 + MAX_FRAME + 8).await;
+
+        assert_eq!(h.take_msg().await, (0, MAX_FRAME));
+        h.wait_consumed(2 * (8 + MAX_FRAME) + 9).await;
+        assert_eq!(h.take_msg().await, (1, MAX_FRAME));
+        assert_eq!(h.take_msg().await, (2, 1));
+        h.peer.disconnect(DiscReason::QUITTING);
+        assert_eq!(h.ended().await.0, DiscReason::QUITTING);
+    }
+
+    /// Ports `TestLibp2pPeerControlFramesBypassFullByteCap`: with 16 MiB of data waiting for the
+    /// subprotocol, a Ping is still answered, a Pong is still consumed and a Disc still ends the
+    /// session. Every Ping gets its own Pong.
+    #[tokio::test]
+    async fn control_frames_are_handled_while_the_read_queue_is_full() {
+        let h = ReadHarness::new().await;
+        h.send(0x10, &vec![1u8; 6 * MIB]);
+        h.send(0x11, &vec![2u8; MAX_FRAME]);
+        let mut sent = 2 * 8 + 16 * MIB;
+        h.wait_consumed(sent).await;
+
+        for _ in 0..3 {
+            h.send(PING_MSG, &[0xc0]);
+        }
+        h.send(PING_MSG, &vec![0u8; MAX_FRAME]);
+        h.send(PONG_MSG, &vec![0u8; MAX_FRAME]);
+        sent += 3 * 9 + 2 * (8 + MAX_FRAME);
+        h.wait_consumed(sent).await;
+        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+        while h.frames_written().len() < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a Ping was not answered"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(h.frames_written(), vec![(PONG_MSG as u32, vec![0xc0]); 4]);
+
+        h.send(DISC_MSG, &[0xc1, 0x04]);
+        let (reason, _) = h.ended().await;
+        assert_eq!(reason, DiscReason::TOO_MANY_PEERS);
+    }
+
+    /// Ports `TestLibp2pPeerTerminalControlFramesAtFullByteCap`: an oversized Disc ends the
+    /// session as a protocol error without its payload being read, and so does any other
+    /// base-protocol code.
+    #[tokio::test]
+    async fn oversized_disc_and_unknown_base_codes_are_protocol_errors() {
+        // The header alone must be enough: no payload byte follows it.
+        let h = ReadHarness::new().await;
+        let mut hdr = (DISC_MSG as u32).to_be_bytes().to_vec();
+        hdr.extend_from_slice(&1025u32.to_be_bytes());
+        h.feed.send(hdr).unwrap();
+        let (reason, written) = h.ended().await;
+        assert_eq!(reason, DiscReason::PROTOCOL_ERROR);
+        assert!(written.is_empty(), "a remote Disc is not answered");
+
+        for code in [HANDSHAKE_MSG, 4, 5, 15] {
+            let h = ReadHarness::new().await;
+            let mut hdr = (code as u32).to_be_bytes().to_vec();
+            hdr.extend_from_slice(&(MAX_FRAME as u32).to_be_bytes());
+            h.feed.send(hdr).unwrap();
+            let (reason, written) = h.ended().await;
+            assert_eq!(reason, DiscReason::PROTOCOL_ERROR, "code {code}");
+            assert_eq!(
+                written,
+                vec![(DISC_MSG as u32, vec![0xc1, 0x02])],
+                "code {code}"
+            );
+        }
+    }
+
+    /// Ports `TestLibp2pPeerReadDeadlineExtendedOnlyByAdmissionWait`: time spent waiting for room in
+    /// the read queue is not charged to the remote, but its own stalls still are.
+    #[tokio::test]
+    async fn read_deadline_excludes_the_wait_for_queue_room() {
+        let h = ReadHarness::new().await;
+        let rw = Arc::clone(h.peer.rw.rw.as_ref().unwrap());
+        // Take over from the read loop: it is blocked on the next header, and ends with the peer.
+        let budget = Arc::clone(&h.peer.read_budget);
+        let all = budget.acquire_many_owned(READ_QUEUE_BYTES as u32).await;
+        h.send(0x10, &[7; 32]);
+        h.wait_consumed(8).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(h.peer.read_budget.available_permits(), 0);
+        drop(all);
+        assert_eq!(h.take_msg().await, (0, 32));
+
+        let (parked, timeout) = (Duration::from_millis(400), Duration::from_millis(250));
+        let (feed, rx) = mpsc::unbounded_channel();
+        let scripted = StreamRw::from_parts(
+            Box::new(ScriptedReader {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+                consumed: Arc::new(AtomicU64::new(0)),
+            }),
+            Box::new(tokio::io::sink()),
+            StreamMeta::default(),
+        );
+        drop(rw);
+
+        // Parked for longer than the whole timeout, then the payload is there: accepted.
+        let all = Arc::clone(&h.peer.read_budget)
+            .acquire_many_owned(READ_QUEUE_BYTES as u32)
+            .await;
+        feed.send(frame(0x10, &[7; 32])).unwrap();
+        let release = async {
+            tokio::time::sleep(parked).await;
+            drop(all);
+        };
+        let (res, ()) = tokio::join!(h.peer.read_frame(&scripted, timeout), release);
+        assert_eq!(res, Ok(()));
+        assert_eq!(h.take_msg().await, (0, 32));
+
+        // Same wait, but the remote then withholds the payload: only its own time is left.
+        let all = Arc::clone(&h.peer.read_budget)
+            .acquire_many_owned(READ_QUEUE_BYTES as u32)
+            .await;
+        feed.send(frame(0x10, &[7; 32])[..8].to_vec()).unwrap();
+        let release = async {
+            tokio::time::sleep(parked).await;
+            drop(all);
+        };
+        let start = Instant::now();
+        let (res, ()) = tokio::join!(h.peer.read_frame(&scripted, timeout), release);
+        assert_eq!(res, Err((DiscReason::NETWORK_ERROR, Ending::Local)));
+        assert!(start.elapsed() < parked + timeout + Duration::from_millis(200));
     }
 
     /// The reason taken from a remote Disc, as decoded by go-zenon-v1 `p2p.DecodeDiscReason`

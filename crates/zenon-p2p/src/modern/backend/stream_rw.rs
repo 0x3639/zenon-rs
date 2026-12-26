@@ -14,7 +14,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
@@ -25,7 +25,7 @@ use zenon_common::sync::Mutex as SyncMutex;
 use super::peer::DISC_WRITE_TIMEOUT;
 use super::server::{FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
 use crate::legacy::DISC_MSG;
-use crate::message::{BoxFuture, Msg, MsgPayload, MsgReadWriter, MsgReader, MsgWriter};
+use crate::message::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
 use crate::modern::noise::ModernPeerId;
 use crate::modern::yamux::YamuxStream;
@@ -36,6 +36,9 @@ pub const MAX_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
 
 /// Maximum buffer allocated before payload bytes arrive; doubles up to declared size.
 pub const INITIAL_PAYLOAD_BUFFER: usize = 64 * 1024;
+
+/// Scratch buffer for payload bytes that are read only to be dropped.
+const DISCARD_BUFFER: usize = 8 * 1024;
 
 /// Stream metadata carried alongside a `/znn/eth/1` connection.
 #[derive(Clone, Debug, Default)]
@@ -116,9 +119,28 @@ fn poll_read_slice<S: AsyncRead + Unpin>(
     }
 }
 
+/// One step of reading a frame. Header and payload are separate requests, so the caller decides
+/// what to do with a payload before any of it is allocated or read.
+enum ReadKind {
+    /// The 8-byte header, refusing a payload longer than `max_size`.
+    Header { max_size: u32 },
+    /// Exactly `size` payload bytes.
+    Payload { size: usize },
+    /// `size` payload bytes, dropped as they arrive.
+    Discard { size: usize },
+}
+
+enum ReadData {
+    Header { code: u64, size: u32 },
+    Payload(Vec<u8>),
+    Discarded,
+}
+
+type ReadReply = oneshot::Sender<Result<ReadData, P2pError>>;
+
 struct ReadReq {
-    max_size: u32,
-    reply: oneshot::Sender<Result<Msg, P2pError>>,
+    kind: ReadKind,
+    reply: ReadReply,
 }
 
 struct WriteReq {
@@ -132,21 +154,57 @@ struct CloseReq {
 
 enum ReadPhase {
     Header {
+        max_size: u32,
         buf: [u8; 8],
         pos: usize,
     },
     Payload {
-        code: u64,
         size: usize,
         buf: Vec<u8>,
         pos: usize,
     },
+    Discard {
+        left: usize,
+        scratch: Vec<u8>,
+    },
+}
+
+impl From<ReadKind> for ReadPhase {
+    fn from(kind: ReadKind) -> Self {
+        match kind {
+            ReadKind::Header { max_size } => Self::Header {
+                max_size,
+                buf: [0u8; 8],
+                pos: 0,
+            },
+            ReadKind::Payload { size } => Self::Payload {
+                size,
+                buf: vec![0u8; size.min(INITIAL_PAYLOAD_BUFFER)],
+                pos: 0,
+            },
+            ReadKind::Discard { size } => Self::Discard {
+                left: size,
+                scratch: vec![0u8; size.min(DISCARD_BUFFER)],
+            },
+        }
+    }
 }
 
 struct ActiveRead {
-    max_size: u32,
     phase: ReadPhase,
-    reply: oneshot::Sender<Result<Msg, P2pError>>,
+    reply: ReadReply,
+}
+
+/// The error for a stream that ended after `pos` bytes of the current header or payload.
+fn eof_error(pos: usize) -> P2pError {
+    if pos == 0 {
+        P2pError::Other("EOF".into())
+    } else {
+        P2pError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF",
+        ))
+    }
 }
 
 struct ActiveWrite {
@@ -300,11 +358,7 @@ impl<S: EthStreamIo> Future for StreamDriver<S> {
                 match this.read_rx.poll_recv(cx) {
                     Poll::Ready(Some(req)) => {
                         this.active_read = Some(ActiveRead {
-                            max_size: req.max_size,
-                            phase: ReadPhase::Header {
-                                buf: [0u8; 8],
-                                pos: 0,
-                            },
+                            phase: req.kind.into(),
                             reply: req.reply,
                         });
                         made_progress = true;
@@ -363,113 +417,60 @@ impl<S: EthStreamIo> Future for StreamDriver<S> {
                 }
             }
 
-            // Drive active read (8B header + progressive payload) in the SAME task context.
+            // Drive the active read (header, or progressively allocated payload) in the SAME task
+            // context.
             if let (Some(ref mut s), Some(ref mut ar)) = (&mut this.stream, &mut this.active_read) {
-                let mut done: Option<Result<Msg, P2pError>> = None;
-                loop {
-                    match &mut ar.phase {
-                        ReadPhase::Header { buf, pos } => {
-                            if *pos < 8 {
-                                match poll_read_slice(&mut *s, cx, &mut buf[*pos..]) {
-                                    Poll::Ready(Ok(0)) => {
-                                        done = Some(Err(if *pos == 0 {
-                                            P2pError::Other("EOF".into())
-                                        } else {
-                                            P2pError::Io(io::Error::new(
-                                                io::ErrorKind::UnexpectedEof,
-                                                "unexpected EOF",
-                                            ))
-                                        }));
-                                        break;
-                                    }
-                                    Poll::Ready(Ok(n)) => {
-                                        *pos += n;
-                                        made_progress = true;
-                                    }
-                                    Poll::Ready(Err(e)) => {
-                                        done = Some(Err(P2pError::Io(e)));
-                                        break;
-                                    }
-                                    Poll::Pending => break,
-                                }
-                            }
-                            if *pos == 8 {
-                                let code =
-                                    u64::from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
+                let done: Option<Result<ReadData, P2pError>> = loop {
+                    let (buf, pos) = match &mut ar.phase {
+                        ReadPhase::Header { max_size, buf, pos } => {
+                            if *pos == buf.len() {
+                                let code = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
                                 let size = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                                if size > ar.max_size {
-                                    done = Some(Err(P2pError::other(format!(
-                                        "message too large: {size} bytes (max {})",
-                                        ar.max_size
-                                    ))));
-                                    break;
-                                }
-                                if size == 0 {
-                                    done = Some(Ok(Msg {
-                                        code,
-                                        size: 0,
-                                        payload: MsgPayload::from_bytes(Vec::new()),
-                                        received_at: SystemTime::now(),
-                                    }));
-                                    break;
-                                }
-                                let init_cap = (size as usize).min(INITIAL_PAYLOAD_BUFFER);
-                                ar.phase = ReadPhase::Payload {
-                                    code,
-                                    size: size as usize,
-                                    buf: vec![0u8; init_cap],
-                                    pos: 0,
-                                };
-                                made_progress = true;
+                                break Some(if size > *max_size {
+                                    Err(P2pError::other(format!(
+                                        "message too large: {size} bytes (max {max_size})"
+                                    )))
+                                } else {
+                                    Ok(ReadData::Header {
+                                        code: u64::from(code),
+                                        size,
+                                    })
+                                });
                             }
+                            (&mut buf[..], pos)
                         }
-                        ReadPhase::Payload {
-                            code,
-                            size,
-                            buf,
-                            pos,
-                        } => {
-                            if *pos == buf.len() && *pos < *size {
-                                let next_cap = (buf.len() * 2).min(*size);
-                                buf.resize(next_cap, 0);
-                            }
-                            if *pos < *size {
-                                match poll_read_slice(&mut *s, cx, &mut buf[*pos..]) {
-                                    Poll::Ready(Ok(0)) => {
-                                        done = Some(Err(if *pos == 0 {
-                                            P2pError::Other("EOF".into())
-                                        } else {
-                                            P2pError::Io(io::Error::new(
-                                                io::ErrorKind::UnexpectedEof,
-                                                "unexpected EOF",
-                                            ))
-                                        }));
-                                        break;
-                                    }
-                                    Poll::Ready(Ok(n)) => {
-                                        *pos += n;
-                                        made_progress = true;
-                                    }
-                                    Poll::Ready(Err(e)) => {
-                                        done = Some(Err(P2pError::Io(e)));
-                                        break;
-                                    }
-                                    Poll::Pending => break,
-                                }
-                            }
+                        ReadPhase::Payload { size, buf, pos } => {
                             if *pos == *size {
-                                let payload = std::mem::take(buf);
-                                done = Some(Ok(Msg {
-                                    code: *code,
-                                    size: *size as u32,
-                                    payload: MsgPayload::from_bytes(payload),
-                                    received_at: SystemTime::now(),
-                                }));
-                                break;
+                                break Some(Ok(ReadData::Payload(std::mem::take(buf))));
                             }
+                            if *pos == buf.len() {
+                                buf.resize((buf.len() * 2).min(*size), 0);
+                            }
+                            (&mut buf[..], pos)
                         }
+                        ReadPhase::Discard { left, scratch } => {
+                            if *left == 0 {
+                                break Some(Ok(ReadData::Discarded));
+                            }
+                            let want = scratch.len().min(*left);
+                            match poll_read_slice(&mut *s, cx, &mut scratch[..want]) {
+                                Poll::Ready(Ok(0)) => break Some(Err(eof_error(0))),
+                                Poll::Ready(Ok(n)) => *left -= n,
+                                Poll::Ready(Err(e)) => break Some(Err(P2pError::Io(e))),
+                                Poll::Pending => break None,
+                            }
+                            made_progress = true;
+                            continue;
+                        }
+                    };
+                    match poll_read_slice(&mut *s, cx, &mut buf[*pos..]) {
+                        Poll::Ready(Ok(0)) => break Some(Err(eof_error(*pos))),
+                        Poll::Ready(Ok(n)) => *pos += n,
+                        Poll::Ready(Err(e)) => break Some(Err(P2pError::Io(e))),
+                        Poll::Pending => break None,
                     }
-                }
+                    made_progress = true;
+                };
                 if let Some(res) = done {
                     let ar = this.active_read.take().expect("active_read");
                     let _ = ar.reply.send(res);
@@ -571,53 +572,81 @@ impl StreamRw {
     }
 
     /// Reads one message with explicit maximum payload size and read timeout
-    /// (`StreamRW.ReadMsgLimitedTimeout`).
+    /// (`ReadStreamFrame`).
     pub async fn read_msg_limited_timeout(
         &self,
         max_size: u32,
         timeout: Duration,
     ) -> Result<Msg, P2pError> {
+        let deadline = Instant::now() + timeout;
+        let (code, size) = self.read_frame_header(max_size, deadline).await?;
+        let payload = self.read_frame_payload(size, deadline).await?;
+        Ok(Msg::from_bytes(code, payload))
+    }
+
+    /// Reads the next frame's `(code, payload size)`, refusing a payload over `max_size`
+    /// (`readStreamFrameHeader`). Read or discard exactly that payload before the next header.
+    pub(crate) async fn read_frame_header(
+        &self,
+        max_size: u32,
+        deadline: Instant,
+    ) -> Result<(u64, u32), P2pError> {
+        match self.read(ReadKind::Header { max_size }, deadline).await? {
+            ReadData::Header { code, size } => Ok((code, size)),
+            _ => Err(P2pError::other("unexpected read result")),
+        }
+    }
+
+    /// Reads the payload announced by [`Self::read_frame_header`] (`readStreamFramePayload`).
+    pub(crate) async fn read_frame_payload(
+        &self,
+        size: u32,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, P2pError> {
+        let kind = ReadKind::Payload {
+            size: size as usize,
+        };
+        match self.read(kind, deadline).await? {
+            ReadData::Payload(payload) => Ok(payload),
+            _ => Err(P2pError::other("unexpected read result")),
+        }
+    }
+
+    /// Reads the announced payload through a small scratch buffer and drops it
+    /// (`io.CopyN(io.Discard, ..)`).
+    pub(crate) async fn discard_frame_payload(
+        &self,
+        size: u32,
+        deadline: Instant,
+    ) -> Result<(), P2pError> {
+        let kind = ReadKind::Discard {
+            size: size as usize,
+        };
+        self.read(kind, deadline).await.map(|_| ())
+    }
+
+    async fn read(&self, kind: ReadKind, deadline: Instant) -> Result<ReadData, P2pError> {
         let _rg = self.rmu.lock().await;
+        let eof = || P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
         if self.reset_token.is_cancelled() || *self.done_rx.borrow() {
-            return Err(P2pError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF",
-            )));
+            return Err(eof());
         }
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .read_tx
-            .send(ReadReq {
-                max_size,
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
-        {
-            return Err(P2pError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF",
-            )));
+        let (reply, reply_rx) = oneshot::channel();
+        if self.read_tx.send(ReadReq { kind, reply }).await.is_err() {
+            return Err(eof());
         }
-
         tokio::select! {
             biased;
             _ = self.reset_token.cancelled() => {
                 Err(P2pError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stream reset")))
             }
-            res = tokio::time::timeout(timeout, reply_rx) => {
-                match res {
-                    Ok(Ok(inner)) => inner,
-                    Ok(Err(_)) => Err(P2pError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "EOF",
-                    ))),
-                    Err(_) => Err(P2pError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "stream read timeout",
-                    ))),
-                }
+            res = tokio::time::timeout_at(deadline.into(), reply_rx) => match res {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(_)) => Err(eof()),
+                Err(_) => Err(P2pError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stream read timeout",
+                ))),
             }
         }
     }

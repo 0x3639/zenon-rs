@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{self, RlpError};
 
@@ -121,6 +121,41 @@ pub fn sort_caps_by_name_and_version(caps: &mut [Cap]) {
     caps.sort();
 }
 
+/// A received message waiting for its subprotocol, with the share of the peer's read budget it
+/// holds until [`ProtoRw::read_msg`] takes it (`queuedReadMsg`).
+pub(crate) struct QueuedMsg {
+    msg: Msg,
+    _reserved: Option<OwnedSemaphorePermit>,
+}
+
+impl QueuedMsg {
+    pub(crate) fn with_reservation(msg: Msg, reserved: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            msg,
+            _reserved: reserved,
+        }
+    }
+}
+
+impl From<Msg> for QueuedMsg {
+    fn from(msg: Msg) -> Self {
+        Self::with_reservation(msg, None)
+    }
+}
+
+/// Sending half of a [`ProtoRw`]'s read queue.
+pub(crate) struct ReadQueue(mpsc::Sender<QueuedMsg>);
+
+impl ReadQueue {
+    /// Queues `msg`, waiting while the queue is full. Fails once the [`ProtoRw`] is gone.
+    pub(crate) async fn send(&self, msg: impl Into<QueuedMsg>) -> Result<(), P2pError> {
+        self.0
+            .send(msg.into())
+            .await
+            .map_err(|_| P2pError::other("read queue closed"))
+    }
+}
+
 /// Multiplexed subprotocol message stream shared by both legacy RLPx and libp2p peers.
 ///
 /// Writes go directly to the underlying transport's serialized `MsgWriter` (eliminating Go's
@@ -128,8 +163,8 @@ pub fn sort_caps_by_name_and_version(caps: &mut [Cap]) {
 /// owning peer's run loop.
 pub struct ProtoRw {
     pub(crate) protocol: Protocol,
-    pub(crate) in_tx: mpsc::Sender<Msg>,
-    in_rx: Mutex<mpsc::Receiver<Msg>>,
+    pub(crate) in_tx: ReadQueue,
+    in_rx: Mutex<mpsc::Receiver<QueuedMsg>>,
     closed: CancellationToken,
     werr_tx: mpsc::Sender<P2pError>,
     pub(crate) offset: u64,
@@ -144,10 +179,22 @@ impl ProtoRw {
         werr_tx: mpsc::Sender<P2pError>,
         w: Arc<dyn MsgWriter>,
     ) -> Arc<Self> {
-        let (in_tx, in_rx) = mpsc::channel(1);
+        Self::with_read_queue(protocol, offset, closed, werr_tx, w, 1)
+    }
+
+    /// Like [`Self::new`], with room for `queue_len` received messages.
+    pub(crate) fn with_read_queue(
+        protocol: Protocol,
+        offset: u64,
+        closed: CancellationToken,
+        werr_tx: mpsc::Sender<P2pError>,
+        w: Arc<dyn MsgWriter>,
+        queue_len: usize,
+    ) -> Arc<Self> {
+        let (in_tx, in_rx) = mpsc::channel(queue_len);
         Arc::new(Self {
             protocol,
-            in_tx,
+            in_tx: ReadQueue(in_tx),
             in_rx: Mutex::new(in_rx),
             closed,
             werr_tx,
@@ -189,7 +236,7 @@ impl MsgReader for ProtoRw {
                     Err(P2pError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")))
                 }
                 maybe = rx.recv() => match maybe {
-                    Some(mut msg) => {
+                    Some(QueuedMsg { mut msg, .. }) => {
                         msg.code -= self.offset;
                         Ok(msg)
                     }
