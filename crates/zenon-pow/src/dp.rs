@@ -206,8 +206,8 @@ impl DynamicPlasma {
     /// `(used_plasma - target_plasma) * current_price` exceeds signed 128-bit range), matching
     /// Go `(*big.Int).Div` toward `-∞` rather than truncated `/` (`Quo`).
     ///
-    /// A price past `u64::MAX` saturates, and a zero target or denominator leaves the price
-    /// unchanged. Neither happens on a real chain.
+    /// A price past `u64::MAX` saturates, which parameters `SetVariables` accepts can bring about.
+    /// A zero target or denominator, which it refuses, leaves the price unchanged.
     #[inline]
     pub fn next_resource_price(
         &self,
@@ -1060,6 +1060,37 @@ mod tests {
         let dp = DynamicPlasma::with_prices(4_000, 1_000, zero_denom_cfg);
         assert_eq!(dp.next_fusion_price(0), 4_000);
         assert_eq!(dp.next_work_price(4_200_000), 1_000);
+    }
+
+    /// `SetVariables` accepts these parameters. Two blocks per momentum that pay in fused plasma
+    /// and carry a little work then double the work price every time, up to `u64::MAX`.
+    #[test]
+    fn work_price_can_saturate_with_accepted_parameters() {
+        let config = PlasmaVariables {
+            pow_plasma_target: 1,
+            max_price_change_percent: 100,
+            price_change_denominator: 1,
+            ..PlasmaVariables::defaults()
+        };
+        let block = AccountBlock {
+            base_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+            fused_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+            difficulty: 3_000,
+            ..Default::default()
+        };
+        let (mut fusion_price, mut work_price) = (MIN_RESOURCE_PRICE, MIN_RESOURCE_PRICE);
+        let mut momentums = 0;
+        while work_price != u64::MAX {
+            let dp = DynamicPlasma::with_prices(fusion_price, work_price, config);
+            assert!(dp.valid_price(&block), "work price {work_price}");
+            let used = dp.compute_total_base_plasma([&block, &block]);
+            fusion_price = dp.next_fusion_price(used.fusion);
+            let next = dp.next_work_price(used.pow);
+            assert!(next > work_price, "work price stays at {work_price}");
+            work_price = next;
+            momentums += 1;
+        }
+        assert_eq!(momentums, 55);
     }
 
     #[test]

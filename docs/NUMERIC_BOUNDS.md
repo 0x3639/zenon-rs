@@ -28,7 +28,7 @@
 6. **Hard-Error Rule for Unexpected Intermediate Overflow:**
    - Outside `abi::pack` (`mod 2^256`) and explicit Go `.Uint64()` low-64-bit conversions documented below (`pow.go`, `dp.go:186,332`, `pillar/worker_updater.go:94,97`, `vm/plasma.go:68,100,129`, `rpc/embedded/plasma.go:436,465`), **NO arithmetic site may silently wrap**. Any unexpected overflow past the proven `Uint<N>`/`Int<N>` bound MUST return **`ExecError::VmRunPanic` / hard error** (NEVER `ExecError::Revert` — converting an internal overflow to a status-2 revert would silently fork!). The exceptions are the sums and differences go-zenon-v1 itself turns into a method error; rule 8 lists them.
 7. **Resource Price Boundary (`dp/dp.go:152`, go-zenon-v1 #159):**
-   - `dp::next_resource_price` (`dp.rs:305`) returns `u64::MAX` for a price past 64 bits, after clamping `>= MinResourcePrice`; go-zenon wraps it (`nextPriceBig.Uint64()`). A zero target or a zero change denominator leaves the price unchanged, and `compute_base_plasma` books the whole base plasma as work when both weighted sides are zero; go-zenon panics on these divisions. On valid chains, `valid_price` + `MAX_FUSION/POW_PLASMA` (`210B`) caps affordable prices at `~2e10 << 2^64`, so none of this is reachable there. Bound by `crates/zenon-pow/tests/go_v1_dynamic_plasma.rs` against go-zenon-v1 output.
+   - `dp::next_resource_price` (`dp.rs:305`) returns `u64::MAX` for a price past 64 bits, after clamping `>= MinResourcePrice`; go-zenon wraps it (`nextPriceBig.Uint64()`). A zero target or a zero change denominator leaves the price unchanged, and `compute_base_plasma` books the whole base plasma as work when both weighted sides are zero; go-zenon panics on these divisions. `SetVariables` refuses a zero target and a zero denominator, and prices start at and never fall below `MinResourcePrice`, so no chain reaches the divisions by zero. Saturation is reachable: `valid_price` compares the total paid, so with `powPlasmaTarget = 1`, `maxPriceChangePercent = 100` and `priceChangeDenominator = 1` (all accepted by `SetVariables`) blocks that pay in fused plasma and carry a little work double the work price every momentum, up to `u64::MAX`. Bound by `crates/zenon-pow/tests/go_v1_dynamic_plasma.rs` against go-zenon-v1 output and by `dp.rs` `work_price_can_saturate_with_accepted_parameters`.
 8. **`uint256` Results in Embedded Contracts (go-zenon-v1 #160, gated by `DynamicPlasmaSpork`):**
    - `I512` arithmetic does not fail at 256 bits, so a result outside `0..2^256` is only noticed if it is tested. `check_u256_after_spork` (`common.rs`) tests it at the sites go-zenon-v1 guards: `add_reward` (which also catches an oversized `Liquidity.Update` share), `DepositQsr`, and the two `Burn` supplies. `CancelFuse` tests the operands instead. After the spork such a result is `ExecError::Revert` (status 2 and a refund); before it the value wraps mod `2^256` in `abi::pack`, as in go-zenon.
    - All other embedded sites keep wrapping on both sides of the spork, as in go-zenon-v1 (`Plasma.Fuse`, `Bridge.WrapToken`, `Liquidity.LiquidityStake`, `Stake.Stake` and the remainder mints of `Liquidity.Update`). Do not guard them: that would fork.
@@ -72,26 +72,26 @@
 | 22 | `dp/dp.go:134` | `zenon-pow/src/dp.rs:284` | `maxNextPrice /= 100` | Non-negative 73b / `100` | 73b unsigned | Exact `I512::floor_div` | `I512` |
 | 23 | `dp/dp.go:140` | `zenon-pow/src/dp.rs:291` | `minNextPrice = cur * (100 - pct)` | `cur: u64`, `100 - pct in -155..=100` | 73b signed | Exact signed mul in `I512` | `I512` |
 | 24 | `dp/dp.go:141` | `zenon-pow/src/dp.rs:294` | `minNextPrice /= 100` | Signed 73b / `100` (negative if `pct > 100`) | 73b signed | **MUST use `I512::floor_div`** (negative when `pct > 100`) | `I512` |
-| 25 | `dp/dp.go:152` | `zenon-pow/src/dp.rs:305` | `return nextPriceBig.Uint64()` | Clamped `>= MinResourcePrice (1000)`; `~2e10` on valid chains | 73b -> 64b | Saturates at `u64::MAX` (rule 7; unreachable on valid chain) | `I512 -> u64` |
-| 26 | `dp/dp.go:174` | `zenon-pow/src/dp.rs:258` | `f = fusedPlasma * workPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
-| 27 | `dp/dp.go:178` | `zenon-pow/src/dp.rs:262` | `p = powPlasma * fusionPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
-| 28 | `dp/dp.go:181` | `zenon-pow/src/dp.rs:268` | `fusedBase = f * basePlasma` | `128b * 64b` | 192b unsigned | Exact in `U256` (`< 2^192 < 2^256`) | `U256` |
-| 29 | `dp/dp.go:182` | `zenon-pow/src/dp.rs:270` | `fusedBase /= (f + p)` | `192b / 129b` (`f + p > 0` guarded) | 192b -> 64b unsigned | Exact unsigned `U256::div_rem`; result `<= basePlasma` | `U256` |
-| 30 | `dp/dp.go:182` | `zenon-pow/src/dp.rs:269` | `f + p` | `128b + 128b` | 129b unsigned | Exact in `U256` | `U256` |
-| 31 | `dp/dp.go:184` | `zenon-pow/src/dp.rs:273` | `powBase = basePlasma - fusedBase` | `fusedBase <= basePlasma <= u64::MAX` | 64b unsigned | Exact non-negative sub in `U256` | `U256` |
-| 32 | `dp/dp.go:186` | `zenon-pow/src/dp.rs:276` | `fusedBasePlasma.Uint64()` | Proven `<= basePlasma <= u64::MAX` | 64b unsigned | Exact `low_u64()` (cannot overflow) | `U256 -> u64` |
-| 33 | `dp/dp.go:186` | `zenon-pow/src/dp.rs:276` | `powBasePlasma.Uint64()` | Proven `<= basePlasma <= u64::MAX` | 64b unsigned | Exact `low_u64()` (cannot overflow) | `U256 -> u64` |
-| 34 | `dp/dp.go:209` | `zenon-pow/src/dp.rs:306` | `floor = AccountBlockBasePlasma * fusionPrice` | `21000 * u64` | 79b unsigned | Exact in `U256` | `U256` |
-| 35 | `dp/dp.go:213` | `zenon-pow/src/dp.rs:307` | `floor /= PriceScaleFactor (1000)` | `79b / 1000` | 69b unsigned | Exact unsigned div in `U256` | `U256` |
-| 36 | `dp/dp.go:214` | `zenon-pow/src/dp.rs:308` | `floor *= workPrice` | `69b * 64b` | 133b unsigned | Exact in `U256` | `U256` |
-| 37 | `dp/dp.go:215` | `zenon-pow/src/dp.rs:309` | `floor *= block.BasePlasma` | `133b * 64b` | 197b unsigned | Exact in `U256` (no overflow for any `u64` inputs) | `U256` |
-| 38 | `dp/dp.go:218` | `zenon-pow/src/dp.rs:312` | `value *= AccountBlockBasePlasma (21000)` | `129b * 15b` | 144b unsigned | Exact in `U256` | `U256` |
-| 39 | `dp/dp.go:228` | `zenon-pow/src/dp.rs:319` | `fused*workPrice + pow*fusionPrice` | `128b + 128b` | 129b unsigned | Exact in `U256` | `U256` |
-| 40 | `dp/dp.go:229` | `zenon-pow/src/dp.rs:318` | `block.FusedPlasma * dp.workPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
-| 41 | `dp/dp.go:230` | `zenon-pow/src/dp.rs:319` | `DifficultyToPlasma(diff) * dp.fusionPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
-| 42 | `dp/dp.go:236` | `zenon-pow/src/dp.rs:328` | `aRatio = aValue * b.BasePlasma` | `129b * 64b` | 193b unsigned | Exact in `U256` | `U256` |
-| 43 | `dp/dp.go:239` | `zenon-pow/src/dp.rs:329` | `bRatio = bValue * a.BasePlasma` | `129b * 64b` | 193b unsigned | Exact in `U256` | `U256` |
-| 44 | `dp/dp.go:332` | `zenon-pow/src/dp.rs:388` | `amount.Uint64() / CostPerFusionUnit` | Guarded immediately before by `amount >= MAX_FUSED_AMOUNT_FOR_ACCOUNT (10^16 < 2^54)` | 54b unsigned | Guarded `< 2^54`; `.low_u64()` cannot wrap | `U256 -> u64` |
+| 25 | `dp/dp.go:152` | `zenon-pow/src/dp.rs:305` | `return nextPriceBig.Uint64()` | Clamped `>= MinResourcePrice (1000)`; past 64b with parameters `SetVariables` accepts (rule 7) | 73b -> 64b | Saturates at `u64::MAX` (rule 7) | `I512 -> u64` |
+| 26 | `dp/dp.go:174` | `zenon-pow/src/dp.rs:325` | `f = fusedPlasma * workPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
+| 27 | `dp/dp.go:178` | `zenon-pow/src/dp.rs:327` | `p = powPlasma * fusionPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
+| 28 | `dp/dp.go:181` | `zenon-pow/src/dp.rs:339` | `fusedBase = f * basePlasma` | `128b * 64b` | 192b unsigned | Exact in `U256` (`< 2^192 < 2^256`) | `U256` |
+| 29 | `dp/dp.go:182` | `zenon-pow/src/dp.rs:341` | `fusedBase /= (f + p)` | `192b / 129b` (`f + p > 0` guarded) | 192b -> 64b unsigned | Exact unsigned `U256::div_rem`; result `<= basePlasma` | `U256` |
+| 30 | `dp/dp.go:182` | `zenon-pow/src/dp.rs:332` | `f + p` | `128b + 128b` | 129b unsigned | Exact in `U256` | `U256` |
+| 31 | `dp/dp.go:184` | `zenon-pow/src/dp.rs:343` | `powBase = basePlasma - fusedBase` | `fusedBase <= basePlasma <= u64::MAX` | 64b unsigned | Exact non-negative sub in `U256` | `U256` |
+| 32 | `dp/dp.go:186` | `zenon-pow/src/dp.rs:342` | `fusedBasePlasma.Uint64()` | Proven `<= basePlasma <= u64::MAX` | 64b unsigned | Exact `low_u64()` (cannot overflow) | `U256 -> u64` |
+| 33 | `dp/dp.go:186` | `zenon-pow/src/dp.rs:343` | `powBasePlasma.Uint64()` | Proven `<= basePlasma <= u64::MAX` | 64b unsigned | Exact `low_u64()` (cannot overflow) | `U256 -> u64` |
+| 34 | `dp/dp.go:209` | `zenon-pow/src/dp.rs:373` | `floor = AccountBlockBasePlasma * fusionPrice` | `21000 * u64` | 79b unsigned | Exact in `U256` | `U256` |
+| 35 | `dp/dp.go:213` | `zenon-pow/src/dp.rs:374` | `floor /= PriceScaleFactor (1000)` | `79b / 1000` | 69b unsigned | Exact unsigned div in `U256` | `U256` |
+| 36 | `dp/dp.go:214` | `zenon-pow/src/dp.rs:376` | `floor *= workPrice` | `69b * 64b` | 133b unsigned | Exact in `U256` | `U256` |
+| 37 | `dp/dp.go:215` | `zenon-pow/src/dp.rs:378` | `floor *= block.BasePlasma` | `133b * 64b` | 197b unsigned | Exact in `U256` (no overflow for any `u64` inputs) | `U256` |
+| 38 | `dp/dp.go:218` | `zenon-pow/src/dp.rs:383` | `value *= AccountBlockBasePlasma (21000)` | `129b * 15b` | 144b unsigned | Exact in `U256` | `U256` |
+| 39 | `dp/dp.go:228` | `zenon-pow/src/dp.rs:397` | `fused*workPrice + pow*fusionPrice` | `128b + 128b` | 129b unsigned | Exact in `U256` | `U256` |
+| 40 | `dp/dp.go:229` | `zenon-pow/src/dp.rs:393` | `block.FusedPlasma * dp.workPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
+| 41 | `dp/dp.go:230` | `zenon-pow/src/dp.rs:395` | `DifficultyToPlasma(diff) * dp.fusionPrice` | `u64 * u64` | 128b unsigned | Exact in `U256` | `U256` |
+| 42 | `dp/dp.go:236` | `zenon-pow/src/dp.rs:409` | `aRatio = aValue * b.BasePlasma` | `129b * 64b` | 193b unsigned | Exact in `U256` | `U256` |
+| 43 | `dp/dp.go:239` | `zenon-pow/src/dp.rs:413` | `bRatio = bValue * a.BasePlasma` | `129b * 64b` | 193b unsigned | Exact in `U256` | `U256` |
+| 44 | `dp/dp.go:332` | `zenon-pow/src/dp.rs:474` | `amount.Uint64() / CostPerFusionUnit` | Guarded immediately before by `amount >= MAX_FUSED_AMOUNT_FOR_ACCOUNT (10^16 < 2^54)` | 54b unsigned | Guarded `< 2^54`; `.low_u64()` cannot wrap | `U256 -> u64` |
 | 45 | `pillar/worker_updater.go:88` | `zenon-pillar/src/worker_updater.rs:90` | `floor = basePlasma * fusionPrice` | `u64 * u64` | 128b unsigned | Exact in `u128` (`<= (2^64-1)^2`) | `u128` |
 | 46 | `pillar/worker_updater.go:89` | `zenon-pillar/src/worker_updater.rs:91` | `floor += PriceScaleFactor - 1 (999)` | `(2^64-1)^2 + 999 = 2^128 - 2^65 + 1000 < u128::MAX` | 128b unsigned | Proven zero overflow in `u128` for all `u64` inputs! | `u128` |
 | 47 | `pillar/worker_updater.go:90` | `zenon-pillar/src/worker_updater.rs:92` | `floor /= PriceScaleFactor (1000)` | `128b / 1000` (`<= 2^118.1`) | 119b unsigned | Exact `u128` div | `u128` |
@@ -138,7 +138,7 @@
 | 83 | `rpc/api/embedded/plasma.go:458` | `zenon-node/src/rpc/api/embedded/plasma.rs:392` | `+= PriceScaleFactor - 1 (999)` | `(2^64-1)^2 + 999 < u128::MAX` | 128b unsigned | Proven zero overflow in `u128` | `u128` |
 | 84 | `rpc/api/embedded/plasma.go:459` | `zenon-node/src/rpc/api/embedded/plasma.rs:392` | `/= PriceScaleFactor (1000)` | `128b / 1000` | 119b unsigned | Exact `u128` div | `u128` |
 | 85 | `rpc/api/embedded/plasma.go:465` | `zenon-node/src/rpc/api/embedded/plasma.rs:394` | `priceScaledWorkPlasma.Uint64()` | RPC estimate (`~10^10 << 2^64` on valid chain) | 119b -> 64b | Exact `as u64` (`low_u64()`, matches Go `Uint64()`) | `u128 -> u64` |
-| 86 | `vm/plasma.go:68` | `zenon-pow/src/dp.rs:448` | `amount.Uint64() / CostPerFusionUnit` (pre-DP) | Guarded `>= 5000 * 10^8 (< 2^40)` | 40b unsigned | Guarded `< 2^40`; `.low_u64()` cannot wrap | `U256 -> u64` |
+| 86 | `vm/plasma.go:68` | `zenon-pow/src/dp.rs:534` | `amount.Uint64() / CostPerFusionUnit` (pre-DP) | Guarded `>= 5000 * 10^8 (< 2^40)` | 40b unsigned | Guarded `< 2^40`; `.low_u64()` cannot wrap | `U256 -> u64` |
 | 87 | `vm/plasma.go:92` | `zenon-vm/src/plasma.rs:57` | `answer = fusedPlasma + committed` | `fusedPlasma <= 210B`, `committed: U256` (32B) | 257b signed | Exact in `I512` | `I512` |
 | 88 | `vm/plasma.go:93` | `zenon-vm/src/plasma.rs:58` | `answer -= uncommitted` | `I512 - U256` (may be `< 0` -> returns Err) | 258b signed | Exact in `I512`; `< 0` -> Err | `I512` |
 | 89 | `vm/plasma.go:100` | `zenon-vm/src/plasma.rs:64` | `return answer.Uint64()` | Guarded `0 <= answer <= MaxPlasma (210B)` | 38b unsigned | Guarded `<= cap`; exact `low_u64()` | `I512 -> u64` |
