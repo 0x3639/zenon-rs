@@ -771,5 +771,23 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::unusable_data_dir_is_reported_with_its_path"
+  },
+  {
+    "name": "node_empty_http_host_disables_the_server",
+    "file": "crates/zenon-node/src/node/rpc.rs",
+    "find": "        if rpc_cfg.enable_http {\n",
+    "replace": "        if rpc_cfg.enable_http && !rpc_cfg.http_host.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_start_rpc_empty_host_is_the_default_one"
+  },
+  {
+    "name": "node_empty_ws_host_disables_the_server",
+    "file": "crates/zenon-node/src/node/rpc.rs",
+    "find": "        if rpc_cfg.enable_ws {\n",
+    "replace": "        if rpc_cfg.enable_ws && !rpc_cfg.ws_host.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_start_rpc_empty_host_is_the_default_one"
   }
 ]

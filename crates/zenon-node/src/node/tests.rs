@@ -1571,7 +1571,7 @@ async fn test_start_rpc_shared_non_zero_port() {
 }
 
 #[tokio::test]
-async fn test_start_rpc_empty_host_stays_disabled() {
+async fn test_start_rpc_empty_host_is_the_default_one() {
     for (http_host, ws_host) in [("", ""), ("127.0.0.1", ""), ("", "127.0.0.1")] {
         let n = new_rpc_test_node(RPCConfig {
             enable_http: true,
@@ -1582,19 +1582,16 @@ async fn test_start_rpc_empty_host_stays_disabled() {
             ws_port: 0,
             ..default_node_config().rpc
         });
+        assert_eq!(n.config.http_endpoint(), "127.0.0.1:0");
+        assert_eq!(n.config.ws_endpoint(), "127.0.0.1:0");
         n.start_rpc(&probe_apis()).await.unwrap();
-        if http_host.is_empty() {
-            assert!(n.http.listen_addr().is_empty());
-        } else {
-            let (st, _, body) = post_json_rpc(&n.http.listen_addr(), &[]).await;
-            assert_eq!(st, 200);
-            assert_pong(&body);
-        }
-        if ws_host.is_empty() {
-            assert!(n.ws.listen_addr().is_empty());
-        } else {
-            dial_ws_and_ping(&n.ws.listen_addr(), None).await.unwrap();
-        }
+        // The same host and port, so one listener for both.
+        let addr = n.http.listen_addr();
+        assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+        let (st, _, body) = post_json_rpc(&addr, &[]).await;
+        assert_eq!(st, 200);
+        assert_pong(&body);
+        dial_ws_and_ping(&addr, None).await.unwrap();
         n.stop_rpc().await;
     }
 }
@@ -1716,14 +1713,14 @@ async fn test_start_rpc_shared_port_host_mismatch() {
         node.stop_rpc().await;
     }
 
-    // 6. WS-only with empty HTTP host is accepted
+    // 6. an empty host and the default one are the same
     {
         let p = free_port().await;
         let node = new_rpc_test_node(RPCConfig {
             enable_http: true,
             enable_ws: true,
             http_host: String::new(),
-            http_port: 0,
+            http_port: p,
             ws_host: "127.0.0.1".to_owned(),
             ws_port: p,
             ..default_node_config().rpc
@@ -1998,7 +1995,7 @@ async fn test_rpc_exposure_warning() {
             "HTTP only",
             Box::new(|c| {
                 c.http_host = "0.0.0.0".into();
-                c.ws_host.clear();
+                c.enable_ws = false;
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
             }),
@@ -2012,7 +2009,7 @@ async fn test_rpc_exposure_warning() {
         (
             "WS only",
             Box::new(|c| {
-                c.http_host.clear();
+                c.enable_http = false;
                 c.ws_host = "0.0.0.0".into();
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
@@ -2027,8 +2024,8 @@ async fn test_rpc_exposure_warning() {
         (
             "protocols without a listener do not warn",
             Box::new(|c| {
-                c.http_host.clear();
-                c.ws_host.clear();
+                c.enable_http = false;
+                c.enable_ws = false;
                 c.http_cors = vec!["*".into()];
                 c.ws_origins = vec!["*".into()];
             }),
@@ -2113,7 +2110,7 @@ async fn test_rpc_exposure_warning() {
         (
             "a wildcard virtual-host list does not warn when HTTP is off",
             Box::new(|c| {
-                c.http_host.clear();
+                c.enable_http = false;
                 c.http_virtual_hosts = vec!["*".into()];
             }),
             WantWarnings::default(),
@@ -2301,7 +2298,7 @@ async fn test_rpc_exposure_warning() {
     // Subtest 3: WS only starts one listener with no HTTP handler.
     {
         let n = start_layout_node(false, |c| {
-            c.http_host.clear();
+            c.enable_http = false;
         })
         .await;
         let mut listeners = 0;

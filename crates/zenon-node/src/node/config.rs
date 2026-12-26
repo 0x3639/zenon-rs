@@ -17,7 +17,8 @@ use zenon_p2p::{
 use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::node::defaults::{
-    default_data_dir, default_node_config, expand_path_in, home_dir, DEFAULT_WALLET_DIR,
+    default_data_dir, default_node_config, expand_path_in, home_dir, DEFAULT_HTTP_HOST,
+    DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
 };
 use crate::node::errors::NodeError;
 use crate::zenon::{NodeFatalPolicy, ZenonConfig};
@@ -170,6 +171,25 @@ pub struct RPCConfig {
     pub max_http_connections: i64,
     #[serde(rename = "MaxWSConnections", default)]
     pub max_ws_connections: i64,
+}
+
+impl RPCConfig {
+    /// The host the HTTP server listens on. Without one it is the default host, and the server
+    /// still runs (go-zenon-v1 `RPCConfig.ToServerConfig`).
+    pub fn http_listen_host(&self) -> &str {
+        if self.http_host.is_empty() {
+            return DEFAULT_HTTP_HOST;
+        }
+        &self.http_host
+    }
+
+    /// [`RPCConfig::http_listen_host`] for the WebSocket server.
+    pub fn ws_listen_host(&self) -> &str {
+        if self.ws_host.is_empty() {
+            return DEFAULT_WS_HOST;
+        }
+        &self.ws_host
+    }
 }
 
 /// P2P networking configuration (`node.NetConfig`).
@@ -418,22 +438,16 @@ impl Config {
         }
     }
 
-    /// Returns the `"host:port"` the HTTP RPC server listens on, or `""` when no HTTP host is
-    /// configured or the host is malformed (`Config.HTTPEndpoint`).
+    /// Returns the `"host:port"` the HTTP RPC server listens on, or `""` when the host is
+    /// malformed (`Config.HTTPEndpoint`).
     pub fn http_endpoint(&self) -> String {
-        if self.rpc.http_host.is_empty() {
-            return String::new();
-        }
-        join_host_port(&self.rpc.http_host, self.rpc.http_port).unwrap_or_default()
+        join_host_port(self.rpc.http_listen_host(), self.rpc.http_port).unwrap_or_default()
     }
 
-    /// Returns the `"host:port"` the WebSocket RPC server listens on, or `""` when no WS host
-    /// is configured or the host is malformed (`Config.WSEndpoint`).
+    /// Returns the `"host:port"` the WebSocket RPC server listens on, or `""` when the host is
+    /// malformed (`Config.WSEndpoint`).
     pub fn ws_endpoint(&self) -> String {
-        if self.rpc.ws_host.is_empty() {
-            return String::new();
-        }
-        join_host_port(&self.rpc.ws_host, self.rpc.ws_port).unwrap_or_default()
+        join_host_port(self.rpc.ws_listen_host(), self.rpc.ws_port).unwrap_or_default()
     }
 }
 
