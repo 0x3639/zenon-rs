@@ -28,7 +28,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -42,6 +42,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use zenon_common::sync::{lock_rank, Mutex};
+
+use super::stream_limiter::StreamPermit;
 
 /// Multistream protocol ID for Yamux v0 stream multiplexing.
 pub const YAMUX_PROTOCOL_ID: &str = "/yamux/1.0.0";
@@ -67,13 +69,9 @@ const WINDOW_UPDATE_THRESHOLD: u32 = 64 * 1024;
 /// Maximum Data payload chunk per Yamux frame.
 const MAX_DATA_CHUNK: usize = 16 * 1024;
 
-/// Maximum concurrent active streams each side may have opened in a session (256 per
-/// `ARCHITECTURE_UPGRADE_PLAN.md`). go-libp2p's resource manager counts the two directions apart
-/// too, so a remote that takes all of its own does not keep us from opening ours.
+/// Maximum streams of our own in a session at once (256 per `ARCHITECTURE_UPGRADE_PLAN.md`). The
+/// remote's are limited where they are accepted (`stream_limiter`).
 const MAX_ACTIVE_STREAMS: usize = 256;
-
-/// Error code of an `RST` for a stream over a limit (go-libp2p `StreamResourceLimitExceeded`).
-pub(super) const STREAM_LIMIT_EXCEEDED: u32 = 0x1002;
 
 /// How long the connection may take to accept one frame before the session ends (go-yamux
 /// `Config.ConnectionWriteTimeout`).
@@ -529,6 +527,7 @@ impl YamuxSession {
             stream_id: id,
             shared: Arc::clone(&self.shared),
             inner,
+            permit: None,
         })
     }
 
@@ -545,12 +544,6 @@ impl YamuxSession {
     #[must_use]
     pub fn go_away_received(&self) -> bool {
         self.shared.go_away_received.load(Ordering::Acquire)
-    }
-
-    /// Live streams the remote has opened.
-    pub(super) fn inbound_streams(&self) -> usize {
-        let ours = side(self.shared.next_stream_id.load(Ordering::Relaxed));
-        self.shared.streams.lock()[1 - ours].len()
     }
 
     /// Streams that take up a slot, whichever side has opened them.
@@ -770,26 +763,11 @@ async fn run_reader<R: AsyncRead + Unpin>(
                         break;
                     }
 
-                    let maybe_new = {
-                        let streams = &mut shared.streams.lock()[side(stream_id)];
-                        if streams.contains_key(&stream_id) {
-                            None
-                        } else if streams.len() >= MAX_ACTIVE_STREAMS {
-                            if !shared.send_ctrl(YamuxFrame {
-                                frame_type: TYPE_WINDOW_UPDATE,
-                                flags: FLAG_RST,
-                                stream_id,
-                                length: STREAM_LIMIT_EXCEEDED,
-                                payload: Vec::new(),
-                            }) {
-                                break;
-                            }
-                            None
-                        } else {
-                            let inner =
-                                Arc::new(Mutex::with_rank(StreamInner::new(), lock_rank::L6));
-                            streams.insert(stream_id, Arc::clone(&inner));
-                            Some(inner)
+                    let maybe_new = match shared.streams.lock()[side(stream_id)].entry(stream_id) {
+                        Entry::Occupied(_) => None,
+                        Entry::Vacant(free) => {
+                            let inner = Mutex::with_rank(StreamInner::new(), lock_rank::L6);
+                            Some(Arc::clone(free.insert(Arc::new(inner))))
                         }
                     };
 
@@ -798,6 +776,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             stream_id,
                             shared: Arc::clone(&shared),
                             inner,
+                            permit: None,
                         }) {
                             // Just dropping it would send a `FIN`.
                             refused.into_inner().reset();
@@ -914,9 +893,16 @@ pub struct YamuxStream {
     stream_id: u32,
     shared: Arc<SessionShared>,
     inner: Arc<Mutex<StreamInner>>,
+    /// The place an accepted stream takes up, for as long as it has an owner.
+    pub(super) permit: Option<StreamPermit>,
 }
 
 impl YamuxStream {
+    /// Whether `place` finds room for an accepted stream in the limits.
+    pub(super) fn count(&mut self, place: impl FnOnce(&mut StreamPermit) -> bool) -> bool {
+        self.permit.as_mut().is_some_and(place)
+    }
+
     /// Returns the Yamux stream ID (odd for dialer-opened, even for listener-opened).
     #[inline]
     #[must_use]
@@ -1426,8 +1412,8 @@ mod tests {
         session.close().await;
     }
 
-    /// go-libp2p counts the streams of each side apart: a remote that takes all of its own does not
-    /// keep us from opening ours, nor the other way round.
+    /// The streams of each side are apart: those of the remote do not keep us from opening ours,
+    /// nor the other way round.
     #[tokio::test]
     async fn yamux_each_side_has_its_own_stream_limit() {
         for role in [YamuxRole::Client, YamuxRole::Server] {
@@ -1436,14 +1422,11 @@ mod tests {
             let (mut rr, mut rw) = tokio::io::split(raw);
             let session = YamuxSession::new(r, w, role);
             let frames = tokio::spawn(async move {
-                let mut refused = Vec::new();
                 loop {
                     let (kind, flags, id, _) = raw_read(&mut rr).await;
-                    if flags & FLAG_RST != 0 {
-                        refused.push(id);
-                    }
+                    assert_eq!(flags & FLAG_RST, 0, "stream {id} was reset");
                     if kind == TYPE_PING {
-                        return refused;
+                        break;
                     }
                 }
             });
@@ -1461,14 +1444,11 @@ mod tests {
             let more = session.open_stream().await;
             assert!(matches!(more, Err(YamuxError::TooManyStreams)));
 
-            let over = theirs(MAX_ACTIVE_STREAMS);
-            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, over, &[]).await;
-            // A stream of theirs that ends makes room for one of theirs, whatever we have open.
-            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_RST, theirs(0), &[]).await;
-            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, over + 2, &[]).await;
+            let more = theirs(MAX_ACTIVE_STREAMS);
+            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, more, &[]).await;
             raw_frame(&mut rw, TYPE_PING, FLAG_SYN, 0, &[]).await;
-            assert_eq!(frames.await.unwrap(), [over]);
-            assert_eq!(session.accept_stream().await.unwrap().id(), over + 2);
+            frames.await.unwrap();
+            assert_eq!(session.accept_stream().await.unwrap().id(), more);
             session.close().await;
         }
     }
@@ -1611,48 +1591,20 @@ mod tests {
             server.close().await;
         }
 
-        // 2. Inbound stream cap (MAX_ACTIVE_STREAMS = 256): 257th inbound SYN MUST receive RST.
+        // 2. Accepted streams have no limit here, as in go-yamux; `stream_limiter` has it.
         {
             let (mut raw_cli, srv_io) = tokio::io::duplex(512 * 1024);
             let (sr, sw) = tokio::io::split(srv_io);
             let server = YamuxSession::new(sr, sw, YamuxRole::Server);
 
-            let mut held = Vec::with_capacity(MAX_ACTIVE_STREAMS);
-            for i in 0..MAX_ACTIVE_STREAMS {
-                let sid = (i as u32) * 2 + 1;
-                let syn = YamuxFrame {
-                    frame_type: TYPE_WINDOW_UPDATE,
-                    flags: FLAG_SYN,
-                    stream_id: sid,
-                    length: 0,
-                    payload: Vec::new(),
-                };
-                raw_cli.write_all(&syn.encode_header()).await.unwrap();
-                let mut ack_hdr = [0u8; 12];
-                raw_cli.read_exact(&mut ack_hdr).await.unwrap();
-                assert_eq!(u16::from_be_bytes([ack_hdr[2], ack_hdr[3]]), FLAG_ACK);
+            let mut held = Vec::new();
+            for i in 0..=2 * INCOMING_QUEUE_CAP as u32 {
+                raw_frame(&mut raw_cli, TYPE_WINDOW_UPDATE, FLAG_SYN, i * 2 + 1, &[]).await;
+                let ack = (TYPE_WINDOW_UPDATE, FLAG_ACK, i * 2 + 1, Vec::new());
+                assert_eq!(raw_read(&mut raw_cli).await, ack);
                 held.push(server.accept_stream().await.unwrap());
             }
-
-            // 257th stream exceeds cap -> MUST receive RST, NOT ACK.
-            let extra_sid = (MAX_ACTIVE_STREAMS as u32) * 2 + 1;
-            let extra_syn = YamuxFrame {
-                frame_type: TYPE_WINDOW_UPDATE,
-                flags: FLAG_SYN,
-                stream_id: extra_sid,
-                length: 0,
-                payload: Vec::new(),
-            };
-            raw_cli.write_all(&extra_syn.encode_header()).await.unwrap();
-            let mut rst_hdr = [0u8; 12];
-            raw_cli.read_exact(&mut rst_hdr).await.unwrap();
-            assert_eq!(
-                u32::from_be_bytes([rst_hdr[4], rst_hdr[5], rst_hdr[6], rst_hdr[7]]),
-                extra_sid
-            );
-            assert_eq!(u16::from_be_bytes([rst_hdr[2], rst_hdr[3]]), FLAG_RST);
-            assert_eq!(rst_hdr[8..], STREAM_LIMIT_EXCEEDED.to_be_bytes());
-            drop(held);
+            assert_eq!(server.active_streams(), held.len());
             server.close().await;
         }
 

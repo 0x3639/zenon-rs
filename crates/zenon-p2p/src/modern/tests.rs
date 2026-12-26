@@ -830,6 +830,14 @@ async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
     node.stop().await;
 }
 
+/// The limits go-libp2p has on a machine with next to no memory.
+fn small() -> ModernConfig {
+    ModernConfig {
+        limit_memory_mib: 0,
+        ..ModernConfig::default()
+    }
+}
+
 /// `limit` for everything but the pings of one stream together.
 fn stream_limits(limit: Duration) -> StreamLimits {
     StreamLimits {
@@ -870,7 +878,7 @@ async fn limited(
 ) {
     let config = ModernConfig {
         stream_limits,
-        ..ModernConfig::default()
+        ..small()
     };
     let server = bind(ed(), config).await;
     let remote = bind(ed(), ModernConfig::default()).await;
@@ -905,14 +913,14 @@ async fn end_of(stream: &mut YamuxStream) -> Result<(), io::ErrorKind> {
 async fn streams_that_never_agree_on_a_protocol_are_reset() {
     let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(2))).await;
     let mut silent = Vec::new();
-    for i in 0..256 {
+    for i in 0..128 {
         let mut stream = theirs.yamux().open_stream().await.unwrap();
         let said: &[u8] = [&b""[..], b"\x13/multistream", b"\x13/multistream/1.0.0\n"][i % 3];
         stream.write_all(said).await.unwrap();
         silent.push(stream);
     }
     wait_until("the remote has every slot", || {
-        ours.yamux().active_streams() == 256
+        ours.yamux().active_streams() == 128
     })
     .await;
     ours.ping().await.expect("our own streams still work");
@@ -1044,10 +1052,19 @@ fn piped(
     size: usize,
     write_timeout: Duration,
 ) -> (Arc<ModernPeerSession>, tokio::io::DuplexStream) {
+    piped_from(&ed(), server, size, write_timeout)
+}
+
+/// [`piped`] with a remote of our choice.
+fn piped_from(
+    id: &ModernIdentity,
+    server: &ModernServer,
+    size: usize,
+    write_timeout: Duration,
+) -> (Arc<ModernPeerSession>, tokio::io::DuplexStream) {
     let (io, raw) = tokio::io::duplex(size);
     let (r, w) = tokio::io::split(io);
     let yamux = YamuxSession::start(r, w, YamuxRole::Server, write_timeout);
-    let id = ed();
     let remote = (id.peer_id(), id.public_key());
     let addr = server.listen_addr();
     let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
@@ -1166,52 +1183,180 @@ async fn resets_carry_the_error_code_of_go_libp2p() {
     server.stop().await;
 }
 
+/// Opens streams over a connection the test plays the remote of.
+struct RawStreams {
+    raw: tokio::io::DuplexStream,
+    next: u32,
+}
+
+impl RawStreams {
+    /// Opens `n` streams at once and says `said` on each. Returns their ids.
+    async fn open(&mut self, n: u32, said: &[u8]) -> Vec<u32> {
+        let ids: Vec<u32> = (0..n).map(|i| self.next + i * 2).collect();
+        self.next += n * 2;
+        let frames = |id: &u32| [frame(1, 1, *id, b""), frame(0, 0, *id, said)].concat();
+        let burst: Vec<u8> = ids.iter().flat_map(frames).collect();
+        self.raw.write_all(&burst).await.unwrap();
+        ids
+    }
+
+    /// What becomes of streams that name no protocol: whether each is served, or the error code
+    /// of its `RST`.
+    async fn fates(&mut self, ids: &[u32]) -> Vec<Result<(), u32>> {
+        let mut fates = HashMap::new();
+        while fates.len() < ids.len() {
+            let (kind, flags, id, length) = next_header(&mut self.raw).await;
+            // Our side of the negotiation is the first data.
+            if ids.contains(&id) && (kind == 0 || flags & 8 != 0) {
+                let refused = flags & 8 != 0;
+                fates.insert(id, if refused { Err(length) } else { Ok(()) });
+            }
+        }
+        ids.iter().map(|id| fates[id]).collect()
+    }
+}
+
+/// Streams count once they are admitted, as in go-libp2p. Of a burst over two connections exactly
+/// as many get in as there is room for, the first ones of each, and the others are told why not.
+#[tokio::test]
+async fn a_burst_of_streams_fills_the_room_there_is() {
+    let server = bind(ed(), small()).await;
+    let id = ed();
+    let mut sessions = Vec::new();
+    let mut remotes = Vec::new();
+    for _ in 0..2 {
+        let (session, raw) = piped_from(&id, &server, 1 << 20, Duration::from_secs(10));
+        server.shared.admit_session(&session).await.unwrap();
+        sessions.push(session);
+        remotes.push(RawStreams { raw, next: 1 });
+    }
+    let peer = &id.peer_id();
+    let limiter = &server.shared.stream_limiter;
+    let open =
+        |all, unnamed| wait_until("streams", move || limiter.open_by(peer) == (all, unnamed));
+    let [a, b] = &mut remotes[..] else {
+        unreachable!()
+    };
+    a.open(64, &ask(ETH_PROTOCOL_ID, b"")).await;
+    a.open(64, &ask(KAD_PROTOCOL_ID, b"")).await;
+    open(128, 0).await;
+    b.open(2, &ask(PING_PROTOCOL_ID, b"")).await;
+    let silent = b.open(120, b"").await;
+    assert_eq!(b.fates(&silent).await, vec![Ok(()); 120]);
+    open(250, 120).await;
+
+    let (more_a, more_b) = tokio::join!(a.open(20, b""), b.open(20, b""));
+    let (fates_a, fates_b) = tokio::join!(a.fates(&more_a), b.fates(&more_b));
+    let served = [&fates_a, &fates_b].map(|f| f.iter().take_while(|f| f.is_ok()).count());
+    assert_eq!(served.iter().sum::<usize>(), 6, "{fates_a:?} {fates_b:?}");
+    for (fates, served) in [fates_a, fates_b].iter().zip(served) {
+        assert_eq!(fates[served..], vec![Err(0x1002); 20 - served]);
+    }
+    open(256, 126).await;
+    let active = sessions.iter().map(|s| s.yamux().active_streams());
+    assert_eq!(active.sum::<usize>(), 256, "the refused ones are gone");
+    server.stop().await;
+}
+
 /// The streams of one peer count together, over all its connections (go-libp2p
-/// `PeerBaseLimit.StreamsInbound`). Eight connections do not get it eight times the memory.
+/// `PeerBaseLimit.StreamsInbound`): eight of them do not get it eight times the memory. Whatever
+/// ends a stream makes room for another.
 #[tokio::test]
 async fn the_streams_of_a_peer_count_together() {
-    let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(60))).await;
-    let [server, remote] = &servers;
-    let pid = Some(server.local_peer_id());
-    let second = remote.dial(server.listen_addr(), pid).await.unwrap();
-    second.identified().await;
-    wait_until("two sessions", || {
-        let peers = server.shared.peers.lock();
-        peers[remote.local_peer_id()].len() == 2
-    })
-    .await;
-    let sessions = server.shared.peers.lock()[remote.local_peer_id()].clone();
-    let open = || {
-        let streams = sessions.iter().map(|s| s.yamux().active_streams());
-        streams.sum::<usize>()
+    let server = bind(ed(), small()).await;
+    let limiter = &server.shared.stream_limiter;
+    let id = ed();
+    let peer = &id.peer_id();
+    let connect = || {
+        let (session, raw) = piped_from(&id, &server, 1 << 20, Duration::from_secs(10));
+        (session, RawStreams { raw, next: 1 })
     };
-    wait_until("identified", || open() == 0).await;
-
-    let mut first = Vec::new();
-    for _ in 0..200 {
-        first.push(theirs.yamux().open_stream().await.unwrap());
+    let open =
+        |all, unnamed| wait_until("streams", move || limiter.open_by(peer) == (all, unnamed));
+    let (session, mut a) = connect();
+    let (_, mut b) = connect();
+    let kad = a.open(64, &ask(KAD_PROTOCOL_ID, b"")).await;
+    a.open(2, &ask(PING_PROTOCOL_ID, b"")).await;
+    b.open(64, &ask(ETH_PROTOCOL_ID, b"")).await;
+    open(130, 0).await;
+    a.open(20, b"").await;
+    let silent = b.open(106, b"").await;
+    let refused = [Err(0x1002)];
+    open(256, 126).await;
+    for remote in [&mut a, &mut b] {
+        let over = remote.open(1, b"").await;
+        assert_eq!(remote.fates(&over).await, refused);
     }
-    wait_until("the first 200", || open() == 200).await;
-    let mut more = Vec::new();
-    for _ in 0..56 {
-        more.push(second.yamux().open_stream().await.unwrap());
-    }
-    wait_until("the other 56", || open() == 256).await;
-    for session in [&theirs, &second] {
-        let mut over = session.yamux().open_stream().await.unwrap();
-        assert_eq!(end_of(&mut over).await, Err(io::ErrorKind::ConnectionReset));
-    }
-    assert_eq!(open(), 256);
 
     // Neither our own streams nor another peer's count.
-    ours.ping().await.expect("our own streams");
-    let other = bind(ed(), ModernConfig::default()).await;
-    let session = other.dial(server.listen_addr(), pid).await.unwrap();
-    session.ping().await.expect("another peer");
-    drop(first.pop());
-    wait_until("room for one", || open() == 255).await;
-    second.ping().await.expect("the next stream");
-    for server in servers.iter().chain([&other]) {
-        server.stop().await;
+    let mut ours = session.yamux().open_stream().await.unwrap();
+    ours.write_all(b"ours").await.unwrap();
+    let (_other, raw) = piped(&server, 1 << 20, Duration::from_secs(10));
+    let mut other = RawStreams { raw, next: 1 };
+    let first = other.open(1, b"").await;
+    assert_eq!(other.fates(&first).await, [Ok(())]);
+
+    // An `RST`, a `FIN`, a broken rule, and the end of a request.
+    let ends = [
+        frame(1, 8, silent[0], b""),
+        frame(0, 4, silent[1], b""),
+        frame(0, 0, silent[2], b"\x00"),
+    ];
+    b.raw.write_all(&ends.concat()).await.unwrap();
+    a.raw.write_all(&frame(0, 4, kad[0], b"")).await.unwrap();
+    open(252, 124).await;
+    let more = b.open(5, b"").await;
+    let mut fates = vec![Ok(()); 4];
+    fates.extend(refused);
+    assert_eq!(b.fates(&more).await, fates);
+
+    // The end of a connection, whose last streams nobody has accepted.
+    let mut waiting = Vec::new();
+    while let Ok(eth) = server.eth_rx.lock().await.try_recv() {
+        waiting.push(eth);
     }
+    assert_eq!(waiting.len(), 64);
+    drop(a);
+    open(256 - 85, 108).await;
+    drop(b);
+    open(64, 1).await;
+    drop((waiting, other, first));
+    wait_until("nothing is left", || limiter.is_idle()).await;
+    server.stop().await;
+}
+
+/// The limits of each protocol, over all connections of a peer. A stream over one of them is reset
+/// with go-libp2p's code; one that only Identify as a whole has no room for is reset without.
+#[tokio::test]
+async fn each_protocol_has_its_own_stream_limits() {
+    let server = bind(ed(), small()).await;
+    let id = ed();
+    for (protocol, room, code) in [
+        (PING_PROTOCOL_ID, 2, 0x1002),
+        (KAD_PROTOCOL_ID, 64, 0x1002),
+        (ETH_PROTOCOL_ID, 64, 0x1002),
+        (IDENTIFY_PUSH_PROTOCOL_ID, 10, 0x1003),
+    ] {
+        let (_, raw) = piped_from(&id, &server, 1 << 20, Duration::from_secs(10));
+        let mut remote = RawStreams { raw, next: 1 };
+        let mut ids = remote.open(room, &ask(protocol, b"")).await;
+        ids.extend(remote.open(3, &ask(protocol, b"")).await);
+        let mut resets = Vec::new();
+        while resets.len() < 3 {
+            let (_, flags, of, length) = next_header(&mut remote.raw).await;
+            if flags & 8 != 0 {
+                resets.push((of, length));
+            }
+        }
+        resets.sort_unstable();
+        // The tasks of one burst may agree on their protocols in any order.
+        assert!(resets.iter().all(|r| r.1 == code), "{protocol}: {resets:?}");
+        let limiter = &server.shared.stream_limiter;
+        let held = limiter.open_by(&id.peer_id());
+        assert_eq!(held, (room as usize, 0), "{protocol}");
+        drop(remote);
+        while server.eth_rx.lock().await.try_recv().is_ok() {}
+        wait_until("all of them are gone", || limiter.is_idle()).await;
+    }
+    server.stop().await;
 }

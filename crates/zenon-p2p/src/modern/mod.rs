@@ -13,10 +13,11 @@
 //! - `chacha20poly1305`: RFC 8439 ChaCha20-Poly1305 AEAD (verified against RFC 8439 + vendored 325-case Wycheproof suite)
 //! - `multistream`: Multistream-select 1.0 (`/multistream/1.0.0`, `na` fallback)
 //! - `noise`: `Noise_XX_25519_ChaChaPoly_SHA256` (Secp256k1 & Ed25519 canonical PeerIds)
-//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` stream cap + bounded queues)
+//! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` streams of our own + bounded queues)
 //! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/id/push/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`,
 //!   `/znn/eth/1`
-//! - `conn_limiter`: how many connections one address or network may have
+//! - `conn_limiter`, `stream_limiter`: how many connections and streams remotes may have
+//! - `limits`: how those limits grow with the memory of the machine
 //! - `protocol_book`: which protocols each peer is known to speak
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
@@ -29,11 +30,13 @@ pub mod backend;
 pub mod chacha20poly1305;
 mod conn_limiter;
 mod dialer;
+mod limits;
 pub mod multiaddr;
 pub mod multistream;
 pub mod noise;
 pub mod protocol_book;
 pub mod protocols;
+mod stream_limiter;
 pub mod yamux;
 
 use std::collections::hash_map::RandomState;
@@ -64,9 +67,8 @@ use self::protocols::{
     KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
     ZENON_P2P_A_AGENT_VERSION,
 };
-use self::yamux::{
-    YamuxError, YamuxRole, YamuxSession, YamuxStream, STREAM_LIMIT_EXCEEDED, YAMUX_PROTOCOL_ID,
-};
+use self::stream_limiter::{StreamLimiter, StreamPermit};
+use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
 /// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
@@ -90,12 +92,9 @@ pub const KAD_ALPHA: usize = 3;
 /// so that a new connection never costs the peer a stream it is using.
 pub const MAX_SESSIONS_PER_PEER: usize = 8;
 
-/// Streams one peer may have open to us at once, over all its connections (go-libp2p's
-/// `PeerBaseLimit.StreamsInbound`). Each may keep 256 KiB of unread data.
-const MAX_INBOUND_STREAMS_PER_PEER: usize = 256;
-
 /// Why a stream is reset, as go-libp2p tells the remote (`network.StreamErrorCode`).
 const STREAM_NEGOTIATION_FAILED: u32 = 0x1001;
+const STREAM_LIMIT_EXCEEDED: u32 = 0x1002;
 const STREAM_RATE_LIMITED: u32 = 0x1003;
 
 /// Maximum advertised listen addresses accepted from one Identify payload.
@@ -210,6 +209,8 @@ pub struct ModernConfig {
     pub tie_break: bool,
     pub handshake_timeout: Duration,
     pub stream_limits: StreamLimits,
+    /// The memory for libp2p, in MiB, that the limits on open streams are sized for.
+    pub limit_memory_mib: usize,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
 }
@@ -222,6 +223,7 @@ impl Default for ModernConfig {
             tie_break: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             stream_limits: StreamLimits::default(),
+            limit_memory_mib: limits::memory_mib(),
             max_peers: 64,
         }
     }
@@ -430,6 +432,7 @@ struct ServerShared {
     /// Bumped after every change to `protocols`.
     protocols_changed: watch::Sender<()>,
     conn_limiter: Arc<ConnLimiter>,
+    stream_limiter: Arc<StreamLimiter>,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
     interface_ips: RwLock<BTreeSet<IpAddr>>,
@@ -645,12 +648,6 @@ impl ServerShared {
         drop(peers);
     }
 
-    /// Streams `peer_id` has open to us, over all its sessions.
-    fn inbound_streams(&self, peer_id: &ModernPeerId) -> usize {
-        let sessions = self.peers.lock().get(peer_id).cloned().unwrap_or_default();
-        sessions.iter().map(|s| s.yamux.inbound_streams()).sum()
-    }
-
     fn newest_session(&self, peer_id: &ModernPeerId) -> Option<Arc<ModernPeerSession>> {
         self.peers
             .lock()
@@ -711,6 +708,7 @@ impl ModernServer {
             identity,
             local_peer_id,
             listen_addr,
+            stream_limiter: StreamLimiter::new(config.limit_memory_mib),
             config,
             kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
@@ -1178,11 +1176,12 @@ async fn handle_inbound_connection(
 
 async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<ModernPeerSession>) {
     let supported = shared.supported_protocols();
-    while let Some(stream) = session.yamux.accept_stream().await {
+    while let Some(mut stream) = session.yamux.accept_stream().await {
         if shared.cancel.is_cancelled() {
             break;
         }
-        if shared.inbound_streams(&session.remote_peer_id) > MAX_INBOUND_STREAMS_PER_PEER {
+        stream.permit = shared.stream_limiter.open(&session.remote_peer_id);
+        if stream.permit.is_none() {
             stream.reset_with(STREAM_LIMIT_EXCEEDED);
             continue;
         }
@@ -1215,8 +1214,14 @@ async fn serve_inbound_stream(
     let Ok(Ok(proto)) = tokio::time::timeout(limits.negotiation, negotiation).await else {
         return stream.reset_with(STREAM_NEGOTIATION_FAILED);
     };
-    match proto.as_str() {
+    if !stream.count(|permit| permit.set_protocol(proto)) {
+        return stream.reset_with(STREAM_LIMIT_EXCEEDED);
+    }
+    match proto {
         IDENTIFY_PROTOCOL_ID => {
+            if !stream.count(StreamPermit::set_identify) {
+                return stream.reset();
+            }
             // No limit, as in go-libp2p. The answer fits the window of a new stream, so it can only
             // wait for the connection, which has a limit.
             let info = shared.local_identify_info(session.remote_addr);
@@ -1225,6 +1230,9 @@ async fn serve_inbound_stream(
         IDENTIFY_PUSH_PROTOCOL_ID => {
             if !session.take_push(Instant::now()) {
                 return stream.reset_with(STREAM_RATE_LIMITED);
+            }
+            if !stream.count(StreamPermit::set_identify) {
+                return stream.reset();
             }
             match tokio::time::timeout(limits.push, read_identify(&mut stream)).await {
                 Ok(Ok(info)) => shared.apply_identify(&session, info),

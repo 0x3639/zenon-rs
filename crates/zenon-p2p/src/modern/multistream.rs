@@ -198,7 +198,10 @@ where
 }
 
 /// Listener-side multistream-select 1.0 negotiation replying `na` until a supported protocol matches.
-pub async fn listener_select<S>(io: &mut S, supported: &[&str]) -> Result<String, MultistreamError>
+pub async fn listener_select<'a, S>(
+    io: &mut S,
+    supported: &[&'a str],
+) -> Result<&'a str, MultistreamError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -216,9 +219,9 @@ where
             write_ls_response(io, supported).await?;
             continue;
         }
-        if supported.iter().any(|&s| s == proposal) {
-            write_ms_msg(io, &proposal).await?;
-            return Ok(proposal);
+        if let Some(protocol) = supported.iter().find(|&&s| s == proposal) {
+            write_ms_msg(io, protocol).await?;
+            return Ok(protocol);
         }
         write_ms_msg(io, NA_TOKEN).await?;
     }
