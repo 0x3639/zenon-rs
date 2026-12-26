@@ -94,7 +94,30 @@ func vecBlockParams() []string {
 			raws, n = append(raws, doc), n+1
 		}
 	}
-	return raws
+	return append(raws, vecDescendantForms()...)
+}
+
+// vecDescendantForms has the values of nonce, amount, data, public key and signature on which the
+// parser differs from the JSON of a block elsewhere, in a child, beside one and below one.
+func vecDescendantForms() []string {
+	numbers := []string{`[]`, `[0,1,2]`, `[null]`, `[1,null,2]`, `[256]`, `[-1]`, `[1.5]`, `["a"]`, `[[1]]`, `""`, `null`, `"AAEC"`, `"!!"`, `7`}
+	forms := map[string][]string{
+		"nonce":     {`""`, `"zz"`, `"0102"`, `"01020304050607zz"`, `"0102030405060708"`, `null`, `7`, `[1]`, `"zz","nonce":"0102030405060708"`, `"0102030405060708","nonce":"zz"`, `"0102030405060708","nonce":null`},
+		"data":      append([]string{`[1],"data":"AAEC"`, `"AAEC","data":[1]`, `[1],"data":null`, `[256],"data":[1]`}, numbers...),
+		"publicKey": numbers, "signature": numbers,
+		"amount": {`""`, `"abc"`, `"-1"`, `"-0"`, `"-abc"`, `"1.5"`, `"+5"`, `null`, `5`, `[1]`, `"-1","amount":"5"`, `"5","amount":"-1"`, `"5","amount":"abc"`, `"5","amount":null`, `5,"amount":"5"`, `"-` + strings.Repeat("9", 77) + `"`, `"` + strings.Repeat("9", 78) + `"`},
+	}
+	var out []string
+	for _, member := range []string{"nonce", "data", "publicKey", "signature", "amount"} {
+		for _, value := range forms[member] {
+			block := fmt.Sprintf(`{"version":2,"%s":%s}`, member, value)
+			out = append(out,
+				`{"version":1,"descendantBlocks":[`+block+`]}`,
+				`{"version":1,"descendantBlocks":[{"version":3},`+block+`]}`,
+				`{"version":1,"descendantBlocks":[{"version":3,"descendantBlocks":[`+block+`]}]}`)
+		}
+	}
+	return out
 }
 
 func TestWriteRPCBlockParamVectors(t *testing.T) {

@@ -561,6 +561,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_cut_at_the_response_budget => "budget",
     results_of_publishing => "publish",
     results_of_publishing_after_sporks => "publish_after_sporks",
+    results_of_publishing_blocks_in_other_forms => "publish_forms",
     refusals_of_parameters => "params",
     results_around_the_limits => "ranges",
     replies_to_every_kind_of_envelope => "envelope",
