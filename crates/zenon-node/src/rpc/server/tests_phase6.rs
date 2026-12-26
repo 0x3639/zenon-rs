@@ -13,13 +13,17 @@ use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
+use zenon_common::sync::Mutex;
 
-use crate::rpc::server::http::serve_http;
+use crate::rpc::server::http::{serve_http, RpcHttpHandler};
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder,
+};
 
 struct Phase6EchoService;
 
@@ -132,7 +136,6 @@ async fn test_http_batch_stops_when_client_is_gone() {
     let batch_body = step_batch_body(5);
     let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
     {
-        use tokio::io::AsyncWriteExt as _;
         let raw = format!(
             "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch_body}",
             batch_body.len()
@@ -189,6 +192,75 @@ async fn test_http_batch_stops_when_client_is_gone() {
     );
 
     svc.release_later.notify_waiters();
+    server_task.abort();
+}
+
+/// `hold.call` runs until it is let go, whether or not its context ends.
+struct HoldSvc {
+    started: mpsc::UnboundedSender<RpcContext>,
+    release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl RpcService for HoldSvc {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        let (started, release) = (self.started.clone(), Arc::clone(&self.release));
+        builder.method("call", move |ctx, _params| {
+            started.send(ctx).expect("the test waits");
+            release.lock().recv().expect("the test lets it go");
+            Ok("done")
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_http_call_keeps_its_slot_after_a_reset() {
+    // go-zenon-v1 `serveHTTP` gives the slot back when the handler returns. A client that resets
+    // its connection must not get another call past the limit while this one still runs.
+    let srv = Server::new();
+    srv.set_max_concurrent_http_requests(1);
+    let (started, mut calls) = mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let release_by = Arc::new(Mutex::new(released));
+    srv.register_name(
+        "hold",
+        &HoldSvc {
+            started,
+            release: release_by,
+        },
+    )
+    .unwrap();
+    let (addr, server_task) = spawn_handler(RpcHttpHandler(Arc::clone(&srv))).await;
+
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"hold.call"}"#;
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{call}",
+        call.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let ctx = calls.recv().await.unwrap();
+    client.set_zero_linger().unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), ctx.cancel.cancelled())
+        .await
+        .expect("the reset ends the context of the call");
+
+    // What the server does about the reset, it does at once.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(srv.http_requests_in_flight(), 1, "the call still runs");
+    let modules = br#"{"jsonrpc":"2.0","id":2,"method":"rpc.modules"}"#;
+    let url = format!("http://{addr}/");
+    let refused = http_post(&url, &[], modules, None).await.unwrap();
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    release.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while srv.http_requests_in_flight() != 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the slot is lost");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let served = http_post(&url, &[], modules, None).await.unwrap();
+    assert_eq!(served.status, StatusCode::OK);
     server_task.abort();
 }
 

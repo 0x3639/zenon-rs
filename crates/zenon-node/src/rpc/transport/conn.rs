@@ -1330,22 +1330,18 @@ impl<I: Io + 'static> Conn<I> {
             tokio::pin!(fut);
             let resp = tokio::select! {
                 resp = &mut fut => resp,
-                end = self.watch_client_gone(), if matches!(unread, Unread::None) => match end {
-                    // Matching Go `net/http`: a client EOF (`FIN`, whether plain close or
-                    // half-close) cancels the request context so multi-item batches stop starting
-                    // further calls and release admission slots promptly, while still awaiting
-                    // the handler and writing whatever response it produced (complete single-call
-                    // reply or partial batch array). The next read then ends the connection.
-                    ClientEnd::HalfClosed => {
-                        client_cancel.cancel();
-                        fut.await
-                    }
-                    // A reset client cannot read a response: cancel context and abandon.
-                    ClientEnd::Reset => {
-                        client_cancel.cancel();
+                end = self.watch_client_gone(), if matches!(unread, Unread::None) => {
+                    // As in Go, the request ends with its handler and not before: that gives its
+                    // slot back. It still answers a client that has only closed its side, a
+                    // batch with what has been called so far. The next read then ends the
+                    // connection.
+                    client_cancel.cancel();
+                    let resp = fut.await;
+                    if matches!(end, ClientEnd::Reset) {
                         return;
                     }
-                },
+                    resp
+                }
             };
 
             if graceful.is_cancelled() {
