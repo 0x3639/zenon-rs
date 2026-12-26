@@ -750,3 +750,4 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 | Test | Before | Now |
 |---|---|---|
 | `handler_decode_gather_tests.rs::gather_blocks_*` (8 tests) | Call `gather_blocks_for_reply`; a repeated hash counts as looked at | Call `build_blocks_reply` and decode what it would send; only different hashes count (`BuildBlocksResponse` `uniqueCount`). `gather_blocks_deduplicates_hashes`: 4 → 2 |
+| `tests/handler_broadcast_test.rs::broadcast_queue_byte_budget` | The broadcast being written counts against the byte limit; one larger than the limit goes out when nothing is queued | Only what waits counts; one larger than the limit is refused (`enqueueWithLimitsLocked`, `Pop`) |
