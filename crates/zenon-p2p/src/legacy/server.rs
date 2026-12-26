@@ -26,6 +26,7 @@ use super::dial::{wanted_peers, will_recur, Dials, DIAL_INTERVAL, DIAL_TIMEOUT, 
 use super::metrics::{MeteredStream, TrafficMeters};
 use super::nat::{self, Nat};
 use super::peer::{count_matching_protocols, LegacyPeer, ProtoHandshake, BASE_PROTOCOL_VERSION};
+use super::recent::RecentPeers;
 use super::rlpx::{Rlpx, HANDSHAKE_TIMEOUT};
 use crate::config::{
     generate_key, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS, DEFAULT_MIN_PEERS,
@@ -47,6 +48,8 @@ use crate::server::Server;
 
 /// Bounds the inbound handshakes under way unless the configuration says otherwise.
 pub const DEFAULT_MAX_PENDING: usize = 50;
+/// How long after its session a peer is still worth dialing.
+const RECENT_PEER_AGE: Duration = Duration::from_secs(2 * 60);
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -78,6 +81,27 @@ pub struct Conn {
     pub caps: Vec<Cap>,
     pub name: String,
     pub remote_addr: RemoteAddr,
+    /// The TCP port the remote side says it listens on, or 0.
+    pub listen_port: u16,
+}
+
+impl Conn {
+    /// Where the remote side can be dialed. The port is 0 if that is not known.
+    pub(super) fn listener(&self) -> Option<Node> {
+        let RemoteAddr::Tcp(addr) = self.remote_addr else {
+            return None;
+        };
+        if matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+            // It would take the interface as well.
+            return None;
+        }
+        let port = match addr.port() {
+            port if port != 0 && !self.inbound => port,
+            // We only see the port that the remote side dialed from.
+            _ => self.listen_port,
+        };
+        Some(Node::new(self.id, addr.ip(), port, port))
+    }
 }
 
 pub type NewPeerHook = Arc<dyn Fn(Arc<LegacyPeer>) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -300,6 +324,26 @@ impl LegacyServer {
         }
     }
 
+    /// Peers, then those of the last [`RECENT_PEER_AGE`], then the nodes of the table that are
+    /// closest to us (go-zenon-v1 `Peers`, `RecentPeers` and `Discovery().Closest`).
+    pub fn known_nodes(&self) -> Vec<Node> {
+        let Some(running) = self.running() else {
+            return Vec::new();
+        };
+        let mut nodes: Vec<Node> = {
+            let state = running.state.lock();
+            let peers = state.peers.values().filter_map(|p| p.listener());
+            let now = running.cfg.clock.now();
+            let recent = state.recent.within(RECENT_PEER_AGE, now).cloned();
+            peers.chain(recent).collect()
+        };
+        if let Some(table) = &running.table {
+            let ourselves = keccak256(&[&running.hello.id.0]);
+            nodes.extend(table.closest(&ourselves, BUCKET_SIZE));
+        }
+        nodes
+    }
+
     /// Our own record, all zero unless the server runs.
     pub fn self_node(&self) -> Node {
         match self.running() {
@@ -328,6 +372,7 @@ struct Running {
 #[derive(Default)]
 struct State {
     peers: HashMap<NodeId, Arc<LegacyPeer>>,
+    recent: RecentPeers,
     dials: Dials,
 }
 
@@ -574,6 +619,7 @@ impl Running {
             caps: hello.caps,
             name: hello.name,
             remote_addr: RemoteAddr::Tcp(addr),
+            listen_port: hello.listen_port.try_into().unwrap_or(0),
         })
     }
 
@@ -593,6 +639,9 @@ impl Running {
         }
         conn.transport.raise_frame_limit();
         state.dials.admitted(conn.id);
+        if let Some(node) = conn.listener() {
+            state.recent.record(node, self.cfg.clock.now());
+        }
         let id = conn.id;
         let peer = LegacyPeer::new(Arc::new(conn), &self.cfg.protocols);
         state.peers.insert(id, Arc::clone(&peer));
@@ -644,6 +693,9 @@ impl Drop for AdmittedPeer<'_> {
         }
         if self.reason.is_some_and(will_recur) {
             state.dials.failed(id, now);
+            state.recent.forget(id);
+        } else if let Some(node) = self.peer.listener() {
+            state.recent.record(node, now);
         }
     }
 }
@@ -676,6 +728,10 @@ impl Server for Arc<LegacyServer> {
 
     fn self_node(&self) -> Node {
         LegacyServer::self_node(self)
+    }
+
+    fn known_nodes(&self) -> Vec<Node> {
+        LegacyServer::known_nodes(self)
     }
 }
 
@@ -716,6 +772,10 @@ impl Server for LegacyServerHandle {
 
     fn self_node(&self) -> Node {
         self.0.self_node()
+    }
+
+    fn known_nodes(&self) -> Vec<Node> {
+        self.0.known_nodes()
     }
 }
 
@@ -764,6 +824,7 @@ mod tests {
 
     mod admission;
     mod dialing;
+    mod known_nodes;
     mod listening;
     mod panics;
     mod reasons;

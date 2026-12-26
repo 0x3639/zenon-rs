@@ -5,6 +5,7 @@ pub mod dial;
 pub mod metrics;
 pub mod nat;
 pub mod peer;
+mod recent;
 pub mod rlpx;
 pub mod server;
 

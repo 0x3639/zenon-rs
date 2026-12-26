@@ -16,7 +16,7 @@ use zenon_common::rlp::{self, RlpError};
 use zenon_common::{zdebug, zerror};
 
 use super::server::Conn;
-use crate::discover::NodeId;
+use crate::discover::{Node, NodeId};
 use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgWriter, RlpDecode, RlpEncode};
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{decode_disc_reason_lenient, disc_reason_for_error, DiscReason, P2pError};
@@ -139,6 +139,11 @@ impl fmt::Display for LegacyPeer {
 }
 
 impl LegacyPeer {
+    /// See [`Conn::listener`].
+    pub(super) fn listener(&self) -> Option<Node> {
+        self.rw.listener()
+    }
+
     pub(crate) fn new(conn: Arc<Conn>, protocols: &[Protocol]) -> Arc<Self> {
         let closed = CancellationToken::new();
         let (end_tx, end_rx) = mpsc::channel(1);
@@ -558,6 +563,7 @@ mod tests {
             caps,
             name: "test".into(),
             remote_addr: RemoteAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303)),
+            listen_port: 0,
         });
         let peer = LegacyPeer::new(conn, &protocols);
         let (_, never_rx) = mpsc::channel(1);
