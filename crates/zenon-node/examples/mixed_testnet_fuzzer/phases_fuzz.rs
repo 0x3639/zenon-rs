@@ -1874,6 +1874,7 @@ async fn run_rogue_libp2p_session(
         no_dial: false,
         dht_discovery_interval: Duration::from_secs(60),
         protocols: vec![proto],
+        ..ModernBackendConfig::default()
     };
     let srv = ModernBackend::new(cfg);
     srv.start()

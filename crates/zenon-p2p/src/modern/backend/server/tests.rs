@@ -888,9 +888,9 @@ async fn inbound_reservation_bootstrap_redial_and_dht_dial_runtime() {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "redial_bootstrap_peers did not reconnect C"
+                "maintain_peers did not reconnect C"
             );
-            srv_a.redial_bootstrap_peers();
+            srv_a.maintain_peers();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(srv_a.outbound_deficit().0, 0);
@@ -1857,6 +1857,7 @@ async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
     server.stop().await;
 }
 
+mod dial_hints;
 mod dial_history;
 mod simultaneous_dial;
 
@@ -2329,7 +2330,10 @@ async fn session_teardown_never_removes_its_replacement() {
 
 /// The remote side of a stream that somebody at `addr` opens to `srv`.
 fn stream_from(srv: &Arc<ModernBackend>, addr: &str) -> Arc<StreamRw> {
-    let key = generate_key();
+    stream_of(srv, peer_id_from_ecdsa(&generate_key()), addr)
+}
+
+fn stream_of(srv: &Arc<ModernBackend>, peer: ModernPeerId, addr: &str) -> Arc<StreamRw> {
     let (local, remote) = tokio::io::duplex(4096);
     let meta = StreamMeta {
         remote_addr: Some(addr.parse().unwrap()),
@@ -2337,8 +2341,7 @@ fn stream_from(srv: &Arc<ModernBackend>, addr: &str) -> Arc<StreamRw> {
     };
     let srv = Arc::clone(srv);
     tokio::spawn(async move {
-        srv.handle_stream(peer_id_from_ecdsa(&key), StreamRw::new(local, meta))
-            .await;
+        srv.handle_stream(peer, StreamRw::new(local, meta)).await;
     });
     StreamRw::new(remote, StreamMeta::default())
 }
