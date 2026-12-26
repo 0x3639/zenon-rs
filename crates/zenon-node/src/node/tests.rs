@@ -2734,8 +2734,56 @@ fn test_new_node_fails_when_data_dir_locked() {
     let err = Node::new(cfg)
         .err()
         .expect("Node::new must fail when dataDir is locked");
-    assert!(matches!(err, NodeError::DataDirUsed), "got {err:?}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "node: data directory is already locked by another process: {}",
+            dir.path().join(".lock").display()
+        )
+    );
     drop(held);
+}
+
+/// What the real go-zenon-v1 reports for such a data directory (`acquireDirLock`).
+#[test]
+fn unusable_data_dir_is_reported_with_its_path() {
+    let dir = scratch_dir();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir_all(locked.join(".lock")).unwrap();
+    let error = |data_path: &Path| {
+        let mut cfg = default_node_config();
+        cfg.data_path = data_path.to_string_lossy().into_owned();
+        Node::new(cfg).err().expect("unusable").to_string()
+    };
+    for data_path in [file.clone(), file.join("sub")] {
+        let file = file.display();
+        assert_eq!(
+            error(&data_path),
+            format!("node: create data dir {data_path:?}: mkdir {file}: not a directory")
+        );
+    }
+    let lock = locked.join(".lock");
+    assert_eq!(
+        error(&locked),
+        format!(
+            "node: open lock file {lock:?}: open {}: is a directory",
+            lock.display()
+        )
+    );
+}
+
+/// go-zenon-v1 also makes a data directory private that was there before.
+#[cfg(unix)]
+#[test]
+fn data_dir_becomes_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let _lock = crate::node::node::open_data_dir_lock(dir.path().to_str().unwrap()).unwrap();
+    let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 // ---------------------------------------------------------------------------

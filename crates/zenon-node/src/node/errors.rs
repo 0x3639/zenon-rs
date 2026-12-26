@@ -2,15 +2,17 @@
 
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 
 use zenon_common::fs_lock::FileLockError;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::path_error;
 
 /// Errors returned by [`crate::node`] lifecycle and configuration operations.
 #[derive(Debug)]
 pub enum NodeError {
-    /// Returned when the data directory is already locked by another running node instance
-    /// (`node.ErrDataDirUsed`).
-    DataDirUsed,
+    /// Another running node holds this lock file of the data directory (`node.ErrDataDirLocked`).
+    DataDirUsed(PathBuf),
 
     /// Returned when an operation requires the wallet or Zenon core while the node is stopped
     /// (`node.ErrNodeStopped`).
@@ -33,7 +35,11 @@ pub enum NodeError {
 impl fmt::Display for NodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DataDirUsed => f.write_str("dataDir already used by another process"),
+            Self::DataDirUsed(lock) => write!(
+                f,
+                "node: data directory is already locked by another process: {}",
+                lock.display()
+            ),
             Self::NodeStopped => f.write_str("node not started"),
             Self::NodeRunning => f.write_str("node already running"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -92,25 +98,18 @@ impl NodeError {
     }
 }
 
-/// Converts OS file-lock contention errnos (`EAGAIN`/`EWOULDBLOCK` = 11/35, `EPIPE`/Windows
-/// sharing violation = 32) into [`NodeError::DataDirUsed`], matching Go's `convertFileLockError`.
-pub fn convert_file_lock_error(err: io::Error) -> NodeError {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        return NodeError::DataDirUsed;
-    }
-    if let Some(code) = err.raw_os_error() {
-        if matches!(code, 11 | 32 | 35) {
-            return NodeError::DataDirUsed;
-        }
-    }
-    NodeError::Io(err)
-}
-
-/// Maps a [`zenon_common::fs_lock::DirLock`] acquisition failure onto [`NodeError`]
-/// (`Contended` -> [`NodeError::DataDirUsed`]).
-pub fn convert_dir_lock_error(err: FileLockError) -> NodeError {
+/// Maps a failure to lock `<DataPath>/.lock` onto the error of go-zenon-v1 (`acquireDirLock`).
+pub(crate) fn convert_dir_lock_error(err: FileLockError, lock_path: &Path) -> NodeError {
     match err {
-        FileLockError::Contended(_) => NodeError::DataDirUsed,
-        FileLockError::Io(err) => convert_file_lock_error(err),
+        FileLockError::Contended(path) => NodeError::DataDirUsed(path),
+        // `ERROR_SHARING_VIOLATION`: go-zenon-v1 lets no one else open the file for writing.
+        FileLockError::Io(err) if cfg!(windows) && err.raw_os_error() == Some(32) => {
+            NodeError::DataDirUsed(lock_path.into())
+        }
+        FileLockError::Io(err) => NodeError::Other(format!(
+            "node: open lock file {}: {}",
+            go_quote(&lock_path.to_string_lossy()),
+            path_error("open", lock_path, &err)
+        )),
     }
 }

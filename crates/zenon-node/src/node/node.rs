@@ -11,7 +11,6 @@
 //!   P2P switcher -> rest of the Zenon core (protocol, consensus, Stage-5 drain + store
 //!   close) -> wallet -> release the `DirLock`.
 
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -526,22 +525,33 @@ fn start_zenon(state: &NodeState) -> Result<(), NodeError> {
     Ok(())
 }
 
-/// Ensures `data_path` exists (`0700` on Unix) and acquires an exclusive non-blocking OS lock
-/// on `<data_path>/.lock` (`Node.openDataDir`).
+/// Ensures `data_path` exists, acquires an exclusive non-blocking OS lock on `<data_path>/.lock`,
+/// and makes the directory private (go-zenon-v1 `acquireDirLock`).
 pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, NodeError> {
     if data_path.is_empty() {
         return Ok(None);
     }
 
-    create_dir_all_0700(Path::new(data_path))?;
+    let dir = Path::new(data_path);
+    go_mkdir_all_0700(dir).map_err(|err| {
+        NodeError::Other(format!(
+            "node: create data dir {}: {err}",
+            go_quote(data_path)
+        ))
+    })?;
     zinfo!(
         target: targets::NODE,
         data_path = %data_path,
         "successfully ensured DataPath exists"
     );
 
-    match DirLock::acquire(Path::new(data_path), DATA_DIR_LOCK_FILE) {
+    match DirLock::acquire(dir, DATA_DIR_LOCK_FILE) {
         Ok(lock) => {
+            #[cfg(unix)]
+            {
+                let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+                let _ = std::fs::set_permissions(dir, private);
+            }
             zinfo!(target: targets::NODE, "successfully locked dataDir");
             Ok(Some(lock))
         }
@@ -551,7 +561,7 @@ pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<Option<DirLock>, Nod
                 reason = %err,
                 "unable to acquire file-lock"
             );
-            Err(convert_dir_lock_error(err))
+            Err(convert_dir_lock_error(err, &dir.join(DATA_DIR_LOCK_FILE)))
         }
     }
 }
@@ -561,19 +571,4 @@ pub(crate) fn release_data_dir_lock(lock_slot: &mut Option<DirLock>) {
     zinfo!(target: targets::NODE, "releasing dataDir lock ... ");
     // Dropping the `DirLock` unlocks the file.
     drop(lock_slot.take());
-}
-
-fn create_dir_all_0700(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)
-    }
 }
