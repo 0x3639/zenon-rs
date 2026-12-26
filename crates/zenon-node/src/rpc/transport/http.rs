@@ -452,16 +452,36 @@ impl HeaderMap {
         self.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
     }
 
-    /// Reports whether the comma-separated `name` header lists `token` (case-insensitive).
+    /// Reports whether a value of the comma-separated `name` header lists `token`, whatever its
+    /// ASCII case (Go `httpguts.HeaderValuesContainsToken`).
     #[must_use]
     pub fn has_token(&self, name: &str, token: &str) -> bool {
-        self.get_all(name).iter().any(|v| {
-            v.to_str().is_ok_and(|s| {
-                s.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case(token))
-            })
+        self.get_all(name).iter().any(|value| {
+            let mut parts = value.as_bytes().split(|&b| b == b',');
+            parts.any(|part| trim_ows(part).eq_ignore_ascii_case(token.as_bytes()))
         })
     }
+
+    /// Reports whether `word` stands somewhere in the first value of `name`, between commas, blanks
+    /// or its ends (Go net/http `hasToken`).
+    #[must_use]
+    pub fn has_word(&self, name: &str, word: &str) -> bool {
+        self.get(name).is_some_and(|value| {
+            let mut words = value.as_bytes().split(|b| matches!(b, b' ' | b',' | b'\t'));
+            words.any(|part| part.eq_ignore_ascii_case(word.as_bytes()))
+        })
+    }
+}
+
+/// Cuts the spaces and tabs off both ends (Go `httpguts.trimOWS`).
+pub(crate) fn trim_ows(mut v: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = v {
+        v = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = v {
+        v = rest;
+    }
+    v
 }
 
 impl fmt::Debug for HeaderMap {

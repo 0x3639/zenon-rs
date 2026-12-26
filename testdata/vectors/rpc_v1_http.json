@@ -1447,6 +1447,42 @@
      "kept_alive": false
     },
     {
+     "name": "Expect: \"\\xff\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a4578706563743a20ff0d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Expect: \"\\xff, 100-continue\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a4578706563743a20ff2c203130302d636f6e74696e75650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "Expect: \"\\xff100-continue\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a4578706563743a20ff3130302d636f6e74696e75650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Expect: \"x 100-continue\\ty\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: x 100-continue\ty\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "Expect: \"x;100-continue\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: x;100-continue\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Expect: \"x\\r\\nExpect: 100-continue\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: x\r\nExpect: 100-continue\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": false
+    },
+    {
      "name": "version HTTP/1.2",
      "request": "POST / HTTP/1.2\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
      "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
@@ -1594,6 +1630,78 @@
      "name": "keep-alive",
      "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
      "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "Connection: \"\\xff, close\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e6e656374696f6e3a20ff2c20636c6f73650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Connection: \"\\xff close\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e6e656374696f6e3a20ff20636c6f73650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Connection: \"close\\xff\"",
+     "request_hex": "504f5354202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e6e656374696f6e3a20636c6f7365ff0d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "Connection: \"x close\\ty\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: x close\ty\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Connection: \"x;close\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: x;close\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "Connection: \"x\\r\\nConnection: close\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: x\r\nConnection: close\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "Connection: \"x\\r\\nConnection: x close\"",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: x\r\nConnection: x close\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "HTTP/1.0 Connection: \"\\xff, keep-alive\"",
+     "request_hex": "504f5354202f20485454502f312e300d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e6e656374696f6e3a20ff2c206b6565702d616c6976650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: keep-alive\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "HTTP/1.0 Connection: \"\\xffkeep-alive\"",
+     "request_hex": "504f5354202f20485454502f312e300d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e6e656374696f6e3a20ff6b6565702d616c6976650d0a436f6e74656e742d4c656e6774683a2034370d0a0d0a7b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a227270632e6d6f64756c6573227d",
+     "response": "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "HTTP/1.0 Connection: \"x keep-alive\"",
+     "request": "POST / HTTP/1.0\r\nContent-Type: application/json\r\nConnection: x keep-alive\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: keep-alive\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "HTTP/1.0 Connection: \"x\\r\\nConnection: keep-alive\"",
+     "request": "POST / HTTP/1.0\r\nContent-Type: application/json\r\nConnection: x\r\nConnection: keep-alive\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": false
+    },
+    {
+     "name": "HTTP/1.0 Connection: \"keep-alive, close\"",
+     "request": "POST / HTTP/1.0\r\nContent-Type: application/json\r\nConnection: keep-alive, close\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\nConnection: keep-alive\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
      "kept_alive": true
     },
     {

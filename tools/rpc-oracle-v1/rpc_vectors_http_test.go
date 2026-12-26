@@ -451,6 +451,9 @@ func vecHTTPDefault(h *vecHTTP) {
 	h.add("another expectation", withLength(vecPost+"Expect: a cookie\r\n", vecModules))
 	h.add("empty expectation", withLength(vecPost+"Expect:\r\n", vecModules))
 	h.add("100-continue in HTTP/1.0", withLength("POST / HTTP/1.0\r\n"+js+"Expect: 100-continue\r\n", vecModules))
+	for _, value := range []string{"\xff", "\xff, 100-continue", "\xff100-continue", "x 100-continue\ty", "x;100-continue", "x\r\nExpect: 100-continue"} {
+		h.add(fmt.Sprintf("Expect: %+q", value), withLength(vecPost+"Expect: "+value+"\r\n", vecModules))
+	}
 
 	// Versions and connections.
 	for _, v := range []string{"HTTP/1.2", "HTTP/1.9", "HTTP/0.9", "HTTP/2.0", "HTTP/3.0", "HTTP/1", "HTTP/1.10", "http/1.1", "HTTPS/1.1", ""} {
@@ -471,6 +474,12 @@ func vecHTTPDefault(h *vecHTTP) {
 	h.add("close with a large answer", withLength(vecPost+"Connection: close\r\n", vecSized(3000)))
 	h.add("close on a refused request", "GET /x HTTP/1.1\r\n"+host+"Connection: close\r\n\r\n")
 	h.add("keep-alive", withLength(vecPost+"Connection: keep-alive\r\n", vecModules))
+	for _, value := range []string{"\xff, close", "\xff close", "close\xff", "x close\ty", "x;close", "x\r\nConnection: close", "x\r\nConnection: x close"} {
+		h.add(fmt.Sprintf("Connection: %+q", value), withLength(vecPost+"Connection: "+value+"\r\n", vecModules))
+	}
+	for _, value := range []string{"\xff, keep-alive", "\xffkeep-alive", "x keep-alive", "x\r\nConnection: keep-alive", "keep-alive, close"} {
+		h.add(fmt.Sprintf("HTTP/1.0 Connection: %+q", value), withLength("POST / HTTP/1.0\r\n"+js+"Connection: "+value+"\r\n", vecModules))
+	}
 	h.run(vecHTTPCase{Name: "two calls at once", Request: withLength(vecPost, vecModules) + withLength(vecPost, vecModules), Replies: 2})
 	h.run(vecHTTPCase{Name: "empty line after a call", Request: withLength(vecPost, vecModules) + "\r\n" + withLength(vecPost, vecModules), Replies: 2})
 	h.run(vecHTTPCase{Name: "empty line after a GET", Request: "GET / HTTP/1.1\r\n" + host + "\r\n\r\n" + withLength(vecPost, vecModules), Replies: 2})

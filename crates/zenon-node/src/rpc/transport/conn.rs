@@ -25,9 +25,9 @@ use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 
 use super::http::{
-    body_allowed_for_status, canonical_header_name, header, http_date, is_token_byte, Body,
-    BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard, StatusCode, Uri,
-    Version,
+    body_allowed_for_status, canonical_header_name, header, http_date, is_token_byte, trim_ows,
+    Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard, StatusCode,
+    Uri, Version,
 };
 use super::{Io, Upgraded};
 
@@ -539,16 +539,6 @@ fn check_head(head: &Head) -> Result<(), ReadErr> {
     Ok(())
 }
 
-fn trim_ows(mut v: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = v {
-        v = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = v {
-        v = rest;
-    }
-    v
-}
-
 /// Go `transferReader.parseTransferEncoding` (`net/http/transfer.go`): `Transfer-Encoding` is
 /// removed from the request headers and ignored on HTTP/1.0 (Go issue 12785); on HTTP/1.1 at
 /// most ONE `Transfer-Encoding` field is accepted and its value must be exactly `chunked`
@@ -645,15 +635,17 @@ struct Persistence {
 
 impl Persistence {
     fn of(head: &Head) -> Self {
-        let asked = |token| head.headers.has_token(header::CONNECTION, token);
+        let connection = header::CONNECTION;
         let http10 = head.version == Version::HTTP_10;
+        let asked_close = head.headers.has_token(connection, "close")
+            || head.headers.has_word(connection, "close");
         Self {
             version: head.version,
             head_only: head.method == Method::HEAD,
             close: head.method == Method::CONNECT
                 || head.is_h2_preface()
-                || (!http10 && asked("close")),
-            keep_http10: http10 && asked("keep-alive"),
+                || (!http10 && asked_close),
+            keep_http10: http10 && head.headers.has_word(connection, "keep-alive"),
             never: false,
         }
     }
@@ -1120,9 +1112,9 @@ impl<I: Io + 'static> Conn<I> {
                 BodyPlan::Length(n) => Unread::Length(n),
                 BodyPlan::Chunked => Unread::Chunked(Chunks::default()),
             };
-            let expect = head.headers.get_str(header::EXPECT).unwrap_or_default();
-            let mut expects_continue = head.headers.has_token(header::EXPECT, "100-continue");
-            if !expects_continue && !expect.is_empty() {
+            let mut expects_continue = head.headers.has_word(header::EXPECT, "100-continue");
+            let expect = head.headers.get(header::EXPECT);
+            if !expects_continue && expect.is_some_and(|expect| !expect.is_empty()) {
                 let resp = Response::builder()
                     .status(StatusCode::EXPECTATION_FAILED)
                     .header(header::CONNECTION, "close")
