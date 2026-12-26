@@ -161,6 +161,35 @@ impl From<ProtocolError> for ModernError {
     }
 }
 
+/// How long the remote may keep us busy with a stream it has opened. `/znn/eth/1` has no limit
+/// here: once it is negotiated its owner times every frame.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamLimits {
+    /// Agreeing on a protocol (go-libp2p `basichost.DefaultNegotiationTimeout`).
+    pub negotiation: Duration,
+    /// Reading an Identify push (go-libp2p `identify.DefaultTimeout`).
+    pub push: Duration,
+    /// Each ping (go-libp2p `ping.pingTimeout`).
+    pub ping: Duration,
+    /// All pings on one stream (go-libp2p `ping.pingDuration`).
+    pub ping_total: Duration,
+    /// Answering a Kademlia request and getting the next (go-libp2p-kad-dht
+    /// `dhtStreamIdleTimeout`).
+    pub kad_idle: Duration,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            negotiation: Duration::from_secs(10),
+            push: IDENTIFY_TIMEOUT,
+            ping: Duration::from_secs(10),
+            ping_total: Duration::from_secs(30),
+            kad_idle: Duration::from_secs(60),
+        }
+    }
+}
+
 /// Configuration for [`ModernServer`].
 #[derive(Clone, Debug)]
 pub struct ModernConfig {
@@ -170,6 +199,7 @@ pub struct ModernConfig {
     /// node id. Set it only if that is true: a peer with the rule relies on it.
     pub tie_break: bool,
     pub handshake_timeout: Duration,
+    pub stream_limits: StreamLimits,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
 }
@@ -181,6 +211,7 @@ impl Default for ModernConfig {
             enable_kad: true,
             tie_break: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            stream_limits: StreamLimits::default(),
             max_peers: 64,
         }
     }
@@ -1131,55 +1162,16 @@ async fn handle_inbound_connection(
 
 async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<ModernPeerSession>) {
     let supported = shared.supported_protocols();
-    while let Some(mut stream) = session.yamux.accept_stream().await {
+    while let Some(stream) = session.yamux.accept_stream().await {
         if shared.cancel.is_cancelled() {
             break;
         }
-        let s_shared = Arc::clone(&shared);
-        let s_session = Arc::clone(&session);
-        let s_supported = supported.clone();
-        tokio::spawn(async move {
-            let Ok(proto) = listener_select(&mut stream, &s_supported).await else {
-                return;
-            };
-            match proto.as_str() {
-                IDENTIFY_PROTOCOL_ID => {
-                    let info = s_shared.local_identify_info(s_session.remote_addr);
-                    let _ = serve_identify(&mut stream, &info).await;
-                }
-                IDENTIFY_PUSH_PROTOCOL_ID => {
-                    if !s_session.take_push(Instant::now()) {
-                        return stream.reset();
-                    }
-                    let read = read_identify(&mut stream);
-                    if let Ok(Ok(info)) = tokio::time::timeout(IDENTIFY_TIMEOUT, read).await {
-                        s_shared.apply_identify(&s_session, info);
-                    }
-                }
-                // Only a marker; nothing is ever said on it.
-                TIE_BREAK_PROTOCOL_ID => stream.reset(),
-                PING_PROTOCOL_ID => {
-                    let _ = serve_ping(&mut stream).await;
-                }
-                KAD_PROTOCOL_ID => {
-                    let _ = serve_kad(&mut stream, |key, limit| {
-                        let asker = &s_session.remote_peer_id;
-                        let mut peers = s_shared.kad_table.read().closest_peers(key, limit + 1);
-                        peers.retain(|p| p.peer_id != *asker || asker.as_bytes() == key);
-                        peers.truncate(limit);
-                        peers
-                    })
-                    .await;
-                }
-                ETH_PROTOCOL_ID => {
-                    let _ = s_shared.eth_tx.try_send(IncomingEthStream {
-                        session: s_session,
-                        stream: ModernEthStream::new(stream),
-                    });
-                }
-                _ => {}
-            }
-        });
+        tokio::spawn(serve_inbound_stream(
+            Arc::clone(&shared),
+            Arc::clone(&session),
+            supported.clone(),
+            stream,
+        ));
     }
     // `accept_stream()` returned `None` (remote half-closed or reset the transport, sent a
     // terminating `GoAway`, or the session was closed locally) or the server is stopping: close
@@ -1187,6 +1179,63 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
     // down instead of lingering, then drop it from the peer table.
     session.close().await;
     shared.remove_session(&session);
+}
+
+/// Serves one stream of the remote's within [`StreamLimits`]. As in go-libp2p a stream on which
+/// something goes wrong or takes too long is reset, except that one for pings, or for the answer to
+/// an Identify request, is closed in any case.
+async fn serve_inbound_stream(
+    shared: Arc<ServerShared>,
+    session: Arc<ModernPeerSession>,
+    supported: Vec<&'static str>,
+    mut stream: YamuxStream,
+) {
+    let limits = &shared.config.stream_limits;
+    let negotiation = listener_select(&mut stream, &supported);
+    let Ok(Ok(proto)) = tokio::time::timeout(limits.negotiation, negotiation).await else {
+        return stream.reset();
+    };
+    match proto.as_str() {
+        IDENTIFY_PROTOCOL_ID => {
+            // No limit, as in go-libp2p. The answer fits the window of a new stream, so it can only
+            // wait for the connection, which has a limit.
+            let info = shared.local_identify_info(session.remote_addr);
+            let _ = serve_identify(&mut stream, &info).await;
+        }
+        IDENTIFY_PUSH_PROTOCOL_ID => {
+            if !session.take_push(Instant::now()) {
+                return stream.reset();
+            }
+            match tokio::time::timeout(limits.push, read_identify(&mut stream)).await {
+                Ok(Ok(info)) => shared.apply_identify(&session, info),
+                _ => stream.reset(),
+            }
+        }
+        // Only a marker; nothing is ever said on it.
+        TIE_BREAK_PROTOCOL_ID => stream.reset(),
+        PING_PROTOCOL_ID => {
+            let _ = serve_ping(&mut stream, limits.ping, limits.ping_total).await;
+        }
+        KAD_PROTOCOL_ID => {
+            let served = serve_kad(&mut stream, limits.kad_idle, |key, limit| {
+                let asker = &session.remote_peer_id;
+                let mut peers = shared.kad_table.read().closest_peers(key, limit + 1);
+                peers.retain(|p| p.peer_id != *asker || asker.as_bytes() == key);
+                peers.truncate(limit);
+                peers
+            });
+            if served.await.is_err() {
+                stream.reset();
+            }
+        }
+        ETH_PROTOCOL_ID => {
+            let _ = shared.eth_tx.try_send(IncomingEthStream {
+                session,
+                stream: ModernEthStream::new(stream),
+            });
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

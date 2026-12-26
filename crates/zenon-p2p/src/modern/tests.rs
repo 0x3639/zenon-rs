@@ -1,6 +1,8 @@
 //! [`ModernServer`] transport tests: loopback protocol suite, peer/IP/Kademlia caps, accept-error
 //! retry, half-closed peers, progressive `/znn/eth/1` allocation, and `GoAway` flush.
 
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
 use super::*;
 
 #[tokio::test]
@@ -826,4 +828,251 @@ async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
     let refused = node.dial_any(&addrs[..4], None, deadline).await;
     assert!(matches!(refused, Err(ModernError::NoAddress)));
     node.stop().await;
+}
+
+/// `limit` for everything but the pings of one stream together.
+fn stream_limits(limit: Duration) -> StreamLimits {
+    StreamLimits {
+        negotiation: limit,
+        push: limit,
+        ping: limit,
+        ping_total: limit * 100,
+        kad_idle: limit,
+    }
+}
+
+#[test]
+fn stream_limits_match_go_libp2p() {
+    let limits = StreamLimits::default();
+    assert_eq!(limits.negotiation, Duration::from_secs(10));
+    assert_eq!(limits.push, Duration::from_secs(5));
+    assert_eq!(limits.ping, Duration::from_secs(10));
+    assert_eq!(limits.ping_total, Duration::from_secs(30));
+    assert_eq!(limits.kad_idle, Duration::from_secs(60));
+}
+
+/// Waits until `session` has no stream left and no task that serves one: only `holders` keep it.
+async fn wait_until_idle(what: &str, session: &Arc<ModernPeerSession>, holders: usize) {
+    wait_until(what, || {
+        session.yamux().active_streams() == 0 && Arc::strong_count(session) == holders
+    })
+    .await;
+}
+
+/// Two connected servers: ours with short limits, the remote's session, and our end of it, which
+/// the peer table, the router and the test hold.
+async fn limited(
+    stream_limits: StreamLimits,
+) -> (
+    [ModernServer; 2],
+    Arc<ModernPeerSession>,
+    Arc<ModernPeerSession>,
+) {
+    let config = ModernConfig {
+        stream_limits,
+        ..ModernConfig::default()
+    };
+    let server = bind(ed(), config).await;
+    let remote = bind(ed(), ModernConfig::default()).await;
+    let theirs = remote
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    theirs.identified().await;
+    wait_until("the server has the session", || server.peer_count() == 1).await;
+    let ours = server.session(remote.local_peer_id()).unwrap();
+    ours.identified().await;
+    wait_until_idle("identified", &ours, 3).await;
+    ([server, remote], theirs, ours)
+}
+
+/// A `FIND_NODE` request with its length. `find_node` sends one and ends its side.
+const LOOKUP: &[u8] = b"\x07\x08\x04\x12\x03key";
+
+/// How the remote sees a stream end: `Ok` for a `FIN`, the error for a `RST`.
+async fn end_of(stream: &mut YamuxStream) -> Result<(), io::ErrorKind> {
+    let mut said = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut said)).await;
+    end.expect("the stream stays open")
+        .map(drop)
+        .map_err(|e| e.kind())
+}
+
+/// A stream on which the remote says nothing, or stops halfway, is reset after 10 s, as go-libp2p
+/// does. All slots, buffers and tasks are free then, and even before that we can open streams of
+/// our own.
+#[tokio::test]
+async fn streams_that_never_agree_on_a_protocol_are_reset() {
+    let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(2))).await;
+    let mut silent = Vec::new();
+    for i in 0..256 {
+        let mut stream = theirs.yamux().open_stream().await.unwrap();
+        let said: &[u8] = [&b""[..], b"\x13/multistream", b"\x13/multistream/1.0.0\n"][i % 3];
+        stream.write_all(said).await.unwrap();
+        silent.push(stream);
+    }
+    wait_until("the remote has every slot", || {
+        ours.yamux().active_streams() == 256
+    })
+    .await;
+    ours.ping().await.expect("our own streams still work");
+
+    for stream in &mut silent {
+        assert_eq!(end_of(stream).await, Err(io::ErrorKind::ConnectionReset));
+    }
+    wait_until_idle("the silent streams are gone", &ours, 3).await;
+    theirs.ping().await.expect("the remote may open streams");
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+/// A stream that ends or breaks the rules during the negotiation is reset at once.
+#[tokio::test]
+async fn a_failed_negotiation_resets_the_stream() {
+    let (servers, theirs, ours) = limited(stream_limits(Duration::from_secs(60))).await;
+    for said in [&b""[..], b"\x13/multistream", b"\x05nope\n"] {
+        let mut stream = theirs.yamux().open_stream().await.unwrap();
+        stream.write_all(said).await.unwrap();
+        if !said.ends_with(b"\n") {
+            stream.shutdown().await.unwrap();
+        }
+        assert_eq!(
+            end_of(&mut stream).await,
+            Err(io::ErrorKind::ConnectionReset),
+            "{said:?}"
+        );
+    }
+    wait_until_idle("the streams are gone", &ours, 3).await;
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+/// The remote agrees on a protocol and falls silent, or stops within a message. go-libp2p resets
+/// the stream, but closes one for pings.
+#[tokio::test]
+async fn silent_streams_end_after_the_negotiation() {
+    let (servers, theirs, ours) = limited(stream_limits(Duration::from_millis(500))).await;
+    let reset = Err(io::ErrorKind::ConnectionReset);
+    let mut open = Vec::new();
+    for (protocol, end) in [
+        (IDENTIFY_PROTOCOL_ID, Ok(())),
+        (IDENTIFY_PUSH_PROTOCOL_ID, reset),
+        (PING_PROTOCOL_ID, Ok(())),
+        (KAD_PROTOCOL_ID, reset),
+    ] {
+        for said in [&b""[..], &[20; 10]] {
+            let mut stream = theirs.open_protocol_stream(protocol).await.unwrap();
+            stream.write_all(said).await.unwrap();
+            open.push((stream, protocol, end));
+        }
+    }
+    for (stream, protocol, end) in &mut open {
+        assert_eq!(end_of(stream).await, *end, "{protocol}");
+    }
+    wait_until_idle("the silent streams are gone", &ours, 3).await;
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+/// The limits count from one message to the next, so a stream in use stays open, except that pings
+/// have a limit for all of them. `/znn/eth/1` has none once it is negotiated.
+#[tokio::test]
+async fn streams_in_use_keep_going() {
+    let limit = Duration::from_secs(1);
+    let limits = StreamLimits {
+        ping_total: limit * 4,
+        ..stream_limits(limit)
+    };
+    let (servers, theirs, ours) = limited(limits).await;
+    let mut eth = theirs.open_eth_stream().await.unwrap();
+    let mut ping = theirs.open_protocol_stream(PING_PROTOCOL_ID).await.unwrap();
+    let mut kad = theirs.open_protocol_stream(KAD_PROTOCOL_ID).await.unwrap();
+    let started = Instant::now();
+    while started.elapsed() < limit * 2 {
+        request_ping(&mut ping).await.expect("ping");
+        kad.write_all(LOOKUP).await.unwrap();
+        let mut len = [0u8];
+        kad.read_exact(&mut len).await.expect("lookup");
+        assert!(len[0] < 0x80, "one byte says how long the answer is");
+        let mut answer = vec![0u8; usize::from(len[0])];
+        kad.read_exact(&mut answer).await.expect("answer");
+        tokio::time::sleep(limit / 10).await;
+    }
+    while request_ping(&mut ping).await.is_ok() {
+        assert!(started.elapsed() < limit * 8, "pings go on for good");
+        tokio::time::sleep(limit / 10).await;
+    }
+    assert!(started.elapsed() >= limit * 4, "{:?}", started.elapsed());
+
+    eth.write_msg(3, b"still here").await.unwrap();
+    let mut incoming = servers[0].accept_eth_stream().await.unwrap();
+    assert_eq!(incoming.stream.read_msg().await.unwrap().1, b"still here");
+    drop((incoming, eth, kad));
+    wait_until_idle("the streams are gone", &ours, 3).await;
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+/// One Yamux frame of the remote's.
+fn frame(kind: u8, flags: u8, id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, kind, 0, flags];
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// A remote that reads nothing at all: what we want to say waits for the full queues, some of it
+/// already the first message of the negotiation. The limits hold there too. The answer to an
+/// Identify request has none of its own; the connection ends in its place.
+#[tokio::test]
+async fn streams_of_a_remote_that_does_not_read_end() {
+    const STREAMS: u32 = 100;
+    let limit = Duration::from_millis(500);
+    let config = ModernConfig {
+        stream_limits: stream_limits(limit),
+        ..ModernConfig::default()
+    };
+    let server = bind(ed(), config).await;
+    let ms = |msg: &str| [&[msg.len() as u8 + 1], msg.as_bytes(), b"\n"].concat();
+    let ask = |protocol: &str, data: &[u8]| {
+        let header = ms(multistream::MULTISTREAM_PROTOCOL_ID);
+        [header, ms(protocol), data.to_vec()].concat()
+    };
+    for (what, said) in [
+        ("negotiation", ask("/none/1", &ms("/none/2").repeat(20))),
+        (IDENTIFY_PROTOCOL_ID, ask(IDENTIFY_PROTOCOL_ID, b"")),
+        (PING_PROTOCOL_ID, ask(PING_PROTOCOL_ID, &[7; 32 * 20])),
+        (KAD_PROTOCOL_ID, ask(KAD_PROTOCOL_ID, &LOOKUP.repeat(20))),
+    ] {
+        let identify = what == IDENTIFY_PROTOCOL_ID;
+        let (io, mut raw) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(io);
+        let connection = if identify { limit } else { limit * 100 };
+        let yamux = YamuxSession::start(r, w, YamuxRole::Server, connection);
+        let id = ed();
+        let remote = (id.peer_id(), id.public_key());
+        let addr = server.listen_addr();
+        let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
+        let router = tokio::spawn(run_inbound_stream_router(
+            Arc::clone(&server.shared),
+            Arc::clone(&session),
+        ));
+        for i in 0..STREAMS {
+            let id = i * 2 + 1;
+            let frames = [frame(1, 1, id, b""), frame(0, 0, id, &said)].concat();
+            raw.write_all(&frames).await.unwrap();
+        }
+        // The queue takes some of the shorter answers.
+        wait_until("streams wait", || Arc::strong_count(&session) > 2 + 10).await;
+        wait_until_idle(what, &session, if identify { 1 } else { 2 }).await;
+        assert_eq!(session.is_closed(), identify, "{what}");
+        session.close().await;
+        router.await.unwrap();
+    }
+    server.stop().await;
 }

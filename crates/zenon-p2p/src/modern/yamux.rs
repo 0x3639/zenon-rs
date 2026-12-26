@@ -413,7 +413,12 @@ impl YamuxSession {
         Self::start(reader, writer, role, CONNECTION_WRITE_TIMEOUT)
     }
 
-    fn start<R, W>(reader: R, writer: W, role: YamuxRole, write_timeout: Duration) -> Self
+    pub(super) fn start<R, W>(
+        reader: R,
+        writer: W,
+        role: YamuxRole,
+        write_timeout: Duration,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,

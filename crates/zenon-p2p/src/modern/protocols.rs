@@ -125,6 +125,12 @@ impl From<io::Error> for ProtocolError {
     }
 }
 
+impl From<tokio::time::error::Elapsed> for ProtocolError {
+    fn from(err: tokio::time::error::Elapsed) -> Self {
+        Self::Io(err.into())
+    }
+}
+
 impl From<MultistreamError> for ProtocolError {
     fn from(err: MultistreamError) -> Self {
         Self::Multistream(err)
@@ -331,17 +337,24 @@ pub async fn read_identify<S: AsyncRead + Unpin>(
 // `/ipfs/ping/1.0.0` (Ping)
 // ---------------------------------------------------------------------------
 
-/// Serves inbound `/ipfs/ping/1.0.0` echoes until the remote closes the substream.
+/// Serves inbound `/ipfs/ping/1.0.0` echoes until the remote closes the substream, for at most
+/// `each` per ping and `total` for all of them.
 pub async fn serve_ping<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    each: Duration,
+    total: Duration,
 ) -> Result<(), ProtocolError> {
+    let end = tokio::time::Instant::now() + total;
     let mut buf = [0u8; 32];
     loop {
-        match stream.read_exact(&mut buf).await {
-            Ok(_) => {
-                stream.write_all(&buf).await?;
-                stream.flush().await?;
-            }
+        let deadline = end.min(tokio::time::Instant::now() + each);
+        let echo = async {
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await
+        };
+        match tokio::time::timeout_at(deadline, echo).await? {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(ProtocolError::Io(e)),
         }
@@ -594,14 +607,21 @@ pub async fn request_find_node<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(resp.closer_peers)
 }
 
-/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until EOF.
-pub async fn serve_kad<S, F>(stream: &mut S, mut lookup: F) -> Result<(), ProtocolError>
+/// Serves inbound `/znn/kad/1.0.0` `FIND_NODE` / `PING` requests using `lookup` until EOF. After a
+/// request there is `idle` to write the answer and to read the next one.
+pub async fn serve_kad<S, F>(
+    stream: &mut S,
+    idle: Duration,
+    mut lookup: F,
+) -> Result<(), ProtocolError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&[u8], usize) -> Vec<KadPeer>,
 {
+    let mut deadline = tokio::time::Instant::now() + idle;
     loop {
-        let req_pb = match read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await {
+        let read = read_varint_framed(stream, MAX_PROTO_FRAME_LEN);
+        let req_pb = match tokio::time::timeout_at(deadline, read).await? {
             Ok(b) => b,
             Err(ProtocolError::Multistream(MultistreamError::Io(ref e)))
                 if e.kind() == io::ErrorKind::UnexpectedEof =>
@@ -614,6 +634,7 @@ where
             Err(e) => return Err(e),
         };
         let req = KadMessage::decode_protobuf(&req_pb)?;
+        deadline = tokio::time::Instant::now() + idle;
         let resp = match req.msg_type {
             KAD_MSG_FIND_NODE => KadMessage {
                 msg_type: KAD_MSG_FIND_NODE,
@@ -631,7 +652,8 @@ where
                 closer_peers: Vec::new(),
             },
         };
-        write_varint_framed(stream, &resp.encode_protobuf()).await?;
+        let answer = resp.encode_protobuf();
+        tokio::time::timeout_at(deadline, write_varint_framed(stream, &answer)).await??;
     }
 }
 
