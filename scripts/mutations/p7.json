@@ -600,5 +600,41 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::zenon::tests::init_returns_the_error_of_the_chain"
+  },
+  {
+    "name": "node_producer_keyfile_path_is_not_expanded",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            normalize(&mut producer.key_file_path);",
+    "replace": "            let _ = &mut producer.key_file_path;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::paths_are_normalized_like_go_v1"
+  },
+  {
+    "name": "app_data_flag_is_not_expanded",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "        cfg.data_path = expand_path(&data_dir);",
+    "replace": "        cfg.data_path = data_dir.clone();",
+    "package": "zenon-app",
+    "test_target": "cli_smoke",
+    "test": "znnd_reads_the_config_file_below_the_home_directory"
+  },
+  {
+    "name": "app_default_wallet_stays_in_the_old_data_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "        if follows {\n",
+    "replace": "        if false && follows {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::default_wallet_directory_follows_the_data_directory"
+  },
+  {
+    "name": "node_genesis_for_chain_zero_runs_as_zero",
+    "file": "crates/zenon-common/src/params.rs",
+    "find": "        0 => ALPHANET_CHAIN_IDENTIFIER,",
+    "replace": "        0 => 0,",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::genesis_for_chain_zero_runs_as_chain_one"
   }
 ]

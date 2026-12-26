@@ -205,5 +205,23 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_key_file_write_cleans_the_path_lexically"
+  },
+  {
+    "name": "wallet_write_reports_the_systems_rename_error",
+    "file": "crates/zenon-common/src/go_fs.rs",
+    "find": "        Ok(meta) if meta.is_dir() => {",
+    "replace": "        Ok(meta) if false && meta.is_dir() => {",
+    "package": "zenon-wallet",
+    "test_target": "go_v1_parity",
+    "test": "failed_keyfile_writes_report_what_go_v1_reports"
+  },
+  {
+    "name": "wallet_lists_the_working_directory_with_a_prefix",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "                    \".\" => entry.file_name().into(),",
+    "replace": "                    \".\" => entry.path(),",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lists_the_working_directory_without_a_prefix"
   }
 ]

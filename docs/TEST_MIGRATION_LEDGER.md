@@ -683,7 +683,7 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 
 ### 14.1 `zenon-genesis` Parsing and Checks (rows `#69`, `#70`)
 
-`tests/go_v1_parity.rs` (new, `4` tests) compares outcome, genesis hash and exact error text with `tests/fixtures/go_v1_genesis.json`, the recorded output of the real `go-zenon-v1` package (`tools/go-v1-genesis/run.sh`): `7,451` one- and two-value mutations of a full document plus `266` hand-written documents and the embedded genesis with `7` settings.
+`tests/go_v1_parity.rs` (new, `5` tests) compares outcome, genesis hash and exact error text with `tests/fixtures/go_v1_genesis.json`, the recorded output of the real `go-zenon-v1` package (`tools/go-v1-genesis/run.sh`): `7,451` one- and two-value mutations of a full document plus `277` hand-written documents and the embedded genesis with `7` settings. `json_syntax_errors_match_go_v1` compares which syntax error is reported for `82,740` short token sequences, half of them at nesting depth `63`.
 
 | Test in `src/tests.rs` | Verdict | Reason and replacement |
 |---|---|---|
@@ -699,7 +699,7 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 
 `go_quote_matches_strconv_quote` moved from `zenon-app` `goflag.rs` to `zenon-common` `go_fmt.rs` with the function it tests.
 
-`scripts/mutations/p5.json`: the `10` mutations of the rewritten files are re-anchored (`genesis_fusion_min_and_divisibility_check` is now two mutations). `genesis_checksum_mismatch_rejected`, `genesis_json_eof_vs_syntax_taxonomy` and `genesis_json_depth_exceeded_is_invalid_not_incomplete` guarded code that no longer exists and are replaced by `genesis_token_supply_mismatch_rejected`, `genesis_json_trailing_data_rejected` and `genesis_json_depth_65_rejected`.
+`scripts/mutations/p5.json`: the `10` mutations of the rewritten files are re-anchored (`genesis_fusion_min_and_divisibility_check` is now two mutations). `genesis_checksum_mismatch_rejected`, `genesis_json_eof_vs_syntax_taxonomy` and `genesis_json_depth_exceeded_is_invalid_not_incomplete` guarded code that no longer exists and are replaced by `genesis_token_supply_mismatch_rejected`, `genesis_json_trailing_data_rejected` and `genesis_json_depth_65_rejected`. `genesis_json_only_a_leading_zero_is_a_syntax_error` is new.
 
 ### 14.2 Startup: Genesis, Plasma Profile and Network Metadata (`zenon-chain`, `zenon-node`)
 
@@ -714,6 +714,8 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 
 `scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`; `node_zenon_init_fails_closed_on_unimplemented_spork` is re-anchored to the opening of the database, where that spork is refused now, and `node_zenon_init_ignores_the_chain_error` keeps its old anchor with the new test `init_returns_the_error_of_the_chain`.
 
+New tests: `zenon-node` `zenon::genesis::tests::genesis_for_chain_zero_runs_as_chain_one`; `node::config::tests::paths_are_normalized_like_go_v1`, which compares every path of the config with `tests/fixtures/go_v1_config_paths.json`, recorded from the real `go-zenon-v1` (`tools/go-v1-config/run.sh`); `zenon-app` `config::tests::{tilde_in_the_data_and_config_flags_is_the_home_directory, default_wallet_directory_follows_the_data_directory}` and `cli_smoke` `znnd_reads_the_config_file_below_the_home_directory`. `p7.json` has a mutation for each of them.
+
 ### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
 `go-zenon-v1` has another wallet manager: no scan of the directory, `Open` reads whatever is at the path, and what is open stays open until `Close` or `Stop`.
@@ -724,16 +726,16 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `test_start_after_stop_can_unlock` | `OBSOLETE` | Nothing opens after `Stop`: `test_manager_lifecycle` |
 | `test_start_rescan_drops_{unlocked_stores_of_changed_files, stores_of_files_changed_through_get_key_file, the_store_of_an_unreadable_file}` | `OBSOLETE` | There is no rescan: `test_manager_opens_what_the_path_holds` |
 | `test_unlock_rejects_another_base_address`, `test_serialized_path_{ignored, variants, colliding}`, `test_renamed_key_file_loads` | `PORTED -> test_manager_opens_what_the_path_holds` | Same rule, one test |
-| `test_relative_wallet_dir_consistency` | `PORTED -> test_manager_lifecycle` | Relative and absolute spellings of one path; the node passes an absolute directory |
+| `test_relative_wallet_dir_consistency` | `PORTED -> test_manager_lifecycle` | Relative and absolute spellings of one path |
 | `test_manager_scan_filters_dotfiles_backups_dirs_symlinks_and_corrupt_files` | `PORTED -> test_manager_lists_possible_key_files` | Symlinks and files that are no keyfiles are listed, as in `go-zenon-v1` |
 | `test_zeroize_on_drop_and_default_config_bounds` | Renamed `test_zeroize_on_drop` | The manager has no `Config` any more |
 | `prop_keyfile_atomic_write_and_defensive_copy_pr258` | Renamed `prop_keyfile_atomic_write_and_open_pr258` | The manager hands out no keyfiles that could be changed |
 
-New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wallet_path_must_be_a_directory`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations.
+New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wallet_path_must_be_a_directory`. New in `zenon-wallet` `src/tests.rs`: `test_manager_lists_the_working_directory_without_a_prefix`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations and `wallet_lists_the_working_directory_with_a_prefix`.
 
 ### 14.4 Keyfile Checks (rows `#214`, `#215`)
 
-`tests/go_v1_parity.rs` (new, `3` tests) opens `77` keyfiles, derives keys and writes keyfiles like the real `go-zenon-v1` package (`tools/go-v1-wallet/run.sh`, `tests/fixtures/go_v1_wallet.json`). Every pair of two problems in one file shows which one is reported.
+`tests/go_v1_parity.rs` (new, `4` tests) opens `77` keyfiles, derives keys, writes keyfiles and fails to write them like the real `go-zenon-v1` package (`tools/go-v1-wallet/run.sh`, `tests/fixtures/go_v1_wallet.json`). Every pair of two problems in one file shows which one is reported.
 
 | Test | Verdict | Reason and replacement |
 |---|---|---|
@@ -755,4 +757,4 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wall
 | `test_key_file_write_reports_an_unsynced_directory` | Replaced by `test_key_file_write_ignores_an_unsynced_directory` | `go-zenon-v1` ignores that error |
 | `test_dir_sync_unsupported`, `test_key_file_dir` | `OBSOLETE (helpers removed)` | Behaviour covered by the two tests above and `go_v1_parity::keyfiles_are_written_like_go_v1` |
 
-`scripts/mutations/p0b.json` has a new `wallet_write_keeps_the_path_uncleaned` mutation.
+`scripts/mutations/p0b.json` has the new mutations `wallet_write_keeps_the_path_uncleaned` and `wallet_write_reports_the_systems_rename_error`.
