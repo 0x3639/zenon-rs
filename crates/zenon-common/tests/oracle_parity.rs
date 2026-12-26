@@ -1,6 +1,6 @@
 //! Differential parity integration tests against the deterministic Go-oracle golden vectors
-//! in `testdata/vectors/crypto_types.json` (generated from `go-zenon/dev` commit
-//! `175f30560fa7347880f0c98cabb1ad27ba849f06`).
+//! in `testdata/vectors/crypto_types.json` (generated from go-zenon-v1 by
+//! `tools/go-oracle`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use zenon_common::bytes::{
 };
 use zenon_common::crypto;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
-use zenon_common::math::{WireInt, I512};
+use zenon_common::math::{WireInt, I512, U256};
 use zenon_common::types::{
     de_proto_address, de_proto_hash, default_implemented_sporks_map, deserialize_account_header,
     deserialize_hash_height, is_embedded_address, pub_key_to_address, sort_pd_by_weight,
@@ -131,7 +131,6 @@ struct Base64StdCase {
     decoded_hex: String,
     #[serde(default)]
     reencoded: String,
-    #[allow(dead_code)]
     error: Option<String>,
 }
 
@@ -145,7 +144,6 @@ struct Bech32PadCase {
     valid: bool,
     raw_bytes_hex: Option<String>,
     normalized: Option<String>,
-    #[allow(dead_code)]
     error: Option<String>,
 }
 
@@ -227,7 +225,6 @@ struct AddressParseCase {
     raw_bytes_hex: Option<String>,
     normalized: Option<String>,
     is_embedded: Option<bool>,
-    #[allow(dead_code)]
     error: Option<String>,
 }
 
@@ -256,7 +253,6 @@ struct TokenParseCase {
     valid: bool,
     raw_bytes_hex: Option<String>,
     normalized: Option<String>,
-    #[allow(dead_code)]
     error: Option<String>,
 }
 
@@ -450,11 +446,13 @@ fn oracle_parity_hashes() {
                 "{}",
                 tc.name
             );
-        } else if let Some(ref want_err) = tc.error {
-            let got_err = res.unwrap_err().to_string();
-            if want_err.starts_with("error hex hash size") {
-                assert_eq!(got_err, *want_err, "{}", tc.name);
-            }
+        } else {
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                tc.error.as_deref().unwrap(),
+                "{}",
+                tc.name
+            );
         }
     }
 
@@ -604,6 +602,13 @@ fn oracle_parity_addresses() {
                 "{}",
                 tc.name
             );
+        } else {
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                tc.error.as_deref().unwrap(),
+                "{}",
+                tc.name
+            );
         }
     }
 
@@ -665,6 +670,13 @@ fn oracle_parity_tokens() {
             assert_eq!(
                 z.to_string(),
                 tc.normalized.as_deref().unwrap(),
+                "{}",
+                tc.name
+            );
+        } else {
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                tc.error.as_deref().unwrap(),
                 "{}",
                 tc.name
             );
@@ -882,7 +894,20 @@ fn oracle_parity_common_bigint_bytes() {
     let v = load_vectors();
     assert!(!v.common_bigint_bytes.is_empty());
 
+    // A go-zenon-v1 amount ends at 2^256 - 1, so the one value above it has no encoding there.
+    let unrepresentable: Vec<&str> = v
+        .common_bigint_bytes
+        .iter()
+        .filter(|tc| tc.encoded_hex.is_empty())
+        .map(|tc| tc.name.as_str())
+        .collect();
+    assert_eq!(unrepresentable, ["2_pow_256_untruncated_33_bytes"]);
+
     for tc in &v.common_bigint_bytes {
+        if tc.encoded_hex.is_empty() {
+            assert!(U256::from_dec_str(&tc.value_dec).is_err(), "{}", tc.name);
+            continue;
+        }
         let encoded = if tc.is_nil {
             opt_wire_int_to_bytes(None)
         } else {
@@ -1097,6 +1122,14 @@ fn oracle_parity_base64_std() {
                 "base64 reencoded mismatch for {}",
                 tc.name
             );
+        } else {
+            let err = res.unwrap_err().to_string();
+            let want = tc.error.as_deref().unwrap();
+            assert!(
+                err.ends_with(want),
+                "base64 {}: {err}, want {want}",
+                tc.name
+            );
         }
     }
 }
@@ -1131,6 +1164,13 @@ fn oracle_parity_bech32_pad_and_bech32m_decode() {
                         "normalized mismatch for {}",
                         tc.name
                     );
+                } else {
+                    assert_eq!(
+                        res.unwrap_err().to_string(),
+                        tc.error.as_deref().unwrap(),
+                        "{}",
+                        tc.name
+                    );
                 }
             }
             "zts" => {
@@ -1154,6 +1194,13 @@ fn oracle_parity_bech32_pad_and_bech32m_decode() {
                         zts.to_string(),
                         tc.normalized.as_deref().unwrap(),
                         "normalized mismatch for {}",
+                        tc.name
+                    );
+                } else {
+                    assert_eq!(
+                        res.unwrap_err().to_string(),
+                        tc.error.as_deref().unwrap(),
+                        "{}",
                         tc.name
                     );
                 }

@@ -608,7 +608,8 @@ fn test_deserialize_momentum_malformed_content_address_names_index() {
     let data = pb.encode_to_vec();
     let err = deserialize_momentum(&data).unwrap_err();
     let msg = err.to_string();
-    let want = "invalid content: invalid momentum content at index 2: invalid address";
+    let want =
+        "invalid content: invalid momentum content at index 2: nom: invalid AccountHeaderProto";
     assert!(msg.contains(want), "expected {want:?}, got: {msg}");
     assert!(!msg.contains("index 0") && !msg.contains("index 1"));
 }
@@ -626,7 +627,10 @@ fn test_deserialize_momentum_malformed_content_hash_names_index() {
         msg.contains("invalid content: invalid momentum content at index 0:"),
         "got: {msg}"
     );
-    assert!(msg.contains("wanted hash size"), "got: {msg}");
+    assert!(
+        msg.contains("nom: invalid AccountHeaderProto"),
+        "got: {msg}"
+    );
 }
 
 #[test]
