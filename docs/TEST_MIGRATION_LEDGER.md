@@ -895,3 +895,4 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | The head of a closed chain was a panic | `chain_bridge::tests::closed_chain_is_shutting_down` |
 | A peer quarantined again without an address was counted for the subnet of its expired entry | `quarantine::tests::peer_quarantine_expired_entry_lends_no_subnet` |
 | The peer that listed an empty momentum was blamed when another one served a block with it | `protocol_mock_tests::test_insert_chain_unlisted_block_is_the_verdict_before_the_prices` |
+| A batch with a momentum of height 0 was misplaced, which quarantines nobody | `chain_bridge::tests::insert_chain_height_zero_does_not_chain` |

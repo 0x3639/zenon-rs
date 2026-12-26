@@ -1024,6 +1024,41 @@ fn insert_chain_empty_and_non_chaining_batches() {
     expect_batch_verdict(err, "do not chain", ProtocolError::is_batch_rejected);
 }
 
+/// No momentum has height 0, so a batch with one does not chain, wherever it is
+/// (go-zenon-v1 `validateBatchContiguity`).
+#[test]
+fn insert_chain_height_zero_does_not_chain() {
+    let f = BridgeFixture::new();
+    let at = |height, previous_hash| {
+        let mut m = Momentum {
+            version: 1,
+            chain_identifier: 1,
+            height,
+            previous_hash,
+            ..Momentum::default()
+        };
+        m.hash = m.compute_hash();
+        m
+    };
+    let zero = at(0, Hash::ZERO);
+    let last = at(u64::MAX, Hash::new(&[0xaa]));
+    let batches = [
+        (0, vec![zero.clone()]),
+        (0, vec![zero.clone(), at(1, zero.hash)]),
+        (1, vec![last.clone(), at(0, last.hash)]),
+    ];
+    for (at, batch) in batches {
+        let batch: Vec<_> = batch
+            .into_iter()
+            .map(|m| Arc::new(DetailedMomentum::new(m, Vec::new())))
+            .collect();
+        let (idx, moved, err) = f.bridge.insert_chain_moved(&batch);
+        assert_eq!((idx, moved), (at, false), "{err:?}");
+        let err = err.expect("height 0");
+        assert!(err.is_batch_rejected() && err.quarantines_peer(), "{err:?}");
+    }
+}
+
 #[test]
 fn insert_chain_moved_reports_frontier_change_and_cache_ordering() {
     let f = BridgeFixture::new();

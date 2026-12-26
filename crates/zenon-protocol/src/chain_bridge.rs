@@ -392,10 +392,19 @@ impl ChainBridgeImpl {
             return (0, false, Some(ProtocolError::msg("no momentums to insert")));
         }
 
-        // Every candidate must extend the one before it.
+        // Every candidate must have a height and extend the one before it.
         let batch = momentums;
-        for index in 1..momentums.len() {
-            if momentums[index].momentum.previous() != momentums[index - 1].momentum.identifier() {
+        for index in 0..momentums.len() {
+            if momentums[index].momentum.height == 0 {
+                let err = ProtocolError::batch_rejected(ProtocolError::msg(format!(
+                    "momentums to insert do not chain: height 0 at index {index}"
+                )));
+                return (index, false, Some(err));
+            }
+            if index > 0
+                && momentums[index].momentum.previous()
+                    != momentums[index - 1].momentum.identifier()
+            {
                 zerror!(
                     target: targets::PROTOCOL,
                     index = index,
@@ -525,18 +534,14 @@ impl ChainBridgeImpl {
 
         // Side-chain path: check if it should replace our chain and rollback for insertion.
         if head.previous() != our_frontier.identifier() {
-            let target = if head.height == 0 {
-                None
-            } else {
-                match store.get_momentum_by_height(head.height - 1) {
-                    Ok(m) => m,
-                    Err(err) => return (0, Some(ProtocolError::from(err))),
-                }
+            let target = match store.get_momentum_by_height(head.height - 1) {
+                Ok(m) => m,
+                Err(err) => return (0, Some(ProtocolError::from(err))),
             };
             let Some(target) = target else {
                 let err = ProtocolError::batch_misplaced(ProtocolError::msg(format!(
                         "can't link momentums to insert. No momentum at height {} to link head {} (frontier {})",
-                        head.height.wrapping_sub(1),
+                        head.height - 1,
                         fmt_hash_height(head.identifier()),
                         fmt_hash_height(our_frontier.identifier()),
                     )));
