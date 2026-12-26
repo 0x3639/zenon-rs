@@ -191,8 +191,8 @@
   {
     "name": "p2p_a_yamux_receive_window_enforce",
     "file": "crates/zenon-p2p/src/modern/yamux.rs",
-    "find": "                        if length > inner.recv_window_remaining {",
-    "replace": "                        if false && length > inner.recv_window_remaining {",
+    "find": "                    if length > stream_arc.lock().recv_window_remaining {",
+    "replace": "                    if false && length > stream_arc.lock().recv_window_remaining {",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds"

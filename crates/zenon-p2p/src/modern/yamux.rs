@@ -545,11 +545,11 @@ impl YamuxSession {
     /// stream ID or inserting into `streams` so cancelling this future while parked NEVER leaks a
     /// stream-table slot and SYN is never dropped or misreported as `Closed` when `data_tx` is full.
     pub async fn open_stream(&self) -> Result<YamuxStream, YamuxError> {
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Err(YamuxError::Closed);
-        }
         if self.shared.go_away_received.load(Ordering::Acquire) {
             return Err(YamuxError::GoAway(0));
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(YamuxError::Closed);
         }
 
         // Reserve queue capacity BEFORE mutating `streams` (100% cancel-safe, zero slot leaks).
@@ -560,11 +560,11 @@ impl YamuxSession {
             .await
             .map_err(|_| YamuxError::Closed)?;
 
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Err(YamuxError::Closed);
-        }
         if self.shared.go_away_received.load(Ordering::Acquire) {
             return Err(YamuxError::GoAway(0));
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(YamuxError::Closed);
         }
 
         let inner = Arc::new(Mutex::with_rank(StreamInner::new(), lock_rank::L6));
@@ -839,9 +839,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
             }
             TYPE_GO_AWAY => {
                 shared.go_away_received.store(true, Ordering::Release);
-                if length != 0 {
-                    break;
-                }
+                break;
             }
             TYPE_DATA | TYPE_WINDOW_UPDATE => {
                 // Handle inbound SYN (new peer-initiated stream).
@@ -863,27 +861,29 @@ async fn run_reader<R: AsyncRead + Unpin>(
                         }
                     };
 
-                    if let Some(inner) = maybe_new {
-                        if let Err(refused) = incoming_tx.try_send(YamuxStream {
-                            stream_id,
-                            shared: Arc::clone(&shared),
-                            inner,
-                            permit: None,
-                            unfinished: None,
-                        }) {
-                            // Just dropping it would send a `FIN`.
-                            refused.into_inner().reset();
-                        }
-                        // Acknowledge inbound stream immediately.
-                        else if !shared.send_ctrl(YamuxFrame {
-                            frame_type: TYPE_WINDOW_UPDATE,
-                            flags: FLAG_ACK,
-                            stream_id,
-                            length: 0,
-                            payload: Vec::new(),
-                        }) {
-                            break;
-                        }
+                    let Some(inner) = maybe_new else {
+                        let _ = shared.queue_go_away(1);
+                        break;
+                    };
+                    if let Err(refused) = incoming_tx.try_send(YamuxStream {
+                        stream_id,
+                        shared: Arc::clone(&shared),
+                        inner,
+                        permit: None,
+                        unfinished: None,
+                    }) {
+                        // Just dropping it would send a `FIN`.
+                        refused.into_inner().reset();
+                    }
+                    // Acknowledge inbound stream immediately.
+                    else if !shared.send_ctrl(YamuxFrame {
+                        frame_type: TYPE_WINDOW_UPDATE,
+                        flags: FLAG_ACK,
+                        stream_id,
+                        length: 0,
+                        payload: Vec::new(),
+                    }) {
+                        break;
                     }
                 }
 
@@ -906,8 +906,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
 
                 let mut payload = Vec::new();
                 if frame_type == TYPE_DATA && length > 0 {
-                    if length > INITIAL_WINDOW_SIZE * 4 {
-                        // Remote violated any sane window bound.
+                    if length > stream_arc.lock().recv_window_remaining {
                         let _ = shared.queue_go_away(1);
                         break;
                     }
@@ -918,7 +917,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
                 }
 
                 let mut should_cleanup = false;
-                let mut send_rst = false;
                 {
                     let mut inner = stream_arc.lock();
                     if frame_type == TYPE_WINDOW_UPDATE && length > 0 {
@@ -927,17 +925,10 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             w.wake();
                         }
                     } else if frame_type == TYPE_DATA && !payload.is_empty() {
-                        if length > inner.recv_window_remaining {
-                            inner.reset = true;
-                            inner.wake_all();
-                            send_rst = true;
-                            should_cleanup = true;
-                        } else {
-                            inner.recv_window_remaining -= length;
-                            inner.recv_buf.extend(payload);
-                            if let Some(w) = inner.read_waker.take() {
-                                w.wake();
-                            }
+                        inner.recv_window_remaining -= length;
+                        inner.recv_buf.extend(payload);
+                        if let Some(w) = inner.read_waker.take() {
+                            w.wake();
                         }
                     }
 
@@ -958,17 +949,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     }
                 }
 
-                if send_rst
-                    && !shared.send_ctrl(YamuxFrame {
-                        frame_type: TYPE_WINDOW_UPDATE,
-                        flags: FLAG_RST,
-                        stream_id,
-                        length: 0,
-                        payload: Vec::new(),
-                    })
-                {
-                    break;
-                }
                 if should_cleanup {
                     shared.remove_stream(stream_id, &stream_arc);
                 }
@@ -1660,6 +1640,66 @@ mod tests {
         session.close().await;
     }
 
+    /// The code of the `GoAway` the session has said goodbye with.
+    async fn last_go_away<R: AsyncRead + Unpin>(io: &mut R) -> Option<u32> {
+        let mut code = None;
+        let mut h = [0u8; 12];
+        while io.read_exact(&mut h).await.is_ok() {
+            let length = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
+            if h[1] == TYPE_DATA {
+                io.read_exact(&mut vec![0; length as usize]).await.unwrap();
+            }
+            code = (h[1] == TYPE_GO_AWAY).then_some(length);
+        }
+        code
+    }
+
+    /// As in go-yamux a stream id that is still in use cannot be opened again, and a remote that
+    /// says it goes away is gone, whatever its reason. Either ends the session with all its
+    /// streams.
+    #[tokio::test]
+    async fn yamux_a_duplicate_syn_or_a_go_away_ends_the_session() {
+        for (kind, flags, id, ours) in [
+            (TYPE_WINDOW_UPDATE, FLAG_SYN, 1, Some(1)),
+            (TYPE_DATA, FLAG_SYN, 3, Some(1)),
+            (TYPE_GO_AWAY, 0, 0, Some(0)),
+        ] {
+            let (io, mut raw) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(io);
+            let session = YamuxSession::new(r, w, YamuxRole::Server);
+            let mut streams = Vec::new();
+            for id in [1, 3] {
+                raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, id, &[]).await;
+                streams.push(session.accept_stream().await.unwrap());
+            }
+            raw_frame(&mut raw, TYPE_DATA, 0, 1, b"disc").await;
+            raw_frame(&mut raw, kind, flags, id, &[]).await;
+            assert_ends(&session).await;
+            let mut said = [0; 4];
+            streams[0].read_exact(&mut said).await.unwrap();
+            assert_eq!(&said, b"disc", "what came before still counts");
+            for stream in &mut streams {
+                let end = stream.read(&mut said).await.unwrap_err();
+                assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+            }
+            assert!(session.open_stream().await.is_err());
+            session.close().await;
+            assert_eq!(last_go_away(&mut raw).await, ours);
+        }
+
+        // An id is free again once its stream has ended on both sides.
+        let (io, mut raw) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Server);
+        for _ in 0..3 {
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, 1, &[]).await;
+            let mut stream = session.accept_stream().await.unwrap();
+            raw_frame(&mut raw, TYPE_DATA, FLAG_FIN, 1, &[]).await;
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        }
+        session.close().await;
+    }
+
     /// A slow remote is not cut off: the time counts for one frame, not for all of them.
     #[tokio::test]
     async fn yamux_a_slow_remote_keeps_its_session() {
@@ -1739,45 +1779,32 @@ mod tests {
 
     #[tokio::test]
     async fn yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds() {
-        // 1. Receive-window overflow MUST reset the violating stream (RST) and fail reads.
+        // 1. Data beyond the receive window MUST end the session, before any of it is read.
         {
             let (mut raw_cli, srv_io) = tokio::io::duplex(512 * 1024);
             let (sr, sw) = tokio::io::split(srv_io);
             let server = YamuxSession::new(sr, sw, YamuxRole::Server);
+            raw_frame(&mut raw_cli, TYPE_WINDOW_UPDATE, FLAG_SYN, 1, &[]).await;
+            assert_eq!(raw_read(&mut raw_cli).await.1, FLAG_ACK);
+            let mut s_stream = server.accept_stream().await.expect("stream 1 accepted");
 
-            // Open stream 1 with SYN, then send INITIAL_WINDOW_SIZE + 1 bytes without reading WindowUpdate.
-            let syn = YamuxFrame {
-                frame_type: TYPE_WINDOW_UPDATE,
-                flags: FLAG_SYN,
-                stream_id: 1,
-                length: 0,
-                payload: Vec::new(),
-            };
-            raw_cli.write_all(&syn.encode_header()).await.unwrap();
-            let mut s_stream = tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
-                .await
-                .unwrap()
-                .expect("stream 1 accepted");
-
-            let over = YamuxFrame {
-                frame_type: TYPE_DATA,
-                flags: 0,
-                stream_id: 1,
-                length: INITIAL_WINDOW_SIZE + 1,
-                payload: vec![0xaa; (INITIAL_WINDOW_SIZE + 1) as usize],
-            };
+            let window = vec![0xaa; INITIAL_WINDOW_SIZE as usize];
+            raw_frame(&mut raw_cli, TYPE_DATA, 0, 1, &window).await;
+            raw_frame(&mut raw_cli, TYPE_PING, FLAG_SYN, 0, &[]).await;
+            assert_eq!(raw_read(&mut raw_cli).await.0, TYPE_PING);
+            assert!(!server.is_closed(), "a full window is fine");
+            let mut over = go_away_frame(1);
+            (over.frame_type, over.stream_id) = (TYPE_DATA, 1);
             raw_cli.write_all(&over.encode_header()).await.unwrap();
-            raw_cli.write_all(&over.payload).await.unwrap();
-            raw_cli.flush().await.unwrap();
+            assert_ends(&server).await;
 
-            // Server stream MUST report ConnectionReset (not accept overflow data).
-            let mut buf = [0u8; 16];
-            let err = tokio::time::timeout(Duration::from_secs(2), s_stream.read(&mut buf))
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(2), s_stream.read_to_end(&mut got));
+            let end = end.await.expect("the stream stays open").unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(got.len(), window.len());
             server.close().await;
+            assert_eq!(last_go_away(&mut raw_cli).await, Some(1));
         }
 
         // 2. Accepted streams have no limit here, as in go-yamux; `stream_limiter` has it.
