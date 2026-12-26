@@ -633,8 +633,9 @@ pub struct NodeDb {
 impl NodeDb {
     /// Opens the store in the directory `path`, or in memory when `path` is empty.
     ///
-    /// `protected` are the configured seeds. They must be known here, because an oversized store
-    /// is trimmed while it loads; [`NodeDb::protect_node`] can add more later.
+    /// `protected` are the configured seeds: exempt from eviction and the per-IP limit, though
+    /// they count towards the global one. They must be known here, because an oversized store is
+    /// trimmed while it loads.
     pub fn open(
         path: &str,
         clock: Arc<dyn Clock>,
@@ -666,19 +667,6 @@ impl NodeDb {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Exempts `id`, a configured seed, from eviction and the per-IP limit. It still counts
-    /// towards the global limit.
-    pub fn protect_node(&self, id: NodeId) {
-        let mut st = self.state.lock();
-        if !st.protected.insert(id) {
-            return;
-        }
-        if let Some(mut entry) = st.remove(id) {
-            entry.classify(true);
-            st.link(id, entry);
-        }
     }
 
     /// Runs `read` on `id`'s entry; `None` when there is none or the store is closed.
@@ -1528,9 +1516,8 @@ mod tests {
     fn seeds_are_protected_from_capacity_eviction() {
         let seeds = random_ids(2);
         let seed_ip = v4(198, 51, 100, 1);
-        let db = TestDb::new(4, 1);
+        let db = TestDb::protecting(4, 1, &seeds);
         for id in &seeds {
-            db.protect_node(*id);
             db.put(*id, seed_ip).unwrap();
         }
         for (i, id) in random_ids(50).into_iter().enumerate() {
@@ -1670,9 +1657,8 @@ mod tests {
         db.check();
         drop(db);
 
-        // Protecting the seed only after the store was opened is too late.
+        // An identity that is no seed any more is trimmed like any other.
         let db = open(&[]);
-        db.protect_node(seed);
         assert!(!db.has(seed) && db.has(other));
         db.check();
     }
@@ -1987,8 +1973,8 @@ mod tests {
     #[test]
     fn concurrent_writes_stay_bounded() {
         const MAX: usize = 32;
-        let db = TestDb::new(MAX, 3);
         let ids: Vec<NodeId> = (0..300).map(seq_id).collect();
+        let db = TestDb::protecting(MAX, 3, &ids[..2]);
         let ips = [
             "203.0.113.1",
             "203.0.113.2",
@@ -2001,8 +1987,6 @@ mod tests {
             "2001:db8::2",
         ]
         .map(|ip| ip.parse::<IpAddr>().unwrap());
-        db.protect_node(ids[0]);
-        db.protect_node(ids[1]);
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let writers: Vec<_> = (0..8u64)

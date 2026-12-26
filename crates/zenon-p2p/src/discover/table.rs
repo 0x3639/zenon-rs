@@ -11,7 +11,7 @@
 //! Locking discipline (`OWNERSHIP.tsv` row 34):
 //! - The identity store may be read under `buckets` (`buckets` before `NodeDb`); the store never
 //!   calls back.
-//! - `seeds`, `throttle` and the task group's lock are leaves.
+//! - `throttle` and the task group's lock are leaves.
 //! - None of these synchronous mutexes is held across `.await`.
 
 use std::collections::HashSet;
@@ -163,6 +163,8 @@ pub(crate) struct Config {
     pub(crate) natm: Option<Arc<dyn Nat>>,
     pub(crate) node_db_path: String,
     pub(crate) node_db_limits: NodeDbLimits,
+    /// The configured seeds.
+    pub(crate) seeds: Vec<Node>,
     pub(crate) clock: Arc<dyn Clock>,
 }
 
@@ -179,6 +181,7 @@ impl Config {
             natm,
             node_db_path: node_db_path.to_owned(),
             node_db_limits: NodeDbLimits::default(),
+            seeds: Vec::new(),
             clock: Arc::new(SystemClock),
         }
     }
@@ -196,7 +199,7 @@ struct Reply {
 pub struct Table {
     buckets: Mutex<Vec<Bucket>>,
     /// The configured seeds, where a lookup starts when the table is empty.
-    seeds: Mutex<Vec<Node>>,
+    seeds: Vec<Node>,
     throttle: Mutex<Throttle>,
     bond_slots: Semaphore,
     inbound_slots: Arc<Semaphore>,
@@ -213,15 +216,23 @@ pub struct Table {
 
 impl Table {
     /// Opens the identity store and starts reading packets.
-    pub(crate) async fn start(cfg: Config) -> Result<Arc<Self>, P2pError> {
+    pub(crate) async fn start(mut cfg: Config) -> Result<Arc<Self>, P2pError> {
+        let self_id = privkey_id(&cfg.priv_key);
+        cfg.seeds.retain(|n| n.id != self_id);
+        // The store is trimmed while it loads, so it has to know the seeds by then.
+        let protected: Vec<NodeId> = cfg.seeds.iter().map(|n| n.id).collect();
         let open = |path: &str| {
             let clock = Arc::clone(&cfg.clock);
-            NodeDb::open(path, clock, cfg.node_db_limits, &[])
+            NodeDb::open(path, clock, cfg.node_db_limits, &protected)
         };
         let db = open(&cfg.node_db_path).unwrap_or_else(|err| {
             zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
             open("").expect("in-memory nodeDB must open")
         });
+        for n in &cfg.seeds {
+            // A seed is no proof of its endpoint: it never replaces a bond, nor counts as one.
+            let _ = db.update_node_if_unbonded(n, BOND_EXPIRATION);
+        }
 
         let mut addr = cfg.conn.local_addr()?;
         let tasks = TaskGroup::new();
@@ -238,14 +249,13 @@ impl Table {
             }
         }
 
-        let self_id = privkey_id(&cfg.priv_key);
         let self_ip = match addr.ip() {
             ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
             ip => ip,
         };
         let table = Arc::new(Self {
             buckets: Mutex::new((0..N_BUCKETS).map(|_| Bucket::default()).collect()),
-            seeds: Mutex::default(),
+            seeds: cfg.seeds,
             throttle: Mutex::new(Throttle::default()),
             bond_slots: Semaphore::new(MAX_BONDING_PING_PONGS),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_BONDS)),
@@ -314,7 +324,7 @@ impl Table {
     }
 
     fn expire_nodes(&self) -> usize {
-        let seeds = self.seeds.lock().iter().map(|n| n.id).collect();
+        let seeds = self.seeds.iter().map(|n| n.id).collect();
         self.db.expire_nodes(NODE_DB_NODE_EXPIRATION, &seeds)
     }
 
@@ -822,22 +832,9 @@ impl Table {
         out
     }
 
-    /// Sets the configured seeds. They stay in the store, but are no proof of their endpoints: a
-    /// seed neither replaces a bond nor counts as one.
-    fn set_seeds(&self, seeds: &[Node]) {
-        let others = seeds.iter().filter(|n| n.id != self.self_node.id);
-        let seeds: Vec<Node> = others.cloned().collect();
-        for n in &seeds {
-            self.db.protect_node(n.id);
-            let _ = self.db.update_node_if_unbonded(n, BOND_EXPIRATION);
-        }
-        *self.seeds.lock() = seeds;
-    }
-
     /// Fills the table at the start: with peers that answered in an earlier run, and with what a
-    /// lookup finds that begins at `seeds`.
-    pub async fn bootstrap(self: &Arc<Self>, seeds: &[Node]) {
-        self.set_seeds(seeds);
+    /// lookup finds that begins at the seeds.
+    pub async fn bootstrap(self: &Arc<Self>) {
         for n in self.db.query_seeds(MAX_STORED_PEERS, BOND_EXPIRATION) {
             self.append_candidate(&n, !self.is_bonded(&n));
         }
@@ -854,7 +851,7 @@ impl Table {
         let known = self.closest(&target, BUCKET_SIZE);
         let mut candidates = Vec::new();
         if from_seeds || known.is_empty() {
-            candidates.clone_from(&self.seeds.lock());
+            candidates.clone_from(&self.seeds);
         }
         candidates.extend(known);
         let mut asked = HashSet::new();

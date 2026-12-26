@@ -1,17 +1,35 @@
 //! Seeds and lookups.
 
+use zenon_common::fs_lock::ScratchDir;
+
 use super::*;
 
 /// What each peer knows, by address. It answers every FINDNODE with exactly that.
 type World = HashMap<SocketAddr, (Peer, Vec<RpcNode>)>;
 
+/// Adds a peer to `world`.
+fn settle_in(world: &mut World, at: &str, known: Vec<RpcNode>) -> Node {
+    let peer = Peer::new(at);
+    let n = peer.node(30303);
+    world.insert(peer.addr, (peer, known));
+    n
+}
+
 impl Lab {
-    /// Runs `lookup` against `world`, and returns its result and the peers asked, in order.
+    async fn with_seeds(seeds: &[&Node]) -> Self {
+        Self::with(|cfg| cfg.seeds = seeds.iter().map(|&n| n.clone()).collect()).await
+    }
+
+    /// Runs `lookup` against `world`, whose peers answer PINGs too, and returns its result and the
+    /// peers asked, in order.
     async fn explore<T>(
         &self,
         world: &World,
         lookup: impl Future<Output = T>,
     ) -> (T, Vec<SocketAddr>) {
+        for (peer, _) in world.values() {
+            self.conn.answer(peer);
+        }
         tokio::pin!(lookup);
         let mut asked = Vec::new();
         loop {
@@ -37,20 +55,6 @@ impl Lab {
             self.neighbors_from(peer.addr, peer, &[]).await;
         }
     }
-
-    /// Adds a peer to `world` that answers PINGs too.
-    fn settle_in(&self, world: &mut World, at: &str, known: Vec<RpcNode>) -> Node {
-        let peer = Peer::new(at);
-        self.conn.answer(&peer);
-        let n = peer.node(30303);
-        world.insert(peer.addr, (peer, known));
-        n
-    }
-
-    fn set_seeds(&self, seeds: &[&Node]) {
-        let seeds: Vec<Node> = seeds.iter().map(|&n| n.clone()).collect();
-        self.tab.set_seeds(&seeds);
-    }
 }
 
 fn by_distance(target: NodeId, nodes: impl IntoIterator<Item = Node>) -> Vec<Node> {
@@ -66,17 +70,17 @@ fn by_distance(target: NodeId, nodes: impl IntoIterator<Item = Node>) -> Vec<Nod
 async fn lookup_asks_three_peers_in_each_of_three_rounds() {
     let lab = Lab::new().await;
     let mut world = World::new();
-    let common = lab.settle_in(&mut world, "8.3.0.1:30303", vec![]);
+    let common = settle_in(&mut world, "8.3.0.1:30303", vec![]);
     let mut all = vec![common.clone()];
     let mut table = Vec::new();
     // Each peer of the table knows two more, which know nobody, and one that they all know.
     for i in 0..20 {
         let known = [1, 2].map(|j| {
             let at = format!("8.{j}.{i}.1:30303");
-            lab.settle_in(&mut world, &at, vec![])
+            settle_in(&mut world, &at, vec![])
         });
         let relayed = known.iter().chain([&common]).map(node_to_rpc).collect();
-        let n = lab.settle_in(&mut world, &format!("8.0.{i}.1:30303"), relayed);
+        let n = settle_in(&mut world, &format!("8.0.{i}.1:30303"), relayed);
         lab.commit(&n);
         lab.tab.append_candidate(&n, false);
         all.extend(known);
@@ -111,12 +115,11 @@ async fn lookup_asks_three_peers_in_each_of_three_rounds() {
 /// Silent peers cost their timeout but stay in the result, for the caller to dial.
 #[tokio::test]
 async fn lookup_goes_on_after_a_silent_peer() {
-    let lab = Lab::new().await;
     let mut world = World::new();
-    let leaf = lab.settle_in(&mut world, "8.8.3.3:30303", vec![]);
-    let seed = lab.settle_in(&mut world, "8.8.2.2:30303", vec![node_to_rpc(&leaf)]);
+    let leaf = settle_in(&mut world, "8.8.3.3:30303", vec![]);
+    let seed = settle_in(&mut world, "8.8.2.2:30303", vec![node_to_rpc(&leaf)]);
     let silent = Peer::new("8.8.1.1:30303").node(30303);
-    lab.set_seeds(&[&silent, &seed]);
+    let lab = Lab::with_seeds(&[&silent, &seed]).await;
     let target = random_id();
     let (found, asked) = lab.explore(&world, lab.tab.lookup(target, false)).await;
     assert_eq!(asked, [seed.udp_addr(), leaf.udp_addr()]);
@@ -128,21 +131,28 @@ async fn lookup_goes_on_after_a_silent_peer() {
 #[tokio::test]
 async fn lookup_starts_from_the_seeds_when_the_table_is_empty() {
     let lab = Lab::new().await;
-    let mut world = World::new();
-    let seeds = [1, 2].map(|i| lab.settle_in(&mut world, &format!("8.8.{i}.1:30303"), vec![]));
     assert!(lab.tab.lookup(random_id(), false).await.is_empty());
-    // Our own record may be among the configured seeds.
-    lab.set_seeds(&[&lab.tab.self_node, &seeds[0], &seeds[1]]);
+
+    let mut world = World::new();
+    let seeds = [1, 2].map(|i| settle_in(&mut world, &format!("8.8.{i}.1:30303"), vec![]));
+    let lab = Lab::with(|cfg| {
+        // Our own record may be among the configured seeds.
+        let ourselves = Peer::new(LOCAL).node(30303);
+        let id = privkey_id(&cfg.priv_key);
+        cfg.seeds = vec![Node::new(id, ourselves.ip, ourselves.udp, ourselves.tcp)];
+        cfg.seeds.extend_from_slice(&seeds);
+    })
+    .await;
+    assert_eq!(lab.tab.db.len(), seeds.len());
     let target = random_id();
     let (found, asked) = lab.explore(&world, lab.tab.lookup(target, false)).await;
     assert_eq!(asked, seeds.each_ref().map(Node::udp_addr));
     assert_eq!(found, by_distance(target, seeds));
 
-    let lab = Lab::new().await;
     let mut world = World::new();
-    let seed = lab.settle_in(&mut world, "8.8.1.1:30303", vec![]);
-    let known = lab.settle_in(&mut world, "8.8.2.1:30303", vec![]);
-    lab.set_seeds(&[&seed]);
+    let seed = settle_in(&mut world, "8.8.1.1:30303", vec![]);
+    let known = settle_in(&mut world, "8.8.2.1:30303", vec![]);
+    let lab = Lab::with_seeds(&[&seed]).await;
     lab.tab.append_candidate(&known, true);
     let (found, asked) = lab
         .explore(&world, lab.tab.lookup(random_id(), false))
@@ -159,16 +169,15 @@ async fn lookup_starts_from_the_seeds_when_the_table_is_empty() {
 /// At the start both the seeds and the peers of an earlier run are used.
 #[tokio::test]
 async fn bootstrap_uses_seeds_and_stored_peers() {
-    let lab = Lab::new().await;
     let mut world = World::new();
-    let seed = lab.settle_in(&mut world, "8.8.1.1:30303", vec![]);
-    let stored = lab.settle_in(&mut world, "8.8.2.1:30303", vec![]);
+    let seed = settle_in(&mut world, "8.8.1.1:30303", vec![]);
+    let stored = settle_in(&mut world, "8.8.2.1:30303", vec![]);
+    let lab = Lab::with_seeds(&[&seed]).await;
     let outdated = Peer::new("8.8.3.1:30303").node(30303);
     lab.commit(&outdated);
     lab.clock.advance(BOND_EXPIRATION + Duration::from_secs(1));
     lab.commit(&stored);
-    let seeds = [seed.clone()];
-    let ((), asked) = lab.explore(&world, lab.tab.bootstrap(&seeds)).await;
+    let ((), asked) = lab.explore(&world, lab.tab.bootstrap()).await;
     assert_eq!(asked, [seed.udp_addr(), stored.udp_addr()]);
     lab.assert_endpoint(&seed, "seed");
     lab.assert_endpoint(&stored, "stored peer");
@@ -179,19 +188,27 @@ async fn bootstrap_uses_seeds_and_stored_peers() {
 /// Port of `TestDiscV4BondSeedCannotInheritBond`.
 #[tokio::test]
 async fn seed_neither_replaces_nor_inherits_a_bond() {
-    let lab = Lab::new().await;
     let peer = Peer::new("127.0.0.1:40001");
     let seed = peer.at("127.0.0.1:40002");
     let bonded = peer.node(35995);
-    lab.commit(&bonded);
     // An older release recorded only the IP of a bond.
     let legacy = Peer::new("127.0.0.1:40003");
     let legacy_seed = legacy.at("127.0.0.1:40004");
-    lab.tab
-        .db
-        .ip_bond(legacy.id(), legacy.addr.ip(), legacy.addr.port());
+    // The bonds are from an earlier run.
+    let scratch = ScratchDir::new("p2p_table_seeds").unwrap();
+    let path = scratch.path().to_str().unwrap();
+    let clock = TestClock::new();
+    let now = clock.wall();
+    let db = NodeDb::open(path, clock, NodeDbLimits::default(), &[]).unwrap();
+    db.commit_bond(&bonded, true, None, now).unwrap();
+    db.ip_bond(legacy.id(), legacy.addr.ip(), legacy.addr.port());
+    db.close();
 
-    lab.set_seeds(&[&seed.node(35995), &legacy_seed.node(35995)]);
+    let lab = Lab::with(|cfg| {
+        cfg.node_db_path = path.to_owned();
+        cfg.seeds = vec![seed.node(35995), legacy_seed.node(35995)];
+    })
+    .await;
     let stored = lab.tab.db.bonded_node(peer.id(), BOND_EXPIRATION);
     assert_eq!(stored.map(|s| s.0), Some(bonded));
     assert!(!lab.bonded(&seed.node(35995)));
@@ -208,13 +225,12 @@ async fn seed_neither_replaces_nor_inherits_a_bond() {
 /// Seeds outlive both the limits of the store and its hourly run.
 #[tokio::test]
 async fn seeds_stay_in_the_store() {
-    let limits = NodeDbLimits {
-        max_nodes: 2,
-        ..NodeDbLimits::default()
-    };
-    let lab = Lab::with(LOCAL, limits).await;
     let seed = Peer::new("8.8.1.1:30303").node(30303);
-    lab.set_seeds(&[&seed]);
+    let lab = Lab::with(|cfg| {
+        cfg.node_db_limits.max_nodes = 2;
+        cfg.seeds = vec![seed.clone()];
+    })
+    .await;
     lab.tab.db.update_last_ping(seed.id, lab.clock.wall());
     for i in 0..4 {
         lab.clock.advance(Duration::from_secs(1));

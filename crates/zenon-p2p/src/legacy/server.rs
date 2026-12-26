@@ -254,6 +254,7 @@ impl LegacyServer {
                 &self.cfg.listen_addr,
                 self.cfg.nat.clone(),
                 &self.cfg.node_database,
+                &self.cfg.bootstrap_nodes,
             )
             .await
             {
@@ -511,7 +512,7 @@ impl LegacyServer {
             return Vec::new();
         };
         if bootstrap {
-            tab.bootstrap(&self.cfg.bootstrap_nodes).await;
+            tab.bootstrap().await;
             return Vec::new();
         }
         {
@@ -952,11 +953,17 @@ async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
 mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU32;
+    use std::time::SystemTime;
 
+    use zenon_common::fs_lock::ScratchDir;
     use zenon_common::sync::Mutex as SyncMutex;
 
     use super::*;
     use crate::config::generate_key;
+    use crate::discover::clock::SystemClock;
+    use crate::discover::database::{
+        NodeDb, NodeDbLimits, MAX_NODES_PER_IP, NODE_DB_NODE_EXPIRATION,
+    };
     use crate::legacy::peer::{DISC_MSG, PING_MSG, PONG_MSG};
     use crate::legacy::rlpx::{make_proto_handshake, new_rlpx_tcp};
     use crate::message::{Msg, MsgReader, MsgWriter};
@@ -1011,6 +1018,51 @@ mod tests {
         drop(occupied);
         srv.start_server().await.expect("retry Start failed");
         srv.stop_server().await;
+    }
+
+    /// Port of go-zenon-v1 `TestLegacyServerProtectsSeedsBeforeNodeDBLoad`: opening the store trims
+    /// it, which must not evict a seed that is the oldest identity on a full IP. Nothing is
+    /// dialed here, so protection does not depend on the server looking for peers.
+    #[tokio::test]
+    async fn seeds_are_protected_before_the_node_database_is_loaded() {
+        let scratch = ScratchDir::new("p2p_server_seeds").unwrap();
+        let dir = scratch.path().join("nodes");
+        let dir = dir.to_str().unwrap();
+        let open = |per_ip: usize, protected: &[NodeId]| {
+            let limits = NodeDbLimits {
+                max_nodes_per_ip: per_ip,
+                ..NodeDbLimits::default()
+            };
+            NodeDb::open(dir, Arc::new(SystemClock), limits, protected).unwrap()
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        let start = SystemTime::now() - Duration::from_secs(100);
+        let nodes: Vec<Node> = (0..=MAX_NODES_PER_IP)
+            .map(|_| Node::new(privkey_id(&generate_key()), ip, 35995, 35995))
+            .collect();
+        let seed = &nodes[0];
+        let db = open(nodes.len(), &[]);
+        for (i, n) in nodes.iter().enumerate() {
+            let at = start + Duration::from_secs(i as u64);
+            db.commit_bond(n, true, Some(at), at).unwrap();
+        }
+        db.close();
+
+        let srv = LegacyServer::new(LegacyServerConfig {
+            private_key: Some(generate_key()),
+            min_connected_peers: 0,
+            discovery: true,
+            bootstrap_nodes: vec![seed.clone()],
+            node_database: dir.to_owned(),
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        });
+        srv.start_server().await.unwrap();
+        srv.stop_server().await;
+
+        let db = open(MAX_NODES_PER_IP, &[seed.id]);
+        assert!(db.has_bond_with_ip(seed.id, ip, NODE_DB_NODE_EXPIRATION));
+        assert_eq!(db.len(), 1 + MAX_NODES_PER_IP);
     }
 
     /// Port of Go `TestSetupConnPromotesFrameLimit` (`p2p/legacy/rlpx_test.go`).

@@ -574,12 +574,13 @@ pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]
-/// (`discover.ListenUDP`).
+/// (`discover.ListenUDP`). `seeds` are where lookups start and never leave the identity store.
 pub async fn listen_udp(
     priv_key: SigningKey,
     laddr: &str,
     natm: Option<Arc<dyn Nat>>,
     node_db_path: &str,
+    seeds: &[Node],
 ) -> Result<Arc<Table>, P2pError> {
     let socket = bind_udp_socket(laddr).await?;
     let local = socket.local_addr()?;
@@ -588,7 +589,11 @@ pub async fn listen_udp(
         local,
         closed: CancellationToken::new(),
     });
-    let tab = Table::start(Config::new(priv_key, conn, natm, node_db_path)).await?;
+    let tab = Table::start(Config {
+        seeds: seeds.to_vec(),
+        ..Config::new(priv_key, conn, natm, node_db_path)
+    })
+    .await?;
     zinfo!(target: targets::P2P, node = %tab.self_node(), "Listening for discovery UDP");
     Ok(tab)
 }

@@ -440,7 +440,7 @@ The async lifecycle locks (`Node::state`, `SwitcherServer::lifecycle`, `ModernBa
 3. **`p2p`**:
    - `zenon_p2p::modern::backend::stream_rw::StreamRw` (Go `p2p/libp2p` `StreamRW`): ALWAYS **`wmu -> dmu`** (`write_msg` reads the write deadline while holding `wmu`); NEVER acquire `wmu`/`rmu` under `dmu`.
    - `zenon_p2p::modern::backend::ModernBackend` (Go `p2p/libp2p.Server`): `lock` (`tokio::sync::Mutex`) -> `peer_mu` -> `backoff_mu`; never hold `peer_mu`/`backoff_mu` across `.await`; keep `discovery_wg` and `loop_wg` SEPARATE (`discovery_wg` drains before the transport closes, `loop_wg` drains outside `lock` before the `PeerDb` closes).
-   - `zenon_p2p::discover`: `Table` `buckets` -> `NodeDb` `state`; the store never calls back into the table. `seeds`, `throttle`, the task group's lock and the transport's pending replies are leaves. `NodeDb` `flush_mu` -> `state`, and `state` is not held during file I/O.
+   - `zenon_p2p::discover`: `Table` `buckets` -> `NodeDb` `state`; the store never calls back into the table. `throttle`, the task group's lock and the transport's pending replies are leaves. `NodeDb` `flush_mu` -> `state`, and `state` is not held during file I/O.
 4. **`protocol`**:
    - `ProtocolManager::admission` (`L4`) serializes peer admission (`admit`) against quarantine/removal (`reject_peer`, `remove_peer`): `admission -> {PeerSet (L5), downloader peers (L5), quarantine (L6)}`; ALWAYS release `admission` before `peer.disconnect()`.
    - `PeerSet` (`L5`) -> `{per-peer head/known-hash LRUs, unproductive quarantine}` (`L6`).
