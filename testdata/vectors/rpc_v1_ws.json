@@ -6647,6 +6647,42 @@
      ]
     },
     {
+     "name": "origin \"\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20ff0d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
      "name": "origin \" x \"",
      "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin:  x \r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
      "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
@@ -6681,6 +6717,400 @@
        "closed": true
       }
      ]
+    }
+   ]
+  },
+  "replaced": {
+   "origins": [
+    "https://a�.example",
+    "b��.example:81",
+    "https://c𐀀.example"
+   ],
+   "chain": {
+    "momentums": [
+     {
+      "momentum": "080110011a220a20fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd58022220a20000000000000000000000000000000000000000000000000000000000000000028014a220a20a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a522014217538f34172d417e686452ca1477a2a68eda5db18533dc19cbdfcffd7fdbf5a40d267b3995be4310d59e8ad4a0a9bbc81b40c515256d742c015027eb6d627994c0d67d11da7736825afce61c11f99c38050264aa79495d0c5a7e69c5263137703",
+      "changes": ""
+     }
+    ],
+    "pool": [],
+    "cases": []
+   },
+   "committed": 1,
+   "cases": [
+    {
+     "name": "origin \"https://a\\xff.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://a%ff.example\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%ff.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://a�.example\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a�.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"HTTPS://A\\xff.example:8\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2048545450533a2f2f41ff2e6578616d706c653a380d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"b\\xe0\\xa0.example:81\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2062e0a02e6578616d706c653a38310d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"B\\xff\\xfe.example:81/x\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2042fffe2e6578616d706c653a38312f78ff0d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://c\\xf0%90%80%80.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f63f02539302538302538302e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://c%f0%90%80%80.example\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://c%f0%90%80%80.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://a\\xff.example/\\xff?\\xe0\\xa0#\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c652fff3fe0a023ff0d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "origin \"https://a\\xe0\\xa0.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61e0a02e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://a%e0%a0.example\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%e0%a0.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://a\\xf0\\x90\\x80.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61f090802e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"b\\xff.example:81\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2062ff2e6578616d706c653a38310d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"b\\xf0\\x90\\x80.example:81\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2062f090802e6578616d706c653a38310d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://c\\xf0%90%80.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f63f02539302538302e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"\\xc2https://a\\xff.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20c268747470733a2f2f61ff2e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://a\\xff.example\\xa0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c65a00d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://a\\xff.example\\u00a0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c65c2a00d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
+    },
+    {
+     "name": "origin \"https://a\\xff\\x80.example\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff802e6578616d706c650d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\norigin not allowed\n"
     }
    ]
   },
@@ -7143,6 +7573,468 @@
        "closed": true
       }
      ]
+    },
+    {
+     "name": "key \"\\u00a0\\xff\\u00a0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20c2a0ffc2a00d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: UBkuex8VdWVdkM94exKu87ntew8=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20ff0d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: UBkuex8VdWVdkM94exKu87ntew8=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\xe0\\xa0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20e0a00d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: igUICmCm8R06ffpMCS/nKy62w5k=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\u2003x\\u3000\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key:  x　\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: JVxkmtKFjDcI/Pm/AGPEKSN6wT8=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\x85x\\x85\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a208578850d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: H4jJsTnEpsM+T0aB7kzbxOiSOoY=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\xa0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20a00d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: +sOTujfy+oTRjFuFU3h8plX6vqc=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\xc2 \\u00a0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20c220c2a00d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: 6ecQjOJwo+R0n+NyvZtX73FL9uQ=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"\\u00a0 \\xe2\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a20c2a020e2800d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: +anoM1JnA2U8iRRBU3FMxdJdqoM=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key \"kéy\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: kéy\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: KY9bQUKvLJ9i9wznAQUNehSRCmc=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "headers \"Connection: \\xff, Upgrade\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20ff2c20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "headers \"Connection: \\xe0,\\u00a0Upgrade\\u3000\\r\\nUpgrade: \\u2028websocket\\u0085\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20e02cc2a055706772616465e380800d0a557067726164653a20e280a8776562736f636b6574c2850d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "headers \"Connection: Upgrade\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Version: \\u00a013\\u00a0\\r\\n\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version:  13 \r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+     "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+     "steps": [
+      {
+       "send": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"a.b\"}"
+        }
+       ],
+       "receive": [
+        {
+         "op": 1,
+         "text": "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}"
+        }
+       ]
+      },
+      {
+       "send": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "receive": [
+        {
+         "op": 8,
+         "hex": "03e8"
+        }
+       ],
+       "closed": true
+      }
+     ]
+    },
+    {
+     "name": "key of white space",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key:  　\r\n\r\n",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 26\r\nConnection: close\r\n\r\nmissing Sec-WebSocket-Key\n"
+    },
+    {
+     "name": "headers \"Connection: Upgrade\\xff\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a2055706772616465ff0d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 34\r\nConnection: close\r\n\r\ninvalid websocket upgrade request\n"
+    },
+    {
+     "name": "headers \"Connection: \\xa0Upgrade\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20a0557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 34\r\nConnection: close\r\n\r\ninvalid websocket upgrade request\n"
+    },
+    {
+     "name": "headers \"Connection: Upgrade\\r\\nUpgrade: websocket\\xff\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b6574ff0d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 34\r\nConnection: close\r\n\r\ninvalid websocket upgrade request\n"
+    },
+    {
+     "name": "headers \"Connection: Upgrade\\r\\nUpgrade: \\x85websocket\\r\\nSec-WebSocket-Version: 13\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a2085776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 34\r\nConnection: close\r\n\r\ninvalid websocket upgrade request\n"
+    },
+    {
+     "name": "headers \"Connection: Upgrade\\r\\nUpgrade: websocket\\r\\nSec-WebSocket-Version: 13\\xa0\\r\\n\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a5365632d576562536f636b65742d56657273696f6e3a203133a00d0a5365632d576562536f636b65742d4b65793a206447686c49484e68625842735a5342756232356a5a513d3d0d0a0d0a",
+     "response": "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 34\r\nConnection: close\r\n\r\ninvalid websocket upgrade request\n"
     },
     {
      "name": "HTTP/1.0",

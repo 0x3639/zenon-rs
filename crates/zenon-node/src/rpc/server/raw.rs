@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use zenon_common::go_json::JsonCursor;
 
+use crate::rpc::transport::text::text_of;
+
 /// Maximum open-delimiter nesting depth accepted by Go's `encoding/json` scanner.
 pub const MAX_NESTING_DEPTH: usize = 10_000;
 
@@ -51,12 +53,7 @@ impl RawJson {
     /// Copies a slice already validated by [`scan_value`]. Each byte that is not UTF-8 becomes
     /// U+FFFD, which is what Go makes of it when it decodes the string around it.
     pub(crate) fn from_bytes(json: &[u8]) -> Self {
-        let mut text = String::with_capacity(json.len());
-        for chunk in json.utf8_chunks() {
-            text.push_str(chunk.valid());
-            text.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
-        }
-        Self(Arc::from(text))
+        Self(Arc::from(text_of(json)))
     }
 
     /// JSON `null`.

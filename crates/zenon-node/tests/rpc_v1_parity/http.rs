@@ -79,7 +79,10 @@ struct HttpCase {
     half_close: bool,
     #[serde(default)]
     busy: bool,
+    #[serde(default)]
     response: String,
+    #[serde(default)]
+    response_hex: String,
     #[serde(default)]
     gzip_body: String,
     kept_alive: bool,
@@ -99,6 +102,9 @@ impl HttpCase {
 
     /// The recorded reply, with this node's own compression of the body where v1 sent gzip.
     fn want(&self, head_only: bool) -> Vec<u8> {
+        if !self.response_hex.is_empty() {
+            return unhex(&self.response_hex);
+        }
         if self.gzip_body.is_empty() {
             return self.response.clone().into_bytes();
         }
@@ -332,6 +338,7 @@ server_tests! {
     replies_with_the_default_configuration => "default",
     replies_with_listed_hosts_and_origins => "listed",
     replies_with_every_host_and_origin_allowed => "open",
+    replies_to_hosts_and_origins_that_are_not_utf8 => "replaced",
     replies_with_no_host_allowed => "closed",
     replies_with_one_request_at_a_time => "single",
 }

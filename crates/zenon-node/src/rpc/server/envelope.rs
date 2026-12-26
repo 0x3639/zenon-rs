@@ -13,6 +13,7 @@ use super::raw::{
     compact_into, exceeds_max_depth, match_field, scan_value, RawJson, ScanError, NULL,
 };
 use super::service::Params;
+use crate::rpc::transport::text::trim_space;
 
 /// Why a payload holds no JSON value.
 #[derive(Debug, PartialEq)]
@@ -26,20 +27,6 @@ impl NotJson {
     pub(crate) fn error(&self) -> RpcCallError {
         RpcCallError::parse_error(format!("parse error: {}", self.reason))
     }
-}
-
-/// Strips what Unicode calls white space, not only what JSON does (`bytes.TrimSpace`).
-fn trim_space(mut raw: &[u8]) -> &[u8] {
-    // No white space character is longer than three bytes.
-    let space = |part: &[u8]| std::str::from_utf8(part).is_ok_and(|text| text.trim().is_empty());
-    let widths = |raw: &[u8]| 1..=raw.len().min(3);
-    while let Some(width) = widths(raw).find(|width| space(&raw[..*width])) {
-        raw = &raw[width..];
-    }
-    while let Some(width) = widths(raw).find(|width| space(&raw[raw.len() - width..])) {
-        raw = &raw[..raw.len() - width];
-    }
-    raw
 }
 
 /// Whether `payload` holds nothing at all.
@@ -208,23 +195,6 @@ pub(crate) fn encode_error(id: &[u8], err: &RpcCallError) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn trimming_follows_unicode() {
-        for (raw, trimmed) in [
-            ("", ""),
-            (" \t\r\n\u{b}\u{c}", ""),
-            ("\u{85}\u{a0}\u{1680}\u{2003}\u{2028}\u{3000}", ""),
-            ("\u{a0} {} \u{2029}", "{}"),
-            ("\u{feff}{}", "\u{feff}{}"),
-            ("\u{200b}", "\u{200b}"),
-        ] {
-            assert_eq!(trim_space(raw.as_bytes()), trimmed.as_bytes(), "{raw:?}");
-        }
-        // Not UTF-8, though the bytes end like white space.
-        assert_eq!(trim_space(b" \xa0 "), b"\xa0");
-        assert_eq!(trim_space(b"\x80\x83"), b"\x80\x83");
-    }
 
     #[test]
     fn a_payload_cut_off_is_told_from_a_wrong_one() {

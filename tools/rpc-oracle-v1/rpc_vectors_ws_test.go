@@ -60,14 +60,24 @@ type vecWSStep struct {
 
 // vecWSCase is a request for an upgrade, the bytes of the answer up to its end, or to the end of
 // its head if the server upgrades, and what follows. Early is written together with the request.
-// <hostname> in Request is the name of the machine. Conns is the number of connections if not 1.
+// <hostname> in Request is the name of the machine. RequestHex replaces a request that is not text.
+// Conns is the number of connections if not 1.
 type vecWSCase struct {
-	Name     string       `json:"name"`
-	Request  string       `json:"request"`
-	Early    []vecWSFrame `json:"early,omitempty"`
-	Response string       `json:"response"`
-	Conns    int          `json:"conns,omitempty"`
-	Steps    []vecWSStep  `json:"steps,omitempty"`
+	Name       string       `json:"name"`
+	Request    string       `json:"request,omitempty"`
+	RequestHex string       `json:"request_hex,omitempty"`
+	Early      []vecWSFrame `json:"early,omitempty"`
+	Response   string       `json:"response"`
+	Conns      int          `json:"conns,omitempty"`
+	Steps      []vecWSStep  `json:"steps,omitempty"`
+}
+
+// add takes the case into the vectors.
+func (s *vecWSServer) add(c *vecWSCase) {
+	if !utf8.ValidString(c.Request) {
+		c.RequestHex, c.Request = vecHex([]byte(c.Request)), ""
+	}
+	s.Cases = append(s.Cases, c)
 }
 
 type vecWSServer struct {
@@ -206,7 +216,7 @@ func (w *vecWS) dial(request string, early []vecWSFrame) (*vecWSConn, string) {
 func (w *vecWS) refuse(name, request string) {
 	w.t.Helper()
 	w.c = &vecWSCase{Name: name, Request: request}
-	w.out.Cases = append(w.out.Cases, w.c)
+	w.out.add(w.c)
 	conn, response := w.dial(request, nil)
 	if conn != nil {
 		w.t.Fatalf("%s: upgraded", name)
@@ -220,10 +230,11 @@ func (w *vecWS) talk(c vecWSCase, steps func()) {
 	if c.Request == "" {
 		c.Request = vecUpgrade
 	}
+	request := c.Request
 	w.c, w.conns, w.subs = &c, nil, nil
-	w.out.Cases = append(w.out.Cases, w.c)
+	w.out.add(w.c)
 	for range max(c.Conns, 1) {
-		conn, response := w.dial(c.Request, c.Early)
+		conn, response := w.dial(request, c.Early)
 		if conn == nil {
 			w.t.Fatalf("%s: not upgraded: %s", c.Name, response)
 		}
@@ -428,10 +439,11 @@ func TestWriteRPCWSVectors(t *testing.T) {
 			w.refuse("no origin that is listed", vecUpgradeHead+"Origin: http://localhost\r\n"+vecUpgradeWS+"\r\n")
 			w.refuse("empty origin", vecUpgradeHead+"Origin:\r\n"+vecUpgradeWS+"\r\n")
 		}),
-		"open":   vecWSServe(t, nil, &vecWSServer{Origins: []string{"none", "*"}}, func(w *vecWS) { w.origins("https://evil.example", "", "\xff", " x ") }),
-		"frames": vecWSServe(t, nil, &vecWSServer{Origins: []string{}}, vecWSFrames),
-		"limits": vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxPerConn: 2, MaxGlobal: 3}, vecWSLimits),
-		"events": vecWSEvents(t),
+		"open":     vecWSServe(t, nil, &vecWSServer{Origins: []string{"none", "*"}}, func(w *vecWS) { w.origins("https://evil.example", "", "\xff", " x ") }),
+		"replaced": vecWSServe(t, nil, &vecWSServer{Origins: []string{"https://a\ufffd.example", "b\ufffd\ufffd.example:81", "https://c\U00010000.example"}}, vecWSReplaced),
+		"frames":   vecWSServe(t, nil, &vecWSServer{Origins: []string{}}, vecWSFrames),
+		"limits":   vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxPerConn: 2, MaxGlobal: 3}, vecWSLimits),
+		"events":   vecWSEvents(t),
 	}}
 	file.Origins, file.OriginRules = vecWSOrigins()
 	var buf bytes.Buffer
@@ -448,9 +460,20 @@ func TestWriteRPCWSVectors(t *testing.T) {
 func (w *vecWS) origins(origins ...string) {
 	w.t.Helper()
 	for _, origin := range origins {
-		if utf8.ValidString(origin) {
-			w.talk(vecWSCase{Name: fmt.Sprintf("origin %q", origin), Request: vecUpgradeHead + "Origin: " + origin + "\r\n" + vecUpgradeWS + "\r\n"}, nil)
-		}
+		w.talk(vecWSCase{Name: fmt.Sprintf("origin %q", origin), Request: vecUpgradeHead + "Origin: " + origin + "\r\n" + vecUpgradeWS + "\r\n"}, nil)
+	}
+}
+
+// vecWSReplaced has origins that are not UTF-8. In a comparison each of their bytes counts as one
+// U+FFFD, which the configured ones have.
+func vecWSReplaced(w *vecWS) {
+	w.origins("https://a\xff.example", "https://a%ff.example", "https://a\ufffd.example", "HTTPS://A\xff.example:8", "b\xe0\xa0.example:81", "B\xff\xfe.example:81/x\xff",
+		"https://c\xf0%90%80%80.example", "https://c%f0%90%80%80.example", "https://a\xff.example/\xff?\xe0\xa0#\xff")
+	for _, origin := range []string{
+		"https://a\xe0\xa0.example", "https://a%e0%a0.example", "https://a\xf0\x90\x80.example", "b\xff.example:81", "b\xf0\x90\x80.example:81", "https://c\xf0%90%80.example",
+		"\xc2https://a\xff.example", "https://a\xff.example\xa0", "https://a\xff.example\u00a0", "https://a\xff\x80.example",
+	} {
+		w.refuse(fmt.Sprintf("origin %q", origin), vecUpgradeHead+"Origin: "+origin+"\r\n"+vecUpgradeWS+"\r\n")
 	}
 }
 
@@ -501,6 +524,25 @@ func vecWSUpgrades(w *vecWS) {
 		{"connection to be closed", "Connection: close, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" + key},
 	} {
 		w.talk(vecWSCase{Name: c[0], Request: with(c[1])}, nil)
+	}
+	// White space is that of Unicode, and what is not UTF-8 is none.
+	version := "Sec-WebSocket-Version: 13\r\n"
+	for _, h := range []string{"\xc2\xa0\xff\xc2\xa0", "\xff", "\xe0\xa0", "\u2003x\u3000", "\x85x\x85", "\xa0", "\xc2 \u00a0", "\u00a0 \xe2\x80", "k\u00e9y"} {
+		w.talk(vecWSCase{Name: fmt.Sprintf("key %q", h), Request: with(up + version + "Sec-WebSocket-Key: " + h + "\r\n")}, nil)
+	}
+	for _, h := range []string{
+		"Connection: \xff, Upgrade\r\nUpgrade: websocket\r\n" + version, "Connection: \xe0,\u00a0Upgrade\u3000\r\nUpgrade: \u2028websocket\u0085\r\n" + version,
+		up + "Sec-WebSocket-Version: \u00a013\u00a0\r\n",
+	} {
+		w.talk(vecWSCase{Name: fmt.Sprintf("headers %q", h), Request: with(h + key)}, nil)
+	}
+	w.refuse("key of white space", with(up+version+"Sec-WebSocket-Key: \u00a0\u3000\r\n"))
+	for _, h := range []string{
+		"Connection: Upgrade\xff\r\nUpgrade: websocket\r\n" + version, "Connection: \xa0Upgrade\r\nUpgrade: websocket\r\n" + version,
+		"Connection: Upgrade\r\nUpgrade: websocket\xff\r\n" + version, "Connection: Upgrade\r\nUpgrade: \x85websocket\r\n" + version,
+		up + "Sec-WebSocket-Version: 13\xa0\r\n",
+	} {
+		w.refuse(fmt.Sprintf("headers %q", h), with(h+key))
 	}
 	w.talk(vecWSCase{Name: "HTTP/1.0", Request: "GET / HTTP/1.0\r\n" + vecUpgradeWS + "\r\n"}, nil)
 	w.talk(vecWSCase{Name: "query", Request: "GET /?a=b HTTP/1.1\r\nHost: other.example\r\n" + vecUpgradeWS + "\r\n"}, nil)

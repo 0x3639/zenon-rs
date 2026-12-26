@@ -32,6 +32,7 @@ use super::http::{
     Uri, Version,
 };
 use super::read_ahead::{ReadAhead, READ_BYTES};
+use super::text::{cut, text_of};
 use super::{Io, Upgraded};
 
 /// Go `http.DefaultMaxHeaderBytes`.
@@ -416,8 +417,8 @@ async fn until<F: Future>(deadline: Option<Instant>, fut: F) -> Result<F::Output
 }
 
 /// Go `http.ParseHTTPVersion`: `HTTP/` and one digit on either side of a dot.
-fn parse_version(proto: &str) -> Result<(u8, u8), ReadErr> {
-    match proto.strip_prefix("HTTP/").map(str::as_bytes) {
+fn parse_version(proto: &[u8]) -> Result<(u8, u8), ReadErr> {
+    match proto.strip_prefix(b"HTTP/") {
         Some([major @ b'0'..=b'9', b'.', minor @ b'0'..=b'9']) => Ok((major - b'0', minor - b'0')),
         _ => Err(ReadErr::Bad),
     }
@@ -425,14 +426,13 @@ fn parse_version(proto: &str) -> Result<(u8, u8), ReadErr> {
 
 /// Parses `METHOD target HTTP/x.y`. The headers come later.
 fn parse_request_line(line: &[u8]) -> Result<Head, ReadErr> {
-    let line = String::from_utf8_lossy(line);
-    let (method, rest) = line.split_once(' ').ok_or(ReadErr::Bad)?;
-    let (target, proto) = rest.split_once(' ').ok_or(ReadErr::Bad)?;
-    let method = Method::from_bytes(method.as_bytes()).map_err(|_| ReadErr::Bad)?;
+    let (method, rest) = cut(line, b' ').ok_or(ReadErr::Bad)?;
+    let (target, proto) = cut(rest, b' ').ok_or(ReadErr::Bad)?;
+    let method = Method::from_bytes(method).map_err(|_| ReadErr::Bad)?;
     let proto = parse_version(proto)?;
-    let target = if method == Method::CONNECT && !target.starts_with('/') {
+    let target = if method == Method::CONNECT && !target.starts_with(b"/") {
         // Only a host and port.
-        Uri::from_target(&format!("http://{target}"))
+        Uri::from_target([b"http://", target].concat())
     } else {
         Uri::from_target(target)
     };
@@ -463,7 +463,7 @@ fn push_field(headers: &mut HeaderMap, line: &[u8]) -> Result<(), ReadErr> {
         return Err(ReadErr::Bad);
     }
     let value = HeaderValue::try_from_bytes(value).map_err(|_| ReadErr::Bad)?;
-    headers.append(&String::from_utf8_lossy(name), value);
+    headers.append(&text_of(name), value);
     Ok(())
 }
 

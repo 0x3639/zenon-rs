@@ -53,7 +53,10 @@ struct WsServerCases {
 #[derive(Deserialize)]
 struct WsCase {
     name: String,
+    #[serde(default)]
     request: String,
+    #[serde(default)]
+    request_hex: String,
     #[serde(default)]
     early: Vec<Frame>,
     response: String,
@@ -299,6 +302,7 @@ impl Replay {
         };
         let host = zenon_node::os_info::host_name().unwrap_or_default();
         let mut request = case.request.replace("<hostname>", &host).into_bytes();
+        request.extend(unhex(&case.request_hex));
         for frame in &case.early {
             request.extend(frame.encode(&SubIds::default()));
         }
@@ -433,6 +437,7 @@ server_tests! {
     upgrades => "upgrade",
     upgrades_from_listed_origins => "listed",
     upgrades_from_every_origin => "open",
+    upgrades_from_origins_that_are_not_utf8 => "replaced",
     frames_and_calls => "frames",
     subscription_limits => "limits",
     subscription_events => "events",

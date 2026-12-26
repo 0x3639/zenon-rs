@@ -41,10 +41,12 @@ type vecHTTPCase struct {
 	// HalfClose makes the client shut down its sending side after the request.
 	HalfClose bool `json:"half_close,omitempty"`
 	// Busy holds the server's only request slot with another connection meanwhile.
-	Busy      bool   `json:"busy,omitempty"`
-	Response  string `json:"response"`
-	GzipBody  string `json:"gzip_body,omitempty"`
-	KeptAlive bool   `json:"kept_alive"`
+	Busy bool `json:"busy,omitempty"`
+	// ResponseHex replaces Response if that is not text.
+	Response    string `json:"response,omitempty"`
+	ResponseHex string `json:"response_hex,omitempty"`
+	GzipBody    string `json:"gzip_body,omitempty"`
+	KeptAlive   bool   `json:"kept_alive"`
 }
 
 type vecHTTPServer struct {
@@ -211,14 +213,17 @@ func (h *vecHTTP) run(c vecHTTPCase) {
 		}
 	}
 	seen := raw.Bytes()[:raw.Len()-in.Buffered()]
-	if len(seen) > vecMaxInlineResponse || !utf8.Valid(seen) && c.GzipBody == "" {
-		h.t.Fatalf("%s: response cannot be recorded as text", c.Name)
+	if len(seen) > vecMaxInlineResponse {
+		h.t.Fatalf("%s: response of %d bytes", c.Name, len(seen))
 	}
 	if c.GzipBody != "" {
 		head, _, _ := bytes.Cut(seen, []byte("\r\n\r\n"))
 		seen = vecLength.ReplaceAll(append(head, "\r\n\r\n"...), []byte("Content-Length: <n>\r"))
 	}
 	c.Response = string(vecDate.ReplaceAll(seen, []byte("Date: <date>\r")))
+	if !utf8.ValidString(c.Response) {
+		c.ResponseHex, c.Response = vecHex([]byte(c.Response)), ""
+	}
 	<-written
 
 	// A second request shows whether the server kept the connection.
@@ -298,7 +303,11 @@ func TestWriteRPCHTTPVectors(t *testing.T) {
 			VirtualHosts: []string{" Node.Example ", "other.example", "i.example", "k.example"},
 			Cors:         []string{" https://App.example ", "http://b.example:81", "https://i.example", "https://k.example"},
 		}, vecHTTPListed),
-		"open":   vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{" * "}, Cors: []string{"http://b.example", " * "}}, vecHTTPOpen),
+		"open": vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{" * "}, Cors: []string{"http://b.example", " * "}}, vecHTTPOpen),
+		"replaced": vecHTTPServe(t, e, &vecHTTPServer{
+			VirtualHosts: []string{"localhost", "a\ufffd.example", "b\ufffd\ufffd\ufffd.example", "c\U00010000.example"},
+			Cors:         []string{"https://a\ufffd.example", "https://b\ufffd\ufffd\ufffd.example", "https://c\U00010000.example", "\ufffd"},
+		}, vecHTTPReplaced),
 		"closed": vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{}, Cors: []string{"null"}}, vecHTTPClosed),
 		"single": vecHTTPServe(t, e, &vecHTTPServer{
 			VirtualHosts: []string{"localhost"}, Cors: []string{"http://a.example"}, MaxConcurrent: 1,
@@ -621,6 +630,33 @@ func vecHTTPListed(h *vecHTTP) {
 	h.add("blank body", withLength("POST / HTTP/1.1\r\n"+host+origin+"Content-Type: application/json\r\n", " "))
 	h.add("compressed", withLength("POST / HTTP/1.1\r\n"+host+origin+"Content-Type: application/json\r\nAccept-Encoding: gzip\r\n", vecModules))
 	h.add("bad chunk", "POST / HTTP/1.1\r\n"+host+origin+"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+}
+
+// vecHTTPReplaced has hosts and origins that are not UTF-8. In a comparison each of their bytes
+// counts as one U+FFFD, which the configured ones have.
+func vecHTTPReplaced(h *vecHTTP) {
+	names := []string{
+		"a\xff", "a\xe0\xa0", "a\xf0\x90\x80", "a%ff", "a%e0%a0", "a%f0%90%80", "a\ufffd", "a%ef%bf%bd", "a", "A\xff",
+		"b\xff", "b\xe0\xa0", "b\xf0\x90\x80", "b%f0%90%80", "b\xf0%90\x80", "b\xed\xa0\x80", "b\xc0\xaf\x80", "b\xff\xfe\xfd",
+		"c\U00010000", "c%f0%90%80%80", "c\xf0%90%80%80", "c\xf0\x90%80%80", "c\xf0%90%80",
+	}
+	for _, name := range names {
+		h.add(fmt.Sprintf("host %q", name), "GET http://"+name+".example/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	}
+	names = append(names, "b\ufffd\ufffd\ufffd", "d")
+	for _, name := range names {
+		h.add(fmt.Sprintf("origin %q", name), "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://"+name+".example\r\n\r\n")
+	}
+	for _, blanks := range [][2]string{
+		{"\u00a0", "\u2003"}, {" \u3000\u0085", "\t\u2028 "}, {"\xa0", ""}, {"", "\xa0"}, {"\u00a0\xc2", ""}, {"", "\xc2 \u00a0"}, {"", "\xe2\x80"},
+	} {
+		h.add(fmt.Sprintf("origin between %q", blanks), "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: "+blanks[0]+"https://a\xff.example"+blanks[1]+"\r\n\r\n")
+	}
+	h.add("origin of one byte", "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: \xff\r\n\r\n")
+	h.add("origin of two bytes", "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: \xe0\xa0\r\n\r\n")
+	h.add("origin of an empty server", "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: \u00a0\r\n\r\n")
+	h.add("host in CONNECT", "CONNECT a\xff.example:80 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	h.add("host in CONNECT with one byte more", "CONNECT a\xe0\xa0.example:80 HTTP/1.1\r\nHost: localhost\r\n\r\n")
 }
 
 func vecHTTPOpen(h *vecHTTP) {

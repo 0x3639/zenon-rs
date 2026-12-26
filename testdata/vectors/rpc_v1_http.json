@@ -1261,7 +1261,6 @@
     {
      "name": "nothing",
      "half_close": true,
-     "response": "",
      "kept_alive": false
     },
     {
@@ -2312,6 +2311,382 @@
      "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nVary: Accept-Encoding\r\nDate: <date>\r\nContent-Length: <n>\r\n\r\n",
      "gzip_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
      "kept_alive": true
+    }
+   ]
+  },
+  "replaced": {
+   "virtual_hosts": [
+    "localhost",
+    "a�.example",
+    "b���.example",
+    "c𐀀.example"
+   ],
+   "cors": [
+    "https://a�.example",
+    "https://b���.example",
+    "https://c𐀀.example",
+    "�"
+   ],
+   "cases": [
+    {
+     "name": "host \"a\\xff\"",
+     "request_hex": "47455420687474703a2f2f61ff2e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a\\xe0\\xa0\"",
+     "request_hex": "47455420687474703a2f2f61e0a02e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a\\xf0\\x90\\x80\"",
+     "request_hex": "47455420687474703a2f2f61f090802e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a%ff\"",
+     "request": "GET http://a%ff.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a%e0%a0\"",
+     "request": "GET http://a%e0%a0.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a%f0%90%80\"",
+     "request": "GET http://a%f0%90%80.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a�\"",
+     "request": "GET http://a�.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a%ef%bf%bd\"",
+     "request": "GET http://a%ef%bf%bd.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"a\"",
+     "request": "GET http://a.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"A\\xff\"",
+     "request_hex": "47455420687474703a2f2f41ff2e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xff\"",
+     "request_hex": "47455420687474703a2f2f62ff2e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xe0\\xa0\"",
+     "request_hex": "47455420687474703a2f2f62e0a02e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xf0\\x90\\x80\"",
+     "request_hex": "47455420687474703a2f2f62f090802e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b%f0%90%80\"",
+     "request": "GET http://b%f0%90%80.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xf0%90\\x80\"",
+     "request_hex": "47455420687474703a2f2f62f0253930802e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xed\\xa0\\x80\"",
+     "request_hex": "47455420687474703a2f2f62eda0802e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xc0\\xaf\\x80\"",
+     "request_hex": "47455420687474703a2f2f62c0af802e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"b\\xff\\xfe\\xfd\"",
+     "request_hex": "47455420687474703a2f2f62fffefd2e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"c𐀀\"",
+     "request": "GET http://c𐀀.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"c%f0%90%80%80\"",
+     "request": "GET http://c%f0%90%80%80.example/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"c\\xf0%90%80%80\"",
+     "request_hex": "47455420687474703a2f2f63f02539302538302538302e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"c\\xf0\\x90%80%80\"",
+     "request_hex": "47455420687474703a2f2f63f0902538302538302e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host \"c\\xf0%90%80\"",
+     "request_hex": "47455420687474703a2f2f63f02539302538302e6578616d706c652f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f61ff2e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a\\xe0\\xa0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61e0a02e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a\\xf0\\x90\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61f090802e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a%ff\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%ff.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a%e0%a0\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%e0%a0.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a%f0%90%80\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%f0%90%80.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a�\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a�.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://a�.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a%ef%bf%bd\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a%ef%bf%bd.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"a\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"A\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f41ff2e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f41ff2e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xff\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62ff2e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xe0\\xa0\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62e0a02e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xf0\\x90\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62f090802e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f62f090802e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b%f0%90%80\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://b%f0%90%80.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xf0%90\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62f0253930802e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xed\\xa0\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62eda0802e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f62eda0802e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xc0\\xaf\\x80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62c0af802e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f62c0af802e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b\\xff\\xfe\\xfd\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f62fffefd2e6578616d706c650d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f62fffefd2e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"c𐀀\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://c𐀀.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://c𐀀.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"c%f0%90%80%80\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://c%f0%90%80%80.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"c\\xf0%90%80%80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f63f02539302538302538302e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"c\\xf0\\x90%80%80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f63f0902538302538302e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"c\\xf0%90%80\"",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f63f02539302538302e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"b���\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://b���.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://b���.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin \"d\"",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://d.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\\u00a0\" \"\\u2003\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20c2a068747470733a2f2f61ff2e6578616d706c65e280830d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f61ff2e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\" \\u3000\\u0085\" \"\\t\\u2028 \"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2020e38080c28568747470733a2f2f61ff2e6578616d706c6509e280a8200d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a2068747470733a2f2f61ff2e6578616d706c650d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\\xa0\" \"\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20a068747470733a2f2f61ff2e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\" \"\\xa0\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c65a00d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\\u00a0\\xc2\" \"\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20c2a0c268747470733a2f2f61ff2e6578616d706c650d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\" \"\\xc2 \\u00a0\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c65c220c2a00d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin between [\"\" \"\\xe2\\x80\"]",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a2068747470733a2f2f61ff2e6578616d706c65e2800d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin of one byte",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20ff0d0a0d0a",
+     "response_hex": "485454502f312e3120323030204f4b0d0a4163636573732d436f6e74726f6c2d416c6c6f772d486561646572733a20436f6e74656e742d547970652c204163636570742c204f726967696e0d0a4163636573732d436f6e74726f6c2d416c6c6f772d4d6574686f64733a20504f53542c204745542c204f5054494f4e530d0a4163636573732d436f6e74726f6c2d416c6c6f772d4f726967696e3a20ff0d0a566172793a204f726967696e0d0a446174653a203c646174653e0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+     "kept_alive": true
+    },
+    {
+     "name": "origin of two bytes",
+     "request_hex": "474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73740d0a4f726967696e3a20e0a00d0a0d0a",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin of an empty server",
+     "request": "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin:  \r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host in CONNECT",
+     "request_hex": "434f4e4e4543542061ff2e6578616d706c653a383020485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 19\r\nConnection: close\r\n\r\nmethod not allowed\n",
+     "kept_alive": false
+    },
+    {
+     "name": "host in CONNECT with one byte more",
+     "request_hex": "434f4e4e4543542061e0a02e6578616d706c653a383020485454502f312e310d0a486f73743a206c6f63616c686f73740d0a0d0a",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\nConnection: close\r\n\r\ninvalid host specified\n",
+     "kept_alive": false
     }
    ]
   },

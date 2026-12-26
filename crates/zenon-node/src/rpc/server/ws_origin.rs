@@ -7,6 +7,7 @@ use zenon_common::zwarn;
 
 use crate::rpc::transport::http::{header, HeaderMap, HostUrl};
 use crate::rpc::transport::letter_case::{equal_fold, to_lower};
+use crate::rpc::transport::text::{text_of, trim_space};
 use crate::rpc::transport::url::split_host_port;
 
 /// Decides by the `Origin` header whether a WebSocket handshake is served.
@@ -30,17 +31,17 @@ impl WsOriginValidator {
         let Some(origin) = headers.get(header::ORIGIN) else {
             return true;
         };
-        let origin = String::from_utf8_lossy(origin.as_bytes());
-        let allowed = self.allows(&origin);
+        let origin = origin.as_bytes();
+        let allowed = self.allows(origin);
         if !allowed {
-            zwarn!(target: zenon_common::logs::targets::RPC, origin = %origin, "Rejected WebSocket connection");
+            zwarn!(target: zenon_common::logs::targets::RPC, origin = %text_of(origin), "Rejected WebSocket connection");
         }
         allowed
     }
 
-    fn allows(&self, origin: &str) -> bool {
+    fn allows(&self, origin: &[u8]) -> bool {
         if self.rules.is_empty() {
-            return origin.is_empty() || is_local_page(origin.trim());
+            return origin.is_empty() || is_local_page(trim_space(origin));
         }
         self.rules.iter().any(|rule| rule == "*")
             || Origin::parse(origin)
@@ -50,7 +51,7 @@ impl WsOriginValidator {
 
 /// `http://localhost` or `http://<name of this machine>`, on any port. An address does not count: a
 /// foreign page can be made to have one.
-fn is_local_page(origin: &str) -> bool {
+fn is_local_page(origin: &[u8]) -> bool {
     let Some(url) = HostUrl::parse(origin) else {
         return false;
     };
@@ -85,20 +86,20 @@ struct Origin {
 
 impl Origin {
     /// Reads an `Origin` header. Without a scheme everything after the host is ignored too.
-    fn parse(origin: &str) -> Option<Self> {
-        if origin.trim() != origin {
+    fn parse(origin: &[u8]) -> Option<Self> {
+        if trim_space(origin) != origin {
             return None;
         }
-        if origin.contains("://") {
+        if origin.windows(3).any(|w| w == b"://") {
             return Self::parse_url(origin);
         }
-        let end = origin.find(['/', '?', '#']).unwrap_or(origin.len());
-        let mut parsed = Self::parse_bare(&origin[..end])?;
+        let host = origin.split(|b| matches!(b, b'/' | b'?' | b'#')).next()?;
+        let mut parsed = Self::parse_bare(&text_of(host))?;
         parsed.host = to_lower(&parsed.host);
         Some(parsed)
     }
 
-    fn parse_url(url: &str) -> Option<Self> {
+    fn parse_url(url: &[u8]) -> Option<Self> {
         let parsed = HostUrl::parse(url).filter(|parsed| !parsed.has_user)?;
         let host = parsed.host.as_str();
         if host.trim() != host || host.contains([' ', '\t', '\r', '\n', '/', '?', '#', '@']) {
@@ -137,7 +138,7 @@ impl Origin {
             return false;
         }
         let parsed = match rule.contains("://") {
-            true => Self::parse_url(rule).filter(|rule| rule.scheme == self.scheme),
+            true => Self::parse_url(rule.as_bytes()).filter(|rule| rule.scheme == self.scheme),
             false => Self::parse_bare(rule.strip_suffix('/').unwrap_or(rule)),
         };
         parsed.is_some_and(|rule| {

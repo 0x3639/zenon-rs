@@ -20,6 +20,7 @@ use super::http::{header, BoxFuture, HeaderMap, Response, StatusCode};
 use super::letter_case::equal_fold;
 use super::read_ahead::ReadAhead;
 use super::sha1::sha1;
+use super::text::{text_of, trim_space};
 use super::url::{parse_url, Scheme};
 use super::{BoxedIo, Upgraded};
 
@@ -439,7 +440,7 @@ impl WebSocketUpgrade {
     pub fn from_headers(headers: &HeaderMap) -> Result<Self, &'static str> {
         let is = |name, want: &dyn Fn(&str) -> bool| {
             let value = headers.get(name);
-            value.is_some_and(|value| want(&String::from_utf8_lossy(value.as_bytes())))
+            value.is_some_and(|value| want(&text_of(value.as_bytes())))
         };
         let upgrade = |tokens: &str| tokens.split(',').any(|t| equal_fold(t.trim(), "upgrade"));
         if !is(header::CONNECTION, &upgrade)
@@ -449,8 +450,7 @@ impl WebSocketUpgrade {
             return Err("invalid websocket upgrade request");
         }
         let key = headers.get(header::SEC_WEBSOCKET_KEY);
-        let key = key.map_or(&[][..], |key| key.as_bytes());
-        let key = std::str::from_utf8(key).map_or(key.trim_ascii(), |key| key.trim().as_bytes());
+        let key = trim_space(key.map_or(&[], |key| key.as_bytes()));
         if key.is_empty() {
             return Err("missing Sec-WebSocket-Key");
         }

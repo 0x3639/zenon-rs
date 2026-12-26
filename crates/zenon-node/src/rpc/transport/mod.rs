@@ -11,6 +11,7 @@
 //! - `letter_case`: upper and lower case as Go knows it.
 //! - `read_ahead`: what a connection has sent and nobody has used yet.
 //! - [`sha1`]: FIPS 180-4 SHA-1 for the WebSocket accept key only.
+//! - `text`: bytes that need not be UTF-8, read as Go does.
 //! - [`url`]: `http://` / `ws://` endpoint parser.
 
 pub mod client;
@@ -20,6 +21,7 @@ pub mod http;
 pub(crate) mod letter_case;
 mod read_ahead;
 pub mod sha1;
+pub(crate) mod text;
 pub mod url;
 pub mod ws;
 

@@ -18,9 +18,11 @@ use crate::rpc::transport::http::{
     StatusCode,
 };
 use crate::rpc::transport::letter_case::to_lower;
+use crate::rpc::transport::text::text_of;
 use crate::rpc::transport::url::parse_url;
 
 use crate::rpc::server::admission::AdmissionPermit;
+use crate::rpc::server::envelope::is_blank;
 use crate::rpc::server::errors::{HttpError, RpcCallError};
 use crate::rpc::server::json::{error_message, JsonRpcMessage};
 use crate::rpc::server::server::Server;
@@ -92,8 +94,7 @@ fn json_response(status: StatusCode, reply: Vec<u8>, headers: &HeaderMap) -> Res
 
 /// Go `Header.Get`: the first value of `name`, empty if there is none.
 pub(crate) fn first_value(headers: &HeaderMap, name: &str) -> String {
-    let value = headers.get(name).map(HeaderValue::as_bytes);
-    String::from_utf8_lossy(value.unwrap_or_default()).into_owned()
+    text_of(headers.get(name).map_or(&[], HeaderValue::as_bytes))
 }
 
 /// Go `acceptsGzip`: any quality counts, even `q=0`.
@@ -299,11 +300,6 @@ pub(crate) async fn serve_admitted_http(server: &Server, req: Request) -> Respon
         Some(reply) => json_response(StatusCode::OK, reply, headers),
         None => Response::with_status(StatusCode::OK),
     }
-}
-
-/// Go `len(bytes.TrimSpace(body)) == 0`, which knows the white space of Unicode.
-fn is_blank(body: &[u8]) -> bool {
-    std::str::from_utf8(body).is_ok_and(|text| text.trim().is_empty())
 }
 
 /// Connection-level [`Handler`] serving every request through `server`: the admission slot is

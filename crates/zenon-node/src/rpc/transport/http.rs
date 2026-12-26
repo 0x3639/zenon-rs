@@ -11,6 +11,7 @@ use std::future::Future;
 use std::net::Ipv6Addr;
 use std::pin::Pin;
 
+use crate::rpc::transport::text::{cut, text_of};
 use crate::rpc::transport::Upgraded;
 
 /// Boxed `Send` future used for handlers and upgrade callbacks.
@@ -550,25 +551,26 @@ pub struct Uri {
 impl Uri {
     /// Parses a raw request target: `/path?query`, `http://host/path`, `host:port` or `*`.
     /// Whatever Go refuses here is a `400 Bad Request` in its `net/http`.
-    pub fn from_target(raw: &str) -> Result<Self, HttpError> {
-        if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    pub fn from_target(raw: impl AsRef<[u8]>) -> Result<Self, HttpError> {
+        let raw = raw.as_ref();
+        if raw.is_empty() || raw.iter().any(|&b| b <= 0x20 || b == 0x7f) {
             return Err(HttpError("invalid request target".to_owned()));
         }
         let mut uri = Self {
-            raw: raw.to_owned(),
+            raw: text_of(raw),
             ..Self::default()
         };
-        if raw == "*" {
+        if raw == b"*" {
             uri.path = "*".to_owned();
             return Ok(uri);
         }
         let (scheme, rest) = split_scheme(raw)?;
-        let (mut path, query) = match rest.split_once('?') {
+        let (mut path, query) = match cut(rest, b'?') {
             Some((path, query)) => (path, Some(query)),
             None => (rest, None),
         };
-        uri.query = query.map(str::to_owned);
-        if !path.starts_with('/') {
+        uri.query = query.map(text_of);
+        if !path.starts_with(b"/") {
             // After a scheme this is opaque (`localhost:80`): neither a host nor a path.
             return match scheme.is_empty() {
                 true => Err(HttpError("invalid URI for request".to_owned())),
@@ -576,10 +578,10 @@ impl Uri {
             };
         }
         // Without a scheme a leading `//` belongs to the path.
-        if let Some(rest) = path.strip_prefix("//").filter(|_| !scheme.is_empty()) {
-            let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        if let Some(rest) = path.strip_prefix(b"//").filter(|_| !scheme.is_empty()) {
+            let (authority, tail) = split_at_byte(rest, b'/');
             path = tail;
-            uri.host = parse_authority(&scheme.to_ascii_lowercase(), authority)?;
+            uri.host = parse_authority(scheme, authority)?;
         }
         uri.path = unescape(path, UrlPart::Other)?;
         Ok(uri)
@@ -640,32 +642,31 @@ pub(crate) struct HostUrl {
 
 impl HostUrl {
     /// `None` for a URL that Go refuses or that lacks either part.
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
-        let (raw, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    pub(crate) fn parse(raw: &[u8]) -> Option<Self> {
+        let (raw, fragment) = cut(raw, b'#').unwrap_or((raw, b""));
+        if raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
             return None;
         }
         let (scheme, rest) = split_scheme(raw).ok()?;
-        let scheme = scheme.to_ascii_lowercase();
-        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let rest = rest.strip_prefix("//").filter(|_| !scheme.is_empty())?;
-        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let host = parse_authority(&scheme, authority).ok()?;
+        let (rest, query) = cut(rest, b'?').unwrap_or((rest, b""));
+        let rest = rest.strip_prefix(b"//").filter(|_| !scheme.is_empty())?;
+        let (authority, path) = split_at_byte(rest, b'/');
+        let host = parse_authority(scheme, authority).ok()?;
         (!host.is_empty()).then_some(Self {
-            has_user: authority.contains('@'),
+            has_user: authority.contains(&b'@'),
             host,
             path: unescape(path, UrlPart::Other).ok()?,
-            query: query.to_owned(),
+            query: text_of(query),
             fragment: unescape(fragment, UrlPart::Other).ok()?,
-            scheme,
+            scheme: text_of(scheme).to_ascii_lowercase(),
         })
     }
 }
 
 /// Go `url.getScheme`: splits `scheme:rest`. A target whose first `:` comes after a byte that no
 /// scheme can hold, as in `/?u=http://a/b`, has none.
-fn split_scheme(raw: &str) -> Result<(&str, &str), HttpError> {
-    for (i, b) in raw.bytes().enumerate() {
+fn split_scheme(raw: &[u8]) -> Result<(&[u8], &[u8]), HttpError> {
+    for (i, b) in raw.iter().enumerate() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' => {}
             b'0'..=b'9' | b'+' | b'-' | b'.' if i > 0 => {}
@@ -674,15 +675,23 @@ fn split_scheme(raw: &str) -> Result<(&str, &str), HttpError> {
             _ => break,
         }
     }
-    Ok(("", raw))
+    Ok((b"", raw))
+}
+
+/// Splits `raw` before the first `at`.
+fn split_at_byte(raw: &[u8], at: u8) -> (&[u8], &[u8]) {
+    raw.split_at(raw.iter().position(|&b| b == at).unwrap_or(raw.len()))
 }
 
 /// Go `url.parseAuthority`: checks `user:pass@host:port` and returns its host with the port. The
 /// host starts after the LAST `@`, so `localhost:80@evil.example` names `evil.example`.
-fn parse_authority(scheme: &str, authority: &str) -> Result<String, HttpError> {
-    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+fn parse_authority(scheme: &[u8], authority: &[u8]) -> Result<String, HttpError> {
+    let (userinfo, host) = match authority.iter().rposition(|&b| b == b'@') {
+        Some(at) => (&authority[..at], &authority[at + 1..]),
+        None => (&[][..], authority),
+    };
     let host = parse_host(scheme, host)?;
-    if !userinfo.bytes().all(is_userinfo_byte) {
+    if !userinfo.iter().copied().all(is_userinfo_byte) {
         return Err(HttpError("invalid userinfo".to_owned()));
     }
     unescape(userinfo, UrlPart::Other)?;
@@ -690,13 +699,17 @@ fn parse_authority(scheme: &str, authority: &str) -> Result<String, HttpError> {
 }
 
 /// Go `url.parseHost`.
-fn parse_host(scheme: &str, host: &str) -> Result<String, HttpError> {
+fn parse_host(scheme: &[u8], host: &[u8]) -> Result<String, HttpError> {
     let invalid = || HttpError("invalid host".to_owned());
-    match host.rfind('[') {
+    let web = [&b"http"[..], b"https"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web));
+    let last = |wanted| host.iter().rposition(|&b| b == wanted);
+    match last(b'[') {
         None => {
-            let port = match scheme {
-                "http" | "https" => host.find(':'),
-                _ => host.rfind(':'),
+            let port = match web {
+                true => host.iter().position(|&b| b == b':'),
+                false => last(b':'),
             };
             if !valid_optional_port(&host[port.unwrap_or(host.len())..]) {
                 return Err(invalid());
@@ -704,31 +717,32 @@ fn parse_host(scheme: &str, host: &str) -> Result<String, HttpError> {
             unescape(host, UrlPart::Host)
         }
         Some(0) => {
-            let end = host.rfind(']').ok_or_else(invalid)?;
+            let end = last(b']').ok_or_else(invalid)?;
             let (name, port) = (&host[1..end], &host[end + 1..]);
             if !valid_optional_port(port) {
                 return Err(invalid());
             }
             // `%25` starts a zone, in which any byte valid in a host may be escaped.
-            let (address, zone) = name.split_at(name.find("%25").unwrap_or(name.len()));
+            let zone = name.windows(3).position(|w| w == b"%25");
+            let (address, zone) = name.split_at(zone.unwrap_or(name.len()));
             let address = unescape(address, UrlPart::Host)?;
             address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
-            if zone == "%25" {
+            if zone == b"%25" {
                 return Err(invalid());
             }
             let zone = unescape(zone, UrlPart::Zone)?;
-            Ok(format!("[{address}{zone}]{port}"))
+            Ok(format!("[{address}{zone}]{}", text_of(port)))
         }
         Some(_) => Err(invalid()),
     }
 }
 
 /// Go `url.validOptionalPort`: empty, or `:` and any number of digits.
-fn valid_optional_port(port: &str) -> bool {
+fn valid_optional_port(port: &[u8]) -> bool {
     port.is_empty()
         || port
-            .strip_prefix(':')
-            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            .strip_prefix(b":")
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
 }
 
 /// The part of a URL that [`unescape`] reads, as far as the rules differ.
@@ -741,10 +755,9 @@ enum UrlPart {
 
 /// Go `url.unescape`: decodes `%XX`. In a host only bytes that cannot stand for themselves may be
 /// escaped, in the zone of an IPv6 address only those that can.
-fn unescape(s: &str, part: UrlPart) -> Result<String, HttpError> {
-    let invalid = || HttpError(format!("invalid character in {s:?}"));
+fn unescape(raw: &[u8], part: UrlPart) -> Result<String, HttpError> {
+    let invalid = || HttpError(format!("invalid character in {:?}", text_of(raw)));
     let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
-    let raw = s.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -768,7 +781,7 @@ fn unescape(s: &str, part: UrlPart) -> Result<String, HttpError> {
         out.push(byte);
         i += 1;
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(text_of(&out))
 }
 
 /// ASCII bytes that may stand unescaped in the host of a URL (Go `shouldEscape`, `encodeHost`).

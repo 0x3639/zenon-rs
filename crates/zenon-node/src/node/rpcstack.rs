@@ -32,9 +32,11 @@ use crate::rpc::transport::conn::{
     DEFAULT_MAX_HEADER_BYTES,
 };
 use crate::rpc::transport::http::{
-    header, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard, StatusCode, Uri,
+    header, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
+    StatusCode, Uri,
 };
 use crate::rpc::transport::letter_case::equal_fold;
+use crate::rpc::transport::text::{text_of, trim_space};
 use crate::rpc::transport::url::split_host_port;
 
 /// How long an HTTP server waits on `stop()` for in-flight requests to finish before
@@ -104,12 +106,13 @@ impl CorsPolicy {
     /// Adds the headers that the first configured origin matching the request asks for. `*` is
     /// answered as such, so its reply does not vary by origin.
     pub fn apply(&self, req_headers: &HeaderMap, resp: &mut Response) {
-        let origin = first_value(req_headers, header::ORIGIN);
-        let origin = origin.trim();
+        let origin = req_headers.get(header::ORIGIN);
+        let origin = trim_space(origin.map_or(&[], HeaderValue::as_bytes));
         if origin.is_empty() {
             return;
         }
-        let matching = |allowed: &&String| *allowed == "*" || equal_fold(allowed, origin);
+        let text = text_of(origin);
+        let matching = |allowed: &&String| *allowed == "*" || equal_fold(allowed, &text);
         let Some(allowed) = self.allowed_origins.iter().find(matching) else {
             return;
         };
@@ -117,7 +120,10 @@ impl CorsPolicy {
         if allowed == "*" {
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
         } else {
-            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            // The bytes that came in, text or not.
+            if let Ok(origin) = HeaderValue::try_from_bytes(origin) {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            }
             // Before what the reply already varies by.
             let vary = headers.remove(header::VARY);
             headers.insert(header::VARY, "Origin");
