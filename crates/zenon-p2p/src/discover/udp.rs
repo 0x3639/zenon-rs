@@ -1,18 +1,19 @@
-//! UDP v4 discovery wire protocol and actor event loop (`p2p/discover/udp.go`).
+//! UDP v4 discovery wire protocol and event loops (`p2p/discover/udp.go`).
 //!
 //! Locking discipline (`OWNERSHIP.tsv` row 35):
-//! - Single event-loop task owns the `pending` reply queue (no mutex needed on `pending`).
+//! - `pending` (sync mutex) holds the requests waiting for a reply. Matchers run under it on
+//!   the read loop; it is a leaf lock and is never held across `.await`.
 //! - `close()` cancels the transport, closes the UDP socket, and awaits NAT port-mapping
 //!   unmapping before returning.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k256::ecdsa::SigningKey;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
@@ -493,20 +494,47 @@ impl UdpConn for RealUdpConn {
     }
 }
 
-struct Pending {
+/// Inspects a reply and its canonical source endpoint; `true` completes the request.
+type ReplyMatcher = Box<dyn FnMut(SocketAddr, &Packet) -> bool + Send>;
+
+struct PendingReply {
+    key: u64,
     from: NodeId,
     ptype: u8,
-    deadline: Instant,
-    callback: Box<dyn FnMut(&Packet) -> bool + Send>,
-    errc: oneshot::Sender<Result<(), P2pError>>,
-    ack: Option<oneshot::Sender<()>>,
+    matcher: ReplyMatcher,
+    done: oneshot::Sender<()>,
 }
 
-struct ReplyMsg {
-    from: NodeId,
-    ptype: u8,
-    data: Packet,
-    matched: oneshot::Sender<bool>,
+/// Requests waiting for a signed reply, keyed by sender identity and packet type.
+#[derive(Default)]
+struct PendingSet {
+    closed: bool,
+    next_key: u64,
+    list: Vec<PendingReply>,
+}
+
+/// One registered request. Dropping it withdraws the matcher.
+pub(crate) struct PendingGuard<'a> {
+    set: &'a Mutex<PendingSet>,
+    key: u64,
+    done: oneshot::Receiver<()>,
+}
+
+impl PendingGuard<'_> {
+    /// Waits until the matcher completed the request, `timeout` passed or discovery closed.
+    async fn wait(&mut self, timeout: Duration) -> Result<(), DiscoverError> {
+        match tokio::time::timeout(timeout, &mut self.done).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(DiscoverError::Closed),
+            Err(_) => Err(DiscoverError::Timeout),
+        }
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().list.retain(|p| p.key != self.key);
+    }
 }
 
 /// UDP v4 discovery transport (`OWNERSHIP.tsv` row 35, `discover.udp`).
@@ -514,8 +542,7 @@ pub struct UdpTransport {
     conn: Arc<dyn UdpConn>,
     priv_key: SigningKey,
     our_endpoint: RpcEndpoint,
-    addpending_tx: mpsc::Sender<Pending>,
-    gotreply_tx: mpsc::Sender<ReplyMsg>,
+    pending: Mutex<PendingSet>,
     closing: CancellationToken,
     nat_task: AsyncMutex<Option<JoinHandle<()>>>,
     table: OnceLock<Weak<Table>>,
@@ -608,15 +635,12 @@ pub(crate) async fn new_udp(
     }
 
     let our_endpoint = make_endpoint(realaddr, realaddr.port());
-    let (addpending_tx, addpending_rx) = mpsc::channel(256);
-    let (gotreply_tx, gotreply_rx) = mpsc::channel(256);
 
     let udp = Arc::new(UdpTransport {
         conn,
         priv_key: priv_key.clone(),
         our_endpoint,
-        addpending_tx,
-        gotreply_tx,
+        pending: Mutex::new(PendingSet::default()),
         closing,
         nat_task: AsyncMutex::new(nat_handle),
         table: OnceLock::new(),
@@ -632,12 +656,12 @@ pub(crate) async fn new_udp(
     );
     let _ = udp.table.set(Arc::downgrade(&tab));
 
-    // Spawn event loop and read loop tasks.
+    // Spawn refresh and read loop tasks.
     let udp_loop = Arc::clone(&udp);
     let g_loop = udp.loop_tasks.guard();
     tokio::spawn(async move {
         let _g = g_loop;
-        udp_loop.run_loop(addpending_rx, gotreply_rx).await;
+        udp_loop.refresh_loop().await;
     });
 
     let udp_read = Arc::clone(&udp);
@@ -655,108 +679,63 @@ impl UdpTransport {
         self.table.get().and_then(Weak::upgrade)
     }
 
-    pub(crate) async fn register_pending<F>(
+    /// Registers `matcher` for `ptype` packets signed by `from`. It runs under the
+    /// `pending` lock, so it must not block or call back into discovery.
+    pub(crate) fn register_pending<F>(
         &self,
-        id: NodeId,
+        from: NodeId,
         ptype: u8,
-        callback: F,
-    ) -> oneshot::Receiver<Result<(), P2pError>>
+        matcher: F,
+    ) -> PendingGuard<'_>
     where
-        F: FnMut(&Packet) -> bool + Send + 'static,
+        F: FnMut(SocketAddr, &Packet) -> bool + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let mut p = Some(Pending {
-            from: id,
-            ptype,
-            deadline: Instant::now() + RESP_TIMEOUT,
-            callback: Box::new(callback),
-            errc: tx,
-            ack: Some(ack_tx),
-        });
-        let sent = tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => false,
-            res = self.addpending_tx.reserve() => {
-                match res {
-                    Ok(permit) => {
-                        if let Some(pending) = p.take() {
-                            permit.send(pending);
-                        }
-                        true
-                    }
-                    Err(_) => false,
+        let mut set = self.pending.lock();
+        let key = set.next_key;
+        set.next_key += 1;
+        if !set.closed {
+            set.list.push(PendingReply {
+                key,
+                from,
+                ptype,
+                matcher: Box::new(matcher),
+                done: tx,
+            });
+        }
+        PendingGuard {
+            set: &self.pending,
+            key,
+            done: rx,
+        }
+    }
+
+    /// Offers a reply to every request pending for its sender and type, and reports
+    /// whether there was one.
+    fn dispatch_reply(&self, from: NodeId, source: SocketAddr, ptype: u8, data: &Packet) -> bool {
+        let mut matched = false;
+        let mut set = self.pending.lock();
+        let mut i = 0;
+        while i < set.list.len() {
+            let p = &mut set.list[i];
+            if p.from == from && p.ptype == ptype {
+                matched = true;
+                if (p.matcher)(source, data) {
+                    let _ = set.list.remove(i).done.send(());
+                    continue;
                 }
             }
-        };
-        if !sent {
-            if let Some(pending) = p {
-                let _ = pending.errc.send(Err(DiscoverError::Closed.into()));
-            }
-            return rx;
+            i += 1;
         }
-        // Rendezvous with `run_loop` (matching Go's unbuffered `addpending` channel) so
-        // `p` is guaranteed registered BEFORE the caller transmits the request packet.
-        tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => {}
-            _ = ack_rx => {}
-        }
-        rx
+        matched
     }
 
-    async fn handle_reply(&self, from: NodeId, ptype: u8, data: Packet) -> bool {
-        let (tx, rx) = oneshot::channel();
-        let msg = ReplyMsg {
-            from,
-            ptype,
-            data,
-            matched: tx,
-        };
-        let sent = tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => false,
-            res = self.gotreply_tx.send(msg) => res.is_ok(),
-        };
-        if !sent {
-            return false;
-        }
-        tokio::select! {
-            biased;
-            _ = self.closing.cancelled() => false,
-            res = rx => res.unwrap_or(false),
-        }
-    }
-
-    async fn run_loop(
-        self: Arc<Self>,
-        mut addpending_rx: mpsc::Receiver<Pending>,
-        mut gotreply_rx: mpsc::Receiver<ReplyMsg>,
-    ) {
-        let mut pending: Vec<Pending> = Vec::new();
+    async fn refresh_loop(self: Arc<Self>) {
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
         refresh.tick().await; // consume immediate initial tick
-
         loop {
-            let next_timeout = pending
-                .first()
-                .map(|p| p.deadline.saturating_duration_since(Instant::now()));
-
-            let sleep_fut = async {
-                match next_timeout {
-                    Some(dur) => tokio::time::sleep(dur).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::pin!(sleep_fut);
-
             tokio::select! {
-                _ = self.closing.cancelled() => {
-                    for p in pending.drain(..) {
-                        let _ = p.errc.send(Err(DiscoverError::Closed.into()));
-                    }
-                    return;
-                }
+                _ = self.closing.cancelled() => return,
                 _ = refresh.tick() => {
                     if let Some(tab) = self.upgrade_table() {
                         let guard = self.tasks.guard();
@@ -764,40 +743,6 @@ impl UdpTransport {
                             let _g = guard;
                             tab.refresh(false).await;
                         });
-                    }
-                }
-                Some(mut p) = addpending_rx.recv() => {
-                    p.deadline = Instant::now() + RESP_TIMEOUT;
-                    let ack = p.ack.take();
-                    pending.push(p);
-                    if let Some(tx) = ack {
-                        let _ = tx.send(());
-                    }
-                }
-                Some(r) = gotreply_rx.recv() => {
-                    let mut matched = false;
-                    let mut i = 0;
-                    while i < pending.len() {
-                        if pending[i].from == r.from && pending[i].ptype == r.ptype {
-                            matched = true;
-                            if (pending[i].callback)(&r.data) {
-                                let p = pending.remove(i);
-                                let _ = p.errc.send(Ok(()));
-                                continue;
-                            }
-                        }
-                        i += 1;
-                    }
-                    let _ = r.matched.send(matched);
-                }
-                _ = &mut sleep_fut => {
-                    let now = Instant::now();
-                    let mut expired_count = 0;
-                    while expired_count < pending.len() && now >= pending[expired_count].deadline {
-                        expired_count += 1;
-                    }
-                    for p in pending.drain(..expired_count) {
-                        let _ = p.errc.send(Err(DiscoverError::Timeout.into()));
                     }
                 }
             }
@@ -838,9 +783,13 @@ impl UdpTransport {
         let (pkt, from_id, mac) = decode_packet(buf)?;
         match pkt {
             Packet::Ping(req) => self.handle_ping(req, from, from_id, mac).await,
-            Packet::Pong(req) => self.handle_pong(req, from_id).await,
+            Packet::Pong(ref req) => {
+                self.handle_reply(req.expiration, PONG_PACKET, &pkt, from, from_id)
+            }
             Packet::Findnode(req) => self.handle_findnode(req, from, from_id).await,
-            Packet::Neighbors(req) => self.handle_neighbors(req, from_id).await,
+            Packet::Neighbors(ref req) => {
+                self.handle_reply(req.expiration, NEIGHBORS_PACKET, &pkt, from, from_id)
+            }
         }
     }
 
@@ -864,10 +813,8 @@ impl UdpTransport {
         };
         let _ = self.send_packet(from, PONG_PACKET, &pong).await;
 
-        let matched = self
-            .handle_reply(from_id, PING_PACKET, Packet::Ping(req.clone()))
-            .await;
-        if !matched {
+        let tcp_port = req.from.tcp;
+        if !self.dispatch_reply(from_id, from, PING_PACKET, &Packet::Ping(req)) {
             if let Some(tab) = self.upgrade_table() {
                 if !tab.admit_inbound(from_id) {
                     zdebug!(target: targets::P2P, from_id = %from_id, "Inbound bond not admitted");
@@ -876,7 +823,7 @@ impl UdpTransport {
                 let guard = self.tasks.guard();
                 tokio::spawn(async move {
                     let _g = guard;
-                    let _ = tab.bond(true, from_id, from, req.from.tcp).await;
+                    let _ = tab.bond(true, from_id, from, tcp_port).await;
                     tab.release_inbound(from_id);
                 });
             }
@@ -884,14 +831,18 @@ impl UdpTransport {
         Ok(())
     }
 
-    async fn handle_pong(&self, req: Pong, from_id: NodeId) -> Result<(), P2pError> {
-        if expired(req.expiration) {
+    fn handle_reply(
+        &self,
+        expiration: u64,
+        ptype: u8,
+        pkt: &Packet,
+        from: SocketAddr,
+        from_id: NodeId,
+    ) -> Result<(), P2pError> {
+        if expired(expiration) {
             return Err(DiscoverError::Expired.into());
         }
-        if !self
-            .handle_reply(from_id, PONG_PACKET, Packet::Pong(req))
-            .await
-        {
+        if !self.dispatch_reply(from_id, from, ptype, pkt) {
             return Err(DiscoverError::UnsolicitedReply.into());
         }
         Ok(())
@@ -930,25 +881,12 @@ impl UdpTransport {
         }
         Ok(())
     }
-
-    async fn handle_neighbors(&self, req: Neighbors, from_id: NodeId) -> Result<(), P2pError> {
-        if expired(req.expiration) {
-            return Err(DiscoverError::Expired.into());
-        }
-        if !self
-            .handle_reply(from_id, NEIGHBORS_PACKET, Packet::Neighbors(req))
-            .await
-        {
-            return Err(DiscoverError::UnsolicitedReply.into());
-        }
-        Ok(())
-    }
 }
 
 impl Transport for UdpTransport {
     fn ping(&self, to_id: NodeId, to_addr: SocketAddr) -> BoxFuture<'_, Result<(), P2pError>> {
         Box::pin(async move {
-            let rx = self.register_pending(to_id, PONG_PACKET, |_| true).await;
+            let mut pending = self.register_pending(to_id, PONG_PACKET, |_, _| true);
             let req = Ping {
                 version: VERSION,
                 from: self.our_endpoint.clone(),
@@ -956,16 +894,17 @@ impl Transport for UdpTransport {
                 expiration: future_expiration(),
             };
             let _ = self.send_packet(to_addr, PING_PACKET, &req).await;
-            rx.await
-                .unwrap_or_else(|_| Err(DiscoverError::Closed.into()))
+            pending.wait(RESP_TIMEOUT).await?;
+            Ok(())
         })
     }
 
     fn waitping(&self, from_id: NodeId) -> BoxFuture<'_, Result<(), P2pError>> {
         Box::pin(async move {
-            let rx = self.register_pending(from_id, PING_PACKET, |_| true).await;
-            rx.await
-                .unwrap_or_else(|_| Err(DiscoverError::Closed.into()))
+            self.register_pending(from_id, PING_PACKET, |_, _| true)
+                .wait(RESP_TIMEOUT)
+                .await?;
+            Ok(())
         })
     }
 
@@ -977,25 +916,18 @@ impl Transport for UdpTransport {
     ) -> BoxFuture<'_, (Vec<Node>, Option<P2pError>)> {
         Box::pin(async move {
             let collected = Arc::new(Mutex::new(Vec::<Node>::with_capacity(BUCKET_SIZE)));
-            let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
             let col_cb = Arc::clone(&collected);
-            let rec_cb = Arc::clone(&received);
-            let rx = self
-                .register_pending(to_id, NEIGHBORS_PACKET, move |pkt| {
-                    if let Packet::Neighbors(ref reply) = *pkt {
-                        let mut guard = col_cb.lock();
-                        for rn in &reply.nodes {
-                            rec_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            if let Some(n) = node_from_rpc(rn) {
-                                guard.push(n);
-                            }
-                        }
-                        return rec_cb.load(std::sync::atomic::Ordering::Acquire) >= BUCKET_SIZE;
-                    }
-                    false
-                })
-                .await;
+            let mut received = 0usize;
+            let mut pending = self.register_pending(to_id, NEIGHBORS_PACKET, move |_, pkt| {
+                let Packet::Neighbors(reply) = pkt else {
+                    return false;
+                };
+                received += reply.nodes.len();
+                col_cb
+                    .lock()
+                    .extend(reply.nodes.iter().filter_map(node_from_rpc));
+                received >= BUCKET_SIZE
+            });
 
             let req = Findnode {
                 target,
@@ -1003,10 +935,7 @@ impl Transport for UdpTransport {
             };
             let _ = self.send_packet(to_addr, FINDNODE_PACKET, &req).await;
 
-            let err = rx
-                .await
-                .unwrap_or_else(|_| Err(DiscoverError::Closed.into()))
-                .err();
+            let err = pending.wait(RESP_TIMEOUT).await.err().map(P2pError::from);
             let nodes = std::mem::take(&mut *collected.lock());
             (nodes, err)
         })
@@ -1015,6 +944,11 @@ impl Transport for UdpTransport {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.closing.cancel();
+            {
+                let mut pending = self.pending.lock();
+                pending.closed = true;
+                pending.list.clear();
+            }
             self.conn.close();
             if let Some(jh) = self.nat_task.lock().await.take() {
                 let _ = jh.await;
@@ -1152,12 +1086,12 @@ mod tests {
 
         fn waitping(&self, id: NodeId) -> BoxFuture<'_, Result<(), P2pError>> {
             Box::pin(async move {
-                let rx = self.udp.register_pending(id, PING_PACKET, |_| true).await;
+                let mut pending = self.udp.register_pending(id, PING_PACKET, |_, _| true);
                 if let Some(cb) = self.ping_wanted.lock().clone() {
                     cb(id);
                 }
-                rx.await
-                    .unwrap_or_else(|_| Err(DiscoverError::Closed.into()))
+                pending.wait(RESP_TIMEOUT).await?;
+                Ok(())
             })
         }
 
