@@ -846,3 +846,18 @@ New: `zenon-vm` `supervisor::tests::{missing_snapshots_are_internal_errors, a_st
 | `zenon-consensus` `seal_verifier::tests::seal_verifier_valid_producer_and_pr350_error_classification` | A timestamp between two slots is a consensus error, which nobody is blamed for | `SealError::NoProducerElected`, and `verify_producer` answers `false`: the momentum is invalid (`engine/legacy_dpos.go:283-307`). The same without an active pillar or a momentum to elect from. A time before genesis stays an error |
 
 New: `zenon-protocol` `chain_bridge::tests::insert_chain_writes_nothing_after_canonical_state_uncertain`, `pipeline::tests::reconcile_does_not_remember_a_verdict_on_the_body`; `zenon-node` `protocol_mock_tests.rs::{test_insert_chain_momentum_between_two_slots_is_held_against_the_peer, test_insert_chain_side_chain_cuts_pending_blocks_only_where_they_became_invalid}`.
+
+### 16.6 New: The Pending Pool and an Import Together
+
+Situations that need the pool's reorg window, the prices and the import rules at the same time. All
+in `zenon-node` `protocol_mock_tests.rs` unless noted.
+
+| Situation | Test |
+|---|---|
+| A momentum lists a block the pool still holds although it no longer pays the price | `test_insert_chain_refuses_an_underpriced_block_the_pool_holds` |
+| A block of the pool is served with forged `base_plasma`/`total_plasma` | `test_insert_chain_stores_the_real_plasma_of_a_block_served_with_forged_plasma`. That the 8 MiB bound leaves these fields out is in `zenon-vm` `verifier::momentum::tests::content_byte_bound_exact_and_over`, since a real momentum of that size needs hundreds of 16 KiB blocks |
+| The work price is at `u64::MAX` in the pool, the selector and the verifier | `test_insert_chain_work_price_at_its_limit`; for the updater `zenon-pillar` `worker_updater_test.rs::test_update_fused_plasma` (blocks can't bring the fusion price there) |
+| A side chain wins that activates dynamic plasma, with forbidden sends pending and publishes waiting | `test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules` |
+| A side chain fails after the rollback with a publish waiting | `test_insert_chain_publish_waits_for_a_failing_side_chain_and_succeeds` |
+| The chain state is uncertain with a publish waiting | `zenon-protocol` `chain_bridge::tests::insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain` |
+| A contract receive with plasma, the real one being in the pool, around the renewal height | `test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one` |

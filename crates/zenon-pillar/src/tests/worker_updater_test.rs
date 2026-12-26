@@ -24,7 +24,7 @@ fn test_update_fused_plasma() {
         max_base_plasma_in_momentum: DEFAULT_MAX_BASE_PLASMA_IN_MOMENTUM,
         ..Default::default()
     };
-    for work_price in [1000u64, 2500] {
+    for work_price in [1000u64, 2500, u64::MAX] {
         for fusion_price in [1000u64, 1001, 1100, 3750, 4120, 379069] {
             let plasma = DynamicPlasma::new(
                 &Momentum {
@@ -67,6 +67,11 @@ fn test_update_fused_plasma() {
                 assert_eq!(err, VmError::NotEnoughPlasma);
             }
         }
+    }
+    // No plasma buys an update at the highest price there can be.
+    for base_plasma in [1000, EMBEDDED_W_DOUBLE_RESPONSE, u64::MAX] {
+        let res = update_fused_plasma(base_plasma, u64::MAX, u64::MAX - 1);
+        assert_eq!(res, Err(VmError::NotEnoughPlasma), "base {base_plasma}");
     }
 }
 

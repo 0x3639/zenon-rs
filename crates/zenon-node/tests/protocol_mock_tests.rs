@@ -16,28 +16,34 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{ACCOUNT_BLOCK_BASE_PLASMA, PILLAR_QSR_STAKE_BASE_AMOUNT};
 use zenon_abi::definition::{
-    ABI_PILLARS, ABI_PLASMA, ABI_SPORK, CANCEL_FUSE_METHOD_NAME, COLLECT_REWARD_METHOD_NAME,
-    DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT,
+    ABI_BRIDGE, ABI_PILLARS, ABI_PLASMA, ABI_SPORK, CANCEL_FUSE_METHOD_NAME,
+    COLLECT_REWARD_METHOD_NAME, DEPOSIT_QSR_METHOD_NAME, FUSE_METHOD_NAME,
+    MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT, REMOVE_TOKEN_PAIR_METHOD_NAME,
     SET_VARIABLES_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
+    UPDATE_WRAP_REQUEST_METHOD_NAME,
 };
 use zenon_chain::cache::ROLLBACK_CACHE_SIZE;
 use zenon_chain::momentum::{MomentumStore, ACCOUNT_STORE_PREFIX};
 use zenon_chain::store::{apply_patch, write_frontier_entry};
-use zenon_chain::{Chain, ChainTestHooks, Genesis as _, MomentumEventListener};
+use zenon_chain::{
+    AdmissionWaitPolicy, Chain, ChainError, ChainTestHooks, Genesis as _, MomentumEventListener,
+    PriceGrace,
+};
 use zenon_common::errors::fail_if_err;
 use zenon_common::math::{WireInt, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
-    Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
-    SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
+    Address, Hash, HashHeight, BRIDGE_CONTRACT, PILLAR_CONTRACT, PLASMA_CONTRACT,
+    QSR_TOKEN_STANDARD, SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::{Consensus, ConsensusVerifier};
 use zenon_genesis::config::make_embedded_genesis_config;
@@ -49,11 +55,12 @@ use zenon_node::mock::{
 use zenon_node::zenon::Zenon;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumContent,
-    MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    MomentumTransaction, Nonce, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 use zenon_p2p::BoxFuture;
-use zenon_pow::dp::{max_contract_blocks, MIN_RESOURCE_PRICE};
+use zenon_pow::dp::{max_contract_blocks, DynamicPlasma, MIN_RESOURCE_PRICE};
+use zenon_pow::pow::{get_data_hash, get_pow_nonce};
 use zenon_protocol::attribution::BatchAttribution;
 use zenon_protocol::blocks_reply::{build_blocks_reply, read_served_momentum};
 use zenon_protocol::downloader::{
@@ -3562,6 +3569,32 @@ async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_t
 // 11. zz_sec_descendant_gate_test.go
 // =============================================================================
 
+/// A bridge with its own supervisor for which the contract-receive rules start at `rule_height`.
+fn bridge_with_rule_height(z: &Arc<MockZenonImpl>, rule_height: u64) -> Arc<ChainBridgeImpl> {
+    let mut params = (*z.params()).clone();
+    params.community_spork_address_renewal_start_height = rule_height;
+    let params = Arc::new(params);
+    let supervisor = Arc::new(new_supervisor_with_params(
+        Some(z.chain()),
+        Some(z.consensus()),
+        Arc::clone(&params),
+    ));
+    let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
+        z.chain(),
+        Some(z.consensus()),
+        make_canonical_plasma_fn(Arc::clone(&params)),
+        params,
+    ));
+    Arc::new(new_chain_bridge_with_clock(
+        z.chain(),
+        Arc::new(ConsensusVerifierAdapter(z.consensus())),
+        verifier,
+        supervisor,
+        panic_fatal_handler(),
+        tokio_now(),
+    ))
+}
+
 #[test]
 fn test_sec_contract_receive_rules_across_rule_height() {
     let mut base_params = ProtocolParams::alphanet();
@@ -3704,34 +3737,8 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     );
     rollback_to(tampered_momentum.previous());
 
-    // Helper building a fresh bridge + supervisor with a custom per-instance rule height.
-    let bridge_with_rule_height = |rule_height: u64| -> Arc<ChainBridgeImpl> {
-        let mut p = (*z.params()).clone();
-        p.community_spork_address_renewal_start_height = rule_height;
-        let p = Arc::new(p);
-        let sup = Arc::new(new_supervisor_with_params(
-            Some(z.chain()),
-            Some(z.consensus()),
-            Arc::clone(&p),
-        ));
-        let ver: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
-            z.chain(),
-            Some(z.consensus()),
-            make_canonical_plasma_fn(Arc::clone(&p)),
-            p,
-        ));
-        Arc::new(new_chain_bridge_with_clock(
-            z.chain(),
-            Arc::new(ConsensusVerifierAdapter(z.consensus())),
-            ver,
-            sup,
-            panic_fatal_handler(),
-            tokio_now(),
-        ))
-    };
-
     // 4. At the rule height -> rejected!
-    let at_rule = bridge_with_rule_height(tampered_momentum.height);
+    let at_rule = bridge_with_rule_height(&z, tampered_momentum.height);
     assert!(at_rule.insert_chain(&[Arc::clone(&detailed)]).1.is_some());
     assert_eq!(
         z.chain()
@@ -3745,7 +3752,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     // 5. Offering tampered receive to pool first still fails and momentum is still rejected!
     assert!(at_rule.add_account_blocks(&[tampered.clone()]).is_err());
     assert!(!pool_holds(&tampered));
-    let at_rule_fresh = bridge_with_rule_height(tampered_momentum.height);
+    let at_rule_fresh = bridge_with_rule_height(&z, tampered_momentum.height);
     assert!(at_rule_fresh
         .insert_chain(&[Arc::clone(&detailed)])
         .1
@@ -3760,7 +3767,7 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     );
 
     // 6. One below the rule height -> accepted again!
-    let below_rule = bridge_with_rule_height(tampered_momentum.height + 1);
+    let below_rule = bridge_with_rule_height(&z, tampered_momentum.height + 1);
     assert!(below_rule.insert_chain(&[detailed]).1.is_none());
     assert_eq!(
         z.chain()
@@ -3821,7 +3828,7 @@ fn build_signed_extension_momentum(
         .iter()
         .map(|h| by_id[&h.identifier()].clone())
         .collect();
-    let template = Momentum {
+    let mut template = Momentum {
         version: frontier.version,
         chain_identifier: frontier.chain_identifier,
         previous_hash: frontier.hash,
@@ -3830,6 +3837,13 @@ fn build_signed_extension_momentum(
         content,
         ..Momentum::default()
     };
+    if frontier.version >= DYNAMIC_PLASMA_MOMENTUM_VERSION {
+        let store = chain.get_frontier_momentum_store().unwrap();
+        let plasma = DynamicPlasma::new(&frontier, store.get_plasma_variables().unwrap());
+        let used = plasma.compute_total_base_plasma(&ordered);
+        template.next_fusion_price = plasma.next_fusion_price(used.fusion);
+        template.next_work_price = plasma.next_work_price(used.pow);
+    }
     let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
     let elected = elected_key(z, next_ts);
     let signer = kp_signer(&elected);
@@ -5769,6 +5783,653 @@ fn test_insert_chain_post_commit_failure_counts_committed_prefix() {
         expect_frontier_at(&f.z.chain(), &f.fork.last().unwrap().momentum);
         f.z.stop_panic();
     }
+}
+
+// =============================================================================
+// 13. The pending pool and the import of a peer's momentums together
+//     (go-zenon-v1 #101, #107, #151, #156)
+// =============================================================================
+
+/// The sends of the spork address that create a spork and activate it.
+fn create_spork(z: &MockZenonImpl, name: &str) -> Hash {
+    spork_call(
+        z,
+        SPORK_CREATE_METHOD_NAME,
+        &[name.into(), "a description".into()],
+    )
+}
+
+fn activate_spork(z: &MockZenonImpl, id: Hash) {
+    spork_call(z, SPORK_ACTIVATE_METHOD_NAME, &[id.into()]);
+}
+
+fn spork_call(z: &MockZenonImpl, method: &str, args: &[AbiValue]) -> Hash {
+    let call = AccountBlock {
+        address: g::SPORK.address,
+        to_address: SPORK_CONTRACT,
+        data: ABI_SPORK.pack_method(method, args).unwrap(),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(call, None, SKIP_VM_CHANGES)
+        .unwrap()
+        .hash
+}
+
+fn frontier_momentum(z: &MockZenonImpl) -> Momentum {
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    store.get_frontier_momentum().unwrap().unwrap()
+}
+
+/// A chain under dynamic plasma with the least room in a momentum. `fused_target` and
+/// `work_target` are what a momentum may use before prices rise, up to twofold each time. One that
+/// uses nothing brings them back to the minimum.
+fn setup_volatile_prices(fused_target: u64, work_target: u64) -> Arc<MockZenonImpl> {
+    let (z, _) = setup_dynamic_plasma_chain();
+    let call = z.call_contract(AccountBlock {
+        address: g::SPORK.address,
+        to_address: PLASMA_CONTRACT,
+        data: ABI_PLASMA
+            .pack_method(
+                SET_VARIABLES_METHOD_NAME,
+                &[
+                    AbiValue::Uint64(MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT),
+                    AbiValue::Uint64(fused_target),
+                    AbiValue::Uint64(work_target),
+                    AbiValue::Uint8(100),
+                    AbiValue::Uint8(1),
+                ],
+            )
+            .unwrap(),
+        ..AccountBlock::default()
+    });
+    for _ in 0..4 {
+        z.insert_new_momentum();
+    }
+    call.expect_error(None);
+    let frontier = frontier_momentum(&z);
+    assert_eq!(
+        (frontier.next_fusion_price, frontier.next_work_price),
+        (MIN_RESOURCE_PRICE, MIN_RESOURCE_PRICE)
+    );
+    z
+}
+
+/// A transfer of one ZNN unit to USER2.
+fn transfer(from: &KeyPair) -> AccountBlock {
+    AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: from.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(1_i64),
+        ..AccountBlock::default()
+    }
+}
+
+fn generate(
+    z: &MockZenonImpl,
+    from: &KeyPair,
+    mut template: AccountBlock,
+) -> Result<AccountBlockTransaction, VmExecError> {
+    z.supervisor()
+        .generate_from_template(&mut template, Some(&*kp_signer(from)))
+}
+
+fn insert_pending(z: &MockZenonImpl, tx: AccountBlockTransaction) -> Result<(), ChainError> {
+    let chain = z.chain();
+    let insert = chain.acquire_insert("test pending block");
+    chain.add_account_block_transaction(&insert, tx)
+}
+
+/// The pool holds exactly `blocks`, with these bytes.
+fn expect_pending(z: &MockZenonImpl, blocks: &[&AccountBlock]) {
+    let pending = z.chain().get_all_uncommitted_account_blocks();
+    assert_eq!(pending.len(), blocks.len());
+    for block in blocks {
+        assert!(
+            pending.iter().any(|pending| pending.equal_bytes(block)),
+            "{block:?} is not among {pending:?}"
+        );
+    }
+}
+
+fn confirmed(z: &MockZenonImpl, block: &AccountBlock) -> AccountBlock {
+    assert_eq!(
+        z.chain()
+            .get_patch(block.address, block.identifier())
+            .map(|_| "pending"),
+        None
+    );
+    let store = z.chain().get_frontier_account_store(block.address);
+    store.by_height(block.height).unwrap().expect("confirmed")
+}
+
+fn roll_back_to(z: &MockZenonImpl, id: HashHeight) {
+    let chain = z.chain();
+    let insert = chain.acquire_insert("test rollback");
+    chain.rollback_to(&insert, id).unwrap();
+    chain.rollback_cache_to(&insert, id).unwrap();
+}
+
+/// The elected producer's momentum on top of the frontier with one block it was never executed
+/// with, which is all a check before execution needs.
+fn momentum_listing(z: &Arc<MockZenonImpl>, block: &AccountBlock) -> Arc<DetailedMomentum> {
+    let previous = frontier_momentum(z);
+    let mut momentum = unsigned_momentum(&previous, previous.height + 1);
+    momentum.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
+    momentum.next_fusion_price = MIN_RESOURCE_PRICE;
+    momentum.next_work_price = MIN_RESOURCE_PRICE;
+    momentum.content = MomentumContent::new(std::slice::from_ref(block));
+    let producer = elected_key(z, momentum.timestamp_time());
+    Arc::new(DetailedMomentum {
+        momentum: signed_by(momentum, &producer),
+        account_blocks: vec![block.clone()],
+    })
+}
+
+/// The pool may keep a block that does not pay the current price, because the price rose or
+/// because the block was made one momentum ago. A momentum may not list it all the same.
+#[test]
+fn test_insert_chain_refuses_an_underpriced_block_the_pool_holds() {
+    let too_cheap = VerifierError::MBlockPriceTooSmall.to_string();
+    for price_grace in [false, true] {
+        let z = setup_volatile_prices(1, MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT - 1);
+        let cheap = generate(&z, &g::USER3, transfer(&g::USER3)).unwrap();
+        let block = cheap.block.clone();
+        if price_grace {
+            z.insert_send_block(transfer(&g::USER1), None, SKIP_VM_CHANGES);
+            z.insert_new_momentum();
+            insert_pending(&z, cheap).unwrap();
+        } else {
+            // Better paid blocks fill the momentum.
+            insert_pending(&z, cheap).unwrap();
+            for _ in 0..MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT / ACCOUNT_BLOCK_BASE_PLASMA {
+                let well_paid = AccountBlock {
+                    fused_plasma: 2 * ACCOUNT_BLOCK_BASE_PLASMA,
+                    ..transfer(&g::USER1)
+                };
+                z.insert_send_block(well_paid, None, SKIP_VM_CHANGES);
+            }
+            z.insert_new_momentum();
+        }
+        assert_eq!(
+            frontier_momentum(&z).next_fusion_price,
+            2 * MIN_RESOURCE_PRICE
+        );
+        expect_pending(&z, &[&block]);
+        let before = snapshot_chain(&z.chain());
+
+        let detailed = momentum_listing(&z, &block);
+        let altered = clone_detailed_with(&detailed, |d| {
+            d.account_blocks[0].amount = WireInt::from(2_i64);
+        });
+        let (counting, _, bridge) = new_side_chain_bridge(&z);
+        let insert = |d: &Arc<DetailedMomentum>| {
+            let (_, err) = bridge.insert_chain(&[Arc::clone(d)]);
+            assert_eq!(counting.rollbacks(), 0);
+            assert!(counting.force_added().is_empty());
+            expect_chain_equals(&z.chain(), &before);
+            expect_pending(&z, &[&block]);
+            let err = err.expect("an underpriced block");
+            assert!(err.quarantines_peer(), "got {err}");
+            err
+        };
+
+        // An altered body says nothing about the momentum, so it is checked every time.
+        for _ in 0..2 {
+            let err = insert(&altered);
+            assert!(uncommitted_body(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&too_cheap), "got {err}");
+            assert!(bridge.rejected_candidates().is_empty());
+        }
+        let err = insert(&detailed);
+        assert!(side_chain_rejected(&err).is_some(), "got {err}");
+        assert!(err.to_string().contains(&too_cheap), "got {err}");
+        assert!(!err.is_side_chain_known_invalid());
+        assert!(insert(&detailed).is_side_chain_known_invalid());
+        z.stop_panic();
+    }
+}
+
+/// No hash covers the plasma fields of a block, so a peer can put anything there. What is stored
+/// is what the block used, whether the pool holds the block or not.
+#[test]
+fn test_insert_chain_stores_the_real_plasma_of_a_block_served_with_forged_plasma() {
+    for z in [new_mock_zenon(), setup_dynamic_plasma_chain().0] {
+        let parent = frontier_momentum(&z).identifier();
+        let sends = [&*g::USER1, &*g::USER3]
+            .map(|from| generate(&z, from, transfer(from)).expect("generate a transfer"));
+        let detailed = build_signed_extension_momentum(&z, sends.to_vec());
+        let (_, _, bridge) = new_side_chain_bridge(&z);
+        for held_by_the_pool in [true, false] {
+            for forged in [0, 1, u64::MAX] {
+                expect_pending(&z, &[]);
+                if held_by_the_pool {
+                    for send in &sends {
+                        insert_pending(&z, send.clone()).unwrap();
+                    }
+                }
+                let served = clone_detailed_with(&detailed, |d| {
+                    for block in &mut d.account_blocks {
+                        (block.base_plasma, block.total_plasma) = (forged, forged);
+                    }
+                });
+                let (_, err) = bridge.insert_chain(&[served]);
+                assert!(err.is_none(), "{err:?}");
+                expect_frontier_at(&z.chain(), &detailed.momentum);
+                for AccountBlockTransaction { block, .. } in &sends {
+                    assert_eq!(block.base_plasma, ACCOUNT_BLOCK_BASE_PLASMA);
+                    assert!(confirmed(&z, block).equal_bytes(block));
+                }
+                roll_back_to(&z, parent);
+            }
+        }
+        z.stop_panic();
+    }
+}
+
+/// `SetVariables` accepts parameters under which blocks that pay in fused plasma and carry a little
+/// work double the price of work up to `u64::MAX` (`zenon_pow::dp`). The chain goes on there.
+#[test]
+fn test_insert_chain_work_price_at_its_limit() {
+    // Two units of plasma, twice of what a momentum may use.
+    const WORK: u64 = 3_000;
+    let z = setup_volatile_prices(MAX_BASE_PLASMA_IN_MOMENTUM_LOWER_LIMIT - 1, 1);
+    let send = |from: &KeyPair, fused_plasma: u64, difficulty: u64| {
+        let store = z.chain().get_frontier_account_store(from.address);
+        let previous = store.identifier().unwrap();
+        let nonce = match difficulty {
+            0 => Nonce::ZERO,
+            _ => get_pow_nonce(difficulty, get_data_hash(from.address, previous.hash)),
+        };
+        let template = AccountBlock {
+            fused_plasma,
+            difficulty,
+            nonce,
+            ..transfer(from)
+        };
+        generate(&z, from, template).unwrap()
+    };
+    let base = ACCOUNT_BLOCK_BASE_PLASMA;
+    let work_price = || frontier_momentum(&z).next_work_price;
+    let produce = || {
+        for from in [&*g::USER1, &*g::USER2] {
+            insert_pending(&z, send(from, base, WORK)).unwrap();
+        }
+        z.insert_new_momentum();
+    };
+    let start = frontier_momentum(&z).height;
+    while work_price() < u64::MAX {
+        let before = work_price();
+        produce();
+        assert_eq!(work_price(), before.saturating_mul(2));
+    }
+    produce();
+    assert_eq!(work_price(), u64::MAX);
+    let at_limit = frontier_momentum(&z);
+    assert_eq!(at_limit.next_fusion_price, MIN_RESOURCE_PRICE);
+
+    // The pool: work is worth next to nothing, so it can't stand in for one unit of fused plasma.
+    let cheap = send(&g::USER3, base - 1, WORK);
+    let listing_cheap = momentum_listing(&z, &cheap.block);
+    let err = insert_pending(&z, cheap).unwrap_err();
+    assert!(matches!(err, ChainError::BlockPriceTooSmall), "got {err}");
+    let paid = [&*g::USER3, &*g::USER4, &*g::USER5].map(|from| send(from, base, 0));
+    for transaction in &paid {
+        insert_pending(&z, transaction.clone()).unwrap();
+    }
+
+    // The selector takes them, and without work the price falls again.
+    z.insert_new_momentum();
+    let after = frontier_momentum(&z);
+    assert_eq!(after.content.len(), paid.len());
+    assert_eq!(after.next_work_price, MIN_RESOURCE_PRICE);
+
+    // The verifier: the same momentums again, as a peer serves them.
+    let produced = snapshot_chain(&z.chain());
+    let branch = prefetch_above(&z, start, after.height);
+    roll_back_to(&z, momentum_at(&z.chain(), start).identifier());
+    let (_, _, bridge) = new_side_chain_bridge(&z);
+    let import = |detailed: &[Arc<DetailedMomentum>]| {
+        let (_, err) = bridge.insert_chain(detailed);
+        assert!(err.is_none(), "{err:?}");
+    };
+    let refused = |detailed: Arc<DetailedMomentum>, verdict: VerifierError| {
+        let err = bridge.insert_chain(&[detailed]).1.expect("refusal");
+        assert!(side_chain_rejected(&err).is_some(), "got {err}");
+        assert!(err.to_string().contains(&verdict.to_string()), "got {err}");
+    };
+    let [below_limit @ .., last_at_limit, after] = &branch[..] else {
+        panic!("got {} momentums", branch.len());
+    };
+    import(below_limit);
+    let mut one_less = at_limit.clone();
+    one_less.next_work_price -= 1;
+    let one_less = signed_by(one_less, &pillar_key(at_limit.producer()));
+    refused(
+        clone_detailed_with(last_at_limit, |d| d.momentum = one_less),
+        VerifierError::MWorkPriceMismatch {
+            have: u64::MAX,
+            want: u64::MAX - 1,
+        },
+    );
+    import(std::slice::from_ref(last_at_limit));
+    refused(listing_cheap, VerifierError::MBlockPriceTooSmall);
+    import(std::slice::from_ref(after));
+    expect_chain_equals(&z.chain(), &produced);
+    z.stop_panic();
+}
+
+/// Starts publishes in the middle of the next reorg and holds the reorg up until all of them wait
+/// for it to end.
+struct PublishDuringReorg {
+    chain: Weak<Chain>,
+    publishes: Mutex<Vec<Publish>>,
+    publishers: Mutex<Vec<JoinHandle<PublishResult>>>,
+}
+
+type Publish = Box<dyn FnOnce() -> PublishResult + Send>;
+type PublishResult = Result<AccountBlock, VmExecError>;
+
+impl PublishDuringReorg {
+    fn attach(z: &MockZenonImpl, publishes: Vec<Publish>) -> Arc<Self> {
+        let listener = Arc::new(Self {
+            chain: Arc::downgrade(&z.chain()),
+            publishes: Mutex::new(publishes),
+            publishers: Mutex::new(Vec::new()),
+        });
+        let registered: Arc<dyn MomentumEventListener> = listener.clone();
+        z.chain().register(registered);
+        listener
+    }
+
+    fn results(&self) -> Vec<PublishResult> {
+        let publishers = std::mem::take(&mut *self.publishers.lock());
+        assert!(!publishers.is_empty(), "no reorg took place");
+        let join = |publisher: JoinHandle<_>| publisher.join().expect("publisher");
+        publishers.into_iter().map(join).collect()
+    }
+}
+
+impl MomentumEventListener for PublishDuringReorg {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        if publishes.is_empty() {
+            return;
+        }
+        let publishers: Vec<_> = publishes.into_iter().map(thread::spawn).collect();
+        let pool = self.chain.upgrade().expect("chain").account_pool();
+        while pool.admissions_waiting_on_reorg() < publishers.len() {
+            let early = publishers.iter().any(JoinHandle::is_finished);
+            assert!(!early, "a publish did not wait for the reorg");
+            thread::yield_now();
+        }
+        self.publishers.lock().extend(publishers);
+    }
+}
+
+/// Admits the block `make` returns, as `ledger.publishRawTransaction` does: everything it is
+/// checked against is read again in each attempt.
+fn publish(
+    z: &Arc<MockZenonImpl>,
+    make: impl Fn(&MockZenonImpl) -> Result<AccountBlockTransaction, VmExecError> + Send + 'static,
+) -> Publish {
+    let z = Arc::clone(z);
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        ..AdmissionWaitPolicy::default()
+    };
+    Box::new(move || {
+        z.chain().admit_account_block(policy, |attempt| {
+            let transaction = make(&z)?;
+            let block = transaction.block.clone();
+            attempt.insert("test publish", transaction, PriceGrace::Strict)?;
+            Ok(block)
+        })
+    })
+}
+
+/// A side chain that fails half-way leaves the pool as it was, and a publish that came in meanwhile
+/// succeeds. The pool is full, so the publish takes the place of the account that came first.
+#[test]
+fn test_insert_chain_publish_waits_for_a_failing_side_chain_and_succeeds() {
+    let z = new_mock_zenon_with_params(
+        ProtocolParams::alphanet().with_uncommitted_pool_limits(3, 100, 0),
+    );
+    z.insert_momentums_to(7);
+    let original = snapshot_chain(&z.chain());
+    let fork = build_fork(&z, 5, 6, 1);
+    let pending = [&*g::USER4, &*g::USER3, &*g::USER4, &*g::USER1, &*g::USER3]
+        .map(|from| z.insert_send_block(transfer(from), None, SKIP_VM_CHANGES));
+    let pending = pending.map(Option::unwrap);
+    let sent = generate(&z, &g::USER5, transfer(&g::USER5)).unwrap().block;
+
+    // Fails on its second momentum, when the first one is on the chain already.
+    let mut candidates = fork.clone();
+    candidates.extend(invalid_tail(fork[0].momentum.clone(), 8));
+    let (counting, _, bridge) = new_side_chain_bridge(&z);
+    let block = sent.clone();
+    let publish = publish(&z, move |z| z.supervisor().apply_block(&mut block.clone()));
+    let publisher = PublishDuringReorg::attach(&z, vec![publish]);
+    let (failed, err) = bridge.insert_chain(&candidates);
+    assert!(err.is_some());
+    assert_eq!((failed, counting.rollbacks()), (1, 2));
+    expect_chain_equals(&z.chain(), &original);
+
+    let [published] = &publisher.results()[..] else {
+        panic!("one publish");
+    };
+    assert_eq!(published.as_ref().unwrap().hash, sent.hash);
+    expect_pending(&z, &[&pending[1], &pending[3], &pending[4], &sent]);
+    let of_user3 = z
+        .chain()
+        .get_uncommitted_account_blocks_by_address(g::USER3.address);
+    assert_eq!(of_user3[1].hash, pending[4].hash);
+    z.stop_panic();
+}
+
+/// The side chain that wins puts dynamic plasma in force. Sends its stricter rules forbid are not
+/// left over from before, and a publish that waited is checked under those rules.
+#[test]
+fn test_insert_chain_side_chain_that_activates_dynamic_plasma_applies_its_send_rules() {
+    const FORK_POINT: u64 = 12;
+    let create_both = |z: &MockZenonImpl| {
+        let ids = ["bridge", "dynamic-plasma"].map(|name| create_spork(z, name));
+        z.insert_new_momentum();
+        ids
+    };
+    let (bridge_id, dynamic_plasma_id) = {
+        let probe = new_mock_zenon();
+        let [bridge, dynamic_plasma] = create_both(&probe);
+        probe.stop_panic();
+        (bridge, dynamic_plasma)
+    };
+    let params = ProtocolParams::alphanet()
+        .with_spork_override(SporkKind::BridgeAndLiquidity, bridge_id)
+        .with_spork_override(SporkKind::DynamicPlasma, dynamic_plasma_id);
+    let dynamic_plasma = params.spork_ids.dynamic_plasma;
+    let [z, other] = [(); 2].map(|()| {
+        let z = new_mock_zenon_with_params(params.clone());
+        assert_eq!(create_both(&z), [bridge_id, dynamic_plasma_id]);
+        activate_spork(&z, bridge_id);
+        z.insert_momentums_to(FORK_POINT);
+        z
+    });
+    let fork_point = frontier_momentum(&z).identifier();
+    assert_eq!(frontier_momentum(&other).identifier(), fork_point);
+    activate_spork(&other, dynamic_plasma_id);
+    other.insert_momentums_to(FORK_POINT + 10);
+    let fork = prefetch_above(&other, FORK_POINT, FORK_POINT + 10);
+    other.stop_panic();
+    z.insert_momentums_to(FORK_POINT + 2);
+
+    let to_bridge = |from: &KeyPair, method, args: &[AbiValue]| AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: from.address,
+        to_address: BRIDGE_CONTRACT,
+        data: ABI_BRIDGE.pack_method(method, args).unwrap(),
+        ..AccountBlock::default()
+    };
+    let remove_zero_token = |from: &KeyPair| {
+        let token_address = "0x1111111111111111111111111111111111111111";
+        let args = [
+            1u32.into(),
+            1u32.into(),
+            ZERO_TOKEN_STANDARD.into(),
+            token_address.into(),
+        ];
+        to_bridge(from, REMOVE_TOKEN_PAIR_METHOD_NAME, &args)
+    };
+    // 65 zero bytes in base64, and line feeds that decoding skips.
+    let long_signature = format!("{}={}", "A".repeat(87), "\n".repeat(8));
+    let oversized_signature = |from: &KeyPair| {
+        let args = [Hash::new(b"request").into(), long_signature.as_str().into()];
+        to_bridge(from, UPDATE_WRAP_REQUEST_METHOD_NAME, &args)
+    };
+
+    // All of them are fine so far, whichever momentum they acknowledge.
+    for acknowledged in [fork_point, frontier_momentum(&z).identifier()] {
+        for (from, send) in [
+            (&*g::USER1, remove_zero_token(&g::USER1)),
+            (&*g::USER3, oversized_signature(&g::USER3)),
+        ] {
+            let send = AccountBlock {
+                momentum_acknowledged: acknowledged,
+                ..send
+            };
+            let transaction = generate(&z, from, send).unwrap();
+            insert_pending(&z, transaction).unwrap();
+        }
+    }
+    assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 4);
+    let signed_before = |momentum_acknowledged| {
+        let send = AccountBlock {
+            momentum_acknowledged,
+            ..transfer(&g::USER4)
+        };
+        let block = generate(&z, &g::USER4, send).unwrap().block;
+        publish(&z, move |z| z.supervisor().apply_block(&mut block.clone()))
+    };
+    let new_send = |from: &'static KeyPair, send: AccountBlock| {
+        generate(&z, from, send.clone()).expect("allowed so far");
+        publish(&z, move |z| generate(z, from, send.clone()))
+    };
+    let publishes = vec![
+        new_send(&g::USER4, remove_zero_token(&g::USER4)),
+        new_send(&g::USER4, oversized_signature(&g::USER4)),
+        signed_before(fork_point),
+        signed_before(frontier_momentum(&z).identifier()),
+        new_send(&g::USER5, transfer(&g::USER5)),
+    ];
+
+    let (counting, _, bridge) = new_side_chain_bridge(&z);
+    let publisher = PublishDuringReorg::attach(&z, publishes);
+    let (_, err) = bridge.insert_chain(&fork);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(counting.rollbacks(), 1);
+    expect_frontier_at(&z.chain(), &fork.last().unwrap().momentum);
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    assert!(store.is_spork_active(&dynamic_plasma).unwrap());
+
+    let [zero_token, signature, stale, replaced, allowed] = &publisher.results()[..] else {
+        panic!("five publishes");
+    };
+    let refusal = |res: &PublishResult| res.as_ref().unwrap_err().to_string();
+    assert_eq!(refusal(zero_token), VmError::ForbiddenParam.to_string());
+    assert_eq!(
+        refusal(signature),
+        VmError::InvalidEcdsaSignature.to_string()
+    );
+    let verdict = |res: &PublishResult| match res {
+        Err(VmExecError::Verifier(verdict)) => verdict.clone(),
+        res => panic!("got {res:?}"),
+    };
+    assert!(matches!(verdict(stale), VerifierError::AbMaStale(_)));
+    assert_eq!(verdict(replaced), VerifierError::AbMaMissing);
+    expect_pending(&z, &[allowed.as_ref().unwrap()]);
+    z.stop_panic();
+}
+
+/// Below the rule height a contract receive may carry plasma, and is stored as it was served, if
+/// the momentum was made with it (go-zenon-v1 `ApplyBlock`). The copy in the pool has none.
+#[test]
+fn test_insert_chain_contract_receive_with_plasma_of_which_the_pool_holds_the_real_one() {
+    let mut params = ProtocolParams::alphanet();
+    params.community_spork_address_renewal_start_height = 1 << 40;
+    let z = new_mock_zenon_with_params(params);
+    let fuse = AccountBlock {
+        address: g::USER1.address,
+        to_address: PLASMA_CONTRACT,
+        data: ABI_PLASMA
+            .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+            .unwrap(),
+        token_standard: QSR_TOKEN_STANDARD,
+        amount: WireInt::from(100 * g::ZEXP),
+        ..AccountBlock::default()
+    };
+    z.insert_send_block(fuse, None, SKIP_VM_CHANGES);
+    z.insert_new_momentum();
+    let pending = z.chain().get_all_uncommitted_account_blocks();
+    let [receive] = &pending[..] else {
+        panic!("the receive is pending, got {pending:?}");
+    };
+    assert_eq!(receive.address, PLASMA_CONTRACT);
+    let changes = z.chain().get_patch(receive.address, receive.identifier());
+    let real = AccountBlockTransaction::new(receive.clone(), changes.unwrap());
+    let mut with_plasma = real.clone();
+    with_plasma.block.base_plasma = 1;
+    with_plasma.block.total_plasma = 1;
+    let with_plasma = with_plasma;
+
+    let honest = build_signed_extension_momentum(&z, vec![real.clone()]);
+    let forged_on_the_way = clone_detailed_with(&honest, |d| {
+        d.account_blocks = vec![with_plasma.block.clone()];
+    });
+    let made_with_plasma = build_signed_extension_momentum(&z, vec![with_plasma.clone()]);
+    assert_ne!(honest.momentum.hash, made_with_plasma.momentum.hash);
+    expect_pending(&z, &[receive]);
+    let before = snapshot_chain(&z.chain());
+    let height = honest.momentum.height;
+
+    let below_rule = bridge_with_rule_height(&z, height + 1);
+    let at_rule = bridge_with_rule_height(&z, height);
+    let must_be_zero = VerifierError::AbPlasmaMustBeZero;
+    for (bridge, served, refusal) in [
+        (
+            &below_rule,
+            &forged_on_the_way,
+            VerifierError::MChangesHashInvalid,
+        ),
+        (&at_rule, &forged_on_the_way, must_be_zero.clone()),
+        (&at_rule, &made_with_plasma, must_be_zero),
+    ] {
+        // Never remembered, so the reason stays the same.
+        for _ in 0..2 {
+            let (_, err) = bridge.insert_chain(std::slice::from_ref(served));
+            let err = err.expect("plasma on a contract receive");
+            assert!(uncommitted_body(&err).is_some(), "got {err}");
+            assert!(err.to_string().contains(&refusal.to_string()), "got {err}");
+            expect_chain_equals(&z.chain(), &before);
+            expect_pending(&z, &[receive]);
+        }
+    }
+
+    for (bridge, served, stored) in [
+        (&below_rule, &made_with_plasma, &with_plasma.block),
+        (&below_rule, &honest, receive),
+        (&at_rule, &honest, receive),
+    ] {
+        let (_, err) = bridge.insert_chain(std::slice::from_ref(served));
+        assert!(err.is_none(), "{err:?}");
+        expect_frontier_at(&z.chain(), &served.momentum);
+        assert!(confirmed(&z, stored).equal_bytes(stored));
+        roll_back_to(&z, served.momentum.previous());
+        insert_pending(&z, real.clone()).unwrap();
+        expect_chain_equals(&z.chain(), &before);
+    }
+    z.stop_panic();
 }
 
 // =============================================================================

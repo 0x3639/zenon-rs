@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::thread;
 use std::time::{Duration as StdDuration, SystemTime};
 
 use zenon_abi::definition::Spork;
-use zenon_chain::{Chain, Genesis, MomentumEventListener};
+use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
 use zenon_common::sync::{lock_rank, Mutex};
@@ -1588,6 +1589,24 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     assert!(fatals[0].0.contains("failed momentum insertion"));
 }
 
+/// A branch to replace height 3 of `f` with. As above, its first momentum is staged, fails its index
+/// update, and can't be removed again.
+fn fork_that_ends_uncertain(
+    f: &BridgeFixture,
+    backend: &FaultBackend,
+) -> Vec<Arc<DetailedMomentum>> {
+    let fork = build_fork_branch(2, 4, 10, 20);
+    f.clock
+        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
+    let index = f.chain.timestamp_index();
+    index.truncate_to_id(f.momentum_at(1).identifier());
+    index
+        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
+        .unwrap();
+    backend.arm_fail_after(2, "injected pop_to failure");
+    fork
+}
+
 /// Once an import leaves the chain in an unknown state nothing is written any more, not even to put
 /// the replaced branch back (go-zenon-v1 `applyLocked`). It matters where the fatal handler returns.
 #[test]
@@ -1595,18 +1614,7 @@ fn insert_chain_writes_nothing_after_canonical_state_uncertain() {
     let (f, backend) = BridgeFixture::with_fault_store();
     f.insert_momentums_to(3, 10);
     f.chain.drain_storage().unwrap();
-    let fork = build_fork_branch(2, 4, 10, 20);
-    f.clock
-        .set_unix((fork.last().unwrap().momentum.timestamp_unix + 100) as i64);
-
-    // As above: the first momentum of the fork is staged, fails its index update, and can't be
-    // removed again.
-    let index = f.chain.timestamp_index();
-    index.truncate_to_id(f.momentum_at(1).identifier());
-    index
-        .push_with_hash(f.momentum_at(2).identifier(), u64::MAX)
-        .unwrap();
-    backend.arm_fail_after(2, "injected pop_to failure");
+    let fork = fork_that_ends_uncertain(&f, &backend);
 
     let (failed, _moved, err) = f.bridge.insert_chain_moved(&fork);
     let err = err.expect("expected CanonicalStateUncertain");
@@ -1622,6 +1630,71 @@ fn insert_chain_writes_nothing_after_canonical_state_uncertain() {
     let fatals = f.fatal_calls.lock();
     assert_eq!(fatals.len(), 1, "got {fatals:?}");
     assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
+/// Starts a publish when the branch is being replaced and goes on once it waits for the end of
+/// that.
+struct PublishOnDelete {
+    chain: Weak<Chain>,
+    publisher: Mutex<Option<thread::JoinHandle<Result<(), ChainError>>>>,
+}
+
+impl MomentumEventListener for PublishOnDelete {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        let chain = self.chain.upgrade().expect("chain");
+        let pool = chain.account_pool();
+        let policy = AdmissionWaitPolicy {
+            max_wait: StdDuration::from_secs(60),
+            ..AdmissionWaitPolicy::default()
+        };
+        let publisher = thread::spawn(move || {
+            chain.admit_account_block(policy, |_| panic!("checked against an unknown state"))
+        });
+        while pool.admissions_waiting_on_reorg() == 0 {
+            assert!(!publisher.is_finished(), "did not wait for the reorg");
+            thread::yield_now();
+        }
+        *self.publisher.lock() = Some(publisher);
+    }
+}
+
+/// Nothing is admitted any more by the time the node is told to stop, and a publish that waits for
+/// the reorg to end is told so (go-zenon-v1 `AccountPool.FailReorgWindow`).
+#[test]
+fn insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain() {
+    let (mut f, backend) = BridgeFixture::with_fault_store();
+    f.insert_momentums_to(3, 10);
+    f.chain.drain_storage().unwrap();
+    let fork = fork_that_ends_uncertain(&f, &backend);
+
+    let halted_at_fatal = Arc::new(Mutex::new(Vec::new()));
+    let (chain, seen) = (Arc::downgrade(&f.chain), Arc::clone(&halted_at_fatal));
+    f.bridge.fatal = Arc::new(move |_: &str, _: &ProtocolError| {
+        let pool = chain.upgrade().expect("chain").account_pool();
+        seen.lock().push(pool.admission_halted_error());
+    });
+    let listener = Arc::new(PublishOnDelete {
+        chain: Arc::downgrade(&f.chain),
+        publisher: Mutex::new(None),
+    });
+    f.chain
+        .register(Arc::clone(&listener) as Arc<dyn MomentumEventListener>);
+
+    let err = f.bridge.insert_chain(&fork).1.expect("uncertain state");
+    assert!(err.is_canonical_state_uncertain(), "got {err}");
+    let halted = halted_at_fatal.lock();
+    assert!(
+        matches!(halted[..], [Some(ChainError::AdmissionHalted(_))]),
+        "got {halted:?}"
+    );
+    let publisher = listener.publisher.lock().take().expect("a branch replaced");
+    let published = publisher.join().expect("publisher");
+    assert!(
+        matches!(published, Err(ChainError::AdmissionHalted(_))),
+        "got {published:?}"
+    );
 }
 
 /// A momentum enforcing a spork this node does not implement stops the node. The momentum is
