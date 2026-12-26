@@ -388,6 +388,7 @@ mod tests {
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     use k256::ecdsa::SigningKey;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
     use tokio::sync::oneshot;
     use zenon_common::sync::Mutex as SyncMutex;
 
@@ -575,7 +576,7 @@ mod tests {
             run_test_peer(Arc::clone(&tr) as Arc<dyn Transport>, None, vec![], vec![]).await;
 
         // One pong is being written, the queue is full, and one more ping waits for it.
-        let pings = 1 + PONG_QUEUE + 1;
+        let pings = 1 + 64 + 1;
         for _ in 0..pings {
             tr.deliver(PING_MSG).await;
         }
@@ -791,23 +792,32 @@ mod tests {
         }
     }
 
+    type Pipe = Rlpx<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+    /// Two ends past the encryption handshake. Each may write `ahead` bytes the other has not read.
+    async fn connected(ahead: usize) -> (Arc<Pipe>, Arc<Pipe>) {
+        let (ours, theirs) = tokio::io::duplex(ahead);
+        let end = |stream| {
+            let (r, w) = tokio::io::split(stream);
+            Rlpx::new(r, w)
+        };
+        let (dialer, listener) = (end(ours), end(theirs));
+        let (dialer_key, key) = (generate_key(), generate_key());
+        let node = Node::new(privkey_id(&key), Ipv4Addr::LOCALHOST.into(), 0, 1);
+        let (dialed, accepted) = tokio::join!(
+            dialer.do_enc_handshake(&dialer_key, Some(&node)),
+            listener.do_enc_handshake(&key, None)
+        );
+        dialed.and(accepted).unwrap();
+        dialer.raise_frame_limit();
+        (dialer, listener)
+    }
+
     /// Port of Go `TestLegacyPeerDisconnectDoesNotStallBehindBlockedWrite`: the remote side stops
     /// reading in the middle of a frame.
     #[tokio::test]
     async fn disconnect_does_not_stall_behind_a_blocked_write() {
-        let (client_key, server_key) = (generate_key(), generate_key());
-        let (ours, theirs) = tokio::io::duplex(1024);
-        let (r, w) = tokio::io::split(ours);
-        let transport = Rlpx::new(r, w);
-        let (r, w) = tokio::io::split(theirs);
-        let remote = Rlpx::new(r, w);
-        let node = Node::new(privkey_id(&server_key), Ipv4Addr::LOCALHOST.into(), 0, 1);
-        let (dialed, accepted) = tokio::join!(
-            transport.do_enc_handshake(&client_key, Some(&node)),
-            remote.do_enc_handshake(&server_key, None)
-        );
-        dialed.and(accepted).unwrap();
-        transport.raise_frame_limit();
+        let (transport, remote) = connected(1024).await;
 
         let (writing_tx, mut writing_rx) = mpsc::channel(1);
         let proto = Protocol {
@@ -838,6 +848,19 @@ mod tests {
         // Both halves of the connection are gone.
         drop(peer);
         assert!(remote.write_msg(Msg::empty(PING_MSG)).await.is_err());
+    }
+
+    /// The reason is given only if the remote side takes it at once.
+    #[tokio::test]
+    async fn close_does_not_wait_long_for_the_remote_side() {
+        let (transport, _remote) = connected(600).await;
+        // This leaves room for less than a frame.
+        let filler = Msg::from_bytes(BASE_PROTOCOL_LENGTH, vec![0; 510]);
+        transport.write_msg(filler).await.unwrap();
+        let reason = P2pError::Disc(DiscReason::QUITTING);
+        tokio::time::timeout(Duration::from_secs(1), transport.close(Some(reason)))
+            .await
+            .expect("close waits for the remote side");
     }
 
     #[test]

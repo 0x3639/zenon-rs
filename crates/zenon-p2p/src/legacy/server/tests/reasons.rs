@@ -179,6 +179,13 @@ async fn an_unacceptable_hello_is_answered_with_the_reason() {
             vec![2],
         ),
         ("another message", PING_MSG, vec![0xc0], &key, vec![2]),
+        (
+            "a hello under another code",
+            BASE_PROTOCOL_LENGTH,
+            encoded(&good),
+            &key,
+            vec![2],
+        ),
         // A peer that leaves is not told anything.
         (
             "disconnect",

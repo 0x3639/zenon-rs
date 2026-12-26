@@ -10,6 +10,18 @@ fn discovering() -> LegacyServerConfig {
     }
 }
 
+/// The TCP port that `node` names in a PING, over what a record of it said.
+async fn port_in_ping(node: &Node) -> u16 {
+    let probe = listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[]);
+    let probe = probe.await.unwrap();
+    let outdated = Node::new(node.id, node.ip, node.udp, 1);
+    probe.bond(&outdated).await.unwrap();
+    let known = || probe.closest(&node.sha, 1).pop().map_or(1, |n| n.tcp);
+    wait_until("port learned", || known() != 1).await;
+    probe.close().await;
+    known()
+}
+
 /// UDP and TCP are bound one after the other, so the port is that of the socket meant.
 #[tokio::test]
 async fn others_are_told_the_tcp_port() {
@@ -31,14 +43,7 @@ async fn others_are_told_the_tcp_port() {
     let hello = client.do_proto_handshake(&hello).await.unwrap();
     assert_eq!(hello.listen_port, u64::from(port));
 
-    // In a PING, over what the record said.
-    let probe = listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[]);
-    let probe = probe.await.unwrap();
-    let outdated = Node::new(node.id, node.ip, node.udp, 1);
-    probe.bond(&outdated).await.unwrap();
-    let known = || probe.closest(&node.sha, 1).pop().map(|n| n.tcp);
-    wait_until("port learned", || known() == Some(port)).await;
-    probe.close().await;
+    assert_eq!(port_in_ping(&node).await, port);
     srv.stop_server().await;
 }
 
@@ -113,8 +118,14 @@ async fn a_store_that_does_not_open_fails_the_start() {
 /// Any UDP port will do if any TCP port does, and otherwise none but that of the TCP port.
 #[tokio::test]
 async fn the_udp_port_is_taken() {
-    let taken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = taken.local_addr().unwrap();
+    // The TCP port with the same number is ours too until the server is to have it.
+    let (tcp, _udp) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (tcp, udp);
+        }
+    };
+    let addr = tcp.local_addr().unwrap();
     let srv = |listen_addr: String| {
         LegacyServer::new(LegacyServerConfig {
             listen_addr,
@@ -126,8 +137,10 @@ async fn the_udp_port_is_taken() {
     let node = table.self_node();
     assert_eq!(node.tcp, addr.port());
     assert!(node.udp != 0 && node.udp != node.tcp, "{node}");
+    assert_eq!(port_in_ping(node).await, node.tcp);
     table.close().await;
 
+    drop(tcp);
     assert!(srv(addr.to_string()).start_server().await.is_err());
     // Nor does the failed start keep the TCP port.
     TcpListener::bind(addr).await.unwrap();

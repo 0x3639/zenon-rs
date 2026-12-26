@@ -403,6 +403,20 @@ async fn inbound_peers_leave_room_for_outbound_ones() {
         dialed.push(node);
         wait_until("node dialed", || door.srv.peer_count() == n).await;
     }
+    // Nor do we dial more than there is room for.
+    let key = generate_key();
+    let fifth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = fifth.local_addr().unwrap();
+    let node = Node::new(privkey_id(&key), addr.ip(), 0, addr.port());
+    door.srv.add_peer(node);
+    let fifth = new_rlpx_tcp(fifth.accept().await.unwrap().0);
+    fifth.do_enc_handshake(&key, None).await.unwrap();
+    let hello = make_proto_handshake(&key, BASE_PROTOCOL_VERSION, "fifth", vec![]);
+    fifth.do_proto_handshake(&hello).await.unwrap();
+    let mut refusal = fifth.read_msg().await.unwrap();
+    assert_eq!(refusal.code, DISC_MSG);
+    let reason = decode_disc_reason(&refusal.read_all());
+    assert_eq!(reason, Ok(DiscReason::TOO_MANY_PEERS));
     door.srv.stop_server().await;
     for n in dialed {
         n.stop_server().await;

@@ -21,21 +21,25 @@ fn ids(srv: &LegacyServer) -> Vec<NodeId> {
     ids
 }
 
-/// Discovery is no precondition for reaching the configured seeds.
+/// Discovery is no precondition for reaching the configured seeds. A start dials all of them,
+/// however few peers are wanted.
 #[tokio::test]
 async fn seeds_are_dialed_over_tcp() {
     for discovery in [true, false] {
-        // Nothing answers on the seed's UDP port.
-        let seed = started(config()).await;
+        // Nothing answers on the UDP ports of the seeds.
+        let seeds = [started(config()).await, started(config()).await];
         let srv = started(LegacyServerConfig {
+            min_peers: 1,
             discovery,
-            bootstrap_nodes: vec![seed.self_node()],
+            bootstrap_nodes: seeds.iter().map(|s| s.self_node()).collect(),
             ..config()
         })
         .await;
-        wait_until("seed dialed", || srv.peer_count() == 1).await;
+        wait_until("seeds dialed", || srv.peer_count() == 2).await;
         srv.stop_server().await;
-        seed.stop_server().await;
+        for seed in seeds {
+            seed.stop_server().await;
+        }
     }
 }
 
