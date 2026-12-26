@@ -27,6 +27,7 @@
 
 pub mod backend;
 pub mod chacha20poly1305;
+mod cid;
 mod conn_limiter;
 mod dialer;
 pub mod multiaddr;

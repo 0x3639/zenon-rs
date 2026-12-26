@@ -703,6 +703,7 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/modern/backend/server/tests/stop.rs` | 3 | The port is free as soon as `stop` returns, also after a start that broke off (`Libp2pServer.Stop`) |
 | `src/modern/backend/server/tests/addresses.rs` | 1 | A listen address is read like `listenAddrToMultiaddr` reads it |
 | `src/modern/multiaddr.rs` (the others: row 125 and §15) | 1 | The text form of a multiaddr is read like go-multiaddr v0.16.1 reads it, with its error texts |
+| `src/modern/cid.rs` | 3 | A peer ID written as a CID is read like `peer.Decode` of go-libp2p v0.52.0 reads it; what is refused, and the error texts of go-multiaddr |
 | `src/legacy/server/tests/panics.rs` | 3 | A protocol, a new-peer hook or a dial that panics leaves no peer, dial, slot or open connection behind, and a peer that was dialed successfully may be dialed again at once |
 | `src/legacy/server/tests/reasons.rs` | 3 | The reason sent for every unacceptable hello and for every end of a session; a hello with extra fields |
 

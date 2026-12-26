@@ -143,11 +143,14 @@ impl fmt::Display for ModernPeerId {
 impl std::str::FromStr for ModernPeerId {
     type Err = NoiseError;
 
-    /// Parses the base58btc text form (`peer.Decode` for legacy multihash-encoded IDs).
+    /// `peer.Decode`: a multihash in base58btc (`Qm...`, `1...`) or the CID of the key.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let raw = super::multiaddr::base58_decode(s)
-            .map_err(|e| NoiseError::InvalidIdentityKey(e.to_string()))?;
-        Self::from_bytes(raw)
+        let raw = if s.starts_with("Qm") || s.starts_with('1') {
+            super::multiaddr::base58_decode(s).map_err(|_| "input isn't valid multihash".into())
+        } else {
+            super::cid::peer_id_of_cid(s)
+        };
+        Self::from_bytes(raw.map_err(NoiseError::InvalidIdentityKey)?)
     }
 }
 

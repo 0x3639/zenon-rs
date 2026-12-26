@@ -13,7 +13,7 @@ use std::str::FromStr;
 
 use zenon_common::go_fmt::go_quote;
 
-use super::noise::ModernPeerId;
+use super::noise::{ModernPeerId, NoiseError};
 use crate::discover::node::{normalize_ip, parse_port};
 
 const CODE_IP4: u64 = 4;
@@ -343,8 +343,12 @@ impl FromStr for Multiaddr {
                 "dnsaddr" => Protocol::Dnsaddr(value(&mut it, name, parse_dns)?),
                 "sni" => Protocol::Sni(value(&mut it, name, parse_dns)?),
                 "p2p" | "ipfs" => Protocol::P2p(value(&mut it, "p2p", |v| {
-                    v.parse()
-                        .map_err(|e| format!("failed to parse p2p addr: {v} {e}"))
+                    v.parse().map_err(|e| match e {
+                        NoiseError::InvalidIdentityKey(why) => {
+                            format!("failed to parse p2p addr: {v} {why}")
+                        }
+                        e => format!("failed to parse p2p addr: {v} {e}"),
+                    })
                 })?),
                 "p2p-circuit" => Protocol::P2pCircuit,
                 "webrtc-direct" => Protocol::WebRtcDirect,
@@ -422,7 +426,7 @@ fn put_uvarint(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
-fn take_uvarint(input: &mut &[u8]) -> Result<u64, MultiaddrError> {
+pub(super) fn take_uvarint(input: &mut &[u8]) -> Result<u64, MultiaddrError> {
     let mut x = 0u64;
     let mut shift = 0u32;
     for i in 0..10 {
@@ -508,21 +512,27 @@ pub fn base58_encode(input: &[u8]) -> String {
 
 /// Decodes a base58btc string.
 pub fn base58_decode(input: &str) -> Result<Vec<u8>, MultiaddrError> {
+    decode_digits(input, B58_ALPHABET)
+}
+
+/// Decodes a number written with the digits of `alphabet`. Each leading zero digit is a zero byte.
+pub(super) fn decode_digits(input: &str, alphabet: &[u8]) -> Result<Vec<u8>, MultiaddrError> {
+    let base = alphabet.len();
     if input.is_empty() {
-        return Err(err("empty base58 string"));
+        return Err(err(format!("empty base{base} string")));
     }
     if input.len() > 256 {
-        return Err(err("base58 string too long"));
+        return Err(err(format!("base{base} string too long")));
     }
-    let zeros = input.bytes().take_while(|&b| b == b'1').count();
+    let zeros = input.bytes().take_while(|&b| b == alphabet[0]).count();
     let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
     for c in input.bytes().skip(zeros) {
-        let Some(val) = B58_ALPHABET.iter().position(|&a| a == c) else {
-            return Err(err(format!("invalid base58 character {:?}", c as char)));
+        let Some(val) = alphabet.iter().position(|&a| a == c) else {
+            return Err(err(format!("invalid base{base} character {:?}", c as char)));
         };
         let mut carry = val as u32;
         for b in bytes.iter_mut() {
-            carry += u32::from(*b) * 58;
+            carry += u32::from(*b) * base as u32;
             *b = (carry & 0xff) as u8;
             carry >>= 8;
         }
