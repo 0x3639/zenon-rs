@@ -26,7 +26,7 @@ use crate::account_pool::{
     new_account_pool_with_params, AccountPool, PoolAccountStore, PriceGrace, Stable,
     UncommittedSnapshot,
 };
-use crate::admission_fence::AdmissionTicket;
+use crate::admission_fence::{AdmissionTicket, AdmissionWaitPolicy, WaitBudget};
 use crate::chain_cache::{check_cache_rollback_window, ChainCache};
 use crate::error::ChainError;
 use crate::indexes::{DelegationIndex, SporkIndex, TimestampIndex};
@@ -393,12 +393,24 @@ impl Chain {
             .add_account_block_transaction_with_grace(insert_guard, transaction, grace)
     }
 
-    /// Inserts a block that was checked under `ticket`, taking the insert lock for it. Fails with
-    /// [`ChainError::AdmissionReorgInProgress`] once a reorg voids the ticket, also while
-    /// waiting for the lock. The caller must hold no lock.
+    /// Inserts a block that was checked under `ticket`, taking the insert lock for it, for which
+    /// it waits as `policy` allows. Fails with [`ChainError::AdmissionReorgInProgress`] once a
+    /// reorg voids the ticket, also while waiting. The caller must hold no lock.
     pub fn add_account_block_transaction_with_ticket(
         &self,
         ticket: AdmissionTicket,
+        policy: AdmissionWaitPolicy<'_>,
+        reason: &str,
+        transaction: AccountBlockTransaction,
+        grace: PriceGrace,
+    ) -> Result<(), ChainError> {
+        self.insert_with_ticket(ticket, &policy.into(), reason, transaction, grace)
+    }
+
+    pub(crate) fn insert_with_ticket(
+        &self,
+        ticket: AdmissionTicket,
+        budget: &WaitBudget<'_>,
         reason: &str,
         transaction: AccountBlockTransaction,
         grace: PriceGrace,
@@ -406,7 +418,7 @@ impl Chain {
         let lock = self
             .account_pool
             .fence()
-            .lock_with_ticket(ticket, || self.try_lock_insert())?;
+            .lock_with_ticket(ticket, budget, || self.try_lock_insert())?;
         let insert_guard = InsertGuard::from_lock(lock, reason).with_pool(&self.account_pool);
         self.account_pool.add_account_block_transaction_with_ticket(
             &insert_guard,
@@ -673,8 +685,8 @@ impl Chain {
         Ok(())
     }
 
-    /// Unregisters `AccountPool`, marks `ChainCache` stopped, and stops `VersionedStore`
-    /// (`chain.Stop`).
+    /// Unregisters `AccountPool`, marks `ChainCache` stopped, stops `VersionedStore`
+    /// (`chain.Stop`), and ends every waiting admission.
     pub fn stop(&self) -> Result<(), ChainError> {
         zinfo!(target: targets::CHAIN, "stopping ...");
         let listener: Arc<dyn MomentumEventListener> =
@@ -686,6 +698,7 @@ impl Chain {
         if let Err(err) = self.momentum_pool.stop() {
             errs.push(err);
         }
+        self.account_pool.fence().stop();
 
         zinfo!(target: targets::CHAIN, "stopped");
         ChainError::join(errs)

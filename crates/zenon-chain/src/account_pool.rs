@@ -29,7 +29,6 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use zenon_common::bytes::uint64_to_bytes;
 use zenon_common::hash::{PeerHashMap, PeerHashSet};
@@ -1943,8 +1942,7 @@ impl AccountPool {
         &self,
         policy: AdmissionWaitPolicy<'_>,
     ) -> Result<AdmissionTicket, ChainError> {
-        self.fence
-            .await_ticket(Instant::now() + policy.max_wait, policy.park_slots)
+        self.fence.await_ticket(&policy.into())
     }
 
     /// Drops what is no longer valid on the committed chain as it is now

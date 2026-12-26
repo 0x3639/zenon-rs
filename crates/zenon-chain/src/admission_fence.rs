@@ -9,8 +9,13 @@
 //! rolled back, and a block that did enter is in the pool the reorg started from.
 
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Condvar, Mutex};
 use zenon_nom::AccountBlockTransaction;
 
@@ -22,7 +27,7 @@ use crate::error::ChainError;
 /// (`chain.MaxAdmissionReorgAttempts`).
 pub const MAX_ADMISSION_REORG_ATTEMPTS: usize = 4;
 
-/// How long one admission may wait for reorgs in total (`chain.MaxAdmissionReorgWait`).
+/// How long one admission may wait in total (`chain.MaxAdmissionReorgWait`).
 pub const MAX_ADMISSION_REORG_WAIT: Duration = Duration::from_secs(5);
 
 /// Proof that whatever was read since it was issued still holds, as far as reorgs go
@@ -61,28 +66,74 @@ impl Drop for ParkSlot<'_> {
     }
 }
 
-/// What an admission does while a reorg is running (`chain.AdmissionWaitPolicy`).
+/// How long an admission waits, for a running reorg and for the insert lock
+/// (`chain.AdmissionWaitPolicy`).
 #[derive(Debug, Clone, Copy)]
 pub struct AdmissionWaitPolicy<'a> {
-    /// Total time to wait, shared by all attempts of one admission. Zero never waits.
+    /// Fail at once during a reorg.
+    pub no_wait: bool,
+    /// Total time to wait, shared by all attempts of one admission.
     pub max_wait: Duration,
-    /// Admissions sharing these slots fail at once when none is free.
+    /// Admissions sharing these slots fail at once during a reorg when none is free.
     pub park_slots: Option<&'a ParkSlots>,
+    /// Ends the admission when whoever asked for it is gone; a block already inserted stays.
+    pub cancel: Option<&'a CancellationToken>,
 }
 
 impl AdmissionWaitPolicy<'_> {
-    /// Fails at once during a reorg; for threads that must not stall, such as a peer's reader.
-    pub const NO_WAIT: Self = Self {
-        max_wait: Duration::ZERO,
+    const DEFAULT: Self = Self {
+        no_wait: false,
+        max_wait: MAX_ADMISSION_REORG_WAIT,
         park_slots: None,
+        cancel: None,
+    };
+
+    /// For threads that a reorg must not stall, such as a peer's reader.
+    pub const NO_WAIT: Self = Self {
+        no_wait: true,
+        ..Self::DEFAULT
     };
 }
 
 impl Default for AdmissionWaitPolicy<'_> {
     fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// An [`AdmissionWaitPolicy`] whose time is running (`chain.admissionWaitBudget`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaitBudget<'a> {
+    policy: AdmissionWaitPolicy<'a>,
+    deadline: Instant,
+}
+
+impl<'a> From<AdmissionWaitPolicy<'a>> for WaitBudget<'a> {
+    fn from(policy: AdmissionWaitPolicy<'a>) -> Self {
         Self {
-            max_wait: MAX_ADMISSION_REORG_WAIT,
-            park_slots: None,
+            policy,
+            deadline: Instant::now() + policy.max_wait,
+        }
+    }
+}
+
+impl WaitBudget<'_> {
+    fn left(&self) -> Option<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.policy
+            .cancel
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// Completes when the admission is cancelled.
+    async fn cancelled(&self) {
+        match self.policy.cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -94,6 +145,8 @@ struct FenceState {
     window_open: bool,
     /// Why no block is admitted any more; set once and never cleared.
     halted: Option<String>,
+    /// Whether the chain was stopped.
+    stopped: bool,
     waiting: usize,
     /// How often the chain's insert lock was released.
     insert_releases: u64,
@@ -105,12 +158,15 @@ impl FenceState {
         if let Some(ref cause) = self.halted {
             return Some(Err(ChainError::AdmissionHalted(cause.clone())));
         }
+        if self.stopped {
+            return Some(Err(ChainError::MomentumPoolClosed));
+        }
         (!self.window_open).then_some(Ok(AdmissionTicket { epoch: self.epoch }))
     }
 
     fn validate(&self, ticket: Option<AdmissionTicket>) -> Result<(), ChainError> {
         match self.ticket() {
-            Some(Err(halted)) => Err(halted),
+            Some(Err(over)) => Err(over),
             Some(Ok(current)) if ticket.is_none_or(|ticket| ticket == current) => Ok(()),
             _ => Err(ChainError::AdmissionReorgInProgress),
         }
@@ -120,71 +176,123 @@ impl FenceState {
 /// See the module documentation. The mutex is a leaf held only for a look at or a change of the
 /// state; waiting releases it.
 #[derive(Debug)]
-pub(crate) struct AdmissionFence {
+pub(crate) struct AdmissionFence(Arc<Shared>);
+
+#[derive(Debug)]
+struct Shared {
     state: Mutex<FenceState>,
-    /// Signalled when a window opens or closes, admission halts, or the insert lock is released.
+    /// Signalled when a window opens or closes, admission ends, the insert lock is released, or
+    /// a waiting admission is cancelled.
     changed: Condvar,
+}
+
+/// Lets a [`CancellationToken`] end a wait.
+impl Wake for Shared {
+    fn wake(self: Arc<Self>) {
+        // Under the lock, so that it can't fall between a waiter's last look and its sleep.
+        let _state = self.state.lock();
+        self.changed.notify_all();
+    }
 }
 
 impl AdmissionFence {
     pub(crate) fn new() -> Self {
-        Self {
+        Self(Arc::new(Shared {
             state: Mutex::with_rank(FenceState::default(), lock_rank::L6),
             changed: Condvar::new(),
-        }
+        }))
+    }
+
+    /// Changes the state and lets every waiting admission have a look at it.
+    fn update(&self, change: impl FnOnce(&mut FenceState)) {
+        change(&mut self.0.state.lock());
+        self.0.changed.notify_all();
     }
 
     pub(crate) fn open_window(&self) {
-        let mut state = self.state.lock();
-        if !state.window_open {
-            state.window_open = true;
-            state.epoch += 1;
-            self.changed.notify_all();
-        }
+        self.update(|state| {
+            if !state.window_open {
+                state.window_open = true;
+                state.epoch += 1;
+            }
+        });
     }
 
     pub(crate) fn close_window(&self) {
-        self.state.lock().window_open = false;
-        self.changed.notify_all();
+        self.update(|state| state.window_open = false);
     }
 
     /// Refuses every admission from now on. The first cause wins.
     pub(crate) fn halt(&self, cause: String) {
-        let mut state = self.state.lock();
-        if state.halted.is_none() {
-            state.halted = Some(cause);
-            self.changed.notify_all();
-        }
+        self.update(|state| {
+            state.halted.get_or_insert(cause);
+        });
+    }
+
+    /// Ends all admission along with the chain.
+    pub(crate) fn stop(&self) {
+        self.update(|state| state.stopped = true);
+    }
+
+    pub(crate) fn insert_lock_released(&self) {
+        self.update(|state| state.insert_releases = state.insert_releases.wrapping_add(1));
     }
 
     pub(crate) fn is_window_open(&self) -> bool {
-        self.state.lock().ticket().is_none()
+        let state = self.0.state.lock();
+        state.window_open && state.halted.is_none()
     }
 
     pub(crate) fn halted_error(&self) -> Option<ChainError> {
-        self.state.lock().ticket()?.err()
+        let state = self.0.state.lock();
+        state.halted.clone().map(ChainError::AdmissionHalted)
     }
 
     pub(crate) fn waiting(&self) -> usize {
-        self.state.lock().waiting
+        self.0.state.lock().waiting
     }
 
     /// Reports whether a block may be inserted now, under `ticket` if there is one.
     pub(crate) fn validate(&self, ticket: Option<AdmissionTicket>) -> Result<(), ChainError> {
-        self.state.lock().validate(ticket)
+        self.0.state.lock().validate(ticket)
     }
 
-    /// Returns a ticket, waiting for an open window to close until `deadline` at most.
+    /// Sleeps until `ready` finds what it looks for, or `budget` allows no more waiting.
+    fn wait_until<T>(
+        &self,
+        budget: &WaitBudget<'_>,
+        ready: impl Fn(&FenceState) -> Option<T>,
+    ) -> Result<T, ChainError> {
+        // Asked once, which is enough to be woken; whether it happened is looked up below.
+        let mut cancelled = pin!(budget.cancelled());
+        let waker = Waker::from(Arc::clone(&self.0));
+        let _ = cancelled.as_mut().poll(&mut Context::from_waker(&waker));
+
+        let mut state = self.0.state.lock();
+        loop {
+            if let Some(found) = ready(&state) {
+                return Ok(found);
+            }
+            if budget.is_cancelled() {
+                return Err(ChainError::AdmissionCancelled);
+            }
+            let left = budget.left().ok_or(ChainError::AdmissionReorgInProgress)?;
+            self.0.changed.wait_for(&mut state, left);
+        }
+    }
+
+    /// Returns a ticket, waiting for an open window to close as far as `budget` allows.
     pub(crate) fn await_ticket(
         &self,
-        deadline: Instant,
-        park_slots: Option<&ParkSlots>,
+        budget: &WaitBudget<'_>,
     ) -> Result<AdmissionTicket, ChainError> {
-        let mut state = self.state.lock();
-        if let Some(ticket) = state.ticket() {
+        if let Some(ticket) = self.0.state.lock().ticket() {
             return ticket;
         }
-        let _slot = match park_slots {
+        if budget.policy.no_wait || budget.left().is_none() {
+            return Err(ChainError::AdmissionReorgInProgress);
+        }
+        let _slot = match budget.policy.park_slots {
             Some(slots) => Some(
                 slots
                     .try_take()
@@ -192,39 +300,30 @@ impl AdmissionFence {
             ),
             None => None,
         };
-        state.waiting += 1;
-        let ticket = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break Err(ChainError::AdmissionReorgInProgress);
-            }
-            self.changed.wait_for(&mut state, left);
-            if let Some(ticket) = state.ticket() {
-                break ticket;
-            }
-        };
-        state.waiting -= 1;
-        ticket
+        self.0.state.lock().waiting += 1;
+        let ticket = self.wait_until(budget, FenceState::ticket);
+        self.0.state.lock().waiting -= 1;
+        let ticket = ticket??;
+        if budget.is_cancelled() {
+            return Err(ChainError::AdmissionCancelled);
+        }
+        Ok(ticket)
     }
 
-    pub(crate) fn insert_lock_released(&self) {
-        let mut state = self.state.lock();
-        state.insert_releases = state.insert_releases.wrapping_add(1);
-        self.changed.notify_all();
-    }
-
-    /// Calls `try_lock` until it returns the insert lock, sleeping until each next release.
+    /// Calls `try_lock` until it returns the insert lock, sleeping until each next release, as
+    /// far as `budget` allows.
     ///
     /// Gives up when `ticket` is void: a reorg holds that lock for as long as it runs, and the
     /// block has to be checked again anyway.
     pub(crate) fn lock_with_ticket<T>(
         &self,
         ticket: AdmissionTicket,
+        budget: &WaitBudget<'_>,
         try_lock: impl Fn() -> Option<T>,
     ) -> Result<T, ChainError> {
         loop {
             let seen = {
-                let state = self.state.lock();
+                let state = self.0.state.lock();
                 state.validate(Some(ticket))?;
                 state.insert_releases
             };
@@ -232,10 +331,11 @@ impl AdmissionFence {
                 return Ok(lock);
             }
             // A release after `seen` was read is not missed: the count has moved then.
-            let mut state = self.state.lock();
-            while state.insert_releases == seen && state.validate(Some(ticket)).is_ok() {
-                self.changed.wait(&mut state);
-            }
+            self.wait_until(budget, |state| {
+                let look_again =
+                    state.insert_releases != seen || state.validate(Some(ticket)).is_err();
+                look_again.then_some(())
+            })?;
         }
     }
 }
@@ -243,6 +343,7 @@ impl AdmissionFence {
 /// One try at checking and inserting a block; see [`Chain::admit_account_block`].
 pub struct AdmissionAttempt<'a> {
     chain: &'a Chain,
+    budget: &'a WaitBudget<'a>,
     ticket: AdmissionTicket,
     inserted: Cell<bool>,
 }
@@ -259,12 +360,8 @@ impl AdmissionAttempt<'_> {
         if self.inserted.get() {
             return Err(ChainError::BlockAlreadyInPool);
         }
-        self.chain.add_account_block_transaction_with_ticket(
-            self.ticket,
-            reason,
-            transaction,
-            grace,
-        )?;
+        self.chain
+            .insert_with_ticket(self.ticket, self.budget, reason, transaction, grace)?;
         self.inserted.set(true);
         Ok(())
     }
@@ -278,18 +375,23 @@ impl Chain {
     /// Every read a verdict depends on belongs inside `check`. A verdict no reorg overlapped is
     /// final, good or bad, and so is one with an inserted block. After
     /// [`MAX_ADMISSION_REORG_ATTEMPTS`] attempts, or when `policy` allows no more waiting, the
-    /// result is [`ChainError::AdmissionReorgInProgress`]. The caller must hold no lock.
+    /// result is [`ChainError::AdmissionReorgInProgress`]; once its caller is gone it is
+    /// [`ChainError::AdmissionCancelled`]. The caller must hold no lock.
     pub fn admit_account_block<T, E: From<ChainError>>(
         &self,
         policy: AdmissionWaitPolicy<'_>,
         mut check: impl FnMut(&AdmissionAttempt<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         let pool = self.account_pool();
-        let deadline = Instant::now() + policy.max_wait;
+        let budget = WaitBudget::from(policy);
         for _ in 0..MAX_ADMISSION_REORG_ATTEMPTS {
+            if budget.is_cancelled() {
+                return Err(ChainError::AdmissionCancelled.into());
+            }
             let attempt = AdmissionAttempt {
                 chain: self,
-                ticket: pool.fence().await_ticket(deadline, policy.park_slots)?,
+                budget: &budget,
+                ticket: pool.fence().await_ticket(&budget)?,
                 inserted: Cell::new(false),
             };
             let verdict = check(&attempt);
@@ -299,7 +401,7 @@ impl Chain {
             match pool.validate_admission_ticket(attempt.ticket) {
                 Ok(()) => return verdict,
                 Err(ChainError::AdmissionReorgInProgress) => {}
-                Err(halted) => return Err(halted.into()),
+                Err(over) => return Err(over.into()),
             }
         }
         Err(ChainError::AdmissionReorgInProgress.into())

@@ -2,8 +2,9 @@
 //! `internal/rpc/publish_reorg_fence_test.go`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::thread::{self, ScopedJoinHandle};
+use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 use zenon_abi::abi::AbiValue;
@@ -13,6 +14,7 @@ use zenon_abi::definition::{
 };
 use zenon_chain::test_hooks::ChainTestHooks;
 use zenon_chain::Chain;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
 use zenon_common::types::{
@@ -32,6 +34,7 @@ use zenon_vm::{SignFunc, Supervisor};
 
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::AccountBlock;
+use crate::rpc::server::{RpcContext, Server};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
 };
@@ -83,7 +86,7 @@ fn publish(ledger: &LedgerApi, block: &NomAccountBlock) -> Result<(), String> {
         ..Default::default()
     };
     ledger
-        .publish_raw_transaction(Some(block))
+        .publish_raw_transaction(&CancellationToken::new(), Some(block))
         .map_err(|err| format!("{} {err}", err.code()))
 }
 
@@ -271,7 +274,9 @@ fn refusals_come_in_the_order_and_words_of_go_zenon_v1() {
         refused(&|block| block.momentum_acknowledged.hash = good.hash),
         "-32000 account-block momentum-acknowledged points to missing momentum"
     );
-    let err = ledger(&z).publish_raw_transaction(None).unwrap_err();
+    let err = ledger(&z)
+        .publish_raw_transaction(&CancellationToken::new(), None)
+        .unwrap_err();
     assert_eq!(err.to_string(), "account block must not be null");
     assert_eq!(err.code(), -32000);
     z.stop_panic();
@@ -483,6 +488,167 @@ fn publish_gives_up_on_a_reorg_that_does_not_end() {
     });
     assert_eq!(publish(&ledger, &block), Ok(()));
     z.stop_panic();
+}
+
+/// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
+fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
+    let server = Server::new();
+    server.register_name("ledger", ledger).unwrap();
+    let block = AccountBlock {
+        block: block.copy(),
+        ..Default::default()
+    };
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "ledger.publishRawTransaction",
+        "params": [block],
+    });
+    let request = serde_json::to_vec(&request).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request));
+}
+
+/// A publish on a thread of its own.
+struct Publishing<'scope, T> {
+    thread: ScopedJoinHandle<'scope, ()>,
+    answer: Receiver<T>,
+}
+
+impl<'scope, T: Send + 'scope> Publishing<'scope, T> {
+    fn start<'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        publish: impl FnOnce() -> T + Send + 'scope,
+    ) -> Self {
+        let (done, answer) = mpsc::channel();
+        let thread = scope.spawn(move || drop(done.send(publish())));
+        Self { thread, answer }
+    }
+
+    /// Waits until the block passed its checks and found the insert lock taken.
+    fn wait_until_blocked(&self, hooks: &ChainTestHooks) {
+        while hooks.admissions_blocked() == 0 {
+            assert!(!self.thread.is_finished(), "answered without the lock");
+            thread::yield_now();
+        }
+    }
+
+    /// The answer, which must not take until a wait of [`LONG`] is over.
+    fn answer(&self) -> T {
+        self.answer.recv_timeout(LONG / 3).expect("still waiting")
+    }
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// Whoever publishes and disconnects during a reorg makes room for others at once.
+#[test]
+fn publish_of_a_disconnected_client_stops_waiting() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let blocks = [&g::USER1, &g::USER3].map(|from| signed_send(&z, from, 1));
+    let ledger = ledger(&z).with_publish_limits(LONG, 1);
+    let ledger = &ledger;
+
+    thread::scope(|scope| {
+        let honest = failed_reorg(&chain, frontier(&chain), || {
+            let cancel = CancellationToken::new();
+            let (token, block) = (cancel.clone(), &blocks[0]);
+            let gone = Publishing::start(scope, move || call_publish(ledger, token, block));
+            wait_until_parked(&chain, 1, &gone.thread);
+            assert_eq!(
+                publish(ledger, &blocks[1]),
+                Err(REORG_IN_PROGRESS.to_owned())
+            );
+
+            cancel.cancel();
+            gone.answer();
+            assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+            let honest = scope.spawn(|| publish(ledger, &blocks[1]));
+            wait_until_parked(&chain, 1, &honest);
+            honest
+        });
+        assert_eq!(honest.join().unwrap(), Ok(()));
+    });
+    assert_eq!(pending(&chain, &blocks[0]), 0);
+    z.stop_panic();
+}
+
+/// The time to wait covers the insert lock too, which an import of momentums may hold for long.
+#[test]
+fn publish_gives_up_on_an_insert_lock_that_stays_taken() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let block = signed_send(&z, &g::USER1, 1);
+    let ledger = ledger(&z).with_publish_limits(Duration::from_millis(50), 1);
+    thread::scope(|scope| {
+        let insert = chain.acquire_insert("import");
+        let published = Publishing::start(scope, || publish(&ledger, &block));
+        assert_eq!(published.answer(), Err(REORG_IN_PROGRESS.to_owned()));
+        insert.unlock();
+    });
+    assert_eq!(publish(&ledger, &block), Ok(()));
+    z.stop_panic();
+}
+
+#[test]
+fn publish_of_a_disconnected_client_does_not_wait_for_the_insert_lock() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    let block = signed_send(&z, &g::USER1, 1);
+    let ledger = ledger(&z).with_publish_limits(LONG, 1);
+    let (ledger, block) = (&ledger, &block);
+    hooks.reset_counts();
+    thread::scope(|scope| {
+        let insert = chain.acquire_insert("import");
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let gone = Publishing::start(scope, move || call_publish(ledger, token, block));
+        gone.wait_until_blocked(&hooks);
+        cancel.cancel();
+        gone.answer();
+        insert.unlock();
+    });
+    assert_eq!(pending(&chain, block), 0);
+    z.stop_panic();
+}
+
+/// A reorg or an import that is still going on does not keep a publish from ending with the
+/// chain.
+#[test]
+fn stopping_the_chain_ends_waiting_publishes() {
+    for in_a_reorg in [false, true] {
+        let z = new_mock_zenon();
+        let chain = z.chain();
+        let hooks = ChainTestHooks::new();
+        chain.set_test_hooks(Arc::clone(&hooks));
+        z.insert_momentums_to(3);
+        let block = signed_send(&z, &g::USER1, 1);
+        let ledger = ledger(&z).with_publish_limits(LONG, 1);
+        hooks.reset_counts();
+        thread::scope(|scope| {
+            let insert = chain.acquire_insert("import");
+            if in_a_reorg {
+                chain.rollback_to(&insert, frontier(&chain)).unwrap();
+            }
+            let published = Publishing::start(scope, || publish(&ledger, &block));
+            if in_a_reorg {
+                wait_until_parked(&chain, 1, &published.thread);
+            } else {
+                published.wait_until_blocked(&hooks);
+            }
+            chain.stop().unwrap();
+            assert_eq!(
+                published.answer(),
+                Err("-32000 momentum pool closed".to_owned())
+            );
+            insert.unlock();
+        });
+    }
 }
 
 #[test]

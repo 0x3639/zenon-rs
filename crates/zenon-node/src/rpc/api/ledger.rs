@@ -9,6 +9,7 @@ use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis as _, ParkSlots, PriceGrace,
     MAX_ADMISSION_REORG_WAIT,
 };
+use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::storage::KvRead;
 use zenon_common::time::unix_secs_to_system_time;
@@ -97,15 +98,21 @@ impl LedgerApi {
         "LedgerApi"
     }
 
-    /// `ledger.publishRawTransaction`
-    pub fn publish_raw_transaction(&self, block: Option<AccountBlock>) -> Result<(), RpcCallError> {
+    /// `ledger.publishRawTransaction`. Stops waiting when `cancel` fires.
+    pub fn publish_raw_transaction(
+        &self,
+        cancel: &CancellationToken,
+        block: Option<AccountBlock>,
+    ) -> Result<(), RpcCallError> {
         let Some(block) = block else {
             return Err(err_param_is_null().into());
         };
         let block = block.to_ledger_block();
         let policy = AdmissionWaitPolicy {
+            no_wait: false,
             max_wait: self.publish_limits.max_wait,
             park_slots: Some(&self.publish_limits.park_slots),
+            cancel: Some(cancel),
         };
         self.chain
             .admit_account_block(policy, |attempt| Ok(self.publish_attempt(attempt, &block)))
@@ -175,6 +182,8 @@ impl LedgerApi {
             self.stale_acknowledgement_error(block)
         } else if err.is_momentum_acknowledged_not_canonical() {
             RpcCallError::from_display(VerifierError::AbMaMissing)
+        } else if matches!(err, ChainError::MomentumPoolClosed) {
+            RpcCallError::default_code("momentum pool closed")
         } else {
             RpcCallError::from_display(err)
         }
@@ -661,11 +670,11 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("publishRawTransaction", move |_ctx, args| {
+        builder.method("publishRawTransaction", move |ctx, args| {
             check_max_args(&args, 1)?;
             let block: Option<AccountBlock> =
                 decode_opt_arg_with(&args, 0, |raw| AccountBlock::unmarshal_json(raw.as_bytes()))?;
-            m().publish_raw_transaction(block)?;
+            m().publish_raw_transaction(&ctx.cancel, block)?;
             Ok(serde_json::Value::Null)
         });
 

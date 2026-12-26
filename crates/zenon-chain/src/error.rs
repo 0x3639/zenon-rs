@@ -102,6 +102,13 @@ pub enum ChainError {
     /// that failure (`chain.ErrAccountPoolAdmissionHalted`).
     AdmissionHalted(String),
 
+    /// Whoever wanted a block admitted gave up while it waited. The block was not inserted
+    /// (Go `context.Canceled`).
+    AdmissionCancelled,
+
+    /// The chain was stopped (`chain.ErrMomentumPoolClosed`).
+    MomentumPoolClosed,
+
     /// Reports a request for a height with no unconfirmed block cached in an account manager
     /// (`chain.ErrBlockHeightNotFound`).
     BlockHeightNotFound,
@@ -199,6 +206,8 @@ impl fmt::Display for ChainError {
                 f,
                 "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
             ),
+            Self::AdmissionCancelled => f.write_str("context canceled"),
+            Self::MomentumPoolClosed => f.write_str("chain: momentum pool closed"),
             Self::BlockHeightNotFound => {
                 f.write_str("block height does not exist in account manager")
             }
@@ -335,10 +344,12 @@ impl ChainError {
     }
 
     /// Reports whether this error wraps a closed storage handle (`StoreError::Closed` or
-    /// `KvError::Closed`).
+    /// `KvError::Closed`), or is that of a stopped chain.
     pub fn is_closed(&self) -> bool {
         match self {
-            Self::Store(StoreError::Closed) | Self::Kv(KvError::Closed) => true,
+            Self::Store(StoreError::Closed)
+            | Self::Kv(KvError::Closed)
+            | Self::MomentumPoolClosed => true,
             Self::Shared(inner) => inner.is_closed(),
             _ => false,
         }

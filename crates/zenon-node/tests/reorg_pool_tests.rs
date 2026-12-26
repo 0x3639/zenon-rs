@@ -13,6 +13,7 @@ use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, InsertGuard, PriceGrace,
     RemovedMomentum,
 };
+use zenon_common::cancel::CancellationToken;
 use zenon_common::math::WireInt;
 use zenon_common::types::{Address, HashHeight, ZNN_TOKEN_STANDARD};
 use zenon_genesis::mock as g;
@@ -235,6 +236,7 @@ fn block_validated_before_a_reorg_is_not_admitted_after_it() {
 
     let res = chain.add_account_block_transaction_with_ticket(
         ticket,
+        AdmissionWaitPolicy::default(),
         "late insert",
         transaction,
         PriceGrace::Strict,
@@ -348,6 +350,23 @@ fn verdict_counts_only_if_no_reorg_overlapped_it() {
     z.stop_panic();
 }
 
+/// Nothing is checked for a caller that is gone already.
+#[test]
+fn cancelled_admission_checks_nothing() {
+    let z = new_mock_zenon();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let policy = AdmissionWaitPolicy {
+        cancel: Some(&cancel),
+        ..AdmissionWaitPolicy::default()
+    };
+    let res: Result<(), ChainError> = z
+        .chain()
+        .admit_account_block(policy, |_| panic!("checked a block"));
+    assert!(matches!(res, Err(ChainError::AdmissionCancelled)));
+    z.stop_panic();
+}
+
 // Port of TestAccountPoolReorgFenceConcurrentAdmissionsNeverLost.
 #[test]
 fn blocks_admitted_between_reorgs_are_never_lost() {
@@ -362,7 +381,7 @@ fn blocks_admitted_between_reorgs_are_never_lost() {
     let total = users.len() * BLOCKS as usize;
     let policy = AdmissionWaitPolicy {
         max_wait: Duration::from_secs(60),
-        park_slots: None,
+        ..AdmissionWaitPolicy::default()
     };
 
     let admit_all = |from: &g::MockKeyPair| -> Vec<HashHeight> {

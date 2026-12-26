@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{HashHeight, PLASMA_CONTRACT, TOKEN_CONTRACT};
 use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_RECEIVE};
@@ -311,7 +312,7 @@ fn waiting_admissions_continue_when_the_reorg_ends() {
     let f = Fixture::new(ProtocolParams::default(), 0);
     let policy = AdmissionWaitPolicy {
         max_wait: Duration::from_secs(60),
-        park_slots: None,
+        ..AdmissionWaitPolicy::default()
     };
     f.pool.begin_reorg_window();
     thread::scope(|scope| {
@@ -340,7 +341,7 @@ fn reorg_that_fails_for_good_ends_all_admission() {
         .unwrap();
     let policy = AdmissionWaitPolicy {
         max_wait: Duration::from_secs(60),
-        park_slots: None,
+        ..AdmissionWaitPolicy::default()
     };
     f.pool.begin_reorg_window();
     thread::scope(|scope| {
@@ -369,7 +370,7 @@ fn panic_at_the_end_of_a_reorg_ends_all_admission() {
     let f = Fixture::new(ProtocolParams::default(), 0);
     let policy = AdmissionWaitPolicy {
         max_wait: Duration::from_secs(60),
-        park_slots: None,
+        ..AdmissionWaitPolicy::default()
     };
     f.pool.begin_reorg_window();
     f.panic_on_read();
@@ -390,7 +391,48 @@ fn panic_at_the_end_of_a_reorg_ends_all_admission() {
     assert_eq!(f.add(&send(user(1), None, 21_000, 1)), Err(halted));
 }
 
-// Port of TestAccountPoolReorgFenceAwaitNeverBlocksOnPoolLock.
+// Port of TestAccountPoolReorgFenceAwaitNeverBlocksOnPoolLock, and the cancellation in
+// TestAccountPoolReorgFenceAwaitParksUntilWindowEnds.
+#[test]
+fn waiting_needs_no_pool_lock_and_ends_when_cancelled() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let cancel = CancellationToken::new();
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        cancel: Some(&cancel),
+        ..AdmissionWaitPolicy::default()
+    };
+    f.pool.begin_reorg_window();
+    thread::scope(|scope| {
+        let (done, ended) = mpsc::channel();
+        let wait = || {
+            let done = done.clone();
+            let pool = &f.pool;
+            scope.spawn(move || done.send(pool.await_admission_ticket(policy)).unwrap());
+        };
+        wait();
+        wait_for_waiters(&f.pool, 1);
+        let state = f.pool.ap_mu.lock();
+        wait();
+        wait_for_waiters(&f.pool, 2);
+        cancel.cancel();
+        for _ in 0..2 {
+            let ticket = ended.recv_timeout(Duration::from_secs(20));
+            assert!(matches!(
+                ticket.expect("still waiting"),
+                Err(ChainError::AdmissionCancelled)
+            ));
+        }
+        drop(state);
+    });
+    assert_eq!(f.pool.admissions_waiting_on_reorg(), 0);
+
+    // Nothing to wait for, and so nothing to cancel.
+    f.pool.end_reorg_window();
+    f.pool.await_admission_ticket(policy).unwrap();
+}
+
+/// Neither does getting a ticket while no reorg is running.
 #[test]
 fn tickets_are_issued_while_the_pool_is_busy() {
     let f = Fixture::new(ProtocolParams::default(), 0);
