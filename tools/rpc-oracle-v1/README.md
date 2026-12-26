@@ -35,6 +35,16 @@ append-only momentum log cannot lose one, so a unit test replays it on a store i
 `Date` value masked, and whether the connection is kept. A gzip reply is stored by its head and
 uncompressed body. The same file lists how Go writes dates and takes request targets apart.
 
+`rpc_v1_http_framing.json` shows where the server sees each request of a connection end: named and
+random connections with pipelined, partly malformed requests that arrive in pieces, played to
+go-zenon-v1's server and to a plain `net/http` server that echoes the request. A longer fuzz run
+is another recording, replayed by the same test:
+
+```sh
+RPC_VECTORS_FRAMING_SEED=7 RPC_VECTORS_FRAMING_CASES=12000 tools/rpc-oracle-v1/run.sh --out /tmp/fuzz
+RPC_FRAMING_VECTORS=/tmp/fuzz/rpc_v1_http_framing.json cargo test -p zenon-node --test rpc_v1_parity framing
+```
+
 `rpc_v1_ws.json` has WebSocket conversations: each request with its answer, and the frames that
 then go back and forth, up to who closes the connection and with which close frame. It also lists
 which origins the `WSOrigins` rules admit.

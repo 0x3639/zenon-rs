@@ -238,8 +238,8 @@
   {
     "name": "p8a_http_chunked_drops_content_length",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        return Ok(BodyPlan::Chunked);",
-    "replace": "        return Ok(BodyPlan::Chunked);",
+    "find": "        head.headers.remove(header::CONTENT_LENGTH);\n        take_trailer_names(head)?;",
+    "replace": "        take_trailer_names(head)?;",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::chunked_requests_drop_content_length_before_the_handler"
@@ -247,8 +247,8 @@
   {
     "name": "p8a_http_read_head_resume_offset",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            scan_from = self.buf.len().saturating_sub(3);",
-    "replace": "            scan_from = self.buf.len() + 1;",
+    "find": "            seen = self.buf.len();\n            if seen >= until.limit {",
+    "replace": "            seen = self.buf.len() + 1;\n            if seen >= until.limit {",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::read_head_finds_terminators_split_across_reads"

@@ -37,6 +37,7 @@ pub mod header {
     pub const SEC_WEBSOCKET_ACCEPT: &str = "sec-websocket-accept";
     pub const SEC_WEBSOCKET_KEY: &str = "sec-websocket-key";
     pub const SEC_WEBSOCKET_VERSION: &str = "sec-websocket-version";
+    pub const TRAILER: &str = "trailer";
     pub const TRANSFER_ENCODING: &str = "transfer-encoding";
     pub const UPGRADE: &str = "upgrade";
     pub const USER_AGENT: &str = "user-agent";
