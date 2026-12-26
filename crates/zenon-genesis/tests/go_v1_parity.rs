@@ -156,6 +156,49 @@ fn documents_match_go_v1() {
     }
 }
 
+/// Every sequence of one to four tokens, on its own and at nesting depth 63: the first of the syntax,
+/// depth and trailing-token errors is the one Go reports.
+#[test]
+fn json_syntax_errors_match_go_v1() {
+    let syntax = &VECTORS["syntax"];
+    let list = |field: &str| -> Vec<&str> {
+        let list = syntax[field].as_array().expect(field);
+        list.iter().map(|v| v.as_str().expect(field)).collect()
+    };
+    let tokens = list("tokens");
+    let mut documents = Vec::new();
+    for prefix in list("prefixes") {
+        let mut sequences = vec![prefix.to_owned()];
+        for _ in 0..4 {
+            let longer = |sequence| tokens.iter().map(move |token| format!("{sequence}{token}"));
+            sequences = sequences.iter().flat_map(longer).collect();
+            documents.extend(sequences.iter().cloned());
+        }
+    }
+    let expected = text(syntax, "outcomes");
+    assert_eq!(documents.len(), expected.len());
+    let mut wrong = Vec::new();
+    for (doc, want) in documents.iter().zip(expected.chars()) {
+        let error = decode_genesis_config_json(doc.as_bytes()).map_err(|err| err.to_string());
+        let got = match error.err().unwrap_or_default().as_str() {
+            err if err.ends_with("invalid JSON syntax") => 's',
+            err if err.ends_with("trailing tokens after top-level JSON value") => 't',
+            err if err.ends_with("maximum JSON nesting depth exceeded") => 'd',
+            _ => '.',
+        };
+        if got != want {
+            wrong.push(format!("{doc:?}: rust {got}, go {want}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} cases differ: {:#?}",
+        wrong.len(),
+        documents.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
 /// Every value and key of a full document replaced or repeated, alone and in pairs: the same
 /// documents are accepted, with the same hash, and the others report the same first problem.
 #[test]

@@ -37,7 +37,8 @@ pub enum GoJsonError {
     UnexpectedEof(String),
     /// Syntactically invalid JSON token, escape, control byte, or trailing garbage.
     Syntax(String),
-    /// Container nesting exceeded [`JSON_MAX_NESTING_DEPTH`] (`10_000`), even if truncated.
+    /// Container nesting exceeded the limit ([`JSON_MAX_NESTING_DEPTH`] unless the caller gives
+    /// one), even if truncated.
     DepthExceeded,
     /// Unexpected JSON value kind for the target Go type (e.g. `[` where `{` expected).
     TypeMismatch(String),
@@ -304,14 +305,16 @@ struct GoScanner {
     state: StepState,
     end_top: bool,
     parse_state: Vec<ParseState>,
+    max_depth: usize,
 }
 
 impl GoScanner {
-    fn new() -> Self {
+    fn new(max_depth: usize) -> Self {
         Self {
             state: StepState::BeginValue,
             end_top: false,
             parse_state: Vec::new(),
+            max_depth,
         }
     }
 
@@ -324,7 +327,7 @@ impl GoScanner {
     #[inline]
     fn push_parse_state(&mut self, ps: ParseState, ok: ScanOp) -> ScanOp {
         self.parse_state.push(ps);
-        if self.parse_state.len() <= JSON_MAX_NESTING_DEPTH {
+        if self.parse_state.len() <= self.max_depth {
             ok
         } else {
             self.state = StepState::Error;
@@ -668,7 +671,12 @@ impl GoScanner {
 /// whitespace-only input) from [`GoJsonError::UnexpectedEof`] (truncated value) and
 /// [`GoJsonError::Syntax`] / [`GoJsonError::DepthExceeded`].
 pub fn scan_one_json_value(bytes: &[u8]) -> Result<&[u8], GoJsonError> {
-    let mut scanner = GoScanner::new();
+    scan_one_json_value_to_depth(bytes, JSON_MAX_NESTING_DEPTH)
+}
+
+/// [`scan_one_json_value`] with its own nesting limit (go-zenon-v1 `jsonx.CheckDepth`).
+pub fn scan_one_json_value_to_depth(bytes: &[u8], max_depth: usize) -> Result<&[u8], GoJsonError> {
+    let mut scanner = GoScanner::new(max_depth);
     let mut start: Option<usize> = None;
     for (i, &b) in bytes.iter().enumerate() {
         let op = scanner.step(b);
@@ -707,7 +715,7 @@ pub fn scan_one_json_value(bytes: &[u8]) -> Result<&[u8], GoJsonError> {
 /// trailing whitespace (matching Go `json.Unmarshal`), enforcing `JSON_MAX_NESTING_DEPTH = 10_000`
 /// and distinguishing [`GoJsonError::Eof`] from [`GoJsonError::UnexpectedEof`].
 pub fn validate_json(bytes: &[u8]) -> Result<(), GoJsonError> {
-    let mut scanner = GoScanner::new();
+    let mut scanner = GoScanner::new(JSON_MAX_NESTING_DEPTH);
     let mut saw_value = false;
     for (i, &b) in bytes.iter().enumerate() {
         let op = scanner.step(b);

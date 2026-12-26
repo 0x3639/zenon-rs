@@ -19,7 +19,8 @@ use std::str::FromStr;
 use zenon_abi::definition::{DelegationInfo, LegacyPillarEntry, PlasmaVariables, Spork};
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_json::{
-    match_go_field, scan_one_json_value, GoJsonError, GoSliceBuf, JsonCursor, MAX_AMOUNT_DIGITS,
+    match_go_field, scan_one_json_value_to_depth, GoJsonError, GoSliceBuf, JsonCursor,
+    MAX_AMOUNT_DIGITS,
 };
 use zenon_common::math::U256;
 use zenon_common::types::{Address, Hash, TypeError, ZenonTokenStandard};
@@ -47,46 +48,21 @@ pub(crate) fn parse_genesis_json(data: &[u8]) -> Result<GenesisConfig, GenesisEr
 /// `jsonx.CheckDepth`: exactly one well-formed value, at most [`MAX_DEPTH`] deep. Returns it
 /// without the surrounding whitespace. The first problem in document order is reported.
 fn check_syntax(data: &[u8]) -> Result<&[u8], JsonError> {
-    let too_deep = first_too_deep(data);
-    match scan_one_json_value(&data[..too_deep.unwrap_or(data.len())]) {
-        Ok(value) => {
-            let start = data.len() - data.trim_ascii_start().len();
-            let mut rest = JsonCursor::new(&data[start + value.len()..]);
-            // A number with a leading zero ends early, on its second digit.
-            if rest.peek().is_some_and(|b| b.is_ascii_digit()) {
-                return Err(JsonError::syntax());
-            }
-            rest.skip_ws();
-            match rest.peek() {
-                Some(_) => Err("jsonx: trailing tokens after top-level JSON value".into()),
-                None => Ok(value),
-            }
-        }
-        Err(GoJsonError::Eof | GoJsonError::UnexpectedEof(_)) if too_deep.is_some() => {
-            Err("jsonx: maximum JSON nesting depth exceeded".into())
-        }
-        Err(_) => Err(JsonError::syntax()),
+    let value = scan_one_json_value_to_depth(data, MAX_DEPTH).map_err(|err| match err {
+        GoJsonError::DepthExceeded => "jsonx: maximum JSON nesting depth exceeded".into(),
+        _ => JsonError::syntax(),
+    })?;
+    let start = data.len() - data.trim_ascii_start().len();
+    let mut rest = JsonCursor::new(&data[start + value.len()..]);
+    // For the scanner a leading zero is a whole number, for `jsonx` it is a mistake.
+    if matches!(value, b"0" | b"-0") && rest.peek().is_some_and(|b| b.is_ascii_digit()) {
+        return Err(JsonError::syntax());
     }
-}
-
-/// Offset of the first bracket that opens level [`MAX_DEPTH`] + 1.
-fn first_too_deep(data: &[u8]) -> Option<usize> {
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    for (i, &b) in data.iter().enumerate() {
-        if in_string {
-            in_string = escaped || b != b'"';
-            escaped = !escaped && b == b'\\';
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' if depth == MAX_DEPTH => return Some(i),
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+    rest.skip_ws();
+    match rest.peek() {
+        Some(_) => Err("jsonx: trailing tokens after top-level JSON value".into()),
+        None => Ok(value),
     }
-    None
 }
 
 // ============================================================================

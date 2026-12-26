@@ -299,6 +299,17 @@ func main() {
 		runDocument("depth-in-string", inObject(`"Extra":"\"[`+open+open+`"`)),
 		runDocument("control-byte-in-string", inObject("\"A\":\"\x01\"")),
 		runDocument("bad-escape", inObject(`"A":"\x"`)),
+		runDocument("digit-after-object", "{}1"),
+		runDocument("digit-after-string", `"a"1`),
+		runDocument("digit-after-true", "true1"),
+		runDocument("digit-after-genesis", canonical+"1"),
+		runDocument("digit-after-negative-zero", "-01"),
+		runDocument("depth-65-in-place-of-a-key", open+"{{"+"}}"),
+		runDocument("depth-65-after-a-key", strings.Repeat(`{"a":`, 63)+`{"k"{`+strings.Repeat("}", 64)),
+		runDocument("depth-65-after-a-number", open+"[1["+shut+"]]"),
+		runDocument("depth-65-in-a-literal", open+"[tr["),
+		runDocument("depth-65-in-a-fraction", open+"[1.["),
+		runDocument("depth-65-after-a-minus", open+"[-["),
 		runDocument("lone-surrogate", doc(map[string]string{"ExtraData": `"\ud800 \ud83d\ude00 \u00e9"`})),
 	}
 
@@ -327,6 +338,7 @@ func main() {
 		"parse_documents":         parseDocuments,
 		"check_documents":         checkDocuments,
 		"encoding_json_documents": encodingJSON,
+		"syntax":                  syntax(open),
 		"mutations":               mutate(addr, hash, znn, qsr),
 	}))
 }
@@ -335,4 +347,38 @@ func blocks(addr func(byte) string, znn, qsr, znnAmount string) string {
 	return `[{"Address":"` + types.PillarContract.String() + `","BalanceList":{}},` +
 		`{"Address":"` + types.PlasmaContract.String() + `","BalanceList":{"` + qsr + `":2000000000}},` +
 		`{"Address":"` + addr(4) + `","BalanceList":{"` + znn + `":` + znnAmount + `,"` + qsr + `":1000000000}}]`
+}
+
+// syntax runs every sequence of one to four tokens, on its own and at nesting depth 63, and records
+// one letter for each: "s" syntax error, "t" trailing tokens, "d" too deep, "." well-formed.
+func syntax(depth63 string) map[string]any {
+	tokens := []string{"{", "}", "[", "]", `"a"`, ":", ",", "0", "1", "-", ".", "tr", "true", " "}
+	prefixes := []string{"", depth63}
+	var outcomes strings.Builder
+	for _, prefix := range prefixes {
+		sequences := []string{prefix}
+		for range 4 {
+			var longer []string
+			for _, sequence := range sequences {
+				for _, token := range tokens {
+					longer = append(longer, sequence+token)
+				}
+			}
+			sequences = longer
+			for _, sequence := range sequences {
+				_, err := genesis.ParseGenesisJSON([]byte(sequence))
+				switch message := fmt.Sprint(err); {
+				case strings.HasSuffix(message, "invalid JSON syntax"):
+					outcomes.WriteByte('s')
+				case strings.HasSuffix(message, "trailing tokens after top-level JSON value"):
+					outcomes.WriteByte('t')
+				case strings.HasSuffix(message, "maximum JSON nesting depth exceeded"):
+					outcomes.WriteByte('d')
+				default:
+					outcomes.WriteByte('.')
+				}
+			}
+		}
+	}
+	return map[string]any{"tokens": tokens, "prefixes": prefixes, "outcomes": outcomes.String()}
 }

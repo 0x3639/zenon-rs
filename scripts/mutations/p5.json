@@ -83,8 +83,17 @@
   {
     "name": "genesis_json_trailing_data_rejected",
     "file": "crates/zenon-genesis/src/json_decode.rs",
-    "find": "                Some(_) => Err(\"jsonx: trailing tokens after top-level JSON value\".into()),",
-    "replace": "                Some(_) => Ok(value),",
+    "find": "        Some(_) => Err(\"jsonx: trailing tokens after top-level JSON value\".into()),",
+    "replace": "        Some(_) => Ok(value),",
+    "package": "zenon-genesis",
+    "test_target": "go_v1_parity",
+    "test": "documents_match_go_v1"
+  },
+  {
+    "name": "genesis_json_only_a_leading_zero_is_a_syntax_error",
+    "file": "crates/zenon-genesis/src/json_decode.rs",
+    "find": "    if matches!(value, b\"0\" | b\"-0\") && rest.peek().is_some_and(|b| b.is_ascii_digit()) {",
+    "replace": "    if rest.peek().is_some_and(|b| b.is_ascii_digit()) {",
     "package": "zenon-genesis",
     "test_target": "go_v1_parity",
     "test": "documents_match_go_v1"
@@ -92,8 +101,8 @@
   {
     "name": "genesis_json_depth_65_rejected",
     "file": "crates/zenon-genesis/src/json_decode.rs",
-    "find": "            b'{' | b'[' if depth == MAX_DEPTH => return Some(i),",
-    "replace": "            b'{' | b'[' if depth > MAX_DEPTH => return Some(i),",
+    "find": "    let value = scan_one_json_value_to_depth(data, MAX_DEPTH).map_err(|err| match err {",
+    "replace": "    let value = scan_one_json_value_to_depth(data, MAX_DEPTH + 1).map_err(|err| match err {",
     "package": "zenon-genesis",
     "test_target": "go_v1_parity",
     "test": "documents_match_go_v1"
