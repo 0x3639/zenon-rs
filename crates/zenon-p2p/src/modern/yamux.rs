@@ -6,7 +6,7 @@
 //! - `frame_type: u8` (`0=Data`, `1=WindowUpdate`, `2=Ping`, `3=GoAway`)
 //! - `flags: u16` (`0x1=SYN`, `0x2=ACK`, `0x4=FIN`, `0x8=RST`)
 //! - `stream_id: u32` (`0` for Ping/GoAway; odd for dialer/client; even for listener/server)
-//! - `length: u32` (data len / window delta / ping opaque / go-away error code)
+//! - `length: u32` (data len / window delta / ping opaque / go-away or reset error code)
 //!
 //! Deadlock-freedom design:
 //! - Independent `reader_task` and `writer_task` over split `(R, W)` halves.
@@ -918,6 +918,11 @@ impl YamuxStream {
     /// Resets this substream: local reads and writes fail at once; the `RST` is sent after the data
     /// this session already queued. If it cannot be sent the session ends.
     pub fn reset(&self) {
+        self.reset_with(0);
+    }
+
+    /// [`YamuxStream::reset`] with an error code for the remote.
+    pub fn reset_with(&self, code: u32) {
         let should_remove = {
             let mut inner = self.inner.lock();
             if !inner.reset {
@@ -927,7 +932,7 @@ impl YamuxStream {
                     frame_type: TYPE_WINDOW_UPDATE,
                     flags: FLAG_RST,
                     stream_id: self.stream_id,
-                    length: 0,
+                    length: code,
                     payload: Vec::new(),
                 }) {
                     self.shared.end();

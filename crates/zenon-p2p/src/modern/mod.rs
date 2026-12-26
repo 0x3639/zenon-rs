@@ -88,6 +88,10 @@ pub const KAD_ALPHA: usize = 3;
 /// so that a new connection never costs the peer a stream it is using.
 pub const MAX_SESSIONS_PER_PEER: usize = 8;
 
+/// Why a stream is reset, as go-libp2p tells the remote (`network.StreamErrorCode`).
+const STREAM_NEGOTIATION_FAILED: u32 = 0x1001;
+const STREAM_RATE_LIMITED: u32 = 0x1003;
+
 /// Maximum advertised listen addresses accepted from one Identify payload.
 const MAX_IDENTIFY_LISTEN_ADDRS: usize = 16;
 
@@ -1193,7 +1197,7 @@ async fn serve_inbound_stream(
     let limits = &shared.config.stream_limits;
     let negotiation = listener_select(&mut stream, &supported);
     let Ok(Ok(proto)) = tokio::time::timeout(limits.negotiation, negotiation).await else {
-        return stream.reset();
+        return stream.reset_with(STREAM_NEGOTIATION_FAILED);
     };
     match proto.as_str() {
         IDENTIFY_PROTOCOL_ID => {
@@ -1204,7 +1208,7 @@ async fn serve_inbound_stream(
         }
         IDENTIFY_PUSH_PROTOCOL_ID => {
             if !session.take_push(Instant::now()) {
-                return stream.reset();
+                return stream.reset_with(STREAM_RATE_LIMITED);
             }
             match tokio::time::timeout(limits.push, read_identify(&mut stream)).await {
                 Ok(Ok(info)) => shared.apply_identify(&session, info),

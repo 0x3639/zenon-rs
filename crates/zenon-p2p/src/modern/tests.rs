@@ -1026,6 +1026,38 @@ fn frame(kind: u8, flags: u8, id: u32, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A multistream message.
+fn ms(msg: &str) -> Vec<u8> {
+    [&[msg.len() as u8 + 1], msg.as_bytes(), b"\n"].concat()
+}
+
+/// What the remote says to get `protocol`, and then on it.
+fn ask(protocol: &str, data: &[u8]) -> Vec<u8> {
+    let header = ms(multistream::MULTISTREAM_PROTOCOL_ID);
+    [header, ms(protocol), data.to_vec()].concat()
+}
+
+/// A connection of `server` whose remote the test plays frame by frame, over a pipe that holds
+/// `size` bytes. The router and the test hold the session.
+fn piped(
+    server: &ModernServer,
+    size: usize,
+    write_timeout: Duration,
+) -> (Arc<ModernPeerSession>, tokio::io::DuplexStream) {
+    let (io, raw) = tokio::io::duplex(size);
+    let (r, w) = tokio::io::split(io);
+    let yamux = YamuxSession::start(r, w, YamuxRole::Server, write_timeout);
+    let id = ed();
+    let remote = (id.peer_id(), id.public_key());
+    let addr = server.listen_addr();
+    let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
+    tokio::spawn(run_inbound_stream_router(
+        Arc::clone(&server.shared),
+        Arc::clone(&session),
+    ));
+    (session, raw)
+}
+
 /// A remote that reads nothing at all: what we want to say waits for the full queues, some of it
 /// already the first message of the negotiation. The limits hold there too. The answer to an
 /// Identify request has none of its own; the connection ends in its place.
@@ -1038,11 +1070,6 @@ async fn streams_of_a_remote_that_does_not_read_end() {
         ..ModernConfig::default()
     };
     let server = bind(ed(), config).await;
-    let ms = |msg: &str| [&[msg.len() as u8 + 1], msg.as_bytes(), b"\n"].concat();
-    let ask = |protocol: &str, data: &[u8]| {
-        let header = ms(multistream::MULTISTREAM_PROTOCOL_ID);
-        [header, ms(protocol), data.to_vec()].concat()
-    };
     for (what, said) in [
         ("negotiation", ask("/none/1", &ms("/none/2").repeat(20))),
         (IDENTIFY_PROTOCOL_ID, ask(IDENTIFY_PROTOCOL_ID, b"")),
@@ -1050,18 +1077,8 @@ async fn streams_of_a_remote_that_does_not_read_end() {
         (KAD_PROTOCOL_ID, ask(KAD_PROTOCOL_ID, &LOOKUP.repeat(20))),
     ] {
         let identify = what == IDENTIFY_PROTOCOL_ID;
-        let (io, mut raw) = tokio::io::duplex(64);
-        let (r, w) = tokio::io::split(io);
         let connection = if identify { limit } else { limit * 100 };
-        let yamux = YamuxSession::start(r, w, YamuxRole::Server, connection);
-        let id = ed();
-        let remote = (id.peer_id(), id.public_key());
-        let addr = server.listen_addr();
-        let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
-        let router = tokio::spawn(run_inbound_stream_router(
-            Arc::clone(&server.shared),
-            Arc::clone(&session),
-        ));
+        let (session, mut raw) = piped(&server, 64, connection);
         for i in 0..STREAMS {
             let id = i * 2 + 1;
             let frames = [frame(1, 1, id, b""), frame(0, 0, id, &said)].concat();
@@ -1072,7 +1089,6 @@ async fn streams_of_a_remote_that_does_not_read_end() {
         wait_until_idle(what, &session, if identify { 1 } else { 2 }).await;
         assert_eq!(session.is_closed(), identify, "{what}");
         session.close().await;
-        router.await.unwrap();
     }
     server.stop().await;
 }
@@ -1103,4 +1119,49 @@ async fn a_bad_kademlia_request_resets_the_stream() {
     for server in servers {
         server.stop().await;
     }
+}
+
+/// The next frame the remote gets: type, flags, stream id and length.
+async fn next_header<R: tokio::io::AsyncRead + Unpin>(raw: &mut R) -> (u8, u8, u32, u32) {
+    let mut h = [0u8; 12];
+    let read = tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut h));
+    read.await.expect("no frame").unwrap();
+    let length = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
+    if h[1] == 0 {
+        raw.read_exact(&mut vec![0; length as usize]).await.unwrap();
+    }
+    let id = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+    (h[1], h[3], id, length)
+}
+
+/// An `RST` says why, in go-libp2p's codes.
+#[tokio::test]
+async fn resets_carry_the_error_code_of_go_libp2p() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let (session, mut raw) = piped(&server, 64 * 1024, Duration::from_secs(10));
+    let push = ask(IDENTIFY_PUSH_PROTOCOL_ID, b"\x00");
+    let mut cases = vec![push; IDENTIFY_PUSH_BURST as usize + 1];
+    cases.push(ms("/none"));
+    cases.push(ask(KAD_PROTOCOL_ID, b"\x02\x08\x09"));
+    let mut codes = Vec::new();
+    for (i, said) in cases.iter().enumerate() {
+        let id = i as u32 * 2 + 1;
+        let frames = [frame(1, 1, id, b""), frame(0, 0, id, said)].concat();
+        raw.write_all(&frames).await.unwrap();
+        loop {
+            let (_, flags, of, length) = next_header(&mut raw).await;
+            assert_eq!(of, id);
+            // `FIN` or `RST`
+            if flags & 4 != 0 {
+                break;
+            }
+            if flags & 8 != 0 {
+                codes.push(length);
+                break;
+            }
+        }
+    }
+    assert_eq!(codes, [0x1003, 0x1001, 0]);
+    session.close().await;
+    server.stop().await;
 }
