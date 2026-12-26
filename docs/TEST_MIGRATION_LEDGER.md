@@ -892,3 +892,4 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | The insert lock was held while a whole gossip message was checked, and a refused block was logged as an error | `chain_bridge::tests::{add_account_blocks_leaves_the_insert_lock_to_others, add_account_blocks_waits_for_a_reorg, add_account_blocks_logs_a_refused_block_at_debug}` |
 | A hash list took the front of the window although another one waited there by then; a height of `u64::MAX` overflowed | `downloader::tests::{delivery_test::hash_window_must_outlive_the_lookups, session_test::last_height_window_does_not_overflow}` |
 | A session whose future was dropped stayed set, so every later one got `Busy`, and its importer went on | `downloader::tests::session_test::dropped_session_is_over` |
+| The head of a closed chain was a panic | `chain_bridge::tests::closed_chain_is_shutting_down` |

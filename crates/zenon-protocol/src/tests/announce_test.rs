@@ -101,14 +101,14 @@ impl ChainManager for MemChain {
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
+    fn current_block(&self) -> Result<Momentum, Error> {
         let s = self.state.lock();
-        s.chain.last().expect("genesis").momentum.clone()
+        Ok(s.chain.last().expect("genesis").momentum.clone())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
         let s = self.state.lock();
         let head = &s.chain.last().expect("genesis").momentum;
-        (head.height, head.hash, s.chain[0].momentum.hash)
+        Ok((head.height, head.hash, s.chain[0].momentum.hash))
     }
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         let (index, _, err) = self.insert_chain_moved(chain);

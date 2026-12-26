@@ -68,11 +68,11 @@ impl ChainManager for StubChainBridge {
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum::default()
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum::default())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
@@ -233,15 +233,15 @@ impl ChainManager for ReadinessBridge {
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum {
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum {
             height: self.height.load(Ordering::SeqCst),
             ..Default::default()
-        }
+        })
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        let head = self.current_block();
-        (head.height, head.hash, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        let head = self.current_block()?;
+        Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         if self.fail_insert.load(Ordering::SeqCst) {

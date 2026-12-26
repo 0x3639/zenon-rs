@@ -81,9 +81,9 @@ pub trait ChainManager: Send + Sync {
     /// account-blocks. `Ok(None)` is an unknown hash; one that cannot be read is an error.
     fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error>;
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error>;
-    fn current_block(&self) -> Momentum;
+    fn current_block(&self) -> Result<Momentum, Error>;
     /// `(td, currentBlock, genesisBlock)` where `td` is the frontier height.
-    fn status(&self) -> (u64, Hash, Hash);
+    fn status(&self) -> Result<(u64, Hash, Hash), Error>;
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult;
     /// [`ChainManager::insert_chain`] that also reports whether the canonical

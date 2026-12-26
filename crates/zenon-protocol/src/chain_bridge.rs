@@ -1388,25 +1388,24 @@ impl ChainManager for ChainBridgeImpl {
             .ok_or(ProtocolError::ShuttingDown)??)
     }
 
-    fn current_block(&self) -> Momentum {
+    fn current_block(&self) -> Result<Momentum, ProtocolError> {
         self.read_chain(MomentumStore::get_frontier_momentum)
-            .expect("frontier momentum store missing")
-            .expect("failed to read frontier momentum")
-            .expect("frontier momentum missing")
+            .ok_or(ProtocolError::ShuttingDown)??
+            .ok_or_else(|| ProtocolError::msg("frontier momentum missing"))
     }
 
-    fn status(&self) -> (u64, Hash, Hash) {
+    fn status(&self) -> Result<(u64, Hash, Hash), ProtocolError> {
         let store = self
             .chain
             .get_frontier_momentum_store()
-            .expect("frontier momentum store missing");
+            .ok_or(ProtocolError::ShuttingDown)?;
         // The view carries its frontier, so a rollback cannot get in the way.
         let frontier = store.kv().frontier();
-        (
+        Ok((
             frontier.height,
             frontier.hash,
             self.chain.get_genesis_momentum().hash,
-        )
+        ))
     }
 
     fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {

@@ -457,12 +457,12 @@ impl ChainManager for RelayStub {
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        self.parent.clone()
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(self.parent.clone())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        let head = self.current_block();
-        (head.height, head.hash, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        let head = self.current_block()?;
+        Ok((head.height, head.hash, Hash::ZERO))
     }
     fn insert_chain(&self, momentums: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         self.inserted_flag.store(true, Ordering::SeqCst);
@@ -787,11 +787,11 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)
         }
-        fn current_block(&self) -> Momentum {
-            Momentum::default()
+        fn current_block(&self) -> Result<Momentum, Error> {
+            Ok(Momentum::default())
         }
-        fn status(&self) -> (u64, Hash, Hash) {
-            (0, Hash::ZERO, Hash::ZERO)
+        fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+            Ok((0, Hash::ZERO, Hash::ZERO))
         }
         fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
             (0, None)
@@ -899,12 +899,12 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)
         }
-        fn current_block(&self) -> Momentum {
-            self.parent.clone()
+        fn current_block(&self) -> Result<Momentum, Error> {
+            Ok(self.parent.clone())
         }
-        fn status(&self) -> (u64, Hash, Hash) {
-            let head = self.current_block();
-            (head.height, head.hash, Hash::ZERO)
+        fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+            let head = self.current_block()?;
+            Ok((head.height, head.hash, Hash::ZERO))
         }
         fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
             let (index, _, err) = self.insert_chain_moved(chain);

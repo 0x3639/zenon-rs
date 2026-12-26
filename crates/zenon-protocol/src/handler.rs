@@ -185,7 +185,8 @@ mod integrated {
                 let w_reject = Weak::clone(weak);
 
                 let downloader = Downloader::new(DownloaderConfig {
-                    height: Arc::new(move || d_height.status().0),
+                    // Of a closed chain nothing is left to compare with. Its imports fail.
+                    height: Arc::new(move || d_height.status().map_or(0, |(height, ..)| height)),
                     has_momentum: Arc::new(move |h| d_has.has_block(h)),
                     import: Arc::new(move |attribution, momentums| match w_import.upgrade() {
                         Some(pm) => pm.import_from_download(attribution, momentums),
@@ -230,8 +231,9 @@ mod integrated {
                             .is_some_and(|pm| pm.sync_info().state == SyncState::SyncDone)
                     }),
                     current_head: Arc::new(move || {
-                        let (height, head, _) = f_head.status();
-                        (head, height)
+                        f_head
+                            .status()
+                            .map_or((Hash::ZERO, 0), |(height, head, _)| (head, height))
                     }),
                     has_momentum: Arc::new(move |h| f_has.has_block(h)),
                     request_blocks: Arc::new(move |id, hashes| {
@@ -473,7 +475,7 @@ mod integrated {
             let budget = self.budgets.open(&p.id, ip, p.closed.clone());
             p.set_request_budget(Some(Arc::new(budget)));
 
-            let (td, head, genesis) = self.chainman.status();
+            let (td, head, genesis) = self.chainman.status()?;
             if let Err(err) = p.handshake(td, head, genesis).await {
                 zinfo!(
                     target: targets::PROTOCOL,
@@ -602,7 +604,7 @@ mod integrated {
                     let endpoint = request.number.wrapping_add(request.amount).wrapping_sub(1);
                     let mut last = self.chainman.get_block_by_number(endpoint)?;
                     if last.is_none() {
-                        let frontier = self.chainman.current_block();
+                        let frontier = self.chainman.current_block()?;
                         if frontier.height < request.number {
                             return p.send_block_hashes(&[]).await;
                         }

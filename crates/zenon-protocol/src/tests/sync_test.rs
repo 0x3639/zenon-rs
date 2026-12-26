@@ -227,10 +227,10 @@ impl ChainManager for FailingChain {
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
         self.inner.get_block_by_number(num)
     }
-    fn current_block(&self) -> Momentum {
+    fn current_block(&self) -> Result<Momentum, Error> {
         self.inner.current_block()
     }
-    fn status(&self) -> (u64, Hash, Hash) {
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
         self.inner.status()
     }
     fn insert_chain(&self, chain: &[Detailed]) -> InsertChainResult {

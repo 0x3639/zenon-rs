@@ -160,11 +160,11 @@ impl ChainManager for HasBlockBridge {
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
     }
-    fn current_block(&self) -> Momentum {
-        Momentum::default()
+    fn current_block(&self) -> Result<Momentum, Error> {
+        Ok(Momentum::default())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
@@ -693,7 +693,7 @@ async fn handle_releases_broadcast_writer_on_removal() {
     let mut msg = remote.read_msg().await.expect("read status");
     assert_eq!(msg.code, STATUS_MSG);
     let _ = msg.discard();
-    let (_, _, genesis) = pm.chainman.status();
+    let (_, _, genesis) = pm.chainman.status().unwrap();
     let status_bytes = StatusData {
         protocol_version: PROTOCOL_VERSIONS[0],
         network_id: 1,

@@ -3387,7 +3387,7 @@ impl DownloadHarness {
             Arc::clone(&quarantined),
         );
         let downloader = Downloader::new(DownloaderConfig {
-            height: Arc::new(move || b1.current_block().height),
+            height: Arc::new(move || b1.current_block().unwrap().height),
             has_momentum: Arc::new(move |h| b2.has_block(h)),
             import: Arc::new(move |attribution: &BatchAttribution, momentums| {
                 let (index, imported, err) = b3.insert_chain_moved(momentums);

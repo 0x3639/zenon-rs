@@ -256,7 +256,7 @@ async fn hash_lists_are_decoded_up_to_the_limit() {
 #[tokio::test]
 async fn handshake_mismatches_have_their_reason() {
     let chain = MemChain::new(&linked_chain(1));
-    let genesis = ChainManager::status(&*chain).2;
+    let genesis = ChainManager::status(&*chain).unwrap().2;
     let status = || StatusData {
         genesis_block: genesis,
         ..status()

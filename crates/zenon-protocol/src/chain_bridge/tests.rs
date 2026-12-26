@@ -29,6 +29,7 @@ use zenon_nom::{
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_SEND,
 };
+use zenon_p2p::DiscReason;
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
     StoreConfig, StoreError, VersionedStore, WriteBatch,
@@ -43,6 +44,7 @@ use crate::attribution::BatchAttribution;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
+use crate::tests::new_stub_peer;
 
 // ---------------------------------------------------------------------------
 // Test doubles: AcceptAllConsensus, RecordingFatalHandler
@@ -538,7 +540,25 @@ fn rollback_side_chain_canonical_failure_skips_cache() {
         "failed rollback must delete 0 momentums"
     );
     // Canonical height remains untouched at 2.
-    assert_eq!(f.bridge.current_block().height, 2);
+    assert_eq!(f.bridge.current_block().unwrap().height, 2);
+}
+
+/// A chain that is closed already answers that the node is shutting down (`DiscQuitting`), to a
+/// peer that connects as well.
+#[tokio::test]
+async fn closed_chain_is_shutting_down() {
+    let f = BridgeFixture::new();
+    let _ = f.chain.stop();
+    let quits = |result: Result<(), ProtocolError>, what: &str| {
+        let err = result.expect_err(what);
+        assert_eq!(err.disc_reason(), DiscReason::QUITTING, "{what}: {err}");
+    };
+    quits(f.bridge.current_block().map(drop), "current_block");
+    quits(f.bridge.status().map(drop), "status");
+
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    quits(pm.handle(new_stub_peer(1)).await, "handle");
+    pm.stop().await;
 }
 
 /// Port of Go `chain_bridge_test.go::TestRollbackSideChainSuccess`.
@@ -560,7 +580,7 @@ fn rollback_side_chain_success() {
         1,
         "rollback 2 -> 1 must delete exactly 1 momentum"
     );
-    assert_eq!(f.bridge.current_block().identifier(), target);
+    assert_eq!(f.bridge.current_block().unwrap().identifier(), target);
 }
 
 // ---------------------------------------------------------------------------
@@ -838,9 +858,9 @@ fn chain_reads_survive_a_concurrent_rollback() {
         let reader = scope.spawn(|| {
             let mut reads = 0u64;
             while !done.load(Ordering::SeqCst) {
-                let (height, _, _) = f.bridge.status();
+                let (height, _, _) = f.bridge.status().unwrap();
                 assert!((3..=6).contains(&height), "height {height}");
-                assert!((3..=6).contains(&f.bridge.current_block().height));
+                assert!((3..=6).contains(&f.bridge.current_block().unwrap().height));
                 assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
                 let served = f.bridge.get_block(kept.hash).expect("read momentum 3");
                 assert!(served.is_some());
@@ -894,7 +914,7 @@ fn insert_chain_stale_production_depth_thirty_one() {
 
     // Service resumes on the stale tip: two more locally produced momentums (depth 33).
     f.insert_momentums_to(38, 10);
-    assert_eq!(f.bridge.current_block().height, 38);
+    assert_eq!(f.bridge.current_block().unwrap().height, 38);
     let grown = f.snapshot_hashes();
     let (_, err) = f.bridge.insert_chain(&fork);
     expect_batch_verdict(err, "Too far", ProtocolError::is_batch_misplaced);
@@ -911,12 +931,15 @@ fn insert_chain_stale_production_depth_thirty_one() {
         .rollback_cache_to(&insert, at35.identifier())
         .expect("rollback_cache_to 35");
     drop(insert);
-    assert_eq!(f.bridge.current_block().identifier(), at35.identifier());
+    assert_eq!(
+        f.bridge.current_block().unwrap().identifier(),
+        at35.identifier()
+    );
 
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "expected fork to succeed, got {err:?}");
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork.last().unwrap().momentum.identifier()
     );
 }
@@ -936,7 +959,7 @@ fn insert_chain_stale_production_depth_thirty() {
     let (_, err) = f.bridge.insert_chain(&fork);
     assert!(err.is_none(), "depth 30 must be admitted, got {err:?}");
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork.last().unwrap().momentum.identifier()
     );
 }
@@ -1013,7 +1036,7 @@ fn insert_chain_moved_reports_frontier_change_and_cache_ordering() {
     assert_eq!(idx, 0);
     assert!(moved);
     assert!(err.is_none(), "got {err:?}");
-    assert_eq!(f.bridge.current_block().height, 3);
+    assert_eq!(f.bridge.current_block().unwrap().height, 3);
     assert_eq!(
         f.chain.get_frontier_cache_store().unwrap().identifier(),
         branch.last().unwrap().momentum.identifier()
@@ -1396,7 +1419,7 @@ fn side_chain_keeps_applied_prefix_when_failure_exceeds_removed_branch() {
         Some(&VerifierError::MChangesHashInvalid)
     );
     assert_eq!(
-        f.bridge.current_block().identifier(),
+        f.bridge.current_block().unwrap().identifier(),
         fork[1].momentum.identifier()
     );
 }
@@ -1453,7 +1476,7 @@ fn bad_pubkey_length_momentum_rejected_and_remembered_on_side_chain_and_extensio
     assert_eq!(f.delete_calls(), 0);
 
     // 2. Extension path: child of current frontier (height 5) with bad 33-byte pubkey.
-    let frontier = f.bridge.current_block();
+    let frontier = f.bridge.current_block().unwrap();
     let mut bad_ext = frontier.clone();
     bad_ext.height = frontier.height + 1;
     bad_ext.previous_hash = frontier.hash;
@@ -1843,7 +1866,7 @@ async fn protocol_manager_download_path_runs_live_stages_2_to_5() {
         failure.is_none(),
         "live download pipeline failed: {failure:?}"
     );
-    assert_eq!(f.bridge.current_block().height, 5);
+    assert_eq!(f.bridge.current_block().unwrap().height, 5);
     // Stage-2 PreverifyPool must have been initialized and exercised on the live path!
     assert!(
         pm.preverify_pool.lock().is_some(),

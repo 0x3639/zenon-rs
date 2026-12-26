@@ -119,12 +119,12 @@ impl ChainManager for BudgetTestChain {
             _ => Ok(None),
         }
     }
-    fn current_block(&self) -> Momentum {
+    fn current_block(&self) -> Result<Momentum, Error> {
         self.events.lock().push("frontier");
-        self.head.clone().unwrap_or_default()
+        Ok(self.head.clone().unwrap_or_default())
     }
-    fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+    fn status(&self) -> Result<(u64, Hash, Hash), Error> {
+        Ok((0, Hash::ZERO, Hash::ZERO))
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)
