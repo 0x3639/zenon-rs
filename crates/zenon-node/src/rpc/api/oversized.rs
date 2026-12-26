@@ -106,7 +106,12 @@ impl<T: Clone> OversizedMomentums<T> {
             };
             let same_frontier = *other_frontier == frontier;
             let other = Arc::clone(other);
-            while other.get().is_none() && state.flights.contains_key(&id) {
+            // By now another call may scan in place of one that was cancelled.
+            let running = |state: &State<T>| {
+                let now = state.flights.get(&id);
+                now.is_some_and(|(_, now)| Arc::ptr_eq(now, &other))
+            };
+            while other.get().is_none() && running(&state) {
                 self.settled.wait_for(&mut state, WAIT_SLICE);
                 ctx.check()?;
             }
@@ -266,6 +271,41 @@ mod tests {
             assert_eq!(got.unwrap_err().message(), "context canceled");
             first.cancel.cancel();
         });
+    }
+
+    /// Of the calls that wait for a cancelled scan one scans in its place, and the others wait for
+    /// that one.
+    #[test]
+    fn a_scan_that_replaces_a_cancelled_one_is_shared() {
+        let m = OversizedMomentums::<u32>::default();
+        let first = RpcContext::new(CancellationToken::new());
+        let ctx = RpcContext::default();
+        let scans = AtomicUsize::new(0);
+        let started = Barrier::new(4);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let got = m.scan(&first, id(2, 1), FRONTIER, || {
+                    started.wait();
+                    wait_until("3 calls wait", || waiting_on(&m, id(2, 1)) == 3);
+                    first.cancel.cancel();
+                    first.check()?;
+                    Ok(None)
+                });
+                assert_eq!(got.unwrap_err().message(), "context canceled");
+            });
+            for _ in 0..3 {
+                s.spawn(|| {
+                    started.wait();
+                    let got = m.scan(&ctx, id(2, 1), FRONTIER, || {
+                        scans.fetch_add(1, Ordering::SeqCst);
+                        wait_until("2 calls wait", || waiting_on(&m, id(2, 1)) == 2);
+                        Ok(Some(7))
+                    });
+                    assert_eq!(got, Ok(Some(7)));
+                });
+            }
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
     }
 
     #[test]
