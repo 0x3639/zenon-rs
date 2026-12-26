@@ -443,9 +443,9 @@ impl_ab_proto_node!(
     to_addr: s.to_address.as_ref().map(|m| m.address.as_slice()),
     amt_len: s.amount.len(),
     encode_amt: |out| encode_bytes_field(10, &s.amount, out),
-    zts: s.token_standard.as_slice(),
+    zts: &s.token_standard[..],
     from_hash: s.from_block_hash.as_ref().map(|m| m.hash.as_slice()),
-    nonce: s.nonce.as_slice(),
+    nonce: &s.nonce[..],
     changes: s.changes_hash.as_ref().map(|m| m.hash.as_slice())
 );
 
