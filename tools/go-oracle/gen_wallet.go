@@ -28,7 +28,7 @@ type WalletVectors struct {
 	MnemWallets          []MnemonicWalletVector  `json:"mnemonic_wallets"`
 	CustomPathCases      []CustomPathVector      `json:"custom_path_cases"`
 	InvalidPathCases     []InvalidPathCase       `json:"invalid_path_cases"`
-	EmptySeedError       string                  `json:"empty_seed_error"`
+	EmptySeedKey         EmptySeedVector         `json:"empty_seed"`
 	MockGenesisKeyPairs  []MockKeyPairVector     `json:"mock_genesis_keypairs"`
 	KeyFiles             []KeyFileVector         `json:"keyfiles"`
 	KeyFileNegativeCases []KeyFileNegativeVector `json:"keyfile_negative_cases"`
@@ -83,6 +83,14 @@ type InvalidPathCase struct {
 	Error string `json:"error"`
 }
 
+// EmptySeedVector is the key go-zenon-v1 derives from a seed without bytes.
+type EmptySeedVector struct {
+	Path          string `json:"path"`
+	PublicKeyHex  string `json:"public_key_hex"`
+	PrivateKeyHex string `json:"private_key_hex"`
+	Address       string `json:"address"`
+}
+
 type MockKeyPairVector struct {
 	Name          string `json:"name"`
 	SeedHex       string `json:"seed_hex"`
@@ -124,6 +132,7 @@ type KeyFileNegativeVector struct {
 	KeyFileJSON string `json:"keyfile_json"`
 	ExpectOK    bool   `json:"expect_ok"`
 	Error       string `json:"error,omitempty"`
+	BaseAddress string `json:"decrypted_base_address,omitempty"` // of the decrypted key store
 }
 
 type ShortSaltArgon2Vector struct {
@@ -298,9 +307,17 @@ func generateWallet() *WalletVectors {
 		})
 	}
 
-	// Empty seed: go-zenon-v1 derives a key instead of failing, so the text stays empty.
-	if _, err := crypto.DeriveZenonKey(nil, 0); err != nil {
-		out.EmptySeedError = err.Error()
+	// Empty seed: go-zenon-v1 derives a key instead of failing.
+	emptySeedPath := fmt.Sprintf(walletPathFormat, 0)
+	emptySeedKey := must(keyPairForPath(emptySeedPath, nil))
+	if pub, _ := must(crypto.DeriveZenonKey(nil, 0)).Ed25519KeyPair(); !bytes.Equal(pub, emptySeedKey.Public) {
+		panic("path and index 0 derive different keys from an empty seed")
+	}
+	out.EmptySeedKey = EmptySeedVector{
+		Path:          emptySeedPath,
+		PublicKeyHex:  toHex(emptySeedKey.Public),
+		PrivateKeyHex: toHex(emptySeedKey.Private),
+		Address:       emptySeedKey.Address.String(),
 	}
 
 	// Mock genesis keypairs (verifies exact raw-seed SLIP-0010 derivation used across mock genesis & VM scenarios)
@@ -443,6 +460,9 @@ func generateWallet() *WalletVectors {
 	_, _, validJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
 	_, _, zeroAddrJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, types.ZeroAddress)
 	_, _, wrongAddrJSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt, baseNonce, 1700000000, User1.Address)
+	// Sealed with these salts, so that only the length check refuses them.
+	_, _, salt7JSON := sealDeterministicKeyFile(baseEnt, "correct", baseSalt[:7], baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
+	_, _, salt17JSON := sealDeterministicKeyFile(baseEnt, "correct", append(bytes.Clone(baseSalt), 0x11), baseNonce, 1700000000, must(types.ParseAddress(out.MnemWallets[0].BaseAddress)))
 
 	mutateJSON := func(orig string, fn func(m map[string]interface{})) string {
 		var m map[string]interface{}
@@ -481,6 +501,8 @@ func generateWallet() *WalletVectors {
 		{"invalid_kdf", "", badKDFJSON, false},
 		{"invalid_nonce_11_bytes", "", badNonce11JSON, false},
 		{"invalid_nonce_13_bytes", "", badNonce13JSON, false},
+		{"invalid_salt_7_bytes", "correct", salt7JSON, false},
+		{"invalid_salt_17_bytes", "correct", salt17JSON, false},
 	}
 
 	for i, nc := range negCases {
@@ -489,13 +511,14 @@ func generateWallet() *WalletVectors {
 			panic(err)
 		}
 		// ReadKeyFile only parses; Decrypt validates the header first.
-		stage := "read"
+		stage, baseAddress := "read", ""
 		kf, actualErr := wallet.ReadKeyFile(p)
 		if actualErr == nil {
 			stage = "decrypt"
 			var ks *wallet.KeyStore
 			ks, actualErr = kf.Decrypt(nc.password)
 			if ks != nil {
+				baseAddress = ks.BaseAddress.String()
 				ks.Zeroize()
 			}
 		}
@@ -516,6 +539,7 @@ func generateWallet() *WalletVectors {
 			KeyFileJSON: nc.kfJSON,
 			ExpectOK:    nc.expectOK,
 			Error:       errMsg,
+			BaseAddress: baseAddress,
 		})
 	}
 

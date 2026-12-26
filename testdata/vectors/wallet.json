@@ -642,7 +642,12 @@
       "error": "crypto: invalid SLIP-0010 derivation path"
     }
   ],
-  "empty_seed_error": "",
+  "empty_seed": {
+    "path": "m/44'/73404'/0'",
+    "public_key_hex": "660cd60c927dc81fb002a86e7830c98179bf825123a57377d8d2bbaad07d74c3",
+    "private_key_hex": "e56a907b94da1a2476e3168594d7a6687c2c1a8093ad89176226a0689b5768ff660cd60c927dc81fb002a86e7830c98179bf825123a57377d8d2bbaad07d74c3",
+    "address": "z1qraag3jp3y7uvg59k6rufjp7mj93npwvcn4jnl"
+  },
   "mock_genesis_keypairs": [
     {
       "name": "Spork",
@@ -793,7 +798,8 @@
       "stage": "decrypt",
       "password": "correct",
       "keyfile_json": "{\n    \"Path\": \"\",\n    \"baseAddress\": \"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673\",\n        \"nonce\": \"0x0102030405060708090a0b0c\",\n        \"argon2Params\": {\n            \"salt\": \"0x00112233445566778899aabbccddeeff\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}",
-      "expect_ok": true
+      "expect_ok": true,
+      "decrypted_base_address": "z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm"
     },
     {
       "name": "mismatched_base_address",
@@ -837,6 +843,22 @@
       "keyfile_json": "{\n    \"Path\": \"\",\n    \"baseAddress\": \"z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm\",\n    \"crypto\": {\n        \"argon2Params\": {\n            \"salt\": \"0x00112233445566778899aabbccddeeff\"\n        },\n        \"cipherData\": \"0x480abca2fde6f640e5de16b69304c9399079d384aa9ca60ff7fc8109b5685673\",\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"nonce\": \"0x0102030405060708090a0b0c0d\"\n    },\n    \"timestamp\": 1700000000,\n    \"version\": 1\n}",
       "expect_ok": false,
       "error": "wallet: invalid AES-GCM nonce length (must be 12 bytes)"
+    },
+    {
+      "name": "invalid_salt_7_bytes",
+      "stage": "decrypt",
+      "password": "correct",
+      "keyfile_json": "{\n    \"Path\": \"\",\n    \"baseAddress\": \"z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0x41ac79b4f6fb16246855b82ffad6fcf762159a2db6a9255efe2807ed985855d5\",\n        \"nonce\": \"0x0102030405060708090a0b0c\",\n        \"argon2Params\": {\n            \"salt\": \"0x00112233445566\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}",
+      "expect_ok": false,
+      "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
+    },
+    {
+      "name": "invalid_salt_17_bytes",
+      "stage": "decrypt",
+      "password": "correct",
+      "keyfile_json": "{\n    \"Path\": \"\",\n    \"baseAddress\": \"z1qpvmy2md6as6p5au5pylsnrp66egw5gfx6dllm\",\n    \"crypto\": {\n        \"cipherName\": \"aes-256-gcm\",\n        \"kdf\": \"argon2.IDKey\",\n        \"cipherData\": \"0xd1d6b41870f49d31445a230de574fc0891a2a65f2adcef592c23a21d7879a345\",\n        \"nonce\": \"0x0102030405060708090a0b0c\",\n        \"argon2Params\": {\n            \"salt\": \"0x00112233445566778899aabbccddeeff11\"\n        }\n    },\n    \"version\": 1,\n    \"timestamp\": 1700000000\n}",
+      "expect_ok": false,
+      "error": "wallet: invalid Argon2id salt length (must be 16 bytes)"
     }
   ],
   "short_salt_argon2_cases": [

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use zenon_common::encoding::hex::decode_hex;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_wallet::{derive_for_path, read_key_file, verify_signature};
 
@@ -12,7 +12,7 @@ use zenon_wallet::{derive_for_path, read_key_file, verify_signature};
 struct Vectors {
     mnemonic_wallets: Vec<MnemonicWallet>,
     invalid_path_cases: Vec<InvalidPath>,
-    empty_seed_error: String,
+    empty_seed: EmptySeed,
     keyfile_negative_cases: Vec<KeyFileCase>,
 }
 
@@ -37,6 +37,14 @@ struct Signature {
 }
 
 #[derive(Deserialize)]
+struct EmptySeed {
+    path: String,
+    public_key_hex: String,
+    private_key_hex: String,
+    address: String,
+}
+
+#[derive(Deserialize)]
 struct InvalidPath {
     name: String,
     path: String,
@@ -53,6 +61,8 @@ struct KeyFileCase {
     expect_ok: bool,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    decrypted_base_address: String,
 }
 
 fn load_vectors() -> Vectors {
@@ -60,11 +70,12 @@ fn load_vectors() -> Vectors {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Reading a keyfile only parses it; the header is checked when it is decrypted.
+/// Reading a keyfile only parses it; the header is checked when it is decrypted. A keyfile with the
+/// zero address is no error: the key store has the address of its key.
 #[test]
 fn keyfiles_are_refused_with_the_errors_of_go_zenon_v1() {
     let cases = load_vectors().keyfile_negative_cases;
-    assert_eq!(cases.len(), 8);
+    assert_eq!(cases.len(), 10);
     let dir = ScratchDir::new("zenon_wallet_errors").unwrap();
 
     let mut got = Vec::new();
@@ -72,16 +83,23 @@ fn keyfiles_are_refused_with_the_errors_of_go_zenon_v1() {
     for case in &cases {
         let path = dir.path().join(&case.name);
         fs::write(&path, &case.keyfile_json).unwrap();
-        got.push(match read_key_file(&path) {
-            Err(err) => (case.name.as_str(), "read", err.to_string()),
-            Ok(key_file) => {
-                let error = key_file.decrypt(&case.password).err();
-                let text = error.map(|e| e.to_string()).unwrap_or_default();
-                (case.name.as_str(), "decrypt", text)
-            }
-        });
-        assert_eq!(case.expect_ok, case.error.is_empty(), "{}", case.name);
-        want.push((case.name.as_str(), case.stage.as_str(), case.error.clone()));
+        let (stage, result) = match read_key_file(&path) {
+            Err(err) => ("read", Err(err.to_string())),
+            Ok(key_file) => (
+                "decrypt",
+                match key_file.decrypt(&case.password) {
+                    Ok(key_store) => Ok(key_store.base_address.to_string()),
+                    Err(err) => Err(err.to_string()),
+                },
+            ),
+        };
+        got.push((case.name.as_str(), stage, result));
+        let result = if case.expect_ok {
+            Ok(case.decrypted_base_address.clone())
+        } else {
+            Err(case.error.clone())
+        };
+        want.push((case.name.as_str(), case.stage.as_str(), result));
     }
     assert_eq!(got, want);
 }
@@ -105,9 +123,17 @@ fn invalid_paths_have_the_errors_of_go_zenon_v1() {
 
 #[test]
 fn an_empty_seed_derives_a_key() {
-    assert_eq!(load_vectors().empty_seed_error, "");
-    if let Err(err) = derive_for_path("m/44'/73404'/0'", &[]) {
-        panic!("go-zenon-v1 derives a key, here: {err}");
+    let want = load_vectors().empty_seed;
+    match derive_for_path(&want.path, &[]) {
+        Ok(key) => assert_eq!(
+            (
+                encode_hex(&key.public),
+                encode_hex(&key.private),
+                key.address.to_string()
+            ),
+            (want.public_key_hex, want.private_key_hex, want.address)
+        ),
+        Err(err) => panic!("go-zenon-v1 derives a key, here: {err}"),
     }
 }
 
