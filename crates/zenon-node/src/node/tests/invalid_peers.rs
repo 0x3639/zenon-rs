@@ -111,7 +111,7 @@ fn a_node_starts_without_the_invalid_seeders() {
     let not_enode = r#"invalid scheme \"\" (want \"enode\")"#;
     let not_an_ip = r#"host \"localhost\" is not a literal IP address"#;
     let expected = [
-        ("", not_enode),
+        (r#""""#, not_enode),
         (&named, not_an_ip),
         ("nonsense", not_enode),
     ]
