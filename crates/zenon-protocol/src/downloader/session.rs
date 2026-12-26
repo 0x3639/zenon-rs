@@ -99,10 +99,28 @@ impl Importer {
     }
 
     /// Waits for a running import and drops what was queued behind it.
-    async fn stop(self) {
+    async fn stop(mut self) {
         self.stop.cancel();
-        drop(self.results);
-        let _ = self.task.await;
+        self.results.close();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for Importer {
+    /// Whoever drops a session does not wait for a running import, but nothing follows it.
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Ends the session when it is dropped, however its task ends.
+struct SessionGuard(Arc<Downloader>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.generation += 1;
+        state.session = None;
     }
 }
 
@@ -183,6 +201,8 @@ impl Downloader {
                 window: Window::default(),
             });
         }
+        // Before the importer, so that one is stopped first.
+        let _session = SessionGuard(Arc::clone(self));
         zdebug!(
             target: targets::PROTOCOL,
             peer_id = origin.id(),
@@ -203,9 +223,6 @@ impl Downloader {
         };
         let result = run.drive().await;
         run.importer.stop().await;
-        let mut state = self.state.lock();
-        state.generation += 1;
-        state.session = None;
         result
     }
 }

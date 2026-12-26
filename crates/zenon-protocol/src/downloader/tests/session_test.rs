@@ -786,6 +786,54 @@ async fn stop_waits_for_a_running_import() {
     assert!(err.is_sync_cancelled(), "{err}");
 }
 
+/// A session whose future is dropped is over: another one can start, and what it had handed to its
+/// importer is not imported beside that one.
+#[tokio::test(start_paused = true)]
+async fn dropped_session_is_over() {
+    let chain = chain_of(600, 1);
+    let batches_of_first = Arc::new(AtomicUsize::new(0));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::with_rank(released, lock_rank::L6);
+    let options = {
+        let batches_of_first = Arc::clone(&batches_of_first);
+        import_unless(move |_, _, attribution, _| {
+            if &*attribution.session == "first"
+                && batches_of_first.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                released.lock().recv().expect("released");
+            }
+            None
+        })
+    };
+    let sim = Sim::with(&chain[..1], options);
+    let (first, second) = (
+        SimPeer::serving("first", &chain),
+        SimPeer::serving("second", &chain),
+    );
+    sim.add(&first);
+    tokio::time::resume();
+    let session = {
+        let (downloader, first) = (Arc::clone(&sim.downloader), Arc::clone(&first));
+        tokio::spawn(async move { downloader.synchronise_with(first).await })
+    };
+    wait_for("a batch behind the running import", || {
+        let state = sim.downloader.state.lock();
+        let session = state.session.as_ref();
+        session.is_some_and(|session| session.window.active_imports >= 2)
+            && batches_of_first.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    session.abort();
+    assert!(session.await.expect_err("aborted").is_cancelled());
+    assert!(!sim.downloader.synchronising());
+    release.send(()).unwrap();
+    sim.add(&second);
+    sim.sync(&second).await.expect("the next session");
+    sim.expect_height(&chain);
+    assert_eq!(batches_of_first.load(Ordering::SeqCst), 1);
+}
+
 /// A panic in the import stops the node.
 #[tokio::test(start_paused = true)]
 async fn panic_in_an_import_is_fatal() {
