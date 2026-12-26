@@ -820,11 +820,20 @@
   {
     "name": "node_config_null_virtual_hosts_are_none",
     "file": "crates/zenon-node/src/node/config_json.rs",
-    "find": "            if raw == b\"null\" {\n",
-    "replace": "            if false && raw == b\"null\" {\n",
+    "find": "            if lists.0.get(field).is_some_and(Option::is_none) {\n",
+    "replace": "            if false && lists.0.get(field).is_some_and(Option::is_none) {\n",
     "package": "zenon-node",
     "lib": true,
     "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_null_virtual_hosts_forgotten_after_an_error",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "            if lists.0.get(field).is_some_and(Option::is_none) {\n",
+    "replace": "            if raw == b\"null\" {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config_json::tests::test_virtual_hosts_that_are_null_stay_the_default"
   },
   {
     "name": "node_config_negative_peer_limit_accepted",

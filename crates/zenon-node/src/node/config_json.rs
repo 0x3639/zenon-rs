@@ -133,7 +133,7 @@ fn rpc(d: &mut Unmarshal, raw: &[u8], cfg: &mut RPCConfig, lists: &mut Lists) ->
         "HTTPVirtualHosts" => {
             lists.decode(d, field, raw, &mut cfg.http_virtual_hosts)?;
             // A list that is not set is the default one, an empty list is empty.
-            if raw == b"null" {
+            if lists.0.get(field).is_some_and(Option::is_none) {
                 cfg.http_virtual_hosts = vec![DEFAULT_HTTP_VIRTUAL_HOST.into()];
             }
             Ok(())
@@ -186,7 +186,7 @@ fn net(d: &mut Unmarshal, raw: &[u8], cfg: &mut NetConfig, lists: &mut Lists) ->
 mod tests {
     use zenon_common::go_fs::go_filepath_clean;
 
-    use crate::node::defaults::default_node_config;
+    use crate::node::defaults::{default_node_config, DEFAULT_HTTP_VIRTUAL_HOST};
 
     #[test]
     fn test_lowercase_config_json_honors_every_key_like_go() {
@@ -288,6 +288,28 @@ mod tests {
         assert!(err.to_string().contains("Config.Name"), "{err}");
         assert_eq!(cfg.rpc.ws_port, 1234);
         assert_eq!(cfg.log_level, "warn");
+    }
+
+    /// A list that is null is the default one, also when the file has an error after it.
+    #[test]
+    fn test_virtual_hosts_that_are_null_stay_the_default() {
+        for (rpc, want) in [
+            (
+                r#"{"HTTPVirtualHosts":null}"#,
+                &[DEFAULT_HTTP_VIRTUAL_HOST][..],
+            ),
+            (
+                r#"{"HTTPVirtualHosts":null,"httpvirtualhosts":5}"#,
+                &[DEFAULT_HTTP_VIRTUAL_HOST],
+            ),
+            (r#"{"HTTPVirtualHosts":[],"httpvirtualhosts":5}"#, &[]),
+            (r#"{"HTTPVirtualHosts":["a"],"httpvirtualhosts":5}"#, &["a"]),
+        ] {
+            let mut cfg = default_node_config();
+            let read = cfg.apply_json_overlay(format!(r#"{{"RPC":{rpc}}}"#).as_bytes());
+            assert_eq!(read.is_err(), rpc.contains('5'), "{rpc}");
+            assert_eq!(cfg.rpc.http_virtual_hosts, want, "{rpc}");
+        }
     }
 
     #[test]
