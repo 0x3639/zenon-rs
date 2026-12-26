@@ -35,8 +35,8 @@ pub(super) fn memory_mib() -> usize {
 fn meminfo_mib(info: &str) -> Option<usize> {
     let total = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
     let kib: usize = total.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    // Up to 128 MiB count as none.
-    Some(if kib / 8 > 128 << 10 { kib >> 13 } else { 0 })
+    // An eighth of up to 128 MiB counts as none.
+    Some(if kib > 1 << 20 { kib >> 13 } else { 0 })
 }
 
 #[cfg(test)]
@@ -48,7 +48,7 @@ mod tests {
         let of = |kib: usize| meminfo_mib(&format!("MemTotal:  {kib} kB\nMemFree:  1 kB\n"));
         assert_eq!(of(16 << 20), Some(2048));
         assert_eq!(of(15_990_172), Some(1951));
-        assert_eq!(of((1 << 20) + 8), Some(128));
+        assert_eq!(of((1 << 20) + 1), Some(128));
         assert_eq!(of(1 << 20), Some(0));
         assert_eq!(meminfo_mib("MemFree: 1 kB\n"), None);
         assert_eq!(meminfo_mib("MemTotal: many kB\n"), None);
