@@ -731,6 +731,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::SystemTime;
 
+    use tokio::net::UdpSocket;
     use zenon_common::cancel::CancellationToken;
     use zenon_common::fs_lock::ScratchDir;
 
@@ -803,11 +804,22 @@ mod tests {
         Ok(client)
     }
 
+    /// A TCP and a UDP port with the same number, for a test that needs either of them free later.
+    async fn both_ports() -> (TcpListener, UdpSocket) {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                return (tcp, udp);
+            }
+        }
+    }
+
     /// Port of Go `TestStartCleansUpAfterListenFailure` (`p2p/legacy/server_start_test.go`).
     #[tokio::test]
     async fn start_cleans_up_after_listen_failure() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (occupied, udp) = both_ports().await;
         let addr = occupied.local_addr().unwrap();
+        drop(udp);
 
         let srv = LegacyServer::new(LegacyServerConfig {
             private_key: Some(generate_key()),
@@ -822,7 +834,7 @@ mod tests {
         assert!(!srv.is_running());
 
         // Discovery UDP port MUST be free after failed Start!
-        let udp = tokio::net::UdpSocket::bind(addr)
+        let udp = UdpSocket::bind(addr)
             .await
             .expect("discovery socket still held after failed Start");
         drop(udp);

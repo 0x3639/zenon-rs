@@ -120,12 +120,7 @@ async fn a_store_that_does_not_open_fails_the_start() {
 #[tokio::test]
 async fn the_udp_port_is_taken() {
     // The TCP port with the same number is ours too until the server is to have it.
-    let (tcp, _udp) = loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        if let Ok(udp) = tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
-            break (tcp, udp);
-        }
-    };
+    let (tcp, _udp) = both_ports().await;
     let addr = tcp.local_addr().unwrap();
     let srv = |listen_addr: String| {
         LegacyServer::new(LegacyServerConfig {
