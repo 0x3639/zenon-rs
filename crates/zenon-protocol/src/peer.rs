@@ -16,9 +16,7 @@ use zenon_common::rand::WyRand;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use zenon_common::types::Hash;
 use zenon_common::zinfo;
-use zenon_nom::{
-    encode_account_blocks, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
-};
+use zenon_nom::{encode_account_blocks, AccountBlock, Momentum};
 use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, Peer as P2pPeer};
 
 use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
@@ -166,23 +164,10 @@ impl Peer {
             .map_err(ProtocolError::from)
     }
 
-    pub async fn send_blocks(&self, blocks: &[Arc<DetailedMomentum>]) -> Result<(), ProtocolError> {
-        let mut wire_blocks = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let mut dm = (**block).clone();
-            ensure_momentum_wire_cache(&mut dm.momentum);
-            if dm.momentum.height == 1 {
-                dm.momentum.content = Default::default();
-                dm.account_blocks.clear();
-            }
-            wire_blocks.push(dm);
-        }
-        let payload = encode_detailed_momentums(&wire_blocks)
-            .map_err(|e| ProtocolError::msg(e.to_string()))?;
-        let size = u32::try_from(payload.len())
-            .map_err(|_| ProtocolError::msg("encoded BlocksMsg exceeds u32::MAX"))?;
+    /// Sends an encoded `BlocksMsg`.
+    pub async fn send_blocks(&self, payload: Vec<u8>) -> Result<(), ProtocolError> {
         self.rw
-            .write_msg(Msg::with_declared_size(BLOCKS_MSG, size, payload))
+            .write_msg(Msg::from_bytes(BLOCKS_MSG, payload))
             .await
             .map_err(ProtocolError::from)
     }

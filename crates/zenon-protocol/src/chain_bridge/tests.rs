@@ -663,6 +663,33 @@ fn validate_prefetched_blocks_structural_checks_still_apply() {
 }
 
 // ---------------------------------------------------------------------------
+// Serving momentums
+// ---------------------------------------------------------------------------
+
+#[test]
+fn served_genesis_carries_no_content() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(2, 10);
+    let genesis = f.momentum_at(1);
+    assert!(!genesis.content.is_empty());
+    let served = f.bridge.get_block(genesis.hash).unwrap().expect("genesis");
+    assert_eq!(served.momentum.hash, genesis.hash);
+    assert!(served.momentum.content.is_empty() && served.account_blocks.is_empty());
+
+    let second = f.momentum_at(2);
+    let served = f
+        .bridge
+        .get_block(second.hash)
+        .unwrap()
+        .expect("momentum 2");
+    assert_eq!(served.momentum, second);
+
+    let unknown = Hash::new(b"unknown");
+    assert!(f.bridge.get_block(unknown).unwrap().is_none());
+    assert!(f.bridge.has_block(second.hash) && !f.bridge.has_block(unknown));
+}
+
+// ---------------------------------------------------------------------------
 // Reads during a rollback
 // ---------------------------------------------------------------------------
 
@@ -683,7 +710,8 @@ fn chain_reads_survive_a_concurrent_rollback() {
                 assert!((3..=6).contains(&height), "height {height}");
                 assert!((3..=6).contains(&f.bridge.current_block().height));
                 assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
-                assert!(f.bridge.get_block(kept.hash).is_some());
+                let served = f.bridge.get_block(kept.hash).expect("read momentum 3");
+                assert!(served.is_some());
                 let by_number = f.bridge.get_block_by_number(3).expect("read momentum 3");
                 assert_eq!(by_number.expect("momentum 3").hash, kept.hash);
                 let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);

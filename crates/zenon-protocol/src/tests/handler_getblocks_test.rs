@@ -9,7 +9,7 @@ use zenon_common::rlp::{encode_bytes, encode_list_header};
 use zenon_common::types::Hash;
 use zenon_nom::{decode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
 use zenon_p2p::{
-    msg_pipe, send_raw, BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
+    msg_pipe, send_raw, BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError,
 };
 
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
@@ -25,13 +25,23 @@ use crate::tests::StubP2pPeer;
 
 struct LookupCountingChain {
     known: HashMap<Hash, Arc<DetailedMomentum>>,
+    /// A momentum the store has and cannot read.
+    unreadable: Option<Hash>,
     lookups: AtomicUsize,
 }
 
 impl LookupCountingChain {
     fn new(known: HashMap<Hash, Arc<DetailedMomentum>>) -> Arc<Self> {
+        Self::with_unreadable(known, None)
+    }
+
+    fn with_unreadable(
+        known: HashMap<Hash, Arc<DetailedMomentum>>,
+        unreadable: Option<Hash>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             known,
+            unreadable,
             lookups: AtomicUsize::new(0),
         })
     }
@@ -57,9 +67,12 @@ impl ChainManager for LookupCountingChain {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        self.known.get(&hash).cloned()
+        if self.unreadable == Some(hash) {
+            return Err(Error::msg("unreadable"));
+        }
+        Ok(self.known.get(&hash).cloned())
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
@@ -313,6 +326,20 @@ async fn handle_get_blocks_empty_request_is_answered() {
     assert_eq!(chain.lookups(), 0);
 }
 
+/// A momentum the node has and cannot read fails the request. Skipped like an unknown one, it
+/// would look to the peer as if the node had lost it, and cost the peer a miss.
+#[tokio::test]
+async fn handle_get_blocks_unreadable_momentum_ends_the_peer() {
+    let (known, mut hashes) = known_blocks(3);
+    let chain = LookupCountingChain::with_unreadable(known, Some(hashes[1]));
+    hashes.push(unknown_hashes(1)[0]);
+    let (res, err) = serve_get_blocks(Arc::clone(&chain), &hashes).await;
+    let err = err.expect("the request must fail");
+    assert_eq!(err.disc_reason(), DiscReason::SUBPROTOCOL_ERROR);
+    assert!(!res.answered);
+    assert_eq!(chain.lookups(), 2, "nothing is looked up after the failure");
+}
+
 /// `TestHandleGetBlocks_UnsplitLegacyRequest`.
 #[tokio::test]
 async fn handle_get_blocks_unsplit_legacy_request() {
@@ -559,8 +586,8 @@ impl ChainManager for BoundRecordingChain {
         let n = amount.min(2 * MAX_HASH_FETCH as u64) as usize;
         Ok(vec![Hash::ZERO; n])
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok(None)
     }
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
         if num == 0 || num > self.height {

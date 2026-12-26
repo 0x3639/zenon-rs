@@ -94,9 +94,9 @@ impl ChainManager for MemChain {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         let s = self.state.lock();
-        s.heights.get(&hash).map(|&i| Arc::clone(&s.chain[i]))
+        Ok(s.heights.get(&hash).map(|&i| Arc::clone(&s.chain[i])))
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)

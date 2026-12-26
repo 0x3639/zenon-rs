@@ -12,11 +12,13 @@
 //! 10. `download_attribution_test.go`
 //! 11. `zz_sec_descendant_gate_test.go`
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{ACCOUNT_BLOCK_BASE_PLASMA, PILLAR_QSR_STAKE_BASE_AMOUNT};
 use zenon_abi::definition::{
@@ -25,16 +27,20 @@ use zenon_abi::definition::{
     SET_VARIABLES_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::cache::ROLLBACK_CACHE_SIZE;
+use zenon_chain::momentum::{MomentumStore, ACCOUNT_STORE_PREFIX};
+use zenon_chain::store::{apply_patch, write_frontier_entry};
 use zenon_chain::{Chain, ChainTestHooks, Genesis as _, MomentumEventListener};
 use zenon_common::errors::fail_if_err;
 use zenon_common::math::{WireInt, U256};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::storage::{KvError, KvIter, KvRead, MemKv};
 use zenon_common::sync::Mutex;
 use zenon_common::types::{
     Address, Hash, HashHeight, PILLAR_CONTRACT, PLASMA_CONTRACT, QSR_TOKEN_STANDARD,
     SPORK_CONTRACT, STAKE_CONTRACT, ZERO_TOKEN_STANDARD, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::{Consensus, ConsensusVerifier};
+use zenon_genesis::config::make_embedded_genesis_config;
 use zenon_genesis::mock as g;
 use zenon_genesis::mock::MockKeyPair as KeyPair;
 use zenon_node::mock::{
@@ -49,6 +55,7 @@ use zenon_nom::{
 use zenon_p2p::BoxFuture;
 use zenon_pow::dp::{max_contract_blocks, MIN_RESOURCE_PRICE};
 use zenon_protocol::attribution::BatchAttribution;
+use zenon_protocol::blocks_reply::{build_blocks_reply, read_served_momentum};
 use zenon_protocol::downloader::{
     Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer,
 };
@@ -5246,4 +5253,70 @@ fn test_insert_chain_post_commit_failure_counts_committed_prefix() {
         expect_frontier_at(&f.z.chain(), &f.fork.last().unwrap().momentum);
         f.z.stop_panic();
     }
+}
+
+// =============================================================================
+// Serving the mainnet genesis
+// =============================================================================
+
+/// Counts the reads that reach an in-memory store.
+struct CountedKv {
+    inner: MemKv,
+    account_reads: Cell<usize>,
+}
+
+impl KvRead for CountedKv {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+        if key.starts_with(ACCOUNT_STORE_PREFIX) {
+            self.account_reads.set(self.account_reads.get() + 1);
+        }
+        self.inner.get(key)
+    }
+
+    fn iter_prefix<'a>(&'a self, _prefix: &[u8]) -> Result<KvIter<'a>, KvError> {
+        panic!("serving genesis needs no iterator")
+    }
+}
+
+/// Port of go-zenon-v1 `test/protocolgenesis` `TestBuildBlocksResponseMainnetGenesis`, which has
+/// the length and SHA-256 of the reply: none of the 14,094 genesis account-blocks is read for it.
+#[tokio::test]
+async fn test_mainnet_genesis_is_served_without_its_blocks() {
+    let genesis = make_embedded_genesis_config().expect("embedded genesis");
+    let transaction = genesis.get_genesis_transaction();
+    let momentum = &transaction.momentum;
+    assert_eq!(momentum.content.len(), 14_094);
+    let mut inner = MemKv::new();
+    apply_patch(&mut inner, transaction.changes.as_ref().expect("changes")).unwrap();
+    let entry = momentum.serialize().unwrap();
+    write_frontier_entry(&mut inner, momentum.identifier(), &entry).unwrap();
+    let store = MomentumStore::new(
+        None,
+        CountedKv {
+            inner,
+            account_reads: Cell::new(0),
+        },
+    );
+    let account_reads = || store.kv().account_reads.replace(0);
+
+    store
+        .prefetch_momentum(momentum)
+        .expect("every block is there");
+    assert_eq!(account_reads(), 14_094, "the counter sees account-blocks");
+
+    let get_block = |hash| Ok(read_served_momentum(&store, hash)?.map(Arc::new));
+    let reply = build_blocks_reply(&[momentum.hash], get_block, None)
+        .await
+        .expect("genesis reply");
+    assert_eq!((reply.momentums, reply.lookups), (1, 1));
+    assert_eq!(account_reads(), 0);
+    assert_eq!(reply.payload.len(), 222);
+    let sha256: String = Sha256::digest(&reply.payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        sha256,
+        "2d3914ee317094e6b594ee2435629eb76b94298b86861e55cf50cd7f79c081c3"
+    );
 }

@@ -11,7 +11,8 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HASH_SIZE};
 use zenon_nom::{
-    decode_detailed_momentums, encode_detailed_momentum, AccountBlock, DetailedMomentum, Momentum,
+    decode_detailed_momentums, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
+    DetailedMomentum, Momentum,
 };
 use zenon_p2p::{msg_pipe, send_raw, BoxFuture, MsgReadWriter, MsgReader};
 
@@ -109,10 +110,10 @@ impl ChainManager for BudgetTestChain {
         self.hash_walks.fetch_add(hashes.len(), Ordering::SeqCst);
         Ok(hashes)
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
         self.events.lock().push("lookup");
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        self.known.get(&hash).cloned()
+        Ok(self.known.get(&hash).cloned())
     }
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, Error> {
         self.events.lock().push("height");
@@ -570,6 +571,25 @@ async fn handle_requests_reply_above_byte_burst_is_refused_and_not_sent() {
     expect_waits(&h.waits(), &[]);
     h.no_reply().await;
     h.close().await;
+}
+
+/// The peer pays for the message it gets, list header included.
+#[tokio::test]
+async fn handle_requests_blocks_reply_is_charged_in_full() {
+    let (known, hashes) = known_blocks(2);
+    let size = {
+        let blocks: Vec<DetailedMomentum> = hashes.iter().map(|h| (*known[h]).clone()).collect();
+        encode_detailed_momentums(&blocks).unwrap().len()
+    };
+    for (burst, served) in [(size, true), (size - 1, false)] {
+        let chain = BudgetTestChain::new(known.clone(), None);
+        let mut h = BudgetHarness::new(chain, 1e9, 1e9, 1.0, burst as f64);
+        match h.serve_request(GET_BLOCKS_MSG, hashes.clone()).await {
+            Ok(reply) => assert!(served && reply.payload.len() == size),
+            Err(err) => assert!(!served && is_budget_error(&err), "{err}"),
+        }
+        h.close().await;
+    }
 }
 
 /// `TestHandleRequests_ReplyBytesArePaced`.

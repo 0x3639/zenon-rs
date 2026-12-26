@@ -1,86 +1,6 @@
-//! Subprotocol manager, `GetBlocksMsg` gatherer, message
+//! Subprotocol manager, message
 //! dispatcher, peer admission/quarantine, and broadcast fan-out
 //! (`protocol/handler.go`).
-
-use std::collections::hash_map::RandomState;
-use std::collections::HashSet;
-use std::sync::Arc;
-
-use zenon_common::types::Hash;
-use zenon_nom::{encode_detailed_momentum, DetailedMomentum};
-
-use crate::downloader::MAX_BLOCK_FETCH;
-use crate::error::ProtocolError;
-use crate::protocol::{MAX_BLOCKS_REQUEST, SOFT_RESPONSE_LIMIT};
-use crate::request_budget::RequestBudget;
-
-/// Collects the blocks a `GetBlocksMsg` asks for, each hash once, until the count or the
-/// soft reply-size limit is reached. Also returns how many hashes were looked at.
-pub async fn gather_blocks_for_reply<F>(
-    hashes: &[Hash],
-    get_block: F,
-) -> (Vec<Arc<DetailedMomentum>>, usize, Option<ProtocolError>)
-where
-    F: FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
-{
-    let (blocks, hash_count, _reply_size, err) =
-        gather_blocks_for_reply_budgeted(hashes, get_block, None).await;
-    (blocks, hash_count, err)
-}
-
-/// Like [`gather_blocks_for_reply`], charging the peer's request budget (`8x` miss penalty).
-pub async fn gather_blocks_for_reply_budgeted<F>(
-    hashes: &[Hash],
-    mut get_block: F,
-    budget: Option<&RequestBudget>,
-) -> (
-    Vec<Arc<DetailedMomentum>>,
-    usize,
-    usize,
-    Option<ProtocolError>,
-)
-where
-    F: FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
-{
-    let mut blocks = Vec::new();
-    let mut hash_count = 0usize;
-    let mut reply_size = 0usize;
-    let mut seen: HashSet<Hash, RandomState> = HashSet::with_hasher(RandomState::new());
-
-    for &hash in hashes.iter().take(MAX_BLOCKS_REQUEST) {
-        hash_count += 1;
-
-        if !seen.insert(hash) {
-            continue;
-        }
-
-        if let Some(b) = budget {
-            if let Err(err) = b.admit_lookups(1.0).await {
-                return (Vec::new(), hash_count, 0, Some(err));
-            }
-        }
-        let Some(block) = get_block(hash) else {
-            if let Some(b) = budget {
-                if let Err(err) = b.charge_miss().await {
-                    return (Vec::new(), hash_count, 0, Some(err));
-                }
-            }
-            continue;
-        };
-        let Ok(encoded) = encode_detailed_momentum(&block) else {
-            continue;
-        };
-        reply_size = reply_size.saturating_add(encoded.len());
-        blocks.push(block);
-        if reply_size > SOFT_RESPONSE_LIMIT {
-            break;
-        }
-        if blocks.len() >= MAX_BLOCK_FETCH {
-            break;
-        }
-    }
-    (blocks, hash_count, reply_size, None)
-}
 
 mod integrated {
     use std::path::PathBuf;
@@ -100,6 +20,7 @@ mod integrated {
     };
     use zenon_p2p::{DiscReason, Msg, MsgReadWriter, P2pError, Peer as P2pPeer, Protocol};
 
+    use crate::blocks_reply::build_blocks_reply;
     use crate::clock::{
         process_exit_fatal_handler, tokio_now, FatalHandler, LocalTaskTracker, NowFn,
     };
@@ -122,8 +43,6 @@ mod integrated {
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
     use crate::request_budget::err_resp;
     use crate::sync::TxSync;
-
-    use super::gather_blocks_for_reply_budgeted;
 
     struct PeerTeardownGuard<'a> {
         pm: &'a ProtocolManager,
@@ -689,25 +608,19 @@ mod integrated {
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     let budget = p.request_budget();
                     budget.admit_lookups(1.0).await?;
-                    let (blocks, hash_count, reply_size, err) = gather_blocks_for_reply_budgeted(
-                        &hashes,
-                        |h| self.chainman.get_block(h),
-                        Some(&budget),
-                    )
-                    .await;
-                    if let Some(err) = err {
-                        return Err(err);
-                    }
-                    if blocks.is_empty() && hash_count > 0 {
+                    let reply =
+                        build_blocks_reply(&hashes, |h| self.chainman.get_block(h), Some(&budget))
+                            .await?;
+                    if reply.momentums == 0 && reply.lookups > 0 {
                         zdebug!(
                             target: targets::PROTOCOL,
                             peer_id = %p.id,
-                            count = hash_count,
+                            count = reply.lookups,
                             "no blocks found for requested hashes"
                         );
                     }
-                    budget.admit_reply_bytes(reply_size).await?;
-                    p.send_blocks(&blocks).await
+                    budget.admit_reply_bytes(reply.payload.len()).await?;
+                    p.send_blocks(reply.payload).await
                 }
 
                 BLOCKS_MSG => {

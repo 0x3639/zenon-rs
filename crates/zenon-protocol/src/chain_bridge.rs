@@ -20,6 +20,7 @@ use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError, Genesis, InsertGuard, RemovedMomentum};
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
+use zenon_common::storage::KvRead;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{is_embedded_address, AccountHeader, Address, Hash, HashHeight};
 use zenon_common::{zerror, zinfo};
@@ -28,11 +29,12 @@ use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
     BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
 };
-use zenon_store::{Patch, PinnedStagedView};
+use zenon_store::{height_by_hash_key, Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
 use zenon_vm::{Supervisor, VmError};
 
 use crate::attribution::decided_by_hash;
+use crate::blocks_reply::read_served_momentum;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
@@ -1451,9 +1453,11 @@ impl ChainBridgeImpl {
 
 impl ChainManager for ChainBridgeImpl {
     fn has_block(&self, hash: Hash) -> bool {
-        self.read_chain(|store| store.get_momentum_by_hash(hash))
-            .and_then(|read| read.ok().flatten())
-            .is_some()
+        // The index alone: a momentum can list thousands of account-blocks, and
+        // this is asked for every hash a peer announces.
+        self.read_chain(|store| Ok(store.kv().has(&height_by_hash_key(hash))?))
+            .and_then(Result::ok)
+            .unwrap_or(false)
     }
 
     fn get_block_hashes_from_hash(
@@ -1461,39 +1465,23 @@ impl ChainManager for ChainBridgeImpl {
         hash: Hash,
         amount: u64,
     ) -> Result<Vec<Hash>, ProtocolError> {
-        let Some(momentums) =
-            self.read_chain(|store| store.get_momentums_by_hash(hash, false, amount))
-        else {
-            return Ok(Vec::new());
-        };
+        let momentums = self
+            .read_chain(|store| store.get_momentums_by_hash(hash, false, amount))
+            .ok_or(ProtocolError::ShuttingDown)?;
         Ok(momentums?.into_iter().map(|m| m.hash).collect())
     }
 
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        let detailed = self.read_chain(|store| {
-            let Some(momentum) = store.get_momentum_by_hash(hash)? else {
-                return Ok(None);
-            };
-            let mut prefetched = Vec::with_capacity(momentum.content.0.len());
-            for header in &momentum.content.0 {
-                let Some(block) = store.get_account_block(*header)? else {
-                    return Ok(None);
-                };
-                prefetched.push(block);
-            }
-            Ok(Some(DetailedMomentum {
-                momentum,
-                account_blocks: prefetched,
-            }))
-        })?;
-        detailed.ok().flatten().map(Arc::new)
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, ProtocolError> {
+        let read = self
+            .read_chain(|store| read_served_momentum(store, hash))
+            .ok_or(ProtocolError::ShuttingDown)?;
+        Ok(read?.map(Arc::new))
     }
 
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, ProtocolError> {
-        match self.read_chain(|store| store.get_momentum_by_height(num)) {
-            Some(read) => Ok(read?),
-            None => Ok(None),
-        }
+        Ok(self
+            .read_chain(|store| store.get_momentum_by_height(num))
+            .ok_or(ProtocolError::ShuttingDown)??)
     }
 
     fn current_block(&self) -> Momentum {

@@ -450,15 +450,9 @@ impl ChainManager for RelayStub {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        if hash == self.parent.hash {
-            Some(Arc::new(DetailedMomentum::new(
-                self.parent.clone(),
-                Vec::new(),
-            )))
-        } else {
-            None
-        }
+    fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok((hash == self.parent.hash)
+            .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
@@ -787,8 +781,8 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         ) -> Result<Vec<Hash>, Error> {
             Ok(Vec::new())
         }
-        fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-            None
+        fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+            Ok(None)
         }
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)
@@ -898,9 +892,9 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
         ) -> Result<Vec<Hash>, Error> {
             Ok(Vec::new())
         }
-        fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-            (hash == self.parent.hash)
-                .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new())))
+        fn get_block(&self, hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+            Ok((hash == self.parent.hash)
+                .then(|| Arc::new(DetailedMomentum::new(self.parent.clone(), Vec::new()))))
         }
         fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
             Ok(None)

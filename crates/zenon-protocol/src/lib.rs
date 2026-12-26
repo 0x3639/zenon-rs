@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attribution;
+pub mod blocks_reply;
 pub mod broadcaster;
 pub mod chain_bridge;
 pub mod clock;

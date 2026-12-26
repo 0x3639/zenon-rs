@@ -744,3 +744,9 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 | `protocol_mock_tests.rs::test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier` | The origin that listed it is dropped | It is quarantined as well |
 | `protocol_mock_tests.rs::test_insert_chain_shape_refusal_is_blamed_on_a_candidate_that_is_not_its_hash` | As above | `..._is_not_blamed_on_a_candidate_that_is_not_its_hash`: the shape is what counts |
 | `protocol_mock_tests.rs::test_insert_chain_content_count_at_the_plasma_budget` (subtest 3), `..._extension_refuses_unsigned_or_non_producer_before_applying_blocks` | A momentum refused before execution never reaches the verifier | The verifier sees it once: an invalid header is the verdict whatever else is wrong. No block is applied and only its parent is looked up |
+
+### 14.3 Changed Expectations: Serving and Admitting Peers
+
+| Test | Before | Now |
+|---|---|---|
+| `handler_decode_gather_tests.rs::gather_blocks_*` (8 tests) | Call `gather_blocks_for_reply`; a repeated hash counts as looked at | Call `build_blocks_reply` and decode what it would send; only different hashes count (`BuildBlocksResponse` `uniqueCount`). `gather_blocks_deduplicates_hashes`: 4 → 2 |

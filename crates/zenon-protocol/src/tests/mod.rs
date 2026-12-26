@@ -2,6 +2,7 @@
 //! `protocol/*_test.go` suites).
 
 pub(crate) mod announce_test;
+mod blocks_reply_test;
 mod disconnect_test;
 pub mod handler_broadcast_test;
 pub mod handler_budget_test;
@@ -61,8 +62,8 @@ impl ChainManager for StubChainBridge {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok(None)
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
@@ -213,8 +214,8 @@ impl ChainManager for ReadinessBridge {
     fn get_block_hashes_from_hash(&self, _hash: Hash, _amount: u64) -> Result<Vec<Hash>, Error> {
         Ok(Vec::new())
     }
-    fn get_block(&self, _hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        None
+    fn get_block(&self, _hash: Hash) -> Result<Option<Arc<DetailedMomentum>>, Error> {
+        Ok(None)
     }
     fn get_block_by_number(&self, _num: u64) -> Result<Option<Momentum>, Error> {
         Ok(None)
