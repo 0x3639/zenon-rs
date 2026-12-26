@@ -68,6 +68,7 @@ use self::protocols::{
 use self::yamux::{
     YamuxError, YamuxRole, YamuxSession, YamuxStream, STREAM_LIMIT_EXCEEDED, YAMUX_PROTOCOL_ID,
 };
+use crate::discover::node::normalize_ip;
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
 /// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
@@ -282,11 +283,14 @@ impl fmt::Debug for ModernPeerSession {
 impl ModernPeerSession {
     fn new(
         (remote_peer_id, remote_public_key): (ModernPeerId, ModernPublicKey),
-        remote_addr: SocketAddr,
-        local_addr: SocketAddr,
+        mut remote_addr: SocketAddr,
+        mut local_addr: SocketAddr,
         inbound: bool,
         yamux: Arc<YamuxSession>,
     ) -> Arc<Self> {
+        // The addresses of an IPv4 connection to a listener for both families are IPv4-mapped.
+        remote_addr.set_ip(normalize_ip(remote_addr.ip()));
+        local_addr.set_ip(normalize_ip(local_addr.ip()));
         Arc::new(Self {
             remote_peer_id,
             remote_public_key,
@@ -504,7 +508,8 @@ impl ServerShared {
     }
 
     /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified
-    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves.
+    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves. An
+    /// IPv4-mapped one is left out too: Go dials it as `tcp6` and finds no suitable address.
     fn dialable_addrs(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         let own = self.listen_addr;
         let ours = |a: &SocketAddr| {
@@ -517,7 +522,9 @@ impl ServerShared {
             |a: &SocketAddr| matches!(a.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
         let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
         for a in addrs {
-            if !a.ip().is_unspecified() && !link_local(a) && !ours(a) && !out.contains(a) {
+            let mapped = a.ip() != normalize_ip(a.ip());
+            if !a.ip().is_unspecified() && !mapped && !link_local(a) && !ours(a) && !out.contains(a)
+            {
                 out.push(*a);
             }
         }

@@ -2137,6 +2137,23 @@ fn observer_group_from_multiaddr(addr: &Multiaddr) -> Option<String> {
     first_ip(addr).map(|ip| ip.to_string())
 }
 
+/// Who tells us our address, and which one. It has to be of the same kind as the connection to
+/// `remote`, so an IPv4-mapped one does not count over IPv4 (`hasConsistentTransport`).
+fn observation(remote: &Multiaddr, observed: &[u8]) -> Option<(String, Multiaddr)> {
+    let observed = Multiaddr::from_bytes(observed).ok()?;
+    let same_kind = match (remote.protocols(), observed.protocols()) {
+        ([a, MaProtocol::Tcp(_), ..], [b, MaProtocol::Tcp(_), ..]) => matches!(
+            (a, b),
+            (MaProtocol::Ip4(_), MaProtocol::Ip4(_)) | (MaProtocol::Ip6(_), MaProtocol::Ip6(_))
+        ),
+        _ => false,
+    };
+    if !same_kind {
+        return None;
+    }
+    Some((observer_group_from_multiaddr(remote)?, observed))
+}
+
 /// Returns the port-zeroed multiaddr grouping key (`obsaddr.go:77-91`): zeroes TCP and UDP
 /// ports while preserving IP and transport protocols, so the cap of 2 applies per
 /// `(IP, transport)` and distinct IPs never compete or evict each other.
@@ -2427,12 +2444,10 @@ async fn run_transport_driver(
                         if !shared.record_identified_addrs(&peer_id, listen) {
                             continue;
                         }
-                        if let (Some(observer_group), Ok(observed)) = (
-                            shared
-                                .remote_origin(&peer_id)
-                                .and_then(|remote| observer_group_from_multiaddr(&remote)),
-                            Multiaddr::from_bytes(&info.observed_addr),
-                        ) {
+                        if let Some((observer_group, observed)) = shared
+                            .remote_origin(&peer_id)
+                            .and_then(|remote| observation(&remote, &info.observed_addr))
+                        {
                             let (added, removed) = obs_tracker.record_observation(
                                 observer_group,
                                 observed,
@@ -2483,7 +2498,7 @@ pub fn parse_listen_socket_addr(addr: &str) -> Result<SocketAddr, P2pError> {
     let ip: IpAddr = host
         .parse()
         .map_err(|_| P2pError::other(format!("invalid IP: {host}")))?;
-    Ok(SocketAddr::new(ip, port))
+    Ok(SocketAddr::new(normalize_ip(ip), port))
 }
 
 /// Converts `"host:port"` to a TCP multiaddr; rejects DNS hostnames (`parseListenAddr`).
