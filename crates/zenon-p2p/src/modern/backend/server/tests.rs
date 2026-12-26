@@ -59,6 +59,17 @@ fn inbound_reservation_and_origin_bounds_math() {
     assert_eq!(srv_nodial.reserved_outbound(), 0);
     assert_eq!(srv_nodial.max_inbound_peers(), 10);
 
+    // `NewServer` reads 0 as "not set".
+    let srv_unset = ModernBackend::new(ModernBackendConfig {
+        private_key: Some(generate_key()),
+        max_peers: 0,
+        min_connected_peers: 0,
+        ..Default::default()
+    });
+    assert_eq!(srv_unset.reserved_outbound(), 16);
+    assert_eq!(srv_unset.max_inbound_peers(), 44);
+    assert_eq!(srv_unset.outbound_deficit(), (16, 0, 0));
+
     // Exempt local/private/link-local/ip6zone origins return ""
     let rand_pid = peer_id_from_ecdsa(&generate_key());
     for exempt in [
@@ -90,14 +101,16 @@ fn inbound_reservation_and_origin_bounds_math() {
 }
 
 #[tokio::test]
-async fn start_rejects_zero_max_peers_and_cleans_up_on_hook_failure() {
+async fn start_takes_zero_max_peers_and_cleans_up_on_hook_failure() {
     let srv_zero = ModernBackend::new(ModernBackendConfig {
         private_key: Some(generate_key()),
         max_peers: 0,
         listen_addr: "127.0.0.1:0".into(),
+        no_dial: true,
         ..Default::default()
     });
-    assert!(srv_zero.start_server().await.is_err());
+    srv_zero.start_server().await.unwrap();
+    srv_zero.stop_server().await;
 
     let dir = ScratchDir::new("p2pa-backend-test").unwrap();
     let pdb_path = dir.path().join("peerdb");

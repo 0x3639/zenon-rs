@@ -45,7 +45,7 @@ use super::peerdb::{
     RELAYED_ORIGIN,
 };
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
-use crate::config::DEFAULT_NODE_NAME;
+use crate::config::{DEFAULT_MAX_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_NODE_NAME};
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
 use crate::legacy::nat;
@@ -125,8 +125,8 @@ impl Default for ModernBackendConfig {
     fn default() -> Self {
         Self {
             private_key: None,
-            max_peers: 60,
-            min_connected_peers: 16,
+            max_peers: DEFAULT_MAX_PEERS,
+            min_connected_peers: DEFAULT_MIN_CONNECTED_PEERS,
             discovery: false,
             name: String::new(),
             bootstrap_peers: Vec::new(),
@@ -572,7 +572,14 @@ pub struct ModernBackend {
 }
 
 impl ModernBackend {
-    pub fn new(cfg: ModernBackendConfig) -> Arc<Self> {
+    pub fn new(mut cfg: ModernBackendConfig) -> Arc<Self> {
+        // `NewServer` reads 0 as "not set".
+        if cfg.max_peers == 0 {
+            cfg.max_peers = DEFAULT_MAX_PEERS;
+        }
+        if cfg.min_connected_peers == 0 {
+            cfg.min_connected_peers = DEFAULT_MIN_CONNECTED_PEERS;
+        }
         Arc::new(Self {
             cfg,
             lock: AsyncMutex::new(()),
@@ -622,7 +629,7 @@ impl ModernBackend {
     }
     /// Number of peer slots reserved for outbound peers (`Server.reservedOutbound`).
     pub(crate) fn reserved_outbound(&self) -> usize {
-        if self.cfg.no_dial || self.cfg.min_connected_peers == 0 {
+        if self.cfg.no_dial {
             return 0;
         }
         self.cfg.min_connected_peers.min(self.cfg.max_peers / 2)
@@ -700,12 +707,6 @@ impl ModernBackend {
                 "Server.PrivateKey must be set to a non-nil key",
             ));
         };
-        if self.cfg.max_peers == 0 {
-            return Err(P2pError::other(format!(
-                "Server.MaxPeers must be > 0 (got {})",
-                self.cfg.max_peers
-            )));
-        }
 
         // Reset peer table and backoff state.
         *self.peer_mu.write() = PeerTable::default();
@@ -1557,11 +1558,7 @@ impl ModernBackend {
         let Some(pdb) = self.peerdb.load().as_ref().clone() else {
             return 0;
         };
-        let target = if self.cfg.min_connected_peers > 0 {
-            self.cfg.min_connected_peers
-        } else {
-            8
-        };
+        let target = self.cfg.min_connected_peers;
         let candidates = pdb.seeds(target * 2);
         if candidates.is_empty() {
             return 0;
