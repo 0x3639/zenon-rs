@@ -2,8 +2,8 @@
 """Stands between the driver and rsnode and breaks one answer; selftest.py starts it as the Rust node.
 
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
-n-th request <op> to this process (1 is the first, 0 every one). The file EXECDIFF_FAULT_LOG gets the
-numbers of both processes, and a line when the fault hits.
+n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. The
+file EXECDIFF_FAULT_LOG gets the numbers of both processes, and a line when the fault hits.
 """
 import json
 import os
@@ -35,7 +35,7 @@ def forward(request):
     return json.loads(node_answers.readline())
 
 
-def broken_answer(request):
+def broken(request, answer):
     if fault == "die":
         os._exit(9)
     if fault == "hang":
@@ -43,45 +43,51 @@ def broken_answer(request):
     if fault == "garbage":
         return "no JSON"
     if fault == "refuse":
-        return json.dumps({"ok": False, "refused": True, "err": "refused by fault_node.py"})
-    if fault == "accept":
-        return json.dumps({"ok": True})
-    if fault == "late-clock":
-        request["t"] += 1000
-    answer = forward(request)
-    if fault == "late-clock":
-        pass
+        answer = {"ok": False, "refused": True, "err": "refused by fault_node.py"}
+    elif fault == "accept":
+        answer = {"ok": True, "genesis": "00" * 32}
     elif fault == "other-genesis":
         answer["genesis"] = "00" * 32
     elif fault == "miscount":
         answer["n"] += 1
-    else:
-        with open(request["path"]) as dump:
-            lines = dump.read().splitlines(keepends=True)
-        if fault == "repeat-line":
-            lines.insert(1, lines[0])
-        elif fault == "swap-lines":
-            lines[0], lines[1] = lines[1], lines[0]
-        elif fault == "drop-line":
-            del lines[7]
-        elif fault == "no-value":
-            lines[7] = lines[7].split()[0] + "\n"
-        else:
-            sys.exit(f"unknown fault {fault}")
-        with open(request["path"], "w") as dump:
-            dump.writelines(lines)
+    elif fault != "late-clock":
+        change_dump(request["path"])
     return json.dumps(answer)
 
 
-count = 0
+def change_dump(path):
+    with open(path) as dump:
+        lines = dump.read().splitlines(keepends=True)
+    if fault == "repeat-line":
+        lines.insert(1, lines[0])
+    elif fault == "swap-lines":
+        lines[0], lines[1] = lines[1], lines[0]
+    elif fault == "drop-line":
+        del lines[7]
+    elif fault == "no-value":
+        lines[7] = lines[7].split()[0] + "\n"
+    else:
+        sys.exit(f"unknown fault {fault}")
+    with open(path, "w") as dump:
+        dump.writelines(lines)
+
+
+wanted = int(nth)
 for line in sys.stdin:
     request = json.loads(line)
     if request["op"] == "quit":
         break
-    count += request["op"] == op
-    hit = request["op"] == op and nth in ("0", str(count))
+    wanted -= request["op"] == op
+    hit = request["op"] == op and wanted == 0
+    if hit and fault == "late-clock":
+        request["t"] += 1000
+    answer = forward(request)
+    if op == f"refused-{request['op']}" and answer.get("refused"):
+        wanted -= 1
+        hit = wanted == 0
     if hit:
         log("hit")
-    print(broken_answer(request) if hit else json.dumps(forward(request)), file=answers, flush=True)
+    print(broken(request, answer) if hit else json.dumps(answer), file=answers, flush=True)
 node.stdin.close()
-sys.exit(node.wait())
+status = node.wait()
+sys.exit(7 if op == "quit" and fault == "bad-exit" else status)
