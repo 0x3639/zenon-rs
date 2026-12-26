@@ -121,6 +121,8 @@ type Stats struct {
 	Dumps      int            `json:"dumps"`
 	StateKeys  int            `json:"state_keys"`
 	Verdicts   int            `json:"gossip_verdicts"`
+	PeerOffers int            `json:"peer_verdicts"` // of these blocks were refused from RPC and offered as from a peer
+	PeerOnly   int            `json:"peer_only"`     // blocks that both nodes took only then
 	Diverged   string         `json:"diverged,omitempty"`
 	Expected   int            `json:"expected,omitempty"`
 	Unexpected []string       `json:"unexpected,omitempty"`
@@ -154,6 +156,7 @@ type World struct {
 	now       uint64
 	height    uint64
 	last      *nom.Momentum
+	before    *nom.Momentum // the one before last, nil at the genesis
 	dir       string
 	arch      *bufio.Writer
 	archF     *os.File
@@ -163,6 +166,8 @@ type World struct {
 	focus     string
 	powShare  int     // percent of the random user blocks that pay with PoW
 	pay       payment // for the next block; nil means the default
+	late      bool    // the last block pays only the price before a rise
+	wantLate  bool    // a run with -gossip has to compare such a block
 	unchecked bool    // the next block skips the PoW limit of the pool (Go producer only)
 	strict    bool
 	raws      int
@@ -300,6 +305,7 @@ func (w *World) sign(a *acct, b *nom.AccountBlock) {
 	}
 	b.Address = a.kp.Address
 	b.PublicKey = append([]byte(nil), a.kp.Public...)
+	w.late = false
 	if b.FusedPlasma == 0 && b.Difficulty == 0 {
 		mask := uint8(0)
 		ms, rel := w.g.mp.GetFrontierMomentumStore()
@@ -310,7 +316,12 @@ func (w *World) sign(a *acct, b *nom.AccountBlock) {
 			base = 21000 + 68*uint64(len(b.Data))
 		}
 		pF, pW := pow.ActivePrices(w.last.Version, w.last.NextFusionPrice, w.last.NextWorkPrice)
-		w.payFor(b, fees{base: base, pF: pF, pW: pW, dp: w.active('D')})
+		f := fees{base: base, pF: pF, pW: pW, oldF: pF, oldW: pW, dp: w.active('D')}
+		if m := w.before; m != nil {
+			f.oldF, f.oldW = pow.ActivePrices(m.Version, m.NextFusionPrice, m.NextWorkPrice)
+		}
+		w.payFor(b, f)
+		w.late = f.late(b)
 	}
 	b.Hash = b.ComputeHash()
 	sg, err := a.kp.Sign(b.Hash[:])
@@ -327,27 +338,27 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	if a == nil {
 		panic("unknown sender " + from.String())
 	}
-	w.sign(a, b)
-	var err error
-	if w.unchecked {
-		err = w.g.SubmitUnchecked(b)
-	} else {
-		err = w.prod.Submit(b)
-	}
-	w.unchecked = false
 	gossip := w.gossip && !w.isProd[from] // the producing worker sends its own blocks from producer accounts
-	var err2 error
-	if gossip && failureOf(err) == nil {
-		err2 = w.imp.Submit(b)
+	if gossip {
+		// The pools may have dropped a block that waited for a lower price, for example at a spork.
+		last, err := w.g.lastBlock(from)
+		if err != nil {
+			w.fail = &nodeFailure{"go", err}
+			return false
+		}
+		a.height, a.hash = last.Height, last.Hash
 	}
-	if failure := failureOf(err, err2); failure != nil {
-		w.fail = fmt.Errorf("%w, on user block %s (%s) after momentum %d", failure, b.Hash, label, w.height)
-	} else if gossip {
-		w.st.Verdicts++
-		if (err == nil) != (err2 == nil) {
-			w.fail = &Divergence{fmt.Sprintf("send admission differs at height %d for %s: %s says %v, %s says %v", w.height, label, w.prod.Name(), err, w.imp.Name(), err2)}
+	w.sign(a, b)
+	err := w.offer(b, label, gossip, fromRPC)
+	if gossip && err != nil && w.fail == nil {
+		// A pool takes a block once, so the rule for peers can only be compared on what the other refuses.
+		w.st.PeerOffers++
+		w.wantLate = w.wantLate || w.late && strings.Contains(err.Error(), pow.ErrBlockPriceTooSmall.Error())
+		if err = w.offer(b, label, gossip, fromPeer); err == nil {
+			w.st.PeerOnly++
 		}
 	}
+	w.unchecked = false
 	if w.fail != nil {
 		raw, _ := b.EncodeRLP()
 		w.st.Extra = map[string]string{"block": hex.EncodeToString(raw)}
@@ -371,6 +382,29 @@ func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bo
 	w.st.UserBlocks++
 	w.notePoW(b)
 	return true
+}
+
+// offer gives a signed block to the producer and returns its verdict. With compare the other node gets
+// it too and has to agree.
+func (w *World) offer(b *nom.AccountBlock, label string, compare bool, from source) error {
+	var err, other error
+	if w.unchecked {
+		err = w.g.SubmitUnchecked(b)
+	} else {
+		err = w.prod.Submit(b, from)
+	}
+	if compare && failureOf(err) == nil {
+		other = w.imp.Submit(b, from)
+	}
+	if failure := failureOf(err, other); failure != nil {
+		w.fail = fmt.Errorf("%w, on user block %s (%s) after momentum %d", failure, b.Hash, label, w.height)
+	} else if compare {
+		w.st.Verdicts++
+		if (err == nil) != (other == nil) {
+			w.fail = &Divergence{fmt.Sprintf("send admission from %s differs at height %d for %s: %s says %v, %s says %v", from, w.height, label, w.prod.Name(), err, w.imp.Name(), other)}
+		}
+	}
+	return err
 }
 
 func trimErr(s string) string {
@@ -468,7 +502,7 @@ func (w *World) step(slots uint64) error {
 		w.st.WorkPriceMoves++
 		w.st.WorkPriceMax = max(w.st.WorkPriceMax, p)
 	}
-	w.now, w.height, w.last = t, dm.Momentum.Height, dm.Momentum
+	w.now, w.height, w.last, w.before = t, dm.Momentum.Height, dm.Momentum, w.last
 	w.st.Momentums++
 	if w.liveSpork != 0 && strings.IndexByte(label, w.liveSpork) >= 0 {
 		w.underLive++

@@ -199,7 +199,7 @@ func run() int {
 	w.writeStats()
 	extent := fmt.Sprintf("dumps=%d", w.st.Dumps)
 	if w.gossip {
-		extent += fmt.Sprintf(" verdicts=%d", w.st.Verdicts)
+		extent += fmt.Sprintf(" verdicts=%d peer-only=%d", w.st.Verdicts, w.st.PeerOnly)
 	}
 	if w.forger != nil {
 		extent += fmt.Sprintf(" forged=%d not-offered=%d", w.st.Forgeries, w.st.NotOffered)
@@ -219,6 +219,8 @@ func (w *World) comparedAll() error {
 		return fmt.Errorf("no momentum was made under spork %c, so -live tested nothing", w.liveSpork)
 	case w.gossip && w.st.Verdicts == 0:
 		return errors.New("-gossip compared no verdict")
+	case w.gossip && w.wantLate && w.st.PeerOnly == 0:
+		return errors.New("the PoW price has risen, but no node took a block that pays the price before it")
 	case w.forger != nil && w.st.Forgeries == 0:
 		return errors.New("-forge offered no momentum to both nodes")
 	case w.powShare > 0 && len(w.st.PoW) == 0:

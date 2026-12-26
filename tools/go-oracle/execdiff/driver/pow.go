@@ -14,9 +14,17 @@ import (
 
 // fees is what a user block has to pay in the state it is signed for.
 type fees struct {
-	base   uint64 // base plasma of the block
-	pF, pW uint64 // prices of fused and of PoW plasma, 1000 each without DynamicPlasma
-	dp     bool
+	base       uint64 // base plasma of the block
+	pF, pW     uint64 // prices of fused and of PoW plasma, 1000 each without DynamicPlasma
+	oldF, oldW uint64 // those of the momentum before
+	dp         bool
+}
+
+// late says whether b pays only the price before a rise, so that the pool takes it from a peer and not
+// from RPC.
+func (f fees) late(b *nom.AccountBlock) bool {
+	enough := func(pF, pW uint64) bool { return pow.ValidPrice(b.FusedPlasma, b.Difficulty, f.base, pF, pW, true) }
+	return f.dp && !enough(f.pF, f.pW) && enough(f.oldF, f.oldW)
 }
 
 // payment fills FusedPlasma, Difficulty and Nonce of a block whose address and previous hash are set.
@@ -69,6 +77,14 @@ func mixed(work uint64, extra int64) payment {
 	return func(b *nom.AccountBlock, f fees) {
 		mine(b, work*pow.PoWDifficultyPerPlasma)
 		b.FusedPlasma = uint64(int64(f.fusedFor(work)) + extra)
+	}
+}
+
+// atOldPrices pays for the momentum before the frontier.
+func atOldPrices(pay payment) payment {
+	return func(b *nom.AccountBlock, f fees) {
+		f.pF, f.pW = f.oldF, f.oldW
+		pay(b, f)
 	}
 }
 
@@ -182,11 +198,12 @@ func (w *World) notePoW(b *nom.AccountBlock) {
 	w.st.PoW[kind]++
 }
 
-// send transfers one ZNN base unit with the given payment and records what must happen to it.
+// send transfers one ZNN base unit with the given payment and records what must happen to it. With
+// -gossip a block that is refused only because the price has risen is offered as from a peer, too.
 func (s *scen) send(want string, from, to *wallet.KeyPair, data []byte, pay payment) {
 	s.World.pay = pay
 	ok := s.raw(from, to.Address, znn, u256(1), data, "transfer")
-	if ok != (want == "ok") {
+	if ok != (want == "ok" || s.gossip && s.late) {
 		s.st.Unexpected = append(s.st.Unexpected, fmt.Sprintf("transfer at %d want=%q got=%v %s", s.height, want, ok, s.lastErr))
 	}
 }
@@ -248,6 +265,10 @@ func (w *World) powMode() error {
 					s.send("ok", u[j%8], u[(j+1)%8], nil, mixed(1+7*j*i, 0))
 				}
 				s.send("refused", u[7], u[0], nil, mixed(1+i, -1))
+				if s.gossip && c[0] == 5 && s.last.NextWorkPrice > s.before.NextWorkPrice {
+					s.send("refused", s.k.Owner[0], u[0], nil, atOldPrices(mixed(400, -1)))
+					s.send("refused", s.k.Owner[0], u[0], nil, atOldPrices(mixed(400, 0)))
+				}
 				s.go_(1)
 				if c[0] == 5 && i == 0 { // the price has risen by a half
 					s.send("refused", u[6], u[0], nil, powOnly(1))
@@ -256,6 +277,7 @@ func (w *World) powMode() error {
 			}
 			s.go_(12) // no work: the price falls again
 		}
+		s.wantLate = true
 	}
 	s.settle()
 	if s.fail != nil {

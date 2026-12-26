@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
+use zenon_chain::PriceGrace;
 use zenon_common::crypto::{sha3_256, Sha3Stream};
 use zenon_common::encoding::hex::encode_hex;
 use zenon_nom::{
@@ -76,7 +77,7 @@ impl Chain {
                 // The verdict has to be one on a block, not on bytes that are none.
                 read_block(wire)
                     .ok_or_else(|| format!("record of no readable block: {}", encode_hex(wire)))?;
-                match node.submit(wire) {
+                match node.submit(wire, PriceGrace::Strict) {
                     Err(Failure::Refused(_)) => {}
                     Err(Failure::Broken(e)) => return Err(e),
                     Ok(()) => {
@@ -204,7 +205,10 @@ fn a_node_without_a_store_refuses_nothing() {
     let block = encode_account_block(&user_send.expect("a user send")).expect("wire bytes");
     let (wire, first) = chain.momentums().next().expect("a momentum");
     node.chain.momentum_pool().stop().expect("stop the store");
-    let verdicts = [node.import(wire, slot(&first)), node.submit(&block)];
+    let verdicts = [
+        node.import(wire, slot(&first)),
+        node.submit(&block, PriceGrace::Strict),
+    ];
     for verdict in verdicts {
         assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
     }

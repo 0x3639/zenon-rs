@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use zenon_chain::Chain;
+use zenon_chain::{Chain, PriceGrace};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::params::ProtocolParams;
@@ -267,15 +267,16 @@ impl Node {
         Ok(())
     }
 
-    /// Validates a user block and adds it to the account pool, as for a block from a peer.
-    pub fn submit(&self, wire: &[u8]) -> Result<(), Failure> {
+    /// Validates a user block and adds it to the account pool. `grace` is `Strict` for a block from
+    /// RPC and `ParentMomentum` for one from a peer.
+    pub fn submit(&self, wire: &[u8], grace: PriceGrace) -> Result<(), Failure> {
         let mut block = decode_account_block(wire).map_err(|e| refused(format!("decode: {e}")))?;
         let applied = self.supervisor.apply_block(&mut block);
         let transaction = applied.map_err(|e| self.refusal(e))?;
         let insert = self.chain.acquire_insert("v1-execution submit");
-        let added = self
-            .chain
-            .add_account_block_transaction(&insert, transaction);
+        let added =
+            self.chain
+                .add_account_block_transaction_with_grace(&insert, transaction, grace);
         insert.unlock();
         added.map_err(|e| self.refusal(format!("pool: {e}")))
     }

@@ -42,10 +42,19 @@ type Produced struct {
 	Reasons map[types.Hash]string
 }
 
+// A source says where a user block comes from. The pool takes it for the prices of the frontier; from a
+// peer, who may not have the frontier yet, also for those of the momentum before it.
+type source string
+
+const (
+	fromRPC  source = "RPC"
+	fromPeer source = "a peer"
+)
+
 // Backend is one full node (chain, consensus, verifier, VM, pillar worker) driven in lockstep.
 type Backend interface {
 	Name() string
-	Submit(blk *nom.AccountBlock) error
+	Submit(blk *nom.AccountBlock, from source) error
 	Produce(t uint64) (*Produced, error)
 	Import(raw []byte, now uint64) error
 	Dump(path string, at types.HashHeight) (int, error)
@@ -196,7 +205,7 @@ func NewGoNode(cfg *genesis.GenesisConfig, params *common.ProtocolParams, keys [
 func (n *GoNode) Name() string { return "go" }
 func (n *GoNode) Close() error { n.cancel(); return nil }
 
-func (n *GoNode) apply(blk *nom.AccountBlock, strictPoW bool) (*chain.AccountBlockTransaction, error) {
+func (n *GoNode) apply(blk *nom.AccountBlock, strictPoW bool, from source) (*chain.AccountBlockTransaction, error) {
 	ms, rel := n.mp.GetFrontierMomentumStore()
 	if ms == nil {
 		return nil, &nodeFailure{"go", errors.New("no frontier store")}
@@ -219,20 +228,37 @@ func (n *GoNode) apply(blk *nom.AccountBlock, strictPoW bool) (*chain.AccountBlo
 	}
 	isDP := fr.Height > 1 && ms.IsSporkActive(types.DynamicPlasmaSpork)
 	pF, pW := pow.ActivePrices(fr.Version, fr.NextFusionPrice, fr.NextWorkPrice)
-	return tx, n.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
+	if from == fromRPC {
+		return tx, n.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
+	}
+	// As admitAccountBlockWithPreverified in internal/protocol/manager.go.
+	var grace chain.PriceGrace
+	if isDP && !types.IsEmbeddedAddress(blk.Address) {
+		if parentF, parentW, ok, err := ms.FrontierParentPrices(); err == nil && ok {
+			grace.FusionPrice, grace.WorkPrice = parentF, parentW
+		}
+	}
+	return tx, n.ap.AddAccountBlockTransactionWithGrace(tx, isDP, pF, pW, grace)
 }
 
-func (n *GoNode) Submit(blk *nom.AccountBlock) error {
+func (n *GoNode) Submit(blk *nom.AccountBlock, from source) error {
 	cp := *blk
 	cp.Data = append([]byte(nil), blk.Data...)
-	_, err := n.apply(&cp, true)
+	_, err := n.apply(&cp, true, from)
 	return err
+}
+
+// lastBlock returns the last block of an account, pending ones included.
+func (n *GoNode) lastBlock(addr types.Address) (types.HashHeight, error) {
+	as, rel := n.ap.GetFrontierAccountStore(addr)
+	defer rel()
+	return as.Identifier()
 }
 
 // SubmitUnchecked adds a block to the pool under the PoW rules for blocks inside a momentum, as a
 // producer can that does not limit the difficulty.
 func (n *GoNode) SubmitUnchecked(blk *nom.AccountBlock) error {
-	_, err := n.apply(blk, false)
+	_, err := n.apply(blk, false, fromRPC)
 	return err
 }
 
@@ -384,7 +410,7 @@ func (n *GoNode) Explain(raw []byte) ([]explainRow, error) {
 				})
 			}
 		}
-		if _, err := n.apply(b, false); err != nil {
+		if _, err := n.apply(b, false, fromRPC); err != nil {
 			row.ApplyErr = err.Error()
 			out = append(out, row)
 			break
@@ -586,12 +612,12 @@ func (r *RustNode) Close() error {
 	}
 	return nil
 }
-func (r *RustNode) Submit(blk *nom.AccountBlock) error {
+func (r *RustNode) Submit(blk *nom.AccountBlock, from source) error {
 	raw, err := blk.EncodeRLP()
 	if err != nil {
 		return &nodeFailure{"rust", fmt.Errorf("it did not get the block: %w", err)}
 	}
-	_, err = r.do(map[string]any{"op": "submit", "block": hex.EncodeToString(raw)})
+	_, err = r.do(map[string]any{"op": "submit", "block": hex.EncodeToString(raw), "peer": from == fromPeer})
 	return err
 }
 func (r *RustNode) Produce(t uint64) (*Produced, error) {

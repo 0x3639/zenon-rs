@@ -174,7 +174,7 @@ func parseFlags() (*options, error) {
 	flag.StringVar(&o.dir, "dir", "", "output directory")
 	flag.StringVar(&o.rsnode, "rsnode", "", "rsnode binary")
 	flag.BoolVar(&o.verbose, "v", false, "print every call result")
-	flag.BoolVar(&o.gossip, "gossip", false, "also submit user blocks to the importer and compare verdicts")
+	flag.BoolVar(&o.gossip, "gossip", false, "also submit user blocks to the importer and compare verdicts; offer refused ones again as from a peer")
 	flag.IntVar(&o.dumpEvery, "dump-every", 0, "compare full state every N momentums")
 	flag.IntVar(&o.ops, "ops", 4, "average random calls per momentum")
 	flag.StringVar(&o.focus, "focus", "", "bridge|rewards|govern: weights for a few contracts (random mode)")
@@ -231,7 +231,7 @@ func (o *options) check() error {
 
 // chainFlags returns the given flags that shape the chain. The driver makes the same chain from them.
 func chainFlags() string {
-	others := []string{"dir", "gossip", "keep", "rsnode", "timeout", "v", "vector"}
+	others := []string{"dir", "keep", "rsnode", "timeout", "v", "vector"}
 	var out []string
 	flag.Visit(func(f *flag.Flag) {
 		if !slices.Contains(others, f.Name) {

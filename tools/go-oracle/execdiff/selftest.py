@@ -27,6 +27,7 @@ WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")
 DRIVER = os.environ.get("EXECDIFF_BIN", str(WORK / "bin/execdiff-hook"))
 NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
+RISES = "-mode random -n 30 -seed 33 -sporks A2,B2,H2,P2,D2,E2 -pow 100 -gossip"  # the PoW price rises
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
@@ -59,7 +60,7 @@ CASES = [
     ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
-    ("gossip-on-last-block", "-mode boundary -sporks none -gossip", "submit 323 refuse", DIVERGED, "send admission differs"),
+    ("gossip-on-last-block", "-mode boundary -sporks none -gossip", "submit 323 refuse", DIVERGED, "send admission from RPC differs"),
     # The state is compared line by line, and a dump that is no sorted list of all keys is an error.
     ("dump-repeats-line", SHORT, "dump 2 repeat-line", DIVERGED, "line 2: key .* does not follow"),
     ("dump-swaps-lines", SHORT, "dump 2 swap-lines", DIVERGED, "line 2: key .* does not follow"),
@@ -75,8 +76,13 @@ CASES = [
     ("bad-exit-of-replay", f"{SHORT} && -mode replay", "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
     ("replay-without-chain", "-mode replay", NO_FAULT, BROKEN, "^HARNESS ERROR .*meta.json: no such file"),
     # A node that takes what Go refuses.
-    ("accepts-refused-block", f"{SHORT} -gossip", "refused-submit 1 accept", DIVERGED, "send admission differs .*go says .*rust says <nil>"),
+    ("accepts-refused-block", f"{SHORT} -gossip", "refused-submit 1 accept", DIVERGED, "send admission from RPC differs .*go says .*rust says <nil>"),
     ("accepts-refused-forgery", f"{SHORT} -forge 100", "refused-import 1 accept", DIVERGED, "forged momentum .*go says .*rust says <nil>"),
+    # A block that pays only the price before a rise is one for the pool if a peer sends it, and only then.
+    ("late-block", RISES, NO_FAULT, 0, "^AGREE .* peer-only=8$"),
+    ("late-block-from-rpc", RISES, "submit all as-peer", DIVERGED, "send admission from RPC differs .*go says block price is too small, rust says <nil>"),
+    ("late-block-from-peer", RISES, "peer-submit all as-rpc", DIVERGED, "send admission from a peer differs .*go says <nil>, rust says .*block price is too small"),
+    ("accepts-refused-from-peer", f"{SHORT} -gossip", "refused-peer-submit 1 accept", DIVERGED, "send admission from a peer differs .*rust says <nil>"),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),

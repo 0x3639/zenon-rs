@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs many chains and reports every one that does not agree.
 
-  batch.py                       the standard set: 493 chains, about 12 minutes with 4 jobs
-  batch.py --known               chains on which zenon-rs once differed: 20 chains, under a minute
+  batch.py                       the standard set: 495 chains, about 12 minutes with 4 jobs
+  batch.py --known               chains on which zenon-rs once differed: 22 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
   batch.py --list                print the runs instead of starting them
@@ -78,12 +78,14 @@ def standard():
         name = f"mainnet-{i}-{producer}"
         yield name, f"-profile mainnet -mode {mode} -producer {producer} -sporks {sporks}"
     for producer in PRODUCERS:
-        yield f"pow-{producer}", f"-mode pow -producer {producer} -sporks {PRE},D50,R60,E70"
+        flags = f"-mode pow -producer {producer} -sporks {PRE},D50,R60,E70"
+        yield f"pow-{producer}", flags
+        yield f"pow-gossip-{producer}", f"{flags} -gossip"
     for i in range(16):
         sporks = (PRE, "A2,B2,H2,P2,D2,R2,E2", f"{PRE},D150,E170,R190", ALL)[i // 2 % 4]
         producer = PRODUCERS[i % 2]
-        flags = f"-mode random -n 400 -pow 30 -seed {9000 + i} -producer {producer}"
-        yield f"random-pow-{9000 + i}-{producer}", f"{flags} -sporks {sporks}"
+        flags = f"-mode random -n 400 -pow 30 -seed {9000 + i} -producer {producer} -sporks {sporks}"
+        yield f"random-pow-{9000 + i}-{producer}", flags + (" -gossip" if i >= 8 else "")
     for i in range(40):
         sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
         flags = f"-mode random -n {400 if i % 5 == 0 else 100} -forge 100 -seed {7000 + i}"
@@ -107,6 +109,10 @@ def known():
     yield "known-seed-1095", f"{flags} -seed 1095 -sporks A2,H2,P2,B2,D2,R2,E2"
     yield "known-seed-1095-gossip", f"{flags} -seed 1095 -sporks A2,H2,P2,B2,D2,R2,E2 -gossip"
     yield "known-seed-1148", f"{flags} -seed 1148 -sporks A2,H2,B2,L2,D2,E2"
+    # After momentum 77 a block pays less than the price floor of the pool.
+    flags = f"-mode random -n 400 -seed 91007 -sporks {ALL} -pow 40 -gossip"
+    for producer in PRODUCERS:
+        yield f"known-seed-91007-{producer}", f"{flags} -producer {producer}"
 
 
 def main():

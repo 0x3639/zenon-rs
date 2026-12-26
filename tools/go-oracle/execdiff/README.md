@@ -14,12 +14,13 @@ again. A run agrees only if
   `ChangesHash` of every block and momentum;
 - the complete state (every key and value) is the same at the end, and every N momentums with
   `-dump-every N`;
-- with `-gossip`, both nodes give the same accept or refuse verdict on every user block;
+- with `-gossip`, both nodes give the same accept or refuse verdict on every user block, as one from RPC
+  and, if that is refused, as one from a peer;
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
   and still accept the genuine momentum after refusing them.
 
 The last line says how much was compared: `dumps` complete states (the first is the genesis), `verdicts` on
-user blocks and `forged` momentums. A run that was asked for one of these and compared none ends with
+user blocks, `peer-only` blocks that both nodes took only as from a peer, and `forged` momentums. A run that was asked for one of these and compared none ends with
 exit code 2, and so does one without a momentum, or without one made under its `-live` spork. A flag that
 the chosen mode ignores and a value that makes no sense are refused in the same way; `driver/flags.go`
 has one rule for every flag.
@@ -44,7 +45,7 @@ others are left for the next one. To look at such a chain again, use the archive
 ./batch.py                             # the standard set, about 12 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 21 places: 19 must be noticed, 2 change nothing here
+./mutate.py                            # changes the Go code in 23 places: 21 must be noticed, 2 change nothing here
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
@@ -80,6 +81,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
 | `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
+| `-gossip` | also offer the user blocks to the node that imports, see below |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
@@ -90,6 +92,18 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 
 Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` Libp2p,
 `D` DynamicPlasma, `R` embedded refund, `E` epoch reward terms.
+
+### User blocks
+
+Without `-gossip` only the producer gets the user blocks, and the importer sees those that enter a
+momentum. With it both nodes judge each of them, except the blocks of the pillars' own accounts.
+
+The pool has two price rules. From RPC it takes a block only at the prices of the last momentum; from a
+peer, who may not have that momentum yet, also at the prices of the momentum before it. A pool takes a
+block once, so the driver offers it as from RPC first, and as from a peer only if both nodes refuse that.
+The second rule decides something only after the price has risen: `-mode pow` pays exactly the old price
+and one plasma less then, and with `-pow` random payments fall between the two prices now and then. If
+such a block was made and no node took it, the run ends with exit code 2.
 
 ### Forged momentums
 
@@ -126,7 +140,8 @@ verdicts do not show that the first check works. Six content checks were removed
 A case is a chain with the fewest calls that reach a difference once recorded between the two nodes.
 zenon-rs has the fixes, so the nodes have to agree on all of them; `edge` and `1.7` never differed.
 `./batch.py --known` runs them, together with the random seeds 1095 and 1148, which met case `1.2a` by
-themselves (as does `random-1009-rust` of the standard set).
+themselves (as does `random-1009-rust` of the standard set), and 91007 with `-pow` and `-gossip`, where the
+pool of zenon-rs took a block below the price floor before it had go-zenon-v1 #146.
 
 | Case | Subject | Sporks |
 | --- | --- | --- |
@@ -137,9 +152,6 @@ themselves (as does `random-1009-rust` of the standard set).
 | `1.5` | the work price passes 2^63 | with `D2` |
 | `1.7` | genesis with an empty legacy pillar entry (both nodes refuse it) | any |
 | `1.8` | time challenge whose end does not fit into 64 bits (needs a delay near 2^64, which no network uses) | without `D` |
-
-Do not combine `-pow` with `-gossip` before zenon-rs has go-zenon-v1 #146: its pool still admits user
-blocks that pay less than the price floor. Such a block never enters a momentum.
 
 ## The chains in the repository
 

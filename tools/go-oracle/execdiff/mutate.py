@@ -2,7 +2,7 @@
 """Negative control: can the harness fail?
 
 Every entry changes one place of the Go reference through a build overlay (the exported tree stays
-unchanged) and runs up to eight chains; at least one of them has to diverge. The Rust side is
+unchanged) and runs up to nine chains; at least one of them has to diverge. The Rust side is
 covered by scripts/mutations/v1_execution.json. Usage: mutate.py [name ...], after build.sh.
 """
 import json
@@ -24,7 +24,7 @@ EXPECTED_MISSES = {
     "refund-recovery-height": "only delays the producer; the momentums it makes are valid",
 }
 
-# name, file below internal/vm, text, replacement, sporks
+# name, file (from internal/vm), text, replacement, sporks
 MUTANTS = [
     (
         "swap-decay-tick", "contracts/swap/storage.go",
@@ -152,6 +152,18 @@ MUTANTS = [
         "m.TimestampUnix-nowUnix > maxFuture+1",
         PRE,
     ),
+    (
+        "pool-price-floor", "../chain/account_pool.go",
+        "if effIsDP && effPF >= pow.MinResourcePrice && effPW >= pow.MinResourcePrice && incoming.BasePlasma > 0 {",
+        "if false {",
+        DP,
+    ),
+    (
+        "pool-price-for-peers", "../chain/account_pool.go",
+        "effGrace.FusionPrice, effGrace.WorkPrice = pPF, pPW",
+        "_, _ = pPF, pPW",
+        DP,
+    ),
 ]
 
 CHAINS = [
@@ -163,6 +175,7 @@ CHAINS = [
     "-mode scenario -producer go",
     "-mode scenario -producer rust",
     "-mode random -n 40 -seed 74 -producer go -forge 100 -forge-kinds ^early",
+    "-mode random -n 30 -seed 33 -producer go -pow 100 -gossip",
 ]
 
 
@@ -170,7 +183,7 @@ def build(chains, name, file, text, replacement):
     out = WORK / "mutants" / name
     out.mkdir(parents=True, exist_ok=True)
     overlay = json.loads((WORK / "hook/overlay.json").read_text())["Replace"]
-    target = str(TREE / "internal/vm" / file)
+    target = os.path.normpath(TREE / "internal/vm" / file)
     source = Path(overlay.get(target, target)).read_text()
     if text not in source:
         return None, f"the text is no longer in {file}"

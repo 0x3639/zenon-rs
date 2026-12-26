@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use zenon_chain::{Chain, ChainError, Genesis};
+use zenon_chain::{Chain, ChainError, Genesis, PriceGrace};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::time::unix_secs_to_system_time;
@@ -316,11 +316,11 @@ impl Node {
             match applied {
                 Ok(transaction) => {
                     let insert = self.core.chain.acquire_insert("execdiff explain");
-                    if let Err(e) = self
-                        .core
-                        .chain
-                        .add_account_block_transaction(&insert, transaction)
-                    {
+                    if let Err(e) = self.core.chain.add_account_block_transaction_with_grace(
+                        &insert,
+                        transaction,
+                        PriceGrace::Strict,
+                    ) {
                         row["pool_err"] = json!(e.to_string());
                     }
                     rows.push(row);
@@ -351,10 +351,15 @@ impl Node {
     fn answer(&self, request: &Value) -> Result<Value, Failure> {
         let time = || request["t"].as_i64().ok_or_else(|| broken("t missing"));
         match request["op"].as_str().unwrap_or_default() {
-            "submit" => self
-                .core
-                .submit(&hex_bytes(&request["block"])?)
-                .map(|()| json!({"ok": true})),
+            "submit" => {
+                let grace = match request["peer"].as_bool() {
+                    Some(true) => PriceGrace::ParentMomentum,
+                    Some(false) => PriceGrace::Strict,
+                    None => return Err(broken("peer missing")),
+                };
+                self.core.submit(&hex_bytes(&request["block"])?, grace)?;
+                Ok(json!({"ok": true}))
+            }
             "produce" => self.produce(time()?),
             "import" => self
                 .core

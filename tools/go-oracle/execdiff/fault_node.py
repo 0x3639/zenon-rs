@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Stands between the driver and rsnode and breaks one answer; selftest.py starts it as the Rust node.
+"""Stands between the driver and rsnode and breaks its answers; selftest.py starts it as the Rust node.
 
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
-n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. The
-file EXECDIFF_FAULT_LOG gets the numbers of both processes, and a line when the fault hits.
+n-th request <op> to this process, or with "refused-<op>" the n-th that the node behind it refuses. <n>
+can be "all", and a block as from a peer is a "peer-submit". The file EXECDIFF_FAULT_LOG gets the numbers
+of both processes, and a line when the fault hits.
 """
 import json
 import os
@@ -78,20 +79,28 @@ def change_dump(path):
 CHANGED_REQUESTS = {
     "late-clock": lambda request: {"t": request["t"] + 1000},
     "slot-before": lambda request: {"t": request["t"] - 10},
+    "as-rpc": lambda _: {"peer": False},
+    "as-peer": lambda _: {"peer": True},
 }
-wanted = int(nth)
+seen = 0
+
+
+def hits(kind):
+    global seen
+    seen += kind == op
+    return kind == op and nth in ("all", str(seen))
+
+
 for line in sys.stdin:
     request = json.loads(line)
     if request["op"] == "quit":
         break
-    wanted -= request["op"] == op
-    hit = request["op"] == op and wanted == 0
+    kind = "peer-submit" if request.get("peer") else request["op"]
+    hit = hits(kind)
     if hit and fault in CHANGED_REQUESTS:
         request.update(CHANGED_REQUESTS[fault](request))
     answer = forward(request)
-    if op == f"refused-{request['op']}" and answer.get("refused"):
-        wanted -= 1
-        hit = wanted == 0
+    hit = hit or answer.get("refused") and hits(f"refused-{kind}")
     if hit:
         log("hit")
     print(broken(request, answer) if hit else json.dumps(answer), file=answers, flush=True)
