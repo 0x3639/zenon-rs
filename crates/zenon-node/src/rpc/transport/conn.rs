@@ -964,11 +964,11 @@ impl<I: Io + 'static> Conn<I> {
                 let line = self.read_chunk_line().await?;
                 at.left = parse_chunk_size(&line)?;
                 // Each chunk may cost 16 bytes and twice its data; more adds up. Go's 64-bit sum
-                // wraps around for the largest sizes.
+                // wraps around for the largest sizes. The last chunk ends the body all the same.
                 let allowance = at.left.cast_signed().wrapping_mul(2).wrapping_add(16);
                 let excess = (at.excess + line.len() as i64 + 2).wrapping_sub(allowance);
                 at.excess = excess.max(0);
-                if at.excess > MAX_CHUNK_EXCESS {
+                if at.excess > MAX_CHUNK_EXCESS && at.left > 0 {
                     return Err(ReadErr::Bad);
                 }
                 if at.left == 0 {

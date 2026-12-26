@@ -225,18 +225,30 @@ func (w *vecWriter) name(name string) string {
 
 func (w *vecWriter) chunked(body string) string {
 	var b strings.Builder
+	// The extensions of all chunks may cost too much together.
+	costly := w.chance(2)
 	for len(body) > 0 {
 		n := 1 + w.IntN(len(body))
+		if costly {
+			n = min(len(body), 5+w.IntN(20))
+		}
 		data := body[:n]
 		body = body[n:]
 		size := strconv.FormatInt(int64(n), 16)
 		size = w.or(size, strings.ToUpper(size), "000"+size, "0x"+size, "+"+size, " "+size, size+" ", size+"\t ", size+";a=b", size+" ;a",
 			size+";a=\"\r\n\"", size+";a\rb", size+";\xff", strconv.FormatInt(int64(n+1), 16), strconv.FormatInt(int64(n-1), 16), "",
 			"00000000000000000"+size, "4000000000000000", "8000000000000000", "ffffffffffffffff")
+		if costly {
+			size += ";" + strings.Repeat("a", w.pickInt(3800, 4000, 4080, 4090))
+		}
 		b.WriteString(size + w.or("\r\n", "\n", "\r", " \r\n", "\r\r\n", ""))
 		b.WriteString(data + w.or("\r\n", "\n", "\r", "", "\r\n\r\n", "\n\n", " \r\n"))
 	}
-	b.WriteString(w.or("0", "00", "0 ", "0;x=y", "", "-0", "0000000000000000", "00000000000000000", "0\t;") + w.or("\r\n", "\n", "\r", "", "\n\n"))
+	last := w.or("0", "00", "0 ", "0;x=y", "", "-0", "0000000000000000", "00000000000000000", "0\t;")
+	if costly {
+		last += ";" + strings.Repeat("b", w.IntN(4090))
+	}
+	b.WriteString(last + w.or("\r\n", "\n", "\r", "", "\n\n"))
 	if w.chance(25 + w.oddity) {
 		for range w.IntN(3) {
 			b.WriteString(w.pick("X-T: 1", "X-T:1", "Host: other", "Content-Length: 3", "Transfer-Encoding: chunked", "X T: 1", "X-T", ": 1", "",
@@ -426,6 +438,22 @@ func vecFramingPicked() []*vecFraming {
 		add(c.name+", in two pieces", head+data+c.end, next)
 	}
 	add("an empty trailer that ends in LF and nothing after it", head+data+"0\r\n\n")
+	// The four chunks leave 80 bytes of the 16 KiB that a body may cost on top of its data.
+	costly := strings.Repeat("1;"+strings.Repeat("a", 4090)+"\r\nx\r\n", 4)
+	last := "0;" + strings.Repeat("b", 100) + "\r\n"
+	for _, c := range []struct{ name, end string }{
+		{"no trailer", "\r\n"},
+		{"a trailer", "X-T: 1\r\n\r\n"},
+		{"an empty trailer that ends in LF", "\n"},
+		{"a trailer that ends in LF CRLF", "X-T: 1\n\r\n"},
+		{"a trailer that ends in LF LF", "X-T: 1\n\n"},
+	} {
+		add("a last chunk that costs too much, "+c.name, head+costly+last+c.end+next)
+		add("a last chunk that costs too much, "+c.name+", in two pieces", head+costly+last+c.end, next)
+	}
+	add("a chunk that costs too much", head+costly+"1;"+strings.Repeat("b", 100)+"\r\nx\r\n0\r\n\r\n"+next)
+	add("chunks that cost all they may", head+costly+"1;"+strings.Repeat("b", 94)+"\r\nx\r\n0\r\n\r\n"+next)
+	add("chunks that cost one byte more", head+costly+"1;"+strings.Repeat("b", 95)+"\r\nx\r\n0\r\n\r\n"+next)
 	add("a trailer that ends in LF LF and nothing after it", head+data+"0\r\nX-T: 1\n\n")
 	for _, size := range []string{"3fffffffffffffff", "4000000000000000", "4000000000000009", "8000000000000000", "ffffffffffffffff"} {
 		add("a chunk size of "+size, head+size+"\r\n"+call+"\r\n0\r\n\r\n"+next)
