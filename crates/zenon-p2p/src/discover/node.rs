@@ -9,7 +9,7 @@ use k256::ecdsa::{SigningKey, VerifyingKey};
 use k256::EncodedPoint;
 
 use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
-use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::encoding::hex::{decode_hex_exact, encode_hex};
 use zenon_common::rand::WyRand;
 use zenon_common::rlp::{self, RlpError};
 
@@ -95,22 +95,18 @@ impl RlpDecode for NodeId {
 /// Parses 128 hex digits, optionally after `0x` or `0X`, into the identity of a point on the
 /// curve (go-zenon-v1 `ParseNodeID`).
 pub fn hex_id(input: &str) -> Result<NodeId, P2pError> {
-    let trimmed = input
-        .strip_prefix("0x")
-        .or_else(|| input.strip_prefix("0X"))
-        .unwrap_or(input);
-    let decoded =
-        decode_hex(trimmed).map_err(|e| P2pError::other(format!("invalid hex NodeID: {e}")))?;
-    if decoded.len() != 64 {
-        return Err(P2pError::other(format!(
-            "wrong length, need 64 hex bytes, got {}",
-            decoded.len()
-        )));
+    let invalid = |why: String| P2pError::other(format!("p2p: invalid node ID: {why}"));
+    let digits = match input.get(..2) {
+        Some("0x" | "0X") if input.len() == 130 => &input[2..],
+        _ => input,
+    };
+    if digits.len() != 128 {
+        let got = digits.len();
+        return Err(invalid(format!("expected 128 hex chars, got {got}")));
     }
-    let mut id = [0u8; 64];
-    id.copy_from_slice(&decoded);
-    let id = NodeId(id);
-    id.pubkey()?;
+    let id = NodeId(decode_hex_exact(digits).map_err(|e| invalid(e.to_string()))?);
+    id.pubkey()
+        .map_err(|_| invalid("crypto: invalid secp256k1 public key".to_owned()))?;
     Ok(id)
 }
 
@@ -294,7 +290,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 
 /// Returns the first `discport` of a URL query, if any. A malformed pair spoils the query.
 fn discport(query: &str) -> Result<Option<String>, P2pError> {
-    let invalid = || P2pError::other("invalid query");
+    let invalid = || P2pError::other(format!("invalid query {query:?}"));
     let mut found = None;
     for pair in query.split('&') {
         if pair.contains(';') {
@@ -314,15 +310,18 @@ fn discport(query: &str) -> Result<Option<String>, P2pError> {
 /// which reads it with `net/url`): a path, a fragment and other query keys are ignored, but
 /// must be well-formed.
 pub fn parse_node(rawurl: &str) -> Result<Node, P2pError> {
+    parse_enode(rawurl).map_err(|e| P2pError::other(format!("p2p: invalid enode URL: {e}")))
+}
+
+fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
     let (url, fragment) = rawurl.split_once('#').unwrap_or((rawurl, ""));
     if url.bytes().any(|b| b.is_ascii_control()) {
         return Err(P2pError::other("invalid control character in URL"));
     }
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| P2pError::other("invalid URL scheme, want \"enode\""))?;
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     if !scheme.eq_ignore_ascii_case("enode") {
-        return Err(P2pError::other("invalid URL scheme, want \"enode\""));
+        let why = format!("invalid scheme {scheme:?} (want \"enode\")");
+        return Err(P2pError::other(why));
     }
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -332,25 +331,27 @@ pub fn parse_node(rawurl: &str) -> Result<Node, P2pError> {
 
     let (user, host_port) = authority
         .rsplit_once('@')
-        .ok_or_else(|| P2pError::other("does not contain node ID"))?;
+        .ok_or_else(|| P2pError::other("missing node ID"))?;
+    if user.contains(':') {
+        return Err(P2pError::other("unexpected password in userinfo"));
+    }
     let user = percent_decode(user)
         .and_then(|user| String::from_utf8(user).ok())
         .ok_or_else(|| P2pError::other("invalid URL escape"))?;
-    let id = hex_id(&user).map_err(|e| P2pError::other(format!("invalid node ID ({e})")))?;
+    let id = hex_id(&user)?;
 
     let (host, port) = split_host_port(host_port)
-        .ok_or_else(|| P2pError::other(format!("invalid host: {host_port}")))?;
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|_| P2pError::other("invalid IP address"))?;
+        .ok_or_else(|| P2pError::other(format!("invalid host:port {host_port:?}")))?;
+    let not_an_ip = || P2pError::other(format!("host {host:?} is not a literal IP address"));
+    let ip: IpAddr = host.parse().map_err(|_| not_an_ip())?;
     if ip.is_ipv4() && host_port.starts_with('[') {
-        return Err(P2pError::other("invalid IP address"));
+        return Err(not_an_ip());
     }
-    let tcp = parse_decimal_u16(port).ok_or_else(|| P2pError::other("invalid port"))?;
+    let tcp = parse_decimal_u16(port)
+        .ok_or_else(|| P2pError::other(format!("invalid TCP port {port:?}")))?;
     let udp = match discport(query)? {
-        Some(port) if !port.is_empty() => {
-            parse_decimal_u16(&port).ok_or_else(|| P2pError::other("invalid discport in query"))?
-        }
+        Some(port) if !port.is_empty() => parse_decimal_u16(&port)
+            .ok_or_else(|| P2pError::other(format!("invalid discport {port:?}")))?,
         _ => tcp,
     };
     Ok(Node::new(id, ip, udp, tcp))
@@ -429,6 +430,7 @@ pub fn hash_at_distance(a: &[u8; 32], n: usize) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::encoding::hex::decode_hex;
     use zenon_common::math::U256;
 
     use super::*;
@@ -788,6 +790,55 @@ mod tests {
         ];
         for url in rejected {
             assert!(parse_node(&fill(url)).is_err(), "{url:?}");
+        }
+    }
+
+    /// The node logs them, so they are those of go-zenon-v1 `ParseEnode` run on the same strings.
+    #[test]
+    fn parse_node_errors_match_go_parse_enode() {
+        let id = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\
+                  483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        let cases = [
+            ("", r#"invalid scheme "" (want "enode")"#),
+            ("nonsense", r#"invalid scheme "" (want "enode")"#),
+            (
+                "http://ID@192.0.2.10:35995",
+                r#"invalid scheme "http" (want "enode")"#,
+            ),
+            ("enode://192.0.2.10:35995", "missing node ID"),
+            (
+                "enode://abcd@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 4",
+            ),
+            (
+                "enode://0xabcd@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 6",
+            ),
+            (
+                "enode://0x0xID@192.0.2.10:35995",
+                "p2p: invalid node ID: expected 128 hex chars, got 132",
+            ),
+            (
+                "enode://OFF_CURVE@192.0.2.10:35995",
+                "p2p: invalid node ID: crypto: invalid secp256k1 public key",
+            ),
+            (
+                "enode://ID:secret@192.0.2.10:35995",
+                "unexpected password in userinfo",
+            ),
+            (
+                "enode://ID@seed.zenon.network:35995",
+                r#"host "seed.zenon.network" is not a literal IP address"#,
+            ),
+            (
+                "enode://ID@:35995",
+                r#"host "" is not a literal IP address"#,
+            ),
+        ];
+        for (url, want) in cases {
+            let url = url.replace("OFF_CURVE", &"01".repeat(64)).replace("ID", id);
+            let err = parse_node(&url).unwrap_err().to_string();
+            assert_eq!(err, format!("p2p: invalid enode URL: {want}"), "{url:?}");
         }
     }
 }
