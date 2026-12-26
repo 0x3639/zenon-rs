@@ -368,7 +368,12 @@ impl EmbeddedMethod for LegacyRegisterMethod {
             Err(err) => return Err(ExecError::from_dwe_def(err)),
         };
 
-        legacy_entry.pillar_count = legacy_entry.pillar_count.saturating_sub(1);
+        if legacy_entry.pillar_count == 0 && ctx.is_dynamic_plasma_spork_enforced()? {
+            return Err(VmError::NotEnoughSlots.into());
+        }
+
+        // Before the spork an empty entry wraps to 255 slots, as in Go (go-zenon-v1 #161).
+        legacy_entry.pillar_count = legacy_entry.pillar_count.wrapping_sub(1);
         if legacy_entry.pillar_count == 0 {
             legacy_entry
                 .delete(&mut ctx.storage_mut())

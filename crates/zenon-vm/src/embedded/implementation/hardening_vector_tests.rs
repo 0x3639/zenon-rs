@@ -343,6 +343,11 @@ fn bridge_signature_length_matches_go() {
     replay_cases(&["156_"]);
 }
 
+#[test]
+fn legacy_register_matches_go() {
+    replay_cases(&["161_"]);
+}
+
 /// Sites go-zenon-v1 deliberately leaves wrapping modulo 2^256, spork on or off.
 #[test]
 fn unhardened_sites_still_wrap() {
