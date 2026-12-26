@@ -43,6 +43,11 @@ pub const PONG_PACKET: u8 = 2;
 pub const FINDNODE_PACKET: u8 = 3;
 pub const NEIGHBORS_PACKET: u8 = 4;
 
+/// Largest datagram discovery sends or accepts.
+pub const MAX_PACKET_SIZE: usize = 1280;
+/// Most records one NEIGHBORS datagram carries.
+pub const MAX_NEIGHBORS: usize = 12;
+
 pub const MAC_SIZE: usize = 32;
 pub const SIG_SIZE: usize = 65;
 pub const HEAD_SIZE: usize = MAC_SIZE + SIG_SIZE;
@@ -51,6 +56,7 @@ zenon_common::define_error! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum DiscoverError {
         PacketTooSmall => "too small",
+        PacketTooLarge => "too large",
         BadHash => "bad hash",
         Expired => "expired",
         BadVersion => "version mismatch",
@@ -65,6 +71,15 @@ impl From<DiscoverError> for P2pError {
     fn from(err: DiscoverError) -> Self {
         P2pError::other(err.to_string())
     }
+}
+
+/// Skips well-formed elements a newer peer appended to a packet.
+fn skip_extra_elements(payload: &mut &[u8]) -> Result<(), RlpError> {
+    while !payload.is_empty() {
+        let header = rlp::decode_header(payload)?;
+        *payload = &payload[header.payload_len..];
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +119,13 @@ pub struct RpcNode {
     pub udp: u16,
     pub tcp: u16,
     pub id: NodeId,
+}
+
+impl RpcNode {
+    /// Reports whether the record has a 4- or 16-byte IP and a canonical on-curve identity.
+    fn is_valid(&self) -> bool {
+        matches!(self.ip.len(), 4 | 16) && self.id.pubkey().is_ok()
+    }
 }
 
 impl RlpEncode for RpcNode {
@@ -159,9 +181,7 @@ impl RlpDecode for Ping {
         let from = RpcEndpoint::rlp_decode(&mut payload)?;
         let to = RpcEndpoint::rlp_decode(&mut payload)?;
         let expiration = rlp::decode_u64(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(RlpError::TrailingBytes);
-        }
+        skip_extra_elements(&mut payload)?;
         Ok(Self {
             version,
             from,
@@ -193,11 +213,9 @@ impl RlpDecode for Pong {
     fn rlp_decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
         let mut payload = rlp::decode_list_payload(buf)?;
         let to = RpcEndpoint::rlp_decode(&mut payload)?;
-        let reply_tok = rlp::decode_bytes(&mut payload)?.to_vec();
+        let reply_tok = rlp::decode_fixed_bytes::<MAC_SIZE>(&mut payload)?.to_vec();
         let expiration = rlp::decode_u64(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(RlpError::TrailingBytes);
-        }
+        skip_extra_elements(&mut payload)?;
         Ok(Self {
             to,
             reply_tok,
@@ -227,9 +245,7 @@ impl RlpDecode for Findnode {
         let mut payload = rlp::decode_list_payload(buf)?;
         let target = NodeId::rlp_decode(&mut payload)?;
         let expiration = rlp::decode_u64(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(RlpError::TrailingBytes);
-        }
+        skip_extra_elements(&mut payload)?;
         Ok(Self { target, expiration })
     }
 }
@@ -262,12 +278,18 @@ impl RlpDecode for Neighbors {
         let mut nodes_buf = rlp::decode_list_payload(&mut payload)?;
         let mut nodes = Vec::new();
         while !nodes_buf.is_empty() {
-            nodes.push(RpcNode::rlp_decode(&mut nodes_buf)?);
+            let entry = nodes_buf;
+            rlp::decode_list_payload(&mut nodes_buf)?;
+            let mut entry = &entry[..entry.len() - nodes_buf.len()];
+            // One unusable record does not spoil the others.
+            if let Ok(node) = RpcNode::rlp_decode(&mut entry) {
+                if node.is_valid() {
+                    nodes.push(node);
+                }
+            }
         }
         let expiration = rlp::decode_u64(&mut payload)?;
-        if !payload.is_empty() {
-            return Err(RlpError::TrailingBytes);
-        }
+        skip_extra_elements(&mut payload)?;
         Ok(Self { nodes, expiration })
     }
 }
@@ -321,31 +343,6 @@ pub(crate) fn node_from_rpc(rn: &RpcNode) -> Option<Node> {
     Some(Node::new(rn.id, ip, rn.udp, rn.tcp))
 }
 
-/// Computes `maxNeighbors` matching Go's `init()` in `p2p/discover/udp.go`.
-pub(crate) fn max_neighbors() -> usize {
-    static MAX_NEIGHBORS: OnceLock<usize> = OnceLock::new();
-    *MAX_NEIGHBORS.get_or_init(|| {
-        let mut p = Neighbors {
-            nodes: Vec::new(),
-            expiration: u64::MAX,
-        };
-        let max_size_node = RpcNode {
-            ip: vec![0u8; 16],
-            udp: u16::MAX,
-            tcp: u16::MAX,
-            id: NodeId::ZERO,
-        };
-        for n in 0usize.. {
-            p.nodes.push(max_size_node.clone());
-            let size = p.rlp_to_vec().len();
-            if HEAD_SIZE + size + 1 >= 1280 {
-                return n;
-            }
-        }
-        unreachable!()
-    })
-}
-
 /// Encodes and signs a UDP v4 discovery packet (`discover.encodePacket`).
 pub fn encode_packet<T: RlpEncode>(
     priv_key: &SigningKey,
@@ -356,6 +353,9 @@ pub fn encode_packet<T: RlpEncode>(
     packet.resize(HEAD_SIZE, 0);
     packet.push(ptype);
     req.rlp_encode(&mut packet);
+    if packet.len() > MAX_PACKET_SIZE {
+        return Err(DiscoverError::PacketTooLarge.into());
+    }
 
     let sig_hash = keccak256(&[&packet[HEAD_SIZE..]]);
     let sig = sign_hash(&sig_hash, priv_key)?;
@@ -370,6 +370,9 @@ pub fn encode_packet<T: RlpEncode>(
 pub fn decode_packet(buf: &[u8]) -> Result<(Packet, NodeId, [u8; 32]), P2pError> {
     if buf.len() < HEAD_SIZE + 1 {
         return Err(DiscoverError::PacketTooSmall.into());
+    }
+    if buf.len() > MAX_PACKET_SIZE {
+        return Err(DiscoverError::PacketTooLarge.into());
     }
     let mut mac = [0u8; 32];
     mac.copy_from_slice(&buf[..MAC_SIZE]);
@@ -397,18 +400,14 @@ pub fn decode_packet(buf: &[u8]) -> Result<(Packet, NodeId, [u8; 32]), P2pError>
     Ok((pkt, from_id, mac))
 }
 
-/// Offset between Unix epoch and Go's internal year-1 epoch (`unixToInternal` in Go `time`).
-const GO_UNIX_TO_INTERNAL: i64 = 62_135_596_800;
+/// Compares a packet's expiration, a signed Unix time, with `now` in whole seconds.
+fn expired_at(ts: u64, now: SystemTime) -> bool {
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    (ts as i64) < now as i64
+}
 
 fn expired(ts: u64) -> bool {
-    let signed = ts as i64;
-    if !(0..=i64::MAX - GO_UNIX_TO_INTERNAL).contains(&signed) {
-        return true;
-    }
-    match UNIX_EPOCH.checked_add(Duration::from_secs(signed as u64)) {
-        Some(t) => t < SystemTime::now(),
-        None => false,
-    }
+    expired_at(ts, SystemTime::now())
 }
 
 fn future_expiration() -> u64 {
@@ -541,6 +540,7 @@ impl Drop for PendingGuard<'_> {
 pub struct UdpTransport {
     conn: Arc<dyn UdpConn>,
     priv_key: SigningKey,
+    self_id: NodeId,
     our_endpoint: RpcEndpoint,
     pending: Mutex<PendingSet>,
     closing: CancellationToken,
@@ -636,9 +636,11 @@ pub(crate) async fn new_udp(
 
     let our_endpoint = make_endpoint(realaddr, realaddr.port());
 
+    let self_id = privkey_id(&priv_key);
     let udp = Arc::new(UdpTransport {
         conn,
-        priv_key: priv_key.clone(),
+        priv_key,
+        self_id,
         our_endpoint,
         pending: Mutex::new(PendingSet::default()),
         closing,
@@ -650,7 +652,7 @@ pub(crate) async fn new_udp(
 
     let tab = Table::new(
         Arc::clone(&udp) as Arc<dyn Transport>,
-        privkey_id(&priv_key),
+        self_id,
         realaddr,
         node_db_path,
     );
@@ -750,16 +752,16 @@ impl UdpTransport {
     }
 
     async fn read_loop(self: Arc<Self>) {
-        let mut buf = [0u8; 1280];
+        // One byte more than a valid packet, so an oversized datagram is seen as such.
+        let mut buf = [0u8; MAX_PACKET_SIZE + 1];
         loop {
             match self.conn.recv_from(&mut buf).await {
                 Ok((nbytes, from)) => {
                     let _ = self.handle_packet(from, &buf[..nbytes]).await;
                 }
-                Err(_) => {
-                    self.conn.close();
-                    return;
-                }
+                Err(_) if self.closing.is_cancelled() => return,
+                // Receive errors report on single datagrams; only close() ends the loop.
+                Err(_) => tokio::task::yield_now().await,
             }
         }
     }
@@ -781,6 +783,9 @@ impl UdpTransport {
         buf: &[u8],
     ) -> Result<(), P2pError> {
         let (pkt, from_id, mac) = decode_packet(buf)?;
+        if from_id == self.self_id {
+            return Ok(());
+        }
         match pkt {
             Packet::Ping(req) => self.handle_ping(req, from, from_id, mac).await,
             Packet::Pong(ref req) => {
@@ -803,7 +808,7 @@ impl UdpTransport {
         if expired(req.expiration) {
             return Err(DiscoverError::Expired.into());
         }
-        if req.version != VERSION {
+        if req.version < VERSION {
             return Err(DiscoverError::BadVersion.into());
         }
         let pong = Pong {
@@ -865,19 +870,14 @@ impl UdpTransport {
         }
         let target = keccak256(&[&req.target.0]);
         let closest = tab.closest_nodes(&target, BUCKET_SIZE);
-        let chunk_max = max_neighbors();
-
-        let mut chunk = Vec::with_capacity(chunk_max);
-        let exp = future_expiration();
-        for (i, n) in closest.iter().enumerate() {
-            chunk.push(node_to_rpc(n));
-            if chunk.len() == chunk_max || i + 1 == closest.len() {
-                let pkt = Neighbors {
-                    nodes: std::mem::take(&mut chunk),
-                    expiration: exp,
-                };
-                let _ = self.send_packet(from, NEIGHBORS_PACKET, &pkt).await;
-            }
+        let nodes: Vec<RpcNode> = closest.iter().map(node_to_rpc).collect();
+        let expiration = future_expiration();
+        for chunk in nodes.chunks(MAX_NEIGHBORS) {
+            let pkt = Neighbors {
+                nodes: chunk.to_vec(),
+                expiration,
+            };
+            let _ = self.send_packet(from, NEIGHBORS_PACKET, &pkt).await;
         }
         Ok(())
     }
@@ -960,13 +960,15 @@ impl Transport for UdpTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fmt;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use zenon_common::encoding::hex::decode_hex;
     use zenon_common::math::U256;
     use zenon_common::sync::Mutex;
+
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::config::generate_key;
@@ -977,14 +979,17 @@ mod tests {
     use crate::discover::node::must_hex_id;
     use crate::discover::table::{MAX_BONDING_PING_PONGS, MAX_INBOUND_BONDS};
 
-    type PingSentHook = Arc<dyn Fn(SocketAddr) + Send + Sync>;
-    type FindnodeSentHook = Arc<dyn Fn(Vec<u8>, SocketAddr) + Send + Sync>;
+    type SentHook = Arc<dyn Fn(Vec<u8>, SocketAddr) + Send + Sync>;
+    /// Peer endpoint and raw packet.
+    type Datagram = (SocketAddr, Vec<u8>);
 
     struct FakeConn {
         closed: CancellationToken,
         sent: Mutex<HashMap<SocketAddr, Vec<u8>>>,
-        ping_sent: Mutex<Option<PingSentHook>>,
-        findnode_sent: Mutex<Option<FindnodeSentHook>>,
+        inbox: Mutex<VecDeque<io::Result<Datagram>>>,
+        in_ready: Notify,
+        ping_sent: Mutex<Option<SentHook>>,
+        findnode_sent: Mutex<Option<SentHook>>,
         local: SocketAddr,
     }
 
@@ -993,10 +998,18 @@ mod tests {
             Arc::new(Self {
                 closed: CancellationToken::new(),
                 sent: Mutex::new(HashMap::new()),
+                inbox: Mutex::new(VecDeque::new()),
+                in_ready: Notify::new(),
                 ping_sent: Mutex::new(None),
                 findnode_sent: Mutex::new(None),
                 local,
             })
+        }
+
+        /// Queues a datagram, or a receive error, for the read loop.
+        fn push_inbound(&self, item: io::Result<Datagram>) {
+            self.inbox.lock().push_back(item);
+            self.in_ready.notify_one();
         }
 
         fn count(&self, addr: SocketAddr, ptype: u8) -> usize {
@@ -1020,11 +1033,24 @@ mod tests {
     impl UdpConn for FakeConn {
         fn recv_from<'a>(
             &'a self,
-            _buf: &'a mut [u8],
+            buf: &'a mut [u8],
         ) -> BoxFuture<'a, Result<(usize, SocketAddr), io::Error>> {
             Box::pin(async move {
-                self.closed.cancelled().await;
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))
+                loop {
+                    if self.closed.is_cancelled() {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+                    }
+                    if let Some(item) = self.inbox.lock().pop_front() {
+                        let (from, data) = item?;
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        return Ok((n, from));
+                    }
+                    tokio::select! {
+                        _ = self.closed.cancelled() => {}
+                        _ = self.in_ready.notified() => {}
+                    }
+                }
             })
         }
 
@@ -1043,7 +1069,7 @@ mod tests {
                 match ptype {
                     PING_PACKET => {
                         if let Some(cb) = ping_cb {
-                            cb(addr);
+                            cb(raw, addr);
                         }
                     }
                     FINDNODE_PACKET => {
@@ -1168,7 +1194,7 @@ mod tests {
                 Arc::new(Mutex::new(HashMap::new()));
             let resp_clone = Arc::clone(&responders);
             let udp_clone = Arc::clone(&udp);
-            *conn.ping_sent.lock() = Some(Arc::new(move |addr| {
+            *conn.ping_sent.lock() = Some(Arc::new(move |raw, addr| {
                 let maybe = resp_clone.lock().get(&addr).cloned();
                 if let Some(s) = maybe {
                     let u = Arc::clone(&udp_clone);
@@ -1179,7 +1205,7 @@ mod tests {
                                 PONG_PACKET,
                                 &Pong {
                                     to: make_endpoint(local, 30303),
-                                    reply_tok: Vec::new(),
+                                    reply_tok: raw[..MAC_SIZE].to_vec(),
                                     expiration: future_expiration(),
                                 },
                             )
@@ -1438,14 +1464,230 @@ mod tests {
         assert_eq!(mapped.ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     }
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn random_id() -> NodeId {
+        privkey_id(&generate_key())
+    }
+
+    fn record(ip: Vec<u8>, udp: u16) -> RpcNode {
+        RpcNode {
+            ip,
+            udp,
+            tcp: udp,
+            id: random_id(),
+        }
+    }
+
+    fn neighbors(nodes: &[RpcNode]) -> Neighbors {
+        Neighbors {
+            nodes: nodes.to_vec(),
+            expiration: future_expiration(),
+        }
+    }
+
+    fn ids<'a>(nodes: impl IntoIterator<Item = &'a RpcNode>) -> HashSet<NodeId> {
+        nodes.into_iter().map(|n| n.id).collect()
+    }
+
+    /// A receive error (an ICMP port-unreachable surfacing on the socket, for example) must
+    /// not end discovery: Go `readLoop` reads on until discovery is stopped.
+    #[tokio::test]
+    async fn read_loop_survives_receive_errors() {
+        let u = TestUdp::new(false).await;
+        let peer = Sender::new(40000);
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            u.conn.push_inbound(Err(kind.into()));
+        }
+        let ping = encode_packet(&peer.priv_key, PING_PACKET, &peer.ping_pkt(u.conn.local));
+        u.conn.push_inbound(Ok((peer.addr, ping.unwrap())));
+        u.wait_for(Duration::from_secs(5), "pong after receive errors", || {
+            u.conn.count(peer.addr, PONG_PACKET) == 1
+        })
+        .await;
+        u.close_and_join().await;
+    }
+
+    /// Signs `body`, the raw RLP payload of a packet.
+    struct RawBody(Vec<u8>);
+
+    impl RlpEncode for RawBody {
+        fn rlp_encode(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.0);
+        }
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let body = items.concat();
+        let mut out = Vec::new();
+        rlp::encode_list_header(body.len(), &mut out);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn decode_raw(ptype: u8, body: Vec<u8>) -> Result<Packet, P2pError> {
+        let raw = encode_packet(&generate_key(), ptype, &RawBody(body)).unwrap();
+        decode_packet(&raw).map(|(pkt, _, _)| pkt)
+    }
+
+    /// Go `decodePingRLP`, `decodePongRLP`, `decodeFindNodeRLP` and `decodeNeighborsRLP`
+    /// ignore well-formed trailing list elements and nothing else.
     #[test]
-    fn expired_matches_go_time_unix_overflow() {
-        assert!(expired(0));
-        assert!(expired(u64::MAX));
-        assert!(expired(i64::MAX as u64));
-        assert!(expired((i64::MAX - GO_UNIX_TO_INTERNAL + 1) as u64));
-        assert!(!expired((i64::MAX - GO_UNIX_TO_INTERNAL) as u64));
-        assert!(!expired(future_expiration()));
+    fn packets_tolerate_trailing_elements_only() {
+        let ep = RpcEndpoint {
+            ip: vec![127, 0, 0, 1],
+            udp: 30303,
+            tcp: 30303,
+        }
+        .rlp_to_vec();
+        let exp = future_expiration().rlp_to_vec();
+        let bytes = |b: &[u8]| {
+            let mut out = Vec::new();
+            rlp::encode_bytes(b, &mut out);
+            out
+        };
+        let packets = [
+            (
+                PING_PACKET,
+                vec![4u64.rlp_to_vec(), ep.clone(), ep.clone(), exp.clone()],
+            ),
+            (PONG_PACKET, vec![ep.clone(), bytes(&[7; 32]), exp.clone()]),
+            (FINDNODE_PACKET, vec![bytes(&[9; 64]), exp.clone()]),
+            (NEIGHBORS_PACKET, vec![rlp_list(&[]), exp.clone()]),
+        ];
+        for (ptype, items) in packets {
+            let with = |extra: &[&[u8]]| {
+                let mut all = items.clone();
+                all.extend(extra.iter().map(|e| e.to_vec()));
+                rlp_list(&all)
+            };
+            assert!(decode_raw(ptype, with(&[])).is_ok(), "type {ptype}");
+            assert!(
+                decode_raw(ptype, with(&[&[0x05], &[0xc2, 0x01, 0x02]])).is_ok(),
+                "type {ptype}: extra elements"
+            );
+            assert!(
+                decode_raw(ptype, with(&[&[0x81, 0x05]])).is_err(),
+                "type {ptype}: malformed extra element"
+            );
+            let mut trailing = with(&[]);
+            trailing.push(0x80);
+            assert!(
+                decode_raw(ptype, trailing).is_err(),
+                "type {ptype}: bytes after the packet"
+            );
+        }
+        // The reply token is a MAC, so any other length is malformed.
+        for len in [0, 31, 33] {
+            let body = rlp_list(&[ep.clone(), bytes(&vec![7; len]), exp.clone()]);
+            assert!(decode_raw(PONG_PACKET, body).is_err(), "{len}-byte token");
+        }
+    }
+
+    /// Go `decodeNeighborsRLP` drops a record it cannot use and keeps the others; only an
+    /// entry that is not an RLP list spoils the packet.
+    #[test]
+    fn neighbors_skip_unusable_records() {
+        let good = [record(vec![8, 8, 8, 8], 30303), record(vec![1; 16], 0)];
+        let (_, off_curve) = rpc_node_test_ids();
+        let raw_record = |ip: &[u8], udp: u64, tcp: u64, id: &[u8], extra: bool| {
+            let mut items = vec![Vec::new(), udp.rlp_to_vec(), tcp.rlp_to_vec(), Vec::new()];
+            rlp::encode_bytes(ip, &mut items[0]);
+            rlp::encode_bytes(id, &mut items[3]);
+            if extra {
+                items.push(vec![0x01]);
+            }
+            rlp_list(&items)
+        };
+        let id = random_id();
+        let bad = [
+            raw_record(&[], 1, 1, &id.0, false),
+            raw_record(&[8, 8, 8], 1, 1, &id.0, false),
+            raw_record(&[8; 17], 1, 1, &id.0, false),
+            raw_record(&[8; 4], 0x1_0000, 1, &id.0, false),
+            raw_record(&[8; 4], 1, 0x1_0000, &id.0, false),
+            raw_record(&[8; 4], 1, 1, &off_curve.0, false),
+            raw_record(&[8; 4], 1, 1, &NodeId::ZERO.0, false),
+            raw_record(&[8; 4], 1, 1, &non_canonical_ids()[0].0, false),
+            raw_record(&[8; 4], 1, 1, &id.0[..63], false),
+            raw_record(&[8; 4], 1, 1, &id.0, true),
+            rlp_list(&[]),
+        ];
+        let exp = future_expiration().rlp_to_vec();
+        for entry in &bad {
+            let nodes = rlp_list(&[good[0].rlp_to_vec(), entry.clone(), good[1].rlp_to_vec()]);
+            let pkt = decode_raw(NEIGHBORS_PACKET, rlp_list(&[nodes, exp.clone()])).unwrap();
+            let Packet::Neighbors(got) = pkt else {
+                panic!("not a neighbors packet");
+            };
+            assert_eq!(ids(&got.nodes), ids(&good), "entry {entry:02x?}");
+        }
+        let nodes = rlp_list(&[good[0].rlp_to_vec(), vec![0x05]]);
+        assert!(decode_raw(NEIGHBORS_PACKET, rlp_list(&[nodes, exp])).is_err());
+    }
+
+    /// Go `isExpired` compares whole seconds as a signed integer.
+    #[test]
+    fn expiration_is_compared_in_whole_seconds() {
+        let now = UNIX_EPOCH + Duration::from_millis(1_700_000_000_999);
+        assert!(!expired_at(1_700_000_000, now));
+        assert!(expired_at(1_699_999_999, now));
+        assert!(expired_at(0, now));
+        assert!(expired_at(1 << 63, now));
+        assert!(expired_at(u64::MAX, now));
+        assert!(!expired_at(i64::MAX as u64, now));
+    }
+
+    /// A newer protocol version is still answered, an older one and our own identity are not.
+    #[tokio::test]
+    async fn ping_versions_and_own_identity() {
+        let u = TestUdp::new(true).await;
+        for (version, pongs) in [(3, 0), (4, 1), (5, 2)] {
+            let peer = Sender::new(40000);
+            let mut ping = peer.ping_pkt(u.conn.local);
+            ping.version = version;
+            let _ = peer.deliver(&u.udp, PING_PACKET, &ping).await;
+            assert_eq!(
+                u.conn.count(peer.addr, PONG_PACKET),
+                pongs,
+                "version {version}"
+            );
+        }
+        let ourselves = Sender {
+            priv_key: u.udp.priv_key.clone(),
+            addr: SocketAddr::new(ip("10.0.0.1"), 41000),
+        };
+        let ping = ourselves.ping_pkt(u.conn.local);
+        let _ = ourselves.deliver(&u.udp, PING_PACKET, &ping).await;
+        assert_eq!(u.conn.count(ourselves.addr, PONG_PACKET), 0);
+        u.close_and_join().await;
+    }
+
+    #[test]
+    fn packet_size_limits() {
+        let key = generate_key();
+        let largest = record(vec![0xff; 16], u16::MAX);
+        let mut reply = neighbors(&vec![largest.clone(); MAX_NEIGHBORS]);
+        reply.expiration = u64::MAX;
+        assert!(encode_packet(&key, NEIGHBORS_PACKET, &reply).is_ok());
+        reply.nodes.push(largest);
+        assert!(encode_packet(&key, NEIGHBORS_PACKET, &reply).is_err());
+
+        // HEAD_SIZE + type byte + payload == 1280.
+        let full = encode_packet(&key, PING_PACKET, &RawBody(vec![0; 1182])).unwrap();
+        assert_eq!(full.len(), MAX_PACKET_SIZE);
+        assert!(encode_packet(&key, PING_PACKET, &RawBody(vec![0; 1183])).is_err());
+        let mut long = full;
+        long.push(0);
+        assert_eq!(
+            decode_packet(&long).unwrap_err().to_string(),
+            DiscoverError::PacketTooLarge.to_string()
+        );
     }
 
     struct BondRecorder {
@@ -1518,7 +1760,8 @@ mod tests {
                 tcp: 32000 + i as u16,
             });
         }
-        raw[BUCKET_SIZE - 1] = valid_rpc.clone();
+        // Unusable records are dropped one by one, so the second datagram counts as empty.
+        raw[0] = valid_rpc.clone();
 
         let target = off_curve_id;
         let udp_c = Arc::clone(&u.udp);
@@ -1531,8 +1774,7 @@ mod tests {
             let p_send = peer_c.clone();
             let raw_send = raw_c.clone();
             tokio::spawn(async move {
-                let step = max_neighbors();
-                for chunk in raw_send.chunks(step) {
+                for chunk in raw_send.chunks(MAX_NEIGHBORS) {
                     p_send
                         .deliver(
                             &u_send,
@@ -1554,7 +1796,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(err.is_none());
+        assert!(err.is_some(), "one usable record does not fill a bucket");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, valid_id);
 
@@ -1873,57 +2115,6 @@ mod tests {
         tab_a.close().await;
         tab_b.close().await;
         tab_c.close().await;
-    }
-
-    /// Regression test (#113.3 & #113.4): `expired()` matches Go's signed `int64` + sub-second
-    /// semantics, and RLP decoders strictly reject extra list elements & trailing packet bytes.
-    #[test]
-    fn expired_signed_and_strict_rlp_decoding() {
-        // Signed negative i64 timestamps must be expired.
-        assert!(expired(u64::MAX));
-        assert!(expired(1u64 << 63));
-        assert!(expired(0));
-        // Current whole second is before `SystemTime::now()` once subsec_nanos > 0.
-        let now_dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        if now_dur.subsec_nanos() > 0 {
-            assert!(expired(now_dur.as_secs()));
-        }
-        assert!(!expired(now_dur.as_secs() + 60));
-
-        // Extra element inside Ping list must fail.
-        let mut body = Vec::new();
-        let ep = RpcEndpoint {
-            ip: vec![127, 0, 0, 1],
-            udp: 30303,
-            tcp: 30303,
-        };
-        4u64.rlp_encode(&mut body);
-        ep.rlp_encode(&mut body);
-        ep.rlp_encode(&mut body);
-        100u64.rlp_encode(&mut body);
-        99u64.rlp_encode(&mut body);
-        let mut extra_ping = Vec::new();
-        rlp::encode_list_header(body.len(), &mut extra_ping);
-        extra_ping.extend_from_slice(&body);
-        let mut slice = extra_ping.as_slice();
-        assert!(Ping::rlp_decode(&mut slice).is_err());
-
-        // Trailing bytes after signed packet payload must fail decode_packet.
-        let key = generate_key();
-        let pkt = Findnode {
-            target: NodeId::ZERO,
-            expiration: future_expiration(),
-        };
-        let mut raw = vec![0; HEAD_SIZE];
-        raw.push(FINDNODE_PACKET);
-        pkt.rlp_encode(&mut raw);
-        raw.push(0x80); // trailing RLP byte
-        let sig_hash = keccak256(&[&raw[HEAD_SIZE..]]);
-        let sig = sign_hash(&sig_hash, &key).unwrap();
-        raw[MAC_SIZE..HEAD_SIZE].copy_from_slice(&sig);
-        let mac = keccak256(&[&raw[MAC_SIZE..]]);
-        raw[..MAC_SIZE].copy_from_slice(&mac);
-        assert!(decode_packet(&raw).is_err());
     }
 
     #[tokio::test]
