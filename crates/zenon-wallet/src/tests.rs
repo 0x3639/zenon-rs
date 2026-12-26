@@ -158,7 +158,7 @@ fn test_find_address() {
     assert!(matches!(err, WalletError::AddressNotFound));
     assert_eq!(
         err.to_string(),
-        "the provided address could not be derived from the key store"
+        "wallet: address not found within search index limit"
     );
 }
 
@@ -186,11 +186,11 @@ fn test_zeroed_key_store_cannot_derive() {
 
     assert!(matches!(
         ks.derive_for_index_path(0),
-        Err(WalletError::InvalidSeed)
+        Err(WalletError::KeyStoreLocked)
     ));
     assert!(matches!(
         ks.find_address(base),
-        Err(WalletError::InvalidSeed)
+        Err(WalletError::KeyStoreLocked)
     ));
     assert!(matches!(
         derive_for_path("m/44'/73404'/0'", &[]),
@@ -219,27 +219,38 @@ fn test_aes_gcm_decrypt_malformed_nonce_is_an_error() {
 }
 
 #[test]
-fn test_key_file_decrypt_malformed_nonce_is_an_error() {
+fn test_key_file_decrypt_refuses_malformed_lengths_before_argon2() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
 
-    for n in MALFORMED_NONCE_LENGTHS {
-        let mut bad = kf.clone();
-        bad.crypto.aes_nonce = vec![0u8; n];
-
-        // Nonce length check MUST execute before Argon2id (which costs tens of ms & 64 MiB).
+    let refused = |bad: &KeyFile| {
+        // Argon2id costs tens of ms and 64 MiB.
         let start = Instant::now();
         let err = bad.decrypt(TEST_PASSWORD).unwrap_err();
         let elapsed = start.elapsed();
-
-        assert!(
-            matches!(err, WalletError::KeyFileInvalidNonce),
-            "decrypt with {n}-byte nonce: got {err:?}"
-        );
         assert!(
             elapsed.as_millis() < 20,
-            "decrypt with {n}-byte nonce took {elapsed:?}; Argon2id ran before nonce check"
+            "{err} took {elapsed:?}; Argon2id ran before the check"
         );
+        err
+    };
+    for n in MALFORMED_NONCE_LENGTHS {
+        let mut bad = kf.clone();
+        bad.crypto.aes_nonce = vec![0u8; n];
+        assert!(matches!(refused(&bad), WalletError::KeyFileInvalidNonce));
+    }
+    for n in [0, 8, 15, 17, 32] {
+        let mut bad = kf.clone();
+        bad.crypto.argon2_params.salt = vec![0u8; n];
+        assert!(matches!(refused(&bad), WalletError::KeyFileInvalidSalt));
+    }
+    for n in [0, 1, 15] {
+        let mut bad = kf.clone();
+        bad.crypto.cipher_data.truncate(n);
+        assert!(matches!(
+            refused(&bad),
+            WalletError::KeyFileInvalidCipherData
+        ));
     }
 
     // Normal outcomes remain unchanged.
@@ -251,28 +262,24 @@ fn test_key_file_decrypt_malformed_nonce_is_an_error() {
     assert_eq!(got.base_address, ks.base_address);
 }
 
+/// Reading only parses, as in go-zenon-v1; [`KeyFile::decrypt`] checks.
 #[test]
-fn test_read_key_file_malformed_nonce_is_an_error() {
+fn test_read_key_file_leaves_the_nonce_to_decrypt() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
     let dir = scratch_dir();
-
-    let mut good = kf.clone();
-    good.path = dir.path().join("good").to_string_lossy().into_owned();
-    good.write().expect("write good");
-    read_key_file(&good.path).expect("read good keyfile");
+    let bad_path = dir.path().join("bad");
 
     for n in MALFORMED_NONCE_LENGTHS {
         let mut bad = kf.clone();
         bad.crypto.aes_nonce = vec![0u8; n];
-        let data = serde_json::to_vec(&bad).expect("marshal bad");
-        let bad_path = dir.path().join("bad");
-        fs::write(&bad_path, data).expect("write bad");
-        let err = read_key_file(&bad_path).unwrap_err();
-        assert!(
-            matches!(err, WalletError::KeyFileInvalidNonce),
-            "read_key_file with {n}-byte nonce: got {err:?}"
-        );
+        fs::write(&bad_path, serde_json::to_vec(&bad).expect("marshal bad")).expect("write bad");
+        let read = read_key_file(&bad_path).expect("parses");
+        assert_eq!(read.crypto.aes_nonce.len(), n);
+        assert!(matches!(
+            read.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidNonce)
+        ));
     }
 
     // A file with no `nonce` field at all decodes to an empty nonce -> KeyFileInvalidNonce.
@@ -281,10 +288,12 @@ fn test_read_key_file_malformed_nonce_is_an_error() {
         .as_object_mut()
         .expect("crypto object")
         .remove("nonce");
-    let no_nonce_path = dir.path().join("no-nonce");
-    fs::write(&no_nonce_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
-    let err = read_key_file(&no_nonce_path).unwrap_err();
-    assert!(matches!(err, WalletError::KeyFileInvalidNonce));
+    fs::write(&bad_path, serde_json::to_vec(&raw).expect("marshal")).expect("write");
+    let read = read_key_file(&bad_path).expect("parses");
+    assert!(matches!(
+        read.decrypt(TEST_PASSWORD),
+        Err(WalletError::KeyFileInvalidNonce)
+    ));
 }
 
 #[test]
@@ -293,7 +302,7 @@ fn test_encrypt_refuses_a_key_store_without_entropy() {
     ks.zero();
     assert!(matches!(
         ks.encrypt(TEST_PASSWORD),
-        Err(WalletError::KeyStoreNoEntropy)
+        Err(WalletError::KeyStoreLocked)
     ));
 
     for bad_entropy in [vec![], vec![1, 2, 3], vec![0u8; 15], vec![0u8; 33]] {
@@ -305,7 +314,7 @@ fn test_encrypt_refuses_a_key_store_without_entropy() {
         };
         assert!(matches!(
             empty.encrypt(TEST_PASSWORD),
-            Err(WalletError::KeyStoreNoEntropy)
+            Err(WalletError::KeyStoreLocked)
         ));
     }
 
@@ -778,7 +787,7 @@ fn test_bip39_helpers_and_secret_redaction() {
 // ============================================================================
 
 #[test]
-fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
+fn test_argon2id_kat_and_short_or_missing_salt_keyfile() {
     // Pin the sole pure-Rust RFC 9106 Argon2id implementation on a 16-byte salt against the
     // Go-oracle KAT (`testdata/vectors/wallet.json`: `keyfile_128bit_standard_password`;
     // short-salt Go oracle vectors are asserted in `tests/oracle_parity.rs::oracle_short_salt_argon2_parity`).
@@ -792,7 +801,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
         "be8c30bb54c54b0e4114a696e88247a99a0791bacfae7707b89a660560752f77"
     );
 
-    // Short-salt KeyFile encrypt -> write -> read -> decrypt roundtrip (0-byte and 4-byte salts).
+    // A KeyFile encrypted under a short salt is refused, even with the right password.
     let dir = scratch_dir();
     let ks = test_key_store();
     let nonce = [
@@ -811,19 +820,14 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
 
         let read_back = read_key_file(&path).expect("read short-salt keyfile");
         assert_eq!(read_back.crypto.argon2_params.salt, salt);
-        let decrypted = read_back
-            .decrypt(TEST_PASSWORD)
-            .expect("decrypt short-salt keyfile");
-        assert_eq!(decrypted.entropy, ks.entropy);
-        assert_eq!(decrypted.base_address, ks.base_address);
         assert!(matches!(
-            read_back.decrypt("wrong-password"),
-            Err(WalletError::WrongPassword)
+            read_back.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidSalt)
         ));
     }
 
     // Standard 16-byte-salt KeyFile with salt stripped ("0x", "", or omitted) passes ReadKeyFile
-    // and returns WrongPassword on Decrypt (matching Go).
+    // and is refused by Decrypt.
     let valid_kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
     let valid_val = serde_json::to_value(&valid_kf).expect("to_value");
 
@@ -835,7 +839,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_0x.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_0x.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 
     // Case B: "salt": ""
@@ -846,7 +850,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_empty.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_empty.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 
     // Case C: omitted "salt" ("argon2Params": {})
@@ -863,7 +867,7 @@ fn test_short_salt_argon2id_fallback_and_missing_salt_keyfile() {
     assert!(kf_omitted.crypto.argon2_params.salt.is_empty());
     assert!(matches!(
         kf_omitted.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidSalt)
     ));
 }
 
@@ -877,14 +881,17 @@ fn test_hex_bytes_empty_string_and_null_match_go_hexutil_bytes() {
     // - "nonce": "" -> KeyFileInvalidNonce
     let mut empty_nonce = base.clone();
     empty_nonce["crypto"]["nonce"] = Value::String(String::new());
-    let err = parse_key_file(
+    let kf_empty_nonce = parse_key_file(
         &serde_json::to_vec(&empty_nonce).expect("json"),
         "empty-nonce",
     )
-    .unwrap_err();
-    assert!(matches!(err, WalletError::KeyFileInvalidNonce));
+    .expect("empty nonce passes ReadKeyFile");
+    assert!(matches!(
+        kf_empty_nonce.decrypt(TEST_PASSWORD),
+        Err(WalletError::KeyFileInvalidNonce)
+    ));
 
-    // - "cipherData": "" -> passes ReadKeyFile, fails Decrypt with WrongPassword
+    // - "cipherData": "" -> KeyFileInvalidCipherData
     let mut empty_cipher = base.clone();
     empty_cipher["crypto"]["cipherData"] = Value::String(String::new());
     let kf_empty_cipher = parse_key_file(
@@ -895,7 +902,7 @@ fn test_hex_bytes_empty_string_and_null_match_go_hexutil_bytes() {
     assert!(kf_empty_cipher.crypto.cipher_data.is_empty());
     assert!(matches!(
         kf_empty_cipher.decrypt(TEST_PASSWORD),
-        Err(WalletError::WrongPassword)
+        Err(WalletError::KeyFileInvalidCipherData)
     ));
 
     // JSON `null` is REJECTED by Go hexutil.Bytes.UnmarshalJSON on all three byte fields.
@@ -940,30 +947,21 @@ fn test_keyfile_version_i64_and_top_level_null_json() {
     let ks = test_key_store();
     let kf = ks.encrypt(TEST_PASSWORD).expect("encrypt");
 
-    // Go's 64-bit `Version int` decodes 2147483648 (i32::MAX + 1) and returns InvalidVersion.
+    // Go's 64-bit `Version int` decodes 2147483648 (i32::MAX + 1), an unsupported version.
     let mut large_ver = serde_json::to_value(&kf).expect("to_value");
     large_ver["version"] = Value::from(2_147_483_648_i64);
-    let err =
-        parse_key_file(&serde_json::to_vec(&large_ver).expect("json"), "large-ver").unwrap_err();
-    assert!(
-        matches!(err, WalletError::KeyFileInvalidVersion),
-        "expected KeyFileInvalidVersion for version=2147483648, got {err:?}"
-    );
-
-    // Top-level JSON `null` decodes to default KeyFile{} (version 0) -> KeyFileInvalidVersion.
-    let err = parse_key_file(b"null", "null-root").unwrap_err();
-    assert!(
-        matches!(err, WalletError::KeyFileInvalidVersion),
-        "expected KeyFileInvalidVersion for top-level null, got {err:?}"
-    );
-
-    let dir = scratch_dir();
-    let null_path = dir.path().join("null.json");
-    fs::write(&null_path, b"null").expect("write null");
-    assert!(matches!(
-        read_key_file(&null_path),
-        Err(WalletError::KeyFileInvalidVersion)
-    ));
+    // Top-level JSON `null` decodes to default KeyFile{} (version 0).
+    for (json, version) in [
+        (large_ver.to_string(), 2_147_483_648),
+        ("null".to_string(), 0),
+    ] {
+        let kf = parse_key_file(json.as_bytes(), "").expect("parses");
+        assert_eq!(kf.version, version);
+        assert!(matches!(
+            kf.decrypt(TEST_PASSWORD),
+            Err(WalletError::KeyFileInvalidVersion)
+        ));
+    }
 }
 
 #[test]

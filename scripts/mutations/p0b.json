@@ -150,7 +150,7 @@
     "replace": "if false {",
     "package": "zenon-wallet",
     "lib": true,
-    "test": "tests::test_key_file_decrypt_malformed_nonce_is_an_error"
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
   },
   {
     "name": "wallet_slip0010_allows_non_hardened",
@@ -178,5 +178,23 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_manager_lifecycle"
+  },
+  {
+    "name": "wallet_decrypt_accepts_any_salt_length",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "        if self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {",
+    "replace": "        if false && self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
+  },
+  {
+    "name": "wallet_decrypt_short_cipher_data_reaches_argon2",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "        if self.crypto.cipher_data.len() < GCM_TAG_SIZE {",
+    "replace": "        if false && self.crypto.cipher_data.len() < GCM_TAG_SIZE {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
   }
 ]

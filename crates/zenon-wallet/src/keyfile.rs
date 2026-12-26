@@ -16,10 +16,10 @@ use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
 
-use crate::crypto::{aes_gcm_decrypt, get_entropy_csprng, GCM_NONCE_SIZE};
+use crate::crypto::{aes_gcm_decrypt, get_entropy_csprng, GCM_NONCE_SIZE, GCM_TAG_SIZE};
 use crate::errors::WalletError;
 use crate::keystore::KeyStore;
-use crate::password::PasswordHash;
+use crate::password::{PasswordHash, ARGON2_SALT_LEN};
 
 /// Supported `KeyFile` schema version (`cryptoStoreVersion = 1`).
 pub const CRYPTO_STORE_VERSION: i64 = 1;
@@ -286,31 +286,16 @@ impl<'de> Deserialize<'de> for KeyFile {
     }
 }
 
-/// Parses and validates a [`KeyFile`] from raw JSON bytes, setting `path` to the
-/// authoritative scanned/caller path (ignoring any `"Path"` embedded in the JSON).
+/// Parses a [`KeyFile`] from raw JSON bytes, setting `path` to the authoritative caller path
+/// (ignoring any `"Path"` embedded in the JSON). The values are checked by [`KeyFile::decrypt`].
 pub fn parse_key_file(json_bytes: &[u8], path: impl Into<String>) -> Result<KeyFile, WalletError> {
     let mut kf: KeyFile = serde_json::from_slice(json_bytes)?;
     kf.path = path.into();
-
-    if kf.version != CRYPTO_STORE_VERSION {
-        return Err(WalletError::KeyFileInvalidVersion);
-    }
-    if kf.crypto.cipher_name != AES_MODE {
-        return Err(WalletError::KeyFileInvalidCipher);
-    }
-    if kf.crypto.kdf != ARGON_NAME {
-        return Err(WalletError::KeyFileInvalidKdf);
-    }
-    if kf.crypto.aes_nonce.len() != GCM_NONCE_SIZE {
-        return Err(WalletError::KeyFileInvalidNonce);
-    }
     Ok(kf)
 }
 
-/// Reads, JSON-decodes, and validates the key file at `path`, recording `path` on the
-/// returned [`KeyFile`] (ignoring any `"Path"` serialized inside the file).
-///
-/// Mirrors go-zenon-v1 `wallet.ReadKeyFile`; errors of the file have Go's text.
+/// Reads and parses the keyfile at `path` like [`parse_key_file`] (go-zenon-v1
+/// `wallet.ReadKeyFile`). Errors of the file have Go's text.
 pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
     let path = path.as_ref().to_string_lossy();
     if path.is_empty() {
@@ -415,20 +400,36 @@ impl KeyFile {
         Ok(())
     }
 
-    /// Decrypts the key file using `password` and recovers its [`KeyStore`].
-    ///
-    /// Mirrors Go `KeyFile.Decrypt`:
-    /// 1. Validates `aes_nonce.len() == 12` **before** running Argon2id (`WalletError::KeyFileInvalidNonce`).
-    /// 2. Stretches `password` with Argon2id and the stored salt.
-    /// 3. Opens the AES-256-GCM ciphertext; authentication failure returns [`WalletError::WrongPassword`].
-    /// 4. Rebuilds [`KeyStore`] from recovered entropy.
-    /// 5. Rejects a non-zero cleartext `base_address` that mismatches the derived address
-    ///    ([`WalletError::KeyFileAddressMismatch`]), scrubbing the temporary store first.
-    ///    A zero `base_address` (`Address::ZERO`) is accepted.
-    pub fn decrypt(&self, password: &str) -> Result<KeyStore, WalletError> {
+    /// Checks everything that can be checked without the password, so that a damaged file is
+    /// refused before the slow key derivation (go-zenon-v1 `KeyFile.ValidateHeader`).
+    pub fn validate_header(&self) -> Result<(), WalletError> {
+        if self.version != CRYPTO_STORE_VERSION {
+            return Err(WalletError::KeyFileInvalidVersion);
+        }
+        if self.crypto.cipher_name != AES_MODE {
+            return Err(WalletError::KeyFileInvalidCipher);
+        }
+        if self.crypto.kdf != ARGON_NAME {
+            return Err(WalletError::KeyFileInvalidKdf);
+        }
         if self.crypto.aes_nonce.len() != GCM_NONCE_SIZE {
             return Err(WalletError::KeyFileInvalidNonce);
         }
+        if self.crypto.argon2_params.salt.len() != ARGON2_SALT_LEN {
+            return Err(WalletError::KeyFileInvalidSalt);
+        }
+        if self.crypto.cipher_data.len() < GCM_TAG_SIZE {
+            return Err(WalletError::KeyFileInvalidCipherData);
+        }
+        Ok(())
+    }
+
+    /// Decrypts the key file using `password` and recovers its [`KeyStore`] (go-zenon-v1
+    /// `KeyFile.Decrypt`).
+    ///
+    /// A zero `base_address` is accepted; any other must be the address of the recovered key.
+    pub fn decrypt(&self, password: &str) -> Result<KeyStore, WalletError> {
+        self.validate_header()?;
 
         let derived_key = PasswordHash::from_json(password, &self.crypto.argon2_params)?;
         let mut entropy = aes_gcm_decrypt(

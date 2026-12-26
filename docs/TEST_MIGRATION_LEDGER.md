@@ -728,3 +728,19 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `prop_keyfile_atomic_write_and_defensive_copy_pr258` | Renamed `prop_keyfile_atomic_write_and_open_pr258` | The manager hands out no keyfiles that could be changed |
 
 New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wallet_path_must_be_a_directory`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations.
+
+### 14.4 Keyfile Checks (rows `#214`, `#215`)
+
+`tests/go_v1_parity.rs` (new, `2` tests) opens `77` keyfiles and derives keys like the real `go-zenon-v1` package (`tools/go-v1-wallet/run.sh`, `tests/fixtures/go_v1_wallet.json`). Every pair of two problems in one file shows which one is reported.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `tests/oracle_parity.rs` `oracle_keyfile_negative_and_edge_cases_parity` | `PORTED -> go_v1_parity::keyfiles_open_like_go_v1` | `testdata/vectors/wallet.json` holds `go-zenon`'s texts and expects some of them from reading the file. The same `8` keyfiles are in the new fixture with `go-zenon-v1`'s answers |
+| `oracle_short_salt_argon2_parity` | Changed | The derived keys are still compared; a keyfile with such a salt no longer opens |
+| `src/tests.rs` `test_key_file_decrypt_malformed_nonce_is_an_error` | Renamed `test_key_file_decrypt_refuses_malformed_lengths_before_argon2` | Also salt and ciphertext lengths |
+| `test_read_key_file_malformed_nonce_is_an_error` | Renamed `test_read_key_file_leaves_the_nonce_to_decrypt` | Reading only parses |
+| `test_short_salt_argon2id_fallback_and_missing_salt_keyfile` | Renamed `test_argon2id_kat_and_short_or_missing_salt_keyfile` | Such keyfiles are refused |
+| `test_hex_bytes_empty_string_and_null_match_go_hexutil_bytes`, `test_keyfile_version_i64_and_top_level_null_json` | Changed | The check is in `decrypt` |
+| `test_find_address`, `test_zeroed_key_store_cannot_derive`, `test_encrypt_refuses_a_key_store_without_entropy` | Changed | `go-zenon-v1` errors |
+
+`scripts/mutations/p0b.json` has two new `wallet_decrypt_*` mutations.
