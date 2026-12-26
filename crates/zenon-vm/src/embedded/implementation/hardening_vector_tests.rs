@@ -348,6 +348,17 @@ fn legacy_register_matches_go() {
     replay_cases(&["161_"]);
 }
 
+#[test]
+fn pillar_settlement_matches_go() {
+    replay_cases(&[
+        "165_",
+        "v1_epoch_stats_",
+        "v1_delegations_",
+        "v1_pillar_",
+        "v1_backer_",
+    ]);
+}
+
 /// Sites go-zenon-v1 deliberately leaves wrapping modulo 2^256, spork on or off.
 #[test]
 fn unhardened_sites_still_wrap() {

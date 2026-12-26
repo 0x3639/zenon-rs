@@ -124,6 +124,15 @@ pub fn check_and_perform_update_epoch(
     Ok(())
 }
 
+/// Returns whether `v` fits an ABI `uint256`, i.e. `0 <= v < 2^256`.
+///
+/// [`I512`] arithmetic only fails past 512 bits, and ABI packing reduces anything else modulo
+/// 2^256, so this must be tested before a value is stored.
+#[must_use]
+pub fn fits_u256(v: &I512) -> bool {
+    !v.is_negative() && v.mag.try_narrow::<4>().is_some()
+}
+
 /// Credits `reward` to both the live `RewardDeposit` and the little-endian-keyed
 /// `RewardDepositHistory` entry for `epoch` (`common.addReward`).
 pub fn add_reward(
