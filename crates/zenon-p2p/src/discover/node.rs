@@ -319,11 +319,20 @@ fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
     if url.bytes().any(|b| b.is_ascii_control()) {
         return Err(P2pError::other("invalid control character in URL"));
     }
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    if !scheme.eq_ignore_ascii_case("enode") {
+    let in_scheme = |b: u8| b.is_ascii_alphanumeric() || b"+-.".contains(&b);
+    let (scheme, rest) = match url.split_once(':') {
+        Some((scheme, rest)) if scheme.bytes().all(in_scheme) => (scheme, rest),
+        _ => ("", url),
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "enode" {
         let why = format!("invalid scheme {scheme:?} (want \"enode\")");
         return Err(P2pError::other(why));
     }
+    // Without `//` there is no host, and no user before it.
+    let rest = rest
+        .strip_prefix("//")
+        .ok_or_else(|| P2pError::other("missing node ID"))?;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     if percent_decode(path).is_none() || percent_decode(fragment).is_none() {
@@ -343,17 +352,21 @@ fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
 
     let (host, port) = split_host_port(host_port)
         .ok_or_else(|| P2pError::other(format!("invalid host:port {host_port:?}")))?;
+    if host.contains("%25") {
+        let host = host.replace("%25", "%");
+        let why = format!("IPv6 zone identifier not allowed in {host:?}");
+        return Err(P2pError::other(why));
+    }
     let not_an_ip = || P2pError::other(format!("host {host:?} is not a literal IP address"));
     let ip: IpAddr = host.parse().map_err(|_| not_an_ip())?;
     if ip.is_ipv4() && host_port.starts_with('[') {
         return Err(not_an_ip());
     }
     let tcp =
-        parse_port(port).map_err(|_| P2pError::other(format!("invalid TCP port {port:?}")))?;
+        parse_port(port).map_err(|e| P2pError::other(format!("invalid TCP port {port:?}: {e}")))?;
     let udp = match discport(query)? {
-        Some(port) if !port.is_empty() => {
-            parse_port(&port).map_err(|_| P2pError::other(format!("invalid discport {port:?}")))?
-        }
+        Some(port) if !port.is_empty() => parse_port(&port)
+            .map_err(|e| P2pError::other(format!("invalid discport {port:?}: {e}")))?,
         _ => tcp,
     };
     Ok(Node::new(id, ip, udp, tcp))
@@ -849,6 +862,35 @@ mod tests {
             (
                 "enode://ID@:35995",
                 r#"host "" is not a literal IP address"#,
+            ),
+            (
+                "HTTP://ID@192.0.2.10:1",
+                r#"invalid scheme "http" (want "enode")"#,
+            ),
+            ("Foo:bar", r#"invalid scheme "foo" (want "enode")"#),
+            ("a/b:c", r#"invalid scheme "" (want "enode")"#),
+            ("enode:ID@192.0.2.10:1", "missing node ID"),
+            ("enode:/ID@192.0.2.10:1", "missing node ID"),
+            ("enode:", "missing node ID"),
+            (
+                "enode://ID@[fe80::1%25eth0]:35995",
+                r#"IPv6 zone identifier not allowed in "fe80::1%eth0""#,
+            ),
+            (
+                "enode://ID@192.0.2.10%25eth0:35995",
+                r#"IPv6 zone identifier not allowed in "192.0.2.10%eth0""#,
+            ),
+            (
+                "enode://ID@192.0.2.10:65536",
+                r#"invalid TCP port "65536": strconv.ParseUint: parsing "65536": value out of range"#,
+            ),
+            (
+                "enode://ID@[::1]:",
+                r#"invalid TCP port "": strconv.ParseUint: parsing "": invalid syntax"#,
+            ),
+            (
+                "enode://ID@192.0.2.10:1?discport=x",
+                r#"invalid discport "x": strconv.ParseUint: parsing "x": invalid syntax"#,
             ),
         ];
         for (url, want) in cases {
