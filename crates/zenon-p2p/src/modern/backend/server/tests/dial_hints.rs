@@ -324,6 +324,7 @@ async fn our_own_entry_is_no_bootstrap_peer() {
     let srv = start_node(ModernBackendConfig {
         private_key: Some(key),
         no_dial: true,
+        discovery: true,
         ..config_with(Vec::new(), vec![own.clone(), other.clone()])
     })
     .await;
