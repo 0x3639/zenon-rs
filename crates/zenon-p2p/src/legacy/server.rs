@@ -35,6 +35,7 @@ use crate::discover::table::TaskGroup;
 use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
 use crate::discover::{listen_udp, privkey_id, Node, NodeId, Table, BUCKET_SIZE};
 use crate::message::{BoxFuture, MsgReadWriter};
+use crate::modern::InboundListener;
 use crate::peer::{Peer, RemoteAddr};
 use crate::peer_error::{DiscReason, P2pError};
 use crate::protocol::{sort_caps_by_name_and_version, Protocol};
@@ -325,11 +326,11 @@ impl Running {
         self.tasks.wait().await;
     }
 
-    async fn accept_loop(self: Arc<Self>, listener: TcpListener) {
+    async fn accept_loop(self: Arc<Self>, mut listener: impl InboundListener) {
         loop {
             let next = async {
                 let slot = Arc::clone(&self.pending_slots).acquire_owned().await;
-                (slot, listener.accept().await)
+                (slot, listener.accept_conn().await)
             };
             let (slot, accepted) = tokio::select! {
                 biased;
@@ -337,7 +338,9 @@ impl Running {
                 next = next => next,
             };
             let Ok((stream, addr)) = accepted else {
-                return;
+                // Errors report on one connection or on a shortage that will pass.
+                tokio::task::yield_now().await;
+                continue;
             };
             let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
             let running = Arc::clone(&self);
@@ -654,6 +657,7 @@ mod tests {
     use crate::peer_error::decode_disc_reason;
     use crate::protocol::Cap;
 
+    mod admission;
     mod dialing;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
