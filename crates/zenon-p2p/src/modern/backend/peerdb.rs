@@ -225,7 +225,8 @@ impl PeerDbInner {
         }
     }
 
-    /// Removes what is not a record of ours, and then evicts until `limit` records are left.
+    /// Removes what is not a record of ours, and then evicts until `limit` records are left. The
+    /// caller writes that, together with what it needed the room for.
     fn shrink(&mut self, limit: usize) {
         let before = self.map.len();
         let mut kept = Vec::with_capacity(before);
@@ -248,10 +249,7 @@ impl PeerDbInner {
             };
             self.map.remove(&kept.swap_remove(victim).key);
         }
-        if self.map.len() < before {
-            self.dirty = true;
-            self.maybe_flush();
-        }
+        self.dirty |= self.map.len() < before;
     }
 
     fn put_raw(&mut self, key: &[u8], rec: &PeerDbRecord) {
@@ -330,7 +328,10 @@ impl PeerDb {
                 now: Arc::new(SystemTime::now),
             }),
         });
-        pdb.mu.lock().shrink(PEER_DB_MAX_RECORDS);
+        let mut inner = pdb.mu.lock();
+        inner.shrink(PEER_DB_MAX_RECORDS);
+        inner.maybe_flush();
+        drop(inner);
         Ok(pdb)
     }
 
@@ -1128,6 +1129,29 @@ mod tests {
         assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS + 30);
         d.mu.lock().shrink(PEER_DB_MAX_RECORDS);
         assert_eq!(d.count_records(), PEER_DB_MAX_RECORDS);
+        d.close().unwrap();
+    }
+
+    /// A new peer is written together with the eviction that makes room for it: a crash must not
+    /// cost it its place.
+    #[test]
+    fn peerdb_writes_a_new_peer_with_the_eviction_for_it() {
+        let (_dir, d, _clock) = open_test_peerdb();
+        for i in 0..PEER_DB_MAX_RECORDS {
+            record_direct_raw(&d, &syn_key(1, i), &subnet_addr(1, i));
+        }
+        let snap_path = {
+            let mut inner = d.mu.lock();
+            inner.last_flush = None;
+            inner.snap_path.clone()
+        };
+        let new = syn_key(2, 0);
+        record_direct_raw(&d, &new, &subnet_addr(2, 0));
+        let (_, written) = AtomicSnapFile::load(&snap_path).unwrap();
+        let written = decode_peer_snap(&written).unwrap();
+        assert_eq!(written.len(), PEER_DB_MAX_RECORDS);
+        assert!(written.contains_key(&new));
+        assert!(d.mu.lock().map == written);
         d.close().unwrap();
     }
 
