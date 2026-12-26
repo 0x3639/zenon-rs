@@ -28,6 +28,8 @@ use zenon_common::metadata;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ConsensusImpl};
+use zenon_node::node::register_apis_from_whitelist;
+use zenon_node::rpc::api::stats::remote_host;
 use zenon_node::rpc::server::RpcContext;
 use zenon_node::rpc::subscribe::SubscribeServer;
 use zenon_node::rpc::{get_public_apis, Api, Server};
@@ -102,6 +104,9 @@ struct Case {
     /// The default if zero.
     #[serde(default)]
     batch_response_budget: usize,
+    /// The namespaces that the server was told to serve.
+    #[serde(default)]
+    endpoints: Vec<String>,
     #[serde(default)]
     response: String,
     #[serde(default)]
@@ -408,13 +413,7 @@ impl VectorNode {
     }
 
     fn serve(self: &Arc<Self>) -> Arc<Server> {
-        let server = Server::new();
-        for api in self.apis() {
-            server
-                .register_name(&api.namespace, &*api.service)
-                .expect("register namespace");
-        }
-        server
+        serve(&self.apis(), &[])
     }
 }
 
@@ -460,6 +459,23 @@ impl Zenon for VectorNode {
     }
 }
 
+fn serve(apis: &[Api], endpoints: &[String]) -> Arc<Server> {
+    let server = Server::new();
+    register_apis_from_whitelist(apis, endpoints, &server).expect("register namespaces");
+    server
+}
+
+async fn ask(server: &Server, request: &[u8]) -> Option<Vec<u8>> {
+    let mut reply = server
+        .serve_single_request_bytes(RpcContext::new(CancellationToken::new()), request)
+        .await?;
+    // The transport ends each HTTP reply with a newline that the dispatcher does not write.
+    if reply.ends_with(b"\n") {
+        reply.pop();
+    }
+    Some(reply)
+}
+
 /// Sends every request of `scenario` and fails listing all differing responses.
 async fn assert_scenario(file: &str, name: &str) {
     let vectors: VectorFile = load(file);
@@ -493,14 +509,18 @@ async fn assert_scenario(file: &str, name: &str) {
         }
         (momentums, pool_blocks) = (case.momentums, case.pool_blocks);
         let request = case.request_bytes();
+        let server = if case.endpoints.is_empty() {
+            Arc::clone(&server)
+        } else {
+            serve(&node.apis(), &case.endpoints)
+        };
         server.set_max_batch_response_bytes(case.batch_response_budget);
-        let reply = server
-            .serve_single_request_bytes(RpcContext::new(CancellationToken::new()), &request)
-            .await;
-        // The transport ends each HTTP reply with a newline that the dispatcher does not write.
-        let reply = reply.as_deref().map(|r| r.strip_suffix(b"\n").unwrap_or(r));
-        if let Some(diff) = case.mismatch(reply) {
-            failures.push(format!("{}\n  {diff}", clip_bytes(&request)));
+        if let Some(diff) = case.mismatch(ask(&server, &request).await.as_deref()) {
+            failures.push(format!(
+                "{} {:?}\n  {diff}",
+                clip_bytes(&request),
+                case.endpoints
+            ));
         }
     }
     assert!(
@@ -545,6 +565,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_around_the_limits => "ranges",
     replies_to_every_kind_of_envelope => "envelope",
     replies_to_batches => "batch",
+    replies_with_other_namespaces => "namespaces",
     replies_to_batches_cut_at_the_response_budget => "batch_response_budget",
 }
 
@@ -566,20 +587,19 @@ async fn every_method_refuses_a_long_array_like_a_short_one() {
     assert_eq!(methods.len(), 82);
 
     let server = VectorNode::replay(scenario).serve();
-    let ask = |method: &str, arguments: usize| {
+    let ask_with = |method: &str, arguments: usize| {
         let params = vec!["0"; arguments].join(",");
         let request =
             format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":[{params}]}}"#);
         let server = Arc::clone(&server);
         async move {
-            let ctx = RpcContext::new(CancellationToken::new());
-            let reply = server.serve_single_request_bytes(ctx, request.as_bytes());
-            String::from_utf8(reply.await.expect("reply")).expect("UTF-8")
+            let reply = ask(&server, request.as_bytes()).await.expect("reply");
+            String::from_utf8(reply).expect("UTF-8")
         }
     };
     for method in &methods {
-        let short = ask(method, 6).await;
-        assert_eq!(ask(method, 100_000).await, short, "{method}");
+        let short = ask_with(method, 6).await;
+        assert_eq!(ask_with(method, 100_000).await, short, "{method}");
         // Subscribing is refused over HTTP before its arguments are looked at.
         let refusal = if method == "ledger.subscribe" {
             "notifications not supported on HTTP"
@@ -588,4 +608,58 @@ async fn every_method_refuses_a_long_array_like_a_short_one() {
         };
         assert!(short.contains(refusal), "{method}: {short}");
     }
+}
+
+#[derive(Deserialize)]
+struct NetworkInfoVectors {
+    request: String,
+    without_p2p: String,
+    remote_addrs: Vec<PeerIp>,
+    tcp_addrs: Vec<PeerIp>,
+}
+
+#[derive(Deserialize)]
+struct PeerIp {
+    addr: String,
+    ip: String,
+}
+
+#[tokio::test]
+async fn network_info_of_a_node_without_p2p() {
+    let vectors: NetworkInfoVectors = load("rpc_v1_network_info.json");
+    let fresh = &load::<VectorFile>("rpc_v1_results.json").scenarios["fresh"];
+    let z: Arc<dyn Zenon> = VectorNode::replay(fresh);
+    let server = serve(&get_public_apis(&z, None), &[]);
+    let reply = ask(&server, vectors.request.as_bytes()).await;
+    let reply = String::from_utf8(reply.expect("reply")).expect("UTF-8");
+    assert_eq!(reply, vectors.without_p2p);
+}
+
+#[test]
+fn ip_reported_for_a_peer() {
+    let vectors: NetworkInfoVectors = load("rpc_v1_network_info.json");
+    let texts = vectors.remote_addrs.iter().map(|peer| {
+        let addr = RemoteAddr::Custom {
+            network: "any".to_owned(),
+            addr: peer.addr.clone(),
+        };
+        (peer, addr)
+    });
+    let sockets = vectors.tcp_addrs.iter().map(|peer| {
+        let addr = RemoteAddr::Tcp(peer.addr.parse().expect("socket address"));
+        (peer, addr)
+    });
+    let wrong: Vec<String> = texts
+        .chain(sockets)
+        .filter(|(peer, addr)| remote_host(addr) != peer.ip)
+        .map(|(peer, addr)| {
+            format!(
+                "{:?}: {:?}, not {:?}",
+                peer.addr,
+                remote_host(&addr),
+                peer.ip
+            )
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

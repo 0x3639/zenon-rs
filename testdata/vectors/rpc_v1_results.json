@@ -6349,6 +6349,213 @@
     }
    ]
   },
+  "namespaces": {
+   "momentums": [
+    {
+     "momentum": "080110011a220a20fec75706b486d4960a35aa297c379eb72af3c5e0582f568636306b11ef8fd58022220a20000000000000000000000000000000000000000000000000000000000000000028014a220a20a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a522014217538f34172d417e686452ca1477a2a68eda5db18533dc19cbdfcffd7fdbf5a40d267b3995be4310d59e8ad4a0a9bbc81b40c515256d742c015027eb6d627994c0d67d11da7736825afce61c11f99c38050264aa79495d0c5a7e69c5263137703",
+     "changes": ""
+    }
+   ],
+   "pool": [],
+   "cases": [
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":2,\"currentHeight\":7,\"targetHeight\":9}},{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"list\":[],\"count\":1}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"notifications not supported on HTTP\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"count\":0,\"list\":[]}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32602,\"message\":\"too few arguments, want at least 1\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "ledger"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ledger\":\"1.0\",\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "ledger"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"list\":[],\"count\":1}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"notifications not supported on HTTP\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "rpc"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "rpc"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "embedded.token",
+      "stats",
+      "stats"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.token\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "embedded.token",
+      "stats",
+      "stats"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":2,\"currentHeight\":7,\"targetHeight\":9}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"count\":0,\"list\":[]}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      " stats",
+      "\tembedded.plasma\r\n",
+      " ledger ",
+      "​embedded.htlc"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.plasma\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      " stats",
+      "\tembedded.plasma\r\n",
+      " ledger ",
+      "​embedded.htlc"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":2,\"currentHeight\":7,\"targetHeight\":9}},{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"list\":[],\"count\":1}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"message\":\"notifications not supported on HTTP\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      ""
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      ""
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      " ",
+      "\t\n"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      " ",
+      "\t\n"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "",
+      "stats"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\",\"stats\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "",
+      "stats"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"state\":2,\"currentHeight\":7,\"targetHeight\":9}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "embedded"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "embedded"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "embedded.*"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "embedded.*"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "*"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "*"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "Stats",
+      "LEDGER"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "Stats",
+      "LEDGER"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    },
+    {
+     "request": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\",\"params\":[]}",
+     "endpoints": [
+      "ledgerSubscribe",
+      "admin",
+      "ledger,stats"
+     ],
+     "response": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"rpc\":\"1.0\"}}"
+    },
+    {
+     "request": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats.syncInfo\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ledger.getMomentumsByPage\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ledger.subscribe\",\"params\":[\"momentums\"]},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"embedded.token.getAll\",\"params\":[9,1]},{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"embedded.htlc.getById\",\"params\":[]}]",
+     "endpoints": [
+      "ledgerSubscribe",
+      "admin",
+      "ledger,stats"
+     ],
+     "response": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"the method stats.syncInfo does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"the method ledger.getMomentumsByPage does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"the method ledger.subscribe does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"the method embedded.token.getAll does not exist/is not available\"}},{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"the method embedded.htlc.getById does not exist/is not available\"}}]"
+    }
+   ]
+  },
   "params": {
    "momentums": [
     {

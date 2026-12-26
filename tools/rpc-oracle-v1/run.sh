@@ -15,8 +15,8 @@ usage() {
 Usage: $(basename "$0") [--go-zenon-v1-dir <path>] [--vet | --check-repro] [--out <dir>]
 
 Exports go-zenon-v1 at ${EXPECTED_COMMIT} into a temporary directory with 'git archive', copies
-the generator (*_test.go) into its internal/rpc package and runs it there. The checkout itself
-is only read.
+the generator (*_test.go) into its internal/rpc and internal/node packages and runs it there. The
+checkout itself is only read.
 
 Options:
   --go-zenon-v1-dir <path>  go-zenon-v1 checkout (or set GO_ZENON_V1_DIR)
@@ -47,6 +47,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rpc-oracle-v1.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 git -C "${GO_ZENON_V1_DIR}" archive --format=tar --prefix=src/ "${COMMIT}" | tar -x -C "${TMP_DIR}"
 cp "${SCRIPT_DIR}"/*_test.go "${TMP_DIR}/src/internal/rpc/"
+cp "${SCRIPT_DIR}"/node/*_test.go "${TMP_DIR}/src/internal/node/"
 cd "${TMP_DIR}/src"
 # go-zenon-v1's releases and CI use Go 1.26. Go 1.27's encoding/json writes other bytes for text
 # that is not UTF-8 and words its errors differently.
@@ -59,12 +60,12 @@ export RPC_VECTORS_SOURCE="github.com/0x3639/go-zenon-v1 ${EXPECTED_COMMIT}"
 
 generate() {
   mkdir -p "$1"
-  RPC_VECTORS_OUT="$(cd "$1" && pwd)" go test -count=1 -run '^TestWriteRPC' ./internal/rpc
+  RPC_VECTORS_OUT="$(cd "$1" && pwd)" go test -count=1 -run '^TestWriteRPC' ./internal/rpc ./internal/node
 }
 
 case "${MODE}" in
   vet)
-    go vet ./internal/rpc
+    go vet ./internal/rpc ./internal/node
     ;;
   generate)
     generate "${OUT}"

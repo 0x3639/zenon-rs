@@ -53,19 +53,20 @@ type vecPoolBlock struct {
 
 // vecCase is one request. Request and Response hold the raw bytes as text; bytes that are not
 // valid UTF-8 are carried as hex instead. BatchResponseBudget is the server's MaxBatchResponseBytes
-// where it is not the default. Momentums and PoolBlocks count what the chain and the pool had been
-// given when the request came, unless that was everything.
+// where it is not the default, and Endpoints its Endpoints. Momentums and PoolBlocks count what the
+// chain and the pool had been given when the request came, unless that was everything.
 type vecCase struct {
-	Request             string `json:"request,omitempty"`
-	RequestHex          string `json:"request_hex,omitempty"`
-	BatchResponseBudget int    `json:"batch_response_budget,omitempty"`
-	Response            string `json:"response,omitempty"`
-	ResponseHex         string `json:"response_hex,omitempty"`
-	ResponseLen         int    `json:"response_len,omitempty"`
-	ResponseSHA256      string `json:"response_sha256,omitempty"`
-	NoReply             bool   `json:"no_reply,omitempty"`
-	Momentums           int    `json:"momentums,omitempty"`
-	PoolBlocks          int    `json:"pool_blocks,omitempty"`
+	Request             string   `json:"request,omitempty"`
+	RequestHex          string   `json:"request_hex,omitempty"`
+	BatchResponseBudget int      `json:"batch_response_budget,omitempty"`
+	Endpoints           []string `json:"endpoints,omitempty"`
+	Response            string   `json:"response,omitempty"`
+	ResponseHex         string   `json:"response_hex,omitempty"`
+	ResponseLen         int      `json:"response_len,omitempty"`
+	ResponseSHA256      string   `json:"response_sha256,omitempty"`
+	NoReply             bool     `json:"no_reply,omitempty"`
+	Momentums           int      `json:"momentums,omitempty"`
+	PoolBlocks          int      `json:"pool_blocks,omitempty"`
 }
 
 type vecScenario struct {

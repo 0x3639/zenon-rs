@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zenon_common::metadata;
-use zenon_p2p::{discover::Node as DiscoverNode, Peer as P2pPeer, RemoteAddr, Server as P2pServer};
+use zenon_p2p::{Peer as P2pPeer, RemoteAddr, Server as P2pServer};
 use zenon_protocol::SyncInfo;
 
-use crate::rpc::server::{decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_params, RpcService, ServiceBuilder};
+use crate::rpc::transport::url::split_host_port;
 use crate::zenon::Zenon;
 
 /// Host OS, memory, and runtime details returned by `stats.osInfo`.
@@ -57,31 +58,27 @@ pub struct NetworkInfoResponse {
     pub self_node: Peer,
 }
 
-/// Extracts the host/IP portion from a peer's `RemoteAddr` (legacy `host:port` or
-/// libp2p multiaddr like `/ip4/1.2.3.4/tcp/35995`).
+/// The host in the address of a peer: the first of a multiaddr, or that of a `host:port`. Any
+/// other text is returned as it is.
 pub fn remote_host(addr: &RemoteAddr) -> String {
-    let raw = addr.to_string();
-    if addr.network() == "libp2p" {
-        let parts: Vec<&str> = raw.split('/').collect();
-        for (i, &p) in parts.iter().enumerate() {
-            if matches!(p, "ip4" | "ip6" | "dns" | "dns4" | "dns6" | "dnsaddr") {
-                if let Some(&next) = parts.get(i + 1) {
-                    return next.to_owned();
+    if let RemoteAddr::Tcp(socket) = addr {
+        return socket.ip().to_canonical().to_string();
+    }
+    let text = addr.to_string();
+    if text.starts_with('/') {
+        let mut parts = text.split('/');
+        while let Some(part) = parts.next() {
+            if matches!(part, "ip4" | "ip6" | "dns" | "dns4" | "dns6" | "dnsaddr") {
+                if let Some(host) = parts.next() {
+                    return host.to_owned();
                 }
             }
         }
-        return raw;
     }
-    if let Some(ip) = addr.ip() {
-        return ip.to_string();
+    match split_host_port(&text) {
+        Some((host, _)) => host.to_owned(),
+        None => text,
     }
-    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
-        return sock.ip().to_string();
-    }
-    if let Some((host, _)) = raw.rsplit_once(':') {
-        return host.trim_matches(['[', ']']).to_owned();
-    }
-    raw
 }
 
 fn p2p_peer_to_peer(peer: &Arc<dyn P2pPeer>) -> Peer {
@@ -92,9 +89,9 @@ fn p2p_peer_to_peer(peer: &Arc<dyn P2pPeer>) -> Peer {
     }
 }
 
-fn self_to_peer(node: &DiscoverNode) -> Peer {
+fn self_to_peer(public_key: String) -> Peer {
     Peer {
-        public_key: node.id.to_string(),
+        public_key,
         ip: "127.0.0.1".to_owned(),
         name: "*self*".to_owned(),
     }
@@ -158,18 +155,19 @@ impl StatsApi {
     }
 
     /// `stats.networkInfo`
-    pub fn network_info(&self) -> Result<NetworkInfoResponse, RpcCallError> {
-        let Some(ref p2p) = self.p2p else {
-            return Err(RpcCallError::default_code("p2p server is not available"));
-        };
-        let peers_raw = p2p.peers();
-        let peers = peers_raw.iter().map(p2p_peer_to_peer).collect();
-        let self_node = p2p.self_node();
-        Ok(NetworkInfoResponse {
-            num_peers: p2p.peer_count(),
+    pub fn network_info(&self) -> NetworkInfoResponse {
+        let peers: Vec<Peer> = self
+            .p2p
+            .iter()
+            .flat_map(|p2p| p2p.peers())
+            .map(|peer| p2p_peer_to_peer(&peer))
+            .collect();
+        let id = self.p2p.as_ref().map(|p2p| p2p.self_node().id.to_string());
+        NetworkInfoResponse {
+            num_peers: peers.len(),
             peers,
-            self_node: self_to_peer(&self_node),
-        })
+            self_node: self_to_peer(id.unwrap_or_default()),
+        }
     }
 
     /// `stats.syncInfo`
@@ -198,7 +196,7 @@ impl RpcService for StatsApi {
         builder.method_inline("networkInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
-            api.network_info()
+            Ok(api.network_info())
         });
 
         let z = Arc::clone(&self.z);

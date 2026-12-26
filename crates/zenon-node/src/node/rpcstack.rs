@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
-use zenon_common::{zdebug, zerror, zinfo, zwarn};
+use zenon_common::{zdebug, zinfo, zwarn};
 
 use crate::node::config::join_host_port;
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
@@ -25,7 +25,7 @@ use crate::rpc::server::http::{
 };
 use crate::rpc::server::{
     answer_websocket_request, Api, HttpTimeouts, Server, WsOriginValidator, DEFAULT_HTTP_TIMEOUTS,
-    MAX_REQUEST_CONTENT_LENGTH, METADATA_API,
+    MAX_REQUEST_CONTENT_LENGTH,
 };
 use crate::rpc::transport::conn::{
     serve_connection, ConnConfig, ConnInfo, ConnTracker, Handler, RequestHead,
@@ -567,7 +567,7 @@ impl HttpServer {
         let srv = Server::new();
         srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
         srv.set_max_concurrent_http_requests(config.max_concurrent_requests);
-        register_apis_from_whitelist(apis, &config.modules, &srv, false)?;
+        register_apis_from_whitelist(apis, &config.modules, &srv)?;
 
         let handler = HttpRpcHandler::new(srv, &config.cors_allowed_origins, &config.vhosts);
         st.http_config = config;
@@ -586,7 +586,7 @@ impl HttpServer {
 
         let srv = Server::new();
         srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
-        register_apis_from_whitelist(apis, &config.modules, &srv, false)?;
+        register_apis_from_whitelist(apis, &config.modules, &srv)?;
 
         let handler = WsRpcHandler::new(srv, &config.origins, config.max_connections_per_ip);
         st.ws_config = config;
@@ -926,46 +926,21 @@ async fn accept_loop(
     }
 }
 
-/// Checks module availability and registers whitelisted APIs on `srv` (`RegisterApisFromWhitelist`).
+/// Registers on `srv` the APIs whose namespace is in `modules`, or all public ones if that is empty.
+/// Names that are blank or that no API has enable nothing.
 pub fn register_apis_from_whitelist(
     apis: &[Api],
     modules: &[String],
     srv: &Server,
-    expose_all: bool,
 ) -> Result<(), NodeError> {
-    let (bad, available) = check_module_availability(modules, apis);
-    if !bad.is_empty() {
-        zerror!(target: targets::NODE, unavailable = ?bad, available = ?available, "Unavailable modules in HTTP API list");
-    }
-    let whitelist: HashSet<&str> = modules.iter().map(String::as_str).collect();
+    let enabled: HashSet<&str> = modules.iter().map(|name| name.trim()).collect();
     for api in apis {
-        if expose_all
-            || whitelist.contains(api.namespace.as_str())
-            || (whitelist.is_empty() && api.public)
-        {
+        if (modules.is_empty() && api.public) || enabled.contains(api.namespace.as_str()) {
             srv.register_name(&api.namespace, api.service.as_ref())
                 .map_err(|e| NodeError::Other(e.to_string()))?;
         }
     }
     Ok(())
-}
-
-/// Reports unavailable modules and available namespaces (`node.checkModuleAvailability`).
-pub fn check_module_availability(modules: &[String], apis: &[Api]) -> (Vec<String>, Vec<String>) {
-    let mut available_set = HashSet::new();
-    let mut available = Vec::new();
-    for api in apis {
-        if available_set.insert(api.namespace.as_str()) {
-            available.push(api.namespace.clone());
-        }
-    }
-    let mut bad = Vec::new();
-    for name in modules {
-        if !available_set.contains(name.as_str()) && name != METADATA_API {
-            bad.push(name.clone());
-        }
-    }
-    (bad, available)
 }
 
 /// Ensures HTTP timeout values are each at least 1 second (`node.checkTimeouts`).

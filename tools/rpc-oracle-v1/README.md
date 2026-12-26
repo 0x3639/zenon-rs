@@ -11,7 +11,8 @@ GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/rpc-oracle-v1/run.sh --check-repro  #
 
 The `*_test.go` files belong to package `rpc_test` of go-zenon-v1 and only build inside its
 `internal/rpc` directory; `run.sh` exports the pinned commit to a temporary directory and copies
-them there. They reuse that package's own test environment.
+them there. They reuse that package's own test environment. The one in `node/` belongs to
+`internal/node`.
 
 The vectors are made with Go 1.26, as go-zenon-v1's releases are; `run.sh` refuses any other
 version, because Go 1.27's `encoding/json` answers with other bytes in places.
@@ -37,6 +38,9 @@ uncompressed body. The same file lists how Go writes dates and takes request tar
 `rpc_v1_ws.json` has WebSocket conversations: each request with its answer, and the frames that
 then go back and forth, up to who closes the connection and with which close frame. It also lists
 which origins the `WSOrigins` rules admit.
+
+`rpc_v1_network_info.json` has the network info of a node without a P2P server, and the `ip` that
+go-zenon-v1 makes of the address of a peer.
 
 The values that depend on the build (`version` and `commit` in `stats.processInfo`) are the test
 binary's; the Rust test substitutes its own.
