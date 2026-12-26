@@ -28,6 +28,7 @@ type NomVectors struct {
 	MaxDescendantDepth   int                        `json:"max_descendant_depth"`
 	AccountBlocks        []AccountBlockVector       `json:"account_blocks"`
 	AccountBlockJSONEdge []AccountBlockJSONEdgeCase `json:"account_block_json_edge_cases"`
+	JSONDecodeCases      []JSONDecodeCase           `json:"json_decode_cases"`
 	AmountDecodeCases    []AmountDecodeCase         `json:"amount_decode_cases"`
 	MomentumContentSort  MomentumContentSortVector  `json:"momentum_content_sort"`
 	Momentums            []MomentumVector           `json:"momentums"`
@@ -516,6 +517,7 @@ func generateNom() *NomVectors {
 		out.AccountBlockJSONEdge = append(out.AccountBlockJSONEdge, c)
 	}
 
+	out.JSONDecodeCases = jsonDecodeCases()
 	out.AmountDecodeCases = amountDecodeCases(userSend)
 
 	// MomentumContent sorting vector

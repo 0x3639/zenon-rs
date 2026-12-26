@@ -285,10 +285,10 @@ fn test_account_block_unmarshal_json_amount_length_is_bounded() {
         r#"{{"height":1,"nonce":"0000000000000000","descendantBlocks":[{{"height":2,"nonce":"0000000000000000"}},{{"height":3,"nonce":"0000000000000000","amount":"{too_long}"}}]}}"#
     ))
     .unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("index 1") && msg.contains("amount"),
-        "got: {msg}"
+    assert_eq!(
+        err.to_string(),
+        "jsonx: amount exceeds maximum digits",
+        "go-zenon-v1 does not name the descendant"
     );
 
     // 2 MiB of digits rejected quickly without BigInt parsing.
@@ -349,17 +349,27 @@ fn test_account_block_unmarshal_json_deep_rejection_is_linear() {
             "oversized amount",
             format!(r#"{{"height":1,"nonce":"0000000000000000","amount":"{too_long}"}}"#),
             4900usize,
+            NomError::AmountTooLong {
+                len: MAX_AMOUNT_DIGITS + 1,
+                max: MAX_AMOUNT_DIGITS,
+            },
         ),
         (
             "invalid nonce",
             r#"{"height":1,"nonce":"zz"}"#.to_owned(),
             4900usize,
+            NomError::InvalidNonceHex,
         ),
-        ("null entry", "null".to_owned(), 4899usize),
+        (
+            "null entry",
+            "null".to_owned(),
+            4900usize,
+            NomError::NullDescendant { index: 0 },
+        ),
     ];
 
-    for (name, leaf, want_depth) in &leaves {
-        let text = nested_descendants_with_leaf_json(4900, leaf);
+    for (name, leaf, depth, want) in &leaves {
+        let text = nested_descendants_with_leaf_json(*depth, leaf);
         let start = Instant::now();
         let err = decode_block_json(&text).unwrap_err();
         let elapsed = start.elapsed();
@@ -367,59 +377,31 @@ fn test_account_block_unmarshal_json_deep_rejection_is_linear() {
             elapsed.as_secs() < 5,
             "{name} at depth 4900 took {elapsed:?}"
         );
-        let msg = err.to_string();
-        assert!(
-            msg.len() <= 1024,
-            "{name}: error message too long ({} bytes): {msg}",
-            msg.len()
-        );
-        let located = err
-            .as_descendant_error()
-            .unwrap_or_else(|| panic!("{name}: expected DescendantError, got {err}"));
-        assert_eq!(located.path.len(), *want_depth, "{name}: path length");
-        assert!(
-            msg.contains("more levels"),
-            "{name}: long path not elided: {msg}"
-        );
+        assert_eq!(&err, want, "{name}");
     }
-
-    // Short path names every level, root first.
-    let err = decode_block_json(&format!(
-        r#"{{"nonce":"0000000000000000","descendantBlocks":[{{"nonce":"0000000000000000"}},{{"nonce":"0000000000000000","descendantBlocks":[{{"nonce":"0000000000000000","amount":"{too_long}"}}]}}]}}"#
-    ))
-    .unwrap_err();
-    assert!(
-        err.to_string().starts_with(
-            "descendant block at index 1: descendant block at index 0: jsonx: amount exceeds"
-        ),
-        "short path: {err}"
-    );
 }
 
 #[test]
-fn test_account_block_unmarshal_json_repeated_descendant_key_merges() {
-    let input1 = r#"{"nonce":"0000000000000000","descendantBlocks":[{"height":7,"nonce":"0000000000000000"}],"descendantBlocks":[{"height":8}]}"#;
-    let block = decode_block_json(input1).unwrap();
-    assert_eq!(block.descendant_blocks.len(), 1);
-    assert_eq!(block.descendant_blocks[0].height, 8);
+fn test_account_block_unmarshal_json_repeated_descendant_key_replaces() {
+    // The second list does not see the blocks of the first one.
+    let first = r#""nonce":"0000000000000000","descendantBlocks":[{"height":7,"nonce":"0000000000000000"}]"#;
+    let input = format!(r#"{{{first},"descendantBlocks":[{{"nonce":"0000000000000001"}}]}}"#);
+    for block in [
+        decode_block_json(&input).unwrap(),
+        serde_json::from_str::<AccountBlock>(&input).unwrap(),
+    ] {
+        assert_eq!(block.descendant_blocks.len(), 1);
+        assert_eq!(block.descendant_blocks[0].height, 0);
+        assert_eq!(block.descendant_blocks[0].nonce.data[7], 1);
+    }
 
-    // Same via serde_json::from_str.
-    let block_serde: AccountBlock = serde_json::from_str(input1).unwrap();
-    assert_eq!(block_serde.descendant_blocks.len(), 1);
-    assert_eq!(block_serde.descendant_blocks[0].height, 8);
-
-    let input2 = r#"{"nonce":"0000000000000000","descendantBlocks":[{"height":7,"nonce":"0000000000000000"}],"descendantBlocks":[{"height":8},{"height":9}]}"#;
-    let err = decode_block_json(input2).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("index 1") && msg.contains("nonce"),
-        "got: {msg}"
+    let input = format!(r#"{{{first},"descendantBlocks":[{{"height":8}}]}}"#);
+    assert_eq!(
+        decode_block_json(&input).unwrap_err(),
+        NomError::InvalidNonceHex
     );
-    let err_serde = serde_json::from_str::<AccountBlock>(input2).unwrap_err();
-    assert!(
-        err_serde.to_string().contains("index 1") && err_serde.to_string().contains("nonce"),
-        "serde got: {err_serde}"
-    );
+    let err = serde_json::from_str::<AccountBlock>(&input).unwrap_err();
+    assert!(err.to_string().contains("nonce"), "serde got: {err}");
 }
 
 #[test]
@@ -428,19 +410,13 @@ fn test_account_block_unmarshal_json_descendant_nonce_is_still_checked() {
         r#"{"height":1,"nonce":"0000000000000000","descendantBlocks":[{"height":2,"nonce":"zz"}]}"#,
     )
     .unwrap_err();
-    assert!(
-        err.to_string().contains("nonce") && err.to_string().contains("index 0"),
-        "got: {err}"
-    );
+    assert_eq!(err, NomError::InvalidNonceHex);
 
     let err = decode_block_json(
         r#"{"height":1,"nonce":"0000000000000000","descendantBlocks":[{"height":2,"nonce":"0000000000000000"},{"height":3}]}"#,
     )
     .unwrap_err();
-    assert!(
-        err.to_string().contains("nonce") && err.to_string().contains("index 1"),
-        "got: {err}"
-    );
+    assert_eq!(err, NomError::InvalidNonceHex);
 
     let err = decode_block_json(r#"{"height":1,"nonce":"zz"}"#).unwrap_err();
     assert!(err.to_string().contains("nonce"), "got: {err}");
@@ -528,11 +504,7 @@ fn test_account_block_marshal_json_preserves_null_descendant_entries() {
     assert!(encoded.contains(r#""height":3,"#));
     assert!(encoded.contains("null]"));
     let err = decode_block_json(&encoded).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("index 0: descendant block at index 1 is null"),
-        "got: {err}"
-    );
+    assert_eq!(err, NomError::NullDescendant { index: 1 });
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,11 +1189,11 @@ fn test_json_adversarial_edge_cases_never_panic() {
     let err = AccountBlock::unmarshal_json(deep_unknown.as_bytes()).unwrap_err();
     assert!(err.to_string().contains("max depth"), "got: {err}");
 
-    // Valid UTF-16 surrogate pair & escapes in ignored unknown field + repeated shorter descendantBlocks list.
-    let complex_valid = r#"{"version":null,"height":4,"nonce":"0000000000000000","unknown":"hi \uD83D\uDE80 \n\t\/\\","momentumAcknowledged":{"height":9},"momentumAcknowledged":{"hash":"0000000000000000000000000000000000000000000000000000000000000000"},"descendantBlocks":[{"height":7,"nonce":"0000000000000000"},{"height":99}],"descendantBlocks":[{"height":8}]}"#;
+    // Valid UTF-16 surrogate pair & escapes in an ignored unknown field + repeated keys, where the last one counts.
+    let complex_valid = r#"{"version":null,"height":4,"nonce":"0000000000000000","unknown":"hi \uD83D\uDE80 \n\t\/\\","momentumAcknowledged":{"height":9},"momentumAcknowledged":{"hash":"0000000000000000000000000000000000000000000000000000000000000000"},"descendantBlocks":[{"height":7,"nonce":"0000000000000000"},{"height":99,"nonce":"0000000000000000"}],"descendantBlocks":[{"height":8,"nonce":"0000000000000000"}]}"#;
     let blk = AccountBlock::unmarshal_json(complex_valid.as_bytes()).unwrap();
     assert_eq!(blk.height, 4);
-    assert_eq!(blk.momentum_acknowledged.height, 9);
+    assert_eq!(blk.momentum_acknowledged.height, 0);
     assert_eq!(blk.descendant_blocks.len(), 1);
     assert_eq!(blk.descendant_blocks[0].height, 8);
 
@@ -1466,97 +1438,55 @@ fn test_deserialize_account_block_iterative_proto_deep_and_wire_semantics() {
 
 #[test]
 fn test_json_go_parity_repeated_ma_byte_arrays_and_detailed_momentum_null() {
-    // 1. Repeated "momentumAcknowledged" merges in place in BOTH unmarshal_json and serde_json!
+    // 1. A repeated "momentumAcknowledged" replaces the first one, as null does.
     let hash_hex = "11".repeat(32);
-    let ma_merge_json = format!(
-        r#"{{"nonce":"0000000000000000","momentumAcknowledged":{{"height":5}},"momentumAcknowledged":{{"hash":"{hash_hex}"}}}}"#
-    );
     let want_hash = Hash::from_hex(&hash_hex).unwrap();
-    let ab_iter = AccountBlock::unmarshal_json(ma_merge_json.as_bytes()).unwrap();
-    let ab_serde: AccountBlock = serde_json::from_str(&ma_merge_json).unwrap();
-    // Case-distinct keys also verify in-place merge through serde_json::Value (which stores a Map).
-    let ma_merge_val = serde_json::json!({
+    for (second, want) in [
+        (
+            format!(r#"{{"hash":"{hash_hex}"}}"#),
+            HashHeight::new(want_hash, 0),
+        ),
+        ("null".to_owned(), HashHeight::ZERO),
+    ] {
+        let json = format!(
+            r#"{{"nonce":"0000000000000000","momentumAcknowledged":{{"height":5}},"momentumAcknowledged":{second}}}"#
+        );
+        for blk in [
+            AccountBlock::unmarshal_json(json.as_bytes()).unwrap(),
+            serde_json::from_str(&json).unwrap(),
+        ] {
+            assert_eq!(blk.momentum_acknowledged, want, "{second}");
+        }
+    }
+    // Keys in another letter case are repeated keys too, also in a serde_json::Value.
+    let value = serde_json::json!({
         "nonce": "0000000000000000",
-        "momentumAcknowledged": { "height": 5 },
-        "MOMENTUMACKNOWLEDGED": { "hash": hash_hex },
+        "MOMENTUMACKNOWLEDGED": { "height": 5 },
+        "momentumAcknowledged": { "hash": hash_hex },
     });
-    let ab_val: AccountBlock = serde_json::from_value(ma_merge_val).unwrap();
-    for blk in [&ab_iter, &ab_serde, &ab_val] {
-        assert_eq!(blk.momentum_acknowledged.height, 5);
-        assert_eq!(blk.momentum_acknowledged.hash, want_hash);
+    let blk: AccountBlock = serde_json::from_value(value).unwrap();
+    assert_eq!(blk.momentum_acknowledged, HashHeight::new(want_hash, 0));
+
+    // 2. data, publicKey and signature are Base64 text or null, never a JSON array.
+    for field in ["data", "publicKey", "signature"] {
+        for bad in ["[]", "[1,2,3]", "[256]", "[null]", "{}", "1"] {
+            let ab_bad = format!(r#"{{"nonce":"0000000000000000","{field}":{bad}}}"#);
+            assert!(AccountBlock::unmarshal_json(ab_bad.as_bytes()).is_err());
+            assert!(serde_json::from_str::<AccountBlock>(&ab_bad).is_err());
+            let mom_bad = format!(r#"{{"{field}":{bad}}}"#);
+            assert!(Momentum::unmarshal_json(mom_bad.as_bytes()).is_err());
+            assert!(serde_json::from_str::<Momentum>(&mom_bad).is_err());
+        }
     }
 
-    // "momentumAcknowledged": null is a no-op on existing value struct.
-    let ma_null_after = r#"{"nonce":"0000000000000000","momentumAcknowledged":{"height":5},"momentumAcknowledged":null}"#;
-    assert_eq!(
-        AccountBlock::unmarshal_json(ma_null_after.as_bytes())
-            .unwrap()
-            .momentum_acknowledged
-            .height,
-        5
-    );
-    assert_eq!(
-        serde_json::from_str::<AccountBlock>(ma_null_after)
-            .unwrap()
-            .momentum_acknowledged
-            .height,
-        5
-    );
-
-    // 2. JSON u8 arrays alongside Base64 & null for data/publicKey/signature across AccountBlock & Momentum.
-    let ab_arr_json = r#"{"nonce":"0000000000000000","data":[1,2,3],"publicKey":[10,20,30,40],"signature":[0,255]}"#;
-    let ab_arr_iter = AccountBlock::unmarshal_json(ab_arr_json.as_bytes()).unwrap();
-    let ab_arr_serde: AccountBlock = serde_json::from_str(ab_arr_json).unwrap();
-    assert_eq!(ab_arr_iter, ab_arr_serde);
-    assert_eq!(ab_arr_iter.data, vec![1, 2, 3]);
-    assert_eq!(ab_arr_iter.public_key, vec![10, 20, 30, 40]);
-    assert_eq!(ab_arr_iter.signature, vec![0, 255]);
-
-    // Empty array, null elements inside array, and repeated byte-array merge.
-    let ab_arr_merge = r#"{"nonce":"0000000000000000","data":[1,2,3],"data":[4,null],"publicKey":[],"signature":[1,null,3]}"#;
-    let ab_m_iter = AccountBlock::unmarshal_json(ab_arr_merge.as_bytes()).unwrap();
-    let ab_m_serde: AccountBlock = serde_json::from_str(ab_arr_merge).unwrap();
-    assert_eq!(ab_m_iter.data, vec![4, 2]);
-    assert_eq!(ab_m_serde.data, vec![4, 2]);
-    assert!(ab_m_iter.public_key.is_empty());
-    assert!(ab_m_serde.public_key.is_empty());
-    assert_eq!(ab_m_iter.signature, vec![1, 0, 3]);
-    assert_eq!(ab_m_serde.signature, vec![1, 0, 3]);
-
-    // Momentum byte arrays.
-    let mom_arr_json =
-        r#"{"version":1,"height":7,"data":[1,2,3],"publicKey":[4,5],"signature":[6,0,255]}"#;
-    let mom: Momentum = serde_json::from_str(mom_arr_json).unwrap();
-    assert_eq!(mom.data, vec![1, 2, 3]);
-    assert_eq!(mom.public_key, vec![4, 5]);
-    assert_eq!(mom.signature, vec![6, 0, 255]);
-
-    // Out-of-range / non-u8 elements rejected across all decoders.
-    for bad_arr in ["[256]", "[-1]", "[1.5]", r#"["a"]"#, "[{}]"] {
-        let ab_bad = format!(r#"{{"nonce":"0000000000000000","data":{bad_arr}}}"#);
-        assert!(
-            AccountBlock::unmarshal_json(ab_bad.as_bytes()).is_err(),
-            "unmarshal_json should reject {bad_arr}"
-        );
-        assert!(
-            serde_json::from_str::<AccountBlock>(&ab_bad).is_err(),
-            "serde AccountBlock should reject {bad_arr}"
-        );
-        let mom_bad = format!(r#"{{"data":{bad_arr}}}"#);
-        assert!(
-            serde_json::from_str::<Momentum>(&mom_bad).is_err(),
-            "serde Momentum should reject {bad_arr}"
-        );
-    }
-
-    // 3. DetailedMomentum top-level null -> Default, plus repeated "momentum" merge & null reset.
+    // 3. DetailedMomentum: null is the empty one, a repeated "momentum" replaces the first.
     let dm_null: DetailedMomentum = serde_json::from_str("null").unwrap();
     assert_eq!(dm_null, DetailedMomentum::default());
 
-    let dm_merged: DetailedMomentum =
+    let dm_repeated: DetailedMomentum =
         serde_json::from_str(r#"{"momentum":{"height":5},"momentum":{"version":2}}"#).unwrap();
-    assert_eq!(dm_merged.momentum.height, 5);
-    assert_eq!(dm_merged.momentum.version, 2);
+    assert_eq!(dm_repeated.momentum.height, 0);
+    assert_eq!(dm_repeated.momentum.version, 2);
 
     let dm_reset: DetailedMomentum =
         serde_json::from_str(r#"{"momentum":{"height":5},"momentum":null}"#).unwrap();
@@ -1812,33 +1742,29 @@ fn test_protobuf_mismatched_wire_type_skipped_as_unknown() {
 
 #[test]
 fn test_json_unicode_simple_case_folding_parity() {
+    // U+212A (Kelvin K) and U+017F (long s) do not name a field of an AccountBlock, HashHeight or
+    // Momentum, whose decoders fold ASCII letters only.
     let hash_hex = "ab".repeat(32);
-    // U+212A (Kelvin K -> k) and U+017F (long s ſ -> s) in AccountBlock, HashHeight, and descendants.
     let ab_json = format!(
-        r#"{{"ver\u017fion":2,"bloc\u212aType":7,"nonce":"0000000000000000","momentumAc\u212anowledged":{{"ha\u017fh":"{hash_hex}","height":9}},"de\u017fcendantBloc\u212a\u017f":[{{"height":3,"nonce":"0000000000000000"}}]}}"#
+        r#"{{"ver\u017fion":2,"bloc\u212aType":7,"nonce":"0000000000000000","momentumAcknowledged":{{"ha\u017fh":"{hash_hex}","HEIGHT":9}},"de\u017fcendantBlocks":[{{"height":3}}]}}"#
     );
     let ab_iter = AccountBlock::unmarshal_json(ab_json.as_bytes()).unwrap();
     let ab_serde: AccountBlock = serde_json::from_str(&ab_json).unwrap();
     for blk in [&ab_iter, &ab_serde] {
-        assert_eq!(blk.version, 2);
-        assert_eq!(blk.block_type, 7);
-        assert_eq!(
-            blk.momentum_acknowledged.hash,
-            Hash::from_hex(&hash_hex).unwrap()
-        );
-        assert_eq!(blk.momentum_acknowledged.height, 9);
-        assert_eq!(blk.descendant_blocks.len(), 1);
-        assert_eq!(blk.descendant_blocks[0].height, 3);
+        assert_eq!(blk.version, 0);
+        assert_eq!(blk.block_type, 0);
+        assert_eq!(blk.momentum_acknowledged, HashHeight::new(Hash::ZERO, 9));
+        assert!(blk.descendant_blocks.is_empty());
     }
 
-    // Momentum & DetailedMomentum Unicode simple case folding.
-    let mom_json = r#"{"ver\u017fion":2,"nextWor\u212aPrice":555,"height":11}"#;
+    let mom_json = r#"{"ver\u017fion":2,"nextWor\u212aPrice":555,"HEIGHT":11}"#;
     let mom: Momentum = serde_json::from_str(mom_json).unwrap();
-    assert_eq!(mom.version, 2);
-    assert_eq!(mom.next_work_price, 555);
+    assert_eq!(mom.version, 0);
+    assert_eq!(mom.next_work_price, 0);
     assert_eq!(mom.height, 11);
 
-    let dm_json = r#"{"momentum":{"ver\u017fion":2},"bloc\u212a\u017f":[{"height":4,"nonce":"0000000000000000"}]}"#;
+    // Go's encoding/json reads the DetailedMomentum itself, and folds them.
+    let dm_json = r#"{"momentum":{"version":2},"bloc\u212a\u017f":[{"height":4,"nonce":"0000000000000000"}]}"#;
     let dm: DetailedMomentum = serde_json::from_str(dm_json).unwrap();
     assert_eq!(dm.momentum.version, 2);
     assert_eq!(dm.account_blocks.len(), 1);
@@ -1863,23 +1789,27 @@ fn test_json_invalid_utf8_substituted_with_replacement_char() {
         .expect("invalid UTF-8 inside JSON strings must be coerced with U+FFFD like Go");
     assert_eq!(ab.height, 12);
 
-    // 2. Verify exact Go utf8.DecodeRune replacement (one U+FFFD per invalid byte) in string fields.
+    // 2. In a string field they are replaced as well, so the amount is refused as an amount.
     let mut raw_amount = Vec::new();
     raw_amount.extend_from_slice(br#"{"amount":"a"#);
     raw_amount.extend_from_slice(&[0xff, 0xfe]);
     raw_amount.extend_from_slice(br#"\nb"#);
     raw_amount.extend_from_slice(&[0xe2, 0x82]);
     raw_amount.extend_from_slice(br#"c"}"#);
-    let marshal = AccountBlockMarshal::unmarshal_json(&raw_amount).unwrap();
-    assert_eq!(marshal.amount, "a\u{FFFD}\u{FFFD}\nb\u{FFFD}\u{FFFD}c");
+    assert_eq!(
+        AccountBlockMarshal::unmarshal_json(&raw_amount).unwrap_err(),
+        NomError::InvalidAmount
+    );
 
     // Also test fast path (no escapes) with invalid UTF-8.
     let mut raw_fast = Vec::new();
     raw_fast.extend_from_slice(br#"{"amount":"p"#);
     raw_fast.extend_from_slice(&[0xe2, 0x82]);
     raw_fast.extend_from_slice(br#"q"}"#);
-    let marshal_fast = AccountBlockMarshal::unmarshal_json(&raw_fast).unwrap();
-    assert_eq!(marshal_fast.amount, "p\u{FFFD}\u{FFFD}q");
+    assert_eq!(
+        AccountBlockMarshal::unmarshal_json(&raw_fast).unwrap_err(),
+        NomError::InvalidAmount
+    );
 }
 
 #[test]
@@ -1953,14 +1883,14 @@ fn test_deserialize_momentum_mismatched_wire_types_and_deep_unknown_groups() {
 #[test]
 fn test_momentum_and_detailed_momentum_unmarshal_json_invalid_utf8_and_lone_surrogates() {
     // 1. Momentum::unmarshal_json handles invalid UTF-8 bytes, lone UTF-16 surrogates,
-    // Unicode simple case folding, byte arrays, and content headers.
+    // and content headers.
     let mut mom_raw = Vec::new();
-    mom_raw.extend_from_slice(br#"{"ver\u017fion":2,"nextWor\u212aPrice":777,"height":15,"bad"#);
+    mom_raw.extend_from_slice(br#"{"version":2,"nextWorkPrice":777,"height":15,"bad"#);
     mom_raw.extend_from_slice(&[0xff, 0xfe]);
     mom_raw.extend_from_slice(br#"":"raw"#);
     mom_raw.extend_from_slice(&[0xe2, 0x82]);
     mom_raw.extend_from_slice(
-        br#"\uD800lone\uDC00","data":[1,2,3],"content":[{"height":9,"unknown":"\uD83D"}]}"#,
+        br#"\uD800lone\uDC00","data":"AQID","content":[{"height":9,"unknown":"\uD83D"}]}"#,
     );
 
     let mom = Momentum::unmarshal_json(&mom_raw)
@@ -1979,21 +1909,21 @@ fn test_momentum_and_detailed_momentum_unmarshal_json_invalid_utf8_and_lone_surr
     );
 
     // 2. DetailedMomentum::unmarshal_json handles invalid UTF-8 bytes, lone UTF-16 surrogates,
-    // repeated "momentum" merge, Unicode case folding, and deep account blocks.
+    // a repeated "momentum", Unicode case folding, and deep account blocks.
     let mut dm_raw = Vec::new();
     dm_raw.extend_from_slice(br#"{"momentum":{"height":21,"bad":"#);
     dm_raw.extend_from_slice(br#""\uD800"#);
     dm_raw.extend_from_slice(&[0xff]);
     dm_raw.extend_from_slice(
-        br#""},"momentum":{"ver\u017fion":2},"bloc\u212a\u017f":[{"height":33,"nonce":"0000000000000000","extra":"\uDC00"#,
+        br#""},"momentum":{"version":2},"bloc\u212a\u017f":[{"height":33,"nonce":"0000000000000000","extra":"\uDC00"#,
     );
     dm_raw.extend_from_slice(&[0xfe, 0x80]);
-    dm_raw.extend_from_slice(br#"","data":[9,8,7]}]}"#);
+    dm_raw.extend_from_slice(br#"","data":"CQgH"}]}"#);
 
     let dm = DetailedMomentum::unmarshal_json(&dm_raw)
         .expect("DetailedMomentum::unmarshal_json must coerce invalid UTF-8 & lone surrogates");
     assert_eq!(dm.momentum.version, 2);
-    assert_eq!(dm.momentum.height, 21);
+    assert_eq!(dm.momentum.height, 0);
     assert_eq!(dm.account_blocks.len(), 1);
     assert_eq!(dm.account_blocks[0].height, 33);
     assert_eq!(dm.account_blocks[0].data, vec![9, 8, 7]);

@@ -8,6 +8,7 @@ use std::fmt;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::go_json::go_json_key_eq;
 use crate::rlp::{self, RlpError};
 
 use super::address::{Address, ADDRESS_SIZE};
@@ -55,15 +56,15 @@ impl<'de> Deserialize<'de> for AccountHeader {
                 let mut hash = Hash::ZERO;
                 let mut height = 0u64;
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("address") {
+                    if go_json_key_eq(&key, "address") {
                         if let Some(a) = map.next_value::<Option<Address>>()? {
                             address = a;
                         }
-                    } else if key.eq_ignore_ascii_case("hash") {
+                    } else if go_json_key_eq(&key, "hash") {
                         if let Some(h) = map.next_value::<Option<Hash>>()? {
                             hash = h;
                         }
-                    } else if key.eq_ignore_ascii_case("height") {
+                    } else if go_json_key_eq(&key, "height") {
                         if let Some(h) = map.next_value::<Option<u64>>()? {
                             height = h;
                         }

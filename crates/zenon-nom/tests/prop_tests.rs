@@ -447,6 +447,26 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
 // 2. #213 (7af48291): Keep nil descendant entries across wire marshal/unmarshal
 // ---------------------------------------------------------------------------
 
+/// The first thing a reader of the block's JSON has to refuse: `amount` comes before
+/// `descendantBlocks`.
+fn first_json_error(block: &AccountBlockMarshal) -> Option<NomError> {
+    let digits = block.amount.trim_start_matches('-');
+    if digits.len() > MAX_AMOUNT_DIGITS {
+        return Some(NomError::AmountTooLong {
+            len: digits.len(),
+            max: MAX_AMOUNT_DIGITS,
+        });
+    }
+    if digits != block.amount {
+        return Some(NomError::NegativeAmount);
+    }
+    let mut entries = block.descendant_blocks.iter().enumerate();
+    entries.find_map(|(index, entry)| match entry {
+        None => Some(NomError::NullDescendant { index }),
+        Some(child) => first_json_error(child),
+    })
+}
+
 #[test]
 fn prop_keep_a_nil_descendant_entry_7af482() {
     check_prop("bug213_keep_nil_descendant_entry", |g| {
@@ -459,12 +479,11 @@ fn prop_keep_a_nil_descendant_entry_7af482() {
         let serde_wire = serde_json::to_vec(&m).unwrap();
         prop_assert_eq!(wire, serde_wire);
 
-        let decoded = AccountBlockMarshal::unmarshal_json(&wire).unwrap();
-        prop_assert_eq!(decoded, m);
-        prop_assert!(decoded.descendant_blocks[insert_pos].is_none());
-
-        let decoded_serde: AccountBlockMarshal = serde_json::from_slice(&wire).unwrap();
-        prop_assert_eq!(decoded_serde, m);
+        // The null is written, and refused where it is read, as in go-zenon-v1.
+        let err = AccountBlockMarshal::unmarshal_json(&wire).unwrap_err();
+        prop_assert_eq!(err, first_json_error(&m).unwrap());
+        let serde_err = serde_json::from_slice::<AccountBlockMarshal>(&wire).unwrap_err();
+        prop_assert!(serde_err.to_string().starts_with(&err.to_string()));
 
         // Conversion to AccountBlock drops None entries while keeping all Some entries in order.
         let expected_some_count = m.descendant_blocks.iter().filter(|x| x.is_some()).count();

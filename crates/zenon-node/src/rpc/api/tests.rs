@@ -389,7 +389,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","descendantBlocks":[{{"height":2,"nonce":"0000000000000000","amount":"{too_long}"}}]}}"#
             ),
-            &["amount", "index 0"],
+            &["amount"],
         ),
         (
             "paired amount",
@@ -410,7 +410,7 @@ fn test_account_block_unmarshal_json_amount_and_supply_length_are_bounded() {
             format!(
                 r#"{{"height":1,"nonce":"0000000000000000","pairedAccountBlock":{{"height":2,"nonce":"0000000000000000","descendantBlocks":[{{"height":3,"nonce":"0000000000000000","amount":"{too_long}"}}]}}}}"#
             ),
-            &["amount", "depth 1", "index 0"],
+            &["amount", "depth 1"],
         ),
     ];
     for (name, text, wants) in cases {

@@ -18,7 +18,6 @@
 
 use std::fmt;
 
-use crate::encoding::base64::decode_base64;
 use crate::math::WireInt;
 
 /// Maximum open JSON delimiter (`{` / `[`) nesting depth, matching Go `encoding/json`'s
@@ -1144,79 +1143,6 @@ impl<'a> JsonCursor<'a> {
         }
         WireInt::from_dec_str(raw)
             .map_err(|e| GoJsonError::NumberOutOfRange(format!("invalid WireInt {raw:?}: {e}")))
-    }
-
-    /// Decodes a Go `[]byte` JSON value into `dst`:
-    /// - `null` clears `dst`;
-    /// - Base64 string (`""` -> empty) replaces `dst` via Go `StdEncoding` [`decode_base64`];
-    /// - JSON `[u8]` array merges element-by-element and truncates to the array length.
-    pub fn merge_go_bytes(&mut self, dst: &mut Vec<u8>) -> Result<(), GoJsonError> {
-        self.skip_ws();
-        if self.try_consume_null()? {
-            dst.clear();
-            return Ok(());
-        }
-        match self.peek() {
-            Some(b'"') => {
-                let s = self.parse_string()?;
-                if s.is_empty() {
-                    dst.clear();
-                } else {
-                    *dst = decode_base64(&s)
-                        .map_err(|e| GoJsonError::TypeMismatch(format!("invalid base64: {e}")))?;
-                }
-                Ok(())
-            }
-            Some(b'[') => {
-                self.advance();
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.advance();
-                    dst.clear();
-                    return Ok(());
-                }
-                let mut i = 0usize;
-                loop {
-                    self.skip_ws();
-                    if self.try_consume_null()? {
-                        if i >= dst.len() {
-                            dst.push(0);
-                        }
-                    } else {
-                        let byte = self.parse_u8()?;
-                        if i < dst.len() {
-                            dst[i] = byte;
-                        } else {
-                            dst.push(byte);
-                        }
-                    }
-                    i += 1;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.advance(),
-                        Some(b']') => {
-                            self.advance();
-                            dst.truncate(i);
-                            return Ok(());
-                        }
-                        Some(b) => {
-                            return Err(GoJsonError::Syntax(format!(
-                                "expected ',' or ']' in byte array, got 0x{b:02x}"
-                            )));
-                        }
-                        None => {
-                            return Err(GoJsonError::UnexpectedEof(
-                                "unterminated byte array".into(),
-                            ))
-                        }
-                    }
-                }
-            }
-            _ => Err(GoJsonError::TypeMismatch(format!(
-                "expected base64 string, byte array, or null at byte {}",
-                self.pos
-            ))),
-        }
     }
 
     /// Iteratively invokes `on_field(key, cursor)` for every key/value pair in a JSON object

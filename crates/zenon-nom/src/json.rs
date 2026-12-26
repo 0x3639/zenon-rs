@@ -1,18 +1,21 @@
 //! Iterative, stack-safe Go-parity JSON codecs for `AccountBlock`, `AccountBlockMarshal`,
-//! `Momentum`, and `DetailedMomentum`, delegating scanning, case-folding, UTF-8 lossy
-//! unquoting, byte-array merging, and slice backing-array reuse to `zenon_common::go_json`.
+//! `Momentum`, and `DetailedMomentum`, delegating scanning and UTF-8 lossy unquoting to
+//! `zenon_common::go_json`.
+//!
+//! A key may occur more than once. As in go-zenon-v1, every occurrence is decoded and checked on
+//! its own where it is read, so a later one replaces an earlier one but never hides a bad one.
 
 use std::fmt;
 use std::io::Write as _;
 
-use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::crypto::{decode_base64_go_std, encode_base64_std};
 use zenon_common::encoding::hex::encode_hex_stack;
-use zenon_common::go_json::{match_go_field, validate_json, GoJsonError, GoSliceBuf, JsonCursor};
+use zenon_common::go_json::{match_go_field, validate_json, GoJsonError, JsonCursor};
 use zenon_common::types::{AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard};
 
-use crate::account_block::{AccountBlock, AccountBlockMarshal, DescendantBlockMarshals};
+use crate::account_block::{AccountBlock, AccountBlockMarshal};
 use crate::error::NomError;
 use crate::momentum::{DetailedMomentum, Momentum};
 
@@ -61,6 +64,12 @@ const DM_JSON_FIELDS: &[&str] = &["blocks", "momentum"];
 const HH_JSON_FIELDS: &[&str] = &["hash", "height"];
 const AH_JSON_FIELDS: &[&str] = &["address", "hash", "height"];
 
+/// The field `key` names in an account block, momentum or hash-height, whose decoders fold ASCII
+/// letters only (go-zenon-v1 `jsonx.MatchField`), unlike `encoding/json`.
+pub(crate) fn match_ascii_field(key: &str, fields: &[&str]) -> Option<usize> {
+    fields.iter().position(|f| f.eq_ignore_ascii_case(key))
+}
+
 #[inline]
 fn map_json_err(err: GoJsonError) -> NomError {
     match err {
@@ -98,14 +107,13 @@ pub(crate) fn merge_opt<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
     Ok(())
 }
 
-/// Trait implemented by types supporting Go `encoding/json` object-or-null in-place merging.
+/// A type read from a JSON object, field by field, or from null.
 pub(crate) trait GoMapTarget {
     const EXPECTING: &'static str;
-    fn on_null(&mut self) {}
     fn on_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error>;
 }
 
-/// Generic `DeserializeSeed` driving Go `encoding/json` object-or-null in-place merging.
+/// `DeserializeSeed` that reads an object into a [`GoMapTarget`]; null leaves it as it is.
 pub(crate) struct GoMergeMap<'a, T: GoMapTarget>(pub &'a mut T);
 
 impl<'de, T: GoMapTarget> DeserializeSeed<'de> for GoMergeMap<'_, T> {
@@ -119,11 +127,9 @@ impl<'de, T: GoMapTarget> DeserializeSeed<'de> for GoMergeMap<'_, T> {
                 f.write_str(T::EXPECTING)
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.on_null();
                 Ok(())
             }
             fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.on_null();
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
@@ -137,52 +143,21 @@ impl<'de, T: GoMapTarget> DeserializeSeed<'de> for GoMergeMap<'_, T> {
     }
 }
 
-/// `DeserializeSeed` decoding a Go `[]byte` JSON value (`null`, Base64 string, or `[u8 | null]`).
-pub(crate) struct MergeGoJsonBytes<'a>(pub &'a mut Vec<u8>);
-
-impl<'de> DeserializeSeed<'de> for MergeGoJsonBytes<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct V<'a>(&'a mut Vec<u8>);
-        impl<'de> Visitor<'de> for V<'_> {
-            type Value = ();
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a base64 string, byte array, or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.clear();
-                Ok(())
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-                self.0.clear();
-                Ok(())
-            }
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<(), E> {
-                if s.is_empty() {
-                    self.0.clear();
-                } else {
-                    *self.0 = decode_base64_go_std(s).map_err(E::custom)?;
-                }
-                Ok(())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-                let mut i = 0usize;
-                while let Some(elem) = seq.next_element::<Option<u8>>()? {
-                    match elem {
-                        Some(b) if i < self.0.len() => self.0[i] = b,
-                        Some(b) => self.0.push(b),
-                        None if i >= self.0.len() => self.0.push(0),
-                        None => {}
-                    }
-                    i += 1;
-                }
-                self.0.truncate(i);
-                Ok(())
-            }
-        }
-        deserializer.deserialize_any(V(self.0))
+/// Decodes the Base64 text of `data`, `publicKey` or `signature`; null is empty. go-zenon-v1
+/// takes no byte array here (`nom.decodeJSONBase64Nullable`).
+pub(crate) fn decode_b64_opt(text: Option<String>) -> Result<Vec<u8>, NomError> {
+    match text {
+        Some(text) => decode_base64_go_std(&text).map_err(|e| NomError::Json(e.to_string())),
+        None => Ok(Vec::new()),
     }
+}
+
+/// Reads a string or null with serde and converts it.
+pub(crate) fn next_text<'de, A: MapAccess<'de>, T>(
+    map: &mut A,
+    convert: impl FnOnce(Option<String>) -> Result<T, NomError>,
+) -> Result<T, A::Error> {
+    convert(map.next_value()?).map_err(serde::de::Error::custom)
 }
 
 // ---------------------------------------------------------------------------
@@ -237,12 +212,15 @@ fn parse_u64_opt(cur: &mut JsonCursor<'_>, dst: &mut u64) -> Result<(), NomError
     Ok(())
 }
 
-#[inline]
-fn parse_str_opt(cur: &mut JsonCursor<'_>, dst: &mut String) -> Result<(), NomError> {
-    if !cur.try_consume_null().map_err(map_json_err)? {
-        *dst = cur.parse_string().map_err(map_json_err)?;
+fn parse_text(cur: &mut JsonCursor<'_>) -> Result<Option<String>, NomError> {
+    if cur.try_consume_null().map_err(map_json_err)? {
+        return Ok(None);
     }
-    Ok(())
+    cur.parse_string().map(Some).map_err(map_json_err)
+}
+
+fn parse_b64(cur: &mut JsonCursor<'_>) -> Result<Vec<u8>, NomError> {
+    decode_b64_opt(parse_text(cur)?)
 }
 
 #[inline]
@@ -258,79 +236,58 @@ fn parse_from_str_opt<T, E: fmt::Display>(
     Ok(())
 }
 
-fn parse_hash_height_into(cur: &mut JsonCursor<'_>, dst: &mut HashHeight) -> Result<(), NomError> {
-    for_each_field(cur, |key, c| match match_go_field(key, HH_JSON_FIELDS) {
-        Some(0) => parse_from_str_opt(c, &mut dst.hash, Hash::from_hex),
-        Some(1) => parse_u64_opt(c, &mut dst.height),
+fn parse_hash_height(cur: &mut JsonCursor<'_>) -> Result<HashHeight, NomError> {
+    let mut hh = HashHeight::default();
+    for_each_field(cur, |key, c| match match_ascii_field(key, HH_JSON_FIELDS) {
+        Some(0) => parse_from_str_opt(c, &mut hh.hash, Hash::from_hex),
+        Some(1) => parse_u64_opt(c, &mut hh.height),
         _ => c.skip_value().map_err(map_json_err),
     })?;
-    Ok(())
+    Ok(hh)
 }
 
-fn parse_account_header_into(
-    cur: &mut JsonCursor<'_>,
-    dst: &mut AccountHeader,
-) -> Result<(), NomError> {
-    if !for_each_field(cur, |key, c| match match_go_field(key, AH_JSON_FIELDS) {
-        Some(0) => parse_from_str_opt(c, &mut dst.address, Address::parse),
-        Some(1) => parse_from_str_opt(c, &mut dst.hash_height.hash, Hash::from_hex),
-        Some(2) => parse_u64_opt(c, &mut dst.hash_height.height),
+fn parse_account_header(cur: &mut JsonCursor<'_>) -> Result<AccountHeader, NomError> {
+    let mut header = AccountHeader::default();
+    for_each_field(cur, |key, c| match match_go_field(key, AH_JSON_FIELDS) {
+        Some(0) => parse_from_str_opt(c, &mut header.address, Address::parse),
+        Some(1) => parse_from_str_opt(c, &mut header.hash_height.hash, Hash::from_hex),
+        Some(2) => parse_u64_opt(c, &mut header.hash_height.height),
         _ => c.skip_value().map_err(map_json_err),
-    })? {
-        *dst = AccountHeader::default();
-    }
-    Ok(())
+    })?;
+    Ok(header)
 }
 
-fn parse_momentum_content_into(
-    cur: &mut JsonCursor<'_>,
-    dst: &mut Vec<AccountHeader>,
-) -> Result<(), NomError> {
-    match for_each_array_elem(cur, |i, c| {
-        if i >= dst.len() {
-            dst.push(AccountHeader::default());
+fn parse_momentum_content(cur: &mut JsonCursor<'_>) -> Result<Vec<AccountHeader>, NomError> {
+    let mut content = Vec::new();
+    for_each_array_elem(cur, |_, c| {
+        content.push(parse_account_header(c)?);
+        Ok(())
+    })?;
+    Ok(content)
+}
+
+fn parse_momentum(cur: &mut JsonCursor<'_>) -> Result<Momentum, NomError> {
+    let mut m = Momentum::default();
+    for_each_field(cur, |key, c| {
+        match match_ascii_field(key, MOM_JSON_FIELDS) {
+            Some(0) => parse_u64_opt(c, &mut m.version)?,
+            Some(1) => parse_u64_opt(c, &mut m.chain_identifier)?,
+            Some(2) => parse_from_str_opt(c, &mut m.hash, Hash::from_hex)?,
+            Some(3) => parse_from_str_opt(c, &mut m.previous_hash, Hash::from_hex)?,
+            Some(4) => parse_u64_opt(c, &mut m.height)?,
+            Some(5) => parse_u64_opt(c, &mut m.timestamp_unix)?,
+            Some(6) => m.data = parse_b64(c)?,
+            Some(7) => m.content.0 = parse_momentum_content(c)?,
+            Some(8) => parse_from_str_opt(c, &mut m.changes_hash, Hash::from_hex)?,
+            Some(9) => m.public_key = parse_b64(c)?,
+            Some(10) => m.signature = parse_b64(c)?,
+            Some(11) => parse_u64_opt(c, &mut m.next_fusion_price)?,
+            Some(12) => parse_u64_opt(c, &mut m.next_work_price)?,
+            _ => c.skip_value().map_err(map_json_err)?,
         }
-        parse_account_header_into(c, &mut dst[i])
-    })? {
-        None => dst.clear(),
-        Some(len) => dst.truncate(len),
-    }
-    Ok(())
-}
-
-fn parse_momentum_into(cur: &mut JsonCursor<'_>, dst: &mut Momentum) -> Result<(), NomError> {
-    if !for_each_field(cur, |key, c| match match_go_field(key, MOM_JSON_FIELDS) {
-        Some(0) => parse_u64_opt(c, &mut dst.version),
-        Some(1) => parse_u64_opt(c, &mut dst.chain_identifier),
-        Some(2) => parse_from_str_opt(c, &mut dst.hash, Hash::from_hex),
-        Some(3) => parse_from_str_opt(c, &mut dst.previous_hash, Hash::from_hex),
-        Some(4) => parse_u64_opt(c, &mut dst.height),
-        Some(5) => parse_u64_opt(c, &mut dst.timestamp_unix),
-        Some(6) => c.merge_go_bytes(&mut dst.data).map_err(map_json_err),
-        Some(7) => parse_momentum_content_into(c, &mut dst.content.0),
-        Some(8) => parse_from_str_opt(c, &mut dst.changes_hash, Hash::from_hex),
-        Some(9) => c.merge_go_bytes(&mut dst.public_key).map_err(map_json_err),
-        Some(10) => c.merge_go_bytes(&mut dst.signature).map_err(map_json_err),
-        Some(11) => parse_u64_opt(c, &mut dst.next_fusion_price),
-        Some(12) => parse_u64_opt(c, &mut dst.next_work_price),
-        _ => c.skip_value().map_err(map_json_err),
-    })? {
-        *dst = Momentum::default();
-    }
-    Ok(())
-}
-
-fn slice_buf_from_descendants(
-    desc: &mut DescendantBlockMarshals,
-) -> GoSliceBuf<AccountBlockMarshal> {
-    let mut buf = GoSliceBuf::default();
-    let prev = std::mem::take(&mut desc.0);
-    let len = prev.len();
-    for (i, slot) in prev.into_iter().enumerate() {
-        *buf.slot_mut(i) = slot;
-    }
-    buf.set_len(len);
-    buf
+        Ok(())
+    })?;
+    Ok(m)
 }
 
 fn parse_ab_non_desc_field(
@@ -345,36 +302,52 @@ fn parse_ab_non_desc_field(
         Some(3) => parse_from_str_opt(cur, &mut block.hash, Hash::from_hex),
         Some(4) => parse_from_str_opt(cur, &mut block.previous_hash, Hash::from_hex),
         Some(5) => parse_u64_opt(cur, &mut block.height),
-        Some(6) => parse_hash_height_into(cur, &mut block.momentum_acknowledged),
+        Some(6) => {
+            block.momentum_acknowledged = parse_hash_height(cur)?;
+            Ok(())
+        }
         Some(7) => parse_from_str_opt(cur, &mut block.address, Address::parse),
         Some(8) => parse_from_str_opt(cur, &mut block.to_address, Address::parse),
-        Some(9) => parse_str_opt(cur, &mut block.amount),
+        Some(9) => block.set_amount(parse_text(cur)?),
         Some(10) => parse_from_str_opt(cur, &mut block.token_standard, ZenonTokenStandard::parse),
         Some(11) => parse_from_str_opt(cur, &mut block.from_block_hash, Hash::from_hex),
-        Some(13) => cur.merge_go_bytes(&mut block.data).map_err(map_json_err),
+        Some(13) => {
+            block.data = parse_b64(cur)?;
+            Ok(())
+        }
         Some(14) => parse_u64_opt(cur, &mut block.fused_plasma),
         Some(15) => parse_u64_opt(cur, &mut block.difficulty),
-        Some(16) => parse_str_opt(cur, &mut block.nonce),
+        Some(16) => block.set_nonce(parse_text(cur)?),
         Some(17) => parse_u64_opt(cur, &mut block.base_plasma),
         Some(18) => parse_u64_opt(cur, &mut block.total_plasma),
         Some(19) => parse_from_str_opt(cur, &mut block.changes_hash, Hash::from_hex),
-        Some(20) => cur
-            .merge_go_bytes(&mut block.public_key)
-            .map_err(map_json_err),
-        Some(21) => cur
-            .merge_go_bytes(&mut block.signature)
-            .map_err(map_json_err),
+        Some(20) => {
+            block.public_key = parse_b64(cur)?;
+            Ok(())
+        }
+        Some(21) => {
+            block.signature = parse_b64(cur)?;
+            Ok(())
+        }
         _ => cur.skip_value().map_err(map_json_err),
     }
 }
 
-fn parse_account_block_marshal_into(
-    cur: &mut JsonCursor<'_>,
-    mut initial: AccountBlockMarshal,
-) -> Result<AccountBlockMarshal, NomError> {
-    enum Frame {
-        Obj(AccountBlockMarshal, GoSliceBuf<AccountBlockMarshal>, bool),
-        Arr(AccountBlockMarshal, GoSliceBuf<AccountBlockMarshal>, usize),
+fn parse_account_block_marshal(cur: &mut JsonCursor<'_>) -> Result<AccountBlockMarshal, NomError> {
+    /// A block whose fields are being read, or whose descendants are if `in_descendants`.
+    struct Frame {
+        block: AccountBlockMarshal,
+        in_descendants: bool,
+        first: bool,
+    }
+    impl Frame {
+        fn new() -> Self {
+            Self {
+                block: AccountBlockMarshal::empty(),
+                in_descendants: false,
+                first: true,
+            }
+        }
     }
 
     cur.skip_ws();
@@ -382,91 +355,60 @@ fn parse_account_block_marshal_into(
         return Ok(AccountBlockMarshal::empty());
     }
     cur.expect_byte(b'{').map_err(map_json_err)?;
-
-    let init_desc = slice_buf_from_descendants(&mut initial.descendant_blocks);
-    let mut stack = vec![Frame::Obj(initial, init_desc, true)];
+    let mut stack = vec![Frame::new()];
 
     loop {
-        match stack.last_mut().expect("stack non-empty") {
-            Frame::Obj(block, desc_buf, first) => {
-                cur.skip_ws();
-                if cur.peek() == Some(b'}') {
-                    cur.advance();
-                    let Frame::Obj(mut block, desc_buf, _) = stack.pop().expect("non-empty") else {
-                        unreachable!();
-                    };
-                    block.descendant_blocks = DescendantBlockMarshals(desc_buf.into_vec());
-                    match stack.last_mut() {
-                        None => return Ok(block),
-                        Some(Frame::Arr(_, pbuf, index)) => {
-                            *pbuf.slot_mut(*index) = Some(block);
-                            *index += 1;
-                        }
-                        Some(Frame::Obj(..)) => unreachable!(),
-                    }
-                    continue;
-                }
-                if !*first {
-                    cur.expect_byte(b',').map_err(map_json_err)?;
-                    cur.skip_ws();
-                }
-                *first = false;
-
-                let key = cur.parse_string().map_err(map_json_err)?;
-                cur.skip_ws();
-                cur.expect_byte(b':').map_err(map_json_err)?;
-                cur.skip_ws();
-
-                let field = match_go_field(&key, AB_JSON_FIELDS);
-                if field == Some(12) {
-                    if cur.try_consume_null().map_err(map_json_err)? {
-                        desc_buf.clear();
-                    } else {
-                        cur.expect_byte(b'[').map_err(map_json_err)?;
-                        let Frame::Obj(parent, desc_buf, _) = stack.pop().expect("non-empty")
-                        else {
-                            unreachable!();
-                        };
-                        stack.push(Frame::Arr(parent, desc_buf, 0));
-                    }
-                } else {
-                    parse_ab_non_desc_field(cur, block, field)?;
-                }
+        let frame = stack.last_mut().expect("stack non-empty");
+        cur.skip_ws();
+        if frame.in_descendants {
+            let index = frame.block.descendant_blocks.len();
+            if cur.peek() == Some(b']') {
+                cur.advance();
+                frame.in_descendants = false;
+                continue;
             }
-            Frame::Arr(_, desc_buf, index) => {
+            if index > 0 {
+                cur.expect_byte(b',').map_err(map_json_err)?;
                 cur.skip_ws();
-                if cur.peek() == Some(b']') {
-                    cur.advance();
-                    let final_len = *index;
-                    let Frame::Arr(parent, mut desc_buf, _) = stack.pop().expect("non-empty")
-                    else {
-                        unreachable!();
-                    };
-                    if final_len == 0 {
-                        desc_buf.clear();
-                    } else {
-                        desc_buf.set_len(final_len);
-                    }
-                    stack.push(Frame::Obj(parent, desc_buf, false));
-                    continue;
-                }
-                if *index > 0 {
-                    cur.expect_byte(b',').map_err(map_json_err)?;
-                    cur.skip_ws();
-                }
-                if cur.try_consume_null().map_err(map_json_err)? {
-                    *desc_buf.slot_mut(*index) = None;
-                    *index += 1;
-                } else {
-                    cur.expect_byte(b'{').map_err(map_json_err)?;
-                    let mut existing = desc_buf
-                        .slot_mut(*index)
-                        .take()
-                        .unwrap_or_else(AccountBlockMarshal::empty);
-                    let child_desc = slice_buf_from_descendants(&mut existing.descendant_blocks);
-                    stack.push(Frame::Obj(existing, child_desc, true));
-                }
             }
+            if cur.try_consume_null().map_err(map_json_err)? {
+                return Err(NomError::NullDescendant { index });
+            }
+            cur.expect_byte(b'{').map_err(map_json_err)?;
+            stack.push(Frame::new());
+            continue;
+        }
+
+        if cur.peek() == Some(b'}') {
+            cur.advance();
+            let block = stack.pop().expect("stack non-empty").block;
+            let Some(parent) = stack.last_mut() else {
+                return Ok(block);
+            };
+            block.require_nonce()?;
+            parent.block.descendant_blocks.push(Some(block));
+            continue;
+        }
+        if !frame.first {
+            cur.expect_byte(b',').map_err(map_json_err)?;
+            cur.skip_ws();
+        }
+        frame.first = false;
+
+        let key = cur.parse_string().map_err(map_json_err)?;
+        cur.skip_ws();
+        cur.expect_byte(b':').map_err(map_json_err)?;
+        cur.skip_ws();
+
+        let field = match_ascii_field(&key, AB_JSON_FIELDS);
+        if field == Some(12) {
+            frame.block.descendant_blocks.clear();
+            if !cur.try_consume_null().map_err(map_json_err)? {
+                cur.expect_byte(b'[').map_err(map_json_err)?;
+                frame.in_descendants = true;
+            }
+        } else {
+            parse_ab_non_desc_field(cur, &mut frame.block, field)?;
         }
     }
 }
@@ -475,14 +417,12 @@ pub(crate) fn parse_account_block_marshal_json(
     input: &[u8],
 ) -> Result<AccountBlockMarshal, NomError> {
     validate_json(input).map_err(map_json_err)?;
-    parse_account_block_marshal_into(&mut JsonCursor::new(input), AccountBlockMarshal::empty())
+    parse_account_block_marshal(&mut JsonCursor::new(input))
 }
 
 pub(crate) fn parse_momentum_json(input: &[u8]) -> Result<Momentum, NomError> {
     validate_json(input).map_err(map_json_err)?;
-    let mut m = Momentum::default();
-    parse_momentum_into(&mut JsonCursor::new(input), &mut m)?;
-    Ok(m)
+    parse_momentum(&mut JsonCursor::new(input))
 }
 
 pub(crate) fn parse_detailed_momentum_json(input: &[u8]) -> Result<DetailedMomentum, NomError> {
@@ -493,22 +433,22 @@ pub(crate) fn parse_detailed_momentum_json(input: &[u8]) -> Result<DetailedMomen
 
     for_each_field(&mut cur, |key, c| {
         match match_go_field(key, DM_JSON_FIELDS) {
-            Some(1) => parse_momentum_into(c, &mut momentum),
+            Some(1) => {
+                momentum = parse_momentum(c)?;
+                Ok(())
+            }
             Some(0) => {
                 let mut blocks = Vec::new();
-                match for_each_array_elem(c, |idx, c| {
+                for_each_array_elem(c, |idx, c| {
                     if c.try_consume_null().map_err(map_json_err)? {
                         return Err(NomError::Json(format!(
                             "account block at index {idx} is null"
                         )));
                     }
-                    let aux = parse_account_block_marshal_into(c, AccountBlockMarshal::empty())?;
-                    blocks.push(aux.into_validated_block()?);
+                    blocks.push(parse_account_block_marshal(c)?.into_validated_block()?);
                     Ok(())
-                })? {
-                    None => account_blocks.clear(),
-                    Some(_) => account_blocks = blocks,
-                }
+                })?;
+                account_blocks = blocks;
                 Ok(())
             }
             _ => c.skip_value().map_err(map_json_err),
