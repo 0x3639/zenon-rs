@@ -184,6 +184,11 @@ impl RpcCallError {
         )
     }
 
+    /// What a call reports that its client or the server has ended (Go `context.Canceled`).
+    pub fn context_canceled() -> Self {
+        Self::default_code("context canceled")
+    }
+
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,

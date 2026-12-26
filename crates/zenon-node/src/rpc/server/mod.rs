@@ -38,8 +38,8 @@ mod tests_phase6;
 mod tests_ws;
 
 pub use admission::{
-    AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
-    DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
+    AdmissionLimiter, AdmissionPermit, CallThreads, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    DEFAULT_MAX_CONCURRENT_WS_REQUESTS, MAX_CALL_THREADS, MAX_PUBLISH_THREADS,
 };
 pub use client::{
     BatchElem, Client, ReconnectFn, DEFAULT_DIAL_TIMEOUT, ERR_CLIENT_QUIT, ERR_DEAD, ERR_NO_RESULT,

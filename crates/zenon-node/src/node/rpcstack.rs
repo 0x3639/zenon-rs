@@ -24,8 +24,8 @@ use crate::rpc::server::http::{
     admit_http, content_length, first_value, http_error, serve_admitted_http,
 };
 use crate::rpc::server::{
-    answer_websocket_request, Api, HttpTimeouts, Server, WsOriginValidator, DEFAULT_HTTP_TIMEOUTS,
-    MAX_REQUEST_CONTENT_LENGTH,
+    answer_websocket_request, Api, CallThreads, HttpTimeouts, Server, WsOriginValidator,
+    DEFAULT_HTTP_TIMEOUTS, MAX_REQUEST_CONTENT_LENGTH,
 };
 use crate::rpc::transport::conn::{
     serve_connection, ConnConfig, ConnInfo, ConnTracker, Handler, RequestHead,
@@ -431,11 +431,19 @@ pub struct HttpServer {
     /// The handler of a server that is being stopped. It answers the requests that it let in.
     leaving_http_handler: RwLock<Option<HttpRpcHandler>>,
     ws_handler: RwLock<Option<WsRpcHandler>>,
+    /// What the calls run on.
+    threads: CallThreads,
 }
 
 impl HttpServer {
     pub fn new(timeouts: HttpTimeouts) -> Arc<Self> {
+        Self::with_threads(timeouts, CallThreads::default())
+    }
+
+    /// The servers of a node share its `threads`.
+    pub fn with_threads(timeouts: HttpTimeouts, threads: CallThreads) -> Arc<Self> {
         Arc::new(Self {
+            threads,
             lifecycle: AsyncMutex::new(()),
             state: Mutex::new(HttpServerState {
                 timeouts,
@@ -577,7 +585,7 @@ impl HttpServer {
             ));
         }
 
-        let srv = Server::new();
+        let srv = Server::with_threads(self.threads.clone());
         srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
         srv.set_max_concurrent_http_requests(config.max_concurrent_requests);
         register_apis_from_whitelist(apis, &config.modules, &srv)?;
@@ -597,7 +605,7 @@ impl HttpServer {
             ));
         }
 
-        let srv = Server::new();
+        let srv = Server::with_threads(self.threads.clone());
         srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
         srv.set_max_concurrent_ws_requests(config.max_concurrent_requests);
         register_apis_from_whitelist(apis, &config.modules, &srv)?;

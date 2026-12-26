@@ -34,7 +34,7 @@ use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
 use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
 
 use crate::rpc::api::block_param::parse_block_param;
-use crate::rpc::api::ledger::LedgerApi;
+use crate::rpc::api::ledger::{LedgerApi, MAX_PARKED_PUBLISHES};
 use crate::rpc::api::ledger_types::AccountBlock;
 use crate::rpc::server::{RpcContext, Server};
 use crate::zenon::mock::{
@@ -466,6 +466,42 @@ fn only_so_many_publishes_wait_for_a_reorg() {
     z.stop_panic();
 }
 
+/// As many publishes as may wait for a reorg still leave a thread, for the next one to be refused
+/// on at once.
+#[test]
+fn publishes_that_wait_do_not_keep_the_next_one_from_its_refusal() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let (first, other) = (signed_send(&z, &g::USER1, 1), signed_send(&z, &g::USER3, 1));
+    let (first, other) = (&publish_request(&first), &publish_request(&other));
+    let server = Server::new();
+    let ledger = ledger(&z).with_publish_limits(LONG, MAX_PARKED_PUBLISHES);
+    server.register_name("ledger", &ledger).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let call = |request: &[u8]| {
+        let answer = server.serve_single_request_bytes(RpcContext::default(), request);
+        let answer = runtime.block_on(async { tokio::time::timeout(LONG / 3, answer).await });
+        let answer = answer.expect("no thread is left").unwrap();
+        String::from_utf8(answer).unwrap()
+    };
+    thread::scope(|scope| {
+        let parked = failed_reorg(&chain, frontier(&chain), || {
+            let parked: Vec<_> = (0..MAX_PARKED_PUBLISHES)
+                .map(|_| scope.spawn(|| call(first)))
+                .collect();
+            wait_until_parked(&chain, MAX_PARKED_PUBLISHES, &parked[0]);
+            let refused = call(other);
+            assert!(refused.contains("overlapped an in-flight momentum reorg"));
+            parked
+        });
+        for published in parked {
+            assert!(published.join().unwrap().contains(r#""result":null"#));
+        }
+    });
+    z.stop_panic();
+}
+
 /// `TestPublishRawTransactionReorgFenceBoundedWaitAndParkSlots`, the time.
 #[test]
 fn publish_gives_up_on_a_reorg_that_does_not_end() {
@@ -489,10 +525,8 @@ fn publish_gives_up_on_a_reorg_that_does_not_end() {
     z.stop_panic();
 }
 
-/// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
-fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
-    let server = Server::new();
-    server.register_name("ledger", ledger).unwrap();
+/// `ledger.publishRawTransaction` of `block` as a client sends it.
+fn publish_request(block: &NomAccountBlock) -> Vec<u8> {
     let block = AccountBlock {
         block: block.copy(),
         ..Default::default()
@@ -503,7 +537,14 @@ fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccoun
         "method": "ledger.publishRawTransaction",
         "params": [block],
     });
-    let request = serde_json::to_vec(&request).unwrap();
+    serde_json::to_vec(&request).unwrap()
+}
+
+/// `ledger.publishRawTransaction` as a client calls it; `cancel` fires when it disconnects.
+fn call_publish(ledger: &LedgerApi, cancel: CancellationToken, block: &NomAccountBlock) {
+    let server = Server::new();
+    server.register_name("ledger", ledger).unwrap();
+    let request = publish_request(block);
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(server.serve_single_request_bytes(RpcContext::new(cancel), &request));

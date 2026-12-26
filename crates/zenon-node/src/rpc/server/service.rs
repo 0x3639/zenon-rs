@@ -15,6 +15,7 @@ use serde_json::Value;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::{AdmissionLimiter, CallThreads};
 use crate::rpc::server::decode::FromArg;
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::SERVICE_METHOD_SEPARATOR;
@@ -60,7 +61,7 @@ impl RpcContext {
     /// between the steps of a scan, so that nobody's work is not carried on with.
     pub fn check(&self) -> Result<(), RpcCallError> {
         if self.is_cancelled() {
-            return Err(RpcCallError::default_code("context canceled"));
+            return Err(RpcCallError::context_canceled());
         }
         Ok(())
     }
@@ -215,6 +216,7 @@ pub struct ServiceBuilder {
     pub(crate) callbacks: HashMap<String, Callback>,
     /// Subscriptions with the number of arguments they take, their name included.
     pub(crate) subscriptions: HashMap<String, (Callback, usize)>,
+    threads: CallThreads,
 }
 
 impl ServiceBuilder {
@@ -222,14 +224,43 @@ impl ServiceBuilder {
         Self::default()
     }
 
+    /// The methods run on `threads`.
+    pub fn with_threads(threads: CallThreads) -> Self {
+        Self {
+            threads,
+            ..Self::default()
+        }
+    }
+
     /// Registers a synchronous RPC method.
     ///
     /// Synchronous handlers (ledger/database reads such as
     /// `ledger.getDetailedMomentumsByHeight`) and the encoding of their results run on Tokio's
     /// blocking pool via `spawn_blocking`, so heavy calls never starve the async worker threads
-    /// that serve timers, WebSocket pings, P2P, and trivial calls. Panics are re-raised on the
-    /// awaiting task and caught by [`Callback::call_method`].
+    /// that serve timers, WebSocket pings, P2P, and trivial calls. They wait while
+    /// [`CallThreads`] has no thread for them. Panics are re-raised on the awaiting task and
+    /// caught by [`Callback::call_method`].
     pub fn method<F, R>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        R: Serialize,
+    {
+        let threads = self.threads.calls.clone();
+        self.method_on(threads, name, f);
+    }
+
+    /// Registers a synchronous RPC method like [`Self::method`] that puts something on the chain,
+    /// and so may have to wait for the chain.
+    pub fn method_publishing<F, R>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        R: Serialize,
+    {
+        let threads = self.threads.publishes.clone();
+        self.method_on(threads, name, f);
+    }
+
+    fn method_on<F, R>(&mut self, threads: AdmissionLimiter, name: impl Into<String>, f: F)
     where
         F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
         R: Serialize,
@@ -237,8 +268,20 @@ impl ServiceBuilder {
         let f = Arc::new(f);
         let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
+            let threads = threads.clone();
             Box::pin(async move {
-                match tokio::task::spawn_blocking(move || encode_result(f(ctx, params))).await {
+                let permit = tokio::select! {
+                    () = ctx.cancel.cancelled() => {
+                        return Err(RpcCallError::context_canceled());
+                    }
+                    permit = threads.acquire() => permit,
+                };
+                let run = move || {
+                    // Given back by the thread itself, even if nobody waits for the call anymore.
+                    let _permit = permit;
+                    encode_result(f(ctx, params))
+                };
+                match tokio::task::spawn_blocking(run).await {
                     Ok(res) => res,
                     Err(join_err) if join_err.is_panic() => {
                         std::panic::resume_unwind(join_err.into_panic())
@@ -366,6 +409,7 @@ struct ServiceEntry {
 #[derive(Default)]
 pub struct ServiceRegistry {
     services: Mutex<HashMap<String, ServiceEntry>>,
+    threads: CallThreads,
 }
 
 impl ServiceRegistry {
@@ -373,11 +417,19 @@ impl ServiceRegistry {
         Self::default()
     }
 
+    /// The methods of the services run on `threads`.
+    pub fn with_threads(threads: CallThreads) -> Self {
+        Self {
+            services: Mutex::default(),
+            threads,
+        }
+    }
+
     pub fn register_name(&self, name: &str, receiver: &dyn RpcService) -> Result<(), RpcCallError> {
         if name.is_empty() {
             return Err(RpcCallError::default_code("no service name for type"));
         }
-        let mut builder = ServiceBuilder::new();
+        let mut builder = ServiceBuilder::with_threads(self.threads.clone());
         receiver.register(&mut builder);
         if builder.is_empty() {
             return Err(RpcCallError::default_code(format!(

@@ -32,7 +32,7 @@ use crate::node::errors::{convert_dir_lock_error, NodeError};
 use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarning};
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
-use crate::rpc::server::{Api, DEFAULT_HTTP_TIMEOUTS};
+use crate::rpc::server::{Api, CallThreads, DEFAULT_HTTP_TIMEOUTS};
 use crate::zenon::{NodeFatalPolicy, Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
@@ -203,10 +203,11 @@ impl Node {
         let lock_file = cleanup.lock.take();
         cleanup.armed = false;
 
+        let threads = CallThreads::default();
         Ok(Arc::new_cyclic(|weak_self| Self {
             config: conf,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,
@@ -232,10 +233,11 @@ impl Node {
         wallet_manager: Option<Arc<SyncRwLock<WalletManager>>>,
         rpc_apis: Vec<Api>,
     ) -> Arc<Self> {
+        let threads = CallThreads::default();
         Arc::new_cyclic(|weak_self| Self {
             config,
-            http: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
-            ws: HttpServer::new(DEFAULT_HTTP_TIMEOUTS),
+            http: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads.clone()),
+            ws: HttpServer::with_threads(DEFAULT_HTTP_TIMEOUTS, threads),
             state: AsyncRwLock::new(NodeState {
                 started: false,
                 stopped: false,

@@ -11,6 +11,8 @@ pub mod rpc_exposure;
 pub mod rpcstack;
 
 #[cfg(test)]
+mod flood_tests;
+#[cfg(test)]
 mod tests;
 
 pub use config::{

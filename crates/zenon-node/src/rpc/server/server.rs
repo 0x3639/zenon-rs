@@ -10,7 +10,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
-    AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    AdmissionLimiter, AdmissionPermit, CallThreads, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
 };
 use crate::rpc::server::client::Client;
@@ -52,7 +52,12 @@ pub struct Server {
 impl Server {
     /// Creates a new RPC server with the built-in `"rpc"` (`rpc.modules`) metadata service registered.
     pub fn new() -> Arc<Self> {
-        let services = Arc::new(ServiceRegistry::new());
+        Self::with_threads(CallThreads::default())
+    }
+
+    /// Creates an RPC server like [`Self::new`] whose calls run on `threads`.
+    pub fn with_threads(threads: CallThreads) -> Arc<Self> {
+        let services = Arc::new(ServiceRegistry::with_threads(threads));
         let server = Arc::new(Self {
             services: Arc::clone(&services),
             idgen: random_id_generator(),

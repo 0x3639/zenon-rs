@@ -14,7 +14,10 @@ use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode
 use crate::rpc::transport::http::{to_bytes, Body};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::{CallThreads, MAX_CALL_THREADS};
 use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE,
@@ -28,7 +31,9 @@ use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{parse_message, JsonRpcMessage, StreamCodec, MAX_BATCH_REQUESTS};
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, Params, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::rpc::server::subscription::{
     encode_id, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
     ERR_TOO_MANY_SUBSCRIPTIONS, MAX_QUEUED_NOTIFICATIONS,
@@ -824,4 +829,54 @@ async fn test_batch_yields_to_other_tasks_between_inline_items() {
         json!(true),
         "the task spawned by item 1 must run before item 2"
     );
+}
+
+/// A call that waits for a thread ends with its context, and one that has got its thread keeps it
+/// from others until it returns, even if nobody waits for the call anymore.
+#[tokio::test]
+async fn test_calls_wait_for_a_thread_and_hold_it_until_they_return() {
+    let threads = CallThreads::default();
+    let mut service = ServiceBuilder::with_threads(threads.clone());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let released = Mutex::new(released);
+    service.method("hold", move |_ctx, _params| {
+        started.send(()).unwrap();
+        released.lock().recv().unwrap();
+        Ok("done")
+    });
+    let hold = service.callbacks["hold"].clone();
+    let call = |ctx: RpcContext| {
+        let hold = hold.clone();
+        tokio::spawn(async move { hold.call_method(ctx, "t.hold", Params::default()).await })
+    };
+
+    let taken: Vec<_> = (1..MAX_CALL_THREADS)
+        .map(|_| threads.calls.try_acquire().unwrap())
+        .collect();
+    let running = call(RpcContext::default());
+    starts.recv().await.unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let cancel = CancellationToken::new();
+    let waiting = call(RpcContext::new(cancel.clone()));
+    tokio::time::timeout(Duration::from_millis(100), starts.recv())
+        .await
+        .expect_err("the call that was given up still has the last thread");
+    cancel.cancel();
+    let ended = waiting.await.unwrap().unwrap_err();
+    assert_eq!(
+        (ended.code(), ended.message()),
+        (-32000, "context canceled".to_owned())
+    );
+    assert_eq!(threads.calls.in_flight(), MAX_CALL_THREADS);
+
+    let next = call(RpcContext::default());
+    release.send(()).unwrap();
+    starts.recv().await.unwrap();
+    release.send(()).unwrap();
+    assert_eq!(next.await.unwrap().unwrap().get(), "\"done\"");
+    drop(taken);
+    assert_eq!(threads.calls.in_flight(), 0);
 }

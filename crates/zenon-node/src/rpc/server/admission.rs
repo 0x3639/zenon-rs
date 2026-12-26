@@ -22,6 +22,33 @@ const MAX_PENDING_REPLIES: usize = 256;
 /// (`wsCallBackpressureTimeout`).
 const CALL_ADMISSION_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How many threads calls run on at once.
+pub const MAX_CALL_THREADS: usize = 128;
+/// How many threads publishes run on at once: more than may wait for a reorg, so that one more
+/// is still refused at once.
+pub const MAX_PUBLISH_THREADS: usize = 96;
+
+/// The threads that the RPC servers of a node use between them.
+///
+/// Calls run on Tokio's blocking pool, as do the producer, the importer, gossip and storage. That
+/// has 512 threads by default, and whatever comes when all are taken waits. So RPC takes less than
+/// half of them, however many calls come in. Publishes have threads of their own: they may wait for
+/// the end of a reorg, and must not keep the reads waiting meanwhile, nor wait behind them.
+#[derive(Clone, Debug)]
+pub struct CallThreads {
+    pub(crate) calls: AdmissionLimiter,
+    pub(crate) publishes: AdmissionLimiter,
+}
+
+impl Default for CallThreads {
+    fn default() -> Self {
+        Self {
+            calls: AdmissionLimiter::new(MAX_CALL_THREADS),
+            publishes: AdmissionLimiter::new(MAX_PUBLISH_THREADS),
+        }
+    }
+}
+
 /// RAII admission slot permit; releases the slot on drop.
 #[derive(Debug)]
 pub struct AdmissionPermit {

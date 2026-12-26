@@ -579,7 +579,7 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("publishRawTransaction", move |ctx, params| {
+        builder.method_publishing("publishRawTransaction", move |ctx, params| {
             let args = decode_params(&params, 0, 1)?;
             let block = parse_block_param(args.get(0).unwrap_or("null").as_bytes())?;
             let cancel = ctx.cancel.clone();
