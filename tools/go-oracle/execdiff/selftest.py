@@ -36,6 +36,10 @@ CASES = [
     ("dead-on-produce", f"{SHORT} -producer rust", "produce 5 die", BROKEN, "exit status 9.* while it made momentum 6 "),
     ("dead-on-gossip", f"{SHORT} -gossip", "submit 7 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
     ("dead-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 die", BROKEN, r"exit status 9.* on a forged momentum 2 \(no-seal\)"),
+    ("forge-compares-state", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", NO_FAULT, 0, "dumps=2 .* ENDED EARLY: both nodes accepted drop-user as momentum"),
+    ("forge-state-differs", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", "dump 2 drop-line", DIVERGED, "state differs"),
+    ("forge-without-forgery", f"{SHORT} -forge 100 -forge-kinds ^user-cheap$", NO_FAULT, BROKEN, "-forge offered no momentum"),
+    ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.
     ("gossip-on-last-block", "-mode boundary -sporks none -gossip", "submit 323 refuse", DIVERGED, "send admission differs"),

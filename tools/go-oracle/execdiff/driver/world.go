@@ -130,8 +130,10 @@ type Stats struct {
 	WorkPriceMoves int            `json:"work_price_moves,omitempty"`
 	WorkPriceMax   uint64         `json:"work_price_max,omitempty"`
 
-	Forgeries int            `json:"forgeries,omitempty"` // forged momentums that both nodes judged
-	Forged    map[string]int `json:"forged,omitempty"`    // forgery|verdict of Go|verdict of Rust -> n
+	Forgeries  int            `json:"forgeries,omitempty"`   // forged momentums that both nodes judged
+	NotOffered int            `json:"not_offered,omitempty"` // forged momentums that Go accepts and Rust did not get
+	EndedEarly string         `json:"ended_early,omitempty"` // the forgery that both nodes accepted
+	Forged     map[string]int `json:"forged,omitempty"`      // forgery|verdict of Go|verdict of Rust -> n
 
 	Extra map[string]string `json:"extra,omitempty"`
 }
@@ -551,7 +553,7 @@ func (w *World) dumpCompare() error {
 			return err
 		}
 		var err error
-		if n[i], err = d.node.Dump(d.path); err != nil {
+		if n[i], err = d.node.Dump(d.path, w.last.Identifier()); err != nil {
 			return fmt.Errorf("state dump of %s after momentum %d: %w", d.node.Name(), w.height, err)
 		}
 	}

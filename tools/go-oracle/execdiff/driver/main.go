@@ -44,7 +44,7 @@ func parseSporks(s string) (map[byte]uint64, error) {
 // modeFlags names, for every mode, the flags that this mode reads and others ignore.
 var modeFlags = map[string]string{
 	"empty": "n", "scenario": "live", "boundary": "live", "random": "n secs dump-every ops focus pow live",
-	"pow": "n", "known": "case", "replay": "",
+	"pow": "", "known": "case", "replay": "",
 }
 
 // checkFlags refuses a command line that would run something else than it says.
@@ -114,6 +114,7 @@ func run() int {
 	kcase := flag.String("case", "", "known mode: which recorded difference to reproduce")
 	powShare := flag.Int("pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
 	forge := flag.Int("forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
+	forgeEnd := flag.Uint64("forge-end", 0, "height from which a forgery that Go accepts is offered to Rust and ends the run (default: random in the second half of a random or empty chain, never in a script)")
 	forgeKinds := flag.String("forge-kinds", "", "regular expression: only these forgeries (default all)")
 	keep := flag.Bool("keep", false, "keep the chain and the state dumps of a run that agrees")
 	vector := flag.String("vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
@@ -141,8 +142,8 @@ func run() int {
 		err = errors.New("-forge needs the Go producer")
 	case *forge > 0 && len(matching(*forgeKinds)) == 0:
 		err = fmt.Errorf("no forgery matches %q", *forgeKinds)
-	case *forge == 0 && *forgeKinds != "":
-		err = errors.New("-forge-kinds needs -forge")
+	case *forge == 0 && (*forgeKinds != "" || *forgeEnd != 0):
+		err = errors.New("-forge-kinds and -forge-end need -forge")
 	}
 	if err != nil {
 		return verdict(err, "")
@@ -187,7 +188,11 @@ func run() int {
 	if *forge > 0 {
 		// Its own generator: a chain is the same with and without forgeries.
 		fr := rand.New(rand.NewSource(*seed ^ 0x666f726765))
-		w.forger = &forger{rng: fr, percent: *forge, kinds: matching(*forgeKinds), end: uint64(2 + fr.Intn(*n))}
+		length := 0
+		if *mode == "random" || *mode == "empty" {
+			length = *n
+		}
+		w.forger = newForger(fr, *forge, matching(*forgeKinds), length, *forgeEnd)
 		w.st.Forged = map[string]int{}
 	}
 	w.prod, w.imp = g, r
@@ -242,14 +247,14 @@ func run() int {
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
 		}
-		if w.liveSpork != 0 && !w.active(w.liveSpork) {
-			return fmt.Errorf("spork %c was never activated, so -live tested nothing", w.liveSpork)
-		}
 		return w.dumpCompare()
 	}
 	err = drive()
 	if errors.Is(err, errForgeryAccepted) {
-		err = nil // the final state cannot be compared, but Rust checked the ChangesHash of Go
+		err = nil // the state was compared just before
+	}
+	if err == nil {
+		err = w.comparedAll()
 	}
 	if closeErr := r.Close(); err == nil {
 		err = closeErr
@@ -267,7 +272,32 @@ func run() int {
 		}
 	}
 	w.writeStats()
-	return verdict(err, fmt.Sprintf("seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs", *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds()))
+	extent := fmt.Sprintf("dumps=%d", w.st.Dumps)
+	if w.gossip {
+		extent += fmt.Sprintf(" verdicts=%d", w.st.Verdicts)
+	}
+	if w.forger != nil {
+		extent += fmt.Sprintf(" forged=%d not-offered=%d", w.st.Forgeries, w.st.NotOffered)
+	}
+	if w.st.EndedEarly != "" {
+		extent += " ENDED EARLY: both nodes accepted " + w.st.EndedEarly
+	}
+	return verdict(err, fmt.Sprintf("seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs %s", *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds(), extent))
+}
+
+// comparedAll makes sure that the run compared what its flags ask for.
+func (w *World) comparedAll() error {
+	switch {
+	case w.liveSpork != 0 && w.st.EndedEarly == "" && !w.active(w.liveSpork):
+		return fmt.Errorf("spork %c was never activated, so -live tested nothing", w.liveSpork)
+	case w.gossip && w.st.Verdicts == 0:
+		return errors.New("-gossip compared no verdict")
+	case w.forger != nil && w.st.Forgeries == 0:
+		return errors.New("-forge offered no momentum to both nodes")
+	case w.powShare > 0 && len(w.st.PoW) == 0:
+		return errors.New("-pow paid for no block")
+	}
+	return nil
 }
 
 // replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.

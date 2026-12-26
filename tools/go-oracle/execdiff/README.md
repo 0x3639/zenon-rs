@@ -18,6 +18,10 @@ again. A run agrees only if
 - with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
   and still accept the genuine momentum after refusing them.
 
+The last line says how much was compared: `dumps` complete states (the first is the genesis), `verdicts` on
+user blocks and `forged` momentums. A run that was asked for one of these and compared none ends with
+exit code 2, and so does one whose `-live` spork never comes into force.
+
 It does not prove that both nodes refuse for the same reason. The reasons of forged momentums are
 counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.
 
@@ -65,9 +69,10 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
+| `-forge-end H` | from this height a forgery that both nodes accept ends the run, see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
-| `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. A run in which it never comes into force ends with exit code 2, which can happen in short `random` chains |
+| `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance |
 | `-profile mainnet` | mainnet delays and epoch length instead of short ones |
 
 Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` Libp2p,
@@ -78,8 +83,14 @@ Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` 
 A forgery is a real momentum with one change: a block is left out, repeated, moved or altered, a header
 field differs, or bytes that no hash covers. The driver gives it the prices and the `ChangesHash` that Go
 computes for the new content and seals it with the key of its pillar, so the change itself has to be
-noticed. Go judges it without a commit. The first forgery that both nodes accept after a random height
-ends the run, because the Rust node is then on another chain.
+noticed. Go judges it without a commit.
+
+Some forgeries are valid momentums. If Rust accepts one it is on another chain, and the run cannot go on.
+The driver therefore keeps them back (`not-offered` in the last line) until the chain is long enough: a
+random height in the second half of a random chain, or the one given with `-forge-end`. From there the
+first one is offered to Rust too, after a comparison of the complete state at this height, and the last
+line says `ENDED EARLY`. A script has no known length, so without `-forge-end` its chain always runs to
+the end.
 
 This is weaker than it looks. Rust checks many things twice, before and during execution, and equal
 verdicts do not show that the first check works. Six content checks were removed from Rust one at a time:

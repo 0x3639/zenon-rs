@@ -88,8 +88,8 @@ def standard():
         sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
         flags = f"-mode random -n {400 if i % 5 == 0 else 100} -forge 100 -seed {7000 + i}"
         yield f"forge-{7000 + i}", f"{flags} -sporks {sporks}"
-    # Blocks that pay too little while the work price is raised; -n keeps the run from ending early.
-    flags = "-mode pow -n 100000 -forge 100 -forge-kinds ^user-cheap$"
+    # Blocks that pay too little while the work price is raised.
+    flags = "-mode pow -forge 100 -forge-kinds ^user-cheap$"
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
 
 
@@ -135,15 +135,18 @@ def main():
         lines = (done.stdout + done.stderr).strip().splitlines()
         return name, flags, done.returncode, lines[-1] if lines else "no output"
 
-    diverged = errors = 0
+    diverged = errors = early = dumps = 0
     with ThreadPoolExecutor(args.jobs) as pool:
         for name, flags, code, last in pool.map(start, runs):
             if code == 0 and last.startswith("AGREE"):
+                early += "ENDED EARLY" in last
+                dumps += int((re.search(r"dumps=(\d+)", last) or "00")[1])
                 continue
             diverged += code == 3
             errors += code != 3
             print(f"{name}: exit {code}\n  flags: {flags}\n  {last[:600]}", flush=True)
     print(f"{len(runs)} chains: {len(runs) - diverged - errors} agree, {diverged} diverged, {errors} errors")
+    print(f"{dumps} states compared; {early} chains ended early, at a forged momentum that both nodes accepted")
     return 2 if errors or not runs else 3 if diverged else 0
 
 

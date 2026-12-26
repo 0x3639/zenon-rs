@@ -45,7 +45,7 @@ type Backend interface {
 	Submit(blk *nom.AccountBlock) error
 	Produce(t uint64) (*Produced, error)
 	Import(raw []byte, t uint64) error
-	Dump(path string) (int, error)
+	Dump(path string, at types.HashHeight) (int, error)
 	Explain(raw []byte) ([]explainRow, error)
 	Close() error
 }
@@ -310,16 +310,20 @@ func (n *GoNode) Import(raw []byte, t uint64) error {
 	return nil
 }
 
-func (n *GoNode) Dump(path string) (int, error) {
+// Dump writes the state after momentum at, which may lie below the frontier.
+func (n *GoNode) Dump(path string, at types.HashHeight) (int, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
 	w := bufio.NewWriter(f)
-	v := n.nom.AcquireView()
-	defer v.Release()
-	it, err := v.NewIter(nil, nil)
+	ms, rel, err := n.mp.GetMomentumStoreAt(at)
+	if err != nil {
+		return 0, err
+	}
+	defer rel()
+	it, err := ms.KVReader().NewIter(nil, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -553,7 +557,9 @@ func (r *RustNode) Import(raw []byte, t uint64) error {
 	_, err := r.do(map[string]any{"op": "import", "m": hex.EncodeToString(raw)})
 	return err
 }
-func (r *RustNode) Dump(path string) (int, error) {
+
+// Dump writes the state of the frontier, which is always the last momentum that both nodes have.
+func (r *RustNode) Dump(path string, _ types.HashHeight) (int, error) {
 	resp, err := r.do(map[string]any{"op": "dump", "path": path})
 	if err != nil {
 		return 0, err

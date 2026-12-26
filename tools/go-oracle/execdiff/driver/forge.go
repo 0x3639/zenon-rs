@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"regexp"
 	"strconv"
@@ -28,7 +29,21 @@ type forger struct {
 	rng     *rand.Rand
 	percent int
 	kinds   []forgery
-	end     uint64 // from this height the first forgery that Go accepts ends the run
+	end     uint64 // from this height the first forgery that Go accepts is offered and ends the run
+}
+
+// newForger makes a forger for a run of n momentums, or for a script, whose length is not known (n 0).
+// An accepted forgery ends a run in its second half and never ends a script, unless end says so.
+func newForger(rng *rand.Rand, percent int, kinds []forgery, n int, end uint64) *forger {
+	if n > 0 {
+		half := 1 + n/2 + rng.Intn(1+n/2)
+		if end == 0 {
+			end = uint64(half)
+		}
+	} else if end == 0 {
+		end = math.MaxUint64
+	}
+	return &forger{rng: rng, percent: percent, kinds: kinds, end: end}
 }
 
 type forgery struct {
@@ -526,7 +541,14 @@ func (w *World) forgeMomentums(raw []byte) error {
 		}
 		if goErr == nil && w.height < w.forger.end {
 			w.st.Forged[f.name+"|accepted by go, not offered"]++
+			w.st.NotOffered++
 			continue
+		}
+		if goErr == nil {
+			// Rust is about to leave the chain, so this is the last state that can be compared.
+			if err := w.dumpCompare(); err != nil {
+				return err
+			}
 		}
 		rustErr := w.imp.Import(forged, t)
 		if failure := failureOf(goErr, rustErr); failure != nil {
@@ -544,6 +566,7 @@ func (w *World) forgeMomentums(raw []byte) error {
 			return &Divergence{fmt.Sprintf("forged momentum %d (%s): go says %v, rust says %v", w.height+1, f.name, goErr, rustErr)}
 		}
 		if goErr == nil {
+			w.st.EndedEarly = fmt.Sprintf("%s as momentum %d", f.name, w.height+1)
 			return errForgeryAccepted
 		}
 	}
