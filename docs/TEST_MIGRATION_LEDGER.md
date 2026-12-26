@@ -838,3 +838,9 @@ A `VmRunPanic` of a user block quarantines the peer that delivered it, so what t
 | `zenon-node` `verifier_context_test.rs::test_account_block_verifier_nil_frontier_store_returns_ma_missing` | A closed chain is a missing acknowledged momentum | `..._is_an_internal_error` |
 
 New: `zenon-vm` `supervisor::tests::{missing_snapshots_are_internal_errors, a_stopped_chain_is_an_internal_error}`, `zenon-chain` `momentum_pool::tests::try_get_momentum_store_tells_missing_from_unreadable`; three more cases in `sidechain_rejection::tests::account_block_failures_blame_the_body_or_nobody`.
+
+### 16.5 Changed Expectations: What Counts Against a Peer
+
+| Test | Before | Now |
+|---|---|---|
+| `zenon-vm` `verifier::momentum::tests::content_verdicts_match_go_zenon_v1`, case "gap, tampered" | The verdict of the contiguity check is unmarked, also when a body was altered. It was held back until law 11 of `sync_reorg` followed go-zenon-v1 | The body is to blame, as for every other content check (`verifier/momentum.go:258-261`) |

@@ -408,14 +408,11 @@ impl<S: KvRead + Clone + Send + Sync + 'static> RawMomentumCheck<'_, S> {
     }
 
     /// Checks the account blocks against the content and the chain the momentum extends, before
-    /// any of them is executed (`verifyMomentumContent`).
-    ///
-    /// Contiguity comes last. Its verdict is returned as it is, also for a tampered body.
+    /// any of them is executed (`verifyMomentumContent`). Contiguity comes last.
     fn content(&self, is_dp_active: bool) -> Result<(), VerifierError> {
-        let blocks = self
-            .priced_content(is_dp_active)
-            .map_err(|err| self.wrap_if_body_tampered(err))?;
-        self.contiguity(&blocks)
+        self.priced_content(is_dp_active)
+            .and_then(|blocks| self.contiguity(&blocks))
+            .map_err(|err| self.wrap_if_body_tampered(err))
     }
 
     /// The account blocks in content order.
@@ -1557,14 +1554,12 @@ mod tests {
                 true,
                 Verdict(VerifierError::AbPreviousMissing),
             ),
-            // go-zenon-v1 also blames this one on the body. The bridge decides what a context
-            // verdict means for the peer, so the verifier leaves it unmarked.
             (
                 "gap, tampered",
                 vec![gap],
                 vec![long_signature],
                 true,
-                Verdict(VerifierError::AbPreviousMissing),
+                uncommitted(VerifierError::AbPreviousMissing),
             ),
             (
                 "method not found",
