@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use zenon_abi::constants::ACCOUNT_BLOCK_BASE_PLASMA;
 use zenon_abi::definition::PlasmaVariables;
@@ -19,6 +19,7 @@ use zenon_common::crypto::ed25519_verify;
 use zenon_common::logs::targets;
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
+use zenon_common::time::system_time_to_unix_secs;
 use zenon_common::types::{is_embedded_address, Address, BasePlasma, HashHeight};
 use zenon_common::zinfo;
 use zenon_consensus::seal_verifier::{SealError, SealVerifier};
@@ -150,36 +151,8 @@ impl MomentumVerifier for MomentumVerifierImpl {
     }
 }
 
-/// Go `time/time.go` `unixToInternal`: seconds between `0001-01-01T00:00:00Z` and Unix epoch
-/// `(1969*365 + 1969/4 - 1969/100 + 1969/400) * 86400`.
-const UNIX_TO_GO_INTERNAL: i64 = 62_135_596_800;
-
-/// Converts signed Unix seconds into Go `time.Time`'s internal seconds field using exact
-/// signed 64-bit wrapping arithmetic (`time.Unix(sec, 0)`).
-#[inline]
-const fn unix_to_go_internal(unix_secs: i64) -> i64 {
-    unix_secs.wrapping_add(UNIX_TO_GO_INTERNAL)
-}
-
-/// Splits a [`SystemTime`] into `(unix_secs, subsec_nanos)` matching Go `time.Unix(sec, nsec)`
-/// without overflowing on `UNIX_EPOCH - 2^63s` (`i64::MIN`) in debug builds.
-fn system_time_to_unix_parts(t: SystemTime) -> (i64, u32) {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-        Err(err) => {
-            let d = err.duration();
-            let secs = d.as_secs() as i64;
-            if d.subsec_nanos() == 0 {
-                (secs.wrapping_neg(), 0)
-            } else {
-                (
-                    secs.wrapping_neg().wrapping_sub(1),
-                    1_000_000_000 - d.subsec_nanos(),
-                )
-            }
-        }
-    }
-}
+/// How far ahead of the local clock a momentum may be (`MaxFutureTimestampSec`).
+const MAX_FUTURE_TIMESTAMP_SECS: u64 = 10;
 
 /// Verifies a candidate momentum's timestamp against wall time (`+10s` allowance) and strictly
 /// increasing relative to `previous_store`'s frontier (`verifier.MomentumTimestamp`).
@@ -191,22 +164,19 @@ pub fn momentum_timestamp<S: KvRead>(
 }
 
 /// Deterministic variant of [`momentum_timestamp`] accepting an explicit `now` timestamp.
+///
+/// Compares whole unsigned seconds, so a timestamp past `i64::MAX` is in the future.
 pub fn momentum_timestamp_at<S: KvRead>(
     momentum: &NomMomentum,
     previous_store: &MomentumStore<S>,
     now: SystemTime,
 ) -> Result<(), VerifierError> {
-    let (ts_unix, ts_nanos) = match momentum.timestamp {
-        Some(ts) => system_time_to_unix_parts(ts),
-        None => (momentum.timestamp_unix as i64, 0),
-    };
-    if ts_unix == 0 {
+    let timestamp = momentum.timestamp_unix;
+    if timestamp == 0 {
         return Err(VerifierError::MTimestampMissing);
     }
-    let (now_unix, now_nanos) = system_time_to_unix_parts(now);
-    let ts_internal = unix_to_go_internal(ts_unix);
-    let limit_internal = unix_to_go_internal(now_unix).wrapping_add(10);
-    if (ts_internal, ts_nanos) > (limit_internal, now_nanos) {
+    let now = system_time_to_unix_secs(now) as u64;
+    if timestamp.saturating_sub(now) > MAX_FUTURE_TIMESTAMP_SECS {
         return Err(VerifierError::MTimestampInTheFuture);
     }
 
@@ -1433,58 +1403,36 @@ mod tests {
             );
         }
 
-        // Regression (F1 + F2): exact Go `time.Unix(sec, 0).After(now.Add(10s))` internal
-        // wraparound parity across BOTH `timestamp: None` AND `ensure_cache()` (`Some(...)`).
-        let boundary_cases = [
-            (
-                9_223_371_974_719_179_007u64,
-                Err(VerifierError::MTimestampInTheFuture),
-            ),
-            (9_223_371_974_719_179_008u64, Ok(())),
-            ((1u64 << 63) - 1, Ok(())),
-            (1u64 << 63, Ok(())),
-            (u64::MAX, Ok(())),
-        ];
-        for (ts_unix, want) in boundary_cases {
-            let mut m_none = NomMomentum {
+        // go-zenon-v1 compares whole unsigned seconds, so a timestamp past `i64::MAX` is far in
+        // the future rather than negative. The cached `timestamp` plays no part.
+        for ts_unix in [2_011, (1 << 63) - 1, 1 << 63, u64::MAX] {
+            let mut m = NomMomentum {
                 timestamp_unix: ts_unix,
-                timestamp: None,
                 ..Default::default()
             };
+            for cached in [None, Some(unix_secs_to_system_time(2_005))] {
+                m.timestamp = cached;
+                assert_eq!(
+                    momentum_timestamp_at(&m, &prev_store, now),
+                    Err(VerifierError::MTimestampInTheFuture),
+                    "timestamp_unix {ts_unix}, cached {cached:?}"
+                );
+            }
+        }
+        for millis in [0, 500, 999] {
+            let now = now + std::time::Duration::from_millis(millis);
+            let mut m = NomMomentum {
+                timestamp_unix: 2_010,
+                timestamp: Some(unix_secs_to_system_time(9_999)),
+                ..Default::default()
+            };
+            assert_eq!(momentum_timestamp_at(&m, &prev_store, now), Ok(()));
+            m.timestamp_unix = 2_011;
             assert_eq!(
-                momentum_timestamp_at(&m_none, &prev_store, now),
-                want,
-                "timestamp=None for ts_unix={ts_unix}"
-            );
-            m_none.ensure_cache();
-            assert!(m_none.timestamp.is_some());
-            assert_eq!(
-                momentum_timestamp_at(&m_none, &prev_store, now),
-                want,
-                "timestamp=Some (after ensure_cache) for ts_unix={ts_unix}"
+                momentum_timestamp_at(&m, &prev_store, now),
+                Err(VerifierError::MTimestampInTheFuture)
             );
         }
-
-        // Sub-second precision parity for `Timestamp.After(now.Add(10s))`.
-        let now_half = UNIX_EPOCH + std::time::Duration::new(2_000, 500_000_000);
-        let at_limit = NomMomentum {
-            timestamp_unix: 2_010,
-            timestamp: Some(UNIX_EPOCH + std::time::Duration::new(2_010, 500_000_000)),
-            ..Default::default()
-        };
-        assert_eq!(
-            momentum_timestamp_at(&at_limit, &prev_store, now_half),
-            Ok(())
-        );
-        let past_limit = NomMomentum {
-            timestamp_unix: 2_010,
-            timestamp: Some(UNIX_EPOCH + std::time::Duration::new(2_010, 500_000_001)),
-            ..Default::default()
-        };
-        assert_eq!(
-            momentum_timestamp_at(&past_limit, &prev_store, now_half),
-            Err(VerifierError::MTimestampInTheFuture)
-        );
 
         // Regression (#222 #2): RawMomentumCheck::timestamp() uses self.params.clock, not wall time.
         let future_clock_secs: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
