@@ -35,7 +35,7 @@ async fn modern_server_full_loopback_secp256k1_and_ed25519() {
 
     // 1. Identify
     let id_info = session.identify().await.unwrap();
-    assert_eq!(id_info.protocol_version, ZENON_IDENTIFY_PROTOCOL_VERSION);
+    assert_eq!(id_info.protocol_version, "", "go-zenon-v1 sets none");
     assert_eq!(id_info.agent_version, ZENON_P2P_A_AGENT_VERSION);
     assert_eq!(
         id_info.decode_public_key().unwrap().to_peer_id(),

@@ -60,7 +60,6 @@ use crate::server::Server;
 
 pub const PROTO_ID: &str = ETH_PROTOCOL_ID;
 pub const KAD_PROTO_ID: &str = crate::modern::protocols::KAD_PROTOCOL_ID;
-pub const IDENTIFY_PROTO_ID: &str = crate::modern::protocols::ZENON_IDENTIFY_PROTOCOL_VERSION;
 const ZENON_PEER_PROTECT_TAG: &str = "zenon-peer";
 /// Periodic trim cadence matching Go `go-libp2p/p2p/net/connmgr/connmgr.go`'s 10s silence/trim tick.
 const CONN_MGR_SILENCE_PERIOD: Duration = Duration::from_secs(10);

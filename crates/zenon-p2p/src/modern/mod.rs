@@ -53,7 +53,7 @@ use self::protocols::{
     encode_tcp_multiaddr, request_find_node, request_identify, request_ping, serve_identify,
     serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError,
     ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID,
-    PING_PROTOCOL_ID, ZENON_IDENTIFY_PROTOCOL_VERSION, ZENON_P2P_A_AGENT_VERSION,
+    PING_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
 };
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
@@ -141,7 +141,6 @@ impl From<ProtocolError> for ModernError {
 /// Configuration for [`ModernServer`].
 #[derive(Clone, Debug)]
 pub struct ModernConfig {
-    pub protocol_version: String,
     pub agent_version: String,
     pub enable_kad: bool,
     pub handshake_timeout: Duration,
@@ -154,7 +153,6 @@ pub struct ModernConfig {
 impl Default for ModernConfig {
     fn default() -> Self {
         Self {
-            protocol_version: ZENON_IDENTIFY_PROTOCOL_VERSION.to_owned(),
             agent_version: ZENON_P2P_A_AGENT_VERSION.to_owned(),
             enable_kad: true,
             handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -386,7 +384,8 @@ impl ServerShared {
 
     fn local_identify_info(&self, observed_addr: SocketAddr) -> IdentifyInfo {
         IdentifyInfo {
-            protocol_version: self.config.protocol_version.clone(),
+            // go-zenon-v1 leaves go-libp2p's `ProtocolVersion` option unset.
+            protocol_version: String::new(),
             agent_version: self.config.agent_version.clone(),
             public_key_pb: self.identity.public_key().encode_protobuf(),
             listen_addrs: self.advertised_addrs(),

@@ -27,9 +27,6 @@ use super::noise::{ModernPeerId, ModernPublicKey};
 /// libp2p Identify protocol ID.
 pub const IDENTIFY_PROTOCOL_ID: &str = "/ipfs/id/1.0.0";
 
-/// Zenon Identify `protocolVersion` field matching `crates/zenon-p2p/src/libp2p/server.rs`.
-pub const ZENON_IDENTIFY_PROTOCOL_VERSION: &str = "/znn/id/1.0.0";
-
 /// Default Zenon P2P-A `agentVersion` string.
 pub const ZENON_P2P_A_AGENT_VERSION: &str = "zenon-rs/p2p-a";
 
@@ -227,12 +224,9 @@ impl IdentifyInfo {
         if !self.observed_addr.is_empty() {
             encode_bytes_field(4, &self.observed_addr, &mut out);
         }
-        if !self.protocol_version.is_empty() {
-            encode_string_field(5, &self.protocol_version, &mut out);
-        }
-        if !self.agent_version.is_empty() {
-            encode_string_field(6, &self.agent_version, &mut out);
-        }
+        // go-libp2p writes both version fields even when they are empty.
+        encode_string_field(5, &self.protocol_version, &mut out);
+        encode_string_field(6, &self.agent_version, &mut out);
         out
     }
 
@@ -716,7 +710,7 @@ mod tests {
         let id = ModernIdentity::generate_secp256k1().unwrap();
         let addr = encode_tcp_multiaddr("127.0.0.1:12345".parse().unwrap());
         let info = IdentifyInfo {
-            protocol_version: ZENON_IDENTIFY_PROTOCOL_VERSION.into(),
+            protocol_version: String::new(),
             agent_version: ZENON_P2P_A_AGENT_VERSION.into(),
             public_key_pb: id.public_key().encode_protobuf(),
             listen_addrs: vec![addr.clone()],
