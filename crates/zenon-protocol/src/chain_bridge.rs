@@ -325,13 +325,15 @@ impl ChainBridgeImpl {
     ) -> Result<(), ChainError> {
         self.chain.rollback_to(insert, identifier)?;
         if let Err(err) = self.chain.rollback_cache_to(insert, identifier) {
-            return Err(ChainError::CanonicalStateUncertain {
+            let err = ChainError::CanonicalStateUncertain {
                 cause: Box::new(ChainError::Other(format!(
                     "canonical chain rolled back to {} but cache rollback failed",
                     fmt_hash_height(identifier)
                 ))),
                 rollback_err: Box::new(err),
-            });
+            };
+            self.chain.halt(insert, &err);
+            return Err(err);
         }
         Ok(())
     }
@@ -487,6 +489,11 @@ impl ChainBridgeImpl {
         preverified: Option<&[PreverifiedMomentum]>,
         store: &zenon_chain::momentum::MomentumStore<Arc<PinnedStagedView>>,
     ) -> (usize, Option<ProtocolError>) {
+        // Nothing is judged by a chain in an unknown state: what looks invalid there may not be.
+        if let Err(err) = self.chain.check_not_halted() {
+            return (0, Some(err.into()));
+        }
+
         // Remove momentums which we already have.
         let mut start = 0usize;
         while start < batch.len() {
@@ -691,7 +698,6 @@ impl ChainBridgeImpl {
                         target = ?target.identifier(),
                         "chain state uncertain after failed side-chain rollback, can't continue"
                     );
-                    self.chain.halt_admissions(insert, &proto_err);
                     (self.fatal)(
                         "chain state uncertain after failed side-chain rollback, can't continue",
                         &proto_err,
@@ -746,7 +752,7 @@ impl ChainBridgeImpl {
                         "chain state uncertain after failed side-chain restore, can't continue"
                     );
                     // Worded like the three errors `ReorgManager` joins here.
-                    self.chain.halt_admissions(
+                    self.chain.halt(
                         insert,
                         &format_args!(
                             "chain: canonical state uncertain after failed rollback\n{restore_err}\n{err}"
@@ -1235,7 +1241,6 @@ impl ChainBridgeImpl {
                     momentum_identifier = ?detailed.momentum.identifier(),
                     "canonical chain state uncertain after failed momentum insertion, can't continue"
                 );
-                self.chain.halt_admissions(insert, &proto_err);
                 (self.fatal)(
                     "canonical chain state uncertain after failed momentum insertion, can't continue",
                     &proto_err,

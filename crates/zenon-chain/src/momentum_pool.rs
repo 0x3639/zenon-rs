@@ -1869,6 +1869,45 @@ mod tests {
         );
     }
 
+    /// Nothing is written on top of a chain in an unknown state, whoever gets the insert lock
+    /// next (`applyLocked`: "perform zero further canonical writes").
+    #[test]
+    fn a_rollback_that_stops_half_way_ends_all_writes() {
+        let dir = TempDir::new("halted_writes");
+        let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
+        let chain = crate::chain::new_chain(store, "mem", false, None);
+        commit_chain(&chain.momentum_pool(), 4);
+        chain.momentum_pool().store.lock().finality().advance(3);
+        let guard = chain.acquire_insert("a side chain");
+        let cause = chain.rollback_to(&guard, test_hash_height(1)).unwrap_err();
+        assert!(cause.is_canonical_state_uncertain(), "got {cause}");
+        drop(guard);
+        let frontier = || chain.momentum_pool().frontier_view().frontier();
+        assert_eq!(frontier(), test_hash_height(3));
+
+        let guard = chain.acquire_insert("a producer that waited");
+        let next = make_tx(4, MomentumContent::default(), Patch::new());
+        let block = zenon_nom::AccountBlock {
+            address: zenon_common::types::PLASMA_CONTRACT,
+            height: 1,
+            ..Default::default()
+        };
+        let block = zenon_nom::AccountBlockTransaction::new(block, Patch::new());
+        for (what, refused) in [
+            ("add", chain.add_momentum_transaction(&guard, next)),
+            ("roll back", chain.rollback_to(&guard, test_hash_height(3))),
+            (
+                "force a block in",
+                chain.force_add_account_block_transaction(&guard, block),
+            ),
+        ] {
+            let err = refused.expect_err(what);
+            assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+            assert!(err.to_string().ends_with(&cause.to_string()), "{err}");
+        }
+        assert_eq!(frontier(), test_hash_height(3));
+    }
+
     #[test]
     fn indexes_track_exact_hash_height_across_sibling_reorg_and_reject_aba() {
         let (_dir, pool) = open_pool("aba_sibling_reorg");

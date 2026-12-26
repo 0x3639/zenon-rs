@@ -316,6 +316,7 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         transaction: MomentumTransaction,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         let (hooks, momentum) = (self.test_hooks.get(), transaction.momentum.identifier());
         #[cfg(feature = "test-hooks")]
@@ -325,9 +326,7 @@ impl Chain {
         let res = self
             .momentum_pool
             .add_momentum_transaction(insert_guard, transaction);
-        if self.account_pool.reorg_window_open() {
-            self.halt_if_uncertain(&res);
-        }
+        self.halt_if_uncertain(&res);
         res?;
         #[cfg(feature = "test-hooks")]
         if let Some(ref hooks) = hooks {
@@ -355,6 +354,7 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         identifier: HashHeight,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_rollback_to();
@@ -373,11 +373,24 @@ impl Chain {
         }
     }
 
-    /// Refuses every account block from now on. For a reorg that could not put the old branch
-    /// back: the chain is then in a state no block may be checked against
-    /// (`AccountPool.FailReorgWindow`).
-    pub fn halt_admissions(&self, _insert_guard: &InsertGuard<'_>, cause: &dyn fmt::Display) {
+    /// Refuses every momentum, rollback and account block from now on
+    /// (`AccountPool.FailReorgWindow`). The chain does so itself where a change of it leaves an
+    /// unknown state. This is for whoever makes several changes that belong together, such as a
+    /// reorg that can't put the old branch back.
+    pub fn halt(&self, _insert_guard: &InsertGuard<'_>, cause: &dyn fmt::Display) {
         self.account_pool.halt_admissions(cause);
+    }
+
+    /// Fails once the chain is in an unknown state. Nothing is written on top of that, whoever
+    /// gets the insert lock next, and no verdict reached on it says anything about a peer.
+    ///
+    /// go-zenon-v1 has the same rule ("perform zero further canonical writes", `applyLocked`),
+    /// but only the import that failed keeps to it; everything else ends with the node.
+    pub fn check_not_halted(&self) -> Result<(), ChainError> {
+        match self.account_pool.fence().halted() {
+            Some(cause) => Err(ChainError::Halted(cause)),
+            None => Ok(()),
+        }
     }
 
     // === AccountPool delegation ===
@@ -451,6 +464,7 @@ impl Chain {
         insert_guard: &InsertGuard<'_>,
         transaction: AccountBlockTransaction,
     ) -> Result<(), ChainError> {
+        self.check_not_halted()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_force_add(transaction.block.identifier());

@@ -343,7 +343,7 @@ impl Stage4bBatchTracker {
                 .and_then(|()| chain.rollback_cache_to(insert, target));
             if let Err(err) = rewound {
                 // Refused momentums are still there, or the cache does not match the chain.
-                chain.halt_admissions(insert, &err);
+                chain.halt(insert, &err);
                 return Err(err.into());
             }
         }

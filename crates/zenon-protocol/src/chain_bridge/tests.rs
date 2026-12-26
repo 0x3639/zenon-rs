@@ -42,9 +42,11 @@ use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, Si
 
 use super::*;
 use crate::attribution::BatchAttribution;
+use crate::broadcaster::new_broadcaster_with_fatal;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
+use crate::interfaces::Broadcaster;
 use crate::peer::Peer;
 use crate::protocol::TX_MSG;
 use crate::tests::{new_stub_peer, StubP2pPeer};
@@ -1999,6 +2001,88 @@ fn insert_chain_halts_admission_before_fatal_on_canonical_state_uncertain() {
         matches!(published, Err(ChainError::AdmissionHalted(_))),
         "got {published:?}"
     );
+}
+
+fn halt(f: &BridgeFixture) {
+    let insert = f.chain.acquire_insert("a failed import");
+    f.chain.halt(&insert, &"half a rollback");
+}
+
+/// Nor is anything else imported, also if it has no blocks for the pool to refuse. No peer is
+/// held responsible for what looks wrong on such a chain.
+#[test]
+fn nothing_is_imported_into_a_halted_chain() {
+    let extension = build_fork_branch(3, 4, 10, 10);
+    let mut forged = (*extension[0]).clone();
+    forged.momentum.signature[0] ^= 1;
+    let imports = [
+        ("an empty momentum", extension, true),
+        ("an empty side chain", build_fork_branch(2, 4, 10, 13), true),
+        ("a forged momentum", vec![Arc::new(forged)], false),
+    ];
+    for (what, batch, valid) in imports {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        f.clock.set_unix(f.clock.now_unix() + 1_000);
+        let before = f.snapshot_hashes();
+        halt(&f);
+
+        let (_, moved, err) = f.bridge.insert_chain_moved(&batch);
+        let err = err.unwrap_or_else(|| panic!("{what} was imported"));
+        assert!(err.is_canonical_state_uncertain(), "{what}: {err}");
+        assert!(!moved, "{what}");
+        assert_eq!(f.snapshot_hashes(), before, "{what}");
+        assert_eq!(f.delete_calls(), 0, "{what}");
+        assert_eq!(f.bridge.rejected_candidates().len(), 0, "{what}");
+        let origin: Arc<str> = Arc::from("origin");
+        let attribution = BatchAttribution {
+            deliverers: vec![Arc::clone(&origin); batch.len()],
+            session: origin,
+        };
+        assert_eq!(attribution.culprit(&batch, 0, &err), None, "{what}: {err}");
+
+        // The chain is all that is wrong with it.
+        let healthy = BridgeFixture::new();
+        healthy.insert_momentums_to(3, 10);
+        healthy.clock.set_unix(healthy.clock.now_unix() + 1_000);
+        assert_eq!(healthy.bridge.insert_chain_moved(&batch).1, valid, "{what}");
+    }
+}
+
+/// A producer that waited for the insert lock while an import failed for good does not write its
+/// momentum, let alone send it out.
+#[tokio::test]
+async fn a_producer_that_waited_writes_nothing_on_a_halted_chain() {
+    for halted in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let own = (*build_fork_branch(3, 4, 10, 10)[0]).clone();
+        let id = own.momentum.identifier();
+        let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+        let peer = new_stub_peer(1);
+        pm.peers.register(Arc::clone(&peer)).expect("register");
+        let broadcaster = new_broadcaster_with_fatal(
+            Arc::clone(&f.chain),
+            Arc::clone(&pm),
+            Arc::clone(&f.bridge.fatal),
+        );
+
+        let insert = f.chain.acquire_insert("an import");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let transaction = MomentumTransaction::new(own.momentum.clone(), Patch::new());
+                broadcaster.create_momentum(transaction, own.clone());
+            });
+            if halted {
+                f.chain.halt(&insert, &"half a rollback");
+            }
+            drop(insert);
+        });
+        assert_eq!(f.snapshot_hashes().contains(&id), !halted);
+        assert_eq!(peer.knows_block(&id.hash), !halted, "sent out");
+        assert_eq!(f.fatal_calls.lock().len(), usize::from(halted));
+        pm.stop().await;
+    }
 }
 
 /// A momentum enforcing a spork this node does not implement stops the node. The momentum is

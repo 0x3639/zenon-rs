@@ -755,7 +755,8 @@ fn rewind_that_fails_ends_block_admission() {
         let (_dir, chain) = test_chain_with_momentums(4);
         let store = chain.get_frontier_momentum_store().unwrap();
         let momentum = |height| store.get_momentum_by_height(height).unwrap().unwrap();
-        let mut base = momentum(1).identifier();
+        let first = momentum(1).identifier();
+        let mut base = first;
         if cache_fails {
             chain.register(Arc::new(StopCacheOnDelete(Arc::clone(&chain))));
         } else {
@@ -783,6 +784,16 @@ fn rewind_that_fails_ends_block_admission() {
             halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
             "cache_fails={cache_fails}: {err}"
         );
+
+        // From then on nothing is taken back either, where it would have been possible.
+        let before = chain.get_frontier_momentum_store().unwrap().identifier();
+        let insert = chain.acquire_insert("the next batch");
+        let err = tracker
+            .reconcile_and_commit(&chain, &insert, &rejected, first, &items, 3, false)
+            .unwrap_err();
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        let after = chain.get_frontier_momentum_store().unwrap().identifier();
+        assert_eq!(after.unwrap(), before.unwrap(), "cache_fails={cache_fails}");
         tracker.shutdown();
     }
 }

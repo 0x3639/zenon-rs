@@ -143,7 +143,7 @@ struct FenceState {
     /// Windows opened so far; a ticket from before the latest one is void.
     epoch: u64,
     window_open: bool,
-    /// Why no block is admitted any more; set once and never cleared.
+    /// Why no block is admitted and no momentum written any more; set once and never cleared.
     halted: Option<String>,
     /// Whether the chain was stopped.
     stopped: bool,
@@ -259,9 +259,9 @@ impl AdmissionFence {
         state.window_open && state.halted.is_none()
     }
 
-    pub(crate) fn halted_error(&self) -> Option<ChainError> {
-        let state = self.0.state.lock();
-        state.halted.clone().map(ChainError::AdmissionHalted)
+    /// Why no block is admitted and no momentum written any more, if that is so.
+    pub(crate) fn halted(&self) -> Option<String> {
+        self.0.state.lock().halted.clone()
     }
 
     pub(crate) fn waiting(&self) -> usize {
