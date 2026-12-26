@@ -717,6 +717,52 @@ fn contract_receive_with_forged_plasma_is_corrected_in_place() {
     assert_eq!(f.add(&forged), Err(DUPLICATE.into()));
 }
 
+/// A correction that comes without state changes leaves those of the block it corrects.
+#[test]
+fn contract_receive_corrected_without_changes_keeps_its_state() {
+    let canonical = contract_receive(TOKEN_CONTRACT, None, 0x61);
+    let mut forged = canonical.copy();
+    forged.base_plasma = 21_000;
+    forged.total_plasma = 21_000;
+    let next = contract_receive(TOKEN_CONTRACT, Some(&canonical), 0x62);
+    let changes = |key: &[u8]| {
+        let mut patch = Patch::new();
+        patch.put(key, b"written");
+        patch.delete(b"\x04gone");
+        Some(patch)
+    };
+    let pool_after = |transactions: Vec<(&AccountBlock, Option<Patch>)>| {
+        let f = Fixture::new(ProtocolParams::default(), 0);
+        for (block, changes) in transactions {
+            let block = block.copy();
+            f.pool
+                .add_account_block_transaction(
+                    &InsertGuard::standalone("test"),
+                    AccountBlockTransaction { block, changes },
+                )
+                .unwrap();
+        }
+        f.pool
+    };
+    let corrected = pool_after(vec![
+        (&forged, changes(b"\x03first")),
+        (&next, changes(b"\x03next")),
+        (&canonical, None),
+    ]);
+    let undisturbed = pool_after(vec![
+        (&canonical, changes(b"\x03first")),
+        (&next, changes(b"\x03next")),
+    ]);
+
+    let patch = |pool: &AccountPool| {
+        let patch = pool.get_patch(TOKEN_CONTRACT, canonical.identifier());
+        patch.unwrap().dump()
+    };
+    assert_eq!(patch(&corrected), patch(&undisturbed));
+    let store = corrected.get_frontier_account_store(TOKEN_CONTRACT);
+    assert_eq!(store.identifier().unwrap(), next.identifier());
+}
+
 // Port of TestAccountPoolDuplicateWrongPrevHashAndDescendantAddressCheck, plus the refusals that
 // come before it in the admission order.
 #[test]

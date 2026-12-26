@@ -46,7 +46,10 @@ use zenon_nom::{
     BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_GENESIS_RECEIVE,
 };
 use zenon_pow::dp::{DpError, DynamicPlasma};
-use zenon_store::{entry_by_height_key, height_by_hash_key, Patch, FRONTIER_IDENTIFIER_KEY};
+use zenon_store::{
+    entry_by_height_key, height_by_hash_key, Patch, ENTRY_BY_HEIGHT_PREFIX,
+    FRONTIER_IDENTIFIER_KEY, HEIGHT_BY_HASH_PREFIX,
+};
 
 use crate::account::AccountStore;
 use crate::acknowledgement_recency::{
@@ -478,6 +481,30 @@ impl AccountManager {
             }
         }
         None
+    }
+
+    /// The state changes of the pending batch `identifier`, without the entries [`Self::push`]
+    /// adds for its blocks (`chain.extractAccountStatePatch`).
+    fn get_state_changes(&self, identifier: HashHeight) -> Option<Patch> {
+        let layer = self.layers.iter().find(|l| l.identifier == identifier)?;
+        let mut changes = Patch::new();
+        for (key, value) in layer.patch.iter() {
+            if [
+                FRONTIER_IDENTIFIER_KEY,
+                HEIGHT_BY_HASH_PREFIX,
+                ENTRY_BY_HEIGHT_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            {
+                continue;
+            }
+            match value {
+                Some(value) => changes.put(key, value),
+                None => changes.delete(key),
+            }
+        }
+        Some(changes)
     }
 
     #[cfg(test)]
@@ -1455,6 +1482,10 @@ impl AccountPool {
                     },
                     ..progress
                 };
+            }
+            if !force_add && transaction.changes.is_none() {
+                // Only the plasma fields differ, so the state changes still hold.
+                transaction.changes = manager.get_state_changes(identifier);
             }
             keep = later_transactions(manager, &frontier, identifier)?;
         }
