@@ -33,6 +33,7 @@ mod dialer;
 mod limits;
 pub mod multiaddr;
 pub mod multistream;
+mod net_limits;
 pub mod noise;
 pub mod protocol_book;
 pub mod protocols;
@@ -55,6 +56,7 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
 use self::conn_limiter::{ConnLimiter, ConnPermit};
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
+use self::net_limits::PushLimiter;
 use self::noise::{
     handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey, NoiseError,
     NOISE_PROTOCOL_ID,
@@ -76,11 +78,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bound on one Identify exchange, asked for or pushed (go-libp2p `identify.DefaultTimeout`).
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Identify pushes accepted from one connection: this many at once, then one per period
-/// (go-libp2p's subnet rate limit).
-const IDENTIFY_PUSH_BURST: u32 = 10;
-const IDENTIFY_PUSH_PERIOD: Duration = Duration::from_secs(5);
 
 /// Bound on one Kademlia `FIND_NODE` request on an open connection (`dhtReadMessageTimeout`).
 const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -269,8 +266,6 @@ pub struct ModernPeerSession {
     yamux: Arc<YamuxSession>,
     /// Cancelled once the identify-on-connect exchange is over, whatever its outcome.
     identified: CancellationToken,
-    /// When the push budget is full again ([`IDENTIFY_PUSH_BURST`]).
-    push_budget_full: Mutex<Instant>,
 }
 
 impl fmt::Debug for ModernPeerSession {
@@ -299,19 +294,7 @@ impl ModernPeerSession {
             inbound,
             yamux,
             identified: CancellationToken::new(),
-            push_budget_full: Mutex::with_rank(Instant::now(), lock_rank::L5),
         })
-    }
-
-    /// Whether another Identify push may be read now; counts it if so.
-    fn take_push(&self, now: Instant) -> bool {
-        let mut full_at = self.push_budget_full.lock();
-        let next = (*full_at).max(now) + IDENTIFY_PUSH_PERIOD;
-        let allowed = next <= now + IDENTIFY_PUSH_PERIOD * IDENTIFY_PUSH_BURST;
-        if allowed {
-            *full_at = next;
-        }
-        allowed
     }
 
     /// Resolves once the identify-on-connect exchange is over (`IDService.IdentifyWait`).
@@ -453,6 +436,7 @@ struct ServerShared {
     protocols_changed: watch::Sender<()>,
     conn_limiter: Arc<ConnLimiter>,
     stream_limiter: Arc<StreamLimiter>,
+    push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
     interface_ips: RwLock<BTreeSet<IpAddr>>,
@@ -735,6 +719,7 @@ impl ModernServer {
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
             conn_limiter: ConnLimiter::new(),
+            push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
             eth_tx,
@@ -1282,7 +1267,8 @@ async fn serve_inbound_stream(
             let _ = serve_identify(&mut stream, &info).await;
         }
         IDENTIFY_PUSH_PROTOCOL_ID => {
-            if !session.take_push(Instant::now()) {
+            let from = session.remote_addr.ip();
+            if !shared.push_limiter.allow(from, Instant::now()) {
                 return stream.reset_with(STREAM_RATE_LIMITED);
             }
             if !stream.count(StreamPermit::set_identify) {

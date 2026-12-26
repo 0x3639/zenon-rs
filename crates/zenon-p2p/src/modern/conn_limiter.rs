@@ -2,23 +2,13 @@
 //! go-libp2p's resource manager, and so go-zenon-v1, applies by default
 //! (`p2p/host/resource-manager/{conn_limiter,conn_rate_limiter,limit_defaults}.go`).
 
-use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use zenon_common::sync::{lock_rank, Mutex};
 
-/// What all addresses that share their first `prefix` bits may use together.
-struct NetLimit {
-    prefix: u32,
-    /// Connections open at once.
-    open: usize,
-    /// New connections at once, and per second after that.
-    burst: f64,
-    per_second: f64,
-}
+use super::net_limits::{NetLimit, Networks};
 
 const IPV4_LIMITS: &[NetLimit] = &[NetLimit {
     prefix: 32,
@@ -26,7 +16,6 @@ const IPV4_LIMITS: &[NetLimit] = &[NetLimit {
     burst: 16.0,
     per_second: 0.2,
 }];
-/// Most specific first, so that a refused connection leaves the wider networks' tokens alone.
 const IPV6_LIMITS: &[NetLimit] = &[
     NetLimit {
         prefix: 56,
@@ -46,52 +35,9 @@ const IPV6_LIMITS: &[NetLimit] = &[
 /// scales this with the machine; it is 64 with 16 GiB of memory.
 pub(super) const MAX_PENDING_INBOUND: usize = 64;
 
-/// How often networks without connections are forgotten.
-const SWEEP_PERIOD: Duration = Duration::from_secs(1);
-
-/// A block of addresses: whether they are IPv4, the prefix length, and the prefix itself.
-type Net = (bool, u32, u128);
-
-/// The networks `ip` belongs to, with their limits. Loopback has none.
-fn networks(ip: IpAddr) -> impl Iterator<Item = (Net, &'static NetLimit)> {
-    let ip = ip.to_canonical();
-    let (limits, bits, width) = match ip {
-        _ if ip.is_loopback() => (&[] as &[NetLimit], 0, 0),
-        IpAddr::V4(v4) => (IPV4_LIMITS, u128::from(v4.to_bits()), 32),
-        IpAddr::V6(v6) => (IPV6_LIMITS, v6.to_bits(), 128),
-    };
-    limits.iter().map(move |limit| {
-        let prefix = bits >> (width - limit.prefix);
-        ((ip.is_ipv4(), limit.prefix, prefix), limit)
-    })
-}
-
-struct Usage {
-    limit: &'static NetLimit,
-    open: usize,
-    /// New connections that may be made at once, as of `at`.
-    tokens: f64,
-    at: Instant,
-}
-
-impl Usage {
-    fn refill(&mut self, now: Instant) {
-        let waited = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + waited * self.limit.per_second).min(self.limit.burst);
-        self.at = self.at.max(now);
-    }
-
-    /// Whether forgetting the network would change nothing.
-    fn is_idle(&mut self, now: Instant) -> bool {
-        self.refill(now);
-        self.open == 0 && self.tokens >= self.limit.burst
-    }
-}
-
 struct State {
-    networks: HashMap<Net, Usage, RandomState>,
+    networks: Networks,
     pending_inbound: usize,
-    next_sweep: Instant,
 }
 
 pub(super) struct ConnLimiter {
@@ -101,9 +47,8 @@ pub(super) struct ConnLimiter {
 impl ConnLimiter {
     pub(super) fn new() -> Arc<Self> {
         let state = State {
-            networks: HashMap::with_hasher(RandomState::new()),
+            networks: Networks::new(IPV4_LIMITS, IPV6_LIMITS),
             pending_inbound: 0,
-            next_sweep: Instant::now(),
         };
         Arc::new(Self {
             state: Mutex::with_rank(state, lock_rank::L5),
@@ -119,30 +64,13 @@ impl ConnLimiter {
         now: Instant,
     ) -> Option<ConnPermit> {
         let mut state = self.state.lock();
-        if now >= state.next_sweep {
-            state.networks.retain(|_, usage| !usage.is_idle(now));
-            state.next_sweep = now + SWEEP_PERIOD;
-        }
-        for (net, limit) in networks(ip) {
-            let usage = state.networks.entry(net).or_insert(Usage {
-                limit,
-                open: 0,
-                tokens: limit.burst,
-                at: now,
-            });
-            usage.refill(now);
-            if usage.tokens < 1.0 {
-                return None;
-            }
-            usage.tokens -= 1.0;
-        }
-        let full = |(net, limit): (Net, &NetLimit)| state.networks[&net].open >= limit.open;
-        if networks(ip).any(full) || inbound && state.pending_inbound >= MAX_PENDING_INBOUND {
+        if !state.networks.take(ip, now)
+            || state.networks.is_full(ip)
+            || inbound && state.pending_inbound >= MAX_PENDING_INBOUND
+        {
             return None;
         }
-        for (net, _) in networks(ip) {
-            state.networks.get_mut(&net).expect("added above").open += 1;
-        }
+        state.networks.opened(ip);
         state.pending_inbound += usize::from(inbound);
         Some(ConnPermit {
             limiter: Arc::clone(self),
@@ -154,8 +82,7 @@ impl ConnLimiter {
     /// Connections open with the narrowest network `ip` belongs to.
     #[cfg(test)]
     pub(super) fn open_with(&self, ip: &str) -> usize {
-        let (net, _) = networks(ip.parse().unwrap()).next().unwrap();
-        self.state.lock().networks.get(&net).map_or(0, |u| u.open)
+        self.state.lock().networks.open_with(ip.parse().unwrap())
     }
 }
 
@@ -178,17 +105,14 @@ impl ConnPermit {
 impl Drop for ConnPermit {
     fn drop(&mut self) {
         self.established();
-        let mut state = self.limiter.state.lock();
-        for (net, _) in networks(self.ip) {
-            if let Some(usage) = state.networks.get_mut(&net) {
-                usage.open -= 1;
-            }
-        }
+        self.limiter.state.lock().networks.closed(self.ip);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn count(

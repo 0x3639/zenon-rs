@@ -697,10 +697,11 @@ async fn identify_pushes_complete_what_is_known_about_a_peer() {
 }
 
 /// A push over the limit is reset (`rate.Limiter.Limit`) and takes up none of the connection's
-/// streams, whatever the remote does with its side.
+/// streams, whatever the remote does with its side. Another peer in the same network does not get
+/// ten pushes of its own.
 #[tokio::test]
 async fn identify_pushes_over_the_limit_are_reset() {
-    let server = bind(ed(), ModernConfig::default()).await;
+    let server = bind_from("203.0.113.7", ModernConfig::default()).await;
     let remote = bind(ed(), ModernConfig::default()).await;
     let session = remote
         .dial(server.listen_addr(), Some(server.local_peer_id()))
@@ -712,11 +713,17 @@ async fn identify_pushes_over_the_limit_are_reset() {
     ours.identified().await;
 
     let mut open = Vec::new();
-    for _ in 0..IDENTIFY_PUSH_BURST {
+    for _ in 0..10 {
         let push = session.open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID);
         open.push(push.await.unwrap());
     }
-    for _ in 0..20 {
+    let other = bind(ed(), ModernConfig::default()).await;
+    let theirs = other
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    for i in 0..20 {
+        let session = if i % 4 == 0 { &theirs } else { &session };
         let push = session.open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID);
         let mut push = push.await.unwrap();
         let end = tokio::io::AsyncReadExt::read_u8(&mut push);
@@ -725,30 +732,11 @@ async fn identify_pushes_over_the_limit_are_reset() {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         open.push(push);
     }
-    let accepted = IDENTIFY_PUSH_BURST as usize;
     wait_until("the refused pushes are gone", || {
-        ours.yamux().active_streams() == accepted
+        ours.yamux().active_streams() == 10
     })
     .await;
-    remote.stop().await;
-    server.stop().await;
-}
-
-/// One connection may push ten times at once, then every 5 s.
-#[tokio::test]
-async fn identify_pushes_are_rate_limited() {
-    let server = bind(ed(), ModernConfig::default()).await;
-    let remote = bind(ed(), ModernConfig::default()).await;
-    let session = remote
-        .dial(server.listen_addr(), Some(server.local_peer_id()))
-        .await
-        .unwrap();
-    let now = Instant::now();
-    let allowed = |at: Instant| (0..20).filter(|_| session.take_push(at)).count();
-    assert_eq!(allowed(now), 10);
-    assert_eq!(allowed(now + IDENTIFY_PUSH_PERIOD), 1);
-    assert_eq!(allowed(now + 3 * IDENTIFY_PUSH_PERIOD), 2);
-    assert_eq!(allowed(now + 100 * IDENTIFY_PUSH_PERIOD), 10);
+    other.stop().await;
     remote.stop().await;
     server.stop().await;
 }
@@ -1071,8 +1059,9 @@ fn piped_from(
     let keep_alive = Duration::from_secs(30);
     let yamux = YamuxSession::start(r, w, YamuxRole::Server, write_timeout, keep_alive);
     let remote = (id.peer_id(), id.public_key());
-    let addr = server.listen_addr();
-    let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
+    // Loopback has no limit on Identify pushes.
+    let from = "203.0.113.7:9".parse().unwrap();
+    let session = ModernPeerSession::new(remote, from, server.listen_addr(), true, Arc::new(yamux));
     tokio::spawn(run_inbound_stream_router(
         Arc::clone(&server.shared),
         Arc::clone(&session),
@@ -1164,7 +1153,7 @@ async fn resets_carry_the_error_code_of_go_libp2p() {
     let server = bind(ed(), ModernConfig::default()).await;
     let (session, mut raw) = piped(&server, 64 * 1024, Duration::from_secs(10));
     let push = ask(IDENTIFY_PUSH_PROTOCOL_ID, b"\x00");
-    let mut cases = vec![push; IDENTIFY_PUSH_BURST as usize + 1];
+    let mut cases = vec![push; 11];
     cases.push([ms(multistream::MULTISTREAM_PROTOCOL_ID), vec![0]].concat());
     cases.push(ask(KAD_PROTOCOL_ID, b"\x02\x08\x09"));
     let mut codes = Vec::new();
