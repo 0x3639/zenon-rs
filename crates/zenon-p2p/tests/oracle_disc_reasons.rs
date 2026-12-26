@@ -53,8 +53,8 @@ fn disc_reasons_have_the_names_of_go_zenon_v1() {
     assert_eq!(got, want);
 }
 
-/// The reason may stand in a list or alone, and an empty list is a requested disconnect. A payload
-/// that cannot be read is refused, and counts as a breach of protocol.
+/// The reason may stand in a list or alone, and an empty list is a requested disconnect. Strict
+/// decoding refuses a payload that cannot be read, lenient decoding counts it as a breach of protocol.
 #[test]
 fn disc_payloads_are_read_as_by_go_zenon_v1() {
     let cases = load_vectors().disc_reason_decode_cases;
@@ -66,13 +66,11 @@ fn disc_payloads_are_read_as_by_go_zenon_v1() {
         got.push((
             case.name.as_str(),
             decode_disc_reason_lenient(&payload),
-            decode_disc_reason(&payload).is_err(),
+            decode_disc_reason(&payload).ok(),
         ));
-        want.push((
-            case.name.as_str(),
-            DiscReason(case.decode_bytes_reason),
-            case.decode_bytes_error.is_some(),
-        ));
+        let reason = DiscReason(case.decode_bytes_reason);
+        let strict = case.decode_bytes_error.is_none().then_some(reason);
+        want.push((case.name.as_str(), reason, strict));
     }
     assert_eq!(got, want);
 }
