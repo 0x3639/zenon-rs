@@ -7,12 +7,27 @@ REPO="$(cd "${HERE}/../../.." && pwd)"
 WORK="${EXECDIFF_WORK:-${REPO}/target/execdiff}"
 VECTORS="${REPO}/testdata/execution_chains"
 OUT="${VECTORS}"
+TEMPORARY=""
+# The runs write into OUT, so all of them have to end before it is removed.
+clean_up() {
+  trap '' INT TERM HUP
+  local running
+  running="$(jobs -rp)"
+  [[ -z "${running}" ]] || kill ${running} || true
+  wait
+  [[ -z "${TEMPORARY}" ]] || rm -r "${TEMPORARY}"
+}
+trap clean_up EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 case "${1:-}" in
   "") ;;
   --check)
     mkdir -p "${WORK}"
-    OUT="$(mktemp -d "${WORK}/vectors.XXXXXX")"
-    trap 'rm -r "${OUT}"' EXIT
+    TEMPORARY="$(mktemp -d "${WORK}/vectors.XXXXXX")"
+    OUT="${TEMPORARY}"
     ;;
   *) echo "usage: $0 [--check]" >&2; exit 2 ;;
 esac
@@ -22,7 +37,9 @@ ALL_SPORKS="A2,B2,H2,P2,L2,D2,R2,E2"
 make_vector() {
   local name="$1"
   shift
-  EXECDIFF_BIN="${WORK}/bin/execdiff" "${HERE}/run.sh" "vector-${name}" -vector "${OUT}/${name}" "$@"
+  # With exec the job is the driver itself and clean_up can stop it.
+  export EXECDIFF_BIN="${WORK}/bin/execdiff"
+  exec "${HERE}/run.sh" "vector-${name}" -vector "${OUT}/${name}" "$@"
 }
 
 mkdir -p "${OUT}"

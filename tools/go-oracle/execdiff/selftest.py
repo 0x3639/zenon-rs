@@ -5,20 +5,25 @@
   selftest.py --match dump    only the cases whose name matches the regular expression
 
 A case is a run with a fault that fault_node.py puts into the answers of the Rust node, or with flags
-that make no sense, and the exit code and the last line it must give. mutate.py does the same for
-changed contracts. The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
+that make no sense, and the exit code and the last line it must give. Other cases stop a script while its
+nodes hang. No case may leave a process or a temporary folder behind. mutate.py checks changed contracts.
+The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
 """
 import argparse
 import fcntl
 import os
 import re
-import subprocess
+import shutil
+import signal
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
 from pathlib import Path
+
+from chains import Chains
 
 HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")).resolve()
+DRIVER = os.environ.get("EXECDIFF_BIN", str(WORK / "bin/execdiff-hook"))
 NODE = os.environ.get("EXECDIFF_RSNODE", str(WORK / "bin/rsnode"))
 SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 NO_FAULT = "import 9999 die"
@@ -34,6 +39,7 @@ CASES = [
     ("genesis-missing-node", "-mode known -case 1.7", "missing", BROKEN, "the rust node failed: .*no such file"),
     ("genesis-dead-node", "-mode known -case 1.7", "init 1 die", BROKEN, "the rust node failed: .*exit status 9"),
     ("genesis-refuses-all", "-mode known -case 1.7", "init 1 refuse", DIVERGED, "^DIVERGED genesis with 1 pillars"),
+    ("other-genesis", SHORT, "init 1 other-genesis", DIVERGED, "^DIVERGED go starts from the genesis, rust says another genesis hash: 0{64} "),
     ("dead-on-import", SHORT, "import 5 die", BROKEN, "exit status 9.* on momentum 6 "),
     ("dead-on-produce", f"{SHORT} -producer rust", "produce 5 die", BROKEN, "exit status 9.* while it made momentum 6 "),
     ("dead-on-gossip", f"{SHORT} -gossip", "submit 7 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
@@ -88,19 +94,92 @@ CASES = [
 ]
 
 
-def run(case):
+# Name, script, signal it gets while its nodes hang (None: no signal), number of nodes, exit code and output.
+BATCH = "batch.py --jobs 2 --file {chains}"
+STOPPED = [
+    ("sigterm-to-run", f"run.sh chain {SHORT}", signal.SIGTERM, 1, 2, "^HARNESS ERROR stopped by a signal: terminated"),
+    ("sigint-to-run", f"run.sh chain {SHORT}", signal.SIGINT, 1, 2, "^HARNESS ERROR stopped by a signal: interrupt"),
+    ("sigterm-to-batch", BATCH, signal.SIGTERM, 2, 2, "^stopped by SIGTERM$"),
+    ("sigint-to-batch", BATCH, signal.SIGINT, 2, 2, "^stopped by SIGINT$"),
+    ("timeout-of-batch", f"{BATCH} --match a --timeout 3", None, 1, 2, "no result after 3 seconds"),
+    ("sigterm-to-vectors", "vectors.sh --check", signal.SIGTERM, 4, 143, "^HARNESS ERROR stopped by a signal: terminated"),
+    ("sigint-to-vectors", "vectors.sh --check", signal.SIGINT, 4, 130, "^HARNESS ERROR stopped by a signal: terminated"),
+]
+
+
+def left_behind(log, folders):
+    """The processes in log that still run after a moment, which it kills, and the folders that still exist."""
+    started = [line.split()[1:] for line in log.read_text().splitlines() if line.startswith("started")]
+    pids = {int(pid) for pair in started for pid in pair}
+    for _ in range(50):
+        pids = {pid for pid in pids if alive(pid)}
+        if not pids:
+            break
+        time.sleep(0.1)
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+    return [f"process {pid}" for pid in pids] + [f"folder {folder}" for folder in folders if folder.exists()]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def fault_env(fault, folder):
+    log = folder / "nodes.log"
+    log.write_text("")
+    return log, dict(
+        os.environ, EXECDIFF_FAULT=fault, EXECDIFF_REAL_RSNODE=NODE, EXECDIFF_BIN=DRIVER,
+        EXECDIFF_RSNODE=str(HERE / "fault_node.py"), EXECDIFF_FAULT_LOG=str(log),
+    )
+
+
+def run(chains, case):
     name, flags, fault, code, expected = case
-    env = dict(os.environ, EXECDIFF_FAULT=fault, EXECDIFF_REAL_RSNODE=NODE)
-    env["EXECDIFF_RSNODE"] = "/nonexistent/rsnode" if fault == "missing" else str(HERE / "fault_node.py")
     folder = WORK / "runs" / f"selftest-{name}"
     folder.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(folder / "scratch", ignore_errors=True)  # of an older selftest
+    log, env = fault_env(fault, folder)
+    if fault == "missing":
+        env["EXECDIFF_RSNODE"] = "/nonexistent/rsnode"
     lock = os.open(folder, os.O_RDONLY)
     if fault == "locked":
         fcntl.flock(lock, fcntl.LOCK_EX)
-    done = subprocess.run([HERE / "run.sh", folder.name, *flags.split()], env=env, capture_output=True, text=True)
+    got, out, err = chains.run([HERE / "run.sh", folder.name, *flags.split()], env=env)
     os.close(lock)
-    last = (done.stdout.strip().splitlines() or [done.stderr.strip()[-300:] or "no output"])[-1]
-    return name, done.returncode == code and re.search(expected, last), f"exit {done.returncode}: {last}"
+    last = (out.strip().splitlines() or [err.strip()[-300:] or "no output"])[-1]
+    left = left_behind(log, [folder / "scratch"])
+    return name, got == code and re.search(expected, last) and not left, f"exit {got}: {last}", left
+
+
+def stop(chains, case):
+    name, command, number, nodes, code, expected = case
+    work = WORK / "runs" / f"selftest-{name}"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "bin").mkdir(parents=True)
+    (work / "bin/execdiff").symlink_to(DRIVER)  # for vectors.sh
+    (work / "chains").write_text("".join(f"{x} {SHORT}\n" for x in "abc"))
+    log, env = fault_env("import 5 hang", work)
+
+    def send(process):
+        while process.poll() is None and log.read_text().count("hit") < nodes:
+            time.sleep(0.05)
+        process.send_signal(number)
+
+    script, *args = command.format(chains=work / "chains").split()
+    got, out, err = chains.run(
+        [HERE / script, *args], timeout=30, meanwhile=number and send, env=dict(env, EXECDIFF_WORK=str(work))
+    )
+    output = (out + err).strip()
+    left = left_behind(log, [*work.glob("runs/*/scratch"), *work.glob("vectors.*")])
+    started = log.read_text().count("started")
+    right = got == code and re.search(expected, output, re.MULTILINE) and started == nodes and not left
+    return name, right, f"exit {got}, {started} nodes: {output[-300:]}", left
 
 
 def main():
@@ -108,14 +187,17 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
-    cases = [c for c in CASES if re.search(args.match, c[0])]
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell script starts its jobs without it
+    selected = [(f, c) for f, cases in ((run, CASES), (stop, STOPPED)) for c in cases if re.search(args.match, c[0])]
     wrong = 0
-    with ThreadPoolExecutor(args.jobs) as pool:
-        for name, right, result in pool.map(run, cases):
+    with Chains(args.jobs) as chains:
+        for name, right, result, left in chains.map(lambda x: x[0](chains, x[1]), selected):
             wrong += not right
-            print(f"{'ok   ' if right else 'WRONG'} {name:24} {result[:150]}", flush=True)
-    print(f"{len(cases)} cases, {wrong} wrong")
-    return 1 if wrong or not cases else 0
+            print(f"{'ok   ' if right else 'WRONG'} {name:24} {result[:150]!r}", flush=True)
+            if left:
+                print(f"      left behind: {', '.join(left)}")
+    print(f"{len(selected)} cases, {wrong} wrong")
+    return 1 if wrong or not selected else 0
 
 
 if __name__ == "__main__":

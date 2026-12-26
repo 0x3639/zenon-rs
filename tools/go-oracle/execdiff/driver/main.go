@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,9 +26,13 @@ type meta struct {
 	Profile, Sporks, Case string
 }
 
+// lastLine is locked by the first verdict: a run has only one, also when a signal comes at its end.
+var lastLine sync.Mutex
+
 // verdict prints the result of a run and returns its exit code: 0 the nodes agree, 3 they disagree,
 // 2 the run says nothing. Only a Divergence is a difference between the nodes.
 func verdict(err error, details string) int {
+	lastLine.Lock()
 	var d *Divergence
 	switch {
 	case err == nil:
@@ -40,9 +46,23 @@ func verdict(err error, details string) int {
 	return 2
 }
 
-func main() { os.Exit(run()) }
+func main() {
+	signals := make(chan os.Signal, 1)
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(s) {
+			signal.Notify(signals, s)
+		}
+	}
+	go func() {
+		code := verdict(fmt.Errorf("stopped by a signal: %v", <-signals), "")
+		stopRustNode()
+		os.Exit(code)
+	}()
+	os.Exit(run())
+}
 
 func run() int {
+	defer stopRustNode()
 	o, err := parseFlags()
 	if err != nil {
 		return verdict(err, "")

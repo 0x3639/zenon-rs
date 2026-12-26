@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -423,35 +425,64 @@ type rsResp struct {
 	Blocks  json.RawMessage `json:"blocks"`
 }
 
-func (c rustCommand) start(gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
-	var zero types.Hash
+// rustNode is the Rust node that runs, or nil. stopRustNode needs it.
+var rustNode struct {
+	sync.Mutex
+	*RustNode
+}
+
+// stopRustNode kills the Rust node and removes its folder. It is for every way out of the driver that
+// does not close the node: a signal, the watchdog, a panic. No node can start after it.
+func stopRustNode() {
+	rustNode.Lock()
+	if r := rustNode.RustNode; r != nil {
+		r.kill()
+		r.clean()
+	}
+}
+
+// launch starts the process, in a process group of its own.
+func (c rustCommand) launch() (*RustNode, error) {
+	rustNode.Lock()
+	defer rustNode.Unlock()
 	scratch, err := filepath.Abs(filepath.Join(c.dir, "scratch"))
 	must(err)
 	must(os.RemoveAll(scratch))
-	must(os.MkdirAll(scratch, 0o755))
 	cmd := exec.Command(c.bin)
 	cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
 	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, zero, &nodeFailure{"rust", err}
+		return nil, err
 	}
 	so, sw, err := os.Pipe()
 	if err != nil {
-		return nil, zero, &nodeFailure{"rust", err}
+		return nil, err
 	}
+	defer sw.Close()
 	cmd.ExtraFiles = []*os.File{sw}
-	err = cmd.Start()
-	sw.Close()
-	if err != nil {
+	must(os.MkdirAll(scratch, 0o755))
+	if err := cmd.Start(); err != nil {
 		so.Close()
-		return nil, zero, &nodeFailure{"rust", err}
+		must(os.Remove(scratch))
+		return nil, err
 	}
 	r := &RustNode{rustCommand: c, cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{}), scratch: scratch}
+	rustNode.RustNode = r
 	go func() {
 		_ = cmd.Wait() // the status is in cmd.ProcessState
 		close(r.exited)
 	}()
+	return r, nil
+}
+
+func (c rustCommand) start(gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
+	var zero types.Hash
+	r, err := c.launch()
+	if err != nil {
+		return nil, zero, &nodeFailure{"rust", err}
+	}
 	var ks []string
 	for _, k := range keys {
 		ks = append(ks, hex.EncodeToString(k.Private[:32]))
@@ -480,7 +511,7 @@ func (r *RustNode) do(req map[string]any) (*rsResp, error) {
 	b, err := json.Marshal(req)
 	must(err)
 	// Without its process neither the request nor the answer can block.
-	hangs := time.AfterFunc(r.limit, func() { _ = r.cmd.Process.Kill() })
+	hangs := time.AfterFunc(r.limit, r.kill)
 	_, err = r.in.Write(append(b, '\n'))
 	var line []byte
 	if err == nil {
@@ -513,19 +544,30 @@ func (r *RustNode) fail(err error) error {
 	return r.dead
 }
 
+// kill ends the process and all it has started.
+func (r *RustNode) kill() { _ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL) }
+
+// clean waits for the process and removes what it has left.
+func (r *RustNode) clean() {
+	<-r.exited
+	if err := os.RemoveAll(r.scratch); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+}
+
 // end waits for the process, kills it if it does not end within the limit, and returns its exit status.
 func (r *RustNode) end() string {
 	_ = r.in.Close()
 	select {
 	case <-r.exited:
 	case <-time.After(r.limit):
-		_ = r.cmd.Process.Kill()
-		<-r.exited
 	}
+	r.kill()
+	r.clean()
+	rustNode.Lock()
+	rustNode.RustNode = nil
+	rustNode.Unlock()
 	_ = r.pipe.Close()
-	if err := os.RemoveAll(r.scratch); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-	}
 	return r.cmd.ProcessState.String()
 }
 

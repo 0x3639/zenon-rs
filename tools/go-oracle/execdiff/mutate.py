@@ -7,10 +7,10 @@ covered by scripts/mutations/v1_execution.json. Usage: mutate.py [name ...], aft
 """
 import json
 import os
-import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from chains import Chains
 
 HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("EXECDIFF_WORK", HERE.parents[2] / "target/execdiff")).resolve()
@@ -166,7 +166,7 @@ CHAINS = [
 ]
 
 
-def build(name, file, text, replacement):
+def build(chains, name, file, text, replacement):
     out = WORK / "mutants" / name
     out.mkdir(parents=True, exist_ok=True)
     overlay = json.loads((WORK / "hook/overlay.json").read_text())["Replace"]
@@ -180,26 +180,24 @@ def build(name, file, text, replacement):
     env = dict(os.environ, GOWORK="off", GOFLAGS="-mod=mod")
     env.setdefault("GOTOOLCHAIN", "go1.26.11")
     command = ["go", "build", "-p", "1", "-tags", "hook", "-overlay", out / "overlay.json"]
-    done = subprocess.run(
-        [*command, "-o", out / "execdiff", "./cmd/execdiff"], cwd=TREE, env=env, capture_output=True, text=True
-    )
-    return (out / "execdiff", "") if done.returncode == 0 else (None, done.stderr[:600])
+    code, _, err = chains.run([*command, "-o", out / "execdiff", "./cmd/execdiff"], cwd=TREE, env=env)
+    return (out / "execdiff", "") if code == 0 else (None, err[:600])
 
 
-def check(mutant):
+def check(chains, mutant):
     name, file, text, replacement, sporks = mutant
-    binary, error = build(name, file, text, replacement)
+    binary, error = build(chains, name, file, text, replacement)
     if binary is None:
         return name, "ERROR", error
     for chain in CHAINS:
-        done = subprocess.run(
+        code, out, err = chains.run(
             [HERE / "run.sh", f"mutant-{name}", *chain.split(), "-sporks", sporks],
-            env=dict(os.environ, EXECDIFF_BIN=str(binary)), capture_output=True, text=True,
+            env=dict(os.environ, EXECDIFF_BIN=str(binary)),
         )
-        if done.returncode == 3:
-            return name, "caught", f"{chain}: {done.stdout.strip().splitlines()[-1][9:140]}"
-        if done.returncode != 0:
-            return name, "ERROR", (done.stdout + done.stderr)[-400:]
+        if code == 3:
+            return name, "caught", f"{chain}: {out.strip().splitlines()[-1][9:140]}"
+        if code != 0:
+            return name, "ERROR", (out + err)[-400:]
     if name in EXPECTED_MISSES:
         return name, "equivalent", EXPECTED_MISSES[name]
     return name, "MISSED", ""
@@ -208,8 +206,8 @@ def check(mutant):
 def main():
     selected = [m for m in MUTANTS if len(sys.argv) < 2 or m[0] in sys.argv[1:]]
     bad = 0
-    with ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool:
-        for name, result, detail in pool.map(check, selected):
+    with Chains(int(os.environ.get("JOBS", "4"))) as chains:
+        for name, result, detail in chains.map(lambda mutant: check(chains, mutant), selected):
             bad += result in ("ERROR", "MISSED")
             print(f"{name:26} {result:10} {detail}", flush=True)
     print(f"{len(selected)} mutants, {bad} not caught or in error")

@@ -51,6 +51,9 @@ Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs
 with one name cannot run at the same time: the second ends with exit code 2. `JOBS` limits the build. Go
 fetches its toolchain and modules as usual; with `GOPROXY=off` they have to be in the module cache.
 
+Ctrl-C or SIGTERM ends a script and all nodes it has started, with exit code 2 (`vectors.sh`: 130 or
+143). No temporary folder is left.
+
 `EXECDIFF_RSNODE=<binary>` runs the same chains with another build of `rsnode`, for example one of
 another branch.
 
@@ -160,5 +163,6 @@ genesis, the parameters, the counts and the hash of the final state.
 | --- | --- |
 | `driver/` | the Go driver; `build.sh` compiles it inside the exported go-zenon-v1 module because it uses internal packages |
 | `rsnode/` | the Rust node, a crate outside the workspace; its core is `crates/zenon-node/tests/v1_execution/mod.rs` |
-| `selftest.py`, `fault_node.py` | runs with a broken Rust node or senseless flags, and the exit code and last line they must give |
+| `selftest.py`, `fault_node.py` | runs with a broken Rust node, with senseless flags or stopped in the middle, and the exit code and last line they must give |
+| `chains.py` | how `batch.py`, `mutate.py` and `selftest.py` start `run.sh` and end it |
 | `hook.py` | build overlay that reports why Go reverted a call; it changes no behaviour, and `vectors.sh` does not use it |

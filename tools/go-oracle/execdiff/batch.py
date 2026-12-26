@@ -7,15 +7,15 @@
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
   batch.py --list                print the runs instead of starting them
 
-Exit codes: 0 all agree, 3 at least one chain diverged, 2 at least one harness error.
+Exit codes: 0 all agree, 3 at least one chain diverged, 2 at least one harness error or stopped by a signal.
 """
 import argparse
 import random
 import re
-import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from chains import Chains
 
 PRE = "A2,B2,H2,P2"
 ALL = "A2,B2,H2,P2,L2,D2,R2,E2"
@@ -133,18 +133,15 @@ def main():
     def start(run):
         name, flags = run
         # The driver gives up by itself when a node hangs. This is for a driver that hangs or never ends.
-        try:
-            done = subprocess.run(
-                [script, name, *flags.split()], capture_output=True, text=True, timeout=args.timeout
-            )
-        except subprocess.TimeoutExpired:
-            return name, flags, 2, f"killed: no result after {args.timeout:g} seconds"
-        lines = (done.stdout + done.stderr).strip().splitlines()
-        return name, flags, done.returncode, lines[-1] if lines else "no output"
+        code, out, err = chains.run([script, name, *flags.split()], timeout=args.timeout)
+        if code is None:
+            return name, flags, 2, f"stopped: no result after {args.timeout:g} seconds"
+        lines = (out + err).strip().splitlines()
+        return name, flags, code, lines[-1] if lines else "no output"
 
     diverged = errors = early = dumps = 0
-    with ThreadPoolExecutor(args.jobs) as pool:
-        for name, flags, code, last in pool.map(start, runs):
+    with Chains(args.jobs) as chains:
+        for name, flags, code, last in chains.map(start, runs):
             if code == 0 and last.startswith("AGREE"):
                 early += "ENDED EARLY" in last
                 dumps += int((re.search(r"dumps=(\d+)", last) or "00")[1])

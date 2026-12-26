@@ -39,6 +39,7 @@ type watchdog struct {
 func newWatchdog(limit time.Duration) *watchdog {
 	debug.SetTraceback("all")
 	return &watchdog{limit, time.AfterFunc(limit, func() {
+		stopRustNode()
 		panic(fmt.Sprintf("HARNESS ERROR: nothing happened for %s; the stacks show where the go node or the driver hangs", limit))
 	})}
 }

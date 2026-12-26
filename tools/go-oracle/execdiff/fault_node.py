@@ -2,7 +2,8 @@
 """Stands between the driver and rsnode and breaks one answer; selftest.py starts it as the Rust node.
 
 EXECDIFF_REAL_RSNODE is the node behind it. EXECDIFF_FAULT is "<op> <n> <fault>": the fault hits the
-n-th request <op> to this process (1 is the first, 0 every one).
+n-th request <op> to this process (1 is the first, 0 every one). The file EXECDIFF_FAULT_LOG gets the
+numbers of both processes, and a line when the fault hits.
 """
 import json
 import os
@@ -18,6 +19,14 @@ os.close(write)
 node = subprocess.Popen([os.environ["EXECDIFF_REAL_RSNODE"]], stdin=subprocess.PIPE, pass_fds=(3,))
 os.close(3)
 node_answers = os.fdopen(read)
+
+
+def log(line):
+    with open(os.environ["EXECDIFF_FAULT_LOG"], "a") as out:
+        out.write(line + "\n")
+
+
+log(f"started {os.getpid()} {node.pid}")
 
 
 def forward(request):
@@ -42,6 +51,8 @@ def broken_answer(request):
     answer = forward(request)
     if fault == "late-clock":
         pass
+    elif fault == "other-genesis":
+        answer["genesis"] = "00" * 32
     elif fault == "miscount":
         answer["n"] += 1
     else:
@@ -69,6 +80,8 @@ for line in sys.stdin:
         break
     count += request["op"] == op
     hit = request["op"] == op and nth in ("0", str(count))
+    if hit:
+        log("hit")
     print(broken_answer(request) if hit else json.dumps(forward(request)), file=answers, flush=True)
 node.stdin.close()
 sys.exit(node.wait())
