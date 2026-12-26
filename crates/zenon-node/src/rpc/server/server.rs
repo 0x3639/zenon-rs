@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
@@ -32,6 +33,8 @@ pub struct Server {
     services: Arc<ServiceRegistry>,
     idgen: IdGenerator,
     running: AtomicBool,
+    /// Ends with the server, and with it the context of every HTTP call.
+    stopped: CancellationToken,
     limits: Mutex<ConnLimits>,
     http_requests: Mutex<AdmissionLimiter>,
     metrics: Arc<RpcMetrics>,
@@ -53,6 +56,7 @@ impl Server {
             services: Arc::clone(&services),
             idgen: random_id_generator(),
             running: AtomicBool::new(true),
+            stopped: CancellationToken::new(),
             limits: Mutex::new(ConnLimits::default()),
             http_requests: Mutex::new(AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS)),
             metrics: Arc::new(RpcMetrics::new()),
@@ -199,16 +203,14 @@ impl Server {
     /// Processes a single HTTP JSON-RPC request body (single call or batch).
     /// Subscriptions are disabled in this mode.
     ///
-    /// Returns `Some(json_bytes)` for replies, or `None` when the server is stopped,
-    /// the body is empty, or the request consisted solely of notifications and replies.
+    /// Returns `Some(json_bytes)` for replies, or `None` when the body is empty or the request
+    /// consisted solely of notifications and replies. On a stopped server a call answers
+    /// `context canceled` and a batch, which stops before its next call, may be left empty.
     pub async fn serve_single_request_bytes(
         &self,
         ctx: RpcContext,
         body: &[u8],
     ) -> Option<Vec<u8>> {
-        if !self.running.load(Ordering::Acquire) {
-            return None;
-        }
         if is_blank(body) {
             return None;
         }
@@ -221,6 +223,7 @@ impl Server {
             remote: ctx.remote_addr.clone().unwrap_or_default(),
             closed: ctx.cancel.clone(),
         });
+        let cancel = ctx.cancel.clone();
         let handler = Handler::new(
             ctx,
             dummy_writer,
@@ -231,7 +234,17 @@ impl Server {
             false,
         );
 
-        let reply = handler.answer_payload(value).await;
+        let reply = {
+            let mut answer = std::pin::pin!(handler.answer_payload(value));
+            tokio::select! {
+                biased;
+                () = self.stopped.cancelled() => {
+                    cancel.cancel();
+                    answer.await
+                }
+                reply = &mut answer => reply,
+            }
+        };
 
         handler
             .close(RpcCallError::Transport("EOF".to_owned()), None)
@@ -257,6 +270,7 @@ impl Server {
         };
 
         zdebug!("RPC server shutting down");
+        self.stopped.cancel();
         for codec in codecs {
             codec.close();
         }
@@ -288,20 +302,20 @@ impl RpcService for RpcMetadataService {
 /// responses are collected and returned directly rather than pushed asynchronously.
 struct SingleRequestWriter {
     remote: String,
-    closed: zenon_common::cancel::CancellationToken,
+    closed: CancellationToken,
 }
 
 impl JsonWriter for SingleRequestWriter {
     fn write_json(
         &self,
-        _cancel: zenon_common::cancel::CancellationToken,
+        _cancel: CancellationToken,
         _timeout: Option<std::time::Duration>,
         _encoded: Vec<u8>,
     ) -> crate::BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async { Ok(()) })
     }
 
-    fn closed(&self) -> zenon_common::cancel::CancellationToken {
+    fn closed(&self) -> CancellationToken {
         self.closed.clone()
     }
 

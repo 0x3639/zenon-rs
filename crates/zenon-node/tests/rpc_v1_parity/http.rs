@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -22,8 +23,17 @@ const FILE: &str = "rpc_v1_http.json";
 struct HttpFile {
     chain: Scenario,
     servers: BTreeMap<String, HttpServerCases>,
+    stopped: Vec<StoppedCase>,
     dates: BTreeMap<u64, String>,
     targets: Vec<Target>,
+}
+
+/// See `vecHTTPStopped` in `tools/rpc-oracle-v1/rpc_vectors_http_test.go`.
+#[derive(Deserialize)]
+struct StoppedCase {
+    head: String,
+    body: String,
+    response: String,
 }
 
 /// What Go `url.ParseRequestURI` makes of a request target.
@@ -324,6 +334,46 @@ server_tests! {
     replies_with_every_host_and_origin_allowed => "open",
     replies_with_no_host_allowed => "closed",
     replies_with_one_request_at_a_time => "single",
+}
+
+/// A request that was let in is answered, although its body comes after the stop.
+#[tokio::test]
+async fn requests_let_in_before_the_stop_are_answered() {
+    let file: HttpFile = load(FILE);
+    assert!(!file.stopped.is_empty());
+    let node = VectorNode::replay(&file.chain);
+    let started = unix_now();
+    for case in file.stopped {
+        let server = HttpServer::new(HttpTimeouts::default());
+        server.set_listen_addr("127.0.0.1", 0).expect("address");
+        let config = HttpConfig {
+            cors_allowed_origins: vec!["http://a.example".to_owned()],
+            vhosts: vec!["localhost".to_owned()],
+            ..HttpConfig::default()
+        };
+        server.enable_rpc(&node.apis(), config).expect("enable RPC");
+        server.start().await.expect("start");
+        let mut client = TcpStream::connect(server.listen_addr())
+            .await
+            .expect("connect");
+        client.write_all(case.head.as_bytes()).await.expect("write");
+        let mut go_on = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+        client.read_exact(&mut go_on).await.expect("100 Continue");
+        assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        let stopping = Arc::clone(&server);
+        let stopped = tokio::spawn(async move { stopping.stop().await });
+        while server.rpc_allowed() {
+            tokio::task::yield_now().await;
+        }
+        let rest = case.body.clone() + &case.head;
+        client.write_all(rest.as_bytes()).await.expect("write");
+        let mut reply = Vec::new();
+        let _ = client.read_to_end(&mut reply).await;
+        stopped.await.expect("stop");
+        let reply = String::from_utf8(mask_date(&reply, started)).expect("UTF-8");
+        assert_eq!(reply, case.response, "{}", case.body);
+    }
 }
 
 #[test]

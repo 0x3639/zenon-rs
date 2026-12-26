@@ -419,6 +419,8 @@ pub struct HttpServer {
     lifecycle: AsyncMutex<()>,
     state: Mutex<HttpServerState>,
     http_handler: RwLock<Option<HttpRpcHandler>>,
+    /// The handler of a server that is being stopped. It answers the requests that it let in.
+    leaving_http_handler: RwLock<Option<HttpRpcHandler>>,
     ws_handler: RwLock<Option<WsRpcHandler>>,
 }
 
@@ -442,6 +444,7 @@ impl HttpServer {
                 running: None,
             }),
             http_handler: RwLock::new(None),
+            leaving_http_handler: RwLock::new(None),
             ws_handler: RwLock::new(None),
         })
     }
@@ -749,6 +752,12 @@ impl HttpServer {
         }
     }
 
+    /// The handler for an HTTP request that was let in.
+    fn admitted_http_handler(&self) -> Option<HttpRpcHandler> {
+        let current = self.http_handler.read().clone();
+        current.or_else(|| self.leaving_http_handler.read().clone())
+    }
+
     /// Stops the HTTP/WebSocket server, closing active WebSocket connections immediately,
     /// draining HTTP up to `shutdown_timeout`, force-closing any lingering sockets past the
     /// bound, and clearing handlers & endpoint state (`httpServer.stop` / `doStop`).
@@ -758,6 +767,8 @@ impl HttpServer {
     }
 
     async fn do_stop_locked(&self) {
+        let leaving = self.http_handler.read().clone();
+        *self.leaving_http_handler.write() = leaving;
         self.disable_rpc_inner();
         self.disable_ws_inner();
 
@@ -799,6 +810,7 @@ impl HttpServer {
                 "HTTP server stopped"
             );
         }
+        *self.leaving_http_handler.write() = None;
     }
 
     /// Disables WebSocket and stops the server if HTTP is not also enabled (`httpServer.stopWS`).
@@ -857,10 +869,11 @@ impl Handler for ServerRouter {
     }
 
     fn call(&self, req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
-        // Only HTTP requests get here, and only a stopping server has no handler for them.
-        match self.route(req.headers()) {
-            Some(Route::Http(rpc)) => Box::pin(async move { rpc.serve_admitted(req).await }),
-            _ => Box::pin(std::future::ready(self.shutting_down())),
+        // Only HTTP requests get here.
+        let server = self.server.upgrade();
+        match server.and_then(|server| server.admitted_http_handler()) {
+            Some(rpc) => Box::pin(async move { rpc.serve_admitted(req).await }),
+            None => Box::pin(std::future::ready(self.shutting_down())),
         }
     }
 }

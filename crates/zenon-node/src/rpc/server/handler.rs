@@ -362,6 +362,7 @@ impl Handler {
         let Some(cb) = self.reg.callback(method) else {
             return Err(RpcCallError::method_not_found(method));
         };
+        cp.ctx.check()?;
         let outcome = cb.call_method(cp.ctx.clone(), method, params).await;
         self.metrics.inc_request(outcome.is_ok());
         outcome

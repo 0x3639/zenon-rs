@@ -3682,8 +3682,9 @@ impl RpcService for SlowProbe {
 }
 
 /// Matches Go `net/http` on client half-close (`FIN`):
-/// 1. 50 concurrent half-closed single JSON-RPC calls, which do not look at their context, ALL
-///    receive their full 200 JSON reply.
+/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive a complete 200 JSON reply: the
+///    result, or `context canceled` if the `FIN` came before the call began (go-zenon-v1
+///    `Dispatcher.invokeHandler`).
 /// 2. A half-closed 3-call batch cancels its request context on `FIN`: call #1 finishes and
 ///    is returned as a 1-answer JSON array, while calls #2 and #3 never start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3730,7 +3731,11 @@ async fn test_p8_half_closed_clients_get_complete_single_and_batch_responses() {
             let v: Value = serde_json::from_str(json_body)
                 .unwrap_or_else(|e| panic!("single {i} truncated ({e}): {text}"));
             assert_eq!(v["id"], i);
-            assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+            if v.get("error").is_some() {
+                assert_eq!(v["error"]["message"], "context canceled");
+            } else {
+                assert_eq!(v["result"]["echo"], serde_json::json!([i]));
+            }
         }));
     }
     let mut answered = 0;

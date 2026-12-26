@@ -58,10 +58,20 @@ type vecHTTPFile struct {
 	Source  string                    `json:"source"`
 	Chain   *vecScenario              `json:"chain"`
 	Servers map[string]*vecHTTPServer `json:"servers"`
+	// Stopped are requests that the server let in before it was stopped.
+	Stopped []vecHTTPStopped `json:"stopped"`
 	// Dates has the text of the Date header for some Unix times.
 	Dates map[int64]string `json:"dates"`
 	// Targets are request targets, and URLs in them, as net/http takes them apart.
 	Targets []vecTarget `json:"targets"`
+}
+
+// vecHTTPStopped is the only connection to a server that is stopped between Head, which the client
+// sends once more after the reply, and Body.
+type vecHTTPStopped struct {
+	Head     string `json:"head"`
+	Body     string `json:"body"`
+	Response string `json:"response"`
 }
 
 type vecTarget struct {
@@ -237,6 +247,43 @@ func vecHTTPServe(t *testing.T, e *vecEnv, out *vecHTTPServer, cases func(*vecHT
 	return out
 }
 
+// vecHTTPStop records what becomes of a call whose body comes after the stop. That the server
+// asks for it shows that the request was let in.
+func vecHTTPStop(t *testing.T, e *vecEnv, body string) vecHTTPStopped {
+	t.Helper()
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.HTTPCors = []string{"http://a.example"}
+	srv := rpc.NewHTTPServer(cfg, e.dispatcher())
+	vecOK(t, srv.Start(context.Background()))
+	c := vecHTTPStopped{Body: body}
+	c.Head = strings.TrimSuffix(withLength(vecPost+"Origin: http://a.example\r\nExpect: 100-continue\r\n", body), body)
+	conn, err := net.Dial("tcp", srv.Addr())
+	vecOK(t, err)
+	defer conn.Close()
+	vecOK(t, conn.SetDeadline(time.Now().Add(20*time.Second)))
+	_, err = conn.Write([]byte(c.Head))
+	vecOK(t, err)
+	reader := bufio.NewReader(conn)
+	for _, want := range []string{"HTTP/1.1 100 Continue\r\n", "\r\n"} {
+		line, err := reader.ReadString('\n')
+		vecOK(t, err)
+		if line != want {
+			t.Fatalf("%q instead of %q", line, want)
+		}
+	}
+	stopped := make(chan error)
+	go func() { stopped <- srv.Stop() }()
+	// A stopped server has nothing to show for it before it is done.
+	time.Sleep(200 * time.Millisecond)
+	_, err = conn.Write([]byte(body + c.Head))
+	vecOK(t, err)
+	reply, _ := io.ReadAll(reader)
+	vecOK(t, <-stopped)
+	c.Response = string(vecDate.ReplaceAll(reply, []byte("Date: <date>\r")))
+	return c
+}
+
 func TestWriteRPCHTTPVectors(t *testing.T) {
 	dir := os.Getenv("RPC_VECTORS_OUT")
 	if dir == "" {
@@ -257,6 +304,9 @@ func TestWriteRPCHTTPVectors(t *testing.T) {
 			VirtualHosts: []string{"localhost"}, Cors: []string{"http://a.example"}, MaxConcurrent: 1,
 		}, vecHTTPSingle),
 	}}
+	for _, body := range []string{vecModules, "[" + vecModules + "]", " ", "{", `{"jsonrpc":"2.0","id":1,"method":"a.b"}`, vecNotify} {
+		file.Stopped = append(file.Stopped, vecHTTPStop(t, e, body))
+	}
 	file.Dates = map[int64]string{}
 	for _, unix := range []int64{0, 86399, 951782400, 978307199, 1079999999, 1709210096, 1735689599, 1766700000, 4107542400, 253402300799} {
 		file.Dates[unix] = time.Unix(unix, 0).UTC().Format(http.TimeFormat)

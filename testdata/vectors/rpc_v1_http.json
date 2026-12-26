@@ -2425,6 +2425,38 @@
    ]
   }
  },
+ "stopped": [
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 47\r\n\r\n",
+   "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 78\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"context canceled\"}}\n"
+  },
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 49\r\n\r\n",
+   "body": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}]",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  },
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+   "body": " ",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  },
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+   "body": "{",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 104\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error: jsonx: invalid JSON syntax\"}}\n"
+  },
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 39\r\n\r\n",
+   "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a.b\"}",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 108\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"the method a.b does not exist/is not available\"}}\n"
+  },
+  {
+   "head": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://a.example\r\nExpect: 100-continue\r\nContent-Length: 40\r\n\r\n",
+   "body": "{\"jsonrpc\":\"2.0\",\"method\":\"rpc.modules\"}",
+   "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: http://a.example\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  }
+ ],
  "dates": {
   "0": "Thu, 01 Jan 1970 00:00:00 GMT",
   "1079999999": "Mon, 22 Mar 2004 23:59:59 GMT",
