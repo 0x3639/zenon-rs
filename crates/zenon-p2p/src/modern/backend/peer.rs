@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
@@ -13,9 +13,10 @@ use tokio::task::JoinSet;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
+use zenon_common::rlp;
 use zenon_common::zdebug;
 
-use super::stream_rw::StreamRw;
+use super::stream_rw::{StreamEnd, StreamRw};
 use crate::discover::NodeId;
 use crate::legacy::peer::{
     ProtoHandshake, BASE_PROTOCOL_LENGTH, BASE_PROTOCOL_MAX_MSG_SIZE, BASE_PROTOCOL_VERSION,
@@ -25,10 +26,7 @@ use crate::message::{send_empty_list, Msg, MsgReadWriter, MsgReader, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
 use crate::modern::noise::ModernPeerId;
 use crate::peer::{Peer, RemoteAddr};
-use crate::peer_error::{
-    decode_disc_reason_lenient, disc_reason_for_error, encode_disc_reason, DiscReason, P2pError,
-    PeerError, PeerErrorCode,
-};
+use crate::peer_error::{disc_reason_for_error, DiscReason, P2pError, PeerError, PeerErrorCode};
 pub(crate) use crate::protocol::count_matching_protocols;
 pub use crate::protocol::ProtoRw;
 use crate::protocol::{compute_matched_protocols, sort_caps_by_name_and_version, Cap, Protocol};
@@ -37,7 +35,8 @@ pub const LIBP2P_BASE_PROTOCOL_VERSION: u64 = BASE_PROTOCOL_VERSION;
 pub const LIBP2P_BASE_PROTOCOL_LENGTH: u64 = BASE_PROTOCOL_LENGTH;
 pub const LIBP2P_BASE_PROTOCOL_MAX_MSG_SIZE: u32 = BASE_PROTOCOL_MAX_MSG_SIZE;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
-pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on one best-effort `Disc` frame (`discWriteTimeout`).
+pub const DISC_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub type ModernProtoHandshake = ProtoHandshake;
 
@@ -52,21 +51,29 @@ pub struct PeerConn {
     pub local_addr: RemoteAddr,
 }
 
-impl PeerConn {
-    /// Clean disconnect writes `discMsg` under `DISC_WRITE_TIMEOUT` (cutting short any stalled
-    /// write via `limit_write_deadline`) and half-closes; unclean disconnect resets immediately.
-    pub async fn close(&self, reason: DiscReason) {
-        let Some(ref rw) = self.rw else {
-            return;
-        };
-        if reason != DiscReason::NETWORK_ERROR {
-            rw.limit_write_deadline(Instant::now() + DISC_WRITE_TIMEOUT);
-            let payload = encode_disc_reason(reason);
-            let _ = rw.write_msg(Msg::from_bytes(DISC_MSG, payload)).await;
-            rw.close_graceful().await;
-            return;
-        }
-        rw.reset_and_drop().await;
+/// Who ended a session; decides what its stream still sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// We did (`libp2pPeer.Disconnect`): `Disc`, then `RST`.
+    Local,
+    /// The remote sent `Disc`: `RST` only, the frame is not answered.
+    Remote,
+}
+
+/// Decodes the payload of a remote `Disc` (`p2p.DecodeDiscReason`): `[reason, ...]` or a bare
+/// integer, at most 255. Anything malformed is a protocol error.
+fn decode_remote_disc(raw: &[u8]) -> DiscReason {
+    let mut rest = raw;
+    let decoded = match rlp::decode_header(&mut rest) {
+        Ok(hdr) if hdr.payload_len != rest.len() => return DiscReason::PROTOCOL_ERROR,
+        Ok(hdr) if hdr.list && rest.is_empty() => return DiscReason::REQUESTED,
+        Ok(hdr) if hdr.list => rlp::decode_u64(&mut rest),
+        Ok(_) => rlp::decode_u64(&mut { raw }),
+        Err(err) => Err(err),
+    };
+    match decoded {
+        Ok(reason @ 0..=0xff) => DiscReason(reason),
+        _ => DiscReason::PROTOCOL_ERROR,
     }
 }
 
@@ -76,10 +83,10 @@ pub struct ModernPeer {
     rw: PeerConn,
     running: HashMap<String, Arc<ProtoRw>>,
     closed: CancellationToken,
-    disc_tx: mpsc::Sender<DiscReason>,
-    disc_rx: Mutex<Option<mpsc::Receiver<DiscReason>>>,
-    proto_err_tx: mpsc::Sender<P2pError>,
-    proto_err_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
+    /// Why and by whom the session was ended; only the first cause counts (`discOnce`).
+    ending: OnceLock<(DiscReason, Ending)>,
+    /// Cancelled once `ending` is set.
+    ending_set: CancellationToken,
     werr_rx: Mutex<Option<mpsc::Receiver<P2pError>>>,
     pong_pending_tx: mpsc::Sender<()>,
     pong_pending_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -117,8 +124,6 @@ impl ModernPeer {
         sort_caps_by_name_and_version(&mut caps);
         let closed = CancellationToken::new();
         closed.cancel();
-        let (disc_tx, disc_rx) = mpsc::channel(1);
-        let (proto_err_tx, proto_err_rx) = mpsc::channel(1);
         let (_, werr_rx) = mpsc::channel(1);
         let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
         Arc::new(Self {
@@ -139,10 +144,8 @@ impl ModernPeer {
             },
             running: HashMap::new(),
             closed,
-            disc_tx,
-            disc_rx: Mutex::new(Some(disc_rx)),
-            proto_err_tx,
-            proto_err_rx: Mutex::new(Some(proto_err_rx)),
+            ending: OnceLock::new(),
+            ending_set: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -183,11 +186,9 @@ impl ModernPeer {
 
         let closed = CancellationToken::new();
         let (werr_tx, werr_rx) = mpsc::channel(1);
-        let (disc_tx, disc_rx) = mpsc::channel(1);
         let (pong_pending_tx, pong_pending_rx) = mpsc::channel(1);
 
         let matched = compute_matched_protocols(protocols, &caps, LIBP2P_BASE_PROTOCOL_LENGTH);
-        let (proto_err_tx, proto_err_rx) = mpsc::channel(matched.len() + 2);
         let writer: Arc<dyn MsgWriter> = Arc::clone(&rw) as Arc<dyn MsgWriter>;
         let mut running = HashMap::with_capacity(matched.len());
         for (pname, mp) in matched {
@@ -215,10 +216,8 @@ impl ModernPeer {
             },
             running,
             closed,
-            disc_tx,
-            disc_rx: Mutex::new(Some(disc_rx)),
-            proto_err_tx,
-            proto_err_rx: Mutex::new(Some(proto_err_rx)),
+            ending: OnceLock::new(),
+            ending_set: CancellationToken::new(),
             werr_rx: Mutex::new(Some(werr_rx)),
             pong_pending_tx,
             pong_pending_rx: Mutex::new(Some(pong_pending_rx)),
@@ -262,21 +261,16 @@ impl ModernPeer {
         )))
     }
 
-    /// Runs the read loop, single-writer ping/pong loop, and matched subprotocols, joining all
-    /// tasks before returning (`libp2p.Peer.run`).
+    /// Ends the session with `reason` unless something already ended it.
+    fn end(&self, reason: DiscReason, how: Ending) {
+        if self.ending.set((reason, how)).is_ok() {
+            self.ending_set.cancel();
+        }
+    }
+
+    /// Runs the read loop, single-writer ping/pong loop, and matched subprotocols until the
+    /// session ends, joining all tasks before returning the reason (`libp2pPeer.run`).
     pub async fn run(self: &Arc<Self>) -> DiscReason {
-        let mut disc_rx = self
-            .disc_rx
-            .lock()
-            .await
-            .take()
-            .expect("ModernPeer::run called twice");
-        let mut proto_err_rx = self
-            .proto_err_rx
-            .lock()
-            .await
-            .take()
-            .expect("ModernPeer::run called twice");
         let mut werr_rx = self
             .werr_rx
             .lock()
@@ -291,79 +285,60 @@ impl ModernPeer {
             .expect("ModernPeer::run called twice");
         let ping_rx = self.ping_rx.lock().await.take();
 
-        let (read_err_tx, mut read_err_rx) = mpsc::channel::<P2pError>(1);
         let mut tasks = JoinSet::new();
-
         {
             let me = Arc::clone(self);
-            tasks.spawn(async move {
-                me.read_loop(read_err_tx).await;
-            });
+            tasks.spawn(async move { me.read_loop().await });
         }
         {
             let me = Arc::clone(self);
-            tasks.spawn(async move {
-                me.ping_loop(pong_pending_rx, ping_rx).await;
-            });
+            tasks.spawn(async move { me.ping_loop(pong_pending_rx, ping_rx).await });
         }
-
         for proto in self.running.values() {
             let me = Arc::clone(self);
             let proto_rw = Arc::clone(proto);
-            let run_fn = Arc::clone(&proto.protocol.run);
-            let proto_err_tx = self.proto_err_tx.clone();
             tasks.spawn(async move {
+                let run_fn = Arc::clone(&proto_rw.protocol.run);
                 let res = (run_fn)(
                     Arc::clone(&me) as Arc<dyn Peer>,
-                    Arc::clone(&proto_rw) as Arc<dyn MsgReadWriter>,
+                    proto_rw as Arc<dyn MsgReadWriter>,
                 )
                 .await;
-                let err = match res {
-                    Ok(()) => P2pError::other("protocol returned"),
-                    Err(e) => e,
+                let reason = match res {
+                    Ok(()) => DiscReason::REQUESTED,
+                    Err(err) => {
+                        zdebug!(target: targets::P2P, peer = %me, error = %err, "protocol error");
+                        disc_reason_for_error(&err)
+                    }
                 };
-                let _ = proto_err_tx.send(err).await;
+                me.end(reason, Ending::Local);
             });
         }
 
-        let mut requested = false;
-        let mut reason;
-
         tokio::select! {
+            biased;
+            () = self.ending_set.cancelled() => {}
             Some(err) = werr_rx.recv() => {
                 zdebug!(target: targets::P2P, peer = %self, error = %err, "write error");
-                reason = DiscReason::NETWORK_ERROR;
-            }
-            Some(err) = read_err_rx.recv() => {
-                match err {
-                    P2pError::Disc(r) => {
-                        zdebug!(target: targets::P2P, peer = %self, reason = %r, "remote requested disconnect");
-                        requested = true;
-                        reason = r;
-                    }
-                    other => {
-                        zdebug!(target: targets::P2P, peer = %self, error = %other, "read error");
-                        reason = DiscReason::NETWORK_ERROR;
-                    }
-                }
-            }
-            Some(err) = proto_err_rx.recv() => {
-                reason = disc_reason_for_error(&err);
-                zdebug!(target: targets::P2P, peer = %self, error = %err, reason = %reason, "protocol error");
-            }
-            Some(r) = disc_rx.recv() => {
-                zdebug!(target: targets::P2P, peer = %self, reason = %r, "locally requested disconnect");
-                reason = r;
+                self.end(DiscReason::NETWORK_ERROR, Ending::Local);
             }
         }
-
-        self.rw.close(reason).await;
-        self.closed.cancel();
-
+        let reason = self.finish().await;
         while tasks.join_next().await.is_some() {}
+        reason
+    }
 
-        if requested {
-            reason = DiscReason::REQUESTED;
+    /// Stops the session's tasks and ends its stream on the wire. Call only after [`Self::end`].
+    async fn finish(&self) -> DiscReason {
+        let (reason, how) = *self
+            .ending
+            .get_or_init(|| (DiscReason::REQUESTED, Ending::Local));
+        self.closed.cancel();
+        if let Some(ref rw) = self.rw.rw {
+            match how {
+                Ending::Local => rw.end_with_disc(reason, StreamEnd::Reset).await,
+                Ending::Remote => rw.reset_and_drop().await,
+            }
         }
         reason
     }
@@ -417,14 +392,14 @@ impl ModernPeer {
                     custom_ping_rx = None;
                 }
                 PingEvent::PingTick(true) => {
-                    if let Err(err) = send_empty_list(&**rw, PING_MSG).await {
-                        let _ = self.proto_err_tx.send(err).await;
+                    if send_empty_list(&**rw, PING_MSG).await.is_err() {
+                        self.end(DiscReason::NETWORK_ERROR, Ending::Local);
                         return;
                     }
                 }
                 PingEvent::Pong => {
-                    if let Err(err) = send_empty_list(&**rw, PONG_MSG).await {
-                        let _ = self.proto_err_tx.send(err).await;
+                    if send_empty_list(&**rw, PONG_MSG).await.is_err() {
+                        self.end(DiscReason::NETWORK_ERROR, Ending::Local);
                         return;
                     }
                 }
@@ -432,28 +407,29 @@ impl ModernPeer {
         }
     }
 
-    async fn read_loop(&self, errc: mpsc::Sender<P2pError>) {
+    async fn read_loop(&self) {
         let Some(ref rw) = self.rw.rw else {
-            let _ = errc
-                .send(P2pError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF",
-                )))
-                .await;
+            self.end(DiscReason::NETWORK_ERROR, Ending::Local);
             return;
         };
         loop {
-            let mut msg = match rw.read_msg().await {
-                Ok(m) => m,
-                Err(err) => {
-                    let _ = errc.send(err).await;
-                    return;
+            let res = match rw.read_msg().await {
+                Ok(mut msg) => {
+                    msg.received_at = SystemTime::now();
+                    self.handle(msg).await
                 }
+                Err(err) => Err(err),
             };
-            msg.received_at = SystemTime::now();
-            if let Err(err) = self.handle(msg).await {
-                let _ = errc.send(err).await;
-                return;
+            match res {
+                Ok(()) => {}
+                Err(P2pError::Disc(reason)) => {
+                    zdebug!(target: targets::P2P, peer = %self, reason = %reason, "remote requested disconnect");
+                    return self.end(reason, Ending::Remote);
+                }
+                Err(err) => {
+                    zdebug!(target: targets::P2P, peer = %self, error = %err, "read error");
+                    return self.end(DiscReason::NETWORK_ERROR, Ending::Local);
+                }
             }
         }
     }
@@ -466,8 +442,7 @@ impl ModernPeer {
         }
         if msg.code == DISC_MSG {
             let raw = msg.read_all();
-            let reason = decode_disc_reason_lenient(&raw);
-            return Err(P2pError::Disc(reason));
+            return Err(P2pError::Disc(decode_remote_disc(&raw)));
         }
         if msg.code < LIBP2P_BASE_PROTOCOL_LENGTH {
             return msg.discard();
@@ -505,9 +480,7 @@ impl Peer for ModernPeer {
     }
 
     fn disconnect(&self, reason: DiscReason) {
-        if !self.closed.is_cancelled() {
-            let _ = self.disc_tx.try_send(reason);
-        }
+        self.end(reason, Ending::Local);
     }
 }
 
@@ -517,7 +490,8 @@ pub const LIBP2P_DISC_MSG: u64 = DISC_MSG;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::time::Instant;
 
     use tokio::sync::oneshot;
 
@@ -922,5 +896,274 @@ mod tests {
             assert!(r_dropped.load(Ordering::Acquire));
             assert!(w_dropped.load(Ordering::Acquire));
         }
+    }
+
+    // ----- Scripted remote (go-zenon-v1 `libp2p/readbudget_test.go` harness) -----
+
+    const MIB: usize = 1024 * 1024;
+    const MAX_FRAME: usize = 10 * MIB;
+
+    /// A peer whose remote end is scripted: the test pushes raw frames, sees how many bytes the
+    /// peer consumed, and takes messages out of the `eth` subprotocol one at a time.
+    struct ReadHarness {
+        peer: Arc<ModernPeer>,
+        feed: mpsc::UnboundedSender<Vec<u8>>,
+        consumed: Arc<AtomicU64>,
+        written: Arc<zenon_common::sync::Mutex<Vec<u8>>>,
+        take: mpsc::UnboundedSender<oneshot::Sender<(u64, usize)>>,
+        run: tokio::task::JoinHandle<DiscReason>,
+    }
+
+    struct ScriptedReader {
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+        consumed: Arc<AtomicU64>,
+    }
+
+    impl tokio::io::AsyncRead for ScriptedReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            out: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.pos == self.buf.len() {
+                match self.rx.poll_recv(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                    std::task::Poll::Ready(Some(chunk)) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.remaining());
+            out.put_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            self.consumed.fetch_add(n as u64, Ordering::AcqRel);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct RecordingWriter(Arc<zenon_common::sync::Mutex<Vec<u8>>>);
+
+    impl tokio::io::AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.0.lock().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn frame(code: u64, payload: &[u8]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(8 + payload.len());
+        f.extend_from_slice(&(code as u32).to_be_bytes());
+        f.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    impl ReadHarness {
+        async fn new() -> Self {
+            let (feed, rx) = mpsc::unbounded_channel();
+            let consumed = Arc::new(AtomicU64::new(0));
+            let written = Arc::new(zenon_common::sync::Mutex::new(Vec::new()));
+            let rw = StreamRw::from_parts(
+                Box::new(ScriptedReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                    consumed: Arc::clone(&consumed),
+                }),
+                Box::new(RecordingWriter(Arc::clone(&written))),
+                StreamMeta::default(),
+            );
+            let (take, take_rx) = mpsc::unbounded_channel::<oneshot::Sender<(u64, usize)>>();
+            let take_rx = Arc::new(Mutex::new(take_rx));
+            let proto = Protocol {
+                name: "eth".into(),
+                version: 61,
+                length: 8,
+                run: Arc::new(move |_peer, rw| {
+                    let take_rx = Arc::clone(&take_rx);
+                    Box::pin(async move {
+                        let closed = rw.closed().expect("ProtoRw exposes its closed token");
+                        let mut take_rx = take_rx.lock().await;
+                        loop {
+                            tokio::select! {
+                                () = closed.cancelled() => return Ok(()),
+                                req = take_rx.recv() => {
+                                    let Some(reply) = req else { return Ok(()) };
+                                    let mut msg = rw.read_msg().await?;
+                                    let _ = reply.send((msg.code, msg.read_all().len()));
+                                }
+                            }
+                        }
+                    })
+                }),
+            };
+            let peer = ModernPeer::from_stream(
+                rw,
+                NodeId([7u8; 64]),
+                vec![Cap::new("eth", 61)],
+                "budget".into(),
+                &[proto],
+                false,
+                String::new(),
+            );
+            let (_, never_rx) = mpsc::channel(1);
+            peer.set_ping_rx(never_rx).await;
+            let runner = Arc::clone(&peer);
+            Self {
+                peer,
+                feed,
+                consumed,
+                written,
+                take,
+                run: tokio::spawn(async move { runner.run().await }),
+            }
+        }
+
+        fn send(&self, code: u64, payload: &[u8]) {
+            self.feed.send(frame(code, payload)).unwrap();
+        }
+
+        async fn wait_consumed(&self, want: usize) {
+            let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+            while self.consumed.load(Ordering::Acquire) != want as u64 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "consumed {} bytes, want {want}",
+                    self.consumed.load(Ordering::Acquire)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// The byte count stays put: the reader is parked, not merely slow.
+        async fn assert_parked_at(&self, want: usize) {
+            self.wait_consumed(want).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(self.consumed.load(Ordering::Acquire), want as u64);
+        }
+
+        async fn take_msg(&self) -> (u64, usize) {
+            let (tx, rx) = oneshot::channel();
+            self.take.send(tx).unwrap();
+            tokio::time::timeout(TEST_TIMEOUT, rx)
+                .await
+                .expect("no message was queued")
+                .unwrap()
+        }
+
+        /// Every complete frame the peer has written so far.
+        fn frames_written(&self) -> Vec<(u32, Vec<u8>)> {
+            let raw = self.written.lock().clone();
+            let mut out = Vec::new();
+            let mut rest = raw.as_slice();
+            while rest.len() >= 8 {
+                let code = u32::from_be_bytes(rest[..4].try_into().unwrap());
+                let len = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+                out.push((code, rest[8..8 + len].to_vec()));
+                rest = &rest[8 + len..];
+            }
+            out
+        }
+
+        async fn ended(self) -> (DiscReason, Vec<(u32, Vec<u8>)>) {
+            let written = Arc::clone(&self.written);
+            let reason = tokio::time::timeout(Duration::from_secs(2), self.run)
+                .await
+                .expect("the peer did not end")
+                .unwrap();
+            let me = Self {
+                run: tokio::spawn(async { DiscReason::REQUESTED }),
+                written,
+                peer: self.peer,
+                feed: self.feed,
+                consumed: self.consumed,
+                take: self.take,
+            };
+            (reason, me.frames_written())
+        }
+    }
+
+    /// The reason taken from a remote Disc, as decoded by go-zenon-v1 `p2p.DecodeDiscReason`
+    /// (expected values printed by the real function at 5bc3368). The remote's Disc is not
+    /// answered with one of ours.
+    #[tokio::test]
+    async fn remote_disc_reason_matches_go() {
+        let cases: [(&[u8], u64); 18] = [
+            (&[], 2),
+            (&[0xc0], 0),
+            (&[0xc1, 0x04], 4),
+            (&[0xc1, 0x80], 0),
+            (&[0xc2, 0x03, 0x04], 3),
+            (&[0xc1, 0x03, 0x00], 2),
+            (&[0xc1, 0x00], 2),
+            (&[0xc1, 0xc0], 2),
+            (&[0x04], 4),
+            (&[0x80], 0),
+            (&[0x00], 2),
+            (&[0x81, 0x04], 2),
+            (&[0xc2, 0x81, 0x81], 129),
+            (&[0xc2, 0x82, 0x04], 2),
+            (&[0xc3, 0x82, 0x01, 0x00], 2),
+            (&[0x81, 0xff], 255),
+            (&[0xc4, 0xc3, 0x01, 0x02, 0x03], 2),
+            (&[0xc1], 2),
+        ];
+        for (payload, want) in cases {
+            let h = ReadHarness::new().await;
+            h.send(DISC_MSG, payload);
+            let (reason, written) = h.ended().await;
+            assert_eq!(reason, DiscReason(want), "payload {payload:02x?}");
+            assert!(written.is_empty(), "payload {payload:02x?} was answered");
+        }
+    }
+
+    /// How a session ends (`libp2pPeer.Disconnect`, go-zenon-v1 `libp2p/peer.go`): the first
+    /// cause wins, and every local cause is announced with a `Disc`, a dead stream included.
+    #[tokio::test]
+    async fn session_end_announces_the_first_local_cause() {
+        let disc = |reason: u8| vec![(DISC_MSG as u32, vec![0xc1, reason])];
+
+        let h = ReadHarness::new().await;
+        h.peer.disconnect(DiscReason::USELESS_PEER);
+        h.peer.disconnect(DiscReason::QUITTING);
+        assert_eq!(h.ended().await, (DiscReason::USELESS_PEER, disc(3)));
+
+        // The remote end is gone.
+        let mut h = ReadHarness::new().await;
+        h.feed = mpsc::unbounded_channel().0;
+        assert_eq!(h.ended().await, (DiscReason::NETWORK_ERROR, disc(1)));
+
+        // The subprotocol handler returned without an error.
+        let mut h = ReadHarness::new().await;
+        h.take = mpsc::unbounded_channel().0;
+        assert_eq!(
+            h.ended().await,
+            (
+                DiscReason::REQUESTED,
+                vec![(DISC_MSG as u32, vec![0xc1, 0x80])]
+            )
+        );
     }
 }

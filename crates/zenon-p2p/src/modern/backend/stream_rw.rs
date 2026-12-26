@@ -22,12 +22,14 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex as SyncMutex;
 
+use super::peer::DISC_WRITE_TIMEOUT;
 use super::server::{FRAME_READ_TIMEOUT, FRAME_WRITE_TIMEOUT};
+use crate::legacy::DISC_MSG;
 use crate::message::{BoxFuture, Msg, MsgPayload, MsgReadWriter, MsgReader, MsgWriter};
 use crate::modern::multiaddr::Multiaddr;
 use crate::modern::noise::ModernPeerId;
 use crate::modern::yamux::YamuxStream;
-use crate::peer_error::P2pError;
+use crate::peer_error::{encode_disc_reason, DiscReason, P2pError};
 
 /// Maximum payload size accepted in a single `/znn/eth/1` frame (10 MiB).
 pub const MAX_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
@@ -492,6 +494,15 @@ impl<S: EthStreamIo> Future for StreamDriver<S> {
     }
 }
 
+/// How [`StreamRw::end_with_disc`] ends the stream after its `Disc` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamEnd {
+    /// Half-close (`stream.Close()`), used to refuse a stream.
+    Fin,
+    /// Abort both directions (`stream.Reset()`).
+    Reset,
+}
+
 struct DeadlineState {
     wlimit: Option<Instant>,
     tx: watch::Sender<Option<Instant>>,
@@ -627,34 +638,30 @@ impl StreamRw {
         }
     }
 
-    /// Gracefully closes the stream (`stream.Close()`): bounds `w.close()` by remaining
-    /// `wlimit` / `DISC_WRITE_TIMEOUT`, always cancels `reset_token`, and ensures the
-    /// underlying stream is dropped so stalled streams never hang teardown.
-    pub async fn close_graceful(&self) {
-        let _wg = self.wmu.lock().await;
-        let close_budget = {
-            let d = self.dmu.lock();
-            match d.wlimit {
-                Some(lim) => lim.saturating_duration_since(Instant::now()),
-                None => super::peer::DISC_WRITE_TIMEOUT,
-            }
-        };
-        if !close_budget.is_zero() && !self.reset_token.is_cancelled() && !*self.done_rx.borrow() {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if self
-                .close_tx
-                .send(CloseReq { reply: reply_tx })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(close_budget, reply_rx).await;
+    /// Tells the remote `reason` and ends the stream (`writeStreamDisc` + `Close` / `Reset`).
+    ///
+    /// Best effort within [`DISC_WRITE_TIMEOUT`]. When another write holds `wmu` the frame is
+    /// skipped and the stream is reset, so ending a session never waits for a stalled write.
+    pub(crate) async fn end_with_disc(&self, reason: DiscReason, end: StreamEnd) {
+        if let Ok(_wg) = self.wmu.try_lock() {
+            let deadline = Instant::now() + DISC_WRITE_TIMEOUT;
+            self.limit_write_deadline(deadline);
+            let disc = Msg::from_bytes(DISC_MSG, encode_disc_reason(reason));
+            let sent = self.write_locked(disc).await.is_ok();
+            if sent && end == StreamEnd::Fin {
+                return self.fin_locked(deadline).await;
             }
         }
-        self.reset_token.cancel();
-        let mut rx = self.done_rx.clone();
-        if !*rx.borrow() {
-            let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+        self.reset_and_drop().await;
+    }
+
+    /// Half-closes the stream and drops it, resetting it instead once `deadline` passes.
+    async fn fin_locked(&self, deadline: Instant) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.close_tx.try_send(CloseReq { reply: reply_tx }).is_ok() {
+            let _ = tokio::time::timeout_at(deadline.into(), reply_rx).await;
         }
+        self.reset_and_drop().await;
     }
 
     /// Immediately resets the stream, unblocking any in-flight read/write (`stream.Reset()`)
@@ -693,107 +700,113 @@ impl MsgReader for StreamRw {
 }
 
 impl MsgWriter for StreamRw {
-    fn write_msg(&self, mut msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
+    fn write_msg(&self, msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
         Box::pin(async move {
             let _wg = self.wmu.lock().await;
+            self.write_locked(msg).await
+        })
+    }
+}
 
-            // Validate payload BEFORE writing anything to the stream (matching Go stream_rw.go:143-152).
-            let payload = msg.read_all();
-            if payload.len() > MAX_MESSAGE_SIZE as usize {
-                return Err(P2pError::other(format!(
-                    "message too large: payload exceeds {MAX_MESSAGE_SIZE} bytes"
-                )));
-            }
-            if msg.size as usize != payload.len() {
-                return Err(P2pError::other(format!(
-                    "declared message size {} does not match payload length {}",
-                    msg.size,
-                    payload.len()
-                )));
-            }
+impl StreamRw {
+    /// Writes one frame. The caller holds `wmu`.
+    async fn write_locked(&self, mut msg: Msg) -> Result<(), P2pError> {
+        // Validate payload BEFORE writing anything to the stream (matching Go stream_rw.go:143-152).
+        let payload = msg.read_all();
+        if payload.len() > MAX_MESSAGE_SIZE as usize {
+            return Err(P2pError::other(format!(
+                "message too large: payload exceeds {MAX_MESSAGE_SIZE} bytes"
+            )));
+        }
+        if msg.size as usize != payload.len() {
+            return Err(P2pError::other(format!(
+                "declared message size {} does not match payload length {}",
+                msg.size,
+                payload.len()
+            )));
+        }
 
-            if self.reset_token.is_cancelled() || *self.done_rx.borrow() {
-                return Err(P2pError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "stream closed",
-                )));
-            }
+        if self.reset_token.is_cancelled() || *self.done_rx.borrow() {
+            return Err(P2pError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream closed",
+            )));
+        }
 
-            // Lock order: wmu -> dmu (brief read, dropped BEFORE .await!).
-            let (mut effective_deadline, mut watch_rx) = {
-                let d = self.dmu.lock();
-                let default_dl = Instant::now() + FRAME_WRITE_TIMEOUT;
-                let eff = match d.wlimit {
-                    Some(lim) if lim < default_dl => lim,
-                    _ => default_dl,
-                };
-                (eff, d.tx.subscribe())
+        // Lock order: wmu -> dmu (brief read, dropped BEFORE .await!).
+        let (mut effective_deadline, mut watch_rx) = {
+            let d = self.dmu.lock();
+            let default_dl = Instant::now() + FRAME_WRITE_TIMEOUT;
+            let eff = match d.wlimit {
+                Some(lim) if lim < default_dl => lim,
+                _ => default_dl,
             };
+            (eff, d.tx.subscribe())
+        };
 
-            let mut frame = Vec::with_capacity(8 + payload.len());
-            frame.extend_from_slice(&(msg.code as u32).to_be_bytes());
-            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            frame.extend_from_slice(&payload);
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&(msg.code as u32).to_be_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
 
-            let (reply_tx, mut reply_rx) = oneshot::channel();
-            if self
-                .write_tx
-                .send(WriteReq {
-                    frame,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                return Err(P2pError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "stream closed",
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        if self
+            .write_tx
+            .send(WriteReq {
+                frame,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err(P2pError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream closed",
+            )));
+        }
+
+        loop {
+            let rem = effective_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break Err(P2pError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "write deadline exceeded",
                 )));
             }
-
-            loop {
-                let rem = effective_deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
+            tokio::select! {
+                biased;
+                _ = self.reset_token.cancelled() => {
+                    break Err(P2pError::Io(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "stream reset",
+                    )));
+                }
+                res = &mut reply_rx => {
+                    break match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err(P2pError::Io(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "stream closed",
+                        ))),
+                    };
+                }
+                _ = tokio::time::sleep(rem) => {
                     break Err(P2pError::Io(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "write deadline exceeded",
                     )));
                 }
-                tokio::select! {
-                    biased;
-                    _ = self.reset_token.cancelled() => {
-                        break Err(P2pError::Io(io::Error::new(
-                            io::ErrorKind::ConnectionReset,
-                            "stream reset",
-                        )));
-                    }
-                    res = &mut reply_rx => {
-                        break match res {
-                            Ok(inner) => inner,
-                            Err(_) => Err(P2pError::Io(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "stream closed",
-                            ))),
-                        };
-                    }
-                    _ = tokio::time::sleep(rem) => {
-                        break Err(P2pError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "write deadline exceeded",
-                        )));
-                    }
-                    changed = watch_rx.changed() => {
-                        if changed.is_ok() {
-                            if let Some(new_lim) = *watch_rx.borrow() {
-                                if new_lim < effective_deadline {
-                                    effective_deadline = new_lim;
-                                }
+                changed = watch_rx.changed() => {
+                    if changed.is_ok() {
+                        if let Some(new_lim) = *watch_rx.borrow() {
+                            if new_lim < effective_deadline {
+                                effective_deadline = new_lim;
                             }
                         }
                     }
                 }
             }
-        })
+        }
     }
 }
 
