@@ -1,0 +1,232 @@
+//! A zenon-rs node (chain, consensus, verifier, supervisor, chain bridge) that is driven one
+//! momentum at a time. `tests/v1_execution_chains.rs` imports recorded go-zenon-v1 chains with it;
+//! the lockstep node in `tools/go-oracle/execdiff/rsnode` includes this file and adds pillars.
+//! The wiring is the one of `Zenon::assemble`, over an in-memory store and a mock clock.
+
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde_json::Value;
+use zenon_chain::Chain;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::params::ProtocolParams;
+use zenon_common::storage::KvRead;
+use zenon_common::time::{Clock, MockClock};
+use zenon_common::types::Address;
+use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
+use zenon_genesis::{check_genesis, decode_genesis_config_json, new_genesis_with_params};
+use zenon_nom::{decode_account_block, decode_detailed_momentum, encode_detailed_momentum};
+use zenon_protocol::{new_chain_bridge_with_clock, tokio_now, ChainManager, ProtocolError};
+use zenon_store::{StoreConfig, VersionedStore};
+use zenon_vm::verifier::{
+    new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
+};
+use zenon_vm::{
+    canonical_base_plasma_with_params, new_supervisor_with_params, Supervisor, VmExecError,
+};
+
+// The import test uses only a part of what the lockstep node needs.
+#[allow(dead_code)]
+pub struct Node {
+    _dir: ScratchDir,
+    pub params: Arc<ProtocolParams>,
+    pub clock: Arc<MockClock>,
+    pub chain: Arc<Chain>,
+    pub consensus: Arc<ConsensusImpl>,
+    pub supervisor: Arc<Supervisor>,
+    bridge: Box<dyn ChainManager>,
+}
+
+/// Protocol parameters as `rustParams` in `tools/go-oracle/execdiff/driver/setup.go` writes them.
+fn protocol_params(p: &Value, clock: Arc<MockClock>) -> ProtocolParams {
+    let int = |k: &str| {
+        p[k].as_i64()
+            .unwrap_or_else(|| panic!("integer parameter {k} missing"))
+    };
+    let uint = |k: &str| {
+        p[k].as_u64()
+            .unwrap_or_else(|| panic!("integer parameter {k} missing"))
+    };
+    let size = |k: &str| usize::try_from(uint(k)).expect("size parameter");
+    let address = |k: &str| {
+        let hex = p[k]
+            .as_str()
+            .unwrap_or_else(|| panic!("address parameter {k} missing"));
+        Address::from_bytes(&decode_hex(hex).expect("hex address")).expect("20-byte address")
+    };
+
+    let mut x = ProtocolParams::alphanet();
+    x.clock = clock as Arc<dyn Clock>;
+    x.spork_address = Some(address("spork_address"));
+    x.community_spork_address = address("community_spork_address");
+    x.community_spork_address_start_height = uint("comm_start");
+    x.community_spork_address_end_height = uint("comm_end");
+    x.community_spork_address_renewal_start_height = uint("comm_renewal_start");
+    x.community_spork_address_renewal_end_height = uint("comm_renewal_end");
+    x.spork_min_height_delay = uint("spork_delay");
+    x.momentums_per_epoch = int("momentums_per_epoch");
+    x.update_min_num_momentums = uint("update_min");
+    x.reward_time_limit = int("reward_time_limit");
+    x.max_reward_epochs_per_call = size("max_reward_epochs_per_call");
+    x.accelerator_duration = int("accelerator_duration");
+    x.accelerator_project_voting_period = int("accelerator_voting");
+    x.max_blocks_per_update = size("max_blocks_per_update");
+    x.pillar_epoch_lock_time = int("pillar_lock");
+    x.pillar_epoch_revoke_time = int("pillar_revoke");
+    x.sentinel_lock_time_window = int("sentinel_lock");
+    x.sentinel_revoke_time_window = int("sentinel_revoke");
+    x.stake_time_unit_sec = int("stake_unit");
+    x.stake_time_min_sec = int("stake_min");
+    x.stake_time_max_sec = int("stake_max");
+    x.fuse_expiration = uint("fuse_expiration");
+    x.initial_bridge_administrator = address("bridge_admin");
+    x.min_guardians = size("min_guardians");
+    x.max_guardians = size("max_guardians");
+    x.min_administrator_delay = uint("admin_delay");
+    x.min_soft_delay = uint("soft_delay");
+    x.min_unhalt_duration_in_momentums = uint("unhalt");
+    x.epoch_duration = Duration::from_secs(uint("epoch_duration"));
+    x.receiver_mismatch_enforcement_height = uint("receiver_mismatch");
+    x
+}
+
+impl Node {
+    /// Starts a node at the given genesis (go-zenon-v1 genesis JSON).
+    pub fn start(params: &Value, genesis_json: &str) -> Result<Self, String> {
+        let genesis_time = params["genesis_time"]
+            .as_i64()
+            .ok_or("genesis_time missing")?;
+        let clock = Arc::new(MockClock::from_unix(genesis_time));
+        let params = Arc::new(protocol_params(params, Arc::clone(&clock)));
+        let config = decode_genesis_config_json(genesis_json.as_bytes())
+            .map_err(|e| format!("genesis decode: {e}"))?;
+        check_genesis(Some(&config)).map_err(|e| format!("genesis check: {e}"))?;
+        let genesis = new_genesis_with_params(&config, Arc::clone(&params));
+
+        let dir = ScratchDir::new("v1-execution").map_err(|e| e.to_string())?;
+        let store = VersionedStore::open_mem(dir.path(), StoreConfig::default())
+            .map_err(|e| e.to_string())?;
+        let chain = Chain::with_params(
+            store,
+            "v1-execution",
+            true,
+            Some(genesis),
+            Arc::clone(&params),
+        );
+        let consensus =
+            ConsensusImpl::from_chain_with_params(Arc::clone(&chain), Arc::clone(&params), true);
+        let plasma_params = Arc::clone(&params);
+        let base_plasma: CanonicalBasePlasmaFunc = Arc::new(move |context, block| {
+            let context = context.ok_or_else(|| VerifierError::Other("chain missing".into()))?;
+            canonical_base_plasma_with_params(context, block, Arc::clone(&plasma_params)).map_err(
+                |e| match e {
+                    VmExecError::Verifier(v) => v,
+                    other => VerifierError::Other(other.to_string()),
+                },
+            )
+        });
+        let verifier: Arc<dyn Verifier> = Arc::new(new_verifier_with_params(
+            Arc::clone(&chain),
+            Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
+            base_plasma,
+            Arc::clone(&params),
+        ));
+        let supervisor = Arc::new(new_supervisor_with_params(
+            Some(Arc::clone(&chain)),
+            Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
+            Arc::clone(&params),
+        ));
+        let bridge = Box::new(new_chain_bridge_with_clock(
+            Arc::clone(&chain),
+            Arc::clone(&consensus) as Arc<dyn ConsensusVerifier>,
+            verifier,
+            Arc::clone(&supervisor),
+            Arc::new(|what: &str, e: &ProtocolError| eprintln!("fatal: {what}: {e}")),
+            tokio_now(),
+        ));
+        chain.init().map_err(|e| format!("chain init: {e}"))?;
+        consensus
+            .init()
+            .map_err(|e| format!("consensus init: {e}"))?;
+        chain.start().map_err(|e| format!("chain start: {e}"))?;
+        consensus
+            .start()
+            .map_err(|e| format!("consensus start: {e}"))?;
+        Ok(Self {
+            _dir: dir,
+            params,
+            clock,
+            chain,
+            consensus,
+            supervisor,
+            bridge,
+        })
+    }
+
+    /// Imports one momentum from its wire bytes, as the sync path does: every signature, plasma
+    /// amount, contract receive and `ChangesHash` in it is recomputed and compared.
+    pub fn import(&self, wire: &[u8]) -> Result<(), String> {
+        let detailed = decode_detailed_momentum(wire).map_err(|e| format!("decode: {e}"))?;
+        if encode_detailed_momentum(&detailed).map_err(|e| e.to_string())? != wire {
+            return Err("encoding the decoded momentum gives other bytes".into());
+        }
+        let expected = detailed.momentum.identifier();
+        let time = detailed
+            .momentum
+            .timestamp_time()
+            .duration_since(UNIX_EPOCH);
+        let time = time.map_err(|e| e.to_string())?.as_secs();
+        self.clock
+            .set_unix(i64::try_from(time).map_err(|e| e.to_string())?);
+        if let (_, Some(e)) = self.bridge.insert_chain(&[Arc::new(detailed)]) {
+            return Err(e.to_string());
+        }
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or("no frontier store")?;
+        let frontier = store.identifier().map_err(|e| e.to_string())?;
+        if frontier != expected {
+            return Err(format!(
+                "imported {expected:?}, but the frontier is {frontier:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates a user block and adds it to the account pool, as for a block from a peer.
+    pub fn submit(&self, wire: &[u8]) -> Result<(), String> {
+        let mut block = decode_account_block(wire).map_err(|e| format!("decode: {e}"))?;
+        let transaction = self
+            .supervisor
+            .apply_block(&mut block)
+            .map_err(|e| e.to_string())?;
+        let insert = self.chain.acquire_insert("v1-execution submit");
+        let added = self
+            .chain
+            .add_account_block_transaction(&insert, transaction);
+        insert.unlock();
+        added.map_err(|e| format!("pool: {e}"))
+    }
+
+    /// Passes every entry of the frontier state to `line` as "hexkey hexvalue\n", in key order,
+    /// and returns their number.
+    pub fn dump(&self, mut line: impl FnMut(&str)) -> Result<u64, String> {
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or("no frontier store")?;
+        let mut entries = 0;
+        for entry in store.kv().iter_prefix(&[]).map_err(|e| e.to_string())? {
+            let (key, value) = entry.map_err(|e| e.to_string())?;
+            line(&format!(
+                "{} {}\n",
+                encode_hex(key.as_ref()),
+                encode_hex(value.as_ref())
+            ));
+            entries += 1;
+        }
+        Ok(entries)
+    }
+}
