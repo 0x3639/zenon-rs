@@ -1,7 +1,7 @@
 //! Momentums waiting for the importer, bounded by number and by memory.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -138,18 +138,18 @@ impl BlockCache {
 
     /// Picks the hashes of `line`, the front of the queue, that were turned away and would be
     /// again: what is cached below them leaves no room. The first is never held back.
-    pub(super) fn without_room(&self, line: &[(u64, Hash)]) -> Vec<Hash> {
+    pub(super) fn without_room(&self, line: &[(u64, Hash)]) -> HashSet<Hash> {
+        let mut waiting = HashSet::new();
         if self.turned_away.is_empty() {
-            return Vec::new();
+            return waiting;
         }
         let mut below = 0;
-        let mut waiting = Vec::new();
         for (at, (_, hash)) in line.iter().enumerate() {
             if let Some(cached) = self.blocks.get(hash) {
                 below += cached.bytes;
             } else if let Some(&bytes) = self.turned_away.get(hash) {
                 if at > 0 && bytes > BLOCK_CACHE_MAX_BYTES.saturating_sub(below) {
-                    waiting.push(*hash);
+                    waiting.insert(*hash);
                 }
             }
         }

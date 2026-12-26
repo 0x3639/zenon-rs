@@ -71,7 +71,8 @@ fn cached_bytes(f: &Fixture) -> u64 {
 
 /// The positions that are not asked for until something below them is imported.
 fn deferred(f: &Fixture) -> Vec<usize> {
-    let hashes = f.window(|window| {
+    // A set: it is asked about every hash of the line.
+    let hashes: HashSet<Hash> = f.window(|window| {
         let line: Vec<(u64, Hash)> = window.order.iter().map(|(&at, &hash)| (at, hash)).collect();
         window.cache.without_room(&line)
     });
