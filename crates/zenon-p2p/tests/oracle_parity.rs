@@ -461,6 +461,7 @@ struct P2pOracleFile {
     discv4_packets: Vec<Discv4PacketVector>,
     proto_handshakes: Vec<ProtoHandshakeVector>,
     disc_reasons: Vec<DiscReasonVector>,
+    disc_reason_decode_cases: Vec<DiscReasonDecodeCase>,
     node_rlp_cases: Vec<NodeRlpCase>,
     nodedb_keys: Vec<NodeDbKeyCase>,
     nodedb_varints: Vec<NodeDbVarintCase>,
@@ -525,7 +526,17 @@ struct ProtoHandshakeVector {
 #[derive(Debug, Deserialize)]
 struct DiscReasonVector {
     code: u64,
+    name: String,
     rlp_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscReasonDecodeCase {
+    name: String,
+    input_hex: String,
+    decode_bytes_reason: u64,
+    decode_bytes_error: Option<String>,
+    decode_reader_reason: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -796,23 +807,56 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
         assert_eq!(dec, hs, "protoHandshake decode mismatch for {}", v.name);
     }
 
-    // 2. DiscReason RLP parity
+    // 2. DiscReason RLP + String parity. go-zenon-v1 has the same names in lower case and other
+    // words for a reason without a name.
     assert_eq!(oracle.disc_reasons.len(), 15);
     for v in &oracle.disc_reasons {
         let reason = DiscReason(v.code);
+        if v.code < DiscReason::DECLARED_COUNT as u64 {
+            let name = v.name.to_lowercase();
+            assert_eq!(reason.to_string(), name, "DiscReason({}) name", v.code);
+        }
         let enc = encode_disc_reason(reason);
         assert_eq!(encode_hex(&enc), v.rlp_hex, "DiscReason({}) encode", v.code);
         assert_eq!(decode_disc_reason(&enc).unwrap(), reason);
         assert_eq!(decode_disc_reason_lenient(&enc), reason);
     }
 
-    // 3. Node RLP + enode URL parity. go-zenon-v1 refuses the record of a node without an address,
-    // which tests/oracle_disc_reasons.rs covers.
+    // 3. DiscReason strict vs lenient edge-case decode parity. The vectors are those of go-zenon.
+    // What go-zenon-v1 reads otherwise is left out; `peer_error.rs` tests it.
+    let lenient_differs = [
+        "trailing_byte_c10300",
+        "truncated_list_c203",
+        "non_list_03",
+        "empty_bytes",
+    ];
+    let strict_differs = ["extra_list_element_c20304", "empty_list_c0", "non_list_03"];
+    assert_eq!(oracle.disc_reason_decode_cases.len(), 8);
+    for c in &oracle.disc_reason_decode_cases {
+        let raw = decode_hex(&c.input_hex).unwrap();
+        let name = c.name.as_str();
+        if !lenient_differs.contains(&name) {
+            let want = DiscReason(c.decode_reader_reason);
+            assert_eq!(decode_disc_reason_lenient(&raw), want, "lenient {name}");
+        }
+        if !strict_differs.contains(&name) {
+            let valid = c.decode_bytes_error.is_none();
+            let want = valid.then_some(DiscReason(c.decode_bytes_reason));
+            assert_eq!(decode_disc_reason(&raw).ok(), want, "strict {name}");
+        }
+    }
+
+    // 4. Node RLP + enode URL parity. go-zenon-v1 refuses the record of a node without an address.
     let (with_address, without): (Vec<_>, Vec<_>) = oracle
         .node_rlp_cases
         .iter()
         .partition(|c| !c.ip_hex.is_empty());
     assert_eq!((with_address.len(), without.len()), (4, 1));
+    for c in without {
+        let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
+        let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice());
+        assert!(decoded.is_err(), "Node::decode {}: {decoded:?}", c.name);
+    }
     for c in with_address {
         let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
         let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice())
