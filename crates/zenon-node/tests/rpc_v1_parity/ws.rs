@@ -434,6 +434,8 @@ server_tests! {
     upgrades_from_listed_origins => "listed",
     upgrades_from_every_origin => "open",
     frames_and_calls => "frames",
+    subscription_limits => "limits",
+    subscription_events => "events",
 }
 
 #[test]

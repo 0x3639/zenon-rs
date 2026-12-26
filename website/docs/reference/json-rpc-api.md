@@ -30,6 +30,9 @@ Supported subscription topics:
 - `accountBlocksByAddress` (`["accountBlocksByAddress", "z1..."]`)
 - `unreceivedAccountBlocksByAddress` (`["unreceivedAccountBlocksByAddress", "z1..."]`)
 
+Every notification carries the events of one momentum, as a list. A connection may be 256
+notifications behind; further ones are lost, so a client that reads slowly should compare heights.
+
 ## RPC Namespaces
 
 | Namespace | Key Methods |

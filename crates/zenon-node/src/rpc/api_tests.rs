@@ -31,7 +31,7 @@ use crate::rpc::api::ledger_types::{
 use crate::rpc::api::stats::{remote_host, StatsApi};
 use crate::rpc::api::subscribe::{
     account_block_events, AccountBlock as SubAccountBlock, Momentum as SubMomentum,
-    SubscribeServer, ERR_SUBSCRIBE_SERVER_STOPPED, ERR_SUBSCRIPTION_LIMIT_REACHED,
+    SubscribeServer, ERR_SUBSCRIPTION_LIMIT_REACHED,
 };
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE};
 use crate::rpc::apis::get_apis;
@@ -386,7 +386,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
     // Per-instance SubscribeServer (zero global singleton!)
     let sub_srv = SubscribeServer::new(Arc::clone(&chain));
     sub_srv.set_max_subscriptions(2);
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let rpc_srv = Server::new();
@@ -424,9 +423,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
         .err()
         .expect("expected global subscription limit error");
     assert_eq!(err.message(), ERR_SUBSCRIPTION_LIMIT_REACHED);
-
-    // Wait briefly for worker to install both subscriptions
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Emit a momentum containing a send block from addr_a -> addr_b
     let send = NomAccountBlock {
@@ -468,7 +464,6 @@ async fn test_subscribe_server_end_to_end_and_limits() {
 
     // Unsubscribe frees global slot
     unrecv_sub.unsubscribe().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let all_sub = client
         .subscribe::<Vec<SubAccountBlock>>("ledger", vec![json!("allAccountBlocks")], 4)
         .await
@@ -476,14 +471,13 @@ async fn test_subscribe_server_end_to_end_and_limits() {
     all_sub.unsubscribe().await;
     m_sub.unsubscribe().await;
 
-    // Stopping SubscribeServer rejects new subscriptions cleanly
-    sub_srv.stop().await.unwrap();
-    let stopped_err = client
+    // A client may subscribe after the stop, although nothing will come up.
+    sub_srv.stop();
+    let late = client
         .subscribe::<Vec<SubMomentum>>("ledger", vec![json!("momentums")], 4)
         .await
-        .err()
-        .expect("stopped subscribe server must reject");
-    assert_eq!(stopped_err.message(), ERR_SUBSCRIBE_SERVER_STOPPED);
+        .unwrap();
+    late.unsubscribe().await;
 
     client.close().await;
     rpc_srv.stop();
@@ -776,7 +770,6 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
     let mock = new_mock_zenon();
     let chain = mock.chain();
     let sub_srv = SubscribeServer::new(Arc::clone(&chain));
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -853,7 +846,7 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
     sub.unsubscribe().await;
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -861,7 +854,6 @@ async fn test_ledger_methods_and_subscriptions_coexist_and_pagination() {
 async fn test_phase6_l1_null_positional_args_on_real_apis() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -917,7 +909,7 @@ async fn test_phase6_l1_null_positional_args_on_real_apis() {
 
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -925,7 +917,6 @@ async fn test_phase6_l1_null_positional_args_on_real_apis() {
 async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -969,7 +960,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
 
     client.close().await;
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }
 
@@ -1010,7 +1001,6 @@ async fn test_phase6_l3_genesis_paired_account_block_data_is_null() {
 async fn test_phase6_l7_publish_raw_transaction_deep_descendants_over_rpc() {
     let mock = new_mock_zenon();
     let sub_srv = SubscribeServer::new(mock.chain());
-    sub_srv.init().unwrap();
     sub_srv.start().unwrap();
 
     let z: Arc<dyn crate::zenon::Zenon> = mock.clone();
@@ -1061,6 +1051,6 @@ async fn test_phase6_l7_publish_raw_transaction_deep_descendants_over_rpc() {
     }
 
     srv.stop();
-    sub_srv.stop().await.unwrap();
+    sub_srv.stop();
     mock.stop_panic();
 }

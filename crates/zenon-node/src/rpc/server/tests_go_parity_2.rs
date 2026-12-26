@@ -123,7 +123,7 @@ impl RpcService for BasicSvc {
         builder.method("ok", |_ctx, _args| Ok(json!("ok")));
         builder.subscription("events", 1, |ctx, _args| {
             let n = ctx.notifier().unwrap();
-            Ok(n.create_subscription())
+            n.create_subscription()
         });
     }
 }
@@ -465,15 +465,8 @@ async fn test_marshal_error_does_not_tear_down_codec() {
     let mut cr = BufReader::new(cr);
     let codec = StreamCodec::new(sr, sw, "marshal-err");
 
-    let notifier = crate::rpc::server::Notifier::new(
-        Arc::clone(&codec) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "test",
-    );
-    let sub = notifier.create_subscription();
-    notifier.activate().await.unwrap();
-
-    let err = notifier.notify(&sub.id, &Unserializable).await.unwrap_err();
+    // Only what has been encoded can be handed over for sending.
+    let err = RawJson::from_serialize(&Unserializable).unwrap_err();
     assert!(err.to_string().contains("unsupported type"));
     assert!(
         !codec.closed().is_cancelled(),

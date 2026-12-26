@@ -24,6 +24,8 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 )
 
 // vecWSFrame is one frame. What the client sends is masked with vecWSMask; its payload is Text or
@@ -428,6 +430,8 @@ func TestWriteRPCWSVectors(t *testing.T) {
 		}),
 		"open":   vecWSServe(t, nil, &vecWSServer{Origins: []string{"none", "*"}}, func(w *vecWS) { w.origins("https://evil.example", "", "\xff", " x ") }),
 		"frames": vecWSServe(t, nil, &vecWSServer{Origins: []string{}}, vecWSFrames),
+		"limits": vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxPerConn: 2, MaxGlobal: 3}, vecWSLimits),
+		"events": vecWSEvents(t),
 	}}
 	file.Origins, file.OriginRules = vecWSOrigins()
 	var buf bytes.Buffer
@@ -644,6 +648,101 @@ func vecWSFrames(w *vecWS) {
 		vecOK(w.t, w.srv.Stop())
 		w.untilClosed(vecWSStep{Stop: true})
 		w.untilClosed(vecWSStep{Conn: 1})
+	})
+}
+
+func vecWSLimits(w *vecWS) {
+	w.talk(vecWSCase{Name: "limits", Conns: 2}, func() {
+		w.subscribe(0, `["momentums"]`)
+		w.subscribe(0, `["momentums"]`)
+		w.subscribe(0, `["momentums"]`) // per connection
+		w.subscribe(0, `["x"]`)
+		w.subscribe(1, `["allAccountBlocks"]`)
+		w.subscribe(1, `["allAccountBlocks"]`) // global
+		w.subscribe(0, `["momentums"]`)        // both
+		w.call(0, "ledger.unsubscribe", `["<sub2>"]`)
+		w.subscribe(1, `["momentums"]`)
+		w.subscribe(0, `["momentums"]`)
+		w.call(1, "ledger.unsubscribe", `["<sub3>"]`)
+		w.step(1, text(`[{"id":1,"method":"ledger.subscribe","params":["momentums"]},{"id":2,"method":"ledger.subscribe","params":["momentums"]}]`))
+	})
+}
+
+func vecWSEvents(t *testing.T) *vecWSServer {
+	alice, bob, carol, prod := makeKey(10), makeKey(11), makeKey(12), makeKey(1)
+	gen := vecLedgerGenesis(t, alice, bob, prod)
+	e := newVecEnv(t, gen.Detailed.Momentum, gen.MomentumPatch)
+	defer e.close()
+	e.out.SporkAddress = vecHex(makeKey(40).addr.Bytes())
+	frontier := func(a types.Address) types.Hash {
+		ms, rel := e.mp.GetFrontierMomentumStore()
+		defer rel()
+		id, err := ms.GetAccountStore(a).Identifier()
+		vecOK(t, err)
+		return id.Hash
+	}
+	deposit, err := abi_common.CommonABI().PackMethod("DepositQsr")
+	vecOK(t, err)
+	withdraw, err := abi_common.CommonABI().PackMethod("WithdrawQsr")
+	vecOK(t, err)
+
+	return vecWSServe(t, e, &vecWSServer{Origins: []string{}}, func(w *vecWS) {
+		g := gen.Detailed.Momentum
+		by := func(stream string, a types.Address) string { return fmt.Sprintf(`["%s","%s"]`, stream, a) }
+		const own, unreceived = "accountBlocksByAddress", "unreceivedAccountBlocksByAddress"
+		w.talk(vecWSCase{Name: "every stream", Conns: 4}, func() {
+			w.subscribe(0, `["momentums"]`)
+			w.subscribe(0, `["allAccountBlocks"]`)
+			w.subscribe(0, by(own, alice.addr))
+			w.subscribe(0, by(unreceived, bob.addr))
+			w.subscribe(1, by(unreceived, alice.addr))
+			w.subscribe(1, by(own, types.PillarContract))
+			w.subscribe(2, by(unreceived, types.PillarContract))
+			w.subscribe(2, by(own, carol.addr))
+			w.subscribe(3, by(unreceived, types.ZeroAddress))
+			w.subscribe(3, by(own, types.ZeroAddress))
+
+			// Two sends of alice, one to bob and one to the pillar contract.
+			a2 := e.userBlock(alice, 2, frontier(alice.addr), g, nom.AccountBlock{
+				BlockType: nom.BlockTypeUserSend, ToAddress: bob.addr, Amount: u256(1000),
+				TokenStandard: types.ZnnTokenStandard, FusedPlasma: 30_000,
+			})
+			a3 := e.userBlock(alice, 3, a2.Hash, g, nom.AccountBlock{
+				BlockType: nom.BlockTypeUserSend, ToAddress: types.PillarContract, Amount: u256(5_000_000_000),
+				TokenStandard: types.QsrTokenStandard, Data: deposit, FusedPlasma: 105_000,
+			})
+			m2 := w.commit([]int{4, 0, 1, 0}, a2, a3)
+			// bob receives, the contract receives, alice sends to herself.
+			b2 := e.userBlock(bob, 2, frontier(bob.addr), m2, nom.AccountBlock{
+				BlockType: nom.BlockTypeUserReceive, FromBlockHash: a2.Hash, FusedPlasma: 21_000,
+			})
+			dep := e.contractReceive(types.PillarContract, a3.Hash, m2)
+			a4 := e.userBlock(alice, 4, a3.Hash, m2, nom.AccountBlock{BlockType: nom.BlockTypeUserSend, ToAddress: alice.addr, FusedPlasma: 21_000})
+			m3 := w.commit([]int{3, 2, 0, 0}, b2, dep.Block, a4)
+			a5 := e.userBlock(alice, 5, a4.Hash, m3, nom.AccountBlock{
+				BlockType: nom.BlockTypeUserSend, ToAddress: types.PillarContract, Data: withdraw, FusedPlasma: 105_000,
+				TokenStandard: types.ZnnTokenStandard,
+			})
+			m4 := w.commit([]int{3, 0, 1, 0}, a5)
+			// The contract's receive carries a send of its own to alice.
+			w.commit([]int{2, 2, 0, 0}, e.contractReceive(types.PillarContract, a5.Hash, m4).Block)
+			w.commit([]int{1, 0, 0, 0})
+		})
+		w.talk(vecWSCase{Name: "same stream more than once", Conns: 2}, func() {
+			w.subscribe(0, `["momentums"]`)
+			w.subscribe(1, `["momentums"]`)
+			w.commit([]int{1, 1})
+			w.call(0, "ledger.unsubscribe", `["<sub1>"]`)
+			w.commit([]int{0, 1})
+			w.subscribe(0, `["momentums"]`)
+			w.commit([]int{1, 1})
+		})
+		w.talk(vecWSCase{Name: "subscribed by a notification"}, func() {
+			w.step(1, text(`[{"jsonrpc":"2.0","method":"ledger.subscribe","params":["momentums"]},`+vecModules+`]`))
+			w.commit([]int{1})
+			w.call(0, "ledger.unsubscribe", `["<sub1>"]`)
+			w.commit([]int{0})
+		})
 	})
 }
 

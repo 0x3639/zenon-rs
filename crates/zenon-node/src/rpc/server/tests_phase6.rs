@@ -41,9 +41,8 @@ impl RpcService for Phase6EchoService {
             let notifier = ctx.notifier().ok_or_else(|| {
                 crate::rpc::server::RpcCallError::default_code("notifications not supported")
             })?;
-            let sub = notifier.create_subscription();
             let _ = filter;
-            Ok(sub)
+            notifier.create_subscription()
         });
     }
 }

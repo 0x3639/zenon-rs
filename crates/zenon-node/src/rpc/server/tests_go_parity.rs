@@ -9,7 +9,6 @@
 //! - `json_test.go` (3)
 //! - `notifier_test.go` (6)
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +25,7 @@ use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
@@ -40,13 +39,14 @@ use crate::rpc::server::http::serve_http;
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{encode_batch, parse_message, read_next_json_value, StreamCodec};
 use crate::rpc::server::metrics::RpcMetrics;
+use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
     decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-    ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
+    random_id_generator, ConnSubscriptions, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+    ERR_TOO_MANY_SUBSCRIPTIONS, MAX_QUEUED_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
 
@@ -178,7 +178,7 @@ impl RpcService for SubTestSvc {
             if reject.load(Ordering::Acquire) {
                 return Err(RpcCallError::default_code("rejected"));
             }
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if pac.load(Ordering::Acquire) {
                 panic!("sub callback panic");
             }
@@ -192,7 +192,7 @@ impl RpcService for SubTestSvc {
             let notifier = ctx
                 .notifier()
                 .ok_or_else(|| RpcCallError::default_code("notifications not supported"))?;
-            Ok(notifier.create_subscription())
+            notifier.create_subscription()
         });
     }
 }
@@ -225,8 +225,8 @@ async fn test_stopped_batch_keeps_what_it_ran() {
             });
             builder.subscription("events", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                n.notify_buffered(&sub.id, &json!("buffered")).unwrap();
+                let sub = n.create_subscription()?;
+                n.notify(&raw("buffered"));
                 Ok(sub)
             });
         }
@@ -262,12 +262,11 @@ async fn test_stopped_batch_keeps_what_it_ran() {
     let arr = arr.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(calls_run.load(Ordering::Acquire), 1);
-    // Subscription activated and flushed its buffered notification!
-    assert_eq!(writer.snapshot().len(), 1);
-    assert!(writer.snapshot()[0].contains("buffered"));
     handler
         .close(RpcCallError::Transport("done".to_owned()), None)
         .await;
+    // The connection ended with the first step, so nobody is there to be notified.
+    assert!(writer.snapshot().is_empty());
 }
 
 #[tokio::test]
@@ -2340,13 +2339,9 @@ async fn test_connection_loss_ends_subscriptions_before_blocked_call_write_retur
             let ended = Arc::clone(&self.ended);
             builder.subscription("watch", 1, move |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                let sub_clone = Arc::clone(&sub);
+                let sub = n.create_subscription()?;
                 let ended = Arc::clone(&ended);
-                tokio::spawn(async move {
-                    let _ = sub_clone.wait_err().await;
-                    ended.notify_one();
-                });
+                sub.on_end(move || ended.notify_one());
                 Ok(sub)
             });
         }
@@ -2396,12 +2391,8 @@ async fn test_subscription_registered_during_teardown_is_ended() {
                     entered.notify_waiters();
                     release.notified().await;
                     let n = ctx.notifier().unwrap();
-                    let sub = n.create_subscription();
-                    let s2 = Arc::clone(&sub);
-                    tokio::spawn(async move {
-                        let _ = s2.wait_err().await;
-                        ended.notify_waiters();
-                    });
+                    let sub = n.create_subscription()?;
+                    sub.on_end(move || ended.notify_one());
                     Ok(sub)
                 }
             });
@@ -2766,162 +2757,229 @@ async fn test_peer_close_normal_conn() {
 }
 
 // ===========================================================================
-// 7. notifier_test.go (6 tests)
+// 7. Notifications
 // ===========================================================================
 
-#[tokio::test]
-async fn test_activation_flush_failure_is_terminal() {
-    // 1:1 port of Go `TestActivationFlushFailureIsTerminal` (notifier_test.go:47).
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    n.notify_buffered(&sub.id, &json!(1)).unwrap();
-    n.notify_buffered(&sub.id, &json!(2)).unwrap();
-    w.fail_writes.store(true, Ordering::Release);
+fn raw(value: impl serde::Serialize) -> RawJson {
+    RawJson::from_serialize(&value).unwrap()
+}
 
-    let err = n.activate().await.unwrap_err();
-    assert!(err.to_string().contains("broken pipe"));
-    assert!(w.closed().is_cancelled());
-    let writes_after_fail = w.snapshot().len();
-    assert_eq!(writes_after_fail, 0);
+/// A writer whose writes wait until the test lets them through, one by one.
+struct GatedWriter {
+    recorded: Arc<RecordingWriter>,
+    waiting: Notify,
+    through: Semaphore,
+}
 
-    // Subsequent notify after terminal flush failure returns the same error without touching writer.
-    w.fail_writes.store(false, Ordering::Release);
-    let err2 = n.notify(&sub.id, &json!(3)).await.unwrap_err();
-    assert!(err2.to_string().contains("broken pipe"));
-    assert_eq!(
-        w.snapshot().len(),
-        writes_after_fail,
-        "notify after failure must not reach the connection"
-    );
+impl GatedWriter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            recorded: RecordingWriter::new(),
+            waiting: Notify::new(),
+            through: Semaphore::new(0),
+        })
+    }
+
+    /// The results of the notifications that got through so far.
+    fn results(&self) -> Vec<Value> {
+        let messages = self.recorded.snapshot();
+        let result = |message: &String| {
+            let message: Value = serde_json::from_str(message).unwrap();
+            message["params"]["result"].clone()
+        };
+        messages.iter().map(result).collect()
+    }
+
+    async fn wait_for_results(&self, count: usize) {
+        let sent = async {
+            while self.recorded.snapshot().len() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("not sent");
+    }
+}
+
+impl JsonWriter for GatedWriter {
+    fn write_json(
+        &self,
+        cancel: CancellationToken,
+        timeout: Option<Duration>,
+        encoded: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), RpcCallError>> {
+        Box::pin(async move {
+            self.waiting.notify_one();
+            self.through.acquire().await.unwrap().forget();
+            self.recorded.write_json(cancel, timeout, encoded).await
+        })
+    }
+    fn closed(&self) -> CancellationToken {
+        self.recorded.closed()
+    }
+    fn remote_addr(&self) -> String {
+        "gated".to_owned()
+    }
+}
+
+fn conn_subscriptions(
+    writer: Arc<dyn JsonWriter>,
+    max: usize,
+) -> (Arc<ConnSubscriptions>, CancellationToken) {
+    let ended = CancellationToken::new();
+    let subs = ConnSubscriptions::new(writer, ended.clone(), random_id_generator(), max);
+    (subs, ended)
 }
 
 #[tokio::test]
-async fn test_pre_activation_buffer_is_bounded() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        n.notify_buffered(&sub.id, &json!(i)).unwrap();
-    }
-    let err = n.notify_buffered(&sub.id, &json!("overflow")).unwrap_err();
-    assert!(err.to_string().contains(ERR_NOTIFICATION_BUFFER_FULL));
-    assert!(w.closed().is_cancelled());
-}
+async fn test_notify_never_waits_and_keeps_the_order() {
+    let w = GatedWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 2);
+    let n = Notifier::new(&subs, "ns");
+    let sub = n.create_subscription().unwrap();
 
-#[tokio::test]
-async fn test_notify_does_not_block_behind_flush() {
-    // 1:1 port of Go `TestNotifyDoesNotBlockBehindFlush` (notifier_test.go:112):
-    // while `activate()` is blocked flushing "buffered-1", a concurrent `notify("buffered-2")`
-    // returns immediately without waiting for the write; releasing the gate delivers
-    // "buffered-1" then "buffered-2" in exact wire order, followed by direct "live".
-    struct GatedFirstWrite {
-        written: Mutex<Vec<Value>>,
-        gate_first: AtomicBool,
-        reached: Notify,
-        release: Notify,
-        closed: CancellationToken,
-    }
-    impl JsonWriter for GatedFirstWrite {
-        fn write_json(
-            &self,
-            _cancel: CancellationToken,
-            _timeout: Option<Duration>,
-            encoded: Vec<u8>,
-        ) -> BoxFuture<'_, Result<(), RpcCallError>> {
-            Box::pin(async move {
-                if self.gate_first.swap(false, Ordering::AcqRel) {
-                    self.reached.notify_one();
-                    self.release.notified().await;
-                }
-                let v: Value = serde_json::from_slice(&encoded).unwrap();
-                self.written.lock().push(v);
-                Ok(())
-            })
-        }
-        fn closed(&self) -> CancellationToken {
-            self.closed.clone()
-        }
-        fn remote_addr(&self) -> String {
-            "gated-flush".to_owned()
-        }
-    }
+    // Nothing is sent before the client knows the id.
+    n.notify(&raw("before"));
+    let too_early = tokio::time::timeout(Duration::from_millis(20), w.waiting.notified());
+    assert!(too_early.await.is_err());
 
-    let w = Arc::new(GatedFirstWrite {
-        written: Mutex::new(Vec::new()),
-        gate_first: AtomicBool::new(true),
-        reached: Notify::new(),
-        release: Notify::new(),
-        closed: CancellationToken::new(),
-    });
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    n.notify(&sub.id, &json!("buffered-1")).await.unwrap();
-
-    let n_act = Arc::clone(&n);
-    let act_task = tokio::spawn(async move { n_act.activate().await });
-    tokio::time::timeout(Duration::from_secs(2), w.reached.notified())
+    n.activate();
+    tokio::time::timeout(Duration::from_secs(2), w.waiting.notified())
         .await
-        .expect("activate reached gated write");
+        .expect("not sent after the reply");
+    // The write is stuck, and that is nobody's business.
+    n.notify(&raw("during"));
+    n.notify(&raw("after"));
+    assert!(w.results().is_empty());
 
-    // Concurrent notify while flush is blocked must return immediately!
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        n.notify(&sub.id, &json!("buffered-2")),
-    )
-    .await
-    .expect("Notify must not block behind flush write")
-    .unwrap();
-
-    w.release.notify_one();
-    act_task.await.unwrap().unwrap();
-
-    // Now live: notify writes directly.
-    n.notify(&sub.id, &json!("live")).await.unwrap();
-
-    let msgs = w.written.lock().clone();
-    assert_eq!(msgs.len(), 3);
-    assert_eq!(msgs[0]["params"]["result"], json!("buffered-1"));
-    assert_eq!(msgs[1]["params"]["result"], json!("buffered-2"));
-    assert_eq!(msgs[2]["params"]["result"], json!("live"));
+    w.through.add_permits(3);
+    w.wait_for_results(3).await;
+    assert_eq!(w.results(), ["before", "during", "after"]);
+    let first: Value = serde_json::from_str(&w.recorded.snapshot()[0]).unwrap();
+    assert_eq!(first["method"], json!("ns.subscription"));
+    assert_eq!(first["params"]["subscription"], json!(sub.id));
 }
 
 #[tokio::test]
-async fn test_notify_after_lifecycle_close_returns_error() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
+async fn test_notifications_are_bounded_before_and_after_the_reply() {
+    let w = GatedWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 2);
+    let (one, two) = (Notifier::new(&subs, "ns"), Notifier::new(&subs, "ns"));
+    let _subs = (
+        one.create_subscription().unwrap(),
+        two.create_subscription().unwrap(),
     );
-    let sub = n.create_subscription();
-    n.activate().await.unwrap();
-    w.fail_writes.store(true, Ordering::Release);
-    assert!(n.notify(&sub.id, &json!(1)).await.is_err());
+    let max = MAX_QUEUED_NOTIFICATIONS;
+
+    for i in 0..max + 50 {
+        one.notify(&raw(i));
+    }
+    one.activate();
+    w.waiting.notified().await;
+    // One is under way, which leaves room for one more, whichever subscription it is for.
+    two.activate();
+    two.notify(&raw("fits"));
+    two.notify(&raw("lost"));
+    one.notify(&raw("lost"));
+
+    let mut kept: Vec<Value> = (0..max).map(|i| json!(i)).collect();
+    kept.push(json!("fits"));
+    w.through.add_permits(max + 1);
+    w.wait_for_results(max + 1).await;
+    assert_eq!(w.results(), kept);
+
+    // Neither the connection nor the subscriptions suffer for it.
+    assert!(!w.closed().is_cancelled());
+    w.through.add_permits(1);
+    one.notify(&raw("again"));
+    w.wait_for_results(max + 2).await;
+    assert_eq!(w.results().last(), Some(&json!("again")));
 }
 
 #[tokio::test]
-async fn test_activation_flush_failure_through_handler() {
+async fn test_write_failure_ends_the_notifications() {
+    let w = RecordingWriter::new();
+    let (subs, _ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 1);
+    let n = Notifier::new(&subs, "ns");
+    let _sub = n.create_subscription().unwrap();
+    n.notify(&raw(1));
+    n.notify(&raw(2));
+    w.fail_writes.store(true, Ordering::Release);
+    n.activate();
+    tokio::time::timeout(Duration::from_secs(2), w.closed().cancelled())
+        .await
+        .expect("a failed write must close the connection");
+
+    // What was queued and what comes up later stays unsent, even if a write could work again.
+    w.fail_writes.store(false, Ordering::Release);
+    n.notify(&raw(3));
+    tokio::time::timeout(Duration::from_secs(2), subs.finished())
+        .await
+        .expect("the notifications have not ended");
+    assert_eq!(w.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn test_nothing_is_sent_once_the_connection_has_ended() {
+    let w = RecordingWriter::new();
+    let (subs, ended) = conn_subscriptions(Arc::clone(&w) as Arc<dyn JsonWriter>, 1);
+    let n = Notifier::new(&subs, "ns");
+    let _sub = n.create_subscription().unwrap();
+    n.notify(&raw("held"));
+    ended.cancel();
+    n.activate();
+    n.notify(&raw("late"));
+    tokio::time::timeout(Duration::from_secs(2), subs.finished())
+        .await
+        .expect("the notifications have not ended");
+    n.notify(&raw("later"));
+    assert_eq!(w.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn test_subscriptions_end_once_and_give_their_place_back() {
+    let (subs, _ended) = conn_subscriptions(RecordingWriter::new(), 2);
+    let ends = Arc::new(AtomicUsize::new(0));
+    let create = || {
+        let sub = Notifier::new(&subs, "ns").create_subscription()?;
+        let ends = Arc::clone(&ends);
+        sub.on_end(move || {
+            ends.fetch_add(1, Ordering::AcqRel);
+        });
+        Ok::<_, RpcCallError>(sub)
+    };
+    let (one, _two) = (create().unwrap(), create().unwrap());
+    let refused = create().err().expect("a third one");
+    assert_eq!(refused.message(), ERR_TOO_MANY_SUBSCRIPTIONS);
+
+    assert!(!subs.end(&"0x1".into()));
+    assert!(subs.end(&one.id));
+    assert!(!subs.end(&one.id));
+    assert_eq!(ends.load(Ordering::Acquire), 1);
+    let _three = create().expect("a place is free again");
+
+    subs.end_all();
+    subs.end_all();
+    assert_eq!(ends.load(Ordering::Acquire), 3);
+    // Whoever asks to be told too late is told at once.
+    let late = Arc::clone(&ends);
+    one.on_end(move || {
+        late.fetch_add(1, Ordering::AcqRel);
+    });
+    assert_eq!(ends.load(Ordering::Acquire), 4);
+}
+
+#[tokio::test]
+async fn test_failed_subscribe_reply_closes_the_connection() {
     let reg = Arc::new(ServiceRegistry::new());
     struct BufSubSvc;
     impl RpcService for BufSubSvc {
         fn register(&self, builder: &mut ServiceBuilder) {
             builder.subscription("buf", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
-                let sub = n.create_subscription();
-                n.notify_buffered(&sub.id, &json!("hello")).unwrap();
+                let sub = n.create_subscription()?;
+                n.notify(&raw("hello"));
                 Ok(sub)
             });
         }
@@ -2944,23 +3002,5 @@ async fn test_activation_flush_failure_through_handler() {
     h.close(RpcCallError::Transport("done".to_owned()), None)
         .await;
     assert!(w.closed().is_cancelled());
-}
-
-#[tokio::test]
-async fn test_overflow_during_flush_stays_failed() {
-    let w = RecordingWriter::new();
-    let n = Notifier::new(
-        Arc::clone(&w) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "ns",
-    );
-    let sub = n.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        n.notify_buffered(&sub.id, &json!(i)).unwrap();
-    }
-    let _ = n.notify_buffered(&sub.id, &json!("over"));
-    // Activate after overflow must remain failed.
-    assert!(n.activate().await.is_err());
-    assert!(n.notify(&sub.id, &json!("after")).await.is_err());
-    let _ = HashSet::<String>::new();
+    assert!(w.snapshot().is_empty());
 }

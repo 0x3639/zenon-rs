@@ -25,9 +25,8 @@ use crate::rpc::server::service::{
     decode_arg, decode_params, Args, Callback, Params, RpcContext, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    ClientSubEntry, IdGenerator, Notifier, Subscription, SubscriptionId,
+    ClientSubEntry, ConnSubscriptions, IdGenerator, Notifier, SubscriptionId,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED, ERR_SUBSCRIPTION_NOT_FOUND,
-    ERR_TOO_MANY_SUBSCRIPTIONS,
 };
 use crate::rpc::server::types::JsonWriter;
 use zenon_common::{zdebug, zwarn};
@@ -60,11 +59,6 @@ pub(crate) struct RequestOp {
     pub pending_sub: Option<ClientSubEntry>,
 }
 
-struct SubState {
-    server_subs: HashMap<SubscriptionId, Arc<Subscription>>,
-    pending_subs: usize,
-}
-
 struct CallProc {
     ctx: RpcContext,
     notifiers: Vec<Arc<Notifier>>,
@@ -73,7 +67,6 @@ struct CallProc {
 /// Handles JSON-RPC messages for a single connection (or single HTTP request).
 pub(crate) struct Handler {
     reg: Arc<ServiceRegistry>,
-    idgen: IdGenerator,
     conn: Arc<dyn JsonWriter>,
     metrics: Arc<RpcMetrics>,
     root_cancel: CancellationToken,
@@ -82,7 +75,7 @@ pub(crate) struct Handler {
 
     resp_wait: Mutex<HashMap<String, Arc<Mutex<RequestOp>>>>,
     client_subs: Mutex<HashMap<String, ClientSubEntry>>,
-    sub_state: Mutex<SubState>,
+    subscriptions: Arc<ConnSubscriptions>,
     call_tasks: tokio::sync::Mutex<JoinSet<()>>,
     limits: ConnLimits,
 }
@@ -101,9 +94,14 @@ impl Handler {
         let mut ctx = base_ctx;
         ctx.cancel = root_cancel.clone();
 
+        let subscriptions = ConnSubscriptions::new(
+            Arc::clone(&conn),
+            root_cancel.clone(),
+            idgen,
+            limits.subscriptions,
+        );
         Arc::new(Self {
             reg,
-            idgen,
             conn,
             metrics,
             root_cancel,
@@ -111,10 +109,7 @@ impl Handler {
             base_ctx: ctx,
             resp_wait: Mutex::new(HashMap::new()),
             client_subs: Mutex::new(HashMap::new()),
-            sub_state: Mutex::new(SubState {
-                server_subs: HashMap::new(),
-                pending_subs: 0,
-            }),
+            subscriptions,
             call_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             limits,
         })
@@ -234,26 +229,18 @@ impl Handler {
         tasks.spawn(async move {
             let _slot = slot;
             let mut cp = h.call_proc();
-            let reply = h.answer(&mut cp, &value).await;
-            h.add_subscriptions(&cp.notifiers);
-            if let Some(reply) = reply {
+            if let Some(reply) = h.answer(&mut cp, &value).await {
                 let _ = h.conn.write_json(cp.ctx.cancel.clone(), None, reply).await;
             }
             for n in cp.notifiers {
-                let _ = n.activate().await;
+                n.activate();
             }
         });
     }
 
     /// Answers `value`, one JSON value, and returns the reply. `None` if it gets none.
     pub async fn answer_payload(&self, value: &[u8]) -> Option<Vec<u8>> {
-        let mut cp = self.call_proc();
-        let reply = self.answer(&mut cp, value).await;
-        self.add_subscriptions(&cp.notifiers);
-        for n in cp.notifiers {
-            let _ = n.activate().await;
-        }
-        reply
+        self.answer(&mut self.call_proc(), value).await
     }
 
     fn call_proc(&self) -> CallProc {
@@ -405,18 +392,11 @@ impl Handler {
         cb: &Callback,
         args: Args,
     ) -> Result<RawJson, RpcCallError> {
-        self.reserve_subscription()?;
-
-        let notifier = Notifier::new(Arc::clone(&self.conn), Arc::clone(&self.idgen), namespace);
+        let notifier = Notifier::new(&self.subscriptions, namespace);
         let ctx = cp.ctx.clone().with_notifier(Arc::clone(&notifier));
         let subscribed = cb.call_subscription(ctx, method, args).await;
 
-        // Go parity (`TestSubscriptionCreatedBeforeErrorHoldsSlot`): if the service
-        // created a subscription via `notifier.create_subscription()` before returning an
-        // error, the handler still records it so the reservation converts rather than leaks.
-        if notifier.take_subscription().is_none() {
-            self.release_subscription();
-        } else {
+        if notifier.has_subscription() {
             cp.notifiers.push(notifier);
         }
         Ok(RawJson::from_serialize(&subscribed?.id)?)
@@ -427,54 +407,10 @@ impl Handler {
         if !self.allow_subscribe {
             return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
         }
-        let removed = {
-            let mut state = self.sub_state.lock();
-            state.server_subs.remove(&SubscriptionId(sub_id))
-        };
-        match removed {
-            Some(sub) => {
-                sub.close_unsubscribed();
-                Ok(RawJson::from_serialize(&true)?)
-            }
-            None => Err(RpcCallError::default_code(ERR_SUBSCRIPTION_NOT_FOUND)),
+        if !self.subscriptions.end(&SubscriptionId(sub_id)) {
+            return Err(RpcCallError::default_code(ERR_SUBSCRIPTION_NOT_FOUND));
         }
-    }
-
-    fn reserve_subscription(&self) -> Result<(), RpcCallError> {
-        let mut state = self.sub_state.lock();
-        if state.server_subs.len() + state.pending_subs >= self.limits.subscriptions {
-            return Err(RpcCallError::default_code(ERR_TOO_MANY_SUBSCRIPTIONS));
-        }
-        state.pending_subs += 1;
-        Ok(())
-    }
-
-    fn release_subscription(&self) {
-        let mut state = self.sub_state.lock();
-        state.pending_subs = state.pending_subs.saturating_sub(1);
-    }
-
-    fn add_subscriptions(&self, notifiers: &[Arc<Notifier>]) {
-        if notifiers.is_empty() {
-            return;
-        }
-        let mut state = self.sub_state.lock();
-        for n in notifiers {
-            state.pending_subs = state.pending_subs.saturating_sub(1);
-            if let Some(sub) = n.take_subscription() {
-                state.server_subs.insert(sub.id.clone(), sub);
-            }
-        }
-    }
-
-    fn cancel_server_subscriptions(&self, err: &str) {
-        let subs: Vec<Arc<Subscription>> = {
-            let mut state = self.sub_state.lock();
-            state.server_subs.drain().map(|(_, s)| s).collect()
-        };
-        for sub in subs {
-            sub.close_with_err(err.to_owned());
-        }
+        Ok(RawJson::from_serialize(&true)?)
     }
 
     /// Removes `op` from `resp_wait` and, if any of its expected replies are still
@@ -531,22 +467,22 @@ impl Handler {
     /// subscriptions created during drain.
     pub async fn close(&self, err: RpcCallError, skip_ids: Option<&[String]>) {
         self.cancel_all_requests(&err, skip_ids);
-        self.close_tasks_and_subs(&err).await;
+        self.close_tasks_and_subs().await;
     }
 
     /// Cancels active call contexts and server subscriptions, awaits in-flight call tasks,
     /// and sweeps any subscriptions created during drain — WITHOUT re-running
     /// `cancel_all_requests` (used when `cancel_all_requests` already ran atomically under
     /// `CodecSession::state`).
-    pub(crate) async fn close_tasks_and_subs(&self, err: &RpcCallError) {
+    pub(crate) async fn close_tasks_and_subs(&self) {
         self.root_cancel.cancel();
-        let err_str = err.to_string();
-        self.cancel_server_subscriptions(&err_str);
+        self.subscriptions.end_all();
         {
             let mut tasks = self.call_tasks.lock().await;
             while tasks.join_next().await.is_some() {}
         }
-        self.cancel_server_subscriptions(&err_str);
+        self.subscriptions.end_all();
+        self.subscriptions.finished().await;
     }
 
     /// Reaps any completed background call tasks without blocking.

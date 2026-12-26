@@ -47,9 +47,9 @@ use crate::rpc::server::service::{
     decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
-    random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-    ERR_DUPLICATE_SUBSCRIPTION_ID, ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS,
-    ERR_UNSUBSCRIBE_NOT_CONFIRMED, MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES, MAX_PENDING_NOTIFICATIONS,
+    random_id_generator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_DUPLICATE_SUBSCRIPTION_ID,
+    ERR_TOO_MANY_SUBSCRIPTIONS, ERR_UNSUBSCRIBE_NOT_CONFIRMED,
+    MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
 
@@ -150,7 +150,7 @@ impl RpcService for SubLimitService {
                 return Err(RpcCallError::default_code("service rejected"));
             }
             let notifier = ctx.notifier().unwrap();
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if pa.load(Ordering::Acquire) {
                 panic!("panic after create");
             }
@@ -883,50 +883,6 @@ async fn test_client_rejects_duplicate_sub_id_and_queue_bounded_in_bytes_and_unc
 }
 
 // ---------------------------------------------------------------------------
-// 7. notifier_test.go
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_notifier_activation_flush_failure_overflow_and_after_close() {
-    let writer = ScriptedWriter::new();
-    let notifier = Notifier::new(
-        Arc::clone(&writer) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "test",
-    );
-    let sub = notifier.create_subscription();
-
-    // Buffer 3 notifications before activation.
-    for i in 0..3 {
-        notifier.notify(&sub.id, &i).await.unwrap();
-    }
-    // Fail writes on activation flush -> terminal error + connection aborted.
-    writer.fail_writes.store(true, Ordering::Release);
-    let err = notifier.activate().await.unwrap_err();
-    assert!(err.message().contains("broken pipe"));
-    assert!(writer.closed.is_cancelled());
-    // Subsequent notify after close returns error.
-    assert!(notifier.notify(&sub.id, &99).await.is_err());
-
-    // Pre-activation buffer bounded at MAX_PENDING_NOTIFICATIONS.
-    let writer2 = ScriptedWriter::new();
-    let notifier2 = Notifier::new(
-        Arc::clone(&writer2) as Arc<dyn JsonWriter>,
-        random_id_generator(),
-        "test",
-    );
-    let sub2 = notifier2.create_subscription();
-    for i in 0..MAX_PENDING_NOTIFICATIONS {
-        notifier2.notify(&sub2.id, &i).await.unwrap();
-    }
-    let overflow_err = notifier2.notify(&sub2.id, &999).await.unwrap_err();
-    assert_eq!(overflow_err.message(), ERR_NOTIFICATION_BUFFER_FULL);
-    assert!(writer2.closed.is_cancelled());
-    // Stays failed on activate.
-    assert!(notifier2.activate().await.is_err());
-}
-
-// ---------------------------------------------------------------------------
 // 8. subscription_test.go (all 10 Go tests)
 // ---------------------------------------------------------------------------
 
@@ -953,7 +909,7 @@ async fn test_subscription_limits_rejection_error_slot_validation_and_concurrenc
         assert_ne!(err.message(), ERR_TOO_MANY_SUBSCRIPTIONS);
     }
 
-    // Rejected before create_subscription releases reservation.
+    // Rejected before create_subscription: nothing is taken.
     svc.fail_before_create.store(true, Ordering::Release);
     for _ in 0..5 {
         let err = client

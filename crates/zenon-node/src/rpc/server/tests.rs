@@ -31,7 +31,7 @@ use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
 use crate::rpc::server::subscription::{
     encode_id, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
-    ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
+    ERR_TOO_MANY_SUBSCRIPTIONS, MAX_QUEUED_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{
     BlockNumber, BlockNumberOrHash, CodecOption, CodecReadError, JsonWriter, ServerCodec,
@@ -97,7 +97,7 @@ impl RpcService for SubTestService {
     }
 }
 
-type RecordedNotifiers = Arc<zenon_common::sync::Mutex<Vec<(Arc<Notifier>, String)>>>;
+type RecordedNotifiers = Arc<zenon_common::sync::Mutex<Vec<Arc<Notifier>>>>;
 
 #[derive(Clone)]
 struct ArcSubTestService {
@@ -141,7 +141,7 @@ impl RpcService for ArcSubTestService {
             if state.panic_before_create.load(Ordering::SeqCst) {
                 panic!("service panicked before creating the subscription");
             }
-            let sub = notifier.create_subscription();
+            let sub = notifier.create_subscription()?;
             if state.fail_after_create.load(Ordering::SeqCst) {
                 return Err(RpcCallError::default_code(
                     "service rejected the subscription",
@@ -149,9 +149,9 @@ impl RpcService for ArcSubTestService {
             }
             let count = state.notify_before_return.load(Ordering::SeqCst);
             for i in 0..count {
-                notifier.notify_buffered(&sub.id, &i)?;
+                notifier.notify(&RawJson::from_serialize(&i).unwrap());
             }
-            notifiers.lock().push((notifier, sub.id.0.clone()));
+            notifiers.lock().push(notifier);
             Ok(sub)
         });
     }
@@ -461,26 +461,28 @@ async fn test_subscription_limits_batch_reservations_and_preactivation_buffer() 
 }
 
 #[tokio::test]
-async fn test_notifier_overflow_aborts_connection() {
+async fn test_notifications_before_the_reply_are_kept_up_to_a_limit() {
     let svc = ArcSubTestService::new();
+    let kept = MAX_QUEUED_NOTIFICATIONS as i32;
     svc.inner
         .notify_before_return
-        .store(MAX_PENDING_NOTIFICATIONS + 1, Ordering::SeqCst);
+        .store(MAX_QUEUED_NOTIFICATIONS + 1, Ordering::SeqCst);
     let srv = Server::new();
     srv.register_name("test", &svc).unwrap();
     let client = dial_in_proc(Arc::clone(&srv));
 
-    let err = client
-        .subscribe::<i32>("test", vec![json!("events")], 4)
+    let mut sub = client
+        .subscribe::<i32>("test", vec![json!("events")], MAX_QUEUED_NOTIFICATIONS + 1)
         .await
-        .err()
-        .expect("expected overflow error");
-    assert!(
-        err.message().contains(ERR_NOTIFICATION_BUFFER_FULL)
-            || err.message().contains("connection")
-            || err.message().contains("EOF"),
-        "unexpected error: {err}"
-    );
+        .unwrap();
+    for i in 0..kept {
+        assert_eq!(sub.recv().await, Some(i));
+    }
+    // The one too many is lost, and that is all.
+    let notifier = Arc::clone(&svc.notifiers.lock()[0]);
+    notifier.notify(&RawJson::from_serialize(&-1).unwrap());
+    assert_eq!(sub.recv().await, Some(-1));
+    sub.unsubscribe().await;
     client.close().await;
     srv.stop();
 }
@@ -666,14 +668,9 @@ async fn test_http_and_websocket_end_to_end() {
         .subscribe::<i32>("sub", vec![json!("events")], 4)
         .await
         .unwrap();
-    let (notifier, sub_id) = {
-        let guard = sub_svc.notifiers.lock();
-        guard.last().cloned().expect("notifier recorded")
-    };
-    notifier
-        .notify(&crate::rpc::server::SubscriptionId(sub_id), &777)
-        .await
-        .unwrap();
+    let notifier = sub_svc.notifiers.lock().last().cloned();
+    let notifier = notifier.expect("notifier recorded");
+    notifier.notify(&RawJson::from_serialize(&777).unwrap());
     let received = tokio::time::timeout(Duration::from_secs(2), ws_sub.recv())
         .await
         .expect("ws notification timeout");

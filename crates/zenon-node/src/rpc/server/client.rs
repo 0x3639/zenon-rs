@@ -377,7 +377,7 @@ impl Client {
             st.read_exited = true;
             handler.cancel_all_requests(&close_err, st.inflight.as_deref());
         }
-        handler.close_tasks_and_subs(&close_err).await;
+        handler.close_tasks_and_subs().await;
     }
 
     /// Registers a reverse-call service on this client connection.
@@ -420,7 +420,7 @@ impl Client {
             if let Some(handle) = sess.read_handle.lock().await.take() {
                 let _ = handle.await;
             }
-            sess.handler.close_tasks_and_subs(&quit_err).await;
+            sess.handler.close_tasks_and_subs().await;
         }
     }
 
@@ -833,7 +833,7 @@ impl Client {
                         .cancel_all_requests(&reconn_err, op_ids.as_deref());
                 }
                 old_sess.codec.close();
-                old_sess.handler.close_tasks_and_subs(&reconn_err).await;
+                old_sess.handler.close_tasks_and_subs().await;
                 if let Some(handle) = old_sess.read_handle.lock().await.take() {
                     let _ = handle.await;
                 }
