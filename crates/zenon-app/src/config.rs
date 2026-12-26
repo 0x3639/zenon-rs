@@ -61,7 +61,7 @@ pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
 /// 1. Starts from a fresh [`default_node_config()`].
 /// 2. Overlays the JSON config file (`--config` or `<data>/config.json`) and validates it.
 /// 3. Applies overriding command-line flags.
-/// 4. Expands and cleans the paths again (`normalize`) and validates again.
+/// 4. Normalizes the result ([`Config::normalize`]) and validates it again.
 /// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
 ///    configuration (with `Producer.Password` redacted).
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
@@ -91,7 +91,7 @@ fn make_config_inner<W: Write>(
     // 2: Apply flags, overriding the configuration file values.
     apply_flags_to_config(flags, &mut cfg);
 
-    // 3: Expand and clean the paths.
+    // 3: The flags can leave a setting empty or make it invalid.
     cfg.normalize();
     cfg.validate()?;
 
@@ -125,17 +125,12 @@ fn make_config_inner<W: Write>(
     Ok(cfg)
 }
 
-/// Applies explicitly provided CLI flags onto `cfg` (`app.applyFlagsToConfig`).
+/// Applies explicitly provided CLI flags onto `cfg` (go-zenon-v1 `applyExplicitFlags`).
 ///
-/// Integer flags (64-bit Go `int`), boolean flags and the path flags apply when they are set; an
-/// empty path stands for the default one, as in go-zenon-v1. The other string flags apply when
-/// they are set and not empty. Omitted flags never overwrite values read from `config.json`.
+/// A flag applies when it is set, also to an empty text: that is the default path, name, log level,
+/// RPC host or Plasma profile. An empty P2P listen host means all addresses. Omitted flags never
+/// overwrite values read from `config.json`.
 pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
-    let set_string = |name: &str| -> Option<String> {
-        let value = flags.string(name);
-        (flags.is_set(name) && !value.is_empty()).then_some(value)
-    };
-
     if flags.is_set(DATA_PATH_FLAG) {
         // A wallet directory that is the default one of the old data directory moves along.
         let default = go_filepath_join(&cfg.data_path, DEFAULT_WALLET_DIR);
@@ -156,8 +151,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     }
 
     // Network Config
-    if let Some(identity) = set_string(IDENTITY_FLAG) {
-        cfg.name = identity;
+    if flags.is_set(IDENTITY_FLAG) {
+        cfg.name = flags.string(IDENTITY_FLAG);
     }
 
     if flags.is_set(MAX_PEERS_FLAG) {
@@ -168,8 +163,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.net.max_pending_peers = flags.int(MAX_PENDING_PEERS_FLAG);
     }
 
-    if let Some(listen_host) = set_string(LISTEN_HOST_FLAG) {
-        cfg.net.listen_host = listen_host;
+    if flags.is_set(LISTEN_HOST_FLAG) {
+        cfg.net.listen_host = flags.string(LISTEN_HOST_FLAG);
     }
 
     if flags.is_set(LISTEN_PORT_FLAG) {
@@ -181,8 +176,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.rpc.enable_http = flags.bool(RPC_ENABLED_FLAG);
     }
 
-    if let Some(http_host) = set_string(RPC_LISTEN_ADDR_FLAG) {
-        cfg.rpc.http_host = http_host;
+    if flags.is_set(RPC_LISTEN_ADDR_FLAG) {
+        cfg.rpc.http_host = flags.string(RPC_LISTEN_ADDR_FLAG);
     }
 
     if flags.is_set(RPC_PORT_FLAG) {
@@ -194,8 +189,8 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
         cfg.rpc.enable_ws = flags.bool(WS_ENABLED_FLAG);
     }
 
-    if let Some(ws_host) = set_string(WS_LISTEN_ADDR_FLAG) {
-        cfg.rpc.ws_host = ws_host;
+    if flags.is_set(WS_LISTEN_ADDR_FLAG) {
+        cfg.rpc.ws_host = flags.string(WS_LISTEN_ADDR_FLAG);
     }
 
     if flags.is_set(WS_PORT_FLAG) {
@@ -203,11 +198,11 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     }
 
     // Log Level Config
-    if let Some(log_level) = set_string(LOG_LVL_FLAG) {
-        cfg.log_level = log_level;
+    if flags.is_set(LOG_LVL_FLAG) {
+        cfg.log_level = flags.string(LOG_LVL_FLAG);
     }
 
-    // Dynamic Plasma Config: an explicit empty value applies too, as in go-zenon-v1.
+    // Dynamic Plasma Config
     if flags.is_set(PLASMA_PROFILE_FLAG) {
         cfg.plasma_profile = flags.string(PLASMA_PROFILE_FLAG);
     }
@@ -669,14 +664,20 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// An empty flag replaces the setting of the file; what that means is up to the setting
+    /// (`startup_settings_match_go_v1`).
     #[test]
-    fn test_empty_host_flags_are_ignored() {
-        let initial = file_config();
+    fn test_empty_text_flags_apply() {
+        let mut want = file_config();
         let got = apply_args(
-            initial.clone(),
-            &["--host", "", "--http-addr", "", "--ws-addr", ""],
+            want.clone(),
+            &["--host", "", "--http-addr=", "--ws-addr", "", "--name="],
         );
-        assert_eq!(got, initial);
+        want.net.listen_host.clear();
+        want.rpc.http_host.clear();
+        want.rpc.ws_host.clear();
+        want.name.clear();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -891,6 +892,65 @@ mod tests {
             "{} of {count} cases differ:\n{}",
             wrong.len(),
             wrong[..wrong.len().min(8)].join("\n")
+        );
+    }
+
+    /// Config files together with flags, against the real go-zenon-v1 (`tools/go-v1-config/run.sh`):
+    /// the settings, or the error of the file, of the flags, or of what both give.
+    #[test]
+    fn startup_settings_match_go_v1() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/go_v1_startup_settings.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 140);
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let file = dir.path().join("config.json");
+        let mut wrong = Vec::new();
+        for case in cases {
+            match case["file"].as_str() {
+                Some(text) => fs::write(&file, text).unwrap(),
+                None => drop(fs::remove_file(&file)),
+            }
+            let mut args = vec![format!("--data={}", dir.path().display())];
+            let flags = case["args"].as_array().unwrap().iter();
+            args.extend(flags.map(|flag| flag.as_str().unwrap().to_owned()));
+            let flags = parse_root_flags(args.iter().map(String::as_str)).unwrap();
+            let got = match make_config_inner(&flags, &mut Vec::new(), LoggingMode::None) {
+                Err(err) => err.to_string(),
+                Ok(Config {
+                    name,
+                    log_level,
+                    plasma_profile,
+                    rpc,
+                    net,
+                    ..
+                }) => {
+                    let (http_host, ws_host) = (rpc.http_listen_host(), rpc.ws_listen_host());
+                    format!(
+                        "{name}|{log_level}|{plasma_profile}|{}|{http_host}|{ws_host}|{}|{}|{}|{}|{}|{}|{}",
+                        net.listen_host,
+                        rpc.enable_http,
+                        rpc.enable_ws,
+                        net.listen_port,
+                        rpc.http_port,
+                        rpc.ws_port,
+                        net.max_peers,
+                        net.max_pending_peers,
+                    )
+                }
+            };
+            let want = case.get("is").or(case.get("error")).unwrap();
+            if got != *want {
+                wrong.push(format!("{case}\n  rust: {got}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
         );
     }
 

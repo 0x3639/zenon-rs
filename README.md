@@ -177,6 +177,8 @@ Common flags:
 | `--ws`, `--ws-addr`, `--ws-port` | Enable and bind WebSocket JSON-RPC |
 | `--loglevel <LVL>` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) |
 
+A flag overrides `config.json` also when its value is empty: `--name=` chooses the default name. With `--host=` the node listens on all addresses.
+
 ---
 
 ## JSON-RPC & WebSocket API

@@ -870,5 +870,41 @@
     "package": "zenon-app",
     "lib": true,
     "test": "libznn::tests::host_config_is_read_like_go_v1"
+  },
+  {
+    "name": "app_empty_name_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(IDENTITY_FLAG) {\n",
+    "replace": "    if flags.is_set(IDENTITY_FLAG) && !flags.string(IDENTITY_FLAG).is_empty() {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_empty_host_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(LISTEN_HOST_FLAG) {\n",
+    "replace": "    if flags.is_set(LISTEN_HOST_FLAG) && !flags.string(LISTEN_HOST_FLAG).is_empty() {\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_flag_hides_a_bad_setting_of_the_file",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        self.normalize_in(home);\n        self.validate()\n",
+    "replace": "        self.normalize_in(home);\n        Ok(())\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "app_config_after_the_flags_is_not_checked",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    cfg.normalize();\n    cfg.validate()?;\n",
+    "replace": "    cfg.normalize();\n",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_settings_match_go_v1"
   }
 ]
