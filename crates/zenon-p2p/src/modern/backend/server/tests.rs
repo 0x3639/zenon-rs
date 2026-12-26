@@ -1097,19 +1097,23 @@ async fn dht_discovery_connects_indirect_peer() {
     srv_a.stop_server().await;
 }
 
+fn slow_writer() -> ModernProtoHandshake {
+    ModernProtoHandshake {
+        version: LIBP2P_BASE_PROTOCOL_VERSION,
+        name: "slow writer".into(),
+        caps: Vec::new(),
+        listen_port: 0,
+        id: pubkey_to_node_id(generate_key().verifying_key()),
+    }
+}
+
 /// Our own half of the handshake has to be out before the remote's is judged (`setupStream` awaits
 /// `writeErrCh`), and a stream that breaks under it is no fault of the remote's.
 #[tokio::test]
 async fn our_handshake_is_sent_before_theirs_is_judged() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let srv = ModernBackend::new(quiet(4));
-    let our = ModernProtoHandshake {
-        version: LIBP2P_BASE_PROTOCOL_VERSION,
-        name: "slow writer".into(),
-        caps: Vec::new(),
-        listen_port: 0,
-        id: pubkey_to_node_id(generate_key().verifying_key()),
-    };
+    let our = slow_writer();
     for write_ends in [true, false] {
         let (mut to_us, reader) = tokio::io::duplex(256);
         // Our frame does not fit until the other end reads.
@@ -1143,6 +1147,35 @@ async fn our_handshake_is_sent_before_theirs_is_judged() {
             assert!(matches!(handshake.await, Err(HandshakeError::Broken(_))));
         }
     }
+}
+
+/// A remote that sends its handshake but does not take ours has `StreamWriteTimeout`. Nothing else
+/// ends the wait here, so the test lasts that long.
+#[tokio::test]
+async fn a_stalled_handshake_write_ends_after_20_s() {
+    let srv = ModernBackend::new(quiet(4));
+    let our = slow_writer();
+    let (to_us, reader) = tokio::io::duplex(256);
+    let (writer, _from_us) = tokio::io::duplex(1);
+    let rw = StreamRw::from_parts(Box::new(reader), Box::new(writer), StreamMeta::default());
+    let theirs = StreamRw::from_parts(
+        Box::new(tokio::io::empty()),
+        Box::new(to_us),
+        StreamMeta::default(),
+    );
+    send(&*theirs, LIBP2P_HANDSHAKE_MSG, &our).await.unwrap();
+
+    let started = Instant::now();
+    let Err(HandshakeError::Broken(err)) = srv.do_proto_handshake(&rw, &our).await else {
+        panic!("the write cannot have ended");
+    };
+    let took = started.elapsed();
+    assert!(err.to_string().starts_with("send handshake: "), "{err}");
+    let limit = Duration::from_secs(20);
+    assert!(
+        took >= limit && took < limit + Duration::from_secs(2),
+        "{took:?}"
+    );
 }
 
 /// M3: Exact Go `BasicConnMgr` trim math (`go-libp2p/p2p/net/connmgr/connmgr.go:465-540`)
