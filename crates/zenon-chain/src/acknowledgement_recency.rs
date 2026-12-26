@@ -228,12 +228,11 @@ impl AcknowledgementRequirement {
                 self.parent.height, acknowledged.height
             ))
         };
-        // Decided without the cache, which may be unreadable that far back.
-        if let Some(&(id, _)) = self
-            .enforced
-            .iter()
-            .find(|(_, enforcement_height)| acknowledged.height < *enforcement_height)
-        {
+        // Decided without the cache, which may be unreadable that far back. B5 height-1 cache
+        // rule: no spork is ever cache-active at genesis height <= 1.
+        if let Some(&(id, _)) = self.enforced.iter().find(|(_, enforcement_height)| {
+            acknowledged.height <= 1 || acknowledged.height < *enforcement_height
+        }) {
             return Err(stale(id));
         }
 
@@ -252,8 +251,7 @@ impl AcknowledgementRequirement {
                         "acknowledgement requirement: reading spork {id} at {acknowledged:?}: {err}"
                     ))
                 })?;
-            // B5 height-1 cache rule: no spork is ever cache-active at genesis height <= 1.
-            if acknowledged.height <= 1 || !active {
+            if !active {
                 return Err(stale(id));
             }
         }
@@ -648,6 +646,28 @@ mod tests {
             Option::<fn(&AccountBlock, &ChainError)>::None,
         );
         assert_eq!(got.len(), 1);
+    }
+
+    /// Without that a block acknowledging genesis would only be "can't be checked", and stay
+    /// pending, wherever the state as of genesis is not kept.
+    #[test]
+    fn genesis_acknowledgement_is_stale_without_reading_its_state() {
+        let gate = gate_id();
+        for enforcement_height in [0, 1] {
+            let mut req = must_requirement(
+                150,
+                vec![enforced_spork(gate, enforcement_height)],
+                Some(Arc::new(|_| None)),
+            );
+            let genesis = req
+                .check(&user_block(ack_user(), 1, ack_at(1)))
+                .unwrap_err();
+            assert!(genesis.is_stale_momentum_acknowledged(), "{genesis}");
+            let unreadable = req
+                .check(&user_block(ack_user(), 1, ack_at(2)))
+                .unwrap_err();
+            assert!(!is_acknowledgement_rejection(&unreadable), "{unreadable}");
+        }
     }
 
     #[test]
