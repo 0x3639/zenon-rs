@@ -274,6 +274,36 @@ pub(crate) fn make_test_env(
     Arc<TestMomentumStore>,
     Arc<TestCacheStore>,
 ) {
+    let reader: Arc<dyn PillarReader> =
+        Arc::new(TestPillarReader::new(genesis_unix, params.epoch_duration));
+    make_test_env_over(
+        StateView::Empty,
+        reader,
+        contract,
+        height,
+        frontier_unix,
+        genesis_unix,
+        dynamic_plasma,
+        params,
+    )
+}
+
+/// [`make_test_env`] over existing account state `base` and a caller-supplied `reader`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_test_env_over(
+    base: StateView<'_>,
+    reader: Arc<dyn PillarReader>,
+    contract: Address,
+    height: u64,
+    frontier_unix: i64,
+    genesis_unix: i64,
+    dynamic_plasma: bool,
+    params: Arc<ProtocolParams>,
+) -> (
+    EmbeddedVmCtx<'_>,
+    Arc<TestMomentumStore>,
+    Arc<TestCacheStore>,
+) {
     let m_store = Arc::new(TestMomentumStore::new(
         height,
         frontier_unix,
@@ -281,11 +311,9 @@ pub(crate) fn make_test_env(
         Arc::clone(&params),
     ));
     let cache = Arc::new(TestCacheStore::new(Arc::clone(&params), dynamic_plasma));
-    let reader: Arc<dyn PillarReader> =
-        Arc::new(TestPillarReader::new(genesis_unix, params.epoch_duration));
     let ctx = EmbeddedVmCtx::new(
         contract,
-        FlatOverlay::for_nom(StateView::Empty),
+        FlatOverlay::for_nom(base),
         m_store.to_momentum_store(),
         Arc::clone(&cache) as Arc<dyn CacheReader>,
         reader,

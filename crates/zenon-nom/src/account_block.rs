@@ -728,7 +728,15 @@ impl AccountBlock {
 
     #[must_use]
     pub fn proto_encoded_len(&self) -> usize {
-        account_block_proto_encoded_len(self)
+        account_block_proto_encoded_len(self, true)
+    }
+
+    /// Encoded length without the base and total plasma of this block and its descendants
+    /// (go-zenon-v1 `ProtoSizeMinExecuted`). Execution sets those two fields, so this is the least
+    /// a served block can take up once it is executed.
+    #[must_use]
+    pub fn proto_encoded_len_without_plasma(&self) -> usize {
+        account_block_proto_encoded_len(self, false)
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>, NomError> {
