@@ -202,6 +202,20 @@ fn go_away_frame(code: u32) -> YamuxFrame {
     }
 }
 
+type PingMap = HashMap<u32, oneshot::Sender<()>, RandomState>;
+
+/// Waits for the answer to the ping `id` as long as it lives.
+struct PingWaiter<'a> {
+    pings: &'a Mutex<PingMap>,
+    id: u32,
+}
+
+impl Drop for PingWaiter<'_> {
+    fn drop(&mut self) {
+        self.pings.lock().remove(&self.id);
+    }
+}
+
 type StreamMap = HashMap<u32, Arc<Mutex<StreamInner>>, RandomState>;
 
 /// Index into [`SessionShared::streams`]: each side opens only ids of its own parity.
@@ -212,7 +226,9 @@ fn side(stream_id: u32) -> usize {
 struct SessionShared {
     /// Live streams by id, those with an even id and those with an odd one apart ([`side`]).
     streams: Mutex<[StreamMap; 2]>,
-    pings: Mutex<HashMap<u32, oneshot::Sender<()>, RandomState>>,
+    pings: Mutex<PingMap>,
+    /// The number of the next ping, whoever sends it.
+    next_ping_id: AtomicU32,
     ping_tx: mpsc::Sender<PingRequest>,
     started: Instant,
     /// When the last frame arrived, in microseconds since `started`.
@@ -379,29 +395,29 @@ impl SessionShared {
 
     /// Pings the remote and waits for the answer. Neither may take longer than `limit`, but the
     /// answer has that time from when the ping is on its way (go-yamux `Session.Ping`).
-    async fn ping(&self, opaque: u32, limit: Duration) -> Result<Duration, YamuxError> {
+    async fn ping(&self, limit: Duration) -> Result<Duration, YamuxError> {
         let (sent_tx, sent) = oneshot::channel();
         let (answer_tx, answer) = oneshot::channel();
-        self.pings.lock().insert(opaque, answer_tx);
-        let ping = async {
-            let hand_over = async {
-                self.ping_tx.send((opaque, sent_tx)).await.ok()?;
-                sent.await.ok()
-            };
-            let handed_over = tokio::time::timeout(limit, hand_over).await;
-            handed_over
-                .map_err(|_| YamuxError::Timeout)?
-                .ok_or(YamuxError::Closed)?;
-            let sent_at = Instant::now();
-            let answered = tokio::time::timeout(limit, answer).await;
-            answered
-                .map_err(|_| YamuxError::Timeout)?
-                .map_err(|_| YamuxError::Closed)?;
-            Ok(sent_at.elapsed())
+        let id = self.next_ping_id.fetch_add(1, Ordering::Relaxed);
+        self.pings.lock().insert(id, answer_tx);
+        let _waiter = PingWaiter {
+            pings: &self.pings,
+            id,
         };
-        let outcome = ping.await;
-        self.pings.lock().remove(&opaque);
-        outcome
+        let hand_over = async {
+            self.ping_tx.send((id, sent_tx)).await.ok()?;
+            sent.await.ok()
+        };
+        let handed_over = tokio::time::timeout(limit, hand_over).await;
+        handed_over
+            .map_err(|_| YamuxError::Timeout)?
+            .ok_or(YamuxError::Closed)?;
+        let sent_at = Instant::now();
+        let answered = tokio::time::timeout(limit, answer).await;
+        answered
+            .map_err(|_| YamuxError::Timeout)?
+            .map_err(|_| YamuxError::Closed)?;
+        Ok(sent_at.elapsed())
     }
 
     /// Returns once nothing has arrived for `period`.
@@ -493,6 +509,7 @@ impl YamuxSession {
         let shared = Arc::new(SessionShared {
             streams: Mutex::with_rank(Default::default(), lock_rank::L5),
             pings: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
+            next_ping_id: AtomicU32::new(0),
             ping_tx,
             started: Instant::now(),
             heard_at: AtomicU64::new(0),
@@ -621,12 +638,12 @@ impl YamuxSession {
         self.incoming_rx.lock().await.recv().await
     }
 
-    /// Sends a Yamux `Ping(SYN, opaque)` and waits for the matching `Ping(ACK, opaque)`.
-    pub async fn ping(&self, opaque: u32) -> Result<Duration, YamuxError> {
+    /// Sends a Yamux `Ping(SYN)` and waits for the `Ping(ACK)` with the same number.
+    pub async fn ping(&self) -> Result<Duration, YamuxError> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(YamuxError::Closed);
         }
-        self.shared.ping(opaque, CONNECTION_WRITE_TIMEOUT).await
+        self.shared.ping(CONNECTION_WRITE_TIMEOUT).await
     }
 
     /// Synchronously starts closing the session: marks it closed (new streams fail, every live
@@ -694,9 +711,9 @@ async fn written(limit: Duration, write: impl Future<Output = io::Result<()>>) -
 async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
     let mut rounds = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    for id in (0..=u32::MAX).cycle() {
+    loop {
         let mut silent = false;
-        let ping = shared.ping(id, limit);
+        let ping = shared.ping(limit);
         tokio::pin!(ping);
         let outcome = loop {
             tokio::select! {
@@ -745,13 +762,16 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         let (frame, from_data) = tokio::select! {
             biased;
             () = shared.grant_notify.notified() => continue,
-            Some((opaque, sent)) = ping_rx.recv() => {
-                let _ = sent.send(());
+            Some((id, sent)) = ping_rx.recv() => {
+                if sent.send(()).is_err() {
+                    // Nobody waits for the answer any more.
+                    continue;
+                }
                 let ping = YamuxFrame {
                     frame_type: TYPE_PING,
                     flags: FLAG_SYN,
                     stream_id: 0,
-                    length: opaque,
+                    length: id,
                     payload: Vec::new(),
                 };
                 (ping, false)
@@ -1250,7 +1270,7 @@ mod tests {
             // Once both are answered, so are the first pings of the sessions. One that cannot be
             // sent any more because the other side is gone ends the session, with what is unread.
             for session in [&client, &server] {
-                session.ping(77).await.unwrap();
+                session.ping().await.unwrap();
             }
 
             // No await point between the write and the reset / close, so the writer task sees both
@@ -1565,6 +1585,46 @@ mod tests {
         u32::from_be_bytes([h[8], h[9], h[10], h[11]])
     }
 
+    /// Answers the ping `id`.
+    async fn pong<W: AsyncWrite + Unpin>(io: &mut W, id: u32) {
+        let mut pong = go_away_frame(id);
+        (pong.frame_type, pong.flags) = (TYPE_PING, FLAG_ACK);
+        io.write_all(&pong.encode_header()).await.unwrap();
+    }
+
+    /// Every ping has its own number, whoever sends it, so none takes the answer of another. A
+    /// caller that stops waiting leaves nothing behind, and its ping is not sent any more.
+    #[tokio::test]
+    async fn yamux_pings_do_not_share_a_number() {
+        let (io, mut raw) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        let limit = Duration::from_secs(5);
+        let (first, second, ()) = tokio::join!(session.ping(), session.ping(), async {
+            // The session has sent the first one by itself.
+            for id in 0..3 {
+                assert_eq!(next_ping(&mut raw, limit).await, id);
+            }
+            assert_eq!(session.shared.pings.lock().len(), 3);
+            for id in [2, 0, 1] {
+                pong(&mut raw, id).await;
+            }
+        });
+        assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+
+        let mut given_up = Box::pin(session.ping());
+        let polled = std::future::poll_fn(|cx| Poll::Ready(given_up.as_mut().poll(cx))).await;
+        assert!(polled.is_pending());
+        drop(given_up);
+        assert!(session.shared.pings.lock().is_empty());
+        let (answered, ()) = tokio::join!(session.ping(), async {
+            assert_eq!(next_ping(&mut raw, limit).await, 4);
+            pong(&mut raw, 4).await;
+        });
+        answered.expect("the answer to the last ping");
+        session.close().await;
+    }
+
     /// go-yamux pings when the session starts and every 30 s after that. A remote that answers, and
     /// says nothing else, keeps its session.
     #[tokio::test]
@@ -1580,9 +1640,7 @@ mod tests {
             assert_eq!(next_ping(&mut raw, period * 3).await, i);
             let at = started.elapsed();
             assert!(at + period / 6 > period * i, "ping {i} after {at:?}");
-            let mut pong = go_away_frame(i);
-            (pong.frame_type, pong.flags) = (TYPE_PING, FLAG_ACK);
-            raw.write_all(&pong.encode_header()).await.unwrap();
+            pong(&mut raw, i).await;
         }
         assert!(!session.is_closed());
         session.close().await;
@@ -1627,20 +1685,17 @@ mod tests {
         let mut stream = session.open_stream().await.unwrap();
         stream.write_all(&[7; 256]).await.unwrap();
         tokio::time::sleep(limit / 6).await;
-        let (answered, ()) = tokio::join!(session.shared.ping(9, limit), async {
+        let (answered, ()) = tokio::join!(session.shared.ping(limit), async {
             tokio::time::sleep(limit * 2 / 3).await;
             assert_eq!(raw_read(&mut raw).await.1, FLAG_SYN);
             assert_eq!(raw_read(&mut raw).await.3, [7; 256]);
-            assert_eq!(next_ping(&mut raw, limit).await, 9);
+            assert_eq!(next_ping(&mut raw, limit).await, 1);
             tokio::time::sleep(limit * 2 / 3).await;
-            let mut pong = go_away_frame(9);
-            (pong.frame_type, pong.flags) = (TYPE_PING, FLAG_ACK);
-            raw.write_all(&pong.encode_header()).await.unwrap();
+            pong(&mut raw, 1).await;
         });
         answered.expect("within the limit");
-        let unanswered = session.shared.ping(10, limit).await;
+        let unanswered = session.shared.ping(limit).await;
         assert!(matches!(unanswered, Err(YamuxError::Timeout)));
-        assert!(session.shared.pings.lock().keys().all(|id| *id < 9));
         session.close().await;
     }
 
@@ -1740,7 +1795,7 @@ mod tests {
             let server = YamuxSession::new(br, bw, YamuxRole::Server);
 
             // Ping check.
-            let rtt = client.ping(0x1234_5678).await.unwrap();
+            let rtt = client.ping().await.unwrap();
             assert!(rtt < Duration::from_secs(5));
 
             // 1 MiB > 4x INITIAL_WINDOW_SIZE (256 KiB) proves WindowUpdate flow control works.
