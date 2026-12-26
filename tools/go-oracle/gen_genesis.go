@@ -8,14 +8,30 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
 type GenesisVectors struct {
-	Meta           VectorMeta           `json:"meta"`
-	MainnetGenesis MainnetGenesisVector `json:"mainnet_embedded_genesis"`
-	MockGenesis    MockGenesisVector    `json:"mock_genesis"`
+	Meta            VectorMeta              `json:"meta"`
+	MainnetGenesis  MainnetGenesisVector    `json:"mainnet_embedded_genesis"`
+	MockGenesis     MockGenesisVector       `json:"mock_genesis"`
+	PlasmaVariables []PlasmaVariablesVector `json:"plasma_variables"`
+}
+
+// PlasmaVariablesVector is the mock genesis with another chain identifier and with VariablesJSON
+// as PlasmaConfig.Variables. CheckGenesis refuses it with Error, or BuildGenesis makes the
+// momentum and stores StoredHex in the plasma contract.
+type PlasmaVariablesVector struct {
+	Name                string `json:"name"`
+	ChainIdentifier     uint64 `json:"chain_identifier"`
+	VariablesJSON       string `json:"variables_json"`
+	Error               string `json:"error,omitempty"`
+	MomentumHash        string `json:"momentum_hash,omitempty"`
+	MomentumChangesHash string `json:"momentum_changes_hash,omitempty"`
+	PlasmaChangesHash   string `json:"plasma_changes_hash,omitempty"`
+	StoredHex           string `json:"stored_hex,omitempty"`
 }
 
 type MainnetGenesisVector struct {
@@ -133,6 +149,76 @@ func generateGenesis() *GenesisVectors {
 
 	// 2. Mock genesis (ChainIdentifier = 100) + every height-1 genesis account block
 	out.MockGenesis = makeMockGenesisVector(mockGenesisConfig())
+	out.PlasmaVariables = makePlasmaVariablesVectors()
+	return out
+}
+
+func makePlasmaVariablesVectors() []PlasmaVariablesVector {
+	defaults := pow.DefaultPlasmaVariables()
+	with := func(change func(*pow.PlasmaVariables)) pow.PlasmaVariables {
+		v := defaults
+		change(&v)
+		return v
+	}
+	const mockChain = 100
+	var out []PlasmaVariablesVector
+	for _, c := range []struct {
+		name    string
+		chainID uint64
+		vars    pow.PlasmaVariables
+	}{
+		{"defaults", mockChain, defaults},
+		{"every_value_changed", mockChain, pow.PlasmaVariables{
+			MaxBasePlasmaInMomentum: 4 * pow.MinMaxBasePlasmaInMomentum,
+			FusedPlasmaTarget:       pow.MinMaxBasePlasmaInMomentum,
+			PowPlasmaTarget:         2 * pow.MinMaxBasePlasmaInMomentum,
+			MaxPriceChangePercent:   25,
+			PriceChangeDenominator:  7,
+		}},
+		{"momentum_limit_too_low", mockChain, with(func(v *pow.PlasmaVariables) {
+			v.MaxBasePlasmaInMomentum = pow.MinMaxBasePlasmaInMomentum - 1
+			v.FusedPlasmaTarget, v.PowPlasmaTarget = 1, 1
+		})},
+		{"targets_above_the_momentum_limit", mockChain, with(func(v *pow.PlasmaVariables) {
+			v.PowPlasmaTarget = v.MaxBasePlasmaInMomentum - v.FusedPlasmaTarget + 1
+		})},
+		{"target_zero", mockChain, with(func(v *pow.PlasmaVariables) { v.FusedPlasmaTarget = 0 })},
+		{"price_change_zero", mockChain, with(func(v *pow.PlasmaVariables) { v.MaxPriceChangePercent = 0 })},
+		{"denominator_zero", mockChain, with(func(v *pow.PlasmaVariables) { v.PriceChangeDenominator = 0 })},
+		{"alphanet", 1, defaults},
+		// The chain is checked before the values.
+		{"alphanet_with_a_zero_target", 1, with(func(v *pow.PlasmaVariables) { v.FusedPlasmaTarget = 0 })},
+	} {
+		cfg := mockGenesisConfig()
+		cfg.ChainIdentifier = c.chainID
+		cfg.PlasmaConfig.Variables = genesis.PlasmaVariablesGenesisFromPow(c.vars)
+		vector := PlasmaVariablesVector{
+			Name:            c.name,
+			ChainIdentifier: c.chainID,
+			VariablesJSON:   mustJSONString(cfg.PlasmaConfig.Variables),
+		}
+		if err := genesis.CheckGenesis(cfg); err != nil {
+			vector.Error = err.Error()
+			out = append(out, vector)
+			continue
+		}
+		built := must(genesis.BuildGenesis(cfg))
+		vector.MomentumHash = built.Detailed.Momentum.Hash.String()
+		vector.MomentumChangesHash = built.Detailed.Momentum.ChangesHash.String()
+		for _, block := range built.Detailed.AccountBlocks {
+			if block.Address == types.PlasmaContract {
+				vector.PlasmaChangesHash = block.ChangesHash.String()
+			}
+		}
+		// [0x04] is the storage of a contract, [0x03] the key of the variables in it.
+		mustNoErr(built.AccountPatches[types.PlasmaContract].ForEach(func(k, v []byte, deleted bool) error {
+			if !deleted && bytes.Equal(k, []byte{0x04, 0x03}) {
+				vector.StoredHex = toHex(v)
+			}
+			return nil
+		}))
+		out = append(out, vector)
+	}
 	return out
 }
 

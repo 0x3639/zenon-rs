@@ -376,5 +376,67 @@
         "json": "{\"version\":1,\"chainIdentifier\":100,\"blockType\":1,\"hash\":\"5f481733f2c898b3e59c4f0c073216dc7159ffa01585ed64e6cf280096b3f773\",\"previousHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1,\"momentumAcknowledged\":{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":0},\"address\":\"z1qzv6ch3znujldgkq3krlzq38hu5n2pqg3xsjgv\",\"toAddress\":\"z1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsggv2f\",\"amount\":\"0\",\"tokenStandard\":\"zts1qqqqqqqqqqqqqqqqtq587y\",\"fromBlockHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"descendantBlocks\":[],\"data\":null,\"fusedPlasma\":0,\"difficulty\":0,\"nonce\":\"0000000000000000\",\"basePlasma\":0,\"usedPlasma\":0,\"changesHash\":\"9e58d6c7d954f4e586cc218c3253434d80152845b1b7eb518673854585457262\",\"publicKey\":null,\"signature\":null}"
       }
     ]
-  }
+  },
+  "plasma_variables": [
+    {
+      "name": "defaults",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":1050000,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "momentum_hash": "a29533ed8a165b4c41b4fce3574d8e65527e71a47285085b19ed2e0a8170174d",
+      "momentum_changes_hash": "0bcbcef33e4b066961c87c8df3690ba07b1349ec42e9fd2f3189fab5cf58eae3",
+      "plasma_changes_hash": "a971c55f6381683d53a9ab8f4ac77cf3d17c61467a4208ecd5bc0d2708ed6fa5",
+      "stored_hex": "000000000000000000000000000000000000000000000000000000000040164000000000000000000000000000000000000000000000000000000000001005900000000000000000000000000000000000000000000000000000000000100590000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000014"
+    },
+    {
+      "name": "every_value_changed",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":840000,\"FusedPlasmaTarget\":210000,\"PowPlasmaTarget\":420000,\"MaxPriceChangePercent\":25,\"PriceChangeDenominator\":7}",
+      "momentum_hash": "d3f743d0ea1affe341cd3b246f5f5ac6a90ae104502fb71064f3311a5c024b5d",
+      "momentum_changes_hash": "4438bc9e05815fff512e548100bcb75f89d4e8e223ef19da0aa96543102ccefe",
+      "plasma_changes_hash": "dcf52651203bcd2b6c446a2878c32ca2709f3173cb01262dbdcb769f3f4a5363",
+      "stored_hex": "00000000000000000000000000000000000000000000000000000000000cd140000000000000000000000000000000000000000000000000000000000003345000000000000000000000000000000000000000000000000000000000000668a000000000000000000000000000000000000000000000000000000000000000190000000000000000000000000000000000000000000000000000000000000007"
+    },
+    {
+      "name": "momentum_limit_too_low",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":209999,\"FusedPlasmaTarget\":1,\"PowPlasmaTarget\":1,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter"
+    },
+    {
+      "name": "targets_above_the_momentum_limit",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":1050000,\"PowPlasmaTarget\":3150001,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter"
+    },
+    {
+      "name": "target_zero",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":0,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter"
+    },
+    {
+      "name": "price_change_zero",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":1050000,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":0,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter"
+    },
+    {
+      "name": "denominator_zero",
+      "chain_identifier": 100,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":1050000,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":0}",
+      "error": "genesis: invalid PlasmaConfig.Variables: forbidden parameter"
+    },
+    {
+      "name": "alphanet",
+      "chain_identifier": 1,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":1050000,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=1)"
+    },
+    {
+      "name": "alphanet_with_a_zero_target",
+      "chain_identifier": 1,
+      "variables_json": "{\"MaxBasePlasmaInMomentum\":4200000,\"FusedPlasmaTarget\":0,\"PowPlasmaTarget\":1050000,\"MaxPriceChangePercent\":10,\"PriceChangeDenominator\":20}",
+      "error": "genesis: invalid PlasmaConfig.Variables: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=1)"
+    }
+  ]
 }
