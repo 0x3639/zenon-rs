@@ -68,7 +68,7 @@ Even after replacing every `deal_with_err` call with explicit `Result<_, ExecErr
 | # | Go `Supervisor` Entry Point (`go-zenon/vm/supervisor.go`) | Rust v1 Boundary (`crates/zenon-vm/src/supervisor.rs`) | Go Outcome on Panic | v2 Disposition |
 |---:|---|---|---|---|
 | 1 | `VerifyBlockInMomentum` (`vm/supervisor.go:149`) | `verify_block_in_momentum` (`supervisor.rs:246`) | Logs stack, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (whole overlay discarded) |
-| 2 | `ApplyMomentum` (`vm/supervisor.go:196`) | `apply_momentum` (`supervisor.rs:288`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (excluded from `rejected_candidates` & quarantine) |
+| 2 | `ApplyMomentum` (`vm/supervisor.go:196`) | `apply_momentum` (`supervisor.rs:288`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (excluded from `rejected_candidates` & quarantine). Now one `catch_unwind` in `catch_momentum_panic`, used by both halves of `apply_momentum` (`verify_momentum`, `apply_verified_momentum`) |
 | 3 | `GenerateFromTemplate` (`vm/supervisor.go:236`) | `generate_from_template` (`supervisor.rs:317`) | Logs stack, `transaction = nil`, returns `constants.ErrVmRunPanic` (prevents producer goroutine crash on rollback invalidation) | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` |
 | 4 | `GenerateAutoReceive` (`vm/supervisor.go:267`) | `generate_auto_receive` (`supervisor.rs:340`) | Logs stack, `execution = nil`, returns `constants.ErrVmRunPanic` (**never** `AutoReceiveHashMismatch` — aborts round/block without poisoning peer/candidate!) | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` (**never** `AutoReceiveHashMismatch`) |
 | 5 | `GenerateMomentum` (`vm/supervisor.go:318`) | `generate_momentum` (`supervisor.rs:383`) | Logs stack, `result = nil`, returns `constants.ErrVmRunPanic` | **RETAIN** `catch_unwind` -> `ExecError::VmRunPanic` |
@@ -461,3 +461,16 @@ In Phase 4, `zenon-common::errors::deal_with_err` was deleted completely and eve
 ### 5.5 Phase 5 Eliminated `zenon-genesis` Sites (`14 -> 0` — **100% COMPLETE WORKSPACE-WIDE!**)
 
 In Phase 5, all remaining **`14`** legacy `deal_with_err` sites in `crates/zenon-genesis/` (`account_block.rs`: 12, `momentum.rs`: 2; Section 3 rows `#16`–`#27` + Section 5 row `#2`) were eliminated when `zenon-genesis` migrated onto `GenesisVmCtx`, `FlatOverlay`, `stream_patch_hash`, and fallible `Supervisor::generate_genesis_momentum_with_patches`. Verified `grep -rn "deal_with_err" crates/` returns **`0` code occurrences across all 16 workspace crates** — **`docs/DEAL_WITH_ERR_LEDGER.md` elimination is 100% COMPLETE!**
+
+### 5.6 go-zenon-v1 Error Classes That Differ From the go-zenon Rows Above
+
+The rows in Section 3 describe go-zenon. go-zenon-v1 `dev` is the reference for the cases below, so the Rust port follows it:
+
+| Section 3 row | Site | Error class |
+|---|---|---|
+| `#161` | `compute_detailed_pillar_reward` (`group_b/pillars.rs:569`) | Missing epoch statistics: `VmRunPanic` before `DynamicPlasmaSpork`, `Revert` after it (go-zenon-v1 #165). A pillar in the delegations but not in the statistics, or in the statistics but not in storage, is a `Revert` on both sides. The delegation read itself (`:576`) keeps the class in the row. |
+| `#153`–`#155` | `LegacyRegister` with no slot left (`group_b/pillars.rs`) | `Revert(ErrNotEnoughSlots)` after the spork; the counter wraps before it (go-zenon-v1 #161). |
+| `#229`–`#231` | `IssueToken` / `Mint` credit (`group_a/token.rs`, `credit_created_tokens`) | A balance past `2^256` is a `Revert` on both sides. The VM's own credits still abort with `VmRunPanic`. |
+| `#232`, `#233` | `Burn` (`group_a/token.rs`) | More than the token contract holds is `Revert(ErrInsufficientBalance)` on both sides. A supply that would go below zero is `Revert(ErrTokenInvalidAmount)` after the spork and wraps before it (go-zenon-v1 #160). |
+| — | `add_reward`, `DepositQsr`, `CancelFuse` | A result outside `uint256` is a `Revert` after the spork and wraps before it (`docs/NUMERIC_BOUNDS.md` rule 8). |
+| — | `Vm::apply_descendant_sends` (`vm.rs`) | More than 10,000 sends from one call is a rollback on both sides. |

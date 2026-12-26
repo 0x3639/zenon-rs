@@ -116,8 +116,12 @@ define_error! {
         MWorkPriceMismatch { have: u64, want: u64 } =>
             "mismatch in momentum work price: have {have}, want {want}",
 
-        /// Non-verdict error (e.g., mismatched prefetched account-block list, gap in previous,
-        /// missing momentum). Mirrors Go `errors.Errorf(...)`; `is_validation_error() == false`.
+        /// Failure on served body bytes that no hash of the momentum covers
+        /// (go-zenon-v1 `vmerr.UncommittedBodyError`). Reads like its cause.
+        UncommittedBody(err: Box<VerifierError>) => "{err}",
+
+        /// Non-verdict error (e.g., mismatched prefetched account-block list, missing momentum).
+        /// Mirrors Go `errors.Errorf(...)`; `is_validation_error() == false`.
         Other(msg: String) => "{msg}",
     }
 }
@@ -138,7 +142,26 @@ impl VerifierError {
     pub fn is_internal(&self) -> bool {
         match self {
             Self::Internal(_) | Self::InternalSentinel => true,
-            Self::DescendantVerify(inner) => inner.is_internal(),
+            Self::DescendantVerify(inner) | Self::UncommittedBody(inner) => inner.is_internal(),
+            _ => false,
+        }
+    }
+
+    /// Blames `err` on served bytes the momentum does not commit to. An internal error says
+    /// nothing about the served bytes and is returned unchanged.
+    pub fn uncommitted_body(err: VerifierError) -> Self {
+        if err.is_internal() || err.is_uncommitted_body() {
+            return err;
+        }
+        Self::UncommittedBody(Box::new(err))
+    }
+
+    /// Returns `true` if this error is or wraps [`VerifierError::UncommittedBody`]
+    /// (go-zenon-v1 `vmerr.IsBodyDeliveryError`).
+    pub fn is_uncommitted_body(&self) -> bool {
+        match self {
+            Self::UncommittedBody(_) => true,
+            Self::DescendantVerify(inner) => inner.is_uncommitted_body(),
             _ => false,
         }
     }
@@ -156,6 +179,7 @@ impl VerifierError {
     pub fn is_validation_error(&self) -> bool {
         match self {
             Self::Internal(_) | Self::InternalSentinel | Self::Other(_) => false,
+            Self::UncommittedBody(inner) => inner.is_validation_error(),
 
             Self::AbVersionMissing
             | Self::AbVersionInvalid
@@ -251,6 +275,12 @@ pub fn internal_error(err: impl fmt::Display) -> VerifierError {
 #[inline]
 pub fn descendant_verify_error(err: VerifierError) -> VerifierError {
     VerifierError::descendant_verify(err)
+}
+
+/// Free function matching go-zenon-v1 `vmerr.UncommittedBodyError`.
+#[inline]
+pub fn uncommitted_body_error(err: VerifierError) -> VerifierError {
+    VerifierError::uncommitted_body(err)
 }
 
 #[cfg(test)]
@@ -377,5 +407,33 @@ mod tests {
         assert!(is_validation_error(&sig_wrapped));
         assert!(sig_wrapped.is_descendant_verify());
         assert!(!sig_wrapped.is_internal());
+    }
+
+    /// go-zenon-v1 `vmerr.UncommittedBodyError`: reads like its cause, wraps once, and never marks
+    /// an internal error.
+    #[test]
+    fn uncommitted_body_error_keeps_its_cause() {
+        let verdict = uncommitted_body_error(VerifierError::MContentTooBig);
+        assert!(verdict.is_uncommitted_body() && is_validation_error(&verdict));
+        assert_eq!(
+            verdict.to_string(),
+            VerifierError::MContentTooBig.to_string()
+        );
+        assert_eq!(uncommitted_body_error(verdict.clone()), verdict);
+
+        let mismatch = uncommitted_body_error(VerifierError::Other("content".into()));
+        assert!(mismatch.is_uncommitted_body() && !is_validation_error(&mismatch));
+
+        let descendant = descendant_verify_error(mismatch);
+        assert!(descendant.is_uncommitted_body() && is_validation_error(&descendant));
+        assert_eq!(uncommitted_body_error(descendant.clone()), descendant);
+
+        for err in [
+            internal_error("store"),
+            descendant_verify_error(internal_error("store")),
+        ] {
+            assert!(!err.is_uncommitted_body());
+            assert_eq!(uncommitted_body_error(err.clone()), err);
+        }
     }
 }

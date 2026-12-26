@@ -31,7 +31,7 @@ use zenon_nom::{
 };
 use zenon_store::{height_by_hash_key, Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
-use zenon_vm::{Supervisor, VmError};
+use zenon_vm::{Supervisor, VmError, VmExecError, VmResult};
 
 use crate::attribution::decided_by_hash;
 use crate::blocks_reply::read_served_momentum;
@@ -74,15 +74,19 @@ struct EmbeddedReceiveBoundKey {
 
 impl EmbeddedReceiveBoundKey {
     /// The key of `block` in the momentum at `momentum_height` that extends `frontier`.
-    fn new(frontier: HashHeight, momentum_height: u64, block: &AccountBlock) -> Self {
-        Self {
+    fn new(
+        frontier: HashHeight,
+        momentum_height: u64,
+        block: &AccountBlock,
+    ) -> Result<Self, VerifierError> {
+        Ok(Self {
             frontier,
             address: block.address,
-            previous: block.previous(),
+            previous: verifier::link_previous(block)?,
             ack: block.momentum_acknowledged,
             from_block_hash: block.from_block_hash,
             momentum_height,
-        }
+        })
     }
 }
 
@@ -594,7 +598,9 @@ impl ChainBridgeImpl {
                 }
             }
             // 2. Head state-dependent checks against the store at target.
-            if let Err(err) = self.verify_momentum(&momentums[0]) {
+            if let Err(err) =
+                verify_momentum(&momentums[0], |head| Ok(self.verifier.momentum(head)?))
+            {
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
@@ -808,15 +814,14 @@ impl ChainBridgeImpl {
             };
             let mut candidate = supplied.momentum.clone();
             candidate.ensure_cache();
-            if let Err(err) = self.check_before_execution(supplied, &candidate, &frontier_store, pv)
-            {
+            if let Err(err) = self.check_before_execution(supplied, &candidate, pv) {
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     momentum_identifier = ?candidate.identifier(),
                     "momentum refused before execution"
                 );
-                return (index, index, Some(self.header_first(supplied, err)));
+                return (index, index, Some(err));
             }
 
             let mut detailed = DetailedMomentum {
@@ -866,30 +871,37 @@ impl ChainBridgeImpl {
                         );
                     }
                 }
-                return (index, index, Some(self.header_first(supplied, err)));
+                return (index, index, Some(err));
             }
         }
         (0, momentums.len(), None)
     }
 
-    /// Checks of the next momentum that need none of its account-blocks executed.
+    /// Checks the next momentum before any of its account-blocks is executed, so one refused here
+    /// costs no execution and leaves no trace in the embedded-receive cache.
+    ///
+    /// go-zenon-v1 looks at the hash, signature and producer last, after the execution.
     fn check_before_execution(
         &self,
         supplied: &DetailedMomentum,
         candidate: &Momentum,
-        frontier_store: &MomentumStore<Arc<PinnedStagedView>>,
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
         let verdict = |err| validation_failure(ProtocolError::from(err));
-        let params = self.supervisor.params();
-        let max_content = verifier::max_momentum_content_with_params(frontier_store, params)?;
-        if supplied.momentum.content.len() as u64 > max_content {
-            return Err(verdict(VerifierError::MContentTooBig));
-        }
-        validate_prefetched_blocks(supplied)?;
+        verify_momentum(supplied, |detailed| {
+            self.supervisor.verify_momentum(detailed)
+        })?;
+        let renewal_start = self
+            .supervisor
+            .params()
+            .community_spork_address_renewal_start_height;
+        verify_account_block_commitments(
+            &supplied.account_blocks,
+            candidate.height >= renewal_start,
+            preverified,
+        )
+        .map_err(|err| ProtocolError::uncommitted_body(candidate.identifier(), verdict(err)))?;
         verifier::momentum_static_with_preverified(Some(candidate), preverified)
-            .map_err(verdict)?;
-        verifier::momentum_timestamp_at(candidate, frontier_store, params.clock.now())
             .map_err(verdict)?;
         match self.consensus.verify_momentum_producer(candidate) {
             Err(err) => Err(ProtocolError::from(verifier::internal_error(err))),
@@ -898,57 +910,12 @@ impl ChainBridgeImpl {
         }
     }
 
-    /// Checks the header of `supplied`, then the account-blocks served with it, against the
-    /// momentum it extends (go-zenon-v1 `VerifyMomentum`).
-    fn verify_momentum(&self, supplied: &DetailedMomentum) -> Result<(), ProtocolError> {
-        let Err(body) = validate_prefetched_blocks(supplied) else {
-            return self
-                .verifier
-                .momentum(&without_plasma(supplied))
-                .map_err(|err| validation_failure(ProtocolError::from(err)));
-        };
-        let header = DetailedMomentum {
-            momentum: supplied.momentum.clone(),
-            account_blocks: Vec::new(),
-        };
-        match self.verifier.momentum(&header) {
-            Err(err) if err.is_validation_error() || err.is_internal() => {
-                Err(validation_failure(ProtocolError::from(err)))
-            }
-            // The rest only says that the blocks are missing.
-            _ => Err(body),
-        }
-    }
-
-    /// The failure go-zenon-v1 reports for the next momentum when an import stopped with `err`.
-    ///
-    /// It verifies a momentum in full before it executes a block or looks at the signature. Here
-    /// the cheap checks come first and the verifier last, so that a good momentum is verified
-    /// once, which leaves the order to be settled for a bad one.
-    fn header_first(&self, supplied: &DetailedMomentum, err: ProtocolError) -> ProtocolError {
-        if err.is_canonical_state_uncertain() || err.is_unimplemented_spork() {
-            return err;
-        }
-        match self.verify_momentum(supplied) {
-            Err(first)
-                if first.is_validation_tagged()
-                    || first.is_uncommitted_body()
-                    || first
-                        .verifier_error()
-                        .is_some_and(VerifierError::is_internal) =>
-            {
-                first
-            }
-            _ => err,
-        }
-    }
-
     fn receive_patch_key(
         &self,
         bound: EmbeddedReceiveBoundKey,
         block: &AccountBlock,
     ) -> EmbeddedReceivePatchKey {
-        let previous = self.chain.get_patch(block.address, block.previous());
+        let previous = self.chain.get_patch(block.address, bound.previous);
         EmbeddedReceivePatchKey {
             bound,
             prev_patch_hash: previous.map_or(Hash::ZERO, |patch| patch.hash()),
@@ -971,7 +938,8 @@ impl ChainBridgeImpl {
                 .filter(|block| block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE);
             receives.find_map(|block| {
                 let bound =
-                    EmbeddedReceiveBoundKey::new(momentum.previous(), momentum.height, block);
+                    EmbeddedReceiveBoundKey::new(momentum.previous(), momentum.height, block)
+                        .ok()?;
                 let entry = self.embedded_receives.get_bound(&bound)?;
                 let differs = block.changes_hash != entry.changes_hash || block.hash != entry.hash;
                 if entry.has_deterministic && differs {
@@ -979,10 +947,10 @@ impl ChainBridgeImpl {
                     return None;
                 }
                 let cached = || {
-                    let previous = block.previous();
                     // The patch before it only exists once the momentum is being imported.
-                    let follows =
-                        |b: &AccountBlock| b.address == block.address && b.identifier() == previous;
+                    let follows = |b: &AccountBlock| {
+                        b.address == block.address && b.identifier() == bound.previous
+                    };
                     detailed.account_blocks.iter().any(follows)
                         || self
                             .embedded_receives
@@ -996,8 +964,8 @@ impl ChainBridgeImpl {
         })
     }
 
-    /// Applies the momentum's blocks to the pool, then validates and commits
-    /// the momentum with its coalesced cache state (`insertMomentum`).
+    /// Applies the momentum's blocks to the pool, then executes and commits the momentum with its
+    /// coalesced cache state (`insertMomentum`).
     fn insert_momentum(
         &self,
         insert: &InsertGuard<'_>,
@@ -1005,65 +973,6 @@ impl ChainBridgeImpl {
         frontier_before: HashHeight,
         preverified: Option<&PreverifiedMomentum>,
     ) -> Result<(), ProtocolError> {
-        let renewal_start = self
-            .supervisor
-            .params()
-            .community_spork_address_renewal_start_height;
-        let contract_receive_rules = detailed.momentum.height >= renewal_start;
-        let mut historical_descendants: HashSet<AccountHeader, RandomState> =
-            HashSet::with_hasher(RandomState::new());
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-            if !contract_receive_rules
-                && block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE
-                && !block.descendant_blocks.is_empty()
-            {
-                for d in &block.descendant_blocks.0 {
-                    if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
-                        historical_descendants.insert(d.header());
-                    }
-                }
-            }
-        }
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            if !contract_receive_rules && historical_descendants.contains(&block.header()) {
-                continue;
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-        }
-
         let mut reconstructed_far_keys: Vec<EmbeddedReceiveBoundKey> = Vec::new();
         let res = self.insert_momentum_body(
             insert,
@@ -1107,7 +1016,10 @@ impl ChainBridgeImpl {
             let mut patch_key: Option<EmbeddedReceivePatchKey> = None;
 
             if use_cache {
-                let bk = EmbeddedReceiveBoundKey::new(frontier_before, momentum_height, block);
+                let bk = EmbeddedReceiveBoundKey::new(frontier_before, momentum_height, block)
+                    .map_err(|err| {
+                        account_block_failure(momentum_id, block.block_type, err.into())
+                    })?;
                 let pk = self.receive_patch_key(bk, block);
                 bound_key = Some(bk);
                 patch_key = Some(pk);
@@ -1278,32 +1190,10 @@ impl ChainBridgeImpl {
             }
         }
 
-        // The momentum is checked with the blocks as executed: plasma a peer wrote into them
-        // counts for nothing.
-        let transaction = match preverified {
-            Some(pv) => {
-                let executed = PreverifiedMomentum {
-                    detailed: std::mem::take(detailed),
-                    block_flags: Vec::new(),
-                    ..*pv
-                };
-                let transaction = self.supervisor.apply_momentum_with_preverified(&executed);
-                *detailed = executed.detailed;
-                transaction
-            }
-            None => self.supervisor.apply_momentum(detailed),
-        };
-        let transaction = match transaction {
-            Ok(tx) => tx,
-            Err(err) => {
-                let err = validation_failure(ProtocolError::from(err));
-                if err.is_validation_tagged() && is_uncommitted_body_error(detailed, &err) {
-                    let id = detailed.momentum.identifier();
-                    return Err(ProtocolError::uncommitted_body(id, err));
-                }
-                return Err(err);
-            }
-        };
+        let transaction = self
+            .supervisor
+            .apply_verified_momentum(detailed, preverified)
+            .map_err(|err| validation_failure(ProtocolError::from(err)))?;
         let changes_for_cache = transaction.changes.clone();
 
         if let Err(err) = self.chain.add_momentum_transaction(insert, transaction) {
@@ -1541,6 +1431,30 @@ impl ChainManager for ChainBridgeImpl {
     }
 }
 
+/// Runs `verify` on the header of `supplied`, then on the account-blocks served with it
+/// (go-zenon-v1 `VerifyMomentum`).
+fn verify_momentum(
+    supplied: &DetailedMomentum,
+    verify: impl Fn(&DetailedMomentum) -> VmResult<()>,
+) -> Result<(), ProtocolError> {
+    let failure = |err| validation_failure(ProtocolError::from(err));
+    let Err(body) = validate_prefetched_blocks(supplied) else {
+        return verify(supplied).map_err(failure);
+    };
+    let header = DetailedMomentum {
+        momentum: supplied.momentum.clone(),
+        account_blocks: Vec::new(),
+    };
+    match verify(&header) {
+        // Only says that the blocks are missing.
+        Err(VmExecError::Verifier(err)) if !err.is_validation_error() && !err.is_internal() => {
+            Err(body)
+        }
+        Err(err) => Err(failure(err)),
+        Ok(()) => Err(body),
+    }
+}
+
 /// Rejects a detailed momentum whose block list is not exactly the momentum's
 /// content, in content order, with no duplicate content headers (`validatePrefetchedBlocks`).
 ///
@@ -1604,19 +1518,63 @@ fn deferred_receive(block: &AccountBlock, until: Instant) -> ProtocolError {
     ProtocolError::import_deferred(until, Some(cause))
 }
 
-fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
-    blocks.iter().map(AccountBlock::copy).collect()
+/// Checks what the served account blocks commit to before any of them is
+/// executed (go-zenon-v1 `verifyDetailedAccountBlockCommitments`): each block is
+/// what its hash names, and each `ContractSend` is emitted by a
+/// `ContractReceive` of the same embedded contract in `blocks`, once.
+pub(crate) fn verify_account_block_commitments(
+    blocks: &[AccountBlock],
+    contract_receive_rules: bool,
+    preverified: Option<&PreverifiedMomentum>,
+) -> Result<(), VerifierError> {
+    let hash_ok = |idx: usize, block: &AccountBlock| {
+        preverified
+            .and_then(|pv| pv.block_flags_for(idx))
+            .and_then(|f| f.hash_result())
+            .unwrap_or_else(|| block.compute_hash() == block.hash)
+    };
+
+    let mut descendants: HashSet<AccountHeader, RandomState> =
+        HashSet::with_hasher(RandomState::new());
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        if !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE {
+            for d in &block.descendant_blocks.0 {
+                if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
+                    descendants.insert(d.header());
+                }
+            }
+        }
+    }
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        let emitted = is_embedded_address(block.address) && descendants.remove(&block.header());
+        // Below the rule height an emitted send may differ from what its hash names.
+        if (!emitted || contract_receive_rules) && !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if !emitted {
+            return Err(VerifierError::AbTypeInvalidExternal);
+        }
+    }
+    Ok(())
 }
 
-/// `detailed` without the plasma fields, which no hash covers and execution fills in. What a
-/// peer wrote there must not count towards the size of the content.
-fn without_plasma(detailed: &DetailedMomentum) -> DetailedMomentum {
-    let mut detailed = detailed.clone();
-    for block in &mut detailed.account_blocks {
-        block.base_plasma = 0;
-        block.total_plasma = 0;
-    }
-    detailed
+fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
+    blocks.iter().map(AccountBlock::copy).collect()
 }
 
 fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
@@ -1628,6 +1586,9 @@ fn momentum_addresses(detailed: &DetailedMomentum) -> Vec<Address> {
 /// - If `is_uncommitted_body_error(detailed, &cause)` -> returns non-poisoning
 ///   [`ProtocolError::UncommittedBody`] (`poisons_candidate_hash() == false`,
 ///   `quarantines_peer() == true`) WITHOUT inserting into `rejected`.
+/// - If a verdict on something else than the header meets a served body that is not what its hashes
+///   name (go-zenon-v1 `wrapIfBodyTampered`) -> returns [`ProtocolError::UncommittedBody`] as
+///   well: another body may satisfy the same momentum.
 /// - Otherwise -> returns [`ProtocolError::SideChainRejected`], and inserts
 ///   `candidate_key(detailed)` into `rejected` if that is sound ([`rememberable`]).
 pub(crate) fn reject_with(
@@ -1636,6 +1597,10 @@ pub(crate) fn reject_with(
     cause: ProtocolError,
 ) -> ProtocolError {
     if is_uncommitted_body_error(detailed, &cause) {
+        return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
+    }
+    // The header keeps its verdict whatever is served with it.
+    if !decided_by_hash(detailed, &cause) && verifier::body_tampered(&detailed.account_blocks) {
         return ProtocolError::uncommitted_body(detailed.momentum.identifier(), cause);
     }
     if rememberable(detailed, &cause) {

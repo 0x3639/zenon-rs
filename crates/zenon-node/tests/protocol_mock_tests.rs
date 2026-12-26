@@ -2568,7 +2568,7 @@ fn test_insert_chain_shape_refusal_is_not_blamed_on_a_candidate_that_is_not_its_
 // 9. chain_bridge_content_bound_test.go
 // =============================================================================
 
-fn content_blocks(n: usize) -> (MomentumContent, Vec<AccountBlock>) {
+fn content_blocks(n: usize, acknowledged: HashHeight) -> (MomentumContent, Vec<AccountBlock>) {
     let mut blocks = Vec::with_capacity(n);
     for i in 0..n {
         let mut b = AccountBlock {
@@ -2578,6 +2578,7 @@ fn content_blocks(n: usize) -> (MomentumContent, Vec<AccountBlock>) {
             address: g::USER1.address,
             to_address: g::USER2.address,
             height: (i + 1) as u64,
+            momentum_acknowledged: acknowledged,
             token_standard: ZNN_TOKEN_STANDARD,
             amount: WireInt::from(1_i64),
             base_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
@@ -2739,7 +2740,7 @@ fn test_insert_chain_imports_momentum_above_legacy_count_under_dynamic_plasma() 
 fn test_insert_chain_content_count_follows_activation_of_the_chain_extended() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let pre_target = momentum_at(&z.chain(), enforced - 1);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, pre_target.identifier());
     let mut head = unsigned_momentum(&pre_target, pre_target.height + 1);
     head.version = 1;
     head.content = content;
@@ -2901,7 +2902,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
     );
 
     let make_side_listing = |n: usize| {
-        let (content, blocks) = content_blocks(n);
+        let (content, blocks) = content_blocks(n, target.identifier());
         let mut head = unsigned_momentum(&target, target.height + 1);
         head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
         head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -2963,7 +2964,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
             .get_frontier_momentum()
             .unwrap()
             .unwrap();
-        let (content, blocks) = content_blocks(ceiling + 1);
+        let (content, blocks) = content_blocks(ceiling + 1, cur_frontier.identifier());
         let mut head = unsigned_momentum(&cur_frontier, cur_frontier.height + 1);
         head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
         head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -2983,8 +2984,7 @@ fn test_insert_chain_content_count_at_the_plasma_budget() {
                 .contains(&VerifierError::MContentTooBig.to_string()),
             "got {err}"
         );
-        // Once, to see that its header has no older fault.
-        assert_eq!(verifier.momentums(), 1);
+        assert_eq!(verifier.momentums(), 0);
         assert_eq!(counting.rollbacks(), 0);
         assert!(counting.force_added().is_empty());
         assert!(z.chain().get_all_uncommitted_account_blocks().is_empty());
@@ -3128,7 +3128,7 @@ fn test_insert_chain_oversized_content_is_refused_before_pool_work() {
     let z = new_mock_zenon_with_params(params);
     z.insert_momentums_to(4);
     let frontier = momentum_at(&z.chain(), 4);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, frontier.identifier());
     let mut head = unsigned_momentum(&frontier, frontier.height + 1);
     head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
@@ -3154,7 +3154,7 @@ fn test_insert_chain_oversized_side_chain_is_refused_before_rollback() {
     let z = new_mock_zenon_with_params(params);
     z.insert_momentums_to(6);
     let target = momentum_at(&z.chain(), 5);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, target.identifier());
     let mut head = unsigned_momentum(&target, target.height + 1);
     head.content = content;
     let kp = elected_key(&z, head.timestamp_time());
@@ -3179,7 +3179,7 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let original = snapshot_chain(&z.chain());
     let post_target = momentum_at(&z.chain(), enforced);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, post_target.identifier());
     let mut head = unsigned_momentum(&post_target, post_target.height + 1);
     head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
     head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -3218,7 +3218,7 @@ fn test_insert_chain_remembered_verdict_refuses_retry() {
 fn test_insert_chain_store_error_inside_content_check_stays_unclassified() {
     let (z, enforced) = setup_dynamic_plasma_chain();
     let post_target = momentum_at(&z.chain(), enforced);
-    let (content, blocks) = content_blocks(3);
+    let (content, blocks) = content_blocks(3, post_target.identifier());
     let mut head = unsigned_momentum(&post_target, post_target.height + 1);
     head.version = DYNAMIC_PLASMA_MOMENTUM_VERSION;
     head.next_fusion_price = MIN_RESOURCE_PRICE;
@@ -3660,6 +3660,19 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     assert!(bridge.add_account_blocks(&[tampered.clone()]).is_err());
     assert!(!pool_holds(&tampered));
 
+    // go-zenon-v1 runs a receive on the predecessor of its first descendant, whatever an
+    // unchecked descendant nests below itself.
+    let mut nested = honest.clone();
+    nested.descendant_blocks[0].descendant_blocks = vec![AccountBlock {
+        height: 99,
+        previous_hash: Hash::new(b"elsewhere"),
+        ..AccountBlock::default()
+    }]
+    .into();
+    supervisor
+        .apply_block_in_momentum(&mut nested, honest_momentum.height)
+        .expect("nested descendant below the rule height");
+
     // 2. Build the tampered momentum as a pre-rule producer would.
     let mut tampered_mut = tampered.clone();
     let tx = supervisor
@@ -4000,6 +4013,414 @@ fn test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_
         expect_chain_equals(&z.chain(), &before);
         z.stop_panic();
     }
+}
+
+/// go-zenon-v1 `verifyDetailedAccountBlockCommitments`: a ContractSend that no
+/// ContractReceive of the same momentum emits is refused before any block runs.
+#[tokio::test]
+async fn test_insert_chain_refuses_stray_contract_send_before_applying_blocks() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let frontier = momentum_at(&z.chain(), 6);
+    let before = snapshot_chain(&z.chain());
+
+    // A block that would run (and enter the pool) if execution came first.
+    let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
+    let mut template = AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(7_i64),
+        ..AccountBlock::default()
+    };
+    let user_send = gen_sup
+        .generate_from_template(&mut template, Some(&*kp_signer(&g::USER1)))
+        .unwrap()
+        .block;
+
+    for address in [STAKE_CONTRACT, g::USER3.address] {
+        // At a user address the send must extend the account's chain to pass the contiguity check.
+        let previous = z
+            .chain()
+            .get_frontier_momentum_store()
+            .unwrap()
+            .account_store(address)
+            .identifier()
+            .unwrap();
+        let mut stray = AccountBlock {
+            version: 1,
+            chain_identifier: frontier.chain_identifier,
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            address,
+            to_address: g::USER2.address,
+            height: previous.height + 1,
+            previous_hash: previous.hash,
+            token_standard: ZNN_TOKEN_STANDARD,
+            ..AccountBlock::default()
+        };
+        stray.hash = stray.compute_hash();
+
+        let mut m = unsigned_momentum(&frontier, frontier.height + 1);
+        m.content = MomentumContent::new(&[user_send.clone(), stray.clone()]);
+        let by_id = HashMap::from([
+            (user_send.identifier(), user_send.clone()),
+            (stray.identifier(), stray),
+        ]);
+        let account_blocks = m
+            .content
+            .0
+            .iter()
+            .map(|h| by_id[&h.identifier()].clone())
+            .collect();
+        let producer = elected_key(&z, m.timestamp_time());
+        let m = signed_by(m, &producer);
+
+        let (guarded, _v, bridge) = new_side_chain_bridge(&z);
+        let candidate = Arc::new(DetailedMomentum {
+            momentum: m,
+            account_blocks,
+        });
+        // The verdict is not remembered, so a second delivery gets the same one.
+        for _ in 0..2 {
+            let (idx, err) = bridge.insert_chain(&[Arc::clone(&candidate)]);
+            let err = err.expect("stray contract send must be refused");
+            assert_eq!(idx, 0);
+            let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+            assert_eq!(rejected.momentum, candidate.momentum.identifier());
+            assert!(
+                err.to_string()
+                    .contains(&VerifierError::AbTypeInvalidExternal.to_string()),
+                "{err:?}"
+            );
+            assert!(guarded.force_added().is_empty());
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    z.stop_panic();
+}
+
+/// No hash covers a descendant's `changes_hash`, plasma, public key or signature, and a served
+/// descendant need not match its own hash. go-zenon-v1 blames the peer for such a body and never
+/// remembers it.
+#[tokio::test]
+async fn test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_body() {
+    let mut params = ProtocolParams::alphanet();
+    params.epoch_duration = Duration::from_secs(3600);
+    params.fuse_expiration = 10;
+    params.community_spork_address_renewal_start_height = 1;
+    let z = new_mock_zenon_with_params(params);
+    let fuse_send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::USER1.address,
+                to_address: PLASMA_CONTRACT,
+                data: ABI_PLASMA
+                    .pack_method(FUSE_METHOD_NAME, &[AbiValue::Address(g::USER1.address)])
+                    .unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from(100 * g::ZEXP),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_momentums_to(45);
+    z.insert_send_block(
+        AccountBlock {
+            address: g::USER1.address,
+            to_address: PLASMA_CONTRACT,
+            data: ABI_PLASMA
+                .pack_method(CANCEL_FUSE_METHOD_NAME, &[AbiValue::Hash(fuse_send.hash)])
+                .unwrap(),
+            ..AccountBlock::default()
+        },
+        None,
+        SKIP_VM_CHANGES,
+    )
+    .unwrap();
+    z.insert_new_momentum();
+    z.insert_new_momentum();
+
+    let store = z.chain().get_frontier_momentum_store().unwrap();
+    let momentum = store.get_frontier_momentum().unwrap().unwrap();
+    let honest = Arc::new(store.prefetch_momentum(&momentum).unwrap());
+    let receive = honest
+        .account_blocks
+        .iter()
+        .position(|b| b.block_type == BLOCK_TYPE_CONTRACT_RECEIVE)
+        .expect("contract receive");
+    assert_eq!(
+        honest.account_blocks[receive].descendant_blocks.len(),
+        1,
+        "the cancelled fusion is refunded"
+    );
+    {
+        let chain = z.chain();
+        let insert = chain.acquire_insert("test rollback");
+        fail_if_err(chain.rollback_to(&insert, momentum.previous()));
+        insert.unlock();
+    }
+    let before = snapshot_chain(&z.chain());
+
+    type Alter = fn(&mut AccountBlock);
+    let wrapped = |err| VerifierError::descendant_verify(err).to_string();
+    let cases: Vec<(&str, Alter, String)> = vec![
+        (
+            "changes hash",
+            |d| d.changes_hash = Hash::new(b"changes"),
+            wrapped(VerifierError::Other(
+                "account-block changes-hash must be zero".into(),
+            )),
+        ),
+        (
+            "base plasma",
+            |d| d.base_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "total plasma",
+            |d| d.total_plasma = 1,
+            wrapped(VerifierError::AbPlasmaMustBeZero),
+        ),
+        (
+            "public key",
+            |d| d.public_key = vec![1],
+            wrapped(VerifierError::AbPublicKeyMustBeZero),
+        ),
+        (
+            "signature",
+            |d| d.signature = vec![1],
+            wrapped(VerifierError::AbSignatureMustBeZero),
+        ),
+        (
+            "amount",
+            |d| d.amount = WireInt::from(1_i64),
+            wrapped(VerifierError::AbHashInvalid),
+        ),
+        (
+            "version",
+            |d| d.version = 99,
+            wrapped(VerifierError::AbVersionInvalid),
+        ),
+        (
+            "block type",
+            |d| d.block_type = BLOCK_TYPE_USER_SEND,
+            VerifierError::AbTypeInvalidExternal.to_string(),
+        ),
+        (
+            "momentum acknowledged",
+            |d| d.momentum_acknowledged.height += 1,
+            VerifierError::AbMaMustBeTheSame.to_string(),
+        ),
+    ];
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let mut wrong = Vec::new();
+    for (name, alter, want) in cases {
+        let altered = clone_detailed_with(&honest, |d| {
+            alter(&mut d.account_blocks[receive].descendant_blocks[0])
+        });
+        for delivery in 1..=2 {
+            let (_, err) = bridge.insert_chain(&[Arc::clone(&altered)]);
+            let err = err.unwrap_or_else(|| panic!("{name}: imported"));
+            if uncommitted_body(&err).is_none() || !err.to_string().contains(&want) {
+                wrong.push(format!("{name}, delivery {delivery}: {err:?}"));
+            } else {
+                expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true)
+                    .await;
+            }
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A descendant that does not link keeps its own verdict and is not remembered either.
+    let unlinked = clone_detailed_with(&honest, |d| {
+        d.account_blocks[receive].descendant_blocks[0].previous_hash = Hash::new(b"elsewhere");
+    });
+    let (_, err) = bridge.insert_chain(&[unlinked]);
+    let err = err.expect("unlinked descendant");
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbPreviousMissing.to_string()),
+        "{err:?}"
+    );
+    assert!(!err.poisons_candidate_hash(), "{err:?}");
+
+    let (_, err) = bridge.insert_chain(&[Arc::clone(&honest)]);
+    assert!(err.is_none(), "honest momentum refused: {err:?}");
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
+/// `m` extending `previous` with `blocks` as its content, signed by the elected producer.
+fn producer_candidate(
+    z: &Arc<MockZenonImpl>,
+    previous: &Momentum,
+    blocks: &[AccountBlock],
+) -> Arc<DetailedMomentum> {
+    let mut m = unsigned_momentum(previous, previous.height + 1);
+    m.content = MomentumContent::new(blocks);
+    let by_id: HashMap<HashHeight, &AccountBlock> =
+        blocks.iter().map(|b| (b.identifier(), b)).collect();
+    let account_blocks = m
+        .content
+        .0
+        .iter()
+        .map(|h| by_id[&h.identifier()].clone())
+        .collect();
+    let producer = elected_key(z, m.timestamp_time());
+    Arc::new(DetailedMomentum {
+        momentum: signed_by(m, &producer),
+        account_blocks,
+    })
+}
+
+/// go-zenon-v1 checks per-address contiguity before any block runs. Two blocks of one height must
+/// not make the node rebuild an old contract receive and then defer an honest peer's copy of it.
+#[test]
+fn test_insert_chain_refuses_height_conflict_before_rebuilding_a_far_receive() {
+    let z = new_mock_zenon();
+    z.hold_inserts_for(Some(PILLAR_CONTRACT));
+    let send = z
+        .insert_send_block(
+            AccountBlock {
+                address: g::PILLAR4.address,
+                to_address: PILLAR_CONTRACT,
+                data: ABI_PILLARS
+                    .pack_method(DEPOSIT_QSR_METHOD_NAME, &[])
+                    .unwrap(),
+                token_standard: QSR_TOKEN_STANDARD,
+                amount: WireInt::from_u256(PILLAR_QSR_STAKE_BASE_AMOUNT),
+                ..AccountBlock::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_new_momentum();
+    let confirm_h = z
+        .chain()
+        .get_frontier_momentum_store()
+        .unwrap()
+        .get_block_confirmation_height(send.hash)
+        .unwrap();
+    let confirm_m = momentum_at(&z.chain(), confirm_h);
+    z.insert_momentums_to(confirm_h + 360);
+    let frontier = momentum_at(&z.chain(), confirm_h + 360);
+
+    let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
+    let receive = gen_sup.generate_auto_receive(&send).unwrap().transaction;
+    let user_send = |amount: i64| {
+        let mut template = AccountBlock {
+            block_type: BLOCK_TYPE_USER_SEND,
+            address: g::USER1.address,
+            to_address: g::USER2.address,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from(amount),
+            ..AccountBlock::default()
+        };
+        gen_sup
+            .generate_from_template(&mut template, Some(&*kp_signer(&g::USER1)))
+            .unwrap()
+            .block
+    };
+    let conflict = producer_candidate(
+        &z,
+        &frontier,
+        &[receive.block.clone(), user_send(3), user_send(4)],
+    );
+    let honest = build_signed_extension_momentum(&z, vec![receive]);
+    let before = snapshot_chain(&z.chain());
+
+    let (guarded, _v, bridge) = new_side_chain_bridge(&z);
+    bridge.configure_embedded_receive_cache_for_test(1, Duration::from_secs(30), tokio_now());
+
+    guarded.reset_counts();
+    let (idx, err) = bridge.insert_chain(&[conflict]);
+    let err = err.expect("two blocks of one height must be refused");
+    assert_eq!(idx, 0);
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbPreviousMissing.to_string()),
+        "{err:?}"
+    );
+    assert_eq!(guarded.get_momentum_store_count(confirm_m.identifier()), 0);
+    assert!(guarded.force_added().is_empty());
+    expect_chain_equals(&z.chain(), &before);
+    assert!(!err.poisons_candidate_hash(), "{err:?}");
+
+    let (_, err) = bridge.insert_chain(&[Arc::clone(&honest)]);
+    assert!(err.is_none(), "honest momentum refused: {err:?}");
+    expect_frontier_at(&z.chain(), &honest.momentum);
+    z.stop_panic();
+}
+
+/// go-zenon-v1 refuses descendants on anything but a contract receive while checking the head of
+/// a side chain, so such a head never costs a rollback.
+#[tokio::test]
+async fn test_insert_chain_side_chain_head_with_user_send_descendant_is_rejected_before_rollback() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let before = snapshot_chain(&z.chain());
+    let target = momentum_at(&z.chain(), 5);
+    let account = g::ALL_KEY_PAIRS
+        .iter()
+        .find(|kp| {
+            z.chain()
+                .get_frontier_momentum_store()
+                .unwrap()
+                .get_frontier_account_block(kp.address)
+                .unwrap()
+                .is_none()
+        })
+        .expect("a key without account blocks");
+
+    let sign = |mut block: AccountBlock| {
+        block.hash = block.compute_hash();
+        block.public_key = account.public.to_vec();
+        block.signature = account.sign(block.hash.bytes()).to_vec();
+        block
+    };
+    let descendant = sign(AccountBlock {
+        version: 1,
+        chain_identifier: target.chain_identifier,
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: account.address,
+        to_address: g::USER2.address,
+        height: 1,
+        momentum_acknowledged: target.identifier(),
+        fused_plasma: ACCOUNT_BLOCK_BASE_PLASMA,
+        ..AccountBlock::default()
+    });
+    let block = sign(AccountBlock {
+        height: 2,
+        previous_hash: descendant.hash,
+        descendant_blocks: vec![descendant.clone()].into(),
+        public_key: Vec::new(),
+        signature: Vec::new(),
+        ..descendant
+    });
+    let head = producer_candidate(&z, &target, &[block]);
+    let tail = attacker_momentum(&head.momentum, 7);
+    let mut batch = vec![head];
+    batch.extend(detailed_of(&[tail]));
+
+    let (counting, _v, bridge) = new_side_chain_bridge(&z);
+    let (idx, err) = bridge.insert_chain(&batch);
+    let err = err.expect("descendant on a user send must be refused");
+    assert_eq!(idx, 0);
+    assert!(
+        err.to_string()
+            .contains(&VerifierError::AbDescendantMustBeZero.to_string()),
+        "{err:?}"
+    );
+    assert_eq!(counting.rollbacks(), 0);
+    expect_chain_equals(&z.chain(), &before);
+    expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+    z.stop_panic();
 }
 
 #[test]

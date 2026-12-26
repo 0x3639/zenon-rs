@@ -13,7 +13,7 @@ use zenon_common::ticker::{FixedTicker, Ticker};
 use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::{
     Address, Hash, HashHeight, PillarDelegationDetail, PLASMA_CONTRACT, SPORK_CONTRACT,
-    ZNN_TOKEN_STANDARD,
+    TOKEN_CONTRACT, ZNN_TOKEN_STANDARD,
 };
 use zenon_consensus::chain_ticker::ConsensusMomentumStore;
 use zenon_consensus::{
@@ -24,7 +24,8 @@ use zenon_genesis::mock::{embedded_genesis, MockKeyPair, USER1, USER2, USER3};
 use zenon_genesis::new_genesis_with_params;
 use zenon_nom::{
     new_momentum_content, AccountBlock, DetailedMomentum, Momentum, MomentumContent,
-    MomentumTransaction, BLOCK_TYPE_USER_SEND,
+    MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+    BLOCK_TYPE_USER_SEND,
 };
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
@@ -660,6 +661,135 @@ fn validate_prefetched_blocks_structural_checks_still_apply() {
         &DetailedMomentum::new(duplicated, dup_blocks),
         "duplicate momentum content header",
     );
+}
+
+/// Every verdict below was printed by go-zenon-v1's own
+/// `verifyDetailedAccountBlockCommitments` for the same blocks; it covers the cases of its
+/// `supervisor_test.go` and `phase4_phase5_regression_test.go`.
+#[test]
+fn account_block_commitments_match_go_zenon_v1() {
+    let block = |block_type: u64, address: Address, height: u64, ds: Vec<AccountBlock>| {
+        let mut b = AccountBlock {
+            version: 1,
+            chain_identifier: 1,
+            block_type,
+            address,
+            height,
+            token_standard: ZNN_TOKEN_STANDARD,
+            amount: WireInt::from_u64(10),
+            descendant_blocks: ds.into(),
+            ..AccountBlock::default()
+        };
+        b.hash = b.compute_hash();
+        b
+    };
+    let edit = |b: &AccountBlock, f: fn(&mut AccountBlock)| {
+        let mut b = b.clone();
+        f(&mut b);
+        b
+    };
+    let tamper = |b: &AccountBlock| edit(b, |b| b.amount = WireInt::from_u64(11));
+    let zero_hash = |b: &AccountBlock| edit(b, |b| b.hash = Hash::ZERO);
+
+    let user = USER1.address;
+    let send = block(BLOCK_TYPE_CONTRACT_SEND, TOKEN_CONTRACT, 1, vec![]);
+    let parent = |address| block(BLOCK_TYPE_CONTRACT_RECEIVE, address, 2, vec![send.clone()]);
+    let user_send = block(BLOCK_TYPE_USER_SEND, user, 1, vec![]);
+    let stray = block(BLOCK_TYPE_CONTRACT_SEND, user, 1, vec![]);
+    let stray_parent = block(BLOCK_TYPE_CONTRACT_RECEIVE, user, 2, vec![stray.clone()]);
+
+    const MISSING: Result<(), VerifierError> = Err(VerifierError::AbHashMissing);
+    const INVALID: Result<(), VerifierError> = Err(VerifierError::AbHashInvalid);
+    const EXTERNAL: Result<(), VerifierError> = Err(VerifierError::AbTypeInvalidExternal);
+    let in_token = parent(TOKEN_CONTRACT);
+    // (name, blocks, verdict below the contract-receive rule height, verdict at it)
+    let cases = [
+        (
+            "batched",
+            vec![send.clone(), in_token.clone()],
+            Ok(()),
+            Ok(()),
+        ),
+        ("parent alone", vec![in_token.clone()], Ok(()), Ok(())),
+        (
+            "parent first",
+            vec![in_token.clone(), send.clone()],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "duplicate",
+            vec![send.clone(), send.clone(), in_token.clone()],
+            EXTERNAL,
+            EXTERNAL,
+        ),
+        ("orphan", vec![send.clone()], EXTERNAL, EXTERNAL),
+        (
+            "other height",
+            vec![
+                block(BLOCK_TYPE_CONTRACT_SEND, TOKEN_CONTRACT, 3, vec![]),
+                in_token.clone(),
+            ],
+            EXTERNAL,
+            EXTERNAL,
+        ),
+        (
+            "tampered batched",
+            vec![tamper(&send), in_token.clone()],
+            Ok(()),
+            INVALID,
+        ),
+        ("tampered orphan", vec![tamper(&send)], INVALID, INVALID),
+        (
+            "missing hash",
+            vec![zero_hash(&send), in_token.clone()],
+            MISSING,
+            MISSING,
+        ),
+        ("user address", vec![stray.clone()], EXTERNAL, EXTERNAL),
+        (
+            "user address in a user receive",
+            vec![stray, stray_parent],
+            EXTERNAL,
+            EXTERNAL,
+        ),
+        (
+            "relabelled user send",
+            vec![edit(&user_send, |b| {
+                b.block_type = BLOCK_TYPE_CONTRACT_SEND
+            })],
+            INVALID,
+            INVALID,
+        ),
+        (
+            "parent at another contract",
+            vec![send.clone(), parent(PLASMA_CONTRACT)],
+            EXTERNAL,
+            EXTERNAL,
+        ),
+        (
+            "orphan before tampered block",
+            vec![send.clone(), tamper(&user_send)],
+            INVALID,
+            INVALID,
+        ),
+        (
+            "orphan before missing hash",
+            vec![send.clone(), zero_hash(&user_send)],
+            MISSING,
+            MISSING,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, blocks, below, at) in cases {
+        for (rules, want) in [(false, below), (true, at)] {
+            let got = verify_account_block_commitments(&blocks, rules, None);
+            if got != want {
+                wrong.push(format!("{name}, rules {rules}: {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // ---------------------------------------------------------------------------
