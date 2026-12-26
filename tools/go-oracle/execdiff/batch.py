@@ -116,6 +116,7 @@ def main():
     parser.add_argument("--match", default="")
     parser.add_argument("--file", type=Path)
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--timeout", type=float, default=3600, help="seconds for one chain (default 3600)")
     args = parser.parse_args()
 
     runs = list(known() if args.known else standard())
@@ -131,7 +132,13 @@ def main():
 
     def start(run):
         name, flags = run
-        done = subprocess.run([script, name, *flags.split()], capture_output=True, text=True)
+        # The driver gives up by itself when a node hangs. This is for a driver that hangs or never ends.
+        try:
+            done = subprocess.run(
+                [script, name, *flags.split()], capture_output=True, text=True, timeout=args.timeout
+            )
+        except subprocess.TimeoutExpired:
+            return name, flags, 2, f"killed: no result after {args.timeout:g} seconds"
         lines = (done.stdout + done.stderr).strip().splitlines()
         return name, flags, done.returncode, lines[-1] if lines else "no output"
 

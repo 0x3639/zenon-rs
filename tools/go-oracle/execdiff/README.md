@@ -49,7 +49,7 @@ another branch.
 | --- | --- |
 | 0 | the nodes agree |
 | 3 | the nodes disagree; the last line says where |
-| 2 | the harness itself failed, so the run says nothing. A node whose process ends also counts here and not as a node that refuses; the last line names the block or momentum it was given |
+| 2 | the harness itself failed, so the run says nothing. A node whose process ends or hangs also counts here and not as a node that refuses; the last line names the block or momentum it was given |
 
 A run that disagrees keeps its chain. This imports it again and explains the first block on which the
 nodes differ (generated block, revert reason and changed keys of both sides):
@@ -73,6 +73,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
 | `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. In `random` chains this is left to chance |
+| `-timeout 5m` | how long a node may take for one answer before the run ends with exit code 2; `batch.py --timeout` limits a whole chain |
 | `-profile mainnet` | mainnet delays and epoch length instead of short ones |
 
 Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` Libp2p,

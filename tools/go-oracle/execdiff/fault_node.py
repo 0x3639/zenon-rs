@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 op, nth, fault = os.environ["EXECDIFF_FAULT"].split()
 answers = os.fdopen(os.dup(3), "w")
@@ -28,6 +29,8 @@ def forward(request):
 def broken_answer(request):
     if fault == "die":
         os._exit(9)
+    if fault == "hang":
+        time.sleep(3600)
     if fault == "garbage":
         return "no JSON"
     if fault == "refuse":

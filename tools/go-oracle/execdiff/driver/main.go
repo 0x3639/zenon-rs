@@ -61,7 +61,7 @@ func checkFlags(mode string) error {
 	flag.Visit(func(f *flag.Flag) {
 		ignored := slices.Contains(special, f.Name) && !slices.Contains(strings.Fields(own), f.Name)
 		if mode == "replay" { // everything else comes from the archived run
-			ignored = !slices.Contains([]string{"mode", "dir", "rsnode"}, f.Name)
+			ignored = !slices.Contains([]string{"mode", "dir", "rsnode", "timeout"}, f.Name)
 		}
 		if ignored {
 			err = fmt.Errorf("-mode %s ignores -%s", mode, f.Name)
@@ -118,6 +118,7 @@ func run() int {
 	forgeKinds := flag.String("forge-kinds", "", "regular expression: only these forgeries (default all)")
 	keep := flag.Bool("keep", false, "keep the chain and the state dumps of a run that agrees")
 	vector := flag.String("vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
+	timeout := flag.Duration("timeout", 5*time.Minute, "how long a node may take for one answer")
 	flag.Parse()
 	genesisSporks, err := parseSporks(*sporks)
 	if err == nil {
@@ -138,6 +139,8 @@ func run() int {
 		err = fmt.Errorf("no spork %q for -live", *live)
 	case *live != "" && genesisSporks[(*live)[0]] != 0:
 		err = fmt.Errorf("spork %s is already active from the genesis", *live)
+	case *timeout <= 0:
+		err = fmt.Errorf("-timeout %s gives no time", *timeout)
 	case *forge > 0 && *producer != "go":
 		err = errors.New("-forge needs the Go producer")
 	case *forge > 0 && len(matching(*forgeKinds)) == 0:
@@ -149,8 +152,11 @@ func run() int {
 		return verdict(err, "")
 	}
 	must(os.MkdirAll(*dir, 0o755))
+	// Later than the limit of the Rust node, so that a hanging Rust node is reported as such.
+	watch := newWatchdog(*timeout + time.Minute)
+	rust := rustCommand{bin: *bin, dir: *dir, limit: *timeout, watch: watch}
 	if *mode == "replay" {
-		if err := replay(*dir, *bin); err != nil {
+		if err := replay(*dir, rust); err != nil {
 			return verdict(err, "")
 		}
 		return 0
@@ -160,7 +166,7 @@ func run() int {
 	p.forCase(*kcase)
 	cfg := buildGenesis(k, p, genesisSporks)
 	if *kcase == "1.7" {
-		return verdict(emptyLegacyEntry(cfg, p, k, *bin, *dir), "genesis with an empty legacy entry")
+		return verdict(emptyLegacyEntry(cfg, p, k, rust), "genesis with an empty legacy entry")
 	}
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
@@ -169,7 +175,7 @@ func run() int {
 	must(os.WriteFile(filepath.Join(*dir, "meta.json"), mb, 0o644))
 	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
-	r, rh, err := NewRustNode(*bin, *dir, gj, p.rustParams(), k.producers())
+	r, rh, err := rust.start(gj, p.rustParams(), k.producers())
 	if err == nil && gh != rh {
 		err = errors.New("another genesis hash: " + rh.String())
 	}
@@ -180,7 +186,7 @@ func run() int {
 	}
 	f, err := os.Create(filepath.Join(*dir, "chain.txt"))
 	must(err)
-	w := &World{k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(*seed)), dir: *dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: *verb, gossip: *gossip, focus: *focus, powShare: *powShare}
+	w := &World{watch: watch, k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(*seed)), dir: *dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: *verb, gossip: *gossip, focus: *focus, powShare: *powShare}
 	w.st = Stats{Seed: *seed, Mode: *mode, Profile: *prof, Producer: *producer, Sporks: *sporks + "/" + *live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
 	if *live != "" {
 		w.liveSpork = (*live)[0]
@@ -301,7 +307,7 @@ func (w *World) comparedAll() error {
 }
 
 // replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.
-func replay(dir, bin string) error {
+func replay(dir string, rust rustCommand) error {
 	mb, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	must(err)
 	var m meta
@@ -316,7 +322,7 @@ func replay(dir, bin string) error {
 	must(err)
 	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
-	r, _, err := NewRustNode(bin, dir, gj, p.rustParams(), k.producers())
+	r, _, err := rust.start(gj, p.rustParams(), k.producers())
 	if err != nil {
 		return err
 	}

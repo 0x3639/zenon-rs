@@ -393,7 +393,15 @@ func (n *GoNode) Explain(raw []byte) ([]explainRow, error) {
 
 // ---------------------------------------------------------------- Rust child
 
+// rustCommand says how to start a Rust node.
+type rustCommand struct {
+	bin, dir string
+	limit    time.Duration // for one answer
+	watch    *watchdog
+}
+
 type RustNode struct {
+	rustCommand
 	cmd     *exec.Cmd
 	in      io.WriteCloser
 	pipe    *os.File
@@ -415,16 +423,13 @@ type rsResp struct {
 	Blocks  json.RawMessage `json:"blocks"`
 }
 
-// exitLimit is the time a node gets to end by itself before it is killed.
-const exitLimit = time.Minute
-
-func NewRustNode(bin, dir string, gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
+func (c rustCommand) start(gjson []byte, rsParams map[string]any, keys []*wallet.KeyPair) (*RustNode, types.Hash, error) {
 	var zero types.Hash
-	scratch, err := filepath.Abs(filepath.Join(dir, "scratch"))
+	scratch, err := filepath.Abs(filepath.Join(c.dir, "scratch"))
 	must(err)
 	must(os.RemoveAll(scratch))
 	must(os.MkdirAll(scratch, 0o755))
-	cmd := exec.Command(bin)
+	cmd := exec.Command(c.bin)
 	cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
@@ -442,7 +447,7 @@ func NewRustNode(bin, dir string, gjson []byte, rsParams map[string]any, keys []
 		so.Close()
 		return nil, zero, &nodeFailure{"rust", err}
 	}
-	r := &RustNode{cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{}), scratch: scratch}
+	r := &RustNode{rustCommand: c, cmd: cmd, in: in, pipe: so, out: bufio.NewReaderSize(so, 1<<20), exited: make(chan struct{}), scratch: scratch}
 	go func() {
 		_ = cmd.Wait() // the status is in cmd.ProcessState
 		close(r.exited)
@@ -471,12 +476,19 @@ func (r *RustNode) do(req map[string]any) (*rsResp, error) {
 	if r.dead != nil {
 		return nil, r.dead
 	}
+	r.watch.progress()
 	b, err := json.Marshal(req)
 	must(err)
-	if _, err := r.in.Write(append(b, '\n')); err != nil {
-		return nil, r.fail(err)
+	// Without its process neither the request nor the answer can block.
+	hangs := time.AfterFunc(r.limit, func() { _ = r.cmd.Process.Kill() })
+	_, err = r.in.Write(append(b, '\n'))
+	var line []byte
+	if err == nil {
+		line, err = r.out.ReadBytes('\n')
 	}
-	line, err := r.out.ReadBytes('\n')
+	if !hangs.Stop() {
+		return nil, r.fail(fmt.Errorf("no answer within %s", r.limit))
+	}
 	if err != nil {
 		return nil, r.fail(fmt.Errorf("no answer: %w", err))
 	}
@@ -501,12 +513,12 @@ func (r *RustNode) fail(err error) error {
 	return r.dead
 }
 
-// end waits for the process, kills it if it does not end by itself, and returns its exit status.
+// end waits for the process, kills it if it does not end within the limit, and returns its exit status.
 func (r *RustNode) end() string {
 	_ = r.in.Close()
 	select {
 	case <-r.exited:
-	case <-time.After(exitLimit):
+	case <-time.After(r.limit):
 		_ = r.cmd.Process.Kill()
 		<-r.exited
 	}

@@ -139,6 +139,7 @@ type Stats struct {
 }
 
 type World struct {
+	watch     *watchdog
 	k         *Keys
 	prof      *Profile
 	later     []later
@@ -426,6 +427,7 @@ func (w *World) step(slots uint64) error {
 	if slots == 0 {
 		slots = 1
 	}
+	w.watch.progress()
 	t := w.now + 10*slots
 	label := w.sporkLabel()
 	pr, err := w.prod.Produce(t)

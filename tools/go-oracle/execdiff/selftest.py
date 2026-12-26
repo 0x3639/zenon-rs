@@ -54,6 +54,8 @@ CASES = [
     ("dump-without-value", SHORT, "dump 2 no-value", DIVERGED, "line 8 is no key and value"),
     ("dump-miscounted", SHORT, "dump 2 miscount", DIVERGED, "1516 lines, but the node counted 1517"),
     ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
+    ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
+    ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
     # Flags that a run would ignore.
     ("unknown-mode", "-mode boundry", NO_FAULT, BROKEN, "unknown mode"),
     ("unknown-producer", f"{SHORT} -producer Rust", NO_FAULT, BROKEN, "unknown producer"),
