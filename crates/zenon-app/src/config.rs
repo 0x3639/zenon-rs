@@ -800,14 +800,15 @@ mod tests {
         let mut cfg = default_node_config();
         let flags = parse_znnd(&["--data=~/no-such-zenon-dir"]);
         read_config_from_file(&flags, &mut cfg).unwrap();
+        let wallet = go_filepath_clean(&format!("{below_home}/wallet"));
         assert_eq!(cfg.data_path, below_home);
-        assert_eq!(cfg.wallet_path, format!("{below_home}/wallet"));
+        assert_eq!(cfg.wallet_path, wallet);
 
         // The flag applies once more as it was given; the node expands it when it starts.
         let mut cfg = load(&["--data=~/no-such-zenon-dir"]).unwrap();
         cfg.normalize_paths();
         assert_eq!(cfg.data_path, below_home);
-        assert_eq!(cfg.wallet_path, format!("{below_home}/wallet"));
+        assert_eq!(cfg.wallet_path, wallet);
     }
 
     #[test]
@@ -817,13 +818,14 @@ mod tests {
             cfg.normalize_paths();
             cfg.wallet_path
         };
-        assert_eq!(wallet(r#"{"DataPath": "/a/"}"#, &[]), "/a/wallet");
+        let clean = go_filepath_clean;
+        assert_eq!(wallet(r#"{"DataPath": "/a/"}"#, &[]), clean("/a/wallet"));
         let default = r#"{"DataPath": "/a", "WalletPath": "/a/./wallet"}"#;
-        assert_eq!(wallet(default, &[]), "/a/wallet");
-        assert_eq!(wallet(default, &["--data=/b"]), "/b/wallet");
-        assert_eq!(wallet(default, &["--data=/b", "--wallet=/w"]), "/w");
+        assert_eq!(wallet(default, &[]), clean("/a/wallet"));
+        assert_eq!(wallet(default, &["--data=/b"]), clean("/b/wallet"));
+        assert_eq!(wallet(default, &["--data=/b", "--wallet=/w"]), clean("/w"));
         let elsewhere = r#"{"DataPath": "/a", "WalletPath": "/keys"}"#;
-        assert_eq!(wallet(elsewhere, &["--data=/b"]), "/keys");
+        assert_eq!(wallet(elsewhere, &["--data=/b"]), clean("/keys"));
     }
 
     /// As in go-zenon-v1 (`applyExplicitFlags`), a path flag also counts when it is empty.

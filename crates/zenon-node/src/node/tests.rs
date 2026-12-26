@@ -2655,9 +2655,12 @@ fn producer_keyfile_opens_from_any_path() {
 
     let wallet = Path::new(&cfg.wallet_path);
     assert!(wallet.is_dir(), "the node creates it");
-    std::os::unix::fs::symlink(&outside, wallet.join(".link")).unwrap();
     fs::write(wallet.join("unrelated"), "not a keyfile").unwrap();
-    assert_eq!(open(".link"), Ok(ks.base_address));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, wallet.join(".link")).unwrap();
+        assert_eq!(open(".link"), Ok(ks.base_address));
+    }
     fs::create_dir(wallet.join("sub")).unwrap();
     fs::copy(&outside, wallet.join("sub/key")).unwrap();
     assert_eq!(open("sub//key"), Ok(ks.base_address));

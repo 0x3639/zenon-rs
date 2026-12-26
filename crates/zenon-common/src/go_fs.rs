@@ -9,10 +9,11 @@ use crate::go_fmt::{go_error_reason, go_path_error};
 /// Go `filepath.Clean`: purely lexical, a symlink before `..` is not looked at.
 #[must_use]
 pub fn go_filepath_clean(path: &str) -> String {
-    #[cfg(windows)]
-    return clean_windows(path);
-    #[cfg(not(windows))]
-    clean_slashed(path)
+    if cfg!(windows) {
+        clean_windows(path)
+    } else {
+        clean_slashed(path)
+    }
 }
 
 /// `filepath.Clean` where `/` is the only separator.
@@ -37,13 +38,15 @@ fn clean_slashed(path: &str) -> String {
 }
 
 /// `filepath.Clean` of Windows: the volume stays as it is, `/` becomes `\`.
-#[cfg(any(windows, test))]
 fn clean_windows(path: &str) -> String {
     let slashed = path.replace('/', r"\");
     let (volume, rest) = slashed.split_at(windows_volume_len(&slashed));
     if rest.is_empty() {
-        let end = if volume.starts_with(r"\\") { "" } else { "." };
-        return format!("{volume}{end}");
+        return if volume.starts_with(r"\\") {
+            slashed
+        } else {
+            format!("{path}.")
+        };
     }
     let clean = clean_slashed(&rest.replace('\\', "/")).replace('/', r"\");
     // Cleaning must not turn a relative path into one with a volume.
@@ -60,7 +63,6 @@ fn clean_windows(path: &str) -> String {
 }
 
 /// Length of the volume (`C:`, `\\host\share`, `\\?\C:`) at the start of a path without `/`.
-#[cfg(any(windows, test))]
 fn windows_volume_len(path: &str) -> usize {
     let bytes = path.as_bytes();
     let has_prefix = |prefix: &str| {
@@ -107,9 +109,14 @@ pub fn go_mkdir_all_0700(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         go_mkdir_all_0700(parent)?;
     }
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = DirBuilder::new();
     match builder.create(path) {
         // Another process may have made it in the meantime.
         Err(_) if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) => Ok(()),
@@ -173,7 +180,7 @@ mod tests {
             ("/.a/..b", "/.a/..b"),
             ("é/../b", "b"),
         ] {
-            assert_eq!(go_filepath_clean(path), clean, "{path:?}");
+            assert_eq!(clean_slashed(path), clean, "{path:?}");
         }
     }
 
@@ -221,6 +228,9 @@ mod tests {
             (r"a/../../c:", r"..\c:"),
             (r"foo:bar", r"foo:bar"),
             (r"/a/../??/a", r"\.\??\a"),
+            // Not in there: nothing but a volume stays as it is.
+            (r"/??", r"/??."),
+            (r"/??/", r"/??/."),
         ] {
             assert_eq!(clean_windows(path), clean, "{path:?}");
         }

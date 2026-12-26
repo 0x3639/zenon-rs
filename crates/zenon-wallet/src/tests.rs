@@ -496,13 +496,13 @@ fn test_manager_lists_possible_key_files() {
         fs::write(dir.path().join(name), b"{}").expect("write");
     }
     fs::create_dir(dir.path().join("subdir")).expect("mkdir");
-    let mut want = vec!["a", "b", "not json"];
+    // `os.DirEntry.IsDir` does not follow it.
     #[cfg(unix)]
-    {
-        // `os.DirEntry.IsDir` does not follow it.
-        std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).expect("symlink");
-        want.insert(2, "link");
-    }
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).expect("symlink");
+    #[cfg(unix)]
+    let want = ["a", "b", "link", "not json"];
+    #[cfg(not(unix))]
+    let want = ["a", "b", "not json"];
     let mgr = Manager::new(&format!("{}/./", dir.path().display()));
     assert_eq!(mgr.dir(), dir.path().to_str().expect("path"));
     let want: Vec<PathBuf> = want.iter().map(|name| dir.path().join(name)).collect();

@@ -118,10 +118,15 @@ fn keyfiles_are_written_like_go_v1() {
     for case in fixture.writes {
         let path = format!("{root}/{}", case.path);
         kf.write(&path).expect("write");
-        assert_eq!(kf.path, go_filepath_clean(&path));
+        // Go wrote these on Unix; elsewhere only the separators differ.
+        let written: serde_json::Value = serde_json::from_str(&case.written).expect("json");
+        let written_path = written["Path"].as_str().expect("path").to_owned();
+        let clean = go_filepath_clean(&written_path.replace("%DIR%", &root));
+        assert_eq!(kf.path, clean);
+        let quoted = |path| serde_json::Value::String(path).to_string();
         assert_eq!(
             fs::read_to_string(&kf.path).expect("read"),
-            case.written.replace("%DIR%", &root),
+            case.written.replace(&quoted(written_path), &quoted(clean)),
             "{}",
             case.path
         );
