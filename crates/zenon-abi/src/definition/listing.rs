@@ -7,6 +7,7 @@
 use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash};
 
+use super::bridge::{parse_network_info_variable, NETWORK_INFO_KEY_PREFIX};
 use super::common::{parse_pillar_vote, PILLAR_VOTE_KEY_PREFIX};
 use super::error::DefinitionError;
 use super::macros::key_with_prefix;
@@ -19,8 +20,8 @@ use super::spork::{parse_spork_info, SPORK_INFO_PREFIX};
 use super::swap::parse_swap_assets;
 use super::token::{parse_token_info, TOKEN_INFO_KEY_PREFIX};
 use super::{
-    parse_pillar_info, FusionInfo, LegacyPillarEntry, PillarEpochHistory, PillarInfo, PillarVote,
-    Spork, SwapAssets, TokenInfo,
+    parse_pillar_info, FusionInfo, LegacyPillarEntry, NetworkInfo, PillarEpochHistory, PillarInfo,
+    PillarVote, Spork, SwapAssets, TokenInfo,
 };
 
 /// The decodable records under one storage prefix, in key order.
@@ -62,6 +63,15 @@ impl Listing<TokenInfo> {
         Self {
             prefix: TOKEN_INFO_KEY_PREFIX.to_vec(),
             parse: parse_token_info,
+        }
+    }
+}
+
+impl Listing<NetworkInfo> {
+    pub fn networks() -> Self {
+        Self {
+            prefix: NETWORK_INFO_KEY_PREFIX.to_vec(),
+            parse: |_, data| parse_network_info_variable(data),
         }
     }
 }

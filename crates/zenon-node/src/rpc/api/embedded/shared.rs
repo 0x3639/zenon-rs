@@ -14,7 +14,7 @@ use zenon_common::types::{Address, Hash};
 
 use crate::rpc::api::errors::{check_page_size, err_name_param_too_long};
 use crate::rpc::api::utils::{FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
-use crate::rpc::server::RpcCallError;
+use crate::rpc::server::{RpcCallError, RpcContext};
 
 /// Rejects a pillar name longer than `PILLAR_NAME_LENGTH_MAX` before any state read.
 pub fn check_pillar_name(name: &str) -> Result<(), RpcCallError> {
@@ -136,7 +136,9 @@ pub struct RewardHistoryList {
     pub list: Vec<RewardHistoryEntry>,
 }
 
+/// One page of the rewards of `address`. Reading them ends with `call`.
 pub fn get_frontier_reward_by_page(
+    call: &RpcContext,
     source: &dyn FrontierSource,
     contract: Address,
     address: Address,
@@ -144,12 +146,14 @@ pub fn get_frontier_reward_by_page(
     page_size: u32,
 ) -> Result<RewardHistoryList, RpcCallError> {
     check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
+    call.check()?;
 
     let (_, ctx) = source.frontier_context(contract)?;
     let last_epoch = get_last_epoch_update(&*ctx.storage()).map_err(RpcCallError::from_display)?;
 
     let mut list = Vec::new();
     for epoch in epochs_on_page(last_epoch.last_epoch, page_index, page_size) {
+        call.check()?;
         let d = get_reward_deposit_history(&*ctx.storage(), epoch, &address)?;
         list.push(RewardHistoryEntry {
             epoch: epoch as i64,

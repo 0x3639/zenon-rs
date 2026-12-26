@@ -135,7 +135,6 @@ impl LedgerApi {
         self
     }
 
-    #[cfg(test)]
     pub fn with_context(mut self, ctx: RpcContext) -> Self {
         self.ctx = ctx;
         self
@@ -452,7 +451,8 @@ impl LedgerApi {
         let mut ended = Ok(());
         store
             .for_each_unreceived(address, &mut |hash| {
-                ended = self.ctx.check();
+                // go-zenon-v1 always counts to the end.
+                ended = self.ctx.check_reader();
                 if ended.is_err() {
                     return Ok(false);
                 }

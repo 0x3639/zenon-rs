@@ -1,0 +1,148 @@
+//! What the methods that look at their context answer to a call that has ended
+//! (`rpc_v1_ended.json`).
+//!
+//! A server does not start such a call, so here they are registered once more, with the end of the
+//! call already known to them.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use zenon_common::cancel::CancellationToken;
+use zenon_common::types::Address;
+use zenon_node::rpc::api::LedgerApi;
+use zenon_node::rpc::embedded::{
+    BridgeApi, LiquidityApi, PillarApi, PlasmaApi, SentinelApi, StakeApi, SwapApi,
+};
+use zenon_node::rpc::server::{
+    decode_arg, decode_params, RpcContext, RpcService, Server, ServiceBuilder,
+};
+use zenon_node::zenon::Zenon;
+
+use super::{ask, clip_bytes, load, Case, VectorFile, VectorNode};
+
+#[derive(Deserialize)]
+struct EndedVectors {
+    scenarios: BTreeMap<String, Vec<Case>>,
+}
+
+struct Methods<F>(F);
+
+impl<F: Fn(&mut ServiceBuilder) + Send + Sync + 'static> RpcService for Methods<F> {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        self.0(builder);
+    }
+}
+
+/// Registers `$method` of `$namespace` with `$call` on the API that `$new` makes.
+macro_rules! register_ended {
+    ($server:ident: $($namespace:literal, $api:ident = $new:expr => {
+        $($method:literal($($arg:ident: $ty:ty),*) => $call:expr;)+
+    })+) => {$(
+        // Its client has only closed its own side of the connection and reads the answer.
+        let ended = RpcContext::default().with_reader(CancellationToken::new());
+        ended.cancel.cancel();
+        let api = Arc::new($new.with_context(ended));
+        let service = Methods(move |builder: &mut ServiceBuilder| {$(
+            let $api = Arc::clone(&api);
+            builder.method($method, move |_ctx, params| {
+                let names: &[&str] = &[$(stringify!($arg)),*];
+                let _args = decode_params(&params, names.len(), names.len())?;
+                let mut _at = 0..names.len();
+                $(let $arg: $ty = decode_arg(&_args, _at.next().expect("counted"))?;)*
+                $call
+            });
+        )+});
+        $server.register_name($namespace, &service).expect($namespace);
+    )+};
+}
+
+fn serve_ended(node: &Arc<VectorNode>) -> Arc<Server> {
+    let z: Arc<dyn Zenon> = Arc::clone(node) as Arc<dyn Zenon>;
+    let server = Server::new();
+    register_ended! { server:
+        "ledger", api = LedgerApi::new(Arc::clone(&z)) => {
+            "getUnconfirmedBlocksByAddress"(address: Address, index: u32, size: u32) =>
+                api.get_unconfirmed_blocks_by_address(address, index, size);
+            "getUnreceivedBlocksByAddress"(address: Address, index: u32, size: u32) =>
+                api.get_unreceived_blocks_by_address(address, index, size);
+            "getAccountBlocksByPage"(address: Address, index: u32, size: u32) =>
+                api.get_account_blocks_by_page(address, index, size);
+            "getAccountBlocksByHeight"(address: Address, height: u64, count: u64) =>
+                api.get_account_blocks_by_height(address, height, count);
+            "getMomentumsByPage"(index: u32, size: u32) => api.get_momentums_by_page(index, size);
+            "getMomentumsByHeight"(height: u64, count: u64) =>
+                api.get_momentums_by_height(height, count);
+            "getDetailedMomentumsByHeight"(height: u64, count: u64) =>
+                api.get_detailed_momentums_by_height(height, count);
+        }
+        "embedded.pillar", api = PillarApi::new(&z) => {
+            "getFrontierRewardByPage"(address: Address, index: u32, size: u32) =>
+                api.get_frontier_reward_by_page(address, index, size);
+            "getPillarEpochHistory"(name: String, index: u32, size: u32) =>
+                api.get_pillar_epoch_history(&name, index, size);
+            "getPillarsHistoryByEpoch"(epoch: u64, index: u32, size: u32) =>
+                api.get_pillars_history_by_epoch(epoch, index, size);
+        }
+        "embedded.sentinel", api = SentinelApi::new(&z) => {
+            "getFrontierRewardByPage"(address: Address, index: u32, size: u32) =>
+                api.get_frontier_reward_by_page(address, index, size);
+        }
+        "embedded.stake", api = StakeApi::new(&z) => {
+            "getFrontierRewardByPage"(address: Address, index: u32, size: u32) =>
+                api.get_frontier_reward_by_page(address, index, size);
+        }
+        "embedded.liquidity", api = LiquidityApi::new(&z) => {
+            "getFrontierRewardByPage"(address: Address, index: u32, size: u32) =>
+                api.get_frontier_reward_by_page(address, index, size);
+        }
+        "embedded.plasma", api = PlasmaApi::new(&z) => {
+            "getEntriesByAddress"(address: Address, index: u32, size: u32) =>
+                api.get_entries_by_address(address, index, size);
+        }
+        "embedded.swap", api = SwapApi::new(&z) => {
+            "getAssets"() => api.get_assets();
+        }
+        "embedded.bridge", api = BridgeApi::new(&z) => {
+            "getAllNetworks"(index: u32, size: u32) => api.get_all_networks(index, size);
+            "getAllWrapTokenRequests"(index: u32, size: u32) =>
+                api.get_all_wrap_token_requests(index, size);
+            "getAllWrapTokenRequestsByToAddress"(to: String, index: u32, size: u32) =>
+                api.get_all_wrap_token_requests_by_to_address(&to, index, size);
+            "getAllWrapTokenRequestsByToAddressNetworkClassAndChainId"(
+                to: String, class: u32, chain: u32, index: u32, size: u32
+            ) => api.get_all_wrap_token_requests_by_to_address_network_class_and_chain_id(
+                &to, class, chain, index, size
+            );
+            "getAllUnsignedWrapTokenRequests"(index: u32, size: u32) =>
+                api.get_all_unsigned_wrap_token_requests(index, size);
+            "getAllUnwrapTokenRequests"(index: u32, size: u32) =>
+                api.get_all_unwrap_token_requests(index, size);
+            "getAllUnwrapTokenRequestsByToAddress"(to: String, index: u32, size: u32) =>
+                api.get_all_unwrap_token_requests_by_to_address(&to, index, size);
+        }
+    }
+    server
+}
+
+#[tokio::test]
+async fn calls_that_have_ended() {
+    let vectors: EndedVectors = load("rpc_v1_ended.json");
+    let chains: VectorFile = load("rpc_v1_results.json");
+    let mut failures = Vec::new();
+    for (name, cases) in &vectors.scenarios {
+        let server = serve_ended(&VectorNode::replay(&chains.scenarios[name]));
+        for case in cases {
+            let request = case.request_bytes();
+            if let Some(diff) = case.mismatch(ask(&server, &request).await.as_deref()) {
+                failures.push(format!("{}\n  {diff}", clip_bytes(&request)));
+            }
+        }
+    }
+    let differing = failures.len();
+    assert!(
+        failures.is_empty(),
+        "{differing} answers differ from go-zenon-v1:\n{}",
+        failures.join("\n")
+    );
+}

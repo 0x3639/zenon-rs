@@ -74,6 +74,9 @@ type vecScenario struct {
 	Momentums    []vecMomentum  `json:"momentums"`
 	Pool         []vecPoolBlock `json:"pool"`
 	Cases        []vecCase      `json:"cases"`
+
+	// See rpc_vectors_ended_test.go.
+	ended []vecCase
 }
 
 type vecFile struct {
@@ -327,11 +330,19 @@ func (e *vecEnv) raw(req []byte) {
 // rawTo records what d answers to the payload req.
 func (e *vecEnv) rawTo(d *rpc.Dispatcher, req []byte) {
 	e.t.Helper()
-	resp, ok := d.HandlePayload(context.Background(), req)
-	c := vecCase{NoReply: !ok}
+	c := vecAnswer(context.Background(), d, req)
 	if e.growing {
 		c.Momentums, c.PoolBlocks = len(e.out.Momentums), len(e.out.Pool)
 	}
+	e.out.Cases = append(e.out.Cases, c)
+	if !e.growing {
+		e.askEnded(string(req))
+	}
+}
+
+func vecAnswer(ctx context.Context, d *rpc.Dispatcher, req []byte) vecCase {
+	resp, ok := d.HandlePayload(ctx, req)
+	c := vecCase{NoReply: !ok}
 	if utf8.Valid(req) {
 		c.Request = string(req)
 	} else {
@@ -348,7 +359,7 @@ func (e *vecEnv) rawTo(d *rpc.Dispatcher, req []byte) {
 			c.ResponseHex = vecHex(resp)
 		}
 	}
-	e.out.Cases = append(e.out.Cases, c)
+	return c
 }
 
 // call records method with params, given as Go values or json.RawMessage.

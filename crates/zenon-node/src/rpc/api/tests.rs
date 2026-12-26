@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use zenon_abi::definition::TokenInfo;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::decode_hex;
 use zenon_common::math::WireInt;
 use zenon_common::storage::{KvWrite as _, MemKv};
@@ -1588,6 +1589,15 @@ fn test_get_unreceived_blocks_by_address_stops_when_the_call_ends() {
     let err = f.query(0, 50).unwrap_err();
     assert_eq!(err.message(), "context canceled");
     assert_eq!(f.next_advances.load(Ordering::Acquire), 1);
+    assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
+
+    // While somebody can read the answer, the blocks are counted as in go-zenon-v1.
+    let ctx = RpcContext::default().with_reader(CancellationToken::new());
+    ctx.cancel.cancel();
+    f.api = LedgerApi::new(f.mock.clone()).with_context(ctx);
+    assert_eq!(f.query(0, 0).unwrap().count, 2000);
+    let err = f.query(0, 50).unwrap_err();
+    assert_eq!(err.message(), "context canceled");
     assert_eq!(f.block_reads.load(Ordering::Acquire), 0);
     f.mock.stop_panic();
 }

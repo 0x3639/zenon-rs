@@ -9,12 +9,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use zenon_abi::abi::{go_strings_to_lower, GoString};
 use zenon_abi::constants::{ERR_DATA_NON_EXISTENT, ERR_TOKEN_NOT_FOUND, ERR_UNKNOWN_NETWORK};
 use zenon_abi::definition::{
-    get_bridge_info_variable_with_params, get_network_info_variable, get_network_list,
+    get_bridge_info_variable_with_params, get_network_info_variable,
     get_orchestrator_info_variable, get_security_info_variable_with_params, get_token_info,
     get_unwrap_token_request_by_tx_hash_and_log, get_wrap_token_request_by_id,
     get_zts_fees_info_variable, parse_unwrap_token_request, parse_wrap_token_request,
     scan_unwrap_token_requests, scan_wrap_token_requests, BridgeInfoVariable, DefinitionError,
-    NetworkInfo, OrchestratorInfo, SecurityInfoVariable, TokenPair,
+    Listing, NetworkInfo, OrchestratorInfo, SecurityInfoVariable, TokenPair,
     UnwrapTokenRequest as DefUnwrapTokenRequest, WrapTokenRequest as DefWrapTokenRequest,
     ZtsFeesInfo,
 };
@@ -29,7 +29,9 @@ use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
 use crate::rpc::api::utils::{
     get_range, string_to_i512, ChainFrontier, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -211,7 +213,10 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// The wrap requests on one page of those that `match_fn` accepts, and how many it accepts. The
+/// walk ends with `call`.
 fn scan_wrap_requests<C, M>(
+    call: &RpcContext,
     storage: &dyn KvRead,
     candidate: Option<C>,
     match_fn: Option<M>,
@@ -226,7 +231,9 @@ where
     let mut page = Vec::new();
     let mut count = 0usize;
 
+    call.check()?;
     scan_wrap_token_requests(storage, |key, value| {
+        call.check()?;
         if let Some(ref cand) = candidate {
             if !cand(value) {
                 return Ok(());
@@ -249,6 +256,7 @@ where
         count += 1;
         Ok::<_, RpcCallError>(())
     })?;
+    call.check()?;
 
     Ok((page, count))
 }
@@ -312,12 +320,14 @@ fn active_pair(
 /// The redeem delay of the pair each request was made for; requests whose network or pair has
 /// been removed since are left out.
 fn with_redeem_delay(
+    call: &RpcContext,
     storage: &dyn KvRead,
     requests: Vec<DefUnwrapTokenRequest>,
-) -> Result<Vec<(DefUnwrapTokenRequest, u32)>, DefinitionError> {
+) -> Result<Vec<(DefUnwrapTokenRequest, u32)>, RpcCallError> {
     let mut active = Vec::with_capacity(requests.len());
     let mut delays: HashMap<UnwrapPairKey, Option<u32>> = HashMap::new();
     for req in requests {
+        call.check()?;
         let delay = match delays.entry(UnwrapPairKey {
             network_class: req.network_class,
             chain_id: req.chain_id,
@@ -330,7 +340,7 @@ fn with_redeem_delay(
                 *new.insert(match pair {
                     Ok(pair) => Some(pair.redeem_delay),
                     Err(DefinitionError::Vm(ERR_UNKNOWN_NETWORK | ERR_TOKEN_NOT_FOUND)) => None,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 })
             }
         };
@@ -346,6 +356,8 @@ fn with_redeem_delay(
 pub struct BridgeApi {
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl BridgeApi {
@@ -353,7 +365,13 @@ impl BridgeApi {
         Self {
             params: z.params(),
             source: ChainFrontier::new(z.chain(), z.params()),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     #[cfg(test)]
@@ -361,7 +379,11 @@ impl BridgeApi {
         params: Arc<ProtocolParams>,
         source: Arc<dyn FrontierSource>,
     ) -> Self {
-        Self { params, source }
+        Self {
+            params,
+            source,
+            call: RpcContext::default(),
+        }
     }
 
     fn get_token(&self, zts: ZenonTokenStandard) -> Result<Option<Token>, RpcCallError> {
@@ -423,7 +445,9 @@ impl BridgeApi {
     ) -> Result<NetworkInfoList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        let list = get_network_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        self.call.check()?;
+        let list = Listing::networks().collect_while(&*ctx.storage(), || self.call.check())?;
+        self.call.check()?;
         let count = list.len();
         let (start, end) = get_range(page_index, page_size, count as u32);
         Ok(NetworkInfoList {
@@ -491,10 +515,15 @@ impl BridgeApi {
     ) -> Result<WrapTokenRequestList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        let (page, count) = scan_wrap_requests::<
-            fn(&[u8]) -> bool,
-            fn(&DefWrapTokenRequest) -> bool,
-        >(&*ctx.storage(), None, None, page_index, page_size)?;
+        let (page, count) =
+            scan_wrap_requests::<fn(&[u8]) -> bool, fn(&DefWrapTokenRequest) -> bool>(
+                &self.call,
+                &*ctx.storage(),
+                None,
+                None,
+                page_index,
+                page_size,
+            )?;
         self.wrap_request_list(&ctx, page, count)
     }
 
@@ -509,6 +538,7 @@ impl BridgeApi {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = if to_lower.is_empty() {
             scan_wrap_requests::<fn(&[u8]) -> bool, fn(&DefWrapTokenRequest) -> bool>(
+                &self.call,
                 &*ctx.storage(),
                 None,
                 None,
@@ -521,6 +551,7 @@ impl BridgeApi {
             let matcher =
                 move |req: &DefWrapTokenRequest| req.to_address.as_bytes() == to_lower.as_bytes();
             scan_wrap_requests(
+                &self.call,
                 &*ctx.storage(),
                 Some(cand),
                 Some(matcher),
@@ -554,8 +585,14 @@ impl BridgeApi {
                 && req.chain_id == chain_id
                 && (to_lower.is_empty() || req.to_address.as_bytes() == to_lower.as_bytes())
         };
-        let (page, count) =
-            scan_wrap_requests(&*ctx.storage(), cand, Some(matcher), page_index, page_size)?;
+        let (page, count) = scan_wrap_requests(
+            &self.call,
+            &*ctx.storage(),
+            cand,
+            Some(matcher),
+            page_index,
+            page_size,
+        )?;
         self.wrap_request_list(&ctx, page, count)
     }
 
@@ -567,13 +604,16 @@ impl BridgeApi {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let mut unsigned = Vec::new();
+        self.call.check()?;
         scan_wrap_token_requests(&*ctx.storage(), |key, value| {
+            self.call.check()?;
             let req = parse_wrap_token_request(key, value)?;
             if req.signature.as_bytes().is_empty() {
                 unsigned.push(req);
             }
             Ok::<_, RpcCallError>(())
         })?;
+        self.call.check()?;
         unsigned.sort_by_key(|req| (Reverse(req.creation_momentum_height), req.id));
 
         let (page, count) = select_unsigned_wrap_requests(&unsigned, page_index, page_size);
@@ -661,7 +701,9 @@ impl BridgeApi {
         M: Fn(&DefUnwrapTokenRequest) -> bool,
     {
         let mut requests = Vec::new();
+        self.call.check()?;
         scan_unwrap_token_requests(&*ctx.storage(), |key, value| {
+            self.call.check()?;
             if let Some(ref cand) = candidate {
                 if !cand(value) {
                     return Ok(());
@@ -674,7 +716,8 @@ impl BridgeApi {
             Ok::<_, RpcCallError>(())
         })?;
 
-        let mut requests = with_redeem_delay(&*ctx.storage(), requests)?;
+        let mut requests = with_redeem_delay(&self.call, &*ctx.storage(), requests)?;
+        self.call.check()?;
         requests.sort_by_key(|(req, _)| {
             (
                 Reverse(req.registration_momentum_height),
@@ -748,10 +791,11 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllNetworks", move |_ctx, params| {
+        builder.method("getAllNetworks", move |ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
+            let api = api.clone().with_context(ctx);
             api.get_all_networks(page_index, page_size)
         });
 
@@ -763,32 +807,35 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllWrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllWrapTokenRequests", move |ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
+            let api = api.clone().with_context(ctx);
             api.get_all_wrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method("getAllWrapTokenRequestsByToAddress", move |_ctx, params| {
+        builder.method("getAllWrapTokenRequestsByToAddress", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_all_wrap_token_requests_by_to_address(&to_address, page_index, page_size)
         });
 
         let api = self.clone();
         builder.method(
             "getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
-            move |_ctx, params| {
+            move |ctx, params| {
                 let args = decode_params(&params, 5, 5)?;
                 let to_address: String = decode_arg(&args, 0)?;
                 let network_class: u32 = decode_arg(&args, 1)?;
                 let chain_id: u32 = decode_arg(&args, 2)?;
                 let page_index: u32 = decode_arg(&args, 3)?;
                 let page_size: u32 = decode_arg(&args, 4)?;
+                let api = api.clone().with_context(ctx);
                 api.get_all_wrap_token_requests_by_to_address_network_class_and_chain_id(
                     &to_address,
                     network_class,
@@ -800,10 +847,11 @@ impl RpcService for BridgeApi {
         );
 
         let api = self.clone();
-        builder.method("getAllUnsignedWrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllUnsignedWrapTokenRequests", move |ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
+            let api = api.clone().with_context(ctx);
             api.get_all_unsigned_wrap_token_requests(page_index, page_size)
         });
 
@@ -816,21 +864,23 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method("getAllUnwrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllUnwrapTokenRequests", move |ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
+            let api = api.clone().with_context(ctx);
             api.get_all_unwrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
         builder.method(
             "getAllUnwrapTokenRequestsByToAddress",
-            move |_ctx, params| {
+            move |ctx, params| {
                 let args = decode_params(&params, 3, 3)?;
                 let to_address: String = decode_arg(&args, 0)?;
                 let page_index: u32 = decode_arg(&args, 1)?;
                 let page_size: u32 = decode_arg(&args, 2)?;
+                let api = api.clone().with_context(ctx);
                 api.get_all_unwrap_token_requests_by_to_address(&to_address, page_index, page_size)
             },
         );

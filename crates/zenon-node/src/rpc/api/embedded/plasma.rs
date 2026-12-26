@@ -23,7 +23,9 @@ use crate::rpc::server::decode::{
     bytes, string, unsigned, value_end, DecodeError, FirstTypeError, FromArg, Members,
 };
 use crate::rpc::server::raw::match_field;
-use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +223,8 @@ pub struct GetRequiredResult {
 pub struct PlasmaApi {
     params: Arc<ProtocolParams>,
     source: Arc<dyn FrontierSource>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl PlasmaApi {
@@ -228,7 +232,13 @@ impl PlasmaApi {
         Self {
             params: z.params(),
             source: ChainFrontier::new(z.chain(), z.params()),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     #[cfg(test)]
@@ -236,7 +246,11 @@ impl PlasmaApi {
         params: Arc<ProtocolParams>,
         source: Arc<dyn FrontierSource>,
     ) -> Self {
-        Self { params, source }
+        Self {
+            params,
+            source,
+            call: RpcContext::default(),
+        }
     }
 
     pub fn get(&self, address: Address) -> Result<PlasmaInfo, RpcCallError> {
@@ -273,7 +287,8 @@ impl PlasmaApi {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
 
         let (momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
-        let mut list = Listing::fusions_of(address).collect(&*ctx.storage())?;
+        let mut list =
+            Listing::fusions_of(address).collect_while(&*ctx.storage(), || self.call.check())?;
         let amount = list
             .iter()
             .try_fold(I512::ZERO, |sum, f| sum.checked_add(f.amount))
@@ -422,11 +437,12 @@ impl RpcService for PlasmaApi {
         });
 
         let api = self.clone();
-        builder.method("getEntriesByAddress", move |_ctx, params| {
+        builder.method("getEntriesByAddress", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_entries_by_address(addr, page_index, page_size)
         });
 

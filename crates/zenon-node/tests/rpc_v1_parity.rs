@@ -6,6 +6,8 @@
 //! compares the raw response bytes. Nothing is parsed before comparing: key order, escaping,
 //! number formatting, error codes and messages are all part of the contract.
 
+#[path = "rpc_v1_parity/ended.rs"]
+mod ended;
 #[path = "rpc_v1_parity/framing.rs"]
 mod framing;
 #[path = "rpc_v1_parity/http.rs"]

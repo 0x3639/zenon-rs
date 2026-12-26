@@ -1236,7 +1236,10 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         get_network_info_variable(&bridge_store, EVM_CLASS, 1).unwrap(),
         net
     );
-    assert_eq!(get_network_list(&bridge_store).unwrap(), vec![net]);
+    assert_eq!(
+        Listing::networks().collect(&bridge_store).unwrap(),
+        vec![net]
+    );
     assert_eq!(
         get_token_pair_variable(&bridge_store, EVM_CLASS, 1, ZNN_TOKEN_STANDARD).unwrap(),
         pair
@@ -2311,7 +2314,7 @@ fn test_fallible_definitions_propagate_kv_io_corrupt_and_abi_errors() {
         check(get_all_sporks(&db).unwrap_err());
         check(read_all_sporks(&db).unwrap_err());
 
-        check(get_network_list(&db).unwrap_err());
+        check(Listing::networks().collect(&db).unwrap_err());
         check(get_all_liquidity_stake_entries(&db).unwrap_err());
     }
 

@@ -18,7 +18,7 @@ use crate::constants::{VmError, INITIAL_BRIDGE_ADMINISTRATOR, MIN_UNHALT_DURATIO
 use super::error::DefinitionError;
 use super::macros::{
     collect_strict, decode_var_values, get_or_empty, i512_to_wire_bytes, key_with_prefix,
-    or_default_if_nonexistent, scan_prefix,
+    or_default_if_nonexistent,
 };
 use super::serde_helpers::bigint_string;
 
@@ -327,7 +327,7 @@ fn parse_token_pair(raw: &[u8]) -> Result<TokenPair, DefinitionError> {
     })
 }
 
-fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionError> {
+pub(super) fn parse_network_info_variable(data: &[u8]) -> Result<NetworkInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_BRIDGE, NETWORK_INFO_VARIABLE_NAME, data)?;
     let network_class = abi_next!(vals);
     let id = abi_next!(vals);
@@ -385,17 +385,6 @@ pub fn get_network_info_variable(
 ) -> Result<NetworkInfo, DefinitionError> {
     let data = get_or_empty(db, &get_network_info_key(network_class, chain_id))?;
     or_default_if_nonexistent(parse_network_info_variable(&data), NetworkInfo::missing)
-}
-
-pub fn get_network_list(db: &dyn KvRead) -> Result<Vec<NetworkInfo>, DefinitionError> {
-    let mut list = Vec::new();
-    scan_prefix(db, &NETWORK_INFO_KEY_PREFIX, |_, val| {
-        if let Ok(info) = parse_network_info_variable(val) {
-            list.push(info);
-        }
-        Ok(())
-    })?;
-    Ok(list)
 }
 
 /// Returns the token pair of `zts` on `(network_class, chain_id)`, or `KvError::NotFound`.

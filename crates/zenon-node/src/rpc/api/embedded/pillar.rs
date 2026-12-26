@@ -336,6 +336,7 @@ impl PillarApi {
     ) -> Result<RewardHistoryList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
+            &self.call,
             &*self.source,
             PILLAR_CONTRACT,
             address,
@@ -513,6 +514,7 @@ impl PillarApi {
     ) -> Result<PillarEpochHistoryList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         check_pillar_name(pillar_name)?;
+        self.call.check()?;
 
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
         let last_epoch =
@@ -520,6 +522,7 @@ impl PillarApi {
 
         let mut list = Vec::new();
         for epoch in epochs_on_page(last_epoch.last_epoch, page_index, page_size) {
+            self.call.check()?;
             let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch)
                 .map_err(RpcCallError::from_display)?;
             if let Some(found) = pillars
@@ -553,9 +556,11 @@ impl PillarApi {
         page_size: u32,
     ) -> Result<PillarEpochHistoryList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
+        self.call.check()?;
 
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
-        let pillars = Listing::pillar_history(epoch).collect(&*ctx.storage())?;
+        let pillars =
+            Listing::pillar_history(epoch).collect_while(&*ctx.storage(), || self.call.check())?;
         let count = pillars.len() as i64;
         let (start, end) = get_range(page_index, page_size, pillars.len() as u32);
         Ok(PillarEpochHistoryList {
@@ -582,11 +587,12 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getFrontierRewardByPage", move |_ctx, params| {
+        builder.method("getFrontierRewardByPage", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
@@ -634,20 +640,22 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getPillarEpochHistory", move |_ctx, params| {
+        builder.method("getPillarEpochHistory", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let name: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_pillar_epoch_history(&name, page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method("getPillarsHistoryByEpoch", move |_ctx, params| {
+        builder.method("getPillarsHistoryByEpoch", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let epoch: u64 = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_pillars_history_by_epoch(epoch, page_index, page_size)
         });
     }

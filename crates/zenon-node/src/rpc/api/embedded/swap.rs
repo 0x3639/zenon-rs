@@ -17,7 +17,9 @@ use zenon_vm::embedded::implementation::group_a::swap::apply_decay;
 
 use crate::rpc::api::utils::get_frontier_context;
 use crate::rpc::api::utils::ToWire;
-use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +109,8 @@ pub struct SwapApi {
     chain: Arc<Chain>,
     consensus: Arc<dyn Consensus>,
     params: Arc<ProtocolParams>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl SwapApi {
@@ -115,7 +119,13 @@ impl SwapApi {
             chain: z.chain(),
             consensus: z.consensus(),
             params: z.params(),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     pub fn get_assets_by_key_id_hash(
@@ -156,7 +166,8 @@ impl SwapApi {
 
     pub fn get_assets(&self) -> Result<BTreeMap<Hash, SwapAssetEntrySimple>, RpcCallError> {
         let (m, ctx) = get_frontier_context(&self.chain, &self.params, SWAP_CONTRACT)?;
-        let list_raw = Listing::swap_entries().collect(&*ctx.storage())?;
+        let list_raw =
+            Listing::swap_entries().collect_while(&*ctx.storage(), || self.call.check())?;
         let current_m = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -205,9 +216,9 @@ impl RpcService for SwapApi {
         });
 
         let api = self.clone();
-        builder.method("getAssets", move |_ctx, params| {
+        builder.method("getAssets", move |ctx, params| {
             decode_params(&params, 0, 0)?;
-            api.get_assets()
+            api.clone().with_context(ctx).get_assets()
         });
 
         let api = self.clone();

@@ -19,8 +19,8 @@ use zenon_abi::constants::{COST_PER_FUSION_UNIT, PILLAR_NAME_LENGTH_MAX, PROJECT
 use zenon_abi::definition::{
     encode_network_info, get_orchestrator_info_variable, get_unwrap_token_requests,
     get_wrap_token_requests, scan_unwrap_token_requests, scan_wrap_token_requests, DefinitionError,
-    LastEpochUpdate, NetworkInfo, OrchestratorInfo, Phase as DefPhase, PillarEpochHistory,
-    PillarVote, PlasmaVariables, RewardDepositHistory, TokenPair,
+    FusionInfo, LastEpochUpdate, NetworkInfo, OrchestratorInfo, Phase as DefPhase,
+    PillarEpochHistory, PillarVote, PlasmaVariables, RewardDepositHistory, TokenPair,
     UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
     WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK, ACTIVE_STATUS,
     ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
@@ -78,7 +78,11 @@ struct CountingAccountKv {
     storage: Option<MemKv>,
     rest: DynKv,
     lookups: Arc<Mutex<HashMap<Address, usize>>>,
+    on_read: Option<ReadHook>,
 }
+
+/// Called for every value and every listed entry that is read from a contract's storage.
+type ReadHook = Arc<dyn Fn() + Send + Sync>;
 
 impl CountingAccountKv {
     fn count(&self, key: &[u8]) {
@@ -91,6 +95,7 @@ impl CountingAccountKv {
 impl KvRead for CountingAccountKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         self.count(key);
+        self.on_read.iter().for_each(|read| read());
         match (&self.storage, key.strip_prefix(STORAGE_KEY_PREFIX)) {
             (Some(storage), Some(inner)) => storage.get(inner),
             _ => self.rest.get(key),
@@ -112,7 +117,10 @@ impl KvRead for CountingAccountKv {
                     .iter_prefix(inner)?
                     .map(|item| item.map(|(k, v)| (join_bytes(&[STORAGE_KEY_PREFIX, &k]), v)))
                     .collect();
-                Ok(Box::new(items.into_iter()))
+                let on_read = self.on_read.clone();
+                Ok(Box::new(items.into_iter().inspect(move |_| {
+                    on_read.iter().for_each(|read| read());
+                })))
             }
             _ => self.rest.iter_prefix(prefix),
         }
@@ -153,6 +161,7 @@ struct OverlayFrontier {
     cache_at_frontier: Option<Arc<dyn CacheReader>>,
     store_handle_lookups: AtomicUsize,
     storage_lookups: Arc<Mutex<HashMap<Address, usize>>>,
+    on_read: Option<ReadHook>,
 }
 
 impl OverlayFrontier {
@@ -166,6 +175,7 @@ impl OverlayFrontier {
             cache_at_frontier: None,
             store_handle_lookups: AtomicUsize::new(0),
             storage_lookups: Arc::new(Mutex::new(HashMap::new())),
+            on_read: None,
         }
     }
 
@@ -191,6 +201,11 @@ impl OverlayFrontier {
     ) -> Self {
         self.cache_for_frontier = Some(cache_for_frontier);
         self.cache_at_frontier = Some(cache_at_frontier);
+        self
+    }
+
+    fn with_read_hook(mut self, on_read: ReadHook) -> Self {
+        self.on_read = Some(on_read);
         self
     }
 
@@ -239,6 +254,7 @@ impl FrontierSource for OverlayFrontier {
             storage,
             rest,
             lookups: Arc::clone(&self.storage_lookups),
+            on_read: self.on_read.clone(),
         });
         let cache = match self.cache_at_frontier {
             Some(ref c) => Some(Arc::clone(c)),
@@ -550,20 +566,33 @@ fn test_reward_history_page_large_index_does_not_wrap() {
     .unwrap();
     let chain = epoch_history_chain(&mock.chain(), &mock.params(), STAKE_CONTRACT, user, "p", 9);
 
-    let result =
-        get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 4_194_304, 1024).unwrap();
+    let result = get_frontier_reward_by_page(
+        &RpcContext::default(),
+        &*chain,
+        STAKE_CONTRACT,
+        user,
+        4_194_304,
+        1024,
+    )
+    .unwrap();
     assert!(result.list.is_empty());
 
-    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 1, 4).unwrap();
+    let result =
+        get_frontier_reward_by_page(&RpcContext::default(), &*chain, STAKE_CONTRACT, user, 1, 4)
+            .unwrap();
     assert_eq!(result.list.len(), 4);
     assert_eq!(result.list[0].epoch, 5);
     assert_eq!(result.list[3].epoch, 2);
 
-    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 2, 4).unwrap();
+    let result =
+        get_frontier_reward_by_page(&RpcContext::default(), &*chain, STAKE_CONTRACT, user, 2, 4)
+            .unwrap();
     assert_eq!(result.list.len(), 2);
     assert_eq!(result.list[0].epoch, 1);
 
-    let result = get_frontier_reward_by_page(&*chain, STAKE_CONTRACT, user, 3, 4).unwrap();
+    let result =
+        get_frontier_reward_by_page(&RpcContext::default(), &*chain, STAKE_CONTRACT, user, 3, 4)
+            .unwrap();
     assert!(result.list.is_empty());
     mock.stop_panic();
 }
@@ -611,8 +640,15 @@ fn test_history_pages_complete_sequence_and_count() {
     let stake_chain = epoch_history_chain(&mock.chain(), &params, STAKE_CONTRACT, user, "p", 9);
     let mut reward_epochs = Vec::new();
     for page in 0u32.. {
-        let res =
-            get_frontier_reward_by_page(&*stake_chain, STAKE_CONTRACT, user, page, 3).unwrap();
+        let res = get_frontier_reward_by_page(
+            &RpcContext::default(),
+            &*stake_chain,
+            STAKE_CONTRACT,
+            user,
+            page,
+            3,
+        )
+        .unwrap();
         assert_eq!(res.count, 10);
         if res.list.is_empty() {
             break;
@@ -1905,6 +1941,144 @@ fn test_bridge_request_pages_skip_keys_too_short_for_an_id() {
         overlay.replace_storage(BRIDGE_CONTRACT, whole);
         let want = b.get_all_unwrap_token_requests(0, 20).unwrap();
         assert_eq!(got, want, "a {len}-byte key");
+    }
+    mock.stop_panic();
+}
+
+/// go-zenon-v1 looks at the context before every entry of these scans, so one that ends does no
+/// more reads.
+#[test]
+fn test_scans_stop_where_the_call_ends() {
+    const READS: usize = 2;
+    let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
+    let zenon = mock.clone() as Arc<dyn Zenon>;
+    let user = g::USER1.address;
+
+    let mut pillars = MemKv::new();
+    LastEpochUpdate { last_epoch: 9 }
+        .save(&mut pillars)
+        .unwrap();
+    for i in 0..10u64 {
+        RewardDepositHistory {
+            epoch: i,
+            address: user,
+            znn: I512::ZERO,
+            qsr: I512::ZERO,
+        }
+        .save(&mut pillars)
+        .unwrap();
+        for (name, epoch) in [("p".to_owned(), i), (format!("p{i}"), 100)] {
+            PillarEpochHistory {
+                name: GoString::from(name),
+                epoch,
+                give_block_reward_percentage: 0,
+                give_delegate_reward_percentage: 0,
+                produced_block_num: 0,
+                expected_block_num: 0,
+                weight: I512::ZERO,
+            }
+            .save(&mut pillars)
+            .unwrap();
+        }
+    }
+    let fusions = storage_with(|storage| {
+        for i in 0..10 {
+            FusionInfo {
+                owner: user,
+                id: Hash::new(&[i]),
+                amount: I512::from(1_i64),
+                expiration_height: 1,
+                beneficiary: user,
+            }
+            .save(storage)
+            .unwrap();
+        }
+    });
+    let bridge = storage_with(|storage| {
+        stage_paging_fixture(storage, 20, 20);
+        let network = NetworkInfo {
+            network_class: 7,
+            id: 7,
+            name: GoString::from("one more"),
+            contract_address: GoString::default(),
+            metadata: GoString::from("{}"),
+            token_pairs: None,
+        };
+        encode_network_info(&network)
+            .unwrap()
+            .save(storage)
+            .unwrap();
+    });
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let call = Arc::new(Mutex::new(RpcContext::default()));
+    let (counted, ending) = (Arc::clone(&reads), Arc::clone(&call));
+    let source: Arc<dyn FrontierSource> = Arc::new(
+        OverlayFrontier::builder(mock.chain(), mock.params())
+            .with_storage(PILLAR_CONTRACT, pillars)
+            .with_storage(PLASMA_CONTRACT, fusions)
+            .with_storage(BRIDGE_CONTRACT, bridge)
+            .with_read_hook(Arc::new(move || {
+                if counted.fetch_add(1, Ordering::AcqRel) + 1 == READS {
+                    ending.lock().cancel.cancel();
+                }
+            })),
+    );
+    let pillar = PillarApi::from_source(&zenon, Arc::clone(&source));
+    let plasma = PlasmaApi::from_source(mock.params(), Arc::clone(&source));
+    let bridge = BridgeApi::from_source(mock.params(), source);
+    let pillar = |ctx| pillar.clone().with_context(ctx);
+    let bridge = |ctx| bridge.clone().with_context(ctx);
+    let (evm, nom) = (PAGING_EVM_ADDRESSES[0], user.to_string());
+
+    /// What a scan found does not matter here.
+    fn done<T>(page: Result<T, RpcCallError>) -> Result<(), RpcCallError> {
+        page.map(drop)
+    }
+    type Scan<'a> = &'a dyn Fn(RpcContext) -> Result<(), RpcCallError>;
+    let scans: [(&str, Scan<'_>); 10] = [
+        ("rewards", &|ctx| {
+            done(pillar(ctx).get_frontier_reward_by_page(user, 0, 9))
+        }),
+        ("history of a pillar", &|ctx| {
+            done(pillar(ctx).get_pillar_epoch_history("p", 0, 9))
+        }),
+        ("pillars of an epoch", &|ctx| {
+            done(pillar(ctx).get_pillars_history_by_epoch(100, 0, 1))
+        }),
+        ("fusions", &|ctx| {
+            let plasma = plasma.clone().with_context(ctx);
+            done(plasma.get_entries_by_address(user, 0, 1))
+        }),
+        ("networks", &|ctx| done(bridge(ctx).get_all_networks(0, 1))),
+        ("wraps", &|ctx| {
+            done(bridge(ctx).get_all_wrap_token_requests(0, 1))
+        }),
+        ("wraps to an address", &|ctx| {
+            done(bridge(ctx).get_all_wrap_token_requests_by_to_address(evm, 0, 1))
+        }),
+        ("unsigned wraps", &|ctx| {
+            done(bridge(ctx).get_all_unsigned_wrap_token_requests(0, 1))
+        }),
+        ("unwraps", &|ctx| {
+            done(bridge(ctx).get_all_unwrap_token_requests(0, 1))
+        }),
+        ("unwraps to an address", &|ctx| {
+            done(bridge(ctx).get_all_unwrap_token_requests_by_to_address(&nom, 0, 1))
+        }),
+    ];
+    for (name, scan) in scans {
+        // Nobody ends this one: what the reads end is another call.
+        reads.store(0, Ordering::Release);
+        scan(RpcContext::default()).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let all = reads.swap(0, Ordering::AcqRel);
+        assert!(all > READS, "{name} makes {all} reads");
+
+        let ctx = RpcContext::default();
+        *call.lock() = ctx.clone();
+        let err = scan(ctx).unwrap_err();
+        assert_eq!(err.message(), "context canceled", "{name}");
+        assert_eq!(reads.load(Ordering::Acquire), READS, "{name}");
     }
     mock.stop_panic();
 }

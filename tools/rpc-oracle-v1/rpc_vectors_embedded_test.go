@@ -344,6 +344,7 @@ func vecEmbedded(t *testing.T) *vecScenario {
 	e.ok("embedded.liquidity.getTimeChallengesInfo")
 	paged("embedded.liquidity.getLiquidityStakeEntriesByAddress", O)
 	e.ok("embedded.liquidity.getLiquidityStakeEntriesByAddress", none, 0, 10)
+	e.askEndedPages()
 	return e.out
 }
 

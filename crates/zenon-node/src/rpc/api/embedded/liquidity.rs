@@ -23,7 +23,9 @@ use crate::rpc::api::errors::check_page_size;
 use crate::rpc::api::utils::{
     get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +77,8 @@ impl<'de> Deserialize<'de> for LiquidityStakeList {
 pub struct LiquidityApi {
     chain: Arc<Chain>,
     params: Arc<ProtocolParams>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl LiquidityApi {
@@ -82,7 +86,13 @@ impl LiquidityApi {
         Self {
             chain: z.chain(),
             params: z.params(),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     pub fn get_liquidity_info(&self) -> Result<LiquidityInfo, RpcCallError> {
@@ -136,6 +146,7 @@ impl LiquidityApi {
     ) -> Result<RewardHistoryList, RpcCallError> {
         check_page_size(page_size, RPC_MAX_PAGE_SIZE)?;
         get_frontier_reward_by_page(
+            &self.call,
             &*ChainFrontier::new(Arc::clone(&self.chain), Arc::clone(&self.params)),
             LIQUIDITY_CONTRACT,
             address,
@@ -189,11 +200,12 @@ impl RpcService for LiquidityApi {
         });
 
         let api = self.clone();
-        builder.method("getFrontierRewardByPage", move |_ctx, params| {
+        builder.method("getFrontierRewardByPage", move |ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
+            let api = api.clone().with_context(ctx);
             api.get_frontier_reward_by_page(addr, page_index, page_size)
         });
 
