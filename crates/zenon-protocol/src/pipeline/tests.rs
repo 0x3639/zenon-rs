@@ -96,6 +96,15 @@ fn make_signed_user_block(height: u64) -> AccountBlock {
     ab
 }
 
+/// A signed momentum that lists `blocks`, with the blocks.
+fn make_signed_detailed(height: u64, blocks: Vec<AccountBlock>) -> DetailedMomentum {
+    let mut m = make_signed_momentum(height, Hash::ZERO);
+    m.content = MomentumContent(blocks.iter().map(AccountBlock::header).collect());
+    m.hash = m.compute_hash();
+    m.signature = USER1.sign(m.hash.bytes()).to_vec();
+    DetailedMomentum::new(m, blocks)
+}
+
 fn test_chain_with_momentums(target_height: u64) -> (TempDirGuard, Arc<Chain>) {
     let dir = TempDirGuard::new("chain");
     let genesis_cfg = embedded_genesis();
@@ -278,8 +287,8 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
     let mut cache = VerifyingKeyCache::new(64);
 
     // Valid momentum signature: first call is a cache miss, account block hits cache.
-    let m1 = make_signed_momentum(2, Hash::ZERO);
-    let dm1 = DetailedMomentum::new(m1.clone(), vec![make_signed_user_block(1)]);
+    let dm1 = make_signed_detailed(2, vec![make_signed_user_block(1)]);
+    let m1 = dm1.momentum.clone();
     let pv1 = preverify_momentum_cached(dm1, &mut cache);
     assert!(pv1.mom_hash_checked && pv1.mom_hash_valid);
     assert!(pv1.mom_sig_checked && pv1.mom_sig_valid);
@@ -319,9 +328,8 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
     // Parallel PreverifyPool produces bit-identical flags to serial preverify_momentum_cached.
     let batch: Vec<(String, DetailedMomentum)> = (2..18u64)
         .map(|h| {
-            let m = make_signed_momentum(h, Hash::ZERO);
-            let ab = make_signed_user_block(h);
-            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+            let dm = make_signed_detailed(h, vec![make_signed_user_block(h)]);
+            ("peer-0".to_string(), dm)
         })
         .collect();
     let mut pool = PreverifyPool::spawn(4, 256, 64);
@@ -335,6 +343,70 @@ fn stage2_verifying_key_cache_positive_negative_and_pr350_length_guard() {
         assert_eq!(out.preverified.block_flags, s.block_flags);
     }
     pool.shutdown();
+}
+
+/// go-zenon-v1 `PreverifyDetailedMomentum`: a momentum that is refused whatever its blocks are
+/// costs one signature check. Its blocks count as not checked, so that the import still finds
+/// the same fault.
+#[test]
+fn stage2_blocks_of_a_momentum_that_is_refused_anyway_are_not_checked() {
+    let genuine = make_signed_detailed(2, (1..=3).map(make_signed_user_block).collect());
+    let altered = |alter: fn(&mut DetailedMomentum)| {
+        let mut detailed = genuine.clone();
+        alter(&mut detailed);
+        detailed
+    };
+    let cases = [
+        ("genuine", genuine.clone(), true),
+        (
+            "hash",
+            altered(|d| d.momentum.hash = Hash::new(b"another")),
+            false,
+        ),
+        (
+            "signature",
+            altered(|d| d.momentum.signature[0] ^= 0xff),
+            false,
+        ),
+        (
+            "no signature",
+            altered(|d| d.momentum.signature.clear()),
+            false,
+        ),
+        (
+            "no public key",
+            altered(|d| d.momentum.public_key.clear()),
+            false,
+        ),
+        (
+            "missing block",
+            altered(|d| {
+                d.account_blocks.pop();
+            }),
+            false,
+        ),
+        ("order", altered(|d| d.account_blocks.swap(0, 1)), false),
+    ];
+    for (name, detailed, checked) in cases {
+        let blocks = detailed.account_blocks.len();
+        let signed =
+            !detailed.momentum.signature.is_empty() && !detailed.momentum.public_key.is_empty();
+        let mut cache = VerifyingKeyCache::new(8);
+        let pv = preverify_momentum_cached(detailed, &mut cache);
+
+        let of_blocks = if checked { blocks as u64 } else { 0 };
+        assert_eq!(
+            cache.hits() + cache.misses(),
+            u64::from(signed) + of_blocks,
+            "{name}: signatures checked"
+        );
+        assert_eq!(pv.block_flags.len(), blocks, "{name}");
+        let want = checked.then_some(true);
+        for flags in &pv.block_flags {
+            assert_eq!(flags.hash_result(), want, "{name}");
+            assert_eq!(flags.ed25519_sig_result(), want, "{name}");
+        }
+    }
 }
 
 /// Carry-over: `preverify_batch` chunks submissions below the bounded channel capacity, so a
@@ -387,9 +459,8 @@ fn stage2_worker_panic_is_contained_and_batch_completes_in_order() {
     );
     let batch: Vec<(String, DetailedMomentum)> = (2..40u64)
         .map(|h| {
-            let m = make_signed_momentum(h, Hash::ZERO);
-            let ab = make_signed_user_block(h);
-            ("peer-0".to_string(), DetailedMomentum::new(m, vec![ab]))
+            let dm = make_signed_detailed(h, vec![make_signed_user_block(h)]);
+            ("peer-0".to_string(), dm)
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
