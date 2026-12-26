@@ -1617,14 +1617,14 @@ fn test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null(
     let raw_desc = GoString(vec![0x80, 0xc3, 0x28]);
     let raw_trunc = GoString(vec![0xe0, 0xa0]); // Go emits TWO U+FFFD, not one!
 
-    // Go per-byte lossy UTF-8 JSON & Display parity
+    // Go writes a bad byte as an escape in JSON but as U+FFFD itself elsewhere
     assert_eq!(raw_name.as_bytes(), &[0xff, 0xfe, 0x61]);
     assert_eq!(raw_name.len(), 3);
     assert_eq!(raw_name.to_string_lossy(), "\u{FFFD}\u{FFFD}a");
     assert_eq!(raw_name.to_string(), "\u{FFFD}\u{FFFD}a");
     assert_eq!(
         serde_json::to_string(&raw_name).unwrap(),
-        "\"\u{FFFD}\u{FFFD}a\""
+        r#""\ufffd\ufffda""#
     );
     assert_eq!(raw_desc.to_string_lossy(), "\u{FFFD}\u{FFFD}(");
     assert_eq!(raw_trunc.to_string_lossy(), "\u{FFFD}\u{FFFD}");

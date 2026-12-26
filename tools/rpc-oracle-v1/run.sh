@@ -48,7 +48,13 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 git -C "${GO_ZENON_V1_DIR}" archive --format=tar --prefix=src/ "${COMMIT}" | tar -x -C "${TMP_DIR}"
 cp "${SCRIPT_DIR}"/*_test.go "${TMP_DIR}/src/internal/rpc/"
 cd "${TMP_DIR}/src"
-export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
+# go-zenon-v1's releases and CI use Go 1.26. Go 1.27's encoding/json writes other bytes for text
+# that is not UTF-8 and words its errors differently.
+export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.26.11}"
+case "$(go env GOVERSION)" in
+  go1.26 | go1.26.*) ;;
+  *) echo "error: the vectors need Go 1.26, not $(go env GOVERSION)" >&2; exit 1 ;;
+esac
 export RPC_VECTORS_SOURCE="github.com/0x3639/go-zenon-v1 ${EXPECTED_COMMIT}"
 
 generate() {

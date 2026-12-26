@@ -686,6 +686,7 @@ The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
 | Test (file) | Pinned before | Pins now | Reason |
 |---|---|---|---|
 | `test_detailed_momentums_by_height_*`, `test_get_detailed_momentums_by_height_continues_across_budget` (`crates/zenon-node/src/rpc/api/tests.rs`, row 94) | byte budget counted from `[]` (2 bytes); momentums read as a range of one | byte budget counted from the 64-byte response envelope; momentums read by height | go-zenon-v1 `detailedMomentumEnvelopeOverhead` decides where a list is cut off with `more:true` |
+| `test_non_utf8_go_string_consensus_parity_and_absent_network_token_pairs_null` (`crates/zenon-abi/src/definition/tests.rs`), `oracle_parity_non_utf8_method_and_storage_cases` (`crates/zenon-abi/tests/oracle_parity.rs`) | a byte that is not UTF-8 becomes U+FFFD in JSON; `testdata/vectors/abi.json` written by Go 1.27 | it becomes the escape `\ufffd`; the same vectors written by Go 1.26, which changes these two `lossy_json` values only | go-zenon-v1 is released with Go 1.26, whose `encoding/json` writes the escape |
 
 ### 14.2 Net-New Tests
 

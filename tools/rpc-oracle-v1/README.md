@@ -13,6 +13,9 @@ The `*_test.go` files belong to package `rpc_test` of go-zenon-v1 and only build
 `internal/rpc` directory; `run.sh` exports the pinned commit to a temporary directory and copies
 them there. They reuse that package's own test environment.
 
+The vectors are made with Go 1.26, as go-zenon-v1's releases are; `run.sh` refuses any other
+version, because Go 1.27's `encoding/json` answers with other bytes in places.
+
 A scenario is a chain that go-zenon-v1 committed itself, dumped as momentum protobufs and state
 patches, plus account blocks left in the pool and a list of request/response pairs. Contract
 state that would take thousands of transactions to build is written straight into the genesis
