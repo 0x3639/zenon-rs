@@ -1,9 +1,9 @@
 {
   "meta": {
     "generator": "tools/go-oracle",
-    "upstream_repo": "github.com/zenon-network/go-zenon",
+    "upstream_repo": "github.com/0x3639/go-zenon-v1",
     "upstream_branch": "dev",
-    "upstream_commit": "175f30560fa7347880f0c98cabb1ad27ba849f06",
+    "upstream_commit": "5bc3368fc87ada94394dfddb98320757bac3db65",
     "domain": "pow_dp"
   },
   "constants": {
@@ -1096,7 +1096,7 @@
         "difficulty": 0
       },
       "result": "same",
-      "error": "block price is the same for current block"
+      "error": "block has the same price"
     },
     {
       "name": "a_worse_than_b",
@@ -1113,7 +1113,7 @@
         "difficulty": 33000000
       },
       "result": "worse",
-      "error": "block price is smaller for current block"
+      "error": "block has a worse price"
     },
     {
       "name": "mixed_prices_pow_beats_fused",
