@@ -12,9 +12,7 @@ use zenon_common::logs::targets;
 use zenon_common::metadata;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::Address;
-use zenon_genesis::{
-    make_embedded_genesis_config, read_genesis_config_from_file, GenesisErrorKind,
-};
+use zenon_genesis::{make_embedded_genesis_config, read_genesis_config_from_file};
 use zenon_p2p::{
     Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_PEERSTORE_DIR_NAME,
 };
@@ -336,40 +334,23 @@ impl Config {
     pub fn make_genesis_config(&self) -> Result<Arc<dyn Genesis>, NodeError> {
         if !self.genesis_file.is_empty() {
             let path = &self.genesis_file;
-            match read_genesis_config_from_file(Path::new(path)) {
-                Ok(Some(genesis_cfg)) => {
+            return match read_genesis_config_from_file(path) {
+                Ok(genesis_cfg) => {
                     println!("Loaded a valid genesis config from path '{path}'");
                     zinfo!(target: targets::NODE, "loaded a valid genesis config");
-                    return Ok(genesis_cfg);
-                }
-                Ok(None) => {
-                    return Err(NodeError::Other(format!(
-                        "invalid genesis file {path:?}: empty genesis config"
-                    )));
+                    Ok(genesis_cfg)
                 }
                 Err(err) => {
                     zerror!(target: targets::NODE, reason = %err, "no valid genesis file");
                     println!("no valid genesis file. Reason: '{err}'. Stopping ...");
-                    return Err(NodeError::Other(format!(
+                    Err(NodeError::Other(format!(
                         "invalid genesis file {path:?}: {err}"
-                    )));
+                    )))
                 }
-            }
+            };
         }
-
-        match make_embedded_genesis_config() {
-            Ok(genesis_cfg) => {
-                zinfo!(target: targets::NODE, "using embedded genesis");
-                Ok(genesis_cfg)
-            }
-            Err(err) if err.kind() == GenesisErrorKind::NoEmbeddedGenesis => {
-                zerror!(target: targets::NODE, "no embedded genesis found and no genesis was specified");
-                Err(NodeError::Other(
-                    "no embedded genesis and no genesis file specified".into(),
-                ))
-            }
-            Err(err) => Err(NodeError::Other(err.to_string())),
-        }
+        zinfo!(target: targets::NODE, "using embedded genesis");
+        Ok(make_embedded_genesis_config())
     }
 
     /// Unlocks and derives the configured pillar producing [`KeyPair`] (`Config.parseProducer`).

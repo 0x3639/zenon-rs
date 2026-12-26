@@ -560,7 +560,7 @@ mod tests {
     use zenon_common::fs_lock::ScratchDir;
 
     fn genesis() -> Option<Arc<dyn zenon_chain::Genesis>> {
-        Some(zenon_genesis::make_embedded_genesis_config().expect("embedded genesis"))
+        Some(zenon_genesis::make_embedded_genesis_config())
     }
 
     /// Port of Go `TestNewZenonCacheOpenFailureStopsNom` (`zenon/zenon_test.go:15-48`).

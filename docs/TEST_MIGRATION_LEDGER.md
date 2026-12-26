@@ -676,3 +676,25 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 `BEND_MODE=native cargo test --locked --workspace --all-targets`: `2,044` passed, `0` failed, `0` ignored in `59` test binaries (Wave B2 `+4`: `zenon-chain` `181` / `3`, `zenon-store` `95` / `5`, `zenon-node` `544` / `8`; plus Iter 2/3 B1/B2/N1/R1/R2 `+5` in `zenon-p2p` `185` / `3`), plus `1` doctest (`cargo test --locked --workspace --doc`).
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
+
+## 14. go-zenon-v1 Parity Audit: Genesis Files, Startup and Wallet
+
+The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Tests that pinned a `go-zenon` behaviour which `go-zenon-v1` does not have were changed or replaced as listed here.
+
+### 14.1 `zenon-genesis` Parsing and Checks (rows `#69`, `#70`)
+
+`tests/go_v1_parity.rs` (new, `3` tests) compares outcome, genesis hash and exact error text with `tests/fixtures/go_v1_genesis.json`, the recorded output of the real `go-zenon-v1` package (`tools/go-v1-genesis/run.sh`): `7,451` one- and two-value mutations of a full document plus `266` hand-written documents and the embedded genesis with `7` settings.
+
+| Test in `src/tests.rs` | Verdict | Reason and replacement |
+|---|---|---|
+| `test_go_json_{omitted_and_null_fields, case_insensitive_and_unicode_fold_keys, duplicate_keys_and_merging, negative_zero_and_numeric_bounds, invalid_utf8_and_lone_surrogates, strict_container_types_and_stream_boundaries, slice_backing_array_retention_across_shrink_regrow}` | `OBSOLETE` | Expected values were those of `encoding/json` in `go-zenon`. Every document of these tests is kept in `tools/go-v1-genesis/documents.txt` and is now checked against what `go-zenon-v1` answers (`documents_match_go_v1`, section `encoding_json_documents`) |
+| `test_go_json_max_nesting_depth_10000` | `OBSOLETE` | `go-zenon-v1` stops at `64` levels: `parse_documents` `depth-64`, `depth-65*`, `trailing-deep` |
+| `test_check_genesis_allows_split_token_entries`, `test_repeated_empty_balance_address_builds_linearly` | `OBSOLETE` | `go-zenon-v1` refuses a repeated address: the three `duplicate address` cases of `test_check_genesis_rejects_invalid_entries` |
+| `test_{embedded,mock}_genesis_{fields_exist, plasma_info, swap_account, pillar_balance, token_total_supply}` (`10`) | `OBSOLETE` | The separate check functions are gone, `check_genesis` runs all of them: `test_{embedded,mock}_genesis_passes_check_genesis` |
+| `test_check_genesis_checksum_mismatch`, `test_definition_conversions_roundtrip` | `OBSOLETE` | The helpers they tested had no caller outside tests. `test_{embedded,mock}_genesis_checksum` still pin both hashes |
+| `test_malformed_genesis`, `test_empty_genesis`, `test_empty_path_and_missing_path_and_null_json`, `test_panic_during_validation_returns_error`, `test_balance_check_fails_without_genesis_block` | `PORTED -> test_genesis_file_errors` | Same files, `go-zenon-v1` errors. An empty path is a missing file, not "no genesis" |
+| `test_partially_written_file` | Changed | All prefixes, not all but the last five; `go-zenon-v1` reports truncated and malformed JSON the same way |
+| `test_check_genesis_rejects_invalid_entries`, `test_check_genesis_rejects_nil_entries` | Changed | `go-zenon-v1` error kinds, and the error from a file must equal the direct one. Negative, null and wider than 256 bit amounts can no longer reach `check_genesis`; the parser cases are in `go_v1_parity` and in the property test |
+| `prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Changed | Negative and oversized amounts are refused by the parser |
+
+`scripts/mutations/p5.json`: the `10` mutations of the rewritten files are re-anchored (`genesis_fusion_min_and_divisibility_check` is now two mutations). `genesis_checksum_mismatch_rejected`, `genesis_json_eof_vs_syntax_taxonomy` and `genesis_json_depth_exceeded_is_invalid_not_incomplete` guarded code that no longer exists and are replaced by `genesis_token_supply_mismatch_rejected`, `genesis_json_trailing_data_rejected` and `genesis_json_depth_65_rejected`.

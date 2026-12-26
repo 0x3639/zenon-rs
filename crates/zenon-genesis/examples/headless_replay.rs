@@ -926,8 +926,7 @@ fn main() {
 
     if matches!(cli.only, SuiteFilter::All | SuiteFilter::Alphanet) {
         let base_params = Arc::new(ProtocolParams::default());
-        let alpha_gen = make_embedded_genesis_config_with_params(Arc::clone(&base_params))
-            .expect("embedded genesis");
+        let alpha_gen = make_embedded_genesis_config_with_params(Arc::clone(&base_params));
         let alpha_params =
             Arc::new(ProtocolParams::default().with_spork_address(alpha_gen.get_spork_address()));
         run_suite(

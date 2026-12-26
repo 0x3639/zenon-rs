@@ -633,11 +633,7 @@ fn run_verify_genesis(path: &Path) -> Result<()> {
         let Some(t) = token_opt.as_ref() else {
             app_bail!("token entry is null");
         };
-        let is_zero = t
-            .total_supply
-            .as_ref()
-            .is_none_or(|supply| supply.to_string() == "0");
-        if is_zero {
+        if t.total_supply.is_zero() {
             app_bail!(
                 "token {} has zero TotalSupply (likely JSON tag mismatch)",
                 t.token_name.to_string_lossy()

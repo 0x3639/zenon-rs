@@ -7,11 +7,11 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 use zenon_abi::definition::VARIABLES_KEY_PREFIX;
-use zenon_common::encoding::hex::encode_hex;
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::types::PLASMA_CONTRACT;
 use zenon_genesis::{
-    check_genesis, decode_genesis_config_json, new_genesis_concrete, GenesisConfig, GenesisError,
-    GenesisErrorKind, GenesisImpl, EMBEDDED_GENESIS_JSON,
+    check_genesis, decode_genesis_config_json, new_genesis_concrete, GenesisImpl,
+    EMBEDDED_GENESIS_JSON,
 };
 
 static VECTORS: LazyLock<Value> = LazyLock::new(|| {
@@ -45,54 +45,30 @@ fn stored_plasma_variables(genesis: &GenesisImpl) -> String {
         .unwrap_or_default()
 }
 
-fn assert_outcome(case: &Value, decoded: Result<GenesisConfig, GenesisError>) {
-    let name = text(case, "name");
-    let go_error = text(case, "error");
-    let checked = decoded.and_then(|cfg| check_genesis(Some(&cfg)).map(|()| cfg));
+/// What Rust makes of a decoded document, in the words of the fixture's `outcomes`.
+fn outcome(doc: &[u8]) -> String {
+    let cfg = match decode_genesis_config_json(doc) {
+        Ok(cfg) => cfg,
+        Err(err) => return format!("parse {err}"),
+    };
+    if let Err(err) = check_genesis(Some(&cfg)) {
+        return format!("check {err}");
+    }
+    format!(
+        "ok {} {}",
+        new_genesis_concrete(&cfg).momentum().hash,
+        cfg.spork_address.expect("checked")
+    )
+}
+
+fn go_outcome(case: &Value) -> String {
     match text(case, "error_stage") {
-        "" => {
-            let cfg = checked.unwrap_or_else(|err| panic!("{name}: Go accepts it, got {err}"));
-            let genesis = new_genesis_concrete(&cfg);
-            assert_eq!(
-                genesis.momentum().hash.to_string(),
-                text(case, "genesis_hash"),
-                "{name}: genesis hash"
-            );
-            assert_eq!(
-                cfg.spork_address.expect("checked").to_string(),
-                text(case, "spork_address"),
-                "{name}: spork address"
-            );
-            assert_eq!(
-                stored_plasma_variables(&genesis),
-                text(case, "plasma_variables_hex"),
-                "{name}: stored plasma variables"
-            );
-        }
-        "parse" => assert_eq!(
-            checked.expect_err(name),
-            GenesisError::InvalidGenesisJson,
-            "{name}"
+        "" => format!(
+            "ok {} {}",
+            text(case, "genesis_hash"),
+            text(case, "spork_address")
         ),
-        "check" => {
-            let err = checked.expect_err(name);
-            if go_error.starts_with("genesis: invalid PlasmaConfig.Variables") {
-                assert_eq!(
-                    err.kind(),
-                    GenesisErrorKind::InvalidPlasmaVariables,
-                    "{name}"
-                );
-                assert_eq!(err.to_string(), go_error, "{name}");
-            } else {
-                assert_ne!(
-                    err.kind(),
-                    GenesisErrorKind::InvalidPlasmaVariables,
-                    "{name}"
-                );
-                assert_ne!(err, GenesisError::InvalidGenesisJson, "{name}");
-            }
-        }
-        stage => panic!("{name}: unknown stage {stage}"),
+        stage => format!("{stage} {}", text(case, "error")),
     }
 }
 
@@ -116,17 +92,84 @@ fn embedded_genesis_with_plasma_variables_matches_go_v1() {
             r#""PlasmaConfig": {"#,
             &format!(r#""PlasmaConfig": {{"Variables": {},"#, case["variables"]),
         );
-        assert_outcome(case, decode_genesis_config_json(doc.as_bytes()));
+        assert_eq!(
+            outcome(doc.as_bytes()),
+            go_outcome(case),
+            "{}",
+            text(case, "name")
+        );
     }
 }
 
-/// `PlasmaConfig.Variables` decoding, bounds, the Alphanet refusal and the error order.
+/// Hand-written documents: `PlasmaConfig.Variables`, the accepted spellings of every section,
+/// syntax and nesting limits, the consistency rules, and the `encoding/json` corner cases of
+/// `tools/go-v1-genesis/documents.txt`.
 #[test]
-fn plasma_variables_documents_match_go_v1() {
-    for case in cases("variable_documents") {
-        assert_outcome(
-            case,
-            decode_genesis_config_json(text(case, "json").as_bytes()),
-        );
+fn documents_match_go_v1() {
+    for section in [
+        "variable_documents",
+        "shape_documents",
+        "parse_documents",
+        "check_documents",
+        "encoding_json_documents",
+    ] {
+        for case in cases(section) {
+            let name = text(case, "name");
+            let doc = match case["json"].as_str() {
+                Some(doc) => doc.as_bytes().to_vec(),
+                None => decode_hex(case["json_hex"].as_str().unwrap_or_default()).unwrap(),
+            };
+            assert_eq!(outcome(&doc), go_outcome(case), "{section}/{name}");
+            if text(case, "error_stage").is_empty() {
+                let cfg = decode_genesis_config_json(&doc).expect(name);
+                assert_eq!(
+                    stored_plasma_variables(&new_genesis_concrete(&cfg)),
+                    text(case, "plasma_variables_hex"),
+                    "{section}/{name}"
+                );
+            }
+        }
     }
+}
+
+/// Every value and key of a full document replaced or repeated, alone and in pairs: the same
+/// documents are accepted, with the same hash, and the others report the same first problem.
+#[test]
+fn mutated_documents_match_go_v1() {
+    let mutations = &VECTORS["mutations"];
+    let document = text(mutations, "document");
+    let list = |field: &str| -> Vec<&str> {
+        let list = mutations[field].as_array().expect(field);
+        list.iter().map(|v| v.as_str().expect(field)).collect()
+    };
+    let (texts, outcomes) = (list("texts"), list("outcomes"));
+    let mut wrong = Vec::new();
+    let cases = list("cases");
+    for case in &cases {
+        let (edits, expected) = case.split_once('=').expect("edits=outcome");
+        let (mut doc, mut last) = (String::new(), 0);
+        for edit in edits.split(';') {
+            let numbers: Vec<usize> = edit.split(',').map(|n| n.parse().unwrap()).collect();
+            doc += &document[last..numbers[0]];
+            doc += texts[numbers[2]];
+            last = numbers[1];
+        }
+        doc += &document[last..];
+        let (got, want) = (
+            outcome(doc.as_bytes()),
+            outcomes[expected.parse::<usize>().unwrap()],
+        );
+        if got != want {
+            wrong.push(format!(
+                "{case}\n  rust: {got}\n  go:   {want}\n  doc:  {doc}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} cases differ:\n{}",
+        wrong.len(),
+        cases.len(),
+        wrong[..wrong.len().min(5)].join("\n")
+    );
 }

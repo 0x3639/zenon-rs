@@ -770,8 +770,7 @@ impl MixedCluster {
 
         // Validate genesis using zenon-genesis right away so we know it satisfies all checks!
         let parsed_genesis = zenon_genesis::read_genesis_config_from_file(&genesis_path)
-            .map_err(|e| anyhow!("generated genesis failed zenon-genesis validation: {e}"))?
-            .ok_or_else(|| anyhow!("empty genesis"))?;
+            .map_err(|e| anyhow!("generated genesis failed zenon-genesis validation: {e}"))?;
         let genesis_hash = parsed_genesis.get_genesis_momentum().hash;
 
         let cluster = Self {

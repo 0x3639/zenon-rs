@@ -4,11 +4,14 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -35,9 +38,17 @@ type embeddedCase struct {
 
 type documentCase struct {
 	Name string `json:"name"`
-	JSON string `json:"json"`
+	JSON string `json:"json,omitempty"`
+	// Set instead of JSON for a document that is not valid UTF-8.
+	JSONHex string `json:"json_hex,omitempty"`
 	outcome
 }
+
+// Documents of the Rust tests that were written against encoding/json of the original go-zenon:
+// one name and one quoted Go string per line.
+//
+//go:embed documents.txt
+var encodingJSONDocuments string
 
 type profileCase struct {
 	Name                    string `json:"name"`
@@ -222,16 +233,101 @@ func main() {
 		runDocument("string-amount-plus", doc(map[string]string{"GenesisBlocks": `{"Blocks":` + blocks(addr, znn, qsr, `"+500"`) + `}`})),
 	}
 
+	big := strings.Repeat("9", 77)
+	pillar := func(name string, producer byte) string {
+		return `{"Name":"` + name + `","BlockProducingAddress":"` + addr(producer) + `","RewardWithdrawAddress":"` + addr(5) + `","StakeAddress":"` + addr(5) + `","Amount":1500000000000}`
+	}
+	pillars := func(list ...string) map[string]string {
+		return map[string]string{"PillarConfig": `{"Pillars":[` + strings.Join(list, ",") + `]}`}
+	}
+	account := func(address, balances string) string {
+		return `{"Address":"` + address + `","BalanceList":{` + balances + `}}`
+	}
+	withBlocks := func(extra ...string) map[string]string {
+		return map[string]string{"GenesisBlocks": list[:len(list)-1] + "," + strings.Join(extra, ",") + "]"}
+	}
+	// Rules that need more than one entry, or an entry the mutated document does not have.
+	checkDocuments := []documentCase{
+		runDocument("duplicate-producer", doc(pillars(pillar("A", 6), pillar("B", 6)))),
+		runDocument("duplicate-pillar-name", doc(pillars(pillar("A", 6), pillar("A", 7)))),
+		runDocument("pillar-name-quoting", doc(pillars(pillar(`a\"\\\n\u0007\u007f\u0085\u00a0\u00ad\u2028\u0301\ufffd\ud83d\ude00`, 0)))),
+		runDocument("duplicate-delegation", doc(map[string]string{"PillarConfig": `{"Delegations":[{"Name":"A","Backer":"` + addr(6) + `"},{"Name":"B","Backer":"` + addr(6) + `"}]}`})),
+		runDocument("duplicate-legacy", doc(map[string]string{"PillarConfig": `{"LegacyEntries":[{"KeyIdHash":"` + hash(1) + `","pillarCount":1},{"KeyIdHash":"` + hash(1) + `","pillarCount":2}]}`})),
+		runDocument("duplicate-spork", doc(map[string]string{"SwapConfig": `{},"SporkConfig":{"Sporks":[{"Id":"` + hash(1) + `"},{"Id":"` + hash(1) + `"}]}`})),
+		runDocument("duplicate-token", doc(map[string]string{"TokenConfig": `{"Tokens":[` + token(znn, "500") + `,` + token(znn, "500") + `]}`})),
+		runDocument("duplicate-fusion", doc(map[string]string{"PlasmaConfig": `{"Fusions":[` + strings.Repeat(`{"owner":"`+addr(2)+`","id":"`+hash(1)+`","amount":1000000000,"beneficiaryAddress":"`+addr(3)+`"},`, 2)[:2*len(`{"owner":"`+addr(2)+`","id":"`+hash(1)+`","amount":1000000000,"beneficiaryAddress":"`+addr(3)+`"},`)-1] + `]}`})),
+		runDocument("supply-overflow", doc(withBlocks(account(addr(6), `"`+znn+`":`+big), account(addr(7), `"`+znn+`":`+big)))),
+		runDocument("fusion-overflow", doc(map[string]string{"PlasmaConfig": `{"Fusions":[` + strings.Repeat(`{"owner":"`+addr(2)+`","id":"`+hash(1)+`","amount":`+big[:69]+`00000000,"beneficiaryAddress":"`+addr(3)+`"},`, 1) + `{"owner":"` + addr(2) + `","id":"` + hash(2) + `","amount":` + big[:69] + `00000000,"beneficiaryAddress":"` + addr(3) + `"}]}`})),
+		runDocument("pillar-contract-other-token", doc(map[string]string{"GenesisBlocks": `[` + account(types.PillarContract.String(), `"`+qsr+`":5`) + `,` + list[1:]})),
+		runDocument("pillar-contract-holds-qsr", doc(map[string]string{"GenesisBlocks": strings.Replace(list, `"BalanceList":{}`, `"BalanceList":{"`+qsr+`":5}`, 1)})),
+		runDocument("plasma-contract-holds-znn", doc(map[string]string{"GenesisBlocks": strings.Replace(list, `:2000000000}`, `:2000000000,"`+znn+`":5}`, 1)})),
+		runDocument("swap-contract-holds-qsr", doc(withBlocks(account(types.SwapContract.String(), `"`+qsr+`":5`)))),
+		runDocument("swap-contract-holds-other", doc(withBlocks(account(types.SwapContract.String(), `"`+types.ZenonTokenStandard{1}.String()+`":5`)))),
+		runDocument("swap-contract-zero-balances", doc(withBlocks(account(types.SwapContract.String(), `"`+qsr+`":0,"`+znn+`":0`)))),
+		runDocument("undeclared-token", doc(withBlocks(account(addr(6), `"`+types.ZenonTokenStandard{1}.String()+`":0`)))),
+		runDocument("negative-timestamp", doc(map[string]string{"GenesisTimestampSec": "-1"})),
+		runDocument("lowest-timestamp", doc(map[string]string{"GenesisTimestampSec": "-9223372036854775808"})),
+	}
+
+	open, shut := strings.Repeat("[", 63), strings.Repeat("]", 63)
+	canonical := doc(nil)
+	inObject := func(member string) string { return canonical[:len(canonical)-1] + "," + member + "}" }
+	// Syntax, nesting and whole-document cases, which no single-value mutation reaches.
+	parseDocuments := []documentCase{
+		runDocument("empty", ""),
+		runDocument("only-spaces", " \n"),
+		runDocument("null", "null"),
+		runDocument("array", "[]"),
+		runDocument("number", "1"),
+		runDocument("leading-zero", "01"),
+		runDocument("string", `"x"`),
+		runDocument("empty-object", "{}"),
+		runDocument("surrounding-space", "\r\n\t "+canonical+" \n"),
+		runDocument("byte-order-mark", "\ufeff"+canonical),
+		runDocument("truncated", canonical[:len(canonical)-1]),
+		runDocument("truncated-in-string", canonical[:20]),
+		runDocument("trailing-comma", canonical[:len(canonical)-1]+",}"),
+		runDocument("trailing-object", canonical+"{}"),
+		runDocument("trailing-garbage", canonical+" x"),
+		runDocument("trailing-brace", canonical+"}"),
+		runDocument("trailing-deep", canonical+open+open+shut+shut),
+		runDocument("depth-64", inObject(`"Extra":`+open+shut)),
+		runDocument("depth-65", inObject(`"Extra":[`+open+shut+`]`)),
+		runDocument("depth-65-unclosed", inObject(`"Extra":[`+open)),
+		runDocument("depth-65-after-syntax-error", inObject(`"A":tru,"Extra":[`+open+shut+`]`)),
+		runDocument("syntax-error-after-depth-65", inObject(`"Extra":[`+open+shut+`],"A":tru`)),
+		runDocument("depth-in-string", inObject(`"Extra":"\"[`+open+open+`"`)),
+		runDocument("control-byte-in-string", inObject("\"A\":\"\x01\"")),
+		runDocument("bad-escape", inObject(`"A":"\x"`)),
+		runDocument("lone-surrogate", doc(map[string]string{"ExtraData": `"\ud800 \ud83d\ude00 \u00e9"`})),
+	}
+
+	var encodingJSON []documentCase
+	for line := range strings.Lines(encodingJSONDocuments) {
+		name, quoted, _ := strings.Cut(strings.TrimSpace(line), " ")
+		text, err := strconv.Unquote(quoted)
+		must(err)
+		c := runDocument(name, text)
+		if !utf8.ValidString(text) {
+			c.JSON, c.JSONHex = "", hex.EncodeToString([]byte(text))
+		}
+		encodingJSON = append(encodingJSON, c)
+	}
+
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	must(enc.Encode(map[string]any{
-		"generator":          "tools/go-v1-genesis/run.sh",
-		"source":             "github.com/0x3639/go-zenon-v1@" + os.Getenv("GO_ZENON_V1_COMMIT"),
-		"profiles":           profiles,
-		"embedded":           embedded,
-		"variable_documents": variableDocuments,
-		"shape_documents":    shapeDocuments,
+		"generator":               "tools/go-v1-genesis/run.sh",
+		"source":                  "github.com/0x3639/go-zenon-v1@" + os.Getenv("GO_ZENON_V1_COMMIT"),
+		"profiles":                profiles,
+		"embedded":                embedded,
+		"variable_documents":      variableDocuments,
+		"shape_documents":         shapeDocuments,
+		"parse_documents":         parseDocuments,
+		"check_documents":         checkDocuments,
+		"encoding_json_documents": encodingJSON,
+		"mutations":               mutate(addr, hash, znn, qsr),
 	}))
 }
 

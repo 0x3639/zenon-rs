@@ -1,27 +1,36 @@
 [
   {
     "name": "genesis_check_amount_rejects_negative",
-    "file": "crates/zenon-genesis/src/check.rs",
-    "find": "    if amount.is_negative() {",
-    "replace": "    if false && amount.is_negative() {",
+    "file": "crates/zenon-genesis/src/json_decode.rs",
+    "find": "        Ok(value) if negative && !value.is_zero() => {",
+    "replace": "        Ok(value) if false && negative && !value.is_zero() => {",
     "package": "zenon-genesis",
     "lib": true,
-    "test": "tests::test_check_genesis_rejects_invalid_entries"
+    "test": "tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip"
   },
   {
     "name": "genesis_check_amount_rejects_overflow_u256",
-    "file": "crates/zenon-genesis/src/check.rs",
-    "find": "    let Some(u) = amount.as_u256() else {\n        return Err(GenesisError::AmountOverflow(format!(\n            \"{amount} for {subject}\"\n        )));\n    };",
-    "replace": "    let u = amount.as_u256().unwrap_or(U256::MAX);",
+    "file": "crates/zenon-genesis/src/json_decode.rs",
+    "find": "    if counted.len() > MAX_AMOUNT_DIGITS {",
+    "replace": "    if false && counted.len() > MAX_AMOUNT_DIGITS {",
     "package": "zenon-genesis",
-    "lib": true,
-    "test": "tests::test_check_genesis_rejects_invalid_entries"
+    "test_target": "go_v1_parity",
+    "test": "mutated_documents_match_go_v1"
   },
   {
-    "name": "genesis_fusion_min_and_divisibility_check",
+    "name": "genesis_fusion_min_check",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "        if amount < FUSE_MIN_AMOUNT || !rem.is_zero() {",
-    "replace": "        if amount < FUSE_MIN_AMOUNT && !rem.is_zero() {",
+    "find": "        if amount < FUSE_MIN_AMOUNT {",
+    "replace": "        if false && amount < FUSE_MIN_AMOUNT {",
+    "package": "zenon-genesis",
+    "lib": true,
+    "test": "tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip"
+  },
+  {
+    "name": "genesis_fusion_divisibility_check",
+    "file": "crates/zenon-genesis/src/check.rs",
+    "find": "        if amount.div_rem_u64(COST_PER_FUSION_UNIT).1 != 0 {",
+    "replace": "        if false && amount.div_rem_u64(COST_PER_FUSION_UNIT).1 != 0 {",
     "package": "zenon-genesis",
     "lib": true,
     "test": "tests::prop_check_genesis_fusion_amount_classification_and_json_roundtrip"
@@ -29,8 +38,8 @@
   {
     "name": "genesis_unique_addresses_duplicate_rejected",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "            if !seen.insert(key) {",
-    "replace": "            if false && !seen.insert(key) {",
+    "find": "                .insert(address, &block.balance_list)\n                .is_some()\n",
+    "replace": "                .insert(address, &block.balance_list)\n                .is_some_and(|_| false)\n",
     "package": "zenon-genesis",
     "lib": true,
     "test": "tests::test_check_genesis_rejects_invalid_entries"
@@ -38,8 +47,8 @@
   {
     "name": "genesis_legacy_entries_zero_slots_rejected",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "        if entry.pillar_count == 0 {",
-    "replace": "        if false && entry.pillar_count == 0 {",
+    "find": "            .filter(|e| e.pillar_count != 0)",
+    "replace": "            .filter(|_| true)",
     "package": "zenon-genesis",
     "lib": true,
     "test": "tests::test_check_genesis_rejects_invalid_entries"
@@ -47,8 +56,8 @@
   {
     "name": "genesis_pillar_stake_amount_exact",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "        if pillar.amount.as_ref() != Some(&expected) {",
-    "replace": "        if false && pillar.amount.as_ref() != Some(&expected) {",
+    "find": "        if pillar.amount != PILLAR_STAKE_AMOUNT {",
+    "replace": "        if pillar.amount < PILLAR_STAKE_AMOUNT {",
     "package": "zenon-genesis",
     "lib": true,
     "test": "tests::test_check_genesis_rejects_invalid_entries"
@@ -56,38 +65,38 @@
   {
     "name": "genesis_balance_check_missing_block_rejected",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "    if !found {\n        for (&token, &amount) in required {",
-    "replace": "    if false && !found {\n        for (&token, &amount) in required {",
+    "find": "    let held = balances.of(PLASMA_CONTRACT, QSR_TOKEN_STANDARD);\n    if held != total {",
+    "replace": "    let held = balances.of(PLASMA_CONTRACT, QSR_TOKEN_STANDARD);\n    if false && held != total {",
     "package": "zenon-genesis",
     "lib": true,
-    "test": "tests::test_balance_check_fails_without_genesis_block"
+    "test": "tests::test_genesis_file_errors"
   },
   {
-    "name": "genesis_checksum_mismatch_rejected",
+    "name": "genesis_token_supply_mismatch_rejected",
     "file": "crates/zenon-genesis/src/check.rs",
-    "find": "    if check_sum != expected {",
-    "replace": "    if false && check_sum != expected {",
+    "find": "        if total != distributed {",
+    "replace": "        if total < distributed {",
     "package": "zenon-genesis",
     "lib": true,
-    "test": "tests::test_check_genesis_checksum_mismatch"
+    "test": "tests::test_check_genesis_rejects_invalid_entries"
   },
   {
-    "name": "genesis_json_eof_vs_syntax_taxonomy",
+    "name": "genesis_json_trailing_data_rejected",
     "file": "crates/zenon-genesis/src/json_decode.rs",
-    "find": "        GoJsonError::Eof | GoJsonError::UnexpectedEof(_) => GenesisError::IncompleteGenesisJson,",
-    "replace": "        GoJsonError::Eof | GoJsonError::UnexpectedEof(_) => GenesisError::InvalidGenesisJson,",
+    "find": "                Some(_) => Err(\"jsonx: trailing tokens after top-level JSON value\".into()),",
+    "replace": "                Some(_) => Ok(value),",
     "package": "zenon-genesis",
-    "lib": true,
-    "test": "tests::test_partially_written_file"
+    "test_target": "go_v1_parity",
+    "test": "documents_match_go_v1"
   },
   {
-    "name": "genesis_json_depth_exceeded_is_invalid_not_incomplete",
+    "name": "genesis_json_depth_65_rejected",
     "file": "crates/zenon-genesis/src/json_decode.rs",
-    "find": "        GoJsonError::Syntax(_)\n        | GoJsonError::DepthExceeded",
-    "replace": "        GoJsonError::DepthExceeded => GenesisError::IncompleteGenesisJson,\n        GoJsonError::Syntax(_)",
+    "find": "            b'{' | b'[' if depth == MAX_DEPTH => return Some(i),",
+    "replace": "            b'{' | b'[' if depth > MAX_DEPTH => return Some(i),",
     "package": "zenon-genesis",
-    "lib": true,
-    "test": "tests::test_go_json_max_nesting_depth_10000"
+    "test_target": "go_v1_parity",
+    "test": "documents_match_go_v1"
   },
   {
     "name": "genesis_momentum_timestamp_hash_binding",
