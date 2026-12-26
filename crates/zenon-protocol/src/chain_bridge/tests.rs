@@ -670,6 +670,55 @@ fn validate_prefetched_blocks_structural_checks_still_apply() {
 }
 
 // ---------------------------------------------------------------------------
+// Reads during a rollback
+// ---------------------------------------------------------------------------
+
+/// The protocol layer reads the chain while an import rolls it back. go-zenon-v1 reads database
+/// snapshots, which a rollback leaves alone; here the store refuses reads on an overtaken view,
+/// which must not pass for a missing momentum, fail a peer's request or panic.
+#[test]
+fn chain_reads_survive_a_concurrent_rollback() {
+    let f = BridgeFixture::new();
+    f.insert_momentums_to(6, 10);
+    let kept = f.momentum_at(3);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut reads = 0u64;
+            while !done.load(Ordering::SeqCst) {
+                let (height, _, _) = f.bridge.status();
+                assert!((3..=6).contains(&height), "height {height}");
+                assert!((3..=6).contains(&f.bridge.current_block().height));
+                assert!(f.bridge.has_block(kept.hash), "momentum 3 is canonical");
+                assert!(f.bridge.get_block(kept.hash).is_some());
+                let by_number = f.bridge.get_block_by_number(3).expect("read momentum 3");
+                assert_eq!(by_number.expect("momentum 3").hash, kept.hash);
+                let hashes = f.bridge.get_block_hashes_from_hash(kept.hash, 3);
+                assert_eq!(hashes.expect("read hashes").len(), 3);
+                reads += 1;
+            }
+            reads
+        });
+        for _ in 0..40 {
+            if reader.is_finished() {
+                break;
+            }
+            let insert = f.chain.acquire_insert("test rollback");
+            f.chain
+                .rollback_to(&insert, kept.identifier())
+                .expect("rollback_to 3");
+            f.chain
+                .rollback_cache_to(&insert, kept.identifier())
+                .expect("rollback_cache_to 3");
+            drop(insert);
+            f.insert_momentums_to(6, 10);
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().expect("reader") > 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Port of `chain_bridge_rollback_cap_test.go` (2 tests)
 // ---------------------------------------------------------------------------
 

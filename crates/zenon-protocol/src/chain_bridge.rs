@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::time::{Duration, Instant};
+use zenon_chain::momentum::MomentumStore;
 use zenon_chain::{Chain, ChainError, Genesis, InsertGuard, RemovedMomentum};
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
@@ -51,6 +52,11 @@ pub const MAX_PEER_EMBEDDED_ACK_GAP: u64 = 360;
 
 /// Maximum side-chain rollback depth admitted automatically by `insert_chain`.
 pub const MAX_SIDE_CHAIN_ROLLBACK_DEPTH: u64 = 30;
+
+/// How long a read waits for the view that follows a rollback, and how often it looks. A rollback
+/// publishes the next view within milliseconds; one that fails half-way never does.
+const OVERTAKEN_VIEW_WAIT: Duration = Duration::from_secs(5);
+const OVERTAKEN_VIEW_POLL: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EmbeddedReceiveBoundKey {
@@ -1406,11 +1412,35 @@ impl TxPool for ChainBridgeImpl {
     }
 }
 
+impl ChainBridgeImpl {
+    /// Runs `read` on the frontier store, or returns `None` when the chain is closed.
+    ///
+    /// go-zenon-v1 reads database snapshots, which a rollback leaves alone. A view here refuses
+    /// reads once a rollback has overtaken it, until the next one is published a few file syncs
+    /// later. Callers must not take that for a missing momentum or a broken store, so the read is
+    /// repeated on the next view.
+    fn read_chain<T>(
+        &self,
+        read: impl Fn(&MomentumStore<Arc<PinnedStagedView>>) -> Result<T, ChainError>,
+    ) -> Option<Result<T, ChainError>> {
+        let deadline = std::time::Instant::now() + OVERTAKEN_VIEW_WAIT;
+        loop {
+            let store = self.chain.get_frontier_momentum_store()?;
+            let result = read(&store);
+            let view = store.kv().base_view();
+            let overtaken = view.height_log().reorg_epoch() != view.reorg_epoch();
+            if result.is_ok() || !overtaken || std::time::Instant::now() >= deadline {
+                return Some(result);
+            }
+            std::thread::sleep(OVERTAKEN_VIEW_POLL);
+        }
+    }
+}
+
 impl ChainManager for ChainBridgeImpl {
     fn has_block(&self, hash: Hash) -> bool {
-        self.chain
-            .get_frontier_momentum_store()
-            .and_then(|store| store.get_momentum_by_hash(hash).ok().flatten())
+        self.read_chain(|store| store.get_momentum_by_hash(hash))
+            .and_then(|read| read.ok().flatten())
             .is_some()
     }
 
@@ -1419,41 +1449,44 @@ impl ChainManager for ChainBridgeImpl {
         hash: Hash,
         amount: u64,
     ) -> Result<Vec<Hash>, ProtocolError> {
-        let Some(store) = self.chain.get_frontier_momentum_store() else {
+        let Some(momentums) =
+            self.read_chain(|store| store.get_momentums_by_hash(hash, false, amount))
+        else {
             return Ok(Vec::new());
         };
-        let momentums = store.get_momentums_by_hash(hash, false, amount)?;
-        Ok(momentums.into_iter().map(|m| m.hash).collect())
+        Ok(momentums?.into_iter().map(|m| m.hash).collect())
     }
 
     fn get_block(&self, hash: Hash) -> Option<Arc<DetailedMomentum>> {
-        let store = self.chain.get_frontier_momentum_store()?;
-        let momentum = store.get_momentum_by_hash(hash).ok().flatten()?;
-        let mut prefetched = Vec::with_capacity(momentum.content.0.len());
-        for header in &momentum.content.0 {
-            let block = store.get_account_block(*header).ok().flatten()?;
-            prefetched.push(block);
-        }
-        Some(Arc::new(DetailedMomentum {
-            momentum,
-            account_blocks: prefetched,
-        }))
+        let detailed = self.read_chain(|store| {
+            let Some(momentum) = store.get_momentum_by_hash(hash)? else {
+                return Ok(None);
+            };
+            let mut prefetched = Vec::with_capacity(momentum.content.0.len());
+            for header in &momentum.content.0 {
+                let Some(block) = store.get_account_block(*header)? else {
+                    return Ok(None);
+                };
+                prefetched.push(block);
+            }
+            Ok(Some(DetailedMomentum {
+                momentum,
+                account_blocks: prefetched,
+            }))
+        })?;
+        detailed.ok().flatten().map(Arc::new)
     }
 
     fn get_block_by_number(&self, num: u64) -> Result<Option<Momentum>, ProtocolError> {
-        let Some(store) = self.chain.get_frontier_momentum_store() else {
-            return Ok(None);
-        };
-        Ok(store.get_momentum_by_height(num)?)
+        match self.read_chain(|store| store.get_momentum_by_height(num)) {
+            Some(read) => Ok(read?),
+            None => Ok(None),
+        }
     }
 
     fn current_block(&self) -> Momentum {
-        let store = self
-            .chain
-            .get_frontier_momentum_store()
-            .expect("frontier momentum store missing");
-        store
-            .get_frontier_momentum()
+        self.read_chain(MomentumStore::get_frontier_momentum)
+            .expect("frontier momentum store missing")
             .expect("failed to read frontier momentum")
             .expect("frontier momentum missing")
     }
@@ -1463,10 +1496,8 @@ impl ChainManager for ChainBridgeImpl {
             .chain
             .get_frontier_momentum_store()
             .expect("frontier momentum store missing");
-        let frontier = store
-            .get_frontier_momentum()
-            .expect("failed to read frontier momentum")
-            .expect("frontier momentum missing");
+        // The view carries its frontier, so a rollback cannot get in the way.
+        let frontier = store.kv().frontier();
         (
             frontier.height,
             frontier.hash,
