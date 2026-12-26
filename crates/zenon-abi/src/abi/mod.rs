@@ -73,13 +73,14 @@ mod tests {
     // Port of vm/abi/error_test.go::TestErrorMessagesRenderSaneValues
     #[test]
     fn test_error_messages_render_sane_values() {
-        let err1 = AbiError::ArrayOffsetOverflow {
+        let err1 = AbiError::ElementOffsetOutOfBounds {
+            index: 2,
             offset: 32 + WORD_SIZE * 2,
             output_len: 8,
         };
         assert_eq!(
             err1.to_string(),
-            "abi: cannot marshal in to go array: offset 96 would go over slice boundary (len=8)"
+            "abi: dynamic element 2 offset 96 out of bounds (8)"
         );
 
         let err2 = AbiError::InsufficientLength {
@@ -471,7 +472,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             three_err.to_string(),
-            "abi: aliased dynamic elements exceed the input byte budget: 192 bytes decoded, next element 96 bytes, input 224 bytes"
+            "abi: unpacking arg 0 (string[]): abi: aliased dynamic elements exceed the input byte budget"
         );
 
         // Canonical roundtrips.
@@ -613,28 +614,29 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_arg_unpack_method_rejects_with_wrong_packed_length() {
+    fn test_zero_arg_method_is_only_read_by_unpack_empty_method() {
         const ABI: &str = r#"[{"type":"function","name":"Ping","inputs":[]}]"#;
         let c = AbiContract::from_json(ABI).unwrap();
         let sel = c.pack_method("Ping", &[]).unwrap();
         assert_eq!(sel.len(), 4);
 
-        // Exact 4-byte call: unpack_empty_method succeeds, unpack_method returns EmptyInput.
+        // The argument count is checked before the length, so both calls name the method.
         assert!(c.unpack_empty_method("Ping", &sel).is_ok());
-        assert_eq!(c.unpack_method("Ping", &sel), Err(AbiError::EmptyInput));
+        let no_inputs = || Err(AbiError::MethodHasNoInputs("Ping".to_owned()));
+        assert_eq!(c.unpack_method("Ping", &sel), no_inputs());
         assert!(c.check_no_trailing_bytes(&sel).is_ok());
 
-        // 4-byte selector + trailing byte: unpack_method mirrors Go unpackAtomic -> WrongPackedLength(0),
-        // unpack_empty_method returns InputTooLong, check_no_trailing_bytes catches AbDataTrailingBytes.
+        // Selector + trailing byte: unpack_empty_method wants exactly 4 bytes and
+        // check_no_trailing_bytes catches AbDataTrailingBytes.
         let mut with_trailing = sel.clone();
         with_trailing.push(0x00);
-        assert_eq!(
-            c.unpack_method("Ping", &with_trailing),
-            Err(AbiError::WrongPackedLength(0))
-        );
+        assert_eq!(c.unpack_method("Ping", &with_trailing), no_inputs());
         assert_eq!(
             c.unpack_empty_method("Ping", &with_trailing),
-            Err(AbiError::InputTooLong)
+            Err(AbiError::EmptyMethodDataLength {
+                name: "Ping".to_owned(),
+                len: 5
+            })
         );
         assert_eq!(
             c.check_no_trailing_bytes(&with_trailing),
@@ -864,6 +866,13 @@ mod tests {
             prop_assert!(contract.check_no_trailing_bytes(&enc).is_ok());
 
             // Bool strictly rejects ANY non-zero byte in [0..31] OR byte[31] >= 2!
+            let bad_bool = || {
+                Err(AbiError::Argument {
+                    index: 0,
+                    ty: "bool".to_owned(),
+                    source: Box::new(AbiError::BadBool),
+                })
+            };
             let bval = g.bool();
             let mut benc = contract
                 .pack_method("flag", &[bval.into()])
@@ -874,19 +883,13 @@ mod tests {
             );
             let bad_idx = g.range_usize(0..=30);
             benc[4 + bad_idx] = dirty;
-            prop_assert_eq!(
-                contract.unpack_method("flag", &benc),
-                Err(AbiError::BadBool)
-            );
+            prop_assert_eq!(contract.unpack_method("flag", &benc), bad_bool());
 
             let mut benc2 = contract
                 .pack_method("flag", &[false.into()])
                 .map_err(|e| e.to_string())?;
             benc2[4 + 31] = g.range_u64(2..=255) as u8;
-            prop_assert_eq!(
-                contract.unpack_method("flag", &benc2),
-                Err(AbiError::BadBool)
-            );
+            prop_assert_eq!(contract.unpack_method("flag", &benc2), bad_bool());
             Ok(())
         });
     }
@@ -977,7 +980,14 @@ mod tests {
                 prop_assert_eq!(items.len(), n);
                 prop_assert!(items.iter().all(|b| b.len() == payload_len));
             } else {
-                prop_assert!(matches!(res, Err(AbiError::AliasedDynamicElements { .. })));
+                prop_assert_eq!(
+                    res,
+                    Err(AbiError::Argument {
+                        index: 0,
+                        ty: "bytes[]".to_owned(),
+                        source: Box::new(AbiError::AliasedDynamicElements),
+                    })
+                );
             }
             Ok(())
         });

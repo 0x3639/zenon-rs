@@ -123,7 +123,12 @@ impl Arguments {
         let mut virtual_args = 0usize;
         for (index, arg) in self.0.iter().enumerate() {
             let slot_index = index.saturating_add(virtual_args).saturating_mul(WORD_SIZE);
-            let value = to_abi_value(slot_index, &arg.ty, data)?;
+            let value =
+                to_abi_value(slot_index, &arg.ty, data).map_err(|source| AbiError::Argument {
+                    index,
+                    ty: arg.ty.to_string(),
+                    source: Box::new(source),
+                })?;
             if arg.ty.kind == AbiTypeKind::Array {
                 virtual_args =
                     virtual_args.saturating_add(arg.ty.array_total_len().saturating_sub(1));

@@ -95,7 +95,7 @@ impl AbiContract {
     /// Looks up a method by its 4-byte FIPS-202 SHA3-256 selector (`ABIContract.MethodById`).
     pub fn method_by_id(&self, sigdata: &[u8]) -> Result<&Method, AbiError> {
         if sigdata.len() < 4 {
-            return Err(AbiError::MethodIdNotSpecified);
+            return Err(AbiError::UnknownSelector);
         }
         let mut sel = [0u8; 4];
         sel.copy_from_slice(&sigdata[..4]);
@@ -104,7 +104,7 @@ impl AbiContract {
                 return Ok(method);
             }
         }
-        Err(AbiError::NoMethodId(sel))
+        Err(AbiError::UnknownSelector)
     }
 
     /// Encodes a call to `name`: 4-byte selector followed by ABI-packed `args`
@@ -141,54 +141,65 @@ impl AbiContract {
             .unwrap_or_else(|e| panic!("PackVariable({name}) failed: {e}"))
     }
 
-    /// Decodes call data of the named non-empty method (`ABIContract.UnpackMethod`).
-    ///
-    /// Rejects `input.len() <= 4` with [`AbiError::EmptyInput`], and rejects 0-argument methods
-    /// with [`AbiError::WrongPackedLength(0)`], matching Go's `Unpack` -> `unpackAtomic` path.
+    /// Decodes call data of the named method, which must take arguments (`ABI.UnpackMethod`).
     pub fn unpack_method(&self, name: &str, input: &[u8]) -> Result<Vec<AbiValue>, AbiError> {
-        if input.len() <= 4 {
-            return Err(AbiError::EmptyInput);
-        }
-        if let Ok(method) = self.method_by_id(&input[..4]) {
-            if method.name == name {
-                if method.inputs.is_empty() {
-                    return Err(AbiError::WrongPackedLength(0));
-                }
-                return method.inputs.unpack_values(&input[4..]);
-            }
-        }
-        Err(AbiError::CouldNotLocateNamedMethod)
-    }
-
-    /// Checks call data of a zero-argument method: `input` must be exactly the 4-byte selector
-    /// of `name` (`ABIContract.UnpackEmptyMethod`).
-    pub fn unpack_empty_method(&self, name: &str, input: &[u8]) -> Result<(), AbiError> {
-        if input.len() < 4 {
-            return Err(AbiError::EmptyInput);
-        }
-        if input.len() > 4 {
-            return Err(AbiError::InputTooLong);
-        }
-        if let Ok(method) = self.method_by_id(&input[..4]) {
-            if method.name == name {
-                return Ok(());
-            }
-        }
-        Err(AbiError::CouldNotLocateNamedMethod)
-    }
-
-    /// Decodes a stored contract variable without selector prefix (`ABIContract.UnpackVariable`).
-    pub fn unpack_variable(&self, name: &str, input: &[u8]) -> Result<Vec<AbiValue>, AbiError> {
-        if input.is_empty() {
-            return Err(AbiError::EmptyInput);
-        }
-        let Some(variable) = self.variables.get(name) else {
-            return Err(AbiError::CouldNotLocateNamedVariable);
+        let Some(method) = self.methods.get(name) else {
+            return Err(AbiError::MethodNotFound(name.to_owned()));
         };
-        if variable.inputs.is_empty() {
-            return Err(AbiError::WrongPackedLength(0));
+        if method.inputs.is_empty() {
+            return Err(AbiError::MethodHasNoInputs(name.to_owned()));
         }
-        variable.inputs.unpack_values(input)
+        if input.len() <= 4 {
+            return Err(AbiError::MethodDataTooShort {
+                name: name.to_owned(),
+                len: input.len(),
+            });
+        }
+        if input[..4] != method.id()[..] {
+            return Err(AbiError::SelectorMismatch(name.to_owned()));
+        }
+        method.inputs.unpack_values(&input[4..])
+    }
+
+    /// Checks call data of a method without arguments: `input` must be exactly the 4-byte
+    /// selector of `name` (`ABI.UnpackEmptyMethod`).
+    pub fn unpack_empty_method(&self, name: &str, input: &[u8]) -> Result<(), AbiError> {
+        let Some(method) = self.methods.get(name) else {
+            return Err(AbiError::MethodNotFound(name.to_owned()));
+        };
+        if !method.inputs.is_empty() {
+            return Err(AbiError::MethodHasInputs {
+                name: name.to_owned(),
+                count: method.inputs.len(),
+            });
+        }
+        if input.len() != 4 {
+            return Err(AbiError::EmptyMethodDataLength {
+                name: name.to_owned(),
+                len: input.len(),
+            });
+        }
+        if input != method.id() {
+            return Err(AbiError::SelectorMismatch(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Decodes a stored contract variable without selector prefix (`ABI.UnpackVariable`).
+    pub fn unpack_variable(&self, name: &str, input: &[u8]) -> Result<Vec<AbiValue>, AbiError> {
+        let Some(variable) = self.variables.get(name) else {
+            return Err(AbiError::VariableNotFound(name.to_owned()));
+        };
+        if input.is_empty() {
+            return Err(AbiError::EmptyVariableData(name.to_owned()));
+        }
+        variable
+            .inputs
+            .unpack_values(input)
+            .map_err(|source| AbiError::VariableData {
+                name: name.to_owned(),
+                source: Box::new(source),
+            })
     }
 
     /// Verifies that `data` has no trailing bytes past the canonical ABI encoding of the selected
