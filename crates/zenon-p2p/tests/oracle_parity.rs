@@ -829,43 +829,41 @@ fn p2p_oracle_proto_handshake_disc_reason_and_node_rlp_parity() {
         assert_eq!(decode_disc_reason_lenient(&enc), reason);
     }
 
-    // 3. Node RLP + enode URL parity
-    assert_eq!(oracle.node_rlp_cases.len(), 5);
-    for c in &oracle.node_rlp_cases {
-        let id = node_id_from_hex(&c.id_hex);
+    // 3. Node RLP + enode URL parity. go-zenon-v1 refuses the record of a node without an address,
+    // which tests/oracle_disc_reasons.rs covers.
+    let (with_address, without): (Vec<_>, Vec<_>) = oracle
+        .node_rlp_cases
+        .iter()
+        .partition(|c| !c.ip_hex.is_empty());
+    assert_eq!((with_address.len(), without.len()), (4, 1));
+    for c in with_address {
         let rlp_bytes = decode_hex(&c.rlp_hex).unwrap();
         let decoded = Node::rlp_decode(&mut rlp_bytes.as_slice())
             .unwrap_or_else(|e| panic!("Node::decode {} failed: {e}", c.name));
-        assert_eq!(decoded.id, id, "node.id {}", c.name);
-        assert_eq!(decoded.udp, c.udp, "node.udp {}", c.name);
-        assert_eq!(decoded.tcp, c.tcp, "node.tcp {}", c.name);
+        let ip: IpAddr = c.ip_str.parse().expect("parse ip_str");
+        let expected = Node::new(node_id_from_hex(&c.id_hex), ip, c.udp, c.tcp);
+        assert_eq!(decoded, expected, "decoded Node {}", c.name);
 
-        if !c.ip_hex.is_empty() {
-            let ip: IpAddr = c.ip_str.parse().expect("parse ip_str");
-            let expected = Node::new(id, ip, c.udp, c.tcp);
-            assert_eq!(decoded, expected, "decoded Node {}", c.name);
-
-            let mut enc = Vec::new();
-            expected.rlp_encode(&mut enc);
-            assert_eq!(
-                encode_hex(&enc),
-                c.rlp_hex,
-                "Node::encode mismatch for {}",
-                c.name
-            );
-            assert_eq!(
-                expected.to_string(),
-                c.enode_url,
-                "enode URL format mismatch for {}",
-                c.name
-            );
-            assert_eq!(
-                parse_node(&c.enode_url).unwrap(),
-                expected,
-                "parse_node mismatch for {}",
-                c.name
-            );
-        }
+        let mut enc = Vec::new();
+        expected.rlp_encode(&mut enc);
+        assert_eq!(
+            encode_hex(&enc),
+            c.rlp_hex,
+            "Node::encode mismatch for {}",
+            c.name
+        );
+        assert_eq!(
+            expected.to_string(),
+            c.enode_url,
+            "enode URL format mismatch for {}",
+            c.name
+        );
+        assert_eq!(
+            parse_node(&c.enode_url).unwrap(),
+            expected,
+            "parse_node mismatch for {}",
+            c.name
+        );
     }
 }
 
