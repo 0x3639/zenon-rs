@@ -917,7 +917,9 @@ impl<'a> BlockFormatter<'a> {
         Some(self.enrich(&paired.ok()??, None))
     }
 
-    fn enrich(
+    /// Wire form of `block` alone, without its paired block. A `confirmation` that the caller
+    /// already knows is not looked up.
+    pub(crate) fn enrich(
         &mut self,
         block: &NomAccountBlock,
         confirmation: Option<AccountBlockConfirmationDetail>,

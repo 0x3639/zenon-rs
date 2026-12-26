@@ -1336,6 +1336,7 @@ impl LedgerReads for UnreceivedReads {
         Ok(self.blocks.get(&hash).cloned())
     }
     fn get_block_which_receives(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.block_reads.fetch_add(1, Ordering::AcqRel);
         Ok(None)
     }
     fn get_block_confirmation_height(&self, _: Hash) -> Result<u64, ChainError> {

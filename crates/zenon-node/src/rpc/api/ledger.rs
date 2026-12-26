@@ -467,13 +467,18 @@ impl LedgerApi {
             .map_err(RpcCallError::from_display)?;
         ended?;
 
-        // A send that cannot be read is left out of the page but still counted.
-        let blocks: Vec<NomAccountBlock> = page
-            .into_iter()
-            .filter_map(|hash| store.get_account_block_by_hash(hash).ok().flatten())
-            .collect();
+        let mut formatter = BlockFormatter::new(&store);
+        let mut list = Vec::with_capacity(page.len());
+        for hash in page {
+            self.ctx.check()?;
+            // A send that cannot be read is left out of the page but still counted. No block
+            // received the others yet, so there is no paired block to look for.
+            if let Ok(Some(block)) = store.get_account_block_by_hash(hash) {
+                list.push(formatter.enrich(&block, None));
+            }
+        }
         Ok(AccountBlockList {
-            list: ledger_account_blocks_to_rpc(&self.ctx, &store, &blocks)?,
+            list,
             count: total as usize,
             more: page_size > 0 && end < total,
         })
