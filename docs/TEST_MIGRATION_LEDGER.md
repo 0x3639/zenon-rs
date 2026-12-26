@@ -696,8 +696,11 @@ The reference is go-zenon-v1 `dev` (`5bc3368`). No test was deleted or ignored. 
 | `verifier/momentum.rs` `momentum_timestamp_and_static_checks` | A timestamp near or past `i64::MAX` is accepted through Go `time.Time` wraparound; the cached `timestamp` decides, with nanoseconds | Unsigned whole seconds of `timestamp_unix`; such a timestamp is in the future |
 | `tests/bend_bridge_swap.rs` `bend_bridge_swap_d4_wrap_unwrap_revoke_redeem_parity` | Redeem cases run under the spork, including one where the current pair is not redeemable | Every case runs with and without the spork. That one case is compared with the model only without it; under the spork both attempts must be refused (go-zenon-v1 #154). The model has no spork gate |
 | `group_b/ptlc.rs` BIP-340 witness tests | One challenge rule | Same assertions under both challenge rules (go-zenon-v1 #163) |
+| `verifier/momentum.rs` `content_byte_bound_exact_and_over` | `MContentTooBig`, with the plasma counted before execution | The same bound without base and total plasma, blamed on the served body; with them it is `executed_content_bound` |
+| `verifier/momentum.rs` `dp_verdicts_classification`, `content_forged_base_plasma_and_immutability_and_bounds`; `protocol_mock_tests.rs` `content_blocks` (6 tests) | Blocks acknowledge no momentum, and some carry made-up hashes | Same verdicts for blocks that acknowledge a canonical momentum and carry their own hash, because go-zenon-v1 checks both first |
+| `protocol_mock_tests.rs` `test_insert_chain_refuses_stray_contract_send_before_applying_blocks` | The stray send has height 1 | It extends the account's chain. At a user address contiguity is checked first, as in go-zenon-v1; the verdict is unchanged |
 
-### 14.2 Net-New Tests (`+23`, `0` Retired)
+### 14.2 Net-New Tests (`+36`, `0` Retired)
 
 | Test | What it binds |
 |---|---|
@@ -709,3 +712,12 @@ The reference is go-zenon-v1 `dev` (`5bc3368`). No test was deleted or ignored. 
 | `tests/oracle_parity.rs` `remove_token_pair_zero_token_standard_send_rule_is_spork_gated`, `bridge_signature_length_is_rechecked_in_the_activation_momentum` | Send-side rules, and a receive in the activation momentum of a send accepted before it |
 | `chain_bridge/tests.rs` `account_block_commitments_match_go_zenon_v1` | Verdict of 15 block lists, below and at the rule height, as printed by go-zenon-v1 `verifyDetailedAccountBlockCommitments` |
 | `protocol_mock_tests.rs` `test_insert_chain_refuses_stray_contract_send_before_applying_blocks` | A stray `ContractSend` is refused before any block runs, quarantines the peer and is not remembered |
+| `verifier/account_block.rs` `descendants_of_a_user_send_link_as_in_go_zenon_v1` | A block links through its first descendant only, as go-zenon-v1 `Previous()` does |
+| `verifier/momentum.rs` `contiguity_matches_go_zenon_v1` | Verdict of 41 block lists, on both sides of the rule height, as printed by go-zenon-v1 `verifyPerAddressContiguity` |
+| `verifier/momentum.rs` `content_verdicts_match_go_zenon_v1` | Verdict of 17 bodies, as printed by go-zenon-v1 `verifyMomentumContent`; this fixes the order of the checks |
+| `verifier/momentum.rs` `content_mismatch_is_blamed_on_the_body`, `version_1_prices_are_blamed_on_the_body`, `body_tampered_looks_at_hashes_and_key_sizes` | Which verdicts go-zenon-v1 blames on the served body |
+| `verifier/errors.rs` `uncommitted_body_error_keeps_its_cause`; `sidechain_rejection.rs` `verdicts_on_an_uncommitted_body_are_not_remembered`; `protocol_mock_tests.rs` `test_insert_chain_altered_descendant_under_its_hash_is_an_uncommitted_body` | A verdict on bytes no hash covers quarantines the peer and is not remembered |
+| `supervisor.rs` `apply_verified_momentum_bounds_executed_blocks` | The byte bound is checked again on the executed blocks from version 2 |
+| `protocol_mock_tests.rs` `test_insert_chain_refuses_height_conflict_before_rebuilding_a_far_receive` | A height conflict is refused before a contract receive is rebuilt, so the same receive from an honest peer still imports |
+| `protocol_mock_tests.rs` `test_insert_chain_side_chain_head_with_user_send_descendant_is_rejected_before_rollback` | Descendants on a user block at the head of a side chain are refused without a rollback |
+| `dp.rs` `work_price_can_saturate_with_accepted_parameters` | Parameters `SetVariables` accepts can take the work price to `u64::MAX` |
