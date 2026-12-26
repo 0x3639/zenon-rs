@@ -184,6 +184,8 @@ fn net(d: &mut Unmarshal, raw: &[u8], cfg: &mut NetConfig, lists: &mut Lists) ->
 
 #[cfg(test)]
 mod tests {
+    use zenon_common::go_fs::go_filepath_clean;
+
     use crate::node::defaults::default_node_config;
 
     #[test]
@@ -202,16 +204,16 @@ mod tests {
         let mut cfg = default_node_config();
         let defaults = default_node_config();
         cfg.apply_json_overlay(raw).unwrap();
-        assert_eq!(cfg.data_path, "/tmp/znn-lower");
-        assert_eq!(cfg.wallet_path, "/tmp/znn-wallet");
-        assert_eq!(cfg.genesis_file, "/nonexistent");
+        assert_eq!(cfg.data_path, go_filepath_clean("/tmp/znn-lower"));
+        assert_eq!(cfg.wallet_path, go_filepath_clean("/tmp/znn-wallet"));
+        assert_eq!(cfg.genesis_file, go_filepath_clean("/nonexistent"));
         assert_eq!(cfg.name, "lower");
         assert_eq!(cfg.log_level, "debug");
         assert_eq!(cfg.plasma_profile, "Flat");
         let p = cfg.producer.as_ref().unwrap();
         assert_eq!(p.address, "z1qq");
         assert_eq!(p.index, 2);
-        assert_eq!(p.key_file_path, "/k");
+        assert_eq!(p.key_file_path, go_filepath_clean("/k"));
         assert_eq!(p.password.expose(), "pw");
         assert_eq!(cfg.rpc.http_port, 41555);
         assert!(!cfg.rpc.enable_ws);
@@ -233,8 +235,8 @@ mod tests {
         let raw = br#"{"datapath":"/tmp/x","genesisfile":"/nonexistent","rpc":{"httpport":41555},"net":{"listenport":41556,"maxpeers":7}}"#;
         let mut cfg = default_node_config();
         cfg.apply_json_overlay(raw).unwrap();
-        assert_eq!(cfg.data_path, "/tmp/x");
-        assert_eq!(cfg.genesis_file, "/nonexistent");
+        assert_eq!(cfg.data_path, go_filepath_clean("/tmp/x"));
+        assert_eq!(cfg.genesis_file, go_filepath_clean("/nonexistent"));
         assert_eq!(cfg.rpc.http_port, 41555);
         assert_eq!(cfg.net.listen_port, 41556);
         assert_eq!(cfg.net.max_peers, 7);
@@ -269,7 +271,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.net.seeders, vec!["a"]);
-        assert_eq!(cfg.producer.unwrap().key_file_path, "/kf");
+        assert_eq!(
+            cfg.producer.unwrap().key_file_path,
+            go_filepath_clean("/kf")
+        );
     }
 
     #[test]

@@ -470,15 +470,17 @@ mod tests {
         fs::write(&file, b"abc").expect("write");
         assert_eq!(go_read_file(&file).expect("read"), b"abc");
         let missing = dir.path().join("missing");
-        assert_eq!(
-            go_read_file(&missing).unwrap_err().to_string(),
-            format!("open {}: no such file or directory", missing.display())
-        );
-        let reason = go_read_file(dir.path()).unwrap_err().to_string();
+        let not_there = go_read_file(&missing).unwrap_err();
+        assert_eq!(not_there.kind(), io::ErrorKind::NotFound);
+        let a_directory = go_read_file(dir.path()).unwrap_err();
         // Windows has other words for it.
         if cfg!(unix) {
             assert_eq!(
-                reason,
+                not_there.to_string(),
+                format!("open {}: no such file or directory", missing.display())
+            );
+            assert_eq!(
+                a_directory.to_string(),
                 format!("read {}: is a directory", dir.path().display())
             );
         }

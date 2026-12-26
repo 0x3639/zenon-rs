@@ -684,10 +684,13 @@ mod tests {
             genesis_file: path.to_string_lossy().into_owned(),
             ..node_config(dir.path(), None, profile)
         };
-        assert_eq!(
-            refused(with_file("bogus")),
-            format!("open {}: no such file or directory", path.display())
-        );
+        let err = refused(with_file("bogus"));
+        let open = format!("open {}: ", path.display());
+        assert!(err.starts_with(&open), "{err}");
+        // Windows has other words for it.
+        if cfg!(unix) {
+            assert_eq!(err, format!("{open}no such file or directory"));
+        }
         std::fs::write(&path, b"{").expect("write");
         assert_eq!(
             refused(with_file("bogus")),

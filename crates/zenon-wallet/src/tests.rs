@@ -511,11 +511,14 @@ fn test_manager_lists_possible_key_files() {
     let missing = dir.path().join("missing");
     let err = Manager::new(missing.to_str().expect("path"))
         .list_key_files()
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        format!("open {}: no such file or directory", missing.display())
-    );
+        .unwrap_err()
+        .to_string();
+    let open = format!("open {}: ", missing.display());
+    assert!(err.starts_with(&open), "{err}");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(err, format!("{open}no such file or directory"));
+    }
 }
 
 /// Go's `filepath.Join` puts no `./` in front of the names in the working directory, which is the

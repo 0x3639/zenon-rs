@@ -176,6 +176,8 @@ mod tests {
         );
     }
 
+    /// Windows has other words for it.
+    #[cfg(unix)]
     #[test]
     fn go_path_error_matches_fs_path_error() {
         let path = Path::new("/does/not/exist");

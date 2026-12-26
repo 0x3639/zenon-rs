@@ -2608,13 +2608,15 @@ fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
         .expect("missing keyfile")
         .to_string();
     let missing = Path::new(&cfg.wallet_path).join("missing-producer");
-    assert_eq!(
-        err,
-        format!(
-            "node: open producer keyfile \"missing-producer\": open {}: no such file or directory",
-            missing.display()
-        )
+    let open = format!(
+        "node: open producer keyfile \"missing-producer\": open {}: ",
+        missing.display()
     );
+    assert!(err.starts_with(&open), "{err}");
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(err, format!("{open}no such file or directory"));
+    }
 
     cfg.genesis_file.clear();
     let node = Node::new(cfg).expect("restart without genesis file");

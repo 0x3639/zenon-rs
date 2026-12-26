@@ -131,19 +131,22 @@ fn test_genesis_file_errors() {
     let missing = dir.path().join("does-not-exist.json");
     let err = error(&missing);
     assert_eq!(err.kind(), GenesisErrorKind::ReadFile);
-    assert_eq!(
-        err.to_string(),
-        format!("open {}: no such file or directory", missing.display())
-    );
-    assert_eq!(
-        error(Path::new("")).to_string(),
-        "open : no such file or directory"
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        error(dir.path()).to_string(),
-        format!("read {}: is a directory", dir.path().display())
-    );
+    let no_name = error(Path::new(""));
+    assert_eq!(no_name.kind(), GenesisErrorKind::ReadFile);
+    let a_directory = error(dir.path());
+    assert_eq!(a_directory.kind(), GenesisErrorKind::ReadFile);
+    // Windows has other words for it.
+    if cfg!(unix) {
+        assert_eq!(
+            err.to_string(),
+            format!("open {}: no such file or directory", missing.display())
+        );
+        assert_eq!(no_name.to_string(), "open : no such file or directory");
+        assert_eq!(
+            a_directory.to_string(),
+            format!("read {}: is a directory", dir.path().display())
+        );
+    }
 
     assert_eq!(
         error(&write("malformed.json", r#"{"a":"aaaa"]}"#)).kind(),
