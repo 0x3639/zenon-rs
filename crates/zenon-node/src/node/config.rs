@@ -4,16 +4,13 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zenon_chain::store::Genesis;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::logs::targets;
 use zenon_common::metadata;
-use zenon_common::params::{PlasmaProfile, ProtocolParams};
+use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
-use zenon_genesis::{make_embedded_genesis_config, read_genesis_config_from_file};
 use zenon_p2p::{
     Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_PEERSTORE_DIR_NAME,
 };
@@ -33,7 +30,7 @@ fn production_store_config() -> zenon_store::StoreConfig {
         total => zenon_store::StoreConfig::for_system_ram(total),
     }
 }
-use zenon_common::{zerror, zinfo};
+use zenon_common::zerror;
 
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
@@ -322,57 +319,20 @@ impl Config {
     }
 
     /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`).
-    pub fn make_zenon_config(
-        &self,
-        wallet_manager: &mut WalletManager,
-    ) -> Result<ZenonConfig, NodeError> {
-        self.make_zenon_config_with_params(wallet_manager, Arc::new(ProtocolParams::default()))
-    }
-
-    /// Builds [`ZenonConfig`] with explicit per-instance [`ProtocolParams`].
-    pub fn make_zenon_config_with_params(
-        &self,
-        wallet_manager: &mut WalletManager,
-        params: Arc<ProtocolParams>,
-    ) -> Result<ZenonConfig, NodeError> {
-        let pillar_coinbase = self.parse_producer(wallet_manager)?;
-        let genesis_config = self.make_genesis_config()?;
-        Ok(ZenonConfig {
+    pub fn make_zenon_config(&self) -> ZenonConfig {
+        ZenonConfig {
             min_peers: self.net.min_peers.max(0) as usize,
             min_connected_peers: self.net.min_connected_peers.max(0) as usize,
             data_dir: PathBuf::from(&self.data_path),
-            producing_key_pair: pillar_coinbase.map(Arc::new),
-            genesis_config: Some(genesis_config),
+            genesis_config: None,
+            genesis_file: self.genesis_file.clone(),
+            plasma_profile: self.plasma_profile.clone(),
             max_subscriptions: self.rpc.max_subscriptions.max(0) as usize,
-            params,
+            params: None,
             fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
             store_config: production_store_config(),
-        })
-    }
-
-    /// Loads the configured genesis file or falls back to the embedded genesis
-    /// (`Config.makeGenesisConfig`).
-    pub fn make_genesis_config(&self) -> Result<Arc<dyn Genesis>, NodeError> {
-        if !self.genesis_file.is_empty() {
-            let path = &self.genesis_file;
-            return match read_genesis_config_from_file(path) {
-                Ok(genesis_cfg) => {
-                    println!("Loaded a valid genesis config from path '{path}'");
-                    zinfo!(target: targets::NODE, "loaded a valid genesis config");
-                    Ok(genesis_cfg)
-                }
-                Err(err) => {
-                    zerror!(target: targets::NODE, reason = %err, "no valid genesis file");
-                    println!("no valid genesis file. Reason: '{err}'. Stopping ...");
-                    Err(NodeError::Other(format!(
-                        "invalid genesis file {path:?}: {err}"
-                    )))
-                }
-            };
         }
-        zinfo!(target: targets::NODE, "using embedded genesis");
-        Ok(make_embedded_genesis_config())
     }
 
     /// Unlocks and derives the configured pillar producing [`KeyPair`] (`Config.parseProducer`).
@@ -542,9 +502,7 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::net::ToSocketAddrs;
-    use zenon_common::fs_lock::ScratchDir as TempDir;
 
     const SENTINEL: &str = "sentinel-producer-password-7f3a";
 
@@ -735,44 +693,6 @@ mod tests {
         assert_eq!(fresh, defaults_before);
         assert_eq!(fresh.net.seeders, original_seeders);
         assert_eq!(fresh.rpc.http_virtual_hosts, original_vhosts);
-    }
-
-    /// Port of Go `TestMakeGenesisConfig_InvalidFile_ReturnsError`
-    /// (`node/config_genesis_test.go:11-21`).
-    #[test]
-    fn test_make_genesis_config_invalid_file_returns_error() {
-        let dir = TempDir::new("zenon-node-config").expect("tempdir");
-        let mut cfg = default_node_config();
-        cfg.genesis_file = dir
-            .path()
-            .join("nonexistent-genesis.json")
-            .to_string_lossy()
-            .into_owned();
-        assert!(cfg.make_genesis_config().is_err());
-    }
-
-    /// Port of Go `TestMakeGenesisConfig_EmptyPath_UsesEmbedded`
-    /// (`node/config_genesis_test.go:23-33`).
-    #[test]
-    fn test_make_genesis_config_empty_path_uses_embedded() {
-        let mut cfg = default_node_config();
-        cfg.genesis_file.clear();
-        let embedded = cfg
-            .make_genesis_config()
-            .expect("embedded genesis must load");
-        assert_eq!(embedded.chain_identifier(), 1);
-    }
-
-    /// Port of Go `TestMakeGenesisConfig_MalformedFile_ReturnsError`
-    /// (`node/config_genesis_test.go:35-48`).
-    #[test]
-    fn test_make_genesis_config_malformed_file_returns_error() {
-        let dir = TempDir::new("zenon-node-config").expect("tempdir");
-        let bad_path = dir.path().join("genesis.json");
-        fs::write(&bad_path, br#"{"invalid": true}"#).expect("write malformed");
-        let mut cfg = default_node_config();
-        cfg.genesis_file = bad_path.to_string_lossy().into_owned();
-        assert!(cfg.make_genesis_config().is_err());
     }
 
     /// Port of Go `TestProducerPasswordIsRedactedWhenFormatted` (`node/secret_test.go:27-76`).

@@ -537,5 +537,59 @@
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::server::tests::test_batch_yields_to_other_tasks_between_inline_items"
+  },
+  {
+    "name": "genesis_negative_timestamp_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if timestamp < 0 {",
+    "replace": "        if false && timestamp < 0 {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::negative_genesis_timestamp_is_refused"
+  },
+  {
+    "name": "plasma_profile_allowed_on_alphanet",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if profile == PlasmaProfile::Default {\n            return Ok(());",
+    "replace": "        if true || profile == PlasmaProfile::Default {\n            return Ok(());",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::alphanet_refuses_every_other_profile_and_records_none"
+  },
+  {
+    "name": "plasma_profile_mismatch_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if persisted != profile.name() {",
+    "replace": "        if false && persisted != profile.name() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::plasma_profile_is_bound_to_the_database"
+  },
+  {
+    "name": "database_without_profile_record_refused",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "        if persisted.is_empty() {",
+    "replace": "        if false && persisted.is_empty() {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::database_without_profile_record_opens_as_default"
+  },
+  {
+    "name": "restart_without_genesis_uses_alphanet",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "    if height >= 1 {\n        zinfo!",
+    "replace": "    if false && height >= 1 {\n        zinfo!",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::genesis::tests::restart_without_genesis_restores_the_network"
+  },
+  {
+    "name": "genesis_unknown_spork_accepted",
+    "file": "crates/zenon-node/src/zenon/genesis.rs",
+    "find": "                check_genesis_sporks(&config, &params)?;\n",
+    "replace": "                let _ = check_genesis_sporks(&config, &params);\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier"
   }
 ]

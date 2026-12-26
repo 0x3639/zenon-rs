@@ -2,8 +2,9 @@
 //! dual-stack P2P switcher, and HTTP/WebSocket RPC servers (`node/node.go`).
 //!
 //! Lifecycle (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1):
-//! - `new`: acquire the `<DataDir>/.lock` `DirLock`, start the wallet, reject legacy data
-//!   directories and open the store (inside `ZenonImpl::new`), build the P2P switcher.
+//! - `new`: acquire the `<DataDir>/.lock` `DirLock`, reject legacy data directories, open the
+//!   store and bind it to its genesis (inside `ZenonImpl::new`), start the wallet, build the P2P
+//!   switcher.
 //! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
 //!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
 //! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
@@ -85,10 +86,11 @@ impl Node {
     /// [`Node::new`] with an explicit [`NodeFatalPolicy`] (`znnd` passes
     /// `NodeFatalPolicy::ExitProcess(2)`; `libznn` and tests keep `ReturnError`).
     ///
-    /// Acquires the data-directory `.lock`, starts the wallet manager, builds the Zenon core
-    /// (rejecting legacy data directories and opening the store), and assembles the dual-stack
-    /// P2P switcher with its event-driven `Libp2pSpork` activation hook. On any failure after
-    /// the lock is taken, every partially initialized resource is released before returning.
+    /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
+    /// directories, opening the store and binding it to its genesis), starts the wallet manager,
+    /// unlocks the producer key, and assembles the dual-stack P2P switcher with its event-driven
+    /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
+    /// initialized resource is released before returning.
     pub fn new_with_fatal_policy(
         conf: Config,
         fatal_policy: NodeFatalPolicy,
@@ -137,14 +139,9 @@ impl Node {
             armed: true,
         };
 
-        // Start wallet manager.
-        if let Err(err) = wallet_manager.write().start() {
-            zerror!(target: targets::NODE, reason = %err, "failed to start wallet");
-            return Err(NodeError::Other(err.to_string()));
-        }
-
-        // Build Zenon core.
-        let mut zenon_config = conf.make_zenon_config(&mut wallet_manager.write())?;
+        // Build Zenon core. The database is opened and bound to its network before the wallet, as
+        // in go-zenon-v1.
+        let mut zenon_config = conf.make_zenon_config();
         zenon_config.fatal_policy = fatal_policy;
         let z_impl = match ZenonImpl::new(zenon_config) {
             Ok(z) => z,
@@ -154,6 +151,14 @@ impl Node {
             }
         };
         cleanup.zenon = Some(Arc::clone(&z_impl));
+
+        // Start wallet manager and unlock the producer key.
+        if let Err(err) = wallet_manager.write().start() {
+            zerror!(target: targets::NODE, reason = %err, "failed to start wallet");
+            return Err(NodeError::Other(err.to_string()));
+        }
+        let producer_key = conf.parse_producer(&mut wallet_manager.write())?;
+        z_impl.set_coin_base(producer_key.map(Arc::new));
 
         // Build P2P switcher server, validating both bootstrap lists up front.
         let net_config = conf.make_net_config();

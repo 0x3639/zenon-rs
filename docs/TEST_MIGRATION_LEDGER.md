@@ -698,3 +698,16 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Changed | Negative and oversized amounts are refused by the parser |
 
 `scripts/mutations/p5.json`: the `10` mutations of the rewritten files are re-anchored (`genesis_fusion_min_and_divisibility_check` is now two mutations). `genesis_checksum_mismatch_rejected`, `genesis_json_eof_vs_syntax_taxonomy` and `genesis_json_depth_exceeded_is_invalid_not_incomplete` guarded code that no longer exists and are replaced by `genesis_token_supply_mismatch_rejected`, `genesis_json_trailing_data_rejected` and `genesis_json_depth_65_rejected`.
+
+### 14.2 Startup: Genesis, Plasma Profile and Network Metadata (`zenon-chain`, `zenon-node`)
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `zenon-node` `node::config::tests::test_make_genesis_config_{invalid_file_returns_error, malformed_file_returns_error}` | `PORTED -> zenon::genesis::tests::genesis_file_errors` | The file is read after the database is opened, and the error is `go-zenon-v1`'s text, checked exactly |
+| `node::config::tests::test_make_genesis_config_empty_path_uses_embedded` | `PORTED -> zenon::genesis::tests::new_database_without_genesis_is_alphanet` | Only a new database gets the embedded genesis; an existing one keeps its own: `restart_without_genesis_restores_the_network` |
+| `zenon::zenon::tests::start_fails_closed_when_an_unimplemented_spork_is_active_at_the_frontier` | Changed | Refused when the database is opened, with `go-zenon-v1`'s text; also without a genesis file, and before a new database is written |
+| `zenon-chain` `chain::tests::{spork_address_binding_persists_and_rejects_mismatch, init_rejects_unimplemented_active_spork}` | Changed | `go-zenon-v1` texts, now compared exactly |
+| `zenon-chain` `chain::tests` failing metadata write | Changed | The metadata is the first commit, not the second. `network_metadata_is_stored_before_height_one` covers a crash before each commit |
+| `zenon-node` `tests/chain_tests.rs` `test_chain_init_rejects_corrupt_spork_address_record` | Changed | `go-zenon-v1` reports a record of another length as a mismatch |
+
+`scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`.

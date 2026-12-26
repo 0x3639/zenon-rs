@@ -4,6 +4,7 @@
 //! `rpc_test`, `rpc_defaults_test`, `rpc_hygiene_test`, `node_constructor_test`,
 //! `node_stop_test`, and `node_race_test`.
 
+use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use zenon_chain::Chain;
+use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
 use zenon_consensus::Consensus;
@@ -24,7 +25,7 @@ use zenon_protocol::{Broadcaster, ProtocolManager};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::Supervisor;
 
-use crate::node::config::RPCConfig;
+use crate::node::config::{ProducerConfig, RPCConfig};
 use crate::node::defaults::{
     default_node_config, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS, DEFAULT_MAX_HTTP_CONNECTIONS,
     DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, DEFAULT_MAX_WS_CONNECTIONS,
@@ -2581,6 +2582,57 @@ fn test_new_node_error_releases_data_dir_lock() {
     // Cleanup guard must have released `.lock`.
     let lock = try_lock_dir(dir.path()).expect("data-dir lock still held after failed Node::new");
     drop(lock);
+}
+
+/// As in go-zenon-v1 the database is bound to its network before the wallet is opened: a start
+/// that fails on the producer key can be repeated without the genesis file.
+#[test]
+fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
+    let dir = scratch_dir();
+    let mut testnet = zenon_genesis::mock::EMBEDDED_GENESIS.clone();
+    testnet.chain_identifier = 777;
+    let genesis_file = dir.path().join("testnet.json");
+    fs::write(&genesis_file, serde_json::to_vec(&testnet).unwrap()).unwrap();
+
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.genesis_file = genesis_file.to_string_lossy().into_owned();
+    cfg.plasma_profile = "flat".into();
+    cfg.make_paths_absolute().unwrap();
+    let mut with_producer = cfg.clone();
+    with_producer.producer = Some(ProducerConfig {
+        key_file_path: "missing-producer".into(),
+        ..ProducerConfig::default()
+    });
+    let err = Node::new(with_producer)
+        .err()
+        .expect("missing keyfile")
+        .to_string();
+    assert_eq!(
+        err,
+        "the provided key store could not be found in the data directory"
+    );
+
+    cfg.genesis_file.clear();
+    let node = Node::new(cfg).expect("restart without genesis file");
+    assert_eq!(node.zenon().unwrap().chain().chain_identifier(), 777);
+}
+
+/// `node.New` validates the config before it touches the data directory.
+#[test]
+fn unsupported_plasma_profile_is_refused_before_the_data_dir_is_created() {
+    let dir = scratch_dir();
+    let data_path = dir.path().join("data");
+    let mut cfg = default_node_config();
+    cfg.data_path = data_path.to_string_lossy().into_owned();
+    cfg.plasma_profile = "turbo".into();
+    let err = Node::new(cfg).err().expect("unsupported profile");
+    assert_eq!(
+        err.to_string(),
+        "node: invalid configuration: unsupported PlasmaProfile \"turbo\" \
+         (want default, flat, stress, or high)"
+    );
+    assert!(!data_path.exists());
 }
 
 #[test]
