@@ -742,24 +742,13 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     };
 
                     if let Some(inner) = maybe_new {
-                        if incoming_tx
-                            .try_send(YamuxStream {
-                                stream_id,
-                                shared: Arc::clone(&shared),
-                                inner,
-                            })
-                            .is_err()
-                        {
-                            // Dropping the stream took it out of the table.
-                            if !shared.send_ctrl(YamuxFrame {
-                                frame_type: TYPE_WINDOW_UPDATE,
-                                flags: FLAG_RST,
-                                stream_id,
-                                length: 0,
-                                payload: Vec::new(),
-                            }) {
-                                break;
-                            }
+                        if let Err(refused) = incoming_tx.try_send(YamuxStream {
+                            stream_id,
+                            shared: Arc::clone(&shared),
+                            inner,
+                        }) {
+                            // Just dropping it would send a `FIN`.
+                            refused.into_inner().reset();
                         }
                         // Acknowledge inbound stream immediately.
                         else if !shared.send_ctrl(YamuxFrame {
@@ -1352,6 +1341,29 @@ mod tests {
         }) {}
         fill.reset();
         assert_ends(&session).await;
+        session.close().await;
+    }
+
+    /// A stream that finds the accept queue full is refused with one `RST`, as in go-yamux.
+    #[tokio::test]
+    async fn yamux_a_stream_over_the_accept_backlog_is_only_reset() {
+        let (io, mut raw) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Server);
+        // The remote ends them again, so they wait in the queue without a slot.
+        for i in 0..INCOMING_QUEUE_CAP as u32 {
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, i * 2 + 1, &[]).await;
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_RST, i * 2 + 1, &[]).await;
+            assert_eq!(raw_read(&mut raw).await.1, FLAG_ACK);
+        }
+        let id = INCOMING_QUEUE_CAP as u32 * 2 + 1;
+        raw_frame(&mut raw, TYPE_WINDOW_UPDATE, FLAG_SYN, id, &[]).await;
+        raw_frame(&mut raw, TYPE_DATA, 0, id, b"late").await;
+        let refused = (TYPE_WINDOW_UPDATE, FLAG_RST, id, Vec::new());
+        assert_eq!(raw_read(&mut raw).await, refused);
+        let nothing = tokio::time::timeout(Duration::from_millis(100), raw.read_u8()).await;
+        assert!(nothing.is_err(), "more than one frame: {nothing:?}");
+        assert_eq!(session.active_streams(), 0);
         session.close().await;
     }
 
