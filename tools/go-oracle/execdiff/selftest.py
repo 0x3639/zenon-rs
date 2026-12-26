@@ -29,8 +29,8 @@ SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
-# Name, flags of the run, fault ("missing": there is no node at all, "locked": the folder of the run is
-# in use), exit code and last line.
+# Name, flags of the run (several runs: with && between them), fault ("missing": there is no node at all,
+# "locked": the folder of the run is in use), exit code and last line.
 CASES = [
     ("control", SHORT, NO_FAULT, *AGREE),
     ("control-refusal", SHORT, "import 5 refuse", DIVERGED, "^DIVERGED rust refused momentum 6 "),
@@ -67,7 +67,11 @@ CASES = [
     ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
     ("garbage-on-gossip", f"{SHORT} -gossip", "submit 7 garbage", BROKEN, r"answer .* on user block \w{64} \("),
     ("garbage-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 garbage", BROKEN, r"answer .* on a forged momentum 2 \(no-seal\)"),
+    ("reason-without-text", f"{SHORT} -producer rust", "produce 5 short-reason", BROKEN, "^HARNESS ERROR the rust node failed: reason "),
     ("bad-exit", SHORT, "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
+    # The first run keeps its chain and the second reads it.
+    ("bad-exit-of-replay", f"{SHORT} && -mode replay", "quit 1 bad-exit", BROKEN, "the rust node failed: shutdown: exit status 7"),
+    ("replay-without-chain", "-mode replay", NO_FAULT, BROKEN, "^HARNESS ERROR .*meta.json: no such file"),
     # A node that takes what Go refuses.
     ("accepts-refused-block", f"{SHORT} -gossip", "refused-submit 1 accept", DIVERGED, "send admission differs .*go says .*rust says <nil>"),
     ("accepts-refused-forgery", f"{SHORT} -forge 100", "refused-import 1 accept", DIVERGED, "forged momentum .*go says .*rust says <nil>"),
@@ -158,7 +162,8 @@ def run(chains, case):
     lock = os.open(folder, os.O_RDONLY)
     if fault == "locked":
         fcntl.flock(lock, fcntl.LOCK_EX)
-    got, out, err = chains.run([HERE / "run.sh", folder.name, *flags.split()], env=env)
+    for one in flags.split(" && "):
+        got, out, err = chains.run([HERE / "run.sh", folder.name, *one.split()], env=env)
     os.close(lock)
     last = (out.strip().splitlines() or [err.strip()[-300:] or "no output"])[-1]
     left = left_behind(log, [folder / "scratch"])

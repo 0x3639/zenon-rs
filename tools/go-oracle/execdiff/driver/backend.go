@@ -236,7 +236,8 @@ func (n *GoNode) SubmitUnchecked(blk *nom.AccountBlock) error {
 	return err
 }
 
-func (n *GoNode) producerAt(t uint64) (types.Address, error) {
+// producerAt returns the pillar elected for time t in the chain that ends with the momentum of ms.
+func (n *GoNode) producerAt(ms *chain.MomentumStore, t uint64) (types.Address, error) {
 	tk := n.cons.EpochTicker()
 	tick, err := tk.ToTick(t)
 	if err != nil {
@@ -244,11 +245,6 @@ func (n *GoNode) producerAt(t uint64) (types.Address, error) {
 	}
 	st := tk.TickStart(tick)
 	idx := int((t - st) / tk.BlockTime)
-	ms, rel := n.mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return types.ZeroAddress, errors.New("no store")
-	}
-	defer rel()
 	ed, proof, err := n.ps.ResolveElection(ms, tick)
 	if err != nil {
 		return types.ZeroAddress, err
@@ -260,7 +256,12 @@ func (n *GoNode) producerAt(t uint64) (types.Address, error) {
 }
 
 func (n *GoNode) Produce(t uint64) (*Produced, error) {
-	who, err := n.producerAt(t)
+	ms, rel := n.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil, &nodeFailure{"go", errors.New("no frontier store")}
+	}
+	who, err := n.producerAt(ms, t)
+	rel()
 	if err != nil {
 		return nil, fmt.Errorf("resolve producer: %w", err)
 	}
@@ -588,7 +589,7 @@ func (r *RustNode) Close() error {
 func (r *RustNode) Submit(blk *nom.AccountBlock) error {
 	raw, err := blk.EncodeRLP()
 	if err != nil {
-		return err
+		return &nodeFailure{"rust", fmt.Errorf("it did not get the block: %w", err)}
 	}
 	_, err = r.do(map[string]any{"op": "submit", "block": hex.EncodeToString(raw)})
 	return err
@@ -603,10 +604,13 @@ func (r *RustNode) Produce(t uint64) (*Produced, error) {
 		return nil, r.fail(err)
 	}
 	p := &Produced{Raw: raw, Reasons: map[types.Hash]string{}}
-	for _, x := range resp.Reasons {
+	for _, x := range resp.Reasons { // the hash of a send and the text
 		var send types.Hash
-		if b, err := hex.DecodeString(x[0]); err != nil || copy(send[:], b) != len(send) {
-			return nil, r.fail(fmt.Errorf("reason for send %q", x[0]))
+		if len(x) != 2 || hex.DecodedLen(len(x[0])) != len(send) {
+			return nil, r.fail(fmt.Errorf("reason %q", x))
+		}
+		if _, err := hex.Decode(send[:], []byte(x[0])); err != nil {
+			return nil, r.fail(fmt.Errorf("reason %q: %w", x, err))
 		}
 		p.Reasons[send] = x[1]
 	}

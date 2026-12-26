@@ -48,6 +48,8 @@ def broken(request, answer):
         answer = {"ok": True, "genesis": "00" * 32}
     elif fault == "other-genesis":
         answer["genesis"] = "00" * 32
+    elif fault == "short-reason":
+        answer["reasons"] = [["00" * 32]]
     elif fault == "miscount":
         answer["n"] += 1
     elif fault != "late-clock":

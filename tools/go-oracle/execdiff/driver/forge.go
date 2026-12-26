@@ -67,10 +67,14 @@ func before(sec uint64) func(*nom.Momentum) uint64 {
 	return func(m *nom.Momentum) uint64 { return m.TimestampUnix - sec }
 }
 
-// nextSlot moves dm to the next slot, sealed by the pillar elected there.
+// nextSlot moves dm to the next slot, sealed by the pillar elected there. The parent of dm decides the
+// election; the frontier of the Go node is the genuine momentum already.
 func nextSlot(w *World, _ *rand.Rand, dm *nom.DetailedMomentum) bool {
 	dm.Momentum.TimestampUnix += 10
-	elected, err := w.g.producerAt(dm.Momentum.TimestampUnix)
+	parent, rel, err := w.g.mp.GetMomentumStoreAt(dm.Momentum.Previous())
+	must(err)
+	defer rel()
+	elected, err := w.g.producerAt(parent, dm.Momentum.TimestampUnix)
 	must(err)
 	for _, k := range w.k.producers() {
 		if k.Address == elected {

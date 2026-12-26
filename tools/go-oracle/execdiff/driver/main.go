@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,8 @@ func run() int {
 	must(os.WriteFile(filepath.Join(o.dir, "genesis.json"), gj, 0o644))
 	mb, _ := json.Marshal(meta{o.profile, o.sporks, o.kcase})
 	must(os.WriteFile(filepath.Join(o.dir, "meta.json"), mb, 0o644))
+	f, err := os.Create(filepath.Join(o.dir, "chain.txt"))
+	must(err)
 	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
 	must(err)
 	r, rh, err := rust.start(gj, p.rustParams(), k.producers())
@@ -108,8 +111,6 @@ func run() int {
 	} else if err != nil {
 		return verdict(&Divergence{"go starts from the genesis, rust says " + err.Error()}, gh.String())
 	}
-	f, err := os.Create(filepath.Join(o.dir, "chain.txt"))
-	must(err)
 	w := &World{watch: watch, k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(o.seed)), dir: o.dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: o.verbose, gossip: o.gossip, focus: o.focus, powShare: o.pow}
 	w.st = Stats{Seed: o.seed, Mode: o.mode, Profile: o.profile, Producer: o.producer, Sporks: o.sporks + "/" + o.live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
 	if o.live != "" {
@@ -182,9 +183,7 @@ func run() int {
 	if err == nil {
 		err = w.comparedAll()
 	}
-	if closeErr := r.Close(); err == nil {
-		err = closeErr
-	}
+	err = cmp.Or(err, r.Close(), g.Close())
 	must(w.arch.Flush())
 	if err != nil {
 		w.st.Diverged = err.Error()
@@ -231,55 +230,84 @@ func (w *World) comparedAll() error {
 // replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.
 func replay(dir string, rust rustCommand) error {
 	mb, err := os.ReadFile(filepath.Join(dir, "meta.json"))
-	must(err)
+	if err != nil {
+		return err
+	}
 	var m meta
-	must(json.Unmarshal(mb, &m))
+	if err := json.Unmarshal(mb, &m); err != nil {
+		return fmt.Errorf("meta.json: %w", err)
+	}
+	chain, err := readChain(filepath.Join(dir, "chain.txt"))
+	if err != nil {
+		return err
+	}
 	k := makeKeys()
 	p := k.profile(m.Profile)
 	p.forCase(m.Case)
 	sporks, err := parseSporks(m.Sporks)
-	must(err)
+	if err != nil {
+		return fmt.Errorf("meta.json: %w", err)
+	}
 	cfg := buildGenesis(k, p, sporks)
 	gj, err := genesis.MarshalGenesisJSON(cfg)
 	must(err)
 	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
-	must(err)
-	r, _, err := rust.start(gj, p.rustParams(), k.producers())
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	f, err := os.Open(filepath.Join(dir, "chain.txt"))
-	must(err)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<28)
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
+	r, _, err := rust.start(gj, p.rustParams(), k.producers())
+	if err != nil {
+		return cmp.Or(err, g.Close())
 	}
-	if err := sc.Err(); err != nil {
-		return err
+	return cmp.Or(replayChain(chain, g, r), r.Close(), g.Close())
+}
+
+// archived is a momentum with the time at which the nodes got it.
+type archived struct {
+	time uint64
+	raw  []byte
+}
+
+func readChain(path string) ([]archived, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	for i, ln := range lines {
-		ts, hx, _ := strings.Cut(ln, " ")
-		t, err := strconv.ParseUint(ts, 10, 64)
-		must(err)
-		raw, err := hex.DecodeString(hx)
-		must(err)
-		if i < len(lines)-1 {
-			e1, e2 := g.Import(raw, t), r.Import(raw, t)
+	var out []archived
+	for line := range strings.Lines(string(b)) {
+		ts, hx, _ := strings.Cut(strings.TrimSpace(line), " ")
+		t, err1 := strconv.ParseUint(ts, 10, 64)
+		raw, err2 := hex.DecodeString(hx)
+		if err := cmp.Or(err1, err2); err != nil {
+			return nil, fmt.Errorf("%s, line %d: %w", path, len(out)+1, err)
+		}
+		out = append(out, archived{t, raw})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("the run kept no momentum")
+	}
+	return out, nil
+}
+
+func replayChain(chain []archived, g, r Backend) error {
+	for i, m := range chain {
+		if i < len(chain)-1 {
+			e1, e2 := g.Import(m.raw, m.time), r.Import(m.raw, m.time)
 			if e1 == nil && e2 == nil {
 				continue
 			}
 			fmt.Printf("momentum %d: go=%v rust=%v\n", i+2, e1, e2)
+			if err := failureOf(e1, e2); err != nil {
+				return err
+			}
 		}
-		ge, err1 := g.Explain(raw)
-		re, err2 := r.Explain(raw)
+		ge, err1 := g.Explain(m.raw)
+		re, err2 := r.Explain(m.raw)
 		fmt.Println("explain momentum", i+2, "errors:", err1, err2)
 		printExplain(ge, re)
 		return failureOf(err1, err2)
 	}
-	return errors.New("the run kept no momentum")
+	return nil
 }
 
 func deref(s *string) string {
