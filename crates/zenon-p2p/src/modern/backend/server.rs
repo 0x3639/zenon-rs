@@ -40,7 +40,10 @@ use super::peer::{
     ModernProtoHandshake, DISC_WRITE_TIMEOUT, LIBP2P_BASE_PROTOCOL_VERSION, LIBP2P_DISC_MSG,
     LIBP2P_HANDSHAKE_MAX_SIZE, LIBP2P_HANDSHAKE_MSG,
 };
-use super::peerdb::{observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, RELAYED_ORIGIN};
+use super::peerdb::{
+    observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, PEER_DB_MAX_FAIL_COUNT,
+    RELAYED_ORIGIN,
+};
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
 use crate::config::DEFAULT_NODE_NAME;
 use crate::discover::table::TaskCounter;
@@ -91,6 +94,10 @@ pub const IDENTIFY_TIE_BREAK_WAIT: Duration = Duration::from_millis(500);
 pub const DIAL_BACKOFF_BASE: Duration = Duration::from_secs(5);
 pub const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub const DIAL_BACKOFF_JITTER: f64 = 0.3;
+
+/// Peers whose dial backoff is remembered at once (`maxTrackedPeerDialStates`). Any peer that
+/// misbehaves gets an entry, so the table must not grow with their number.
+const MAX_TRACKED_DIAL_STATES: usize = 2048;
 pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
 /// How far each tick of a dial loop may move, as a fraction of its period (`DialLoopJitter`).
 pub const DIAL_LOOP_JITTER: f64 = 0.20;
@@ -458,7 +465,6 @@ enum StreamRole {
     Outbound {
         /// The `dialing` mark of the automatic dial behind the stream, if any (`dialClaim`).
         claim: Option<Mark>,
-        dialed: Vec<Multiaddr>,
     },
 }
 
@@ -1226,11 +1232,9 @@ impl ModernBackend {
         // We may have opened the stream on a connection the remote dialled. Only one we dialled
         // proves that the peer can be reached.
         let dial_confirmed = !inbound && rw.meta().conn.as_ref().is_some_and(|c| !c.is_inbound());
-        let (origin_group, slot, mut claim, dialed) = match role {
-            StreamRole::Inbound { origin_group, slot } => {
-                (origin_group, Some(slot), None, Vec::new())
-            }
-            StreamRole::Outbound { claim, dialed } => (String::new(), None, claim, dialed),
+        let (origin_group, slot, mut claim) = match role {
+            StreamRole::Inbound { origin_group, slot } => (origin_group, Some(slot), None),
+            StreamRole::Outbound { claim } => (String::new(), None, claim),
         };
         let peer = ModernPeer::from_stream(
             Arc::clone(&rw),
@@ -1306,7 +1310,7 @@ impl ModernBackend {
             if let Some(loser) = loser {
                 loser.retire().await;
             }
-            srv.run_peer(&handles, peer, remote, &dialed).await;
+            srv.run_peer(&handles, peer, remote, dial_confirmed).await;
             drop(slot);
         });
         Ok(())
@@ -1537,31 +1541,9 @@ impl ModernBackend {
             Err(_) if self.peer_mu.read().has_peer_or_inbound(key) => return Ok(()),
             Err(err) => return Err(err),
         };
-        let role = StreamRole::Outbound {
-            claim,
-            dialed: info.addrs,
-        };
+        let role = StreamRole::Outbound { claim };
         self.setup_stream(handles, rw, info.id, expected_id, mark, role)
             .await
-    }
-
-    fn record_peer_connected(
-        &self,
-        pid: &ModernPeerId,
-        origin: Option<&Multiaddr>,
-        extra: &[Multiaddr],
-    ) {
-        let Some(pdb) = self.peerdb.load().as_ref().clone() else {
-            return;
-        };
-        let mut addrs = self
-            .handles
-            .read()
-            .as_ref()
-            .map(|h| h.transport.peer_addrs(pid))
-            .unwrap_or_default();
-        addrs.extend_from_slice(extra);
-        pdb.record_connected(pid, &addrs, origin);
     }
 
     fn warm_bootstrap(self: &Arc<Self>) -> usize {
@@ -1599,18 +1581,27 @@ impl ModernBackend {
         if self.peer_mu.read().shutting_down {
             return;
         }
-        if let Some(pdb) = self.peerdb.load().as_ref().clone() {
-            if let Ok(pid) = peer_id.parse::<ModernPeerId>() {
-                pdb.record_dial_fail(&pid);
-            }
-        }
+        let on_record = match (self.peerdb.load().as_ref(), peer_id.parse()) {
+            (Some(db), Ok(pid)) => db.record_dial_fail(&pid),
+            _ => 0,
+        };
+        let now = Instant::now();
         let mut g = self.backoff_mu.lock();
+        if g.len() >= MAX_TRACKED_DIAL_STATES && !g.contains_key(peer_id) {
+            let expired = g.iter().find(|(_, b)| now >= b.next_dial);
+            let victim = expired
+                .or_else(|| g.iter().next())
+                .map(|(id, _)| id.clone());
+            victim.and_then(|id| g.remove(&id));
+        }
         let entry = g.entry(peer_id.to_owned()).or_insert(DialBackoff {
             attempts: 0,
-            next_dial: Instant::now(),
+            next_dial: now,
         });
-        entry.attempts = entry.attempts.saturating_add(1);
-        let shift = (entry.attempts - 1).min(16);
+        entry.attempts = (entry.attempts + 1)
+            .max(on_record as u32)
+            .min(PEER_DB_MAX_FAIL_COUNT as u32);
+        let shift = entry.attempts - 1;
         let base_ms = DIAL_BACKOFF_BASE
             .as_millis()
             .saturating_mul(1u128 << shift)
@@ -1619,7 +1610,7 @@ impl ModernBackend {
         let sample = (WyRand::from_entropy().next_u64() % (jitter_range as u64)) as i64;
         let offset = sample - (jitter_range / 2);
         let wait_ms = (base_ms + offset).max(1) as u64;
-        entry.next_dial = Instant::now() + Duration::from_millis(wait_ms);
+        entry.next_dial = now + Duration::from_millis(wait_ms);
     }
 
     pub(crate) fn record_dial_success(&self, peer_id: &str) {
@@ -1745,15 +1736,20 @@ impl ModernBackend {
         handles: &RunningHandles,
         peer: Arc<ModernPeer>,
         remote: ModernPeerId,
-        dialed: &[Multiaddr],
+        dial_confirmed: bool,
     ) {
         let reason = if peer.is_superseded() {
             peer.end_unstarted().await
         } else {
-            self.record_peer_connected(&remote, peer.origin_addr.as_ref(), dialed);
-            let reason = peer.run().await;
-            self.record_peer_connected(&remote, peer.origin_addr.as_ref(), &[]);
-            reason
+            if let Some(db) = self.peerdb.load().as_ref().clone() {
+                let addr = peer.origin_addr.as_ref();
+                if dial_confirmed {
+                    db.record_connected(&remote, addr.map_or(&[], std::slice::from_ref), addr);
+                } else {
+                    db.touch_inbound(&remote, addr);
+                }
+            }
+            peer.run().await
         };
 
         let key = remote.to_string();

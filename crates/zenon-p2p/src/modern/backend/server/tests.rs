@@ -1872,6 +1872,7 @@ async fn late_identified_after_disconnected_does_not_leak_identified_addrs() {
     server.stop().await;
 }
 
+mod dial_history;
 mod simultaneous_dial;
 
 const WAIT: Duration = Duration::from_secs(5);

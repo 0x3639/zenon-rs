@@ -693,6 +693,8 @@ The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/lib
 
 `modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes` keeps its name and now pins go-libp2p's limit (8 per address, an IPv6 neighbour in the same `/56` counts too) for a listener that reports a public source address, because go-libp2p exempts loopback.
 
+`modern::backend::peerdb::tests::peerdb_core_semantics_and_persistence` keeps its name, but no longer expects more than 16 failed dials to hide a peer: go-zenon-v1 stops counting at 16, never removes a record for its failures, and offers such a peer after the ones that answer (`seeds_put_failing_peers_last`).
+
 ### 14.2 Net-New Tests
 
 | File (`crates/zenon-p2p/src/modern/`) | Tests | What they bind |
