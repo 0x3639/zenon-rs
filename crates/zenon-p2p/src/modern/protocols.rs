@@ -27,6 +27,10 @@ use super::noise::{ModernPeerId, ModernPublicKey};
 /// libp2p Identify protocol ID.
 pub const IDENTIFY_PROTOCOL_ID: &str = "/ipfs/id/1.0.0";
 
+/// libp2p Identify push protocol ID: the remote sends an Identify message unasked when its
+/// protocols or addresses change.
+pub const IDENTIFY_PUSH_PROTOCOL_ID: &str = "/ipfs/id/push/1.0.0";
+
 /// Default Zenon P2P-A `agentVersion` string.
 pub const ZENON_P2P_A_AGENT_VERSION: &str = "zenon-rs/p2p-a";
 
@@ -39,8 +43,15 @@ pub const KAD_PROTOCOL_ID: &str = "/znn/kad/1.0.0";
 /// Zenon `/znn/eth/1` subprotocol stream ID.
 pub const ETH_PROTOCOL_ID: &str = "/znn/eth/1";
 
-/// Maximum Identify or Kademlia protobuf message length (256 KiB).
+/// Marker protocol, never spoken: a peer that lists it in Identify resolves simultaneous dials by
+/// node id (`TieBreakProtocolID`).
+pub const TIE_BREAK_PROTOCOL_ID: &str = "/znn/eth/1/tiebreak";
+
+/// Maximum Kademlia protobuf message length (256 KiB).
 const MAX_PROTO_FRAME_LEN: usize = 256 * 1024;
+
+/// Maximum Identify protobuf message length (go-libp2p `signedIDSize`).
+const MAX_IDENTIFY_FRAME_LEN: usize = 8 * 1024;
 
 /// Maximum `/znn/eth/1` RLP message payload length (10 MiB, matching `stream_rw.rs`).
 pub const MAX_ETH_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
@@ -303,7 +314,15 @@ pub async fn request_identify<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<IdentifyInfo, ProtocolError> {
     stream.shutdown().await?;
-    let pb = read_varint_framed(stream, MAX_PROTO_FRAME_LEN).await?;
+    read_identify(stream).await
+}
+
+/// Reads one Identify message: the answer to a request, or what the remote pushes. go-libp2p may
+/// send a large signed peer record in a second message, which is not used here.
+pub async fn read_identify<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<IdentifyInfo, ProtocolError> {
+    let pb = read_varint_framed(stream, MAX_IDENTIFY_FRAME_LEN).await?;
     IdentifyInfo::decode_protobuf(&pb)
 }
 

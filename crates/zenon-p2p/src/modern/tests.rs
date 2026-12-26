@@ -523,14 +523,13 @@ async fn admit_session_emits_connected_before_eviction_close_and_disconnected() 
         let (srv_io, remote_io) = tokio::io::duplex(if stall_remote { 16 } else { 4096 });
         let (sr, sw) = tokio::io::split(srv_io);
         let yamux = Arc::new(YamuxSession::new(sr, sw, YamuxRole::Server));
-        let session = Arc::new(ModernPeerSession {
-            remote_peer_id: remote_peer_id.clone(),
-            remote_public_key: remote_public_key.clone(),
-            remote_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-            local_addr: server.listen_addr(),
-            inbound: true,
+        let session = ModernPeerSession::new(
+            (remote_peer_id.clone(), remote_public_key.clone()),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            server.listen_addr(),
+            true,
             yamux,
-        });
+        );
         (session, remote_io)
     };
 
@@ -588,5 +587,96 @@ async fn admit_session_emits_connected_before_eviction_close_and_disconnected() 
         matches!(tail.last(), Some(ModernEvent::Disconnected { peer_id }) if *peer_id == remote_peer_id),
         "final event for peer must be Disconnected (never Connected after Disconnected): {tail:?}"
     );
+    server.stop().await;
+}
+
+/// A peer that was still starting when it answered Identify pushes its protocols later. We wait for
+/// that only while no Zenon protocol is known
+/// (`TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer`).
+#[tokio::test]
+async fn identify_pushes_complete_what_is_known_about_a_peer() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let remote = bind(ed(), ModernConfig::default()).await;
+    let remote_id = remote.local_peer_id();
+    let session = remote
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    wait_until("remote admitted", || server.is_connected(remote_id)).await;
+    let sessions = server.sessions(remote_id);
+    let wait =
+        |limit| tokio::time::timeout(limit, server.wait_tie_break_known(remote_id, &sessions));
+    let long = Duration::from_secs(5);
+
+    // The first answer names `/znn/eth/1` only: a peer without the rule, nothing more to expect.
+    wait(long).await.unwrap();
+    let eth_only = KnownProtocols {
+        eth: true,
+        tie_break: false,
+    };
+    assert_eq!(server.known_protocols(remote_id), eth_only);
+
+    let push = |protocols: &'static [&'static str]| {
+        let session = Arc::clone(&session);
+        let mut info = remote.shared.local_identify_info(server.listen_addr());
+        info.protocols = protocols.iter().map(|p| (*p).to_owned()).collect();
+        async move {
+            let mut stream = session
+                .open_protocol_stream(IDENTIFY_PUSH_PROTOCOL_ID)
+                .await
+                .unwrap();
+            serve_identify(&mut stream, &info).await.unwrap();
+        }
+    };
+    // A push replaces what was known.
+    push(&[IDENTIFY_PROTOCOL_ID]).await;
+    let unknown = KnownProtocols::default();
+    wait_until("push applied", || {
+        server.known_protocols(remote_id) == unknown
+    })
+    .await;
+    assert!(wait(Duration::from_millis(100)).await.is_err());
+    let (waited, ()) = tokio::join!(wait(long), push(&[ETH_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID]));
+    waited.unwrap();
+    assert!(server.known_protocols(remote_id).tie_break);
+
+    // Accepting a `/znn/eth/1` stream proves as much as naming it.
+    push(&[IDENTIFY_PROTOCOL_ID]).await;
+    wait_until("push applied", || {
+        server.known_protocols(remote_id) == unknown
+    })
+    .await;
+    server.record_eth_peer(remote_id);
+    wait(long).await.unwrap();
+
+    // Without an open connection there is nothing to wait for.
+    push(&[IDENTIFY_PROTOCOL_ID]).await;
+    wait_until("push applied", || {
+        server.known_protocols(remote_id) == unknown
+    })
+    .await;
+    session.close().await;
+    wait_until("remote gone", || !server.is_connected(remote_id)).await;
+    wait(long).await.unwrap();
+    remote.stop().await;
+    server.stop().await;
+}
+
+/// One connection may push ten times at once, then every 5 s.
+#[tokio::test]
+async fn identify_pushes_are_rate_limited() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let remote = bind(ed(), ModernConfig::default()).await;
+    let session = remote
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    let now = Instant::now();
+    let allowed = |at: Instant| (0..20).filter(|_| session.take_push(at)).count();
+    assert_eq!(allowed(now), 10);
+    assert_eq!(allowed(now + IDENTIFY_PUSH_PERIOD), 1);
+    assert_eq!(allowed(now + 3 * IDENTIFY_PUSH_PERIOD), 2);
+    assert_eq!(allowed(now + 100 * IDENTIFY_PUSH_PERIOD), 10);
+    remote.stop().await;
     server.stop().await;
 }

@@ -14,7 +14,9 @@
 //! - `multistream`: Multistream-select 1.0 (`/multistream/1.0.0`, `na` fallback)
 //! - `noise`: `Noise_XX_25519_ChaChaPoly_SHA256` (Secp256k1 & Ed25519 canonical PeerIds)
 //! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` stream cap + bounded queues)
-//! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`, `/znn/eth/1`
+//! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/id/push/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`,
+//!   `/znn/eth/1`
+//! - `protocol_book`: which protocols each peer is known to speak
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
 //! - [`ModernServer`] & [`ModernPeerSession`]: TCP listener/dialer, identify-on-connect,
@@ -27,6 +29,7 @@ pub mod chacha20poly1305;
 pub mod multiaddr;
 pub mod multistream;
 pub mod noise;
+pub mod protocol_book;
 pub mod protocols;
 pub mod yamux;
 
@@ -37,10 +40,10 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
@@ -49,19 +52,26 @@ use self::noise::{
     handshake_initiator, handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey,
     NoiseError, NOISE_PROTOCOL_ID,
 };
+use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
-    encode_tcp_multiaddr, request_find_node, request_identify, request_ping, serve_identify,
-    serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream, ProtocolError,
-    ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID,
-    PING_PROTOCOL_ID, ZENON_P2P_A_AGENT_VERSION,
+    encode_tcp_multiaddr, read_identify, request_find_node, request_identify, request_ping,
+    serve_identify, serve_kad, serve_ping, IdentifyInfo, KadPeer, KadRoutingTable, ModernEthStream,
+    ProtocolError, ETH_PROTOCOL_ID, IDENTIFY_PROTOCOL_ID, IDENTIFY_PUSH_PROTOCOL_ID,
+    KAD_CONN_CONNECTED, KAD_K_VALUE, KAD_PROTOCOL_ID, PING_PROTOCOL_ID, TIE_BREAK_PROTOCOL_ID,
+    ZENON_P2P_A_AGENT_VERSION,
 };
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
 /// Default transport handshake timeout (Multistream + Noise XX + Yamux).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Bound on the identify-on-connect exchange.
-const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on one Identify exchange, asked for or pushed (go-libp2p `identify.DefaultTimeout`).
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Identify pushes accepted from one connection: this many at once, then one per period
+/// (go-libp2p's subnet rate limit).
+const IDENTIFY_PUSH_BURST: u32 = 10;
+const IDENTIFY_PUSH_PERIOD: Duration = Duration::from_secs(5);
 
 /// Bound on one Kademlia `FIND_NODE` request (dial + stream + response).
 const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -197,6 +207,10 @@ pub struct ModernPeerSession {
     local_addr: SocketAddr,
     inbound: bool,
     yamux: Arc<YamuxSession>,
+    /// Cancelled once the identify-on-connect exchange is over, whatever its outcome.
+    identified: CancellationToken,
+    /// When the push budget is full again ([`IDENTIFY_PUSH_BURST`]).
+    push_budget_full: Mutex<Instant>,
 }
 
 impl fmt::Debug for ModernPeerSession {
@@ -210,6 +224,41 @@ impl fmt::Debug for ModernPeerSession {
 }
 
 impl ModernPeerSession {
+    fn new(
+        (remote_peer_id, remote_public_key): (ModernPeerId, ModernPublicKey),
+        remote_addr: SocketAddr,
+        local_addr: SocketAddr,
+        inbound: bool,
+        yamux: Arc<YamuxSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            remote_peer_id,
+            remote_public_key,
+            remote_addr,
+            local_addr,
+            inbound,
+            yamux,
+            identified: CancellationToken::new(),
+            push_budget_full: Mutex::with_rank(Instant::now(), lock_rank::L5),
+        })
+    }
+
+    /// Whether another Identify push may be read now; counts it if so.
+    fn take_push(&self, now: Instant) -> bool {
+        let mut full_at = self.push_budget_full.lock();
+        let next = (*full_at).max(now) + IDENTIFY_PUSH_PERIOD;
+        let allowed = next <= now + IDENTIFY_PUSH_PERIOD * IDENTIFY_PUSH_BURST;
+        if allowed {
+            *full_at = next;
+        }
+        allowed
+    }
+
+    /// Resolves once the identify-on-connect exchange is over (`IDService.IdentifyWait`).
+    pub async fn identified(&self) {
+        self.identified.cancelled().await;
+    }
+
     /// Returns the authenticated remote peer's [`ModernPeerId`].
     #[inline]
     #[must_use]
@@ -321,6 +370,10 @@ struct ServerShared {
     kad_table: RwLock<KadRoutingTable>,
     /// Live sessions per authenticated peer (newest last, at most [`MAX_SESSIONS_PER_PEER`]).
     peers: Mutex<HashMap<ModernPeerId, Vec<Arc<ModernPeerSession>>, RandomState>>,
+    /// What connected peers speak. Locked after `peers`.
+    protocols: Mutex<ProtocolBook>,
+    /// Bumped after every change to `protocols`.
+    protocols_changed: watch::Sender<()>,
     inbound_by_ip: Mutex<HashMap<IpAddr, usize, RandomState>>,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
@@ -337,13 +390,58 @@ impl ServerShared {
         if self.config.enable_kad {
             vec![
                 IDENTIFY_PROTOCOL_ID,
+                IDENTIFY_PUSH_PROTOCOL_ID,
                 PING_PROTOCOL_ID,
                 KAD_PROTOCOL_ID,
                 ETH_PROTOCOL_ID,
             ]
         } else {
-            vec![IDENTIFY_PROTOCOL_ID, PING_PROTOCOL_ID, ETH_PROTOCOL_ID]
+            vec![
+                IDENTIFY_PROTOCOL_ID,
+                IDENTIFY_PUSH_PROTOCOL_ID,
+                PING_PROTOCOL_ID,
+                ETH_PROTOCOL_ID,
+            ]
         }
+    }
+
+    fn update_protocols(&self, peer_id: &ModernPeerId, change: impl FnOnce(&mut KnownProtocols)) {
+        self.protocols.lock().update(peer_id, change);
+        self.protocols_changed.send_replace(());
+    }
+
+    /// Takes in what the remote says about itself, on request or by a push
+    /// (`idService.consumeMessage`).
+    fn apply_identify(&self, session: &ModernPeerSession, mut info: IdentifyInfo) {
+        // The advertised key must match the authenticated Noise identity.
+        let Ok(pk) = info.decode_public_key() else {
+            return;
+        };
+        if pk.to_peer_id() != session.remote_peer_id {
+            return;
+        }
+        let speaks = |id: &str| info.protocols.iter().any(|p| p == id);
+        let known = KnownProtocols {
+            eth: speaks(ETH_PROTOCOL_ID),
+            tie_break: speaks(TIE_BREAK_PROTOCOL_ID),
+        };
+        self.update_protocols(&session.remote_peer_id, |entry| *entry = known);
+
+        info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
+        if self.config.enable_kad
+            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)
+            && !info.listen_addrs.is_empty()
+        {
+            self.kad_table.write().upsert(
+                session.remote_peer_id.clone(),
+                info.listen_addrs.clone(),
+                KAD_CONN_CONNECTED,
+            );
+        }
+        self.emit(ModernEvent::Identified {
+            peer_id: session.remote_peer_id.clone(),
+            info,
+        });
     }
 
     fn emit(&self, event: ModernEvent) {
@@ -417,6 +515,10 @@ impl ServerShared {
                 let list = peers.entry(session.remote_peer_id.clone()).or_default();
                 list.retain(|s| !s.is_closed());
                 let first = list.is_empty();
+                let now = Instant::now();
+                self.protocols
+                    .lock()
+                    .connected(&session.remote_peer_id, now);
                 list.push(Arc::clone(session));
                 let mut evicted = Vec::new();
                 while list.len() > MAX_SESSIONS_PER_PEER {
@@ -467,6 +569,10 @@ impl ServerShared {
             None => false,
         };
         if last {
+            let now = Instant::now();
+            self.protocols
+                .lock()
+                .disconnected(&session.remote_peer_id, now);
             self.emit(ModernEvent::Disconnected {
                 peer_id: session.remote_peer_id.clone(),
             });
@@ -537,6 +643,8 @@ impl ModernServer {
             config,
             kad_table: RwLock::with_rank(KadRoutingTable::new(), lock_rank::L5),
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
+            protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
+            protocols_changed: watch::Sender::new(()),
             inbound_by_ip: Mutex::with_rank(
                 HashMap::with_hasher(RandomState::new()),
                 lock_rank::L5,
@@ -623,6 +731,52 @@ impl ModernServer {
         self.shared.newest_session(peer_id)
     }
 
+    /// Returns every live session to `peer_id` (`Network.ConnsToPeer`).
+    #[must_use]
+    pub fn sessions(&self, peer_id: &ModernPeerId) -> Vec<Arc<ModernPeerSession>> {
+        let peers = self.shared.peers.lock();
+        let list = peers.get(peer_id).map(Vec::as_slice).unwrap_or_default();
+        list.iter().filter(|s| !s.is_closed()).cloned().collect()
+    }
+
+    /// What is known about the protocols `peer_id` speaks.
+    #[must_use]
+    pub fn known_protocols(&self, peer_id: &ModernPeerId) -> KnownProtocols {
+        self.shared.protocols.lock().get(peer_id, Instant::now())
+    }
+
+    /// Records that connected peer `peer_id` accepted a `/znn/eth/1` stream, which proves that it
+    /// serves the protocol whatever its Identify said.
+    pub fn record_eth_peer(&self, peer_id: &ModernPeerId) {
+        self.shared.update_protocols(peer_id, |p| p.eth = true);
+    }
+
+    /// Waits until it is known whether `peer_id` resolves simultaneous dials by node id: for the
+    /// Identify exchange on `sessions` and, when that named no Zenon protocol, for the push a peer
+    /// sends that was still starting (`waitIdentifyConns`). Returns at once when no session is
+    /// open. The caller bounds the wait.
+    pub async fn wait_tie_break_known(
+        &self,
+        peer_id: &ModernPeerId,
+        sessions: &[Arc<ModernPeerSession>],
+    ) {
+        // Subscribe first, so that no push is missed between the two waits.
+        let mut changes = self.shared.protocols_changed.subscribe();
+        let mut any_open = false;
+        for session in sessions.iter().filter(|s| !s.is_closed()) {
+            any_open = true;
+            if self.known_protocols(peer_id).tie_break {
+                return;
+            }
+            session.identified().await;
+        }
+        while any_open && self.known_protocols(peer_id) == KnownProtocols::default() {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Returns the number of distinct peers with a live session.
     #[must_use]
     pub fn peer_count(&self) -> usize {
@@ -703,22 +857,15 @@ impl ModernServer {
             let _ = dialer_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
             let (nr, nw) = noise_stream.into_split();
             let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
-            Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux, local_addr))
+            let remote = (hs.remote_peer_id, hs.remote_public_key);
+            Ok::<_, ModernError>((remote, yamux, local_addr))
         };
 
-        let (remote_peer_id, remote_public_key, yamux, local_addr) =
-            tokio::time::timeout(timeout, fut)
-                .await
-                .map_err(|_| ModernError::Timeout)??;
+        let (remote, yamux, local_addr) = tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| ModernError::Timeout)??;
 
-        let session = Arc::new(ModernPeerSession {
-            remote_peer_id,
-            remote_public_key,
-            remote_addr: addr,
-            local_addr,
-            inbound: false,
-            yamux,
-        });
+        let session = ModernPeerSession::new(remote, addr, local_addr, false, yamux);
         self.shared.admit_session(&session).await?;
         spawn_session_tasks(&self.shared, &session);
         Ok(session)
@@ -901,31 +1048,10 @@ fn spawn_session_tasks(shared: &Arc<ServerShared>, session: &Arc<ModernPeerSessi
     let id_session = Arc::clone(session);
     tokio::spawn(async move {
         let res = tokio::time::timeout(IDENTIFY_TIMEOUT, id_session.identify()).await;
-        let Ok(Ok(mut info)) = res else {
-            return;
-        };
-        // The advertised key must match the authenticated Noise identity.
-        let Ok(pk) = info.decode_public_key() else {
-            return;
-        };
-        if pk.to_peer_id() != id_session.remote_peer_id {
-            return;
+        if let Ok(Ok(info)) = res {
+            id_shared.apply_identify(&id_session, info);
         }
-        info.listen_addrs.truncate(MAX_IDENTIFY_LISTEN_ADDRS);
-        if id_shared.config.enable_kad
-            && info.protocols.iter().any(|p| p == KAD_PROTOCOL_ID)
-            && !info.listen_addrs.is_empty()
-        {
-            id_shared.kad_table.write().upsert(
-                id_session.remote_peer_id.clone(),
-                info.listen_addrs.clone(),
-                KAD_CONN_CONNECTED,
-            );
-        }
-        id_shared.emit(ModernEvent::Identified {
-            peer_id: id_session.remote_peer_id.clone(),
-            info,
-        });
+        id_session.identified.cancel();
     });
 }
 
@@ -990,21 +1116,14 @@ async fn handle_inbound_connection(
         let _ = listener_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
         let (nr, nw) = noise_stream.into_split();
         let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Server));
-        Ok::<_, ModernError>((hs.remote_peer_id, hs.remote_public_key, yamux))
+        Ok::<_, ModernError>(((hs.remote_peer_id, hs.remote_public_key), yamux))
     };
 
-    let (remote_peer_id, remote_public_key, yamux) = tokio::time::timeout(timeout, fut)
+    let (remote, yamux) = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ModernError::Timeout)??;
 
-    let session = Arc::new(ModernPeerSession {
-        remote_peer_id,
-        remote_public_key,
-        remote_addr,
-        local_addr,
-        inbound: true,
-        yamux,
-    });
+    let session = ModernPeerSession::new(remote, remote_addr, local_addr, true, yamux);
 
     // `admit_session` closes the session itself when `max_peers` refuses it.
     shared.admit_session(&session).await?;
@@ -1031,6 +1150,12 @@ async fn run_inbound_stream_router(shared: Arc<ServerShared>, session: Arc<Moder
                 IDENTIFY_PROTOCOL_ID => {
                     let info = s_shared.local_identify_info(s_session.remote_addr);
                     let _ = serve_identify(&mut stream, &info).await;
+                }
+                IDENTIFY_PUSH_PROTOCOL_ID if s_session.take_push(Instant::now()) => {
+                    let read = read_identify(&mut stream);
+                    if let Ok(Ok(info)) = tokio::time::timeout(IDENTIFY_TIMEOUT, read).await {
+                        s_shared.apply_identify(&s_session, info);
+                    }
                 }
                 PING_PROTOCOL_ID => {
                     let _ = serve_ping(&mut stream).await;

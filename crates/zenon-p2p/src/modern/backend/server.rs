@@ -255,6 +255,7 @@ impl TransportShared {
             .open_protocol_stream(PROTO_ID)
             .await
             .map_err(|e| P2pError::other(format!("open stream: {e}")))?;
+        self.server.record_eth_peer(peer_id);
         Ok(StreamRw::new(stream, stream_meta(session)))
     }
 
