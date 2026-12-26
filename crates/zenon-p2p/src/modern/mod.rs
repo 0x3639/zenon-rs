@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+mod black_hole;
 pub mod chacha20poly1305;
 mod conn_limiter;
 mod dialer;
@@ -54,6 +55,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
+use self::black_hole::BlackHole;
 use self::conn_limiter::{ConnLimiter, ConnPermit};
 use self::multistream::{dialer_select, listener_select, LazyStream, MultistreamError};
 use self::net_limits::PushLimiter;
@@ -438,6 +440,7 @@ struct ServerShared {
     stream_limiter: Arc<StreamLimiter>,
     /// What dials to all peers share.
     dial_slots: Semaphore,
+    black_hole: BlackHole,
     push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
@@ -722,6 +725,7 @@ impl ModernServer {
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
             dial_slots: Semaphore::new(dialer::DIALS),
+            black_hole: BlackHole::new(),
             push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
@@ -963,7 +967,8 @@ impl ModernServer {
                 return Err(ModernError::MaxPeers);
             }
         }
-        let addrs = self.shared.dialable_addrs(addrs);
+        let addrs = self.shared.black_hole.filter(addrs);
+        let addrs = self.shared.dialable_addrs(&addrs);
         // Only the handshakes are given up at the deadline: a session in the peer table has to
         // get its tasks.
         let dial = dialer::dial_first(&self.shared, &addrs, expected_peer_id);

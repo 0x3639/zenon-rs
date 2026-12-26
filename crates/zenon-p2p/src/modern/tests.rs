@@ -838,6 +838,30 @@ async fn dials_to_all_peers_share_one_limit() {
     node.stop().await;
 }
 
+/// What becomes of a dial to a public IPv6 address is remembered, also when another address is
+/// faster, and such addresses are left out once they lead nowhere (`blackHoleDetector`).
+#[tokio::test]
+async fn dials_to_public_ipv6_addresses_are_watched() {
+    let node = bind(ed(), ModernConfig::default()).await;
+    let target = bind(ed(), ModernConfig::default()).await;
+    // An address for examples, which nobody has.
+    let nowhere: SocketAddr = "[3fff::1]:9".parse().unwrap();
+    let addrs = [nowhere, target.listen_addr()];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let dial = node.dial_any(&addrs, Some(target.local_peer_id()), deadline);
+    assert!(dial.await.is_ok());
+    let watched = &node.shared.black_hole;
+    wait_until("the dial has failed", || watched.results() == [false]).await;
+    for _ in 0..99 {
+        drop(watched.attempt(&nowhere));
+    }
+    let refused = node.dial_any(&[nowhere], None, deadline).await;
+    assert!(matches!(refused, Err(ModernError::NoAddress)));
+    assert_eq!(watched.results().len(), 100);
+    node.stop().await;
+    target.stop().await;
+}
+
 /// `Swarm.filterKnownUndialables`: a peer cannot make us dial ourselves or a meaningless address.
 #[tokio::test]
 async fn addresses_that_cannot_be_the_peer_are_not_dialed() {

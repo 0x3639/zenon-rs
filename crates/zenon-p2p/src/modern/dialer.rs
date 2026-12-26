@@ -55,6 +55,27 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// `manet.IsPublicAddr`. An address may be neither private nor public.
+pub(super) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            let unroutable = match a {
+                192 => (b, c) == (0, 0) && d < 64 || (b, c) == (0, 2) || (b, c) == (88, 99),
+                198 => b & 0xfe == 18 || (b, c) == (51, 100),
+                203 => (b, c) == (0, 113),
+                _ => a == 0 || a >= 224,
+            };
+            !is_private(ip) && !unroutable
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let nat64 = s[..2] == [0x64, 0xff9b] && (s[2] == 1 || s[2..6] == [0; 4]);
+            nat64 || s[0] >> 13 == 1 && s[..2] != [0x2001, 0xdb8]
+        }
+    }
+}
+
 /// When to dial which address (`DefaultDialRanker`). Private and public addresses do not wait for
 /// each other. Within a group IPv6 comes first and then the lowest port, the likeliest one to be
 /// listened on.
@@ -154,7 +175,7 @@ pub(super) async fn dial_first(
                 Err(err) => last_err = ModernError::Io(err.into()),
             },
             Some(addr) = connected_rx.recv() => {
-                if !is_private(addr.ip()) {
+                if is_public(addr.ip()) {
                     upgrading.insert(addr, Instant::now() + PUBLIC_DELAY);
                 }
             }
@@ -170,8 +191,11 @@ pub(super) async fn dial_first(
                     dials.spawn(async move {
                         let _slot = slots.acquire().await;
                         let _place = shared.dial_slots.acquire().await;
+                        let mut attempt = shared.black_hole.attempt(&addr);
                         let dial = dial_addr(&shared, addr, expected.as_ref(), &connected);
-                        (addr, dial.await)
+                        let dialed = dial.await;
+                        attempt.ok = dialed.is_ok();
+                        (addr, dialed)
                     });
                 }
             }
@@ -215,6 +239,43 @@ mod tests {
                 .map(|(addr, delay)| format!("{addr}@{}", delay.as_millis()))
                 .collect();
             assert_eq!(got.join(" "), want);
+        }
+    }
+
+    /// Checked against go-multiaddr's `manet.IsPublicAddr`.
+    #[test]
+    fn public_addresses_are_the_ones_go_multiaddr_lists() {
+        for (ip, want) in [
+            ("8.8.8.8", true),
+            ("127.0.0.1", false),
+            ("100.64.0.1", false),
+            ("0.1.2.3", false),
+            ("192.0.0.63", false),
+            ("192.0.0.64", true),
+            ("192.0.2.1", false),
+            ("192.88.99.1", false),
+            ("198.19.0.1", false),
+            ("198.20.0.1", true),
+            ("198.51.100.1", false),
+            ("203.0.113.7", false),
+            ("224.0.0.1", false),
+            ("250.0.0.1", false),
+            ("2606:4700::1", true),
+            ("3fff::1", true),
+            ("4000::1", false),
+            ("2001:db8::1", false),
+            ("2001:db9::1", true),
+            ("ff02::1", false),
+            ("fd00::1", false),
+            ("fe80::1", false),
+            ("::1", false),
+            ("64:ff9b::a00:1", true),
+            ("64:ff9b:0:0:0:1::1", false),
+            ("64:ff9b:1:2::1", true),
+            ("64:ff9b:2::1", false),
+            ("::ffff:8.8.8.8", false),
+        ] {
+            assert_eq!(is_public(ip.parse().unwrap()), want, "{ip}");
         }
     }
 
