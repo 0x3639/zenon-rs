@@ -1,0 +1,359 @@
+package main
+
+import (
+	"bufio"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
+)
+
+// parseSporks reads "A1,D40": letter plus enforcement height of a genesis-activated spork.
+func parseSporks(s string) map[byte]uint64 {
+	m := map[byte]uint64{}
+	for _, x := range strings.Split(s, ",") {
+		if x == "" || x == "none" {
+			continue
+		}
+		h, err := strconv.ParseUint(x[1:], 10, 64)
+		must(err)
+		m[x[0]] = h
+	}
+	return m
+}
+
+// reference is the go-zenon-v1 commit this driver was compiled with; build.sh sets it.
+var reference = "unknown"
+
+type meta struct {
+	Profile, Sporks, Case string
+}
+
+func main() {
+	seed := flag.Int64("seed", 1, "generator seed")
+	mode := flag.String("mode", "random", "empty|scenario|boundary|random|pow|known|replay")
+	prof := flag.String("profile", "fast", "fast|mainnet")
+	producer := flag.String("producer", "go", "go|rust")
+	sporks := flag.String("sporks", "", "genesis sporks, e.g. A2,B2,D40")
+	live := flag.String("live", "", "spork letter activated live by contract calls")
+	n := flag.Int("n", 200, "momentums")
+	secs := flag.Int("secs", 0, "stop after this many seconds of wall time (random mode)")
+	dir := flag.String("dir", "", "output directory")
+	bin := flag.String("rsnode", "", "rsnode binary")
+	verb := flag.Bool("v", false, "print every call result")
+	gossip := flag.Bool("gossip", false, "also submit user blocks to the importer and compare verdicts")
+	dumpEvery := flag.Int("dump-every", 0, "compare full state every N momentums")
+	ops := flag.Int("ops", 4, "average random calls per momentum")
+	focus := flag.String("focus", "", "bridge|rewards|govern: weights for a few contracts (random mode)")
+	kcase := flag.String("case", "", "known mode: which recorded difference to reproduce")
+	powShare := flag.Int("pow", 0, "percent of the random user blocks that pay with PoW or PoW and fused plasma")
+	forge := flag.Int("forge", 0, "percent of the momentums that are also offered in altered copies (Go producer)")
+	forgeKinds := flag.String("forge-kinds", "", "regular expression: only these forgeries (default all)")
+	keep := flag.Bool("keep", false, "keep the chain and the state dumps of a run that agrees")
+	vector := flag.String("vector", "", "also write the chain as a test vector <path>.json and <path>.chain (Go producer)")
+	flag.Parse()
+	if *vector != "" && (*producer != "go" || *prof != "fast" || *live != "") {
+		panic("-vector needs the Go producer, the fast profile and genesis sporks")
+	}
+	if _, ok := focusSets[*focus]; !ok && *focus != "" {
+		panic("unknown focus " + *focus)
+	}
+	if *forge > 0 && *producer != "go" {
+		panic("-forge needs the Go producer")
+	}
+	must(os.MkdirAll(*dir, 0o755))
+	if *mode == "replay" {
+		replay(*dir, *bin, *producer)
+		return
+	}
+	k := makeKeys()
+	p := k.profile(*prof)
+	p.forCase(*kcase)
+	cfg := buildGenesis(k, p, parseSporks(*sporks))
+	if *kcase == "1.7" {
+		if err := emptyLegacyEntry(cfg, p, k, *bin); err != nil {
+			fmt.Println("DIVERGED", err)
+			os.Exit(3)
+		}
+		fmt.Println("AGREE both nodes refuse the genesis")
+		return
+	}
+	gj, err := genesis.MarshalGenesisJSON(cfg)
+	must(err)
+	must(os.WriteFile(filepath.Join(*dir, "genesis.json"), gj, 0o644))
+	mb, _ := json.Marshal(meta{*prof, *sporks, *kcase})
+	must(os.WriteFile(filepath.Join(*dir, "meta.json"), mb, 0o644))
+	g, gh, err := NewGoNode(cfg, p.goParams(), k.producers())
+	must(err)
+	r, rh, err := NewRustNode(*bin, gj, p.rustParams(), k.producers())
+	must(err)
+	defer r.Close()
+	if gh != rh {
+		fmt.Printf("DIVERGED genesis hash go=%s rust=%s\n", gh, rh)
+		os.Exit(3)
+	}
+	f, err := os.Create(filepath.Join(*dir, "chain.txt"))
+	must(err)
+	w := &World{k: k, prof: p, params: p.goParams(), g: g, rng: rand.New(rand.NewSource(*seed)), dir: *dir, archF: f, arch: bufio.NewWriterSize(f, 1<<20), verb: *verb, gossip: *gossip, focus: *focus, powShare: *powShare}
+	w.st = Stats{Seed: *seed, Mode: *mode, Profile: *prof, Producer: *producer, Sporks: *sporks + "/" + *live, Cov: map[string]int{}, Reasons: map[string]int{}, SendRej: map[string]int{}}
+	if *live != "" {
+		w.liveSpork = (*live)[0]
+	}
+	if *forge > 0 {
+		// Its own generator: a chain is the same with and without forgeries.
+		fr := rand.New(rand.NewSource(*seed ^ 0x666f726765))
+		w.forger = &forger{rng: fr, percent: *forge, kinds: matching(*forgeKinds), end: uint64(2 + fr.Intn(*n))}
+		w.st.Forged = map[string]int{}
+	}
+	w.prod, w.imp = g, r
+	if *producer == "rust" {
+		w.prod, w.imp = r, g
+	}
+	must(w.initChain(cfg))
+	if *vector != "" {
+		args := []string{"-mode", *mode, "-seed", strconv.FormatInt(*seed, 10), "-sporks", *sporks}
+		if *mode == "random" {
+			args = append(args, "-n", strconv.Itoa(*n), "-ops", strconv.Itoa(*ops))
+		}
+		w.vec, err = newVectorWriter(*vector, strings.Join(args, " "))
+		must(err)
+		w.gossip = true // a refused block in a vector is one that both nodes refuse
+	}
+	t0 := time.Now()
+	run := func() error {
+		if err := w.dumpCompare(); err != nil {
+			return err
+		}
+		switch *mode {
+		case "empty":
+			for i := 0; i < *n; i++ {
+				if err := w.step(1); err != nil {
+					return err
+				}
+			}
+		case "scenario":
+			if err := w.scenario(); err != nil {
+				return err
+			}
+		case "boundary":
+			if err := w.boundary(); err != nil {
+				return err
+			}
+		case "pow":
+			if err := w.powMode(); err != nil {
+				return err
+			}
+		case "known":
+			if err := w.known(*kcase); err != nil {
+				return err
+			}
+		case "random":
+			if err := w.random(*n, *ops, *dumpEvery, time.Duration(*secs)*time.Second); err != nil {
+				return err
+			}
+		}
+		return w.dumpCompare()
+	}
+	err = run()
+	if errors.Is(err, errForgeryAccepted) {
+		err = nil // the final state cannot be compared, but Rust checked the ChangesHash of Go
+	}
+	w.arch.Flush()
+	code := 0
+	if err != nil {
+		var d *Divergence
+		if !errors.As(err, &d) {
+			fmt.Println("HARNESS ERROR", err)
+			code = 2
+		} else {
+			code = 3
+		}
+		w.st.Diverged = err.Error()
+	}
+	if w.vec != nil && code == 0 {
+		must(w.vec.finish(w, reference, gj, filepath.Join(*dir, "state.go")))
+	}
+	if code == 0 && !*keep {
+		for _, name := range []string{"chain.txt", "genesis.json", "meta.json", "state.go", "state.rust"} {
+			must(os.Remove(filepath.Join(*dir, name)))
+		}
+	}
+	w.writeStats()
+	verdict := "AGREE"
+	if code != 0 {
+		verdict = "DIVERGED " + err.Error()
+	}
+	fmt.Printf("%s seed=%d prod=%s prof=%s sporks=%s momentums=%d receives=%d ok=%d rev=%d desc=%d users=%d epochs=%d keys=%d %.1fs\n", verdict, *seed, *producer, *prof, w.st.Sporks, w.st.Momentums, w.st.Receives, w.st.Accepted, w.st.Reverted, w.st.Descend, w.st.UserBlocks, w.st.Epochs, w.st.StateKeys, time.Since(t0).Seconds())
+	os.Exit(code)
+}
+
+// replay imports an archived chain into both nodes; at the first refusal it explains the block on both sides.
+func replay(dir, bin, _ string) {
+	mb, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	must(err)
+	var m meta
+	must(json.Unmarshal(mb, &m))
+	k := makeKeys()
+	p := k.profile(m.Profile)
+	p.forCase(m.Case)
+	cfg := buildGenesis(k, p, parseSporks(m.Sporks))
+	gj, err := genesis.MarshalGenesisJSON(cfg)
+	must(err)
+	g, _, err := NewGoNode(cfg, p.goParams(), k.producers())
+	must(err)
+	r, _, err := NewRustNode(bin, gj, p.rustParams(), k.producers())
+	must(err)
+	defer r.Close()
+	f, err := os.Open(filepath.Join(dir, "chain.txt"))
+	must(err)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<28)
+	var lines []string
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	for i, ln := range lines {
+		ts, hx, _ := strings.Cut(ln, " ")
+		t, _ := strconv.ParseUint(ts, 10, 64)
+		raw, err := hex.DecodeString(hx)
+		must(err)
+		if i == len(lines)-1 {
+			ge, err1 := g.Explain(raw)
+			re, err2 := r.Explain(raw)
+			fmt.Println("explain last momentum", i+2, "errors:", err1, err2)
+			printExplain(ge, re)
+			return
+		}
+		e1, e2 := g.Import(raw, t), r.Import(raw, t)
+		if e1 != nil || e2 != nil {
+			fmt.Printf("momentum %d: go=%v rust=%v\n", i+2, e1, e2)
+			ge, _ := g.Explain(raw)
+			re, _ := r.Explain(raw)
+			printExplain(ge, re)
+			return
+		}
+	}
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return "<del>"
+	}
+	return *s
+}
+
+func printExplain(ge, re []explainRow) {
+	n := len(ge)
+	if len(re) > n {
+		n = len(re)
+	}
+	for i := 0; i < n; i++ {
+		var a, b explainRow
+		if i < len(ge) {
+			a = ge[i]
+		}
+		if i < len(re) {
+			b = re[i]
+		}
+		if string(a.Gen) != "" && a.Same != nil && *a.Same && b.Same != nil && *b.Same && a.ApplyErr == b.ApplyErr {
+			continue
+		}
+		if a.Gen == nil && b.Gen == nil && a.ApplyErr == "" && b.ApplyErr == "" && a.GenErr == b.GenErr {
+			continue
+		}
+		fmt.Printf("block %s %s type %d\n", a.Addr, a.Block, a.Type)
+		fmt.Printf("  go:   cause=%s generr=%q applyerr=%q gen=%s\n", causeOf(a), a.GenErr, a.ApplyErr, a.Gen)
+		fmt.Printf("  rust: cause=%s generr=%q applyerr=%q gen=%s\n", causeOf(b), b.GenErr, b.ApplyErr, b.Gen)
+		gm, rm := map[string]string{}, map[string]string{}
+		for _, e := range a.Patch {
+			gm[*e[0]] = deref(e[1])
+		}
+		for _, e := range b.Patch {
+			rm[*e[0]] = deref(e[1])
+		}
+		for k, v := range gm {
+			if rm[k] != v {
+				fmt.Printf("  key %s\n    go   %s\n    rust %s\n", k, v, orAbsent(rm, k))
+			}
+		}
+		for k, v := range rm {
+			if _, ok := gm[k]; !ok {
+				fmt.Printf("  key %s\n    go   <absent>\n    rust %s\n", k, v)
+			}
+		}
+	}
+}
+
+func orAbsent(m map[string]string, k string) string {
+	if v, ok := m[k]; ok {
+		return v
+	}
+	return "<absent>"
+}
+func causeOf(r explainRow) string {
+	if r.Cause == nil {
+		return "none"
+	}
+	return strconv.Quote(*r.Cause)
+}
+
+func (w *World) random(n, avgOps, dumpEvery int, max time.Duration) error {
+	t0 := time.Now()
+	epoch := w.prof.Cfg.EpochDurationSec
+	w.deadlines = w.prof.Name == "fast"
+	if w.deadlines {
+		w.staticDeadlines()
+	}
+	wantBoot := w.prof.Name == "fast" && w.rng.Intn(8) > 0
+	for i := 0; i < n; i++ {
+		if wantBoot && w.height > 1 && w.active('B') {
+			wantBoot = false
+			if err := w.bootstrap(); err != nil {
+				return err
+			}
+		}
+		if max > 0 && time.Since(t0) > max {
+			break
+		}
+		w.runLater()
+		w.heightDeadlines()
+		for c := w.rng.Intn(2*avgOps + 1); c > 0; c-- {
+			w.randomOp()
+		}
+		if w.rng.Intn(3) == 0 {
+			w.receiveAll(1 + w.rng.Intn(4))
+		}
+		slots := uint64(1)
+		switch x := w.rng.Intn(100); {
+		case x < 12:
+			slots = uint64(2 + w.rng.Intn(5))
+		case x < 18:
+			slots = uint64(10 + w.rng.Intn(50))
+		case x < 20:
+			slots = (epoch*uint64(1+w.rng.Intn(3)) + 90) / 10
+		}
+		if w.rng.Intn(100) < 30 {
+			if x := w.timeDeadline(); x > 0 {
+				slots = x
+			}
+		}
+		if err := w.step(slots); err != nil {
+			return err
+		}
+		if dumpEvery > 0 && i%dumpEvery == dumpEvery-1 {
+			if err := w.dumpCompare(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

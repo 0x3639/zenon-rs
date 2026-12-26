@@ -1,0 +1,597 @@
+package main
+
+import (
+	"bufio"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/accelerator"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/htlc"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/ptlc"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/sentinel"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/stake"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/swap"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+)
+
+func sortStrings(a []string) { sort.Strings(a) }
+
+func sortAddrs(a []types.Address) {
+	sort.Slice(a, func(i, j int) bool { return string(a[i][:]) < string(a[j][:]) })
+}
+
+type contractDef struct {
+	name string
+	addr types.Address
+	abi  func() abi.ABI
+}
+
+var contracts = []contractDef{
+	{"plasma", types.PlasmaContract, plasma.ABI}, {"pillar", types.PillarContract, pillar.ABI},
+	{"token", types.TokenContract, token.ABI}, {"sentinel", types.SentinelContract, sentinel.ABI},
+	{"swap", types.SwapContract, swap.ABI}, {"stake", types.StakeContract, stake.ABI},
+	{"spork", types.SporkContract, spork.ABI}, {"liquidity", types.LiquidityContract, liquidity.ABI},
+	{"accelerator", types.AcceleratorContract, accelerator.ABI}, {"htlc", types.HtlcContract, htlc.ABI},
+	{"ptlc", types.PtlcContract, ptlc.ABI}, {"bridge", types.BridgeContract, bridge.ABI},
+}
+
+func contractOf(a types.Address) *contractDef {
+	for i := range contracts {
+		if contracts[i].addr == a {
+			return &contracts[i]
+		}
+	}
+	return nil
+}
+
+var selCache = map[string]string{}
+
+func methodName(a types.Address, data []byte) string {
+	c := contractOf(a)
+	if c == nil {
+		return "?"
+	}
+	if len(data) == 0 {
+		return c.name + ".(empty)"
+	}
+	if len(data) < 4 {
+		return c.name + ".(short)"
+	}
+	key := string(a[:]) + string(data[:4])
+	if v, ok := selCache[key]; ok {
+		return v
+	}
+	v := c.name + ".(unknown)"
+	for n, m := range c.abi().Methods {
+		id := m.Id()
+		if string(id[:]) == string(data[:4]) {
+			v = c.name + "." + n
+		}
+	}
+	selCache[key] = v
+	return v
+}
+
+type acct struct {
+	kp     *wallet.KeyPair
+	height uint64
+	hash   types.Hash
+	recv   []types.Hash
+}
+
+type Stats struct {
+	Seed       int64          `json:"seed"`
+	Mode       string         `json:"mode"`
+	Profile    string         `json:"profile"`
+	Producer   string         `json:"producer"`
+	Sporks     string         `json:"sporks"`
+	Momentums  int            `json:"momentums"`
+	Receives   int            `json:"receives"`
+	Accepted   int            `json:"accepted"`
+	Reverted   int            `json:"reverted"`
+	Descend    int            `json:"descendants"`
+	UserBlocks int            `json:"user_blocks"`
+	Cov        map[string]int `json:"cov"`     // sporks|contract.method|ok/revert -> n
+	Reasons    map[string]int `json:"reasons"` // contract.method|reason -> n
+	SendRej    map[string]int `json:"send_rejects"`
+	Dumps      int            `json:"dumps"`
+	StateKeys  int            `json:"state_keys"`
+	Verdicts   int            `json:"gossip_verdicts"`
+	Diverged   string         `json:"diverged,omitempty"`
+	Expected   int            `json:"expected,omitempty"`
+	Unexpected []string       `json:"unexpected,omitempty"`
+	Epochs     uint64         `json:"epochs"`
+
+	PoW            map[string]int `json:"pow,omitempty"` // admitted user blocks with a difficulty, by kind
+	WorkPriceMoves int            `json:"work_price_moves,omitempty"`
+	WorkPriceMax   uint64         `json:"work_price_max,omitempty"`
+
+	Forgeries int            `json:"forgeries,omitempty"` // forged momentums that both nodes judged
+	Forged    map[string]int `json:"forged,omitempty"`    // forgery|verdict of Go|verdict of Rust -> n
+
+	Extra map[string]string `json:"extra,omitempty"`
+}
+
+type World struct {
+	k         *Keys
+	prof      *Profile
+	later     []later
+	liveSpork byte
+	params    *common.ProtocolParams
+	g         *GoNode
+	prod      Backend
+	imp       Backend
+	rng       *rand.Rand
+	accts     map[types.Address]*acct
+	now       uint64
+	height    uint64
+	last      *nom.Momentum
+	dir       string
+	arch      *bufio.Writer
+	archF     *os.File
+	st        Stats
+	verb      bool
+	gossip    bool
+	focus     string
+	powShare  int     // percent of the random user blocks that pay with PoW
+	pay       payment // for the next block; nil means the default
+	unchecked bool    // the next block skips the PoW limit of the pool (Go producer only)
+	strict    bool
+	raws      int
+	htlcs     []*htlcRec
+	ptlcs     []*ptlcRec
+	wraps     []types.Hash
+	unwraps   []unwrapRec
+	fail      error
+	lastSent  types.Hash
+	vec       *vectorWriter
+	sendOf    map[types.Hash]*nom.AccountBlock
+	results   map[types.Hash]callResult
+	lastErr   string
+	dls       []deadline
+	confAt    map[types.Hash]conf
+	deadlines bool
+	isProd    map[types.Address]bool
+	forger    *forger
+}
+
+// Divergence is returned when the two nodes disagree.
+type Divergence struct{ msg string }
+
+func (d *Divergence) Error() string { return d.msg }
+
+func (w *World) initChain(cfg *genesis.GenesisConfig) error {
+	w.accts = map[types.Address]*acct{}
+	w.sendOf = map[types.Hash]*nom.AccountBlock{}
+	w.results = map[types.Hash]callResult{}
+	w.confAt = map[types.Hash]conf{}
+	w.isProd = map[types.Address]bool{}
+	for _, x := range w.k.producers() {
+		w.isProd[x.Address] = true
+	}
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	for _, kp := range append(w.k.funded(), w.k.producers()...) {
+		hh, err := ms.GetAccountStore(kp.Address).Identifier()
+		if err != nil {
+			return err
+		}
+		w.accts[kp.Address] = &acct{kp: kp, height: hh.Height, hash: hh.Hash}
+	}
+	m, err := ms.Frontier()
+	if err != nil {
+		return err
+	}
+	w.last = m
+	w.height = 1
+	w.now = m.TimestampUnix
+	return nil
+}
+
+// ---------------------------------------------------------------- read-only contract view on the Go node
+
+type rctx struct {
+	as *chain.AccountStore
+	ms *chain.MomentumStore
+	w  *World
+}
+
+func (c *rctx) GetAccountStore() *chain.AccountStore          { return c.as }
+func (c *rctx) GetMomentumStore() *chain.MomentumStore        { return c.ms }
+func (c *rctx) FrontierMomentum() *nom.Momentum               { return c.w.last }
+func (c *rctx) GetBlock() *nom.AccountBlock                   { return nil }
+func (c *rctx) Params() *common.ProtocolParams                { return c.w.params }
+func (c *rctx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
+func (c *rctx) IsSporkActive(id types.Hash) bool              { return c.ms.IsSporkActive(id) }
+func (c *rctx) SporkMask() uint8                              { return c.ms.SporkMask() }
+func (c *rctx) GetStorage(key []byte) ([]byte, error) {
+	v, ok, err := c.as.GetStorage(key)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return v, nil
+}
+func (c *rctx) SetStorage(key, val []byte) error { panic("read only") }
+func (c *rctx) DeleteStorage(key []byte) error   { panic("read only") }
+func (c *rctx) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
+	return c.as.NewStorageIter(prefix)
+}
+func (c *rctx) Balance(z types.ZenonTokenStandard) (common.Uint256, error)    { return c.as.GetBalance(z) }
+func (c *rctx) AddBalance(z types.ZenonTokenStandard, d common.Uint256) error { panic("ro") }
+func (c *rctx) SubBalance(z types.ZenonTokenStandard, d common.Uint256) error { panic("ro") }
+func (c *rctx) EmitContractSend(to types.Address, z types.ZenonTokenStandard, a common.Uint256, d []byte) *nom.AccountBlock {
+	panic("ro")
+}
+
+// view runs fn with a read-only context on contract addr at the committed frontier.
+func (w *World) view(addr types.Address, fn func(c *rctx)) {
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	fn(&rctx{as: ms.GetAccountStore(addr), ms: ms, w: w})
+}
+
+func (w *World) active(l byte) bool {
+	id, _ := sporkDef(w.params, l)
+	ms, rel := w.g.mp.GetFrontierMomentumStore()
+	defer rel()
+	fr := w.last
+	if fr.Height <= 1 {
+		return false
+	}
+	return ms.IsSporkActive(id)
+}
+
+func (w *World) sporkLabel() string {
+	s := ""
+	for i := range sporkLetters {
+		if w.active(sporkLetters[i]) {
+			s += string(sporkLetters[i])
+		}
+	}
+	if s == "" {
+		return "none"
+	}
+	return s
+}
+
+func (w *World) balance(a types.Address, z types.ZenonTokenStandard) common.Uint256 {
+	var v common.Uint256
+	w.view(a, func(c *rctx) { v, _ = c.Balance(z) })
+	return v
+}
+
+// ---------------------------------------------------------------- sending
+
+func (w *World) sign(a *acct, b *nom.AccountBlock) {
+	b.Version = w.prof.Cfg.AccountBlockVersion
+	b.ChainIdentifier = w.prof.Chain
+	b.PreviousHash = a.hash
+	b.Height = a.height + 1
+	if b.MomentumAcknowledged == types.ZeroHashHeight {
+		b.MomentumAcknowledged = w.last.Identifier()
+	}
+	b.Address = a.kp.Address
+	b.PublicKey = append([]byte(nil), a.kp.Public...)
+	if b.FusedPlasma == 0 && b.Difficulty == 0 {
+		mask := uint8(0)
+		ms, rel := w.g.mp.GetFrontierMomentumStore()
+		mask = ms.SporkMask()
+		rel()
+		base, err := pow.GetBasePlasmaForAccountBlock(b, mask)
+		if err != nil {
+			base = 21000 + 68*uint64(len(b.Data))
+		}
+		pF, pW := pow.ActivePrices(w.last.Version, w.last.NextFusionPrice, w.last.NextWorkPrice)
+		w.payFor(b, fees{base: base, pF: pF, pW: pW, dp: w.active('D')})
+	}
+	b.Hash = b.ComputeHash()
+	sg, err := a.kp.Sign(b.Hash[:])
+	must(err)
+	b.Signature = sg[:]
+}
+
+// submit signs and submits a block; a refusal is recorded and is not an error of the harness.
+func (w *World) submit(from types.Address, b *nom.AccountBlock, label string) bool {
+	a := w.accts[from]
+	if a == nil {
+		panic("unknown sender " + from.String())
+	}
+	w.sign(a, b)
+	var err error
+	if w.unchecked {
+		err = w.g.SubmitUnchecked(b)
+	} else {
+		err = w.prod.Submit(b)
+	}
+	w.unchecked = false
+	if w.gossip && !w.isProd[from] { // the producing worker sends its own blocks from producer accounts
+		err2 := w.imp.Submit(b)
+		w.st.Verdicts++
+		if (err == nil) != (err2 == nil) {
+			w.fail = &Divergence{fmt.Sprintf("send admission differs at height %d for %s: %s says %v, %s says %v", w.height, label, w.prod.Name(), err, w.imp.Name(), err2)}
+			raw, _ := b.EncodeRLP()
+			w.st.Extra = map[string]string{"block": hex.EncodeToString(raw)}
+		}
+	}
+	w.lastErr = ""
+	if err != nil {
+		w.lastErr = err.Error()
+		if w.vec != nil {
+			must(w.vec.refusedBlock(w, a, b))
+		}
+		w.st.SendRej[label+"|"+trimErr(err.Error())]++
+		if w.verb {
+			fmt.Printf("  h%d send %s refused: %v\n", w.height, label, err)
+		}
+		return false
+	}
+	a.height, a.hash = b.Height, b.Hash
+	w.lastSent = b.Hash
+	w.sendOf[b.Hash] = b
+	w.st.UserBlocks++
+	w.notePoW(b)
+	return true
+}
+
+func trimErr(s string) string {
+	if len(s) > 110 {
+		s = s[:110]
+	}
+	return s
+}
+
+// call packs a contract call and submits it, returning the block hash when it was admitted.
+func (w *World) call(from *wallet.KeyPair, c string, method string, zts types.ZenonTokenStandard, amount common.Uint256, args ...any) (types.Hash, bool) {
+	var cd *contractDef
+	for i := range contracts {
+		if contracts[i].name == c {
+			cd = &contracts[i]
+		}
+	}
+	data, err := cd.abi().PackMethod(method, args...)
+	if err != nil {
+		panic(fmt.Sprintf("pack %s.%s: %v", c, method, err))
+	}
+	ok := w.submit(from.Address, &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, ToAddress: cd.addr, TokenStandard: zts, Amount: amount, Data: data}, c+"."+method)
+	return w.lastSent, ok
+}
+
+func (w *World) raw(from *wallet.KeyPair, to types.Address, zts types.ZenonTokenStandard, amount common.Uint256, data []byte, label string) bool {
+	return w.submit(from.Address, &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, ToAddress: to, TokenStandard: zts, Amount: amount, Data: data}, label)
+}
+
+// receiveAll makes every controlled account receive up to n pending sends.
+func (w *World) receiveAll(n int) {
+	addrs := []types.Address{}
+	for a := range w.accts {
+		addrs = append(addrs, a)
+	}
+	sortAddrs(addrs)
+	for _, ad := range addrs {
+		a := w.accts[ad]
+		for i := 0; i < n && len(a.recv) > 0; i++ {
+			h := a.recv[0]
+			a.recv = a.recv[1:]
+			if !w.submit(ad, &nom.AccountBlock{BlockType: nom.BlockTypeUserReceive, FromBlockHash: h}, "receive") {
+				break
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------- one momentum in lockstep
+
+func (w *World) step(slots uint64) error {
+	if w.fail != nil {
+		return w.fail
+	}
+	if slots == 0 {
+		slots = 1
+	}
+	t := w.now + 10*slots
+	label := w.sporkLabel()
+	pr, err := w.prod.Produce(t)
+	if err != nil {
+		return &Divergence{fmt.Sprintf("producer %s failed at height %d t=%d: %v", w.prod.Name(), w.height+1, t, err)}
+	}
+	raw := pr.Raw
+	if w.vec != nil {
+		w.vec.record(recMomentum, raw)
+	}
+	if w.forger != nil {
+		if err := w.forgeMomentums(raw); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(w.arch, "%d %x\n", t, raw)
+	if err := w.imp.Import(raw, t); err != nil {
+		w.arch.Flush()
+		return &Divergence{fmt.Sprintf("%s refused momentum %d (t=%d) made by %s: %v", w.imp.Name(), w.height+1, t, w.prod.Name(), err)}
+	}
+	if w.imp.Name() == "go" {
+		pr.Reasons = hookTake()
+	}
+	dm, err := nom.DecodeDetailedMomentumRLP(raw)
+	if err != nil {
+		return err
+	}
+	if p := dm.Momentum.NextWorkPrice; p != w.last.NextWorkPrice && w.last.NextWorkPrice != 0 {
+		w.st.WorkPriceMoves++
+		w.st.WorkPriceMax = max(w.st.WorkPriceMax, p)
+	}
+	w.now, w.height, w.last = t, dm.Momentum.Height, dm.Momentum
+	w.st.Momentums++
+	var noteSend func(b *nom.AccountBlock)
+	noteSend = func(b *nom.AccountBlock) {
+		if b.IsSendBlock() {
+			w.sendOf[b.Hash] = b
+			w.confAt[b.Hash] = conf{w.height, w.now}
+			if a := w.accts[b.ToAddress]; a != nil {
+				a.recv = append(a.recv, b.Hash)
+			}
+		}
+		for _, d := range b.DescendantBlocks {
+			noteSend(d)
+		}
+	}
+	var tracked []*nom.AccountBlock
+	for _, b := range dm.AccountBlocks {
+		if b.BlockType == nom.BlockTypeContractSend {
+			continue // already seen as a descendant
+		}
+		noteSend(b)
+		if a := w.accts[b.Address]; a != nil && b.Height > a.height {
+			a.height, a.hash = b.Height, b.Hash // coinbase Update() sends
+		}
+		if b.BlockType != nom.BlockTypeContractReceive {
+			continue
+		}
+		s := w.sendOf[b.FromBlockHash]
+		mn := "?"
+		if s != nil {
+			mn = methodName(b.Address, s.Data)
+			if types.IsEmbeddedAddress(s.Address) {
+				mn += "<-contract"
+			}
+		}
+		res := "ok"
+		w.st.Receives++
+		w.st.Descend += len(b.DescendantBlocks)
+		if len(b.Data) == 8 && b.Data[7] == 2 {
+			res = "revert"
+			w.st.Reverted++
+			r := pr.Reasons[b.FromBlockHash]
+			w.results[b.FromBlockHash] = callResult{true, false, r}
+			w.st.Reasons[mn+"|"+trimErr(r)]++
+			if w.verb {
+				fmt.Printf("  h%d %s reverted: %s\n", w.height, mn, r)
+			}
+		} else {
+			w.st.Accepted++
+			w.results[b.FromBlockHash] = callResult{done: true, ok: true}
+			if s != nil {
+				tracked = append(tracked, s)
+			}
+			if w.verb && !strings.HasSuffix(mn, ".Update") {
+				fmt.Printf("  h%d %s ok (%d descendants)\n", w.height, mn, len(b.DescendantBlocks))
+			}
+		}
+		w.st.Cov[label+"|"+mn+"|"+res]++
+	}
+	for _, s := range tracked {
+		w.track(methodName(s.ToAddress, s.Data), s)
+	}
+	w.st.Epochs = (w.now - uint64(genesisTs)) / w.prof.Cfg.EpochDurationSec
+	return w.fail
+}
+
+func (w *World) steps(n int, slots uint64) error {
+	for i := 0; i < n; i++ {
+		if err := w.step(slots); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// jump advances time by sec seconds with a single momentum, then one more slot.
+func (w *World) jump(sec uint64) error { return w.step((sec + 9) / 10) }
+
+// dumpCompare compares the whole committed state key by key.
+func (w *World) dumpCompare() error {
+	gp, rp := filepath.Join(w.dir, "state.go"), filepath.Join(w.dir, "state.rust")
+	a, b := w.prod, w.imp
+	if a.Name() != "go" {
+		a, b = b, a
+	}
+	n1, err := a.Dump(gp)
+	if err != nil {
+		return err
+	}
+	n2, err := b.Dump(rp)
+	if err != nil {
+		return err
+	}
+	w.st.Dumps++
+	w.st.StateKeys = n1
+	if d := diffDumps(gp, rp); len(d) > 0 {
+		return &Divergence{fmt.Sprintf("state differs at height %d (%d vs %d keys): %s", w.height, n1, n2, strings.Join(d, "; "))}
+	}
+	return nil
+}
+
+func readDump(p string) map[string]string {
+	f, err := os.Open(p)
+	must(err)
+	defer f.Close()
+	m := map[string]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<28)
+	for sc.Scan() {
+		k, v, _ := strings.Cut(sc.Text(), " ")
+		m[k] = v
+	}
+	return m
+}
+
+func diffDumps(gp, rp string) []string {
+	g, r := readDump(gp), readDump(rp)
+	var out []string
+	keys := map[string]struct{}{}
+	for k := range g {
+		keys[k] = struct{}{}
+	}
+	for k := range r {
+		keys[k] = struct{}{}
+	}
+	ks := make([]string, 0, len(keys))
+	for k := range keys {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	for _, k := range ks {
+		gv, a := g[k]
+		rv, b := r[k]
+		if a && b && gv == rv {
+			continue
+		}
+		if !a {
+			gv = "<absent>"
+		}
+		if !b {
+			rv = "<absent>"
+		}
+		out = append(out, fmt.Sprintf("%s go=%s rust=%s", k, trimErr(gv), trimErr(rv)))
+		if len(out) >= 12 {
+			out = append(out, "...")
+			break
+		}
+	}
+	return out
+}
+
+func (w *World) writeStats() {
+	b, _ := json.MarshalIndent(w.st, "", " ")
+	_ = os.WriteFile(filepath.Join(w.dir, "stats.json"), b, 0o644)
+}

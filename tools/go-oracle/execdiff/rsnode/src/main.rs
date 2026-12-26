@@ -1,0 +1,364 @@
+//! The zenon-rs side of the go-zenon-v1 / zenon-rs execution differential: one JSON request per
+//! line on stdin, one JSON answer per line on file descriptor 3. There is no protocol logic here:
+//! the node is the one of `crates/zenon-node/tests/v1_execution`, plus the real pillar workers.
+
+use std::io::{BufRead, Write};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use zenon_chain::{Chain, ChainError, Genesis};
+use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::fs_lock::ScratchDir;
+use zenon_common::time::unix_secs_to_system_time;
+use zenon_common::types::Hash;
+use zenon_consensus::{Consensus, ProducerEvent};
+use zenon_nom::{
+    decode_detailed_momentum, encode_detailed_momentum, AccountBlock, AccountBlockTransaction,
+    DetailedMomentum, MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
+};
+use zenon_pillar::{new_pillar_with_supervisor, ExecutionReceipt, Manager, ReceiptListener};
+use zenon_protocol::{Broadcaster, SyncInfo, SyncState};
+use zenon_vm::VmExecError;
+use zenon_wallet::KeyPair;
+
+#[path = "../../../../../crates/zenon-node/tests/v1_execution/mod.rs"]
+mod v1_execution;
+
+/// Stands in for the network: stores what the pillar workers broadcast in the local chain.
+struct LocalBroadcaster {
+    chain: Arc<Chain>,
+    produced: Mutex<Option<DetailedMomentum>>,
+    errors: Mutex<Vec<String>>,
+}
+
+impl LocalBroadcaster {
+    fn error(&self, what: &str, e: &dyn std::fmt::Display) {
+        self.errors.lock().unwrap().push(format!("{what}: {e}"));
+    }
+}
+
+impl Broadcaster for LocalBroadcaster {
+    fn sync_info(&self) -> SyncInfo {
+        SyncInfo {
+            state: SyncState::SyncDone,
+            current_height: 0,
+            target_height: 0,
+        }
+    }
+
+    fn ready_to_produce(&self) -> bool {
+        true
+    }
+
+    fn create_momentum(&self, transaction: MomentumTransaction, detailed: DetailedMomentum) {
+        let insert = self.chain.acquire_insert("execdiff create-momentum");
+        let changes = transaction.changes.clone();
+        let momentum = transaction.momentum.clone();
+        if let Err(e) = self.chain.add_momentum_transaction(&insert, transaction) {
+            self.error("momentum", &e);
+            return;
+        }
+        if let Err(e) = self
+            .chain
+            .update_cache(&insert, &detailed, changes.as_ref())
+        {
+            self.error("cache", &e);
+        }
+        insert.unlock();
+        // As in `BroadcasterImpl::create_momentum`: what goes on the wire is read from the store.
+        let store = self
+            .chain
+            .get_frontier_momentum_store()
+            .expect("frontier store");
+        match store.prefetch_momentum(&momentum) {
+            Ok(detailed) => *self.produced.lock().unwrap() = Some(detailed),
+            Err(e) => self.error("prefetch", &e),
+        }
+    }
+
+    fn create_account_block(&self, transaction: AccountBlockTransaction) -> Result<(), ChainError> {
+        let insert = self.chain.acquire_insert("execdiff create-account-block");
+        let header = format!("{:?}", transaction.block.header());
+        let added = self
+            .chain
+            .add_account_block_transaction(&insert, transaction);
+        insert.unlock();
+        if let Err(e) = &added {
+            self.error(&header, e);
+        }
+        added
+    }
+}
+
+struct Node {
+    core: v1_execution::Node,
+    broadcaster: Arc<LocalBroadcaster>,
+    pillars: Vec<Arc<dyn Manager>>,
+    /// Hash of the send and the reason its contract receive reverted, for the current momentum.
+    reasons: Arc<Mutex<Vec<(Hash, String)>>>,
+    runtime: tokio::runtime::Runtime,
+}
+
+fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
+    decode_hex(v.as_str().ok_or("not a string")?).map_err(|e| e.to_string())
+}
+
+impl Node {
+    fn start(request: &Value) -> Result<Self, String> {
+        let genesis = request["genesis"].as_str().ok_or("genesis missing")?;
+        let core = v1_execution::Node::start(&request["params"], genesis)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_time()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let broadcaster = Arc::new(LocalBroadcaster {
+            chain: Arc::clone(&core.chain),
+            produced: Mutex::default(),
+            errors: Mutex::default(),
+        });
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reasons);
+        let listener: ReceiptListener = Arc::new(
+            move |receipt: &ExecutionReceipt, error: Option<&VmExecError>| {
+                if let Some(e) = error {
+                    sink.lock()
+                        .unwrap()
+                        .push((receipt.send_hash, e.to_string()));
+                }
+            },
+        );
+        let _guard = runtime.enter();
+        let mut pillars: Vec<Arc<dyn Manager>> = Vec::new();
+        for key in request["keys"].as_array().ok_or("keys missing")? {
+            let seed: [u8; 32] = hex_bytes(key)?.try_into().map_err(|_| "seed length")?;
+            let pillar = new_pillar_with_supervisor(
+                Arc::clone(&core.chain),
+                Arc::clone(&core.consensus) as Arc<dyn Consensus>,
+                Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+                Arc::clone(&core.supervisor),
+                Arc::clone(&core.params),
+            );
+            pillar.set_receipt_listener(Some(Arc::clone(&listener)));
+            pillar.set_coin_base(Some(Arc::new(KeyPair::from_seed(seed))));
+            pillar.init().map_err(|e| e.to_string())?;
+            pillar.start().map_err(|e| e.to_string())?;
+            pillars.push(pillar);
+        }
+        drop(_guard);
+        Ok(Self {
+            core,
+            broadcaster,
+            pillars,
+            reasons,
+            runtime,
+        })
+    }
+
+    fn genesis_hash(&self) -> String {
+        encode_hex(
+            Genesis::get_genesis_momentum(&*self.core.chain)
+                .hash
+                .as_bytes(),
+        )
+    }
+
+    /// Lets the pillar worker elected for time `t` make its momentum.
+    fn produce(&self, t: i64) -> Result<Value, String> {
+        let start_time = unix_secs_to_system_time(t);
+        self.core.clock.set_unix(t);
+        self.broadcaster.produced.lock().unwrap().take();
+        self.broadcaster.errors.lock().unwrap().clear();
+        self.reasons.lock().unwrap().clear();
+
+        let producer = self
+            .core
+            .consensus
+            .get_momentum_producer(start_time)
+            .map_err(|e| e.to_string())?;
+        let pillar = self
+            .pillars
+            .iter()
+            .find(|p| p.get_coin_base() == Some(producer));
+        let pillar = Arc::clone(pillar.ok_or_else(|| format!("no key for producer {producer}"))?);
+        let event = ProducerEvent {
+            start_time,
+            end_time: start_time + Duration::from_secs(10),
+            producer,
+            name: String::new(),
+        };
+        let (done, finished) = mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            if let Some(task) = pillar.process(event).await {
+                task.wait().await;
+            }
+            let _ = done.send(());
+        });
+        finished.recv().map_err(|_| "the producer task panicked")?;
+
+        let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
+        let Some(detailed) = self.broadcaster.produced.lock().unwrap().take() else {
+            return Err(format!("nothing produced; errors {errors:?}"));
+        };
+        let wire = encode_detailed_momentum(&detailed).map_err(|e| e.to_string())?;
+        let reasons: Vec<Value> = std::mem::take(&mut *self.reasons.lock().unwrap())
+            .into_iter()
+            .map(|(send, reason)| json!([encode_hex(send.as_bytes()), reason]))
+            .collect();
+        Ok(json!({"ok": true, "m": encode_hex(&wire), "reasons": reasons, "pool_errors": errors}))
+    }
+
+    /// What this node generates for the send that contract receive `block` answers.
+    fn generated(&self, block: &AccountBlock) -> Result<Value, String> {
+        let store = self
+            .core
+            .chain
+            .get_frontier_momentum_store()
+            .ok_or("no frontier store")?;
+        let send = store
+            .get_account_block_by_hash(block.from_block_hash)
+            .map_err(|e| e.to_string())?;
+        let execution = self
+            .core
+            .supervisor
+            .generate_auto_receive(&send.ok_or("send not found")?)
+            .map_err(|e| e.to_string())?;
+        let made = &execution.transaction.block;
+        let descendants: Vec<Value> = made
+            .descendant_blocks
+            .iter()
+            .map(|d| {
+                json!({
+                    "to": d.to_address.to_string(), "zts": d.token_standard.to_string(),
+                    "amount": d.amount.to_string(), "data": encode_hex(&d.data),
+                })
+            })
+            .collect();
+        let changes = execution.transaction.changes.iter().flat_map(|c| c.iter());
+        let patch: Vec<Value> = changes
+            .map(|(k, v)| json!([encode_hex(k), v.map(encode_hex)]))
+            .collect();
+        Ok(json!({
+            "same": made.hash == block.hash && made.changes_hash == block.changes_hash,
+            "cause": execution.returned_error.as_ref().map(ToString::to_string),
+            "gen": {
+                "hash": encode_hex(made.hash.as_bytes()),
+                "changes_hash": encode_hex(made.changes_hash.as_bytes()),
+                "data": encode_hex(&made.data),
+                "descendants": descendants,
+            },
+            "patch": patch,
+        }))
+    }
+
+    /// Applies the blocks of a refused momentum one by one to the pool and reports, for every
+    /// contract receive, what this node generates for the same send.
+    fn explain(&self, wire: &[u8]) -> Result<Value, String> {
+        let detailed = decode_detailed_momentum(wire).map_err(|e| format!("decode: {e}"))?;
+        let mut rows = Vec::new();
+        for block in &detailed.account_blocks {
+            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+                continue; // applied with the receive it belongs to
+            }
+            let mut row = json!({});
+            if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE {
+                row = self
+                    .generated(block)
+                    .unwrap_or_else(|e| json!({ "gen_err": e }));
+            }
+            row["block"] = json!(encode_hex(block.hash.as_bytes()));
+            row["addr"] = json!(block.address.to_string());
+            row["type"] = json!(block.block_type);
+            match self.core.supervisor.apply_block(&mut block.clone()) {
+                Ok(transaction) => {
+                    let insert = self.core.chain.acquire_insert("execdiff explain");
+                    if let Err(e) = self
+                        .core
+                        .chain
+                        .add_account_block_transaction(&insert, transaction)
+                    {
+                        row["pool_err"] = json!(e.to_string());
+                    }
+                    rows.push(row);
+                }
+                Err(e) => {
+                    row["apply_err"] = json!(e.to_string());
+                    rows.push(row);
+                    break;
+                }
+            }
+        }
+        Ok(json!(rows))
+    }
+
+    fn dump(&self, path: &str) -> Result<u64, String> {
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        let mut written = Ok(());
+        let entries = self.core.dump(|line| {
+            if written.is_ok() {
+                written = out.write_all(line.as_bytes());
+            }
+        })?;
+        written
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
+        Ok(entries)
+    }
+
+    fn answer(&self, request: &Value) -> Result<Value, String> {
+        let time = || request["t"].as_i64().ok_or("t missing");
+        match request["op"].as_str().unwrap_or_default() {
+            "submit" => self
+                .core
+                .submit(&hex_bytes(&request["block"])?)
+                .map(|()| json!({"ok": true})),
+            "produce" => self.produce(time()?),
+            "import" => self
+                .core
+                .import(&hex_bytes(&request["m"])?)
+                .map(|()| json!({"ok": true})),
+            "dump" => self
+                .dump(request["path"].as_str().ok_or("path missing")?)
+                .map(|entries| json!({"ok": true, "n": entries})),
+            "explain" => self
+                .explain(&hex_bytes(&request["m"])?)
+                .map(|rows| json!({"ok": true, "blocks": rows})),
+            op => Err(format!("unknown op {op}")),
+        }
+    }
+}
+
+fn main() {
+    let log_dir = ScratchDir::new("execdiff-log").expect("log directory");
+    let _logs = zenon_common::logs::init_logging(log_dir.path(), "crit");
+    // Not stdout: the node prints notices there.
+    let mut answers = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/3")
+        .expect("fd 3");
+    let mut node: Option<Node> = None;
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.expect("stdin")).expect("JSON request");
+        let answer = match request["op"].as_str() {
+            Some("quit") => break,
+            Some("init") => Node::start(&request).map(|started| {
+                let genesis = started.genesis_hash();
+                node = Some(started);
+                json!({"ok": true, "genesis": genesis})
+            }),
+            _ => node
+                .as_ref()
+                .ok_or("init comes first".to_string())
+                .and_then(|n| n.answer(&request)),
+        };
+        let answer = answer.unwrap_or_else(|e| json!({"ok": false, "err": e}));
+        writeln!(answers, "{answer}")
+            .and_then(|()| answers.flush())
+            .expect("answer");
+    }
+    // The store is in memory: there is nothing to shut down in order.
+    std::process::exit(0);
+}

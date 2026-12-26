@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Runs many chains and reports every one that does not agree.
+
+  batch.py                       the standard set: 493 chains, about 12 minutes with 4 jobs
+  batch.py --match 'boundary'    only the runs whose name matches the regular expression
+  batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
+  batch.py --list                print the runs instead of starting them
+
+Exit codes: 0 all agree, 3 at least one chain diverged, 2 at least one harness error.
+"""
+import argparse
+import random
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+PRE = "A2,B2,H2,P2"
+ALL = "A2,B2,H2,P2,L2,D2,R2,E2"
+PRODUCERS = ("go", "rust")
+
+# Spork sets of the scripted chains: a letter and the height from which the spork is active.
+SPORK_SETS = [
+    "none", "A2", "H2", "P2", "B2", "L2", "D2", "R2", "E2", "A2,B2", "A2,B2,H2", PRE, ALL,
+    "A2,B2,H2,P2,D2,E2", "A2,B2,H2,P2,D2,R2", "A2,B2,H2,P2,L2,R2,E2",
+    *(f"{PRE},D{h},E{h + 20},R{h + 40}" for h in (60, 200, 400, 700, 1000, 1300)),
+    "A20,B40,H60,P80,L100,D300,R500,E600",
+]
+# One spork is created and activated by contract calls while the chain runs, alone or as the last.
+LIVE = [("none", c) for c in "AHPBLDRE"] + [
+    (",".join(s for s in ALL.split(",") if s[0] != c), c) for c in "AHPBLDRE"
+]
+
+
+def random_sporks(rng):
+    """Every spork from the start, all of them at one of a few heights, or any subset anywhere."""
+    kind = rng.randrange(4)
+    if kind == 0:
+        return "A2,B2,H2,P2,D2,R2,E2"
+    if kind == 1:
+        return ",".join(f"{c}2" for c in "AHPBLDRE" if rng.random() < 0.7) or "none"
+    if kind == 2:
+        late = [f"{c}{rng.randrange(20, 340)}" for c in "DREL" if rng.random() < 0.8]
+        return ",".join([PRE] + late)
+    return ",".join(f"{c}{rng.randrange(2, 340)}" for c in "AHPBLDRE" if rng.random() < 0.8) or "none"
+
+
+def standard():
+    for mode in ("scenario", "boundary"):
+        for producer in PRODUCERS:
+            sets = [(sporks, sporks) for sporks in SPORK_SETS]
+            sets += [(f"{sporks}-live{live}", f"{sporks} -live {live}") for sporks, live in LIVE]
+            for i, (name, sporks) in enumerate(sets):
+                gossip = " -gossip" if i % 3 == 0 else ""
+                flags = f"-mode {mode} -producer {producer} -sporks {sporks}{gossip}"
+                yield f"{mode}-{name}-{producer}", flags
+    for i in range(160):
+        rng = random.Random(1000 + i)
+        extra = " -gossip" if i % 5 == 0 else ""
+        extra += " -dump-every 50" if i % 7 == 0 else ""
+        producer = PRODUCERS[i % 2]
+        flags = f"-mode random -n 400 -seed {1000 + i} -producer {producer} -sporks {random_sporks(rng)}"
+        yield f"random-{1000 + i}-{producer}", flags + extra
+    seed = 5000
+    for focus in ("bridge", "rewards", "govern"):
+        for sporks in (PRE, "A2,B2,H2,P2,D2,R2,E2", f"{PRE},D150,E170,R190"):
+            for producer in PRODUCERS:
+                for _ in range(6):
+                    seed += 1
+                    flags = f"-mode random -focus {focus} -n 400 -seed {seed} -producer {producer}"
+                    yield f"focus-{focus}-{seed}-{producer}", f"{flags} -sporks {sporks}"
+    for i in range(10):
+        sporks = (PRE, ALL, f"{PRE},D200,R210,E220", "none")[i // 2 % 4]
+        producer = PRODUCERS[i % 2]
+        mode = "scenario" if i >= 8 else f"random -n 400 -seed {8000 + i}"
+        name = f"mainnet-{i}-{producer}"
+        yield name, f"-profile mainnet -mode {mode} -producer {producer} -sporks {sporks}"
+    for producer in PRODUCERS:
+        yield f"pow-{producer}", f"-mode pow -producer {producer} -sporks {PRE},D50,R60,E70"
+    for i in range(16):
+        sporks = (PRE, "A2,B2,H2,P2,D2,R2,E2", f"{PRE},D150,E170,R190", ALL)[i // 2 % 4]
+        producer = PRODUCERS[i % 2]
+        flags = f"-mode random -n 400 -pow 30 -seed {9000 + i} -producer {producer}"
+        yield f"random-pow-{9000 + i}-{producer}", f"{flags} -sporks {sporks}"
+    for i in range(40):
+        sporks = (PRE, ALL, f"{PRE},D60,R70,E80", "none")[i % 4]
+        flags = f"-mode random -n {400 if i % 5 == 0 else 100} -forge 100 -seed {7000 + i}"
+        yield f"forge-{7000 + i}", f"{flags} -sporks {sporks}"
+    # Blocks that pay too little while the work price is raised; -n keeps the run from ending early.
+    flags = "-mode pow -n 100000 -forge 100 -forge-kinds ^user-cheap$"
+    yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--match", default="")
+    parser.add_argument("--file", type=Path)
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+
+    runs = list(standard())
+    if args.file:
+        lines = args.file.read_text().splitlines()
+        runs = [tuple(line.split(None, 1)) for line in lines if line.strip()]
+    runs = [r for r in runs if re.search(args.match, r[0])]
+    if args.list:
+        for name, flags in runs:
+            print(name, flags)
+        return 0
+    script = Path(__file__).resolve().with_name("run.sh")
+
+    def start(run):
+        name, flags = run
+        done = subprocess.run([script, name, *flags.split()], capture_output=True, text=True)
+        lines = (done.stdout + done.stderr).strip().splitlines()
+        return name, flags, done.returncode, lines[-1] if lines else "no output"
+
+    diverged = errors = 0
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for name, flags, code, last in pool.map(start, runs):
+            if code == 0 and last.startswith("AGREE"):
+                continue
+            diverged += code == 3
+            errors += code != 3
+            print(f"{name}: exit {code}\n  flags: {flags}\n  {last[:600]}", flush=True)
+    print(f"{len(runs)} chains: {len(runs) - diverged - errors} agree, {diverged} diverged, {errors} errors")
+    return 2 if errors or not runs else 3 if diverged else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,132 @@
+# `execdiff` — execution differential against go-zenon-v1
+
+Runs one chain on two complete nodes, go-zenon-v1 and zenon-rs, and compares everything a momentum
+commits to. The reference is go-zenon-v1 at commit `5bc3368fc87ada94394dfddb98320757bac3db65`
+(`build.sh` pins it). There is no copy of go-zenon-v1 in this repository.
+
+## What a run proves
+
+A Go driver writes the user blocks. One node (`-producer go` or `rust`) makes every momentum with its
+real pillar worker, and the other node imports it, so the importer executes every contract receive
+again. A run agrees only if
+
+- the importer accepts every momentum: same contract receives, sends, data, plasma and prices, same
+  `ChangesHash` of every block and momentum;
+- the complete state (every key and value) is the same at the end, and every N momentums with
+  `-dump-every N`;
+- with `-gossip`, both nodes give the same accept or refuse verdict on every user block;
+- with `-forge P`, both nodes give the same verdict on altered copies of P percent of the momentums,
+  and still accept the genuine momentum after refusing them.
+
+It does not prove that both nodes refuse for the same reason. The reasons of forged momentums are
+counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.
+
+Not covered: networking and sync, RPC, reorganisations, the wallet, and mainnet history. The state is
+in memory, and time and random numbers come from the driver, so equal flags give an equal chain.
+
+## Build and run
+
+```sh
+./build.sh /path/to/go-zenon-v1        # any checkout that contains the pinned commit; only read
+./run.sh try -mode boundary -sporks A2,B2,H2,P2
+./batch.py                             # the standard set, about 12 minutes with 4 jobs
+./mutate.py                            # changes the Go code in 20 places: 18 must be noticed, 2 change nothing here
+```
+
+Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`). `JOBS` limits the build. Go fetches
+its toolchain and modules as usual; with `GOPROXY=off` they have to be in the module cache.
+
+`EXECDIFF_RSNODE=<binary>` runs the same chains with another build of `rsnode`, for example one of
+another branch.
+
+| Exit code of `run.sh` and `batch.py` | Meaning |
+| --- | --- |
+| 0 | the nodes agree |
+| 3 | the nodes disagree; the last line says where |
+| 2 | the harness itself failed, so the run says nothing |
+
+A run that disagrees keeps its chain. This imports it again and explains the first block on which the
+nodes differ (generated block, revert reason and changed keys of both sides):
+
+```sh
+./run.sh <same name> -mode replay
+```
+
+### Flags
+
+| Flag | Meaning |
+| --- | --- |
+| `-mode boundary` | scripted chain at the limits of every contract method: amounts, times, counts, overflows |
+| `-mode scenario` | scripted chain with one normal life cycle of every contract |
+| `-mode random -n 400 -seed S` | random calls to all contracts; `-focus bridge\|rewards\|govern` weights a few of them |
+| `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
+| `-mode known -case C` | the smallest chain for a recorded difference, see below |
+| `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
+| `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
+| `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
+| `-sporks A2,D80` | a spork letter and the height from which it is active |
+| `-live D` | this spork is created and activated by contract calls while the chain runs |
+| `-profile mainnet` | mainnet delays and epoch length instead of short ones |
+
+Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` Libp2p,
+`D` DynamicPlasma, `R` embedded refund, `E` epoch reward terms.
+
+### Forged momentums
+
+A forgery is a real momentum with one change: a block is left out, repeated, moved or altered, a header
+field differs, or bytes that no hash covers. The driver gives it the prices and the `ChangesHash` that Go
+computes for the new content and seals it with the key of its pillar, so the change itself has to be
+noticed. Go judges it without a commit. The first forgery that both nodes accept after a random height
+ends the run, because the Rust node is then on another chain.
+
+This is weaker than it looks. Rust checks many things twice, before and during execution, and equal
+verdicts do not show that the first check works. Six content checks were removed from Rust one at a time:
+
+- the price comparison (`fusion-price`) and the price floor (`user-cheap`, only with `-mode pow`, where
+  the work price rises) change a verdict and are noticed;
+- a send that no receive emits, gaps in an account chain and stale acknowledgements are refused later
+  anyway, so only the reason changes;
+- the rule not to remember a verdict on a tampered body has no effect here, because Rust remembers all
+  served bytes and the genuine momentum has other bytes. Unit tests in `zenon-protocol` cover it.
+
+### Known cases
+
+`-mode known -case <C>` reaches a recorded difference with the fewest calls. Such a run fails until
+zenon-rs has the fix. In the standard set `random-1009-rust` meets case `1.2a` by itself and fails until then.
+
+| Case | Subject | Sporks |
+| --- | --- | --- |
+| `1.1` | `RemoveTokenPair` with the zero token standard | with `D2` |
+| `1.2a`, `1.2b` | the token pair changes between `UnwrapToken` and `Redeem` | with `D2` |
+| `1.3` | bridge signature with trailing bytes, received after the spork | with `D80` |
+| `1.5` | the work price passes 2^63 | with `D2` |
+| `1.7` | genesis with an empty legacy pillar entry (both nodes refuse it) | any |
+| `1.8` | time challenge whose end does not fit into 64 bits (needs a delay near 2^64, which no network uses) | without `D` |
+
+Do not combine `-pow` with `-gossip` before zenon-rs has go-zenon-v1 #146: its pool still admits user
+blocks that pay less than the price floor. Such a block never enters a momentum.
+
+## The chains in the repository
+
+`testdata/execution_chains/` holds four chains that the unchanged reference code made.
+`crates/zenon-node/tests/v1_execution_chains.rs` imports them without Go and compares accept or refuse,
+every `ChangesHash` and the SHA3-256 of the final state. The chains call every contract method except
+`bridge.Emergency`, which only `-mode scenario` calls. `scripts/mutations/v1_execution.json` lists
+changes to the Rust contracts that these tests catch.
+
+```sh
+./vectors.sh            # write them again
+./vectors.sh --check    # generate them in a temporary directory and compare
+```
+
+A `.chain` file is a list of records: one byte kind (1 a momentum, 2 a user block that Go refuses at
+this point), the length as big-endian `u32`, and the wire bytes. The `.json` file next to it has the
+genesis, the parameters, the counts and the hash of the final state.
+
+## Files
+
+| Path | Content |
+| --- | --- |
+| `driver/` | the Go driver; `build.sh` compiles it inside the exported go-zenon-v1 module because it uses internal packages |
+| `rsnode/` | the Rust node, a crate outside the workspace; its core is `crates/zenon-node/tests/v1_execution/mod.rs` |
+| `hook.py` | build overlay that reports why Go reverted a call; it changes no behaviour, and `vectors.sh` does not use it |
