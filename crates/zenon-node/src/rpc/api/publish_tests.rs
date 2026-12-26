@@ -479,12 +479,15 @@ fn publish_gives_up_on_a_reorg_that_does_not_end() {
     let block = signed_send(&z, &g::USER1, 1);
     let ledger = ledger(&z).with_publish_limits(Duration::from_millis(50), 1);
 
-    failed_reorg(&chain, frontier(&chain), || {
-        // Twice, as the slot has to be given back too.
-        for _ in 0..2 {
-            assert_eq!(publish(&ledger, &block), Err(REORG_IN_PROGRESS.to_owned()));
-        }
-        assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+    thread::scope(|scope| {
+        failed_reorg(&chain, frontier(&chain), || {
+            // Twice, as the slot has to be given back too.
+            for _ in 0..2 {
+                let published = Publishing::start(scope, || publish(&ledger, &block));
+                assert_eq!(published.answer(), Err(REORG_IN_PROGRESS.to_owned()));
+            }
+            assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+        });
     });
     assert_eq!(publish(&ledger, &block), Ok(()));
     z.stop_panic();
