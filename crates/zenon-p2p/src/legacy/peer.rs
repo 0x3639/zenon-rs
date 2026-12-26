@@ -13,7 +13,7 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_common::logs::targets;
 use zenon_common::rlp::{self, RlpError};
-use zenon_common::zdebug;
+use zenon_common::{zdebug, zerror};
 
 use super::server::Conn;
 use crate::discover::NodeId;
@@ -226,12 +226,11 @@ impl LegacyPeer {
 
         for proto in self.running.values() {
             let me = Arc::clone(self);
-            let session = (proto.protocol.run)(
-                Arc::clone(self) as Arc<dyn Peer>,
-                Arc::clone(proto) as Arc<dyn MsgReadWriter>,
-            );
+            let run = Arc::clone(&proto.protocol.run);
+            let rw = Arc::clone(proto) as Arc<dyn MsgReadWriter>;
             tasks.spawn(async move {
-                let reason = match session.await {
+                let peer = Arc::clone(&me) as Arc<dyn Peer>;
+                let reason = match run(peer, rw).await {
                     Ok(()) => DiscReason::REQUESTED,
                     Err(err) => {
                         zdebug!(target: targets::P2P, peer = %me, error = %err, "protocol error");
@@ -242,7 +241,15 @@ impl LegacyPeer {
             });
         }
 
-        let err = end_rx.recv().await.expect("we hold a sender");
+        let err = tokio::select! {
+            biased;
+            err = end_rx.recv() => err.expect("we hold a sender"),
+            // A task that does not panic says why it ends.
+            Some(Err(panic)) = tasks.join_next() => {
+                zerror!(target: targets::P2P, peer = %self, error = %panic, "peer task panicked");
+                P2pError::Disc(DiscReason::SUBPROTOCOL_ERROR)
+            }
+        };
         zdebug!(target: targets::P2P, peer = %self, error = %err, "session ends");
         let (reason, farewell) = match err {
             P2pError::RemoteDisc(reason) => (reason, None),
@@ -398,6 +405,7 @@ mod tests {
     use crate::legacy::rlpx::Rlpx;
     use crate::legacy::server::Transport;
     use crate::message::{send, BoxFuture, MsgReader};
+    use crate::protocol::ProtocolRunFn;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -565,6 +573,29 @@ mod tests {
         while !cond() {
             assert!(tokio::time::Instant::now() < deadline, "wait_for timed out");
             tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The remote side is told the same as when a protocol fails.
+    #[tokio::test]
+    async fn a_protocol_that_panics_ends_the_session() {
+        let runs: [ProtocolRunFn; 2] = [
+            Arc::new(|_, _| Box::pin(async { panic!("while it runs") })),
+            Arc::new(|_, _| panic!("before it runs")),
+        ];
+        for run in runs {
+            let proto = Protocol {
+                name: "tst".into(),
+                version: 1,
+                length: 1,
+                run,
+            };
+            let caps = vec![Cap::new("tst", 1)];
+            let tr = HeldTransport::new();
+            let (_, done) = run_test_peer(tr, None, caps, vec![proto]).await;
+            let reason = tokio::time::timeout(TEST_TIMEOUT, done).await;
+            let reason = reason.expect("session goes on").expect("run panicked");
+            assert_eq!(reason, DiscReason::SUBPROTOCOL_ERROR);
         }
     }
 

@@ -443,10 +443,12 @@ impl Running {
         }
         let (running, node) = (Arc::clone(self), node.clone());
         let started = self.tasks.spawn(async move {
-            if !running.connect(&node).await {
-                let now = running.cfg.clock.now();
-                running.state.lock().dials.failed(id, now);
-            }
+            let mut dial = DialUnderWay {
+                running,
+                id,
+                admitted: false,
+            };
+            dial.admitted = dial.running.connect(&node).await;
         });
         if !started {
             self.state.lock().dials.abandon(id);
@@ -458,6 +460,7 @@ impl Running {
     async fn connect(self: &Arc<Self>, node: &Node) -> bool {
         let addr = node.tcp_addr();
         // Held for the session: the slots bound the outbound connections, not just the dials.
+        // Any number of dials may wait for one, as in go-zenon-v1.
         let connected = async {
             let slot = self.dial_slots.acquire().await.ok()?;
             let stream = timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await;
@@ -509,16 +512,18 @@ impl Running {
             return false;
         };
         drop(pending);
+        let mut admitted = AdmittedPeer {
+            running: self,
+            peer,
+            reason: None,
+        };
+        let peer = &admitted.peer;
         if let Some(hook) = &self.cfg.new_peer_hook {
-            hook(Arc::clone(&peer)).await;
+            hook(Arc::clone(peer)).await;
         }
         let reason = peer.run().await;
         zdebug!(target: targets::P2P, peer = %peer, reason = %reason, "Removed legacy peer");
-        let mut state = self.state.lock();
-        state.peers.remove(&peer.id());
-        if will_recur(reason) {
-            state.dials.failed(peer.id(), self.cfg.clock.now());
-        }
+        admitted.reason = Some(reason);
         true
     }
 
@@ -579,6 +584,43 @@ impl Running {
         let ips: Vec<IpAddr> = inbound.filter_map(|p| p.remote_addr().ip()).collect();
         ips.len() < max_inbound(self.cfg.min_peers, self.cfg.max_peers)
             && (is_exempt_ip(ip) || ips.iter().filter(|&&i| i == ip).count() < MAX_INBOUND_PER_IP)
+    }
+}
+
+/// A dial between [`Dials::start`] and the end of its connection. Without an admitted peer by then
+/// it has failed, even if it panicked.
+struct DialUnderWay {
+    running: Arc<Running>,
+    id: NodeId,
+    admitted: bool,
+}
+
+impl Drop for DialUnderWay {
+    fn drop(&mut self) {
+        if !self.admitted {
+            let now = self.running.cfg.clock.now();
+            self.running.state.lock().dials.failed(self.id, now);
+        }
+    }
+}
+
+/// Takes an admitted peer off the list when its connection ends, even by a panic.
+struct AdmittedPeer<'a> {
+    running: &'a Running,
+    peer: Arc<LegacyPeer>,
+    /// Why the session ended.
+    reason: Option<DiscReason>,
+}
+
+impl Drop for AdmittedPeer<'_> {
+    fn drop(&mut self) {
+        let id = self.peer.id();
+        let now = self.running.cfg.clock.now();
+        let mut state = self.running.state.lock();
+        state.peers.remove(&id);
+        if self.reason.is_some_and(will_recur) {
+            state.dials.failed(id, now);
+        }
     }
 }
 
@@ -699,6 +741,7 @@ mod tests {
     mod admission;
     mod dialing;
     mod listening;
+    mod panics;
     mod reasons;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
