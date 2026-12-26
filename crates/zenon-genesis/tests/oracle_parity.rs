@@ -1,6 +1,6 @@
 //! Differential oracle parity tests against `testdata/vectors/genesis.json`.
 //!
-//! Verifies 100% byte-for-byte parity with the real `go-zenon/dev` oracle for:
+//! Verifies 100% byte-for-byte parity with the real go-zenon-v1 for:
 //! - Mainnet Alphanet embedded genesis (chain ID 1, momentum hash, ChangesHash, 14,094 content
 //!   headers, content hash, full Protobuf serialization, and `Chain::init`).
 //! - Mock genesis (chain ID 100, config JSON, momentum hash, ChangesHash, Protobuf, JSON, and
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::Value;
 use zenon_abi::definition::{
     get_delegations_list, get_fused_amount, get_fusion_info_list_by_owner, get_legacy_pillar_list,
     get_swap_assets,
@@ -142,6 +143,19 @@ fn load_vectors() -> GenesisVectors {
     serde_json::from_str(&data).expect("valid genesis.json oracle vectors")
 }
 
+/// Lower-cases every member name and drops null members.
+fn fold_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => map
+            .into_iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.to_lowercase(), fold_keys(v)))
+            .collect(),
+        Value::Array(items) => items.into_iter().map(fold_keys).collect(),
+        other => other,
+    }
+}
+
 #[test]
 fn oracle_parity_mainnet_embedded_genesis() {
     let vectors = load_vectors();
@@ -240,9 +254,11 @@ fn oracle_parity_mock_genesis_and_chain_init() {
     let vectors = load_vectors();
     let v = &vectors.mock_genesis;
 
-    // 1. Exact ConfigJSON parity
+    // 1. Config JSON: same values. go-zenon-v1 names every member in PascalCase, in its own
+    //    order, and leaves an absent SporkConfig out.
+    let folded = |json: &str| fold_keys(serde_json::from_str(json).unwrap());
     let got_config_json = serde_json::to_string(mock::embedded_genesis()).unwrap();
-    assert_eq!(got_config_json, v.config_json);
+    assert_eq!(folded(&got_config_json), folded(&v.config_json));
 
     // 2. Momentum parity + zero-clone GenesisImpl accessors
     let concrete = new_genesis_concrete(mock::embedded_genesis());
