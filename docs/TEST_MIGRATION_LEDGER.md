@@ -906,3 +906,4 @@ New: `request_budget::tests::{admit_or_pace_waits_borrows_or_refuses, settle_pos
 | Finding | Test |
 |---|---|
 | Once a gossip message had spent its time, every further block waited up to 5 s again for an insert lock that others held | `chain_bridge::tests::a_gossip_message_waits_for_the_insert_lock_only_once`, `account_pool::reorg_tests::admission_without_waiting_tries_the_insert_lock_once` (zenon-chain) |
+| Nothing ended the work on a gossip message once its peer was gone or the node stopped, and the stop waited for it | `chain_bridge::tests::{a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager, a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager}` |

@@ -22,6 +22,7 @@ use zenon_chain::{
     AdmissionAttempt, AdmissionWaitPolicy, Chain, ChainError, Genesis, InsertGuard, PriceGrace,
     RemovedMomentum, MAX_ADMISSION_REORG_WAIT,
 };
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::lru::LruMap;
 use zenon_common::storage::KvRead;
@@ -1293,22 +1294,28 @@ impl ChainBridgeImpl {
     }
 
     /// Admits what it can of a gossip message, waiting `max_wait` in all however many blocks the
-    /// message has (`admitDeferredTxBatch`).
+    /// message has, and only until `cancel` fires (`admitDeferredTxBatch`).
     fn admit_gossip(
         &self,
         blocks: &[AccountBlock],
         max_wait: Duration,
+        cancel: &CancellationToken,
     ) -> Result<(), ProtocolError> {
         let deadline = StdInstant::now() + max_wait;
         // One gossip message carries blocks of unrelated accounts, so a block that
         // fails says nothing about the ones behind it.
         let mut first_err: Option<ProtocolError> = None;
         for block in blocks {
+            if cancel.is_cancelled() {
+                first_err.get_or_insert(ChainError::AdmissionCancelled.into());
+                break;
+            }
             if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
                 continue;
             }
             let policy = AdmissionWaitPolicy {
                 max_wait: deadline.saturating_duration_since(StdInstant::now()),
+                cancel: Some(cancel),
                 ..AdmissionWaitPolicy::default()
             };
             let admitted = self
@@ -1329,8 +1336,12 @@ impl ChainBridgeImpl {
 }
 
 impl TxPool for ChainBridgeImpl {
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), ProtocolError> {
-        self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT)
+    fn add_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), ProtocolError> {
+        self.admit_gossip(blocks, MAX_ADMISSION_REORG_WAIT, cancel)
     }
 
     fn get_transactions(&self) -> Vec<AccountBlock> {

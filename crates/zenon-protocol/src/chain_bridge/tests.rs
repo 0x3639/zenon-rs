@@ -7,6 +7,7 @@ use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use zenon_abi::definition::Spork;
 use zenon_chain::{AdmissionWaitPolicy, Chain, ChainError, Genesis, MomentumEventListener};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, DEFAULT_MAX_ACCOUNT_BLOCKS_IN_MOMENTUM};
@@ -29,7 +30,7 @@ use zenon_nom::{
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_SEND,
 };
-use zenon_p2p::DiscReason;
+use zenon_p2p::{DiscReason, Msg, MsgWriter};
 use zenon_store::{
     FlushPolicy, HeightLog, HeightLogConfig, MemEngine, Patch, StateBackend, StateSnapshot,
     StoreConfig, StoreError, VersionedStore, WriteBatch,
@@ -44,7 +45,9 @@ use crate::attribution::BatchAttribution;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
-use crate::tests::new_stub_peer;
+use crate::peer::Peer;
+use crate::protocol::TX_MSG;
+use crate::tests::{new_stub_peer, StubP2pPeer};
 
 // ---------------------------------------------------------------------------
 // Test doubles: AcceptAllConsensus, RecordingFatalHandler
@@ -1132,7 +1135,7 @@ fn add_account_blocks_refuses_stale_embedded_ack_gap() {
 
     let err = f
         .bridge
-        .add_account_blocks(&[stale_embedded])
+        .add_account_blocks(&[stale_embedded], &CancellationToken::new())
         .expect_err("stale embedded account block must return policy error");
     assert!(
         err.to_string()
@@ -1154,7 +1157,10 @@ fn add_account_blocks_continues_past_a_block_that_fails_verification() {
 
     let err = f
         .bridge
-        .add_account_blocks(&[before.clone(), forged.clone(), after.clone()])
+        .add_account_blocks(
+            &[before.clone(), forged.clone(), after.clone()],
+            &CancellationToken::new(),
+        )
         .expect_err("the forged block's error is still reported");
     assert!(
         err.to_string()
@@ -1186,12 +1192,15 @@ fn add_account_blocks_continues_past_a_block_the_pool_refuses() {
         (rival, pooled)
     };
     f.bridge
-        .add_account_blocks(std::slice::from_ref(&pooled))
+        .add_account_blocks(std::slice::from_ref(&pooled), &CancellationToken::new())
         .expect("first block");
 
     let err = f
         .bridge
-        .add_account_blocks(&[rival.clone(), forged, after.clone()])
+        .add_account_blocks(
+            &[rival.clone(), forged, after.clone()],
+            &CancellationToken::new(),
+        )
         .expect_err("the refusal is still reported");
     assert!(
         !err.to_string()
@@ -1221,7 +1230,11 @@ fn add_account_blocks_leaves_the_insert_lock_to_others() {
     message.push(last.clone());
 
     thread::scope(|scope| {
-        scope.spawn(|| f.bridge.add_account_blocks(&message).expect_err("forged"));
+        scope.spawn(|| {
+            f.bridge
+                .add_account_blocks(&message, &CancellationToken::new())
+                .expect_err("forged")
+        });
         // The lock that is free after the first block came in was so before the last one did.
         loop {
             let insert = f.chain.acquire_insert("a momentum arrives");
@@ -1252,7 +1265,10 @@ fn add_account_blocks_waits_for_a_reorg() {
         .rollback_side_chain(&insert, f.momentum_at(2).identifier())
         .expect("rollback");
     let refused = thread::scope(|scope| {
-        let gossip = scope.spawn(|| f.bridge.add_account_blocks(&message));
+        let gossip = scope.spawn(|| {
+            f.bridge
+                .add_account_blocks(&message, &CancellationToken::new())
+        });
         while f.chain.account_pool().admissions_waiting_on_reorg() == 0 {
             assert!(!gossip.is_finished(), "did not wait for the reorg");
             thread::sleep(StdDuration::from_millis(1));
@@ -1281,7 +1297,9 @@ fn a_gossip_message_waits_for_the_insert_lock_only_once() {
 
     let insert = f.chain.acquire_insert("a long import");
     let started = Instant::now();
-    let refused = f.bridge.admit_gossip(&message, max_wait);
+    let refused = f
+        .bridge
+        .admit_gossip(&message, max_wait, &CancellationToken::new());
     let waited = started.elapsed();
     drop(insert);
 
@@ -1295,9 +1313,88 @@ fn a_gossip_message_waits_for_the_insert_lock_only_once() {
 
     // Without any time to wait, a free lock is still taken.
     f.bridge
-        .admit_gossip(&message, StdDuration::ZERO)
+        .admit_gossip(&message, StdDuration::ZERO, &CancellationToken::new())
         .expect("nobody holds the insert lock");
     assert!(message.iter().all(|block| f.in_pool(block)));
+}
+
+/// Starts to serve a gossip message with `blocks`, lets `peer_leaves` or the stop of the manager
+/// follow once `begun`, and returns after the work on the message has ended.
+async fn end_gossip_early(
+    f: &BridgeFixture,
+    blocks: &[AccountBlock],
+    peer_leaves: bool,
+    begun: impl Fn() -> bool,
+) {
+    let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
+    let (remote, local) = zenon_p2p::msg_pipe();
+    let peer = Arc::new(Peer::new(1, 1, StubP2pPeer::new(1), local));
+    let payload = zenon_nom::encode_account_blocks(blocks).expect("encode");
+    let message = Msg::with_declared_size(TX_MSG, payload.len() as u32, payload);
+    let served = {
+        let pm = Arc::clone(&pm);
+        tokio::spawn(async move { pm.handle_msg(&peer).await })
+    };
+    remote.write_msg(message).await.expect("send");
+    while !begun() {
+        assert!(!served.is_finished(), "the message is done already");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    if peer_leaves {
+        remote.close();
+        served.await.unwrap().expect("no fault of the peer");
+    }
+    // Waits for all work on the message.
+    pm.stop().await;
+}
+
+/// The reader of a peer that is gone, and a node that stops, wait for nothing
+/// (`handleTxMsg`, whose context ends with the peer).
+#[tokio::test]
+async fn a_gossip_message_that_waits_ends_with_the_peer_and_with_the_manager() {
+    for peer_leaves in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let block = f.user_send(&USER1, 1);
+
+        let insert = f.chain.acquire_insert("a long reorg");
+        f.bridge
+            .rollback_side_chain(&insert, f.momentum_at(2).identifier())
+            .expect("rollback");
+        let started = Instant::now();
+        end_gossip_early(&f, &[block], peer_leaves, || {
+            f.chain.account_pool().admissions_waiting_on_reorg() > 0
+        })
+        .await;
+        let waited = started.elapsed();
+        assert!(
+            waited < MAX_ADMISSION_REORG_WAIT,
+            "peer leaves: {peer_leaves}, waited {waited:?}"
+        );
+        drop(insert);
+    }
+}
+
+/// Neither do they wait for the blocks that are left in the message.
+#[tokio::test]
+async fn a_gossip_message_ends_between_two_blocks_with_the_peer_and_with_the_manager() {
+    for peer_leaves in [true, false] {
+        let f = BridgeFixture::new();
+        f.insert_momentums_to(3, 10);
+        let first = f.user_send(&USER1, 1);
+        let mut forged = f.user_send(&USER2, 1);
+        forged.signature[0] ^= 1;
+        let last = f.user_send(&USER3, 1);
+        let mut blocks = vec![first.clone()];
+        blocks.extend(std::iter::repeat_n(forged, 5_000));
+        blocks.push(last.clone());
+
+        end_gossip_early(&f, &blocks, peer_leaves, || f.in_pool(&first)).await;
+        assert!(
+            !f.in_pool(&last),
+            "peer leaves: {peer_leaves}, but its whole message was checked"
+        );
+    }
 }
 
 /// What a peer sends that this node refuses is no error of the node.
@@ -1324,7 +1421,7 @@ fn add_account_blocks_logs_a_refused_block_at_debug() {
     );
     with_logger(Arc::clone(&logger), || {
         f.bridge
-            .add_account_blocks(&[forged, stale])
+            .add_account_blocks(&[forged, stale], &CancellationToken::new())
             .expect_err("both refused");
     });
     logger.flush();

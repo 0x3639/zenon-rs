@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration, Instant};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{
@@ -77,7 +78,11 @@ impl MemChain {
 }
 
 impl TxPool for MemChain {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {

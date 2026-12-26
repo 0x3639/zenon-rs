@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use zenon_chain::Genesis;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
@@ -435,7 +436,11 @@ struct RelayStub {
 }
 
 impl TxPool for RelayStub {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -763,7 +768,11 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
 async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
     struct PanicTxBridge;
     impl TxPool for PanicTxBridge {
-        fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+        fn add_account_blocks(
+            &self,
+            _blocks: &[AccountBlock],
+            _cancel: &CancellationToken,
+        ) -> Result<(), Error> {
             panic!("boom-txpool-add");
         }
         fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -869,7 +878,11 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
         tx_notify: Notify,
     }
     impl TxPool for TrailingBridge {
-        fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error> {
+        fn add_account_blocks(
+            &self,
+            blocks: &[AccountBlock],
+            _cancel: &CancellationToken,
+        ) -> Result<(), Error> {
             let mut g = self.added_txs.lock();
             for b in blocks {
                 g.push(b.hash);

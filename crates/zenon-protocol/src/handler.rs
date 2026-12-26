@@ -739,12 +739,21 @@ mod integrated {
                     for tx in &txs {
                         p.mark_transaction(tx.hash);
                     }
-                    let txpool = Arc::clone(&self.txpool);
-                    if let Err(join_err) = self
-                        .tx_tracker
-                        .spawn_blocking(move || txpool.add_account_blocks(&txs))
-                        .await
-                    {
+                    // Ends with the peer, and with the manager, whose stop waits for this work.
+                    let gone = self.quit_sync.child_token();
+                    let mut admission = {
+                        let (txpool, gone) = (Arc::clone(&self.txpool), gone.clone());
+                        self.tx_tracker
+                            .spawn_blocking(move || txpool.add_account_blocks(&txs, &gone))
+                    };
+                    let admitted = tokio::select! {
+                        admitted = &mut admission => admitted,
+                        () = p.until_closed() => {
+                            gone.cancel();
+                            admission.await
+                        }
+                    };
+                    if let Err(join_err) = admitted {
                         if join_err.is_panic() {
                             (self.fatal)(
                                 "protocol txpool import task panicked",

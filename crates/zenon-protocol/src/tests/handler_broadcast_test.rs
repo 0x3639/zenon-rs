@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{timeout, Duration};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
 use zenon_nom::{
@@ -139,7 +140,11 @@ impl MsgReadWriter for StallingRw {}
 struct HasBlockBridge;
 
 impl TxPool for HasBlockBridge {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {

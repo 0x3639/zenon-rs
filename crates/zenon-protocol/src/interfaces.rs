@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use zenon_chain::ChainError;
+use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
@@ -67,7 +68,13 @@ pub trait TxPool: Send + Sync {
     /// refused by the pool is skipped and the blocks behind it are still tried.
     /// The error returned is the first one met and is informational, since other
     /// blocks of the batch may have been admitted.
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error>;
+    ///
+    /// Once `cancel` fires, nothing waits any more and the blocks not yet begun are left.
+    fn add_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), Error>;
 
     /// Returns pending transactions. The vector is owned by the caller.
     fn get_transactions(&self) -> Vec<AccountBlock>;

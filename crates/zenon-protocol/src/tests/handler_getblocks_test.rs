@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use zenon_common::cancel::CancellationToken;
 use zenon_common::rlp::{encode_bytes, encode_list_header};
 use zenon_common::types::Hash;
 use zenon_nom::{decode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
@@ -52,7 +53,11 @@ impl LookupCountingChain {
 }
 
 impl TxPool for LookupCountingChain {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -567,7 +572,11 @@ fn momentum_at(height: u64) -> Momentum {
 }
 
 impl TxPool for BoundRecordingChain {
-    fn add_account_blocks(&self, _blocks: &[AccountBlock]) -> Result<(), Error> {
+    fn add_account_blocks(
+        &self,
+        _blocks: &[AccountBlock],
+        _cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {

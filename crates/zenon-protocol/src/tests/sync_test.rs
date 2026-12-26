@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
+use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 use zenon_nom::{encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum};
 use zenon_p2p::{msg_pipe, DiscReason, Msg, MsgReader, MsgWriter};
@@ -206,8 +207,12 @@ struct FailingChain {
 }
 
 impl TxPool for FailingChain {
-    fn add_account_blocks(&self, blocks: &[AccountBlock]) -> Result<(), Error> {
-        self.inner.add_account_blocks(blocks)
+    fn add_account_blocks(
+        &self,
+        blocks: &[AccountBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        self.inner.add_account_blocks(blocks, cancel)
     }
     fn get_transactions(&self) -> Vec<AccountBlock> {
         self.inner.get_transactions()

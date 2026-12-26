@@ -88,6 +88,14 @@ impl Peer {
         }
     }
 
+    /// Completes once the connection is closed, if it can tell.
+    pub(crate) async fn until_closed(&self) {
+        match self.closed {
+            Some(ref closed) => closed.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub fn set_request_budget(&self, budget: Option<Arc<RequestBudget>>) {
         *self.budget.lock() = budget;
     }
