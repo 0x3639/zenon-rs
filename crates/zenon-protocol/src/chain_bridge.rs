@@ -228,6 +228,10 @@ pub fn new_chain_bridge_with_clock(
     }
 }
 
+/// Fatal message for a momentum that enforces a spork this node does not implement.
+pub(crate) const UNIMPLEMENTED_SPORK_MSG: &str =
+    "the chain enforces an unimplemented spork, can't continue";
+
 /// Batch shape verdict kind passed to [`refuse_batch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchVerdictKind {
@@ -424,6 +428,11 @@ impl ChainBridgeImpl {
             false
         };
         drop(insert);
+        // Past this momentum the chain follows rules this node does not have. Any branch it
+        // replaced is back in place by now.
+        if let Some(err) = err.as_ref().filter(|err| err.is_unimplemented_spork()) {
+            (self.fatal)(UNIMPLEMENTED_SPORK_MSG, err);
+        }
         (idx, moved, err)
     }
 

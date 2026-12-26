@@ -1270,13 +1270,9 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
     assert!(fatals[0].0.contains("failed side-chain restore"));
 }
 
-/// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
-#[test]
-fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
-    let (f, backend) = BridgeFixture::with_fault_store();
-
-    // Commit height 2 carrying an unimplemented Spork whose enforcement_height is 3
-    // (admitted cleanly at height 2 because 3 > 2).
+/// Commits height 2 carrying an unimplemented spork enforced from height 3 on, and returns the
+/// batch for height 3.
+fn batch_past_unimplemented_spork(f: &BridgeFixture) -> Vec<Arc<DetailedMomentum>> {
     let frontier1 = f.momentum_at(1);
     let unknown_spork_id = Hash::new(b"unimplemented-fatal-test-spork");
     let spork = Spork {
@@ -1328,28 +1324,34 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
     drop(insert);
     f.chain.drain_storage().unwrap();
 
-    // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
-    // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
-    // and 2nd commit_batch (`rollback_failed_insert -> pop_to(2)`) FAILS ->
-    // `CanonicalStateUncertain` -> fatal handler MUST fire!
-    backend.arm_fail_after(1, "injected pop_to failure");
-
-    let empty_ch = Patch::new().hash();
     let mut m3 = Momentum {
         version: 1,
         chain_identifier: f.chain.chain_identifier(),
         previous_hash: m2.hash,
         height: 3,
         timestamp_unix: m2.timestamp_unix + 10,
-        changes_hash: empty_ch,
+        changes_hash: Patch::new().hash(),
         ..Momentum::default()
     };
     m3.hash = m3.compute_hash();
     m3.signature = USER1.sign(m3.hash.bytes()).to_vec();
     m3.public_key = USER1.public.to_vec();
     f.clock.set_unix((m3.timestamp_unix + 100) as i64);
+    vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))]
+}
 
-    let batch = vec![Arc::new(DetailedMomentum::new(m3, Vec::new()))];
+/// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
+#[test]
+fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain() {
+    let (f, backend) = BridgeFixture::with_fault_store();
+    let batch = batch_past_unimplemented_spork(&f);
+
+    // Arm FaultBackend: 1st commit_batch (staging h=3 with max_count=1) succeeds,
+    // post-stage `check_active_sporks_implemented(3)` returns `UnimplementedSporks`,
+    // and 2nd commit_batch (`rollback_failed_insert -> pop_to(2)`) FAILS ->
+    // `CanonicalStateUncertain` -> fatal handler MUST fire!
+    backend.arm_fail_after(1, "injected pop_to failure");
+
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&batch);
     let err = err.expect("expected CanonicalStateUncertain");
     assert!(
@@ -1363,6 +1365,24 @@ fn insert_chain_calls_fatal_when_add_momentum_returns_canonical_state_uncertain(
         "fatal handler must be invoked when add_momentum_transaction returns CanonicalStateUncertain"
     );
     assert!(fatals[0].0.contains("failed momentum insertion"));
+}
+
+/// A momentum enforcing a spork this node does not implement stops the node. The momentum is
+/// valid, so it is neither remembered as rejected nor held against anyone.
+#[test]
+fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
+    let (f, _backend) = BridgeFixture::with_fault_store();
+    let batch = batch_past_unimplemented_spork(&f);
+
+    let (_idx, moved, err) = f.bridge.insert_chain_moved(&batch);
+    let err = err.expect("expected UnimplementedSporks");
+    assert!(err.is_unimplemented_spork(), "got {err}");
+    assert!(!err.quarantines_peer());
+    assert!(!moved);
+    assert_eq!(f.bridge.rejected_candidates().len(), 0);
+    let fatals = f.fatal_calls.lock();
+    assert_eq!(fatals.len(), 1, "the node must stop");
+    assert!(fatals[0].0.contains("unimplemented spork"));
 }
 
 /// End-to-end live pipeline test: verifies `ProtocolManager::insert_from_download` executes

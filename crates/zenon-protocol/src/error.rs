@@ -460,6 +460,15 @@ impl ProtocolError {
             .is_some_and(ChainError::is_canonical_state_uncertain)
     }
 
+    /// Reports whether the chain enforces a spork this node does not implement.
+    #[inline]
+    pub fn is_unimplemented_spork(&self) -> bool {
+        matches!(
+            self.chain_error(),
+            Some(ChainError::UnimplementedSporks { .. })
+        )
+    }
+
     pub fn verifier_error(&self) -> Option<&VerifierError> {
         let mut cur = Some(self);
         while let Some(e) = cur {
