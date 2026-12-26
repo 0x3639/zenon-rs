@@ -992,15 +992,17 @@ impl ChainBridgeImpl {
             let mut patch_key: Option<EmbeddedReceivePatchKey> = None;
 
             if use_cache {
+                let previous = verifier::link_previous(block)
+                    .map_err(|err| validation_failure(ProtocolError::from(err)))?;
                 let prev_patch_hash = self
                     .chain
-                    .get_patch(block.address, block.previous())
+                    .get_patch(block.address, previous)
                     .map(|p| p.hash())
                     .unwrap_or(Hash::ZERO);
                 let bk = EmbeddedReceiveBoundKey {
                     frontier: frontier_before,
                     address: block.address,
-                    previous: block.previous(),
+                    previous,
                     ack: block.momentum_acknowledged,
                     from_block_hash: block.from_block_hash,
                     momentum_height,

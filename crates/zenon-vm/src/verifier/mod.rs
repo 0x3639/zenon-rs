@@ -21,7 +21,7 @@ use zenon_nom::{AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentu
 use zenon_pow::pow;
 
 pub use account_block::{
-    new_account_block_verifier, new_account_block_verifier_with_params,
+    link_previous, new_account_block_verifier, new_account_block_verifier_with_params,
     receiver_mismatch_tolerated, AccountBlockVerifier, AccountBlockVerifierImpl,
     MAINNET_CHAIN_IDENTIFIER, RECEIVER_MISMATCH_ENFORCEMENT_HEIGHT,
 };

@@ -3329,6 +3329,19 @@ fn test_sec_contract_receive_rules_across_rule_height() {
     assert!(bridge.add_account_blocks(&[tampered.clone()]).is_err());
     assert!(!pool_holds(&tampered));
 
+    // go-zenon-v1 runs a receive on the predecessor of its first descendant, whatever an
+    // unchecked descendant nests below itself.
+    let mut nested = honest.clone();
+    nested.descendant_blocks[0].descendant_blocks = vec![AccountBlock {
+        height: 99,
+        previous_hash: Hash::new(b"elsewhere"),
+        ..AccountBlock::default()
+    }]
+    .into();
+    supervisor
+        .apply_block_in_momentum(&mut nested, honest_momentum.height)
+        .expect("nested descendant below the rule height");
+
     // 2. Build the tampered momentum as a pre-rule producer would.
     let mut tampered_mut = tampered.clone();
     let tx = supervisor

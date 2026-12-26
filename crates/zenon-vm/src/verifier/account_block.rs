@@ -70,16 +70,21 @@ fn is_contract_receive(block: &AccountBlock) -> bool {
 
 /// The identifier `block` itself names as its predecessor. Unlike [`AccountBlock::previous`] this
 /// does not look through descendants.
-fn own_previous(block: &AccountBlock) -> HashHeight {
+pub(super) fn own_previous(block: &AccountBlock) -> HashHeight {
     HashHeight {
         hash: block.previous_hash,
         height: block.height.saturating_sub(1),
     }
 }
 
+/// The block that links `block` to its account's chain: its first descendant, or itself.
+fn link_block(block: &AccountBlock) -> &AccountBlock {
+    block.descendant_blocks.first().unwrap_or(block)
+}
+
 /// The account state `block` builds on: the predecessor of its first descendant, or its own
 /// (`getAccountBlockContext`).
-fn link_previous(block: &AccountBlock) -> Result<HashHeight, VerifierError> {
+pub fn link_previous(block: &AccountBlock) -> Result<HashHeight, VerifierError> {
     let Some(first) = block.descendant_blocks.first() else {
         return Ok(own_previous(block));
     };
@@ -528,25 +533,28 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
         if self.block.height != 1 && self.block.previous_hash.is_zero() {
             return Err(VerifierError::AbPrevHashMissing);
         }
+        if !is_embedded_address(self.block.address) {
+            let link = link_block(self.block);
+            if link.height == 0 {
+                return Err(VerifierError::AbPreviousMissing);
+            }
+            if link.height > 1
+                && self.account_frontier()?.map(|b| b.identifier()) != Some(own_previous(link))
+            {
+                return Err(VerifierError::AbPreviousMissing);
+            }
+        }
         if self.contract_receive_rules {
             descendant_contiguity(self.block, self.account_store)?;
         }
-        if self.block.height == 1 || is_embedded_address(self.block.address) {
-            return Ok(());
-        }
+        Ok(())
+    }
 
-        let block = self
-            .account_store
+    fn account_frontier(&self) -> Result<Option<AccountBlock>, VerifierError> {
+        self.account_store
             .expect("account store missing")
             .frontier()
-            .map_err(internal_error)?;
-        let Some(block) = block else {
-            return Err(internal_error("empty frontier account-block"));
-        };
-        if block.identifier() != self.block.previous() {
-            return Err(VerifierError::AbPreviousMissing);
-        }
-        Ok(())
+            .map_err(internal_error)
     }
 
     fn momentum_acknowledged(&self) -> Result<(), VerifierError> {
@@ -615,16 +623,11 @@ impl<A: KvRead, M: KvRead + Clone + Send + Sync + 'static> AccountBlockCheck<'_,
             return Ok(());
         }
 
-        let previous = self.block.previous();
-        if previous != HashHeight::ZERO {
-            let previous_block = self
-                .account_store
-                .expect("account store missing")
-                .by_height(previous.height)
-                .map_err(internal_error)?
-                .ok_or_else(|| internal_error("previous account block missing"))?;
-            if previous_block.momentum_acknowledged.height > self.block.momentum_acknowledged.height
-            {
+        if link_block(self.block).height > 1 {
+            let previous = self
+                .account_frontier()?
+                .ok_or(VerifierError::AbPreviousMissing)?;
+            if previous.momentum_acknowledged.height > self.block.momentum_acknowledged.height {
                 return Err(VerifierError::AbMaGap);
             }
         }
@@ -2044,6 +2047,167 @@ mod tests {
             patch.put(&k, &v);
         }
         patch
+    }
+
+    /// go-zenon-v1 looks for the state a block builds on one level down, at the predecessor of its
+    /// first descendant, whatever the block's type (`TestP7_41_ChainedUserSendWithDescendantPrecedence`).
+    /// The expected verdicts are printed by go-zenon-v1.
+    #[test]
+    fn descendants_of_a_user_send_link_as_in_go_zenon_v1() {
+        type Mutate = fn(&mut AccountBlock, &mut AccountBlock);
+
+        let params = Arc::new(ProtocolParams::default());
+        let gate = params.community_spork_address_renewal_start_height;
+        let (_dir, chain, gm) = open_test_chain("descendant_link", 1, Arc::clone(&params));
+        let send = |seed: u8, previous: HashHeight, ma: HashHeight| {
+            let public_key = ed25519_public_key(&[seed; 32]).to_vec();
+            let mut b = AccountBlock {
+                version: 1,
+                chain_identifier: 1,
+                block_type: BLOCK_TYPE_USER_SEND,
+                address: ed25519_pubkey_to_address(&public_key),
+                to_address: PLASMA_CONTRACT,
+                height: previous.height + 1,
+                previous_hash: previous.hash,
+                momentum_acknowledged: ma,
+                public_key,
+                ..Default::default()
+            };
+            b.hash = b.compute_hash();
+            b.signature = ed25519_sign(&[seed; 32], b.hash.bytes()).to_vec();
+            b
+        };
+        let (alice, carol) = (0xc1, 0xc3);
+        let b1 = send(alice, HashHeight::ZERO, gm.identifier());
+        let m2 = commit_momentum(&chain, &gm, Patch::new(), vec![b1.clone()]);
+        let b2 = send(alice, b1.identifier(), m2.identifier());
+        let m3 = commit_momentum(&chain, &m2, Patch::new(), vec![b2.clone()]);
+        let v = new_account_block_verifier_with_params(Arc::clone(&chain), None, params);
+
+        let chained = |seed: u8, previous: HashHeight, ma: HashHeight, mutate: Mutate| {
+            let mut descendant = send(seed, previous, ma);
+            let mut block = send(seed, descendant.identifier(), ma);
+            mutate(&mut descendant, &mut block);
+            block.descendant_blocks = vec![descendant].into();
+            block.hash = block.compute_hash();
+            block.signature = ed25519_sign(&[seed; 32], block.hash.bytes()).to_vec();
+            block
+        };
+        let (frontier, none) = (b2.identifier(), HashHeight::ZERO);
+        let (old, now) = (gm.identifier(), m3.identifier());
+        let refused = || Err(VerifierError::AbDescendantMustBeZero);
+        let missing = || Err(VerifierError::AbPreviousMissing);
+        let cemented = || Err(VerifierError::AbPrevHasCementedOnTop);
+        let cases: Vec<(&str, AccountBlock, _, _)> = vec![
+            (
+                "on the frontier",
+                chained(alice, frontier, now, |_, _| {}),
+                Ok(()),
+                refused(),
+            ),
+            (
+                "on an empty account",
+                chained(carol, none, now, |_, _| {}),
+                Ok(()),
+                refused(),
+            ),
+            (
+                "older momentum than the frontier",
+                chained(alice, frontier, old, |_, _| {}),
+                Err(VerifierError::AbMaGap),
+                refused(),
+            ),
+            (
+                "below the frontier",
+                chained(alice, b1.identifier(), now, |_, _| {}),
+                cemented(),
+                cemented(),
+            ),
+            (
+                "descendant above the frontier",
+                chained(alice, frontier, now, |d, _| d.height = 10),
+                missing(),
+                missing(),
+            ),
+            (
+                "descendant on another hash",
+                chained(alice, frontier, now, |d, _| {
+                    d.previous_hash = Hash::new(b"other");
+                }),
+                missing(),
+                missing(),
+            ),
+            (
+                "descendant without a height",
+                chained(alice, frontier, now, |d, _| d.height = 0),
+                missing(),
+                missing(),
+            ),
+            (
+                "second descendant on an empty account",
+                chained(carol, none, now, |d, _| {
+                    d.height = 2;
+                    d.previous_hash = Hash::new(b"other");
+                }),
+                missing(),
+                missing(),
+            ),
+            (
+                "nested descendant elsewhere",
+                chained(alice, frontier, now, |d, _| {
+                    let nested = AccountBlock {
+                        height: 99,
+                        ..Default::default()
+                    };
+                    d.descendant_blocks = vec![nested].into();
+                }),
+                Ok(()),
+                refused(),
+            ),
+            (
+                "block gap above the descendant",
+                chained(alice, frontier, now, |_, b| b.height = 50),
+                Ok(()),
+                refused(),
+            ),
+            (
+                "block without a height",
+                chained(alice, frontier, now, |_, b| b.height = 0),
+                Err(VerifierError::AbMHeightMissing),
+                Err(VerifierError::AbMHeightMissing),
+            ),
+            (
+                "first block with a descendant",
+                chained(carol, none, now, |_, b| {
+                    b.height = 1;
+                    b.previous_hash = Hash::ZERO;
+                }),
+                Ok(()),
+                refused(),
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (name, block, want_block, want_tx) in cases {
+            let got = v.account_block(&block);
+            if got != want_block {
+                wrong.push(format!("{name}: got {got:?}, want {want_block:?}"));
+            }
+            let tx = AccountBlockTransaction {
+                block,
+                changes: None,
+            };
+            for height in [gate - 1, gate] {
+                let got = v.account_block_transaction_in_momentum(&tx, height);
+                if got != want_tx {
+                    wrong.push(format!(
+                        "{name}, transaction at {height}: got {got:?}, want {want_tx:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        chain.stop().unwrap();
     }
 
     /// `verifier/account_block.go` `fromBlock()`: a receive of a send the account has already

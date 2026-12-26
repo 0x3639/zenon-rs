@@ -636,7 +636,7 @@ impl Supervisor {
             }
 
             let addr = block.address;
-            let prev = block.previous();
+            let prev = verifier::link_previous(block)?;
             let ma = block.momentum_acknowledged;
             self.with_block_context_for(addr, prev, ma, |context| {
                 let frontier_store = frontier_store_dyn(self.chain_ref());
