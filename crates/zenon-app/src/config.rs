@@ -126,33 +126,32 @@ fn make_config_inner<W: Write>(
 
 /// Applies explicitly provided CLI flags onto `cfg` (`app.applyFlagsToConfig`).
 ///
-/// Mirrors Go line for line: string flags apply when `ctx.IsSet(name) && len(value) > 0`,
-/// integer flags when `ctx.IsSet(name)` using `ctx.Int(name)` (64-bit Go `int`), and
-/// boolean flags when `ctx.IsSet(name)` using `ctx.Bool(name)`. Omitted flags never
-/// overwrite values read from `config.json`.
+/// Integer flags (64-bit Go `int`), boolean flags and the path flags apply when they are set; an
+/// empty path stands for the default one, as in go-zenon-v1. The other string flags apply when
+/// they are set and not empty. Omitted flags never overwrite values read from `config.json`.
 pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     let set_string = |name: &str| -> Option<String> {
         let value = flags.string(name);
         (flags.is_set(name) && !value.is_empty()).then_some(value)
     };
 
-    if let Some(data_dir) = set_string(DATA_PATH_FLAG) {
+    if flags.is_set(DATA_PATH_FLAG) {
         // A wallet directory that is the default one of the old data directory moves along.
         let default = Path::new(&cfg.data_path).join(DEFAULT_WALLET_DIR);
         let follows = Path::new(&cfg.wallet_path) == default;
-        cfg.data_path = data_dir;
+        cfg.data_path = flags.string(DATA_PATH_FLAG);
         if follows {
             cfg.wallet_path.clear();
         }
     }
 
     // Wallet
-    if let Some(wallet_dir) = set_string(WALLET_DIR_FLAG) {
-        cfg.wallet_path = wallet_dir;
+    if flags.is_set(WALLET_DIR_FLAG) {
+        cfg.wallet_path = flags.string(WALLET_DIR_FLAG);
     }
 
-    if let Some(genesis_file) = set_string(GENESIS_FILE_FLAG) {
-        cfg.genesis_file = genesis_file;
+    if flags.is_set(GENESIS_FILE_FLAG) {
+        cfg.genesis_file = flags.string(GENESIS_FILE_FLAG);
     }
 
     // Network Config
@@ -328,6 +327,7 @@ mod tests {
 
     use serde_json::json;
     use zenon_common::fs_lock::ScratchDir;
+    use zenon_common::go_fs::go_filepath_clean;
     use zenon_common::logs::{ChannelLogger, Level, SaveLogs};
     use zenon_common::time::RealClock;
 
@@ -824,5 +824,23 @@ mod tests {
         assert_eq!(wallet(default, &["--data=/b", "--wallet=/w"]), "/w");
         let elsewhere = r#"{"DataPath": "/a", "WalletPath": "/keys"}"#;
         assert_eq!(wallet(elsewhere, &["--data=/b"]), "/keys");
+    }
+
+    /// As in go-zenon-v1 (`applyExplicitFlags`), a path flag also counts when it is empty.
+    #[test]
+    fn empty_path_flags_choose_the_defaults() {
+        let file = r#"{"DataPath": "/a", "WalletPath": "/keys", "GenesisFile": "/genesis.json"}"#;
+        let paths = |args: &[&str]| {
+            let cfg = effective_config(file, args).unwrap();
+            [cfg.data_path, cfg.wallet_path, cfg.genesis_file]
+        };
+        let clean = go_filepath_clean;
+        let default = default_node_config().data_path;
+        let (keys, genesis) = (clean("/keys"), clean("/genesis.json"));
+        assert_eq!(paths(&["--wallet="])[1], clean("/a/wallet"));
+        assert_eq!(paths(&["--genesis="])[2], "");
+        assert_eq!(paths(&["--data="]), [default.clone(), keys, genesis]);
+        let [_, wallet, _] = paths(&["--data=", "--wallet="]);
+        assert_eq!(wallet, clean(&format!("{default}/wallet")));
     }
 }
