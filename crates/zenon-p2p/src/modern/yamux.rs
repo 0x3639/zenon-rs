@@ -619,12 +619,12 @@ impl YamuxSession {
         })
     }
 
-    /// Returns `true` once the session is closed (locally, by `GoAway`-driven teardown, or because
-    /// the remote half-closed / reset the underlying transport).
+    /// Returns `true` once the session is closed (locally, by the remote's `GoAway`, or because the
+    /// remote half-closed / reset the underlying transport).
     #[inline]
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.shared.closed.load(Ordering::Acquire)
+        self.shared.closed.load(Ordering::Acquire) || self.go_away_received()
     }
 
     /// Returns `true` once the remote peer sent `GoAway`.
@@ -2293,6 +2293,24 @@ mod tests {
 
     /// Carry-over: `open_stream` parked in `reserve()` must re-check `GoAway` and `closed` once
     /// the permit arrives instead of opening a stream on a dying session.
+    /// A session that refuses a stream because of the remote's `GoAway` counts as closed, also while
+    /// the reader is not done with it yet: whoever wants a stream then tries another session of
+    /// the peer (`ModernServer::open_eth_stream`).
+    #[tokio::test]
+    async fn yamux_a_go_away_closes_the_session_at_once() {
+        let (io, _raw) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let session = YamuxSession::new(r, w, YamuxRole::Client);
+        session
+            .shared
+            .go_away_received
+            .store(true, Ordering::Release);
+        let refused = session.open_stream().await;
+        assert!(matches!(refused, Err(YamuxError::GoAway(_))));
+        assert!(session.is_closed());
+        session.close().await;
+    }
+
     #[tokio::test]
     async fn yamux_open_stream_rechecks_go_away_and_closed_after_reserve() {
         // GoAway received while parked.
