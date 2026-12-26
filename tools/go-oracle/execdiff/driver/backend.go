@@ -421,7 +421,6 @@ type rsResp struct {
 	M       string          `json:"m"`
 	N       int             `json:"n"`
 	Reasons [][]string      `json:"reasons"`
-	Pool    []string        `json:"pool_errors"`
 	Blocks  json.RawMessage `json:"blocks"`
 }
 
@@ -598,10 +597,6 @@ func (r *RustNode) Produce(t uint64) (*Produced, error) {
 	resp, err := r.do(map[string]any{"op": "produce", "t": t})
 	if err != nil {
 		return nil, err
-	}
-	if len(resp.Pool) > 0 {
-		// Its own momentum or one of its own blocks did not get into its chain or pool.
-		return nil, fmt.Errorf("errors while producing: %q", resp.Pool)
 	}
 	raw, err := hex.DecodeString(resp.M)
 	if err != nil {

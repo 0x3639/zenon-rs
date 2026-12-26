@@ -227,8 +227,11 @@ impl Node {
             .map_err(|_| Refused("the producer task panicked".into()))?;
 
         let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
-        let Some(detailed) = self.broadcaster.produced.lock().unwrap().take() else {
-            let reason = format!("nothing produced; errors {errors:?}");
+        // An error means that its own momentum or one of its own blocks did not get into its chain or
+        // pool. Without a momentum it has refused to make one.
+        let produced = self.broadcaster.produced.lock().unwrap().take();
+        let (Some(detailed), true) = (produced, errors.is_empty()) else {
+            let reason = format!("errors while producing: {errors:?}");
             return Err(self.core.refusal(reason));
         };
         let wire = encode_detailed_momentum(&detailed).map_err(|e| Refused(e.to_string()))?;
@@ -236,7 +239,7 @@ impl Node {
             .into_iter()
             .map(|(send, reason)| json!([encode_hex(send.as_bytes()), reason]))
             .collect();
-        Ok(json!({"ok": true, "m": encode_hex(&wire), "reasons": reasons, "pool_errors": errors}))
+        Ok(json!({"ok": true, "m": encode_hex(&wire), "reasons": reasons}))
     }
 
     /// What this node generates for the send that contract receive `block` answers.

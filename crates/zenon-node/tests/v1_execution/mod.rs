@@ -4,6 +4,7 @@
 //! The wiring is the one of `Zenon::assemble`, over an in-memory store and a mock clock.
 
 use std::fmt::{self, Display};
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,14 +13,14 @@ use zenon_chain::Chain;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::fs_lock::ScratchDir;
 use zenon_common::params::ProtocolParams;
-use zenon_common::storage::KvRead;
+use zenon_common::storage::{KvError, KvRead};
 use zenon_common::time::{Clock, MockClock};
 use zenon_common::types::Address;
 use zenon_consensus::{Consensus, ConsensusImpl, ConsensusVerifier};
 use zenon_genesis::{check_genesis, decode_genesis_config_json, new_genesis_with_params};
 use zenon_nom::{decode_account_block, decode_detailed_momentum, encode_detailed_momentum};
 use zenon_protocol::{new_chain_bridge_with_clock, tokio_now, ChainManager, ProtocolError};
-use zenon_store::{StoreConfig, VersionedStore};
+use zenon_store::{StoreConfig, StoreError, VersionedStore};
 use zenon_vm::verifier::{
     new_verifier_with_params, CanonicalBasePlasmaFunc, Verifier, VerifierError,
 };
@@ -50,6 +51,20 @@ fn refused(reason: impl Display) -> Failure {
 
 fn broken(reason: impl Display) -> Failure {
     Failure::Broken(reason.to_string())
+}
+
+/// Whether `reason` contains an error of a store that is closed, corrupt or cannot be read. It looks
+/// for the text, because the verifier and the VM pass on only that.
+fn names_store_failure(reason: &str) -> bool {
+    let failures = [
+        StoreError::Io(io::Error::other("")).to_string(),
+        StoreError::Corrupt(String::new()).to_string(),
+        StoreError::Closed.to_string(),
+        KvError::Io(String::new()).to_string(),
+        KvError::Corrupt(String::new()).to_string(),
+        KvError::Closed.to_string(),
+    ];
+    failures.iter().any(|failure| reason.contains(failure))
 }
 
 // The import test uses only a part of what the lockstep node needs.
@@ -207,11 +222,16 @@ impl Node {
         Ok(node)
     }
 
-    /// The refusal for `reason`, if the store works. Writing nothing to it reports whether it has
-    /// failed or ended; the node then takes nothing any more, whatever it is given.
+    /// The refusal for `reason`, if the store works. A failed read is in the reason. After a failed
+    /// write or the end of the store the node takes nothing any more, whatever it is given; writing
+    /// nothing reports that.
     pub fn refusal(&self, reason: impl Display) -> Failure {
+        let reason = reason.to_string();
+        if names_store_failure(&reason) {
+            return Failure::Broken(reason);
+        }
         match self.chain.momentum_pool().put_consensus_batch(&[]) {
-            Ok(()) => refused(reason),
+            Ok(()) => Failure::Refused(reason),
             Err(e) => broken(format!("{reason} ({e})")),
         }
     }

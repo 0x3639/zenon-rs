@@ -6,6 +6,7 @@
 //! writes both. The import recomputes every contract receive with its descendants and every
 //! `ChangesHash`, so a chain that imports was executed with the same results as in Go.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -206,6 +207,46 @@ fn a_node_without_a_store_refuses_nothing() {
     let verdicts = [node.import(wire, slot(&first)), node.submit(&block)];
     for verdict in verdicts {
         assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
+    }
+}
+
+/// The same holds for a node that cannot read its history any more, although it can still write.
+#[test]
+fn a_node_with_a_damaged_history_refuses_nothing() {
+    let chain = Chain::load("boundary_all_sporks");
+    let node = chain.start();
+    let mut momentums = chain.momentums();
+    for (wire, detailed) in momentums.by_ref().take(100) {
+        node.import(wire, slot(&detailed)).expect("a momentum");
+    }
+    let segment = node.dir.path().join("history/seg_000000.dat");
+    let length = std::fs::metadata(&segment).expect("the history").len();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .expect("open the history");
+    std::io::copy(&mut std::io::repeat(0).take(length), &mut file).expect("overwrite the history");
+    let failure = momentums
+        .find_map(|(wire, detailed)| node.import(wire, slot(&detailed)).err())
+        .expect("a momentum that needs the history");
+    assert!(matches!(failure, Failure::Broken(_)), "{failure:?}");
+}
+
+/// An error that the verifier calls internal can be a verdict: no pillar is elected between two slots.
+#[test]
+fn a_momentum_without_a_producer_is_refused() {
+    let chain = Chain::load("boundary_all_sporks");
+    let node = chain.start();
+    let (_, mut first) = chain.momentums().next().expect("a momentum");
+    first.momentum.timestamp_unix += 3;
+    reseal(&mut first);
+    let wire = encode_detailed_momentum(&first).expect("wire bytes");
+    match node.import(&wire, slot(&first)) {
+        Err(Failure::Refused(reason)) => assert!(
+            reason.contains("internal error while verifying - couldn't find producer"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
     }
 }
 
