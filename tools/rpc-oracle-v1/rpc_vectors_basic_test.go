@@ -17,6 +17,7 @@ import (
 func init() {
 	vecResults["fresh"] = vecFresh
 	vecResults["dynamic_plasma"] = vecDynamicPlasma
+	vecResults["plasma_prices"] = vecPlasmaPrices
 	vecResults["budget"] = vecBudget
 }
 
@@ -114,6 +115,40 @@ func vecDynamicPlasma(t *testing.T) *vecScenario {
 		} {
 			e.call("embedded.plasma.getRequiredPoWForAccountBlock", p)
 		}
+	}
+	return e.out
+}
+
+// vecPlasmaPrices asks for the work that blocks need at the smallest and the largest prices.
+func vecPlasmaPrices(t *testing.T) *vecScenario {
+	s := vecSeed{t: t, p: storage.NewPatch()}
+	k := spork.SporkInfoKey(types.DynamicPlasmaSpork)
+	s.put(types.SporkContract, k[:], s.pack(spork.ABI().PackVariable("sporkInfo", types.DynamicPlasmaSpork, "DynamicPlasma", "dp", true, uint64(2))))
+	accounts := []testKey{makeKey(20), makeKey(21), makeKey(22), makeKey(98)}
+	for i, qsr := range []uint64{1_000_000_000, 10_000_000_000_000_000, math.MaxUint64} { // the second is all that counts
+		fk := plasma.FusedAmountKey(accounts[i].addr)
+		s.put(types.PlasmaContract, fk[:], s.pack(plasma.ABI().PackVariable("fusedAmount", u256(qsr))))
+	}
+	e := newVecEnv(t, nil, s.p)
+	defer e.close()
+	e.growing = true
+	ask := func() {
+		for _, a := range accounts {
+			for _, data := range [][]byte{nil, make([]byte, 2<<10)} {
+				e.call("embedded.plasma.getRequiredPoWForAccountBlock", map[string]any{
+					"address": a.addr.String(), "blockType": 2, "toAddress": accounts[0].addr.String(), "data": data})
+			}
+		}
+	}
+	ask()
+	const most = uint64(math.MaxUint64)
+	for _, price := range [][2]uint64{
+		{0, 0}, {0, most}, {1, 1}, {1, most}, {1000, 1000}, {1001, 1001}, {5_000_000, 0}, {5_000_000, 1000}, {5_000_000, 10_000_000_000},
+		{5_000_000, 10_000_001_000}, {10_000_000_000, 1}, {10_000_000_001, 1000}, {15_000_000_000_000, 1500},
+		{878_416_384_462_359_600, 1000}, {878_416_384_462_359_601, 1000}, {most, 0}, {most, 1000}, {most, most},
+	} {
+		e.commitRaw(&nom.Momentum{Version: 2, NextFusionPrice: price[0], NextWorkPrice: price[1]}, storage.NewPatch())
+		ask()
 	}
 	return e.out
 }

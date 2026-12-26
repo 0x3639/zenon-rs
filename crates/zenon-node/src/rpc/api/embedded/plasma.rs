@@ -368,9 +368,8 @@ impl PlasmaApi {
         }
 
         let required_difficulty = if dynamic_plasma_active {
-            // Go: `availablePlasma * dp.PriceScaleFactor / NextFusionPrice` in uint64.
             let effective_plasma =
-                avail_plasma.wrapping_mul(PRICE_SCALE_FACTOR) / frontier_momentum.next_fusion_price;
+                plasma_at_price(avail_plasma, frontier_momentum.next_fusion_price);
             let required_work_plasma = base_plasma.saturating_sub(effective_plasma);
             let scaled = scale_by_price(required_work_plasma, frontier_momentum.next_work_price)?;
             dp::get_difficulty_for_plasma(scaled).map_err(RpcCallError::from_display)?
@@ -395,6 +394,14 @@ impl PlasmaApi {
         get_plasma_variables_with_params(&*ctx.storage(), &self.params)
             .map_err(RpcCallError::from_display)
     }
+}
+
+/// `plasma * PRICE_SCALE_FACTOR / price` over exact integers, at most `u64::MAX`; nothing when there
+/// is no price.
+fn plasma_at_price(plasma: u64, price: u64) -> u64 {
+    (u128::from(plasma) * u128::from(PRICE_SCALE_FACTOR))
+        .checked_div(u128::from(price))
+        .map_or(0, |plasma| u64::try_from(plasma).unwrap_or(u64::MAX))
 }
 
 /// `ceil(plasma * price / PRICE_SCALE_FACTOR)` over exact (non-negative) integers, rejecting a

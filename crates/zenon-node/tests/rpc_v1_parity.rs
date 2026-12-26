@@ -559,6 +559,7 @@ scenario_tests! { "rpc_v1_results.json":
     results_without_a_lost_account_block => "lost_account_block",
     results_of_the_embedded_namespaces => "embedded",
     results_under_dynamic_plasma => "dynamic_plasma",
+    results_at_the_ends_of_the_plasma_prices => "plasma_prices",
     rankings_of_the_pillars_as_the_chain_grows => "pillar_ranking",
     results_cut_at_the_response_budget => "budget",
     results_of_publishing => "publish",
