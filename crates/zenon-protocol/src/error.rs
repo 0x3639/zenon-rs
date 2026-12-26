@@ -449,15 +449,15 @@ impl ProtocolError {
         })
     }
 
-    /// Reports whether execution refused an account-block for what it does.
-    pub fn is_vm_revert(&self) -> bool {
+    /// Reports whether the VM refused an account-block for what it does.
+    pub fn is_vm_refusal(&self) -> bool {
         self.any_in_chain(|e| match e {
             Self::VmCode(v) => *v != VmError::VmRunPanic,
             Self::Vm(vm) => matches!(
                 vm.as_ref(),
                 VmExecError::Exec(ExecError::Revert(_) | ExecError::RevertMsg(_))
+                    | VmExecError::Other(_)
             ),
-            Self::AutoReceiveMismatch(_) => true,
             _ => false,
         })
     }

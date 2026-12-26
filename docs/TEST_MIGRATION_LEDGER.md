@@ -737,6 +737,7 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 |---|---|---|
 | `sidechain_rejection::tests::rememberable_excludes_context_verdicts` | Returned unchanged: no quarantine | `rememberable_excludes_what_can_change`: the peer is quarantined, nothing is remembered; a missing parent is remembered if the momentum is what its hash names |
 | `sidechain_rejection::tests::validation_failure_classification` | `MTimestampInTheFuture` is no verdict | It is one |
+| `sidechain_rejection::tests::validation_failure_classification` | A failed execution or too little plasma is a verdict on the momentum | Moved to `account_block_failures_blame_the_body_or_nobody`: a failure of the delivered body, never remembered |
 | `error::tests::error_predicates_and_anti_poisoning_contract` | A VM panic never quarantines | One from an account-block does |
 | `pipeline::tests::c3_alternate_valid_signature_does_not_poison_candidate_hash_and_vm_panic_never_quarantines` | As above | `c3_alternate_valid_signature_and_vm_panic_do_not_poison_the_candidate_hash` |
 | `chain_bridge::tests::insert_chain_empty_and_non_chaining_batches`, `protocol_mock_tests.rs::test_insert_chain_batch_that_does_not_chain_is_blamed_on_what_is_at_fault` | A batch that does not chain is blamed on a momentum that is not its hash, if there is one | Blamed on the break, and the peer is quarantined (`..._is_blamed_on_the_break`) |

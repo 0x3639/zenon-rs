@@ -64,19 +64,13 @@ fn any_verifier_error(err: &ProtocolError, pred: impl Fn(&VerifierError) -> bool
 /// the momentum (`validationFailure`).
 ///
 /// Everything else is returned unchanged, so it is never remembered and never quarantines the
-/// peer: store errors, `VerifierError::Internal`, `AutoReceiveFailedGenerationMismatch`, and a
-/// `VmError::VmRunPanic` from outside an account-block ([`account_block_failure`]).
+/// peer: store errors, `VerifierError::Internal` and `VmError::VmRunPanic`. Failures of a single
+/// account-block go through [`account_block_failure`].
 pub fn validation_failure(err: ProtocolError) -> ProtocolError {
     if any_verifier_error(&err, VerifierError::is_internal) || err.is_vm_run_panic() {
         return err;
     }
-    if any_verifier_error(&err, VerifierError::is_validation_error)
-        || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
-        || err.is_vm_error(VmError::AutoReceiveHashMismatch)
-        || err.is_vm_error(VmError::BlockPlasmaLimitReached)
-        || err.is_vm_error(VmError::NotEnoughPlasma)
-        || err.is_vm_error(VmError::NotEnoughTotalPlasma)
-    {
+    if any_verifier_error(&err, VerifierError::is_validation_error) {
         return ProtocolError::Validation {
             cause: Box::new(err),
         };
@@ -86,19 +80,28 @@ pub fn validation_failure(err: ProtocolError) -> ProtocolError {
 
 /// Classifies the failure of an account-block of `momentum`.
 ///
-/// One that panics the VM is held against the peer that delivered it, and never against the hash
-/// of the momentum (go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`). This node executes a
-/// contract receive to compare the results, so a panic there is its own (go-zenon-v1
-/// `AutoReceiveFailedGenerationMismatchError`).
+/// Whatever is wrong with the block is held against the peer that delivered it, and never against
+/// the hash of the momentum (go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`). What this
+/// node failed at itself is returned unchanged. That includes a contract receive it can't execute
+/// to compare the results (go-zenon-v1 `AutoReceiveFailedGenerationMismatchError`).
 pub fn account_block_failure(
     momentum: HashHeight,
     block_type: u64,
     err: ProtocolError,
 ) -> ProtocolError {
-    if err.is_vm_run_panic() && block_type != BLOCK_TYPE_CONTRACT_RECEIVE {
-        return ProtocolError::uncommitted_body(momentum, err);
+    if any_verifier_error(&err, VerifierError::is_internal) {
+        return err;
     }
-    validation_failure(err)
+    let refused = any_verifier_error(&err, VerifierError::is_validation_error)
+        || err.is_vm_error(VmError::AutoReceiveChangesHashMismatch)
+        || err.is_vm_error(VmError::AutoReceiveHashMismatch)
+        || (block_type != BLOCK_TYPE_CONTRACT_RECEIVE
+            && (err.is_vm_refusal() || err.is_vm_run_panic()));
+    if refused {
+        ProtocolError::uncommitted_body(momentum, err)
+    } else {
+        err
+    }
 }
 
 /// Reports whether `cause` stays the same for the same candidate. A momentum that is only ahead of
@@ -309,9 +312,13 @@ impl RejectedCandidates {
 mod tests {
     use super::*;
     use crate::clock::SteppedClock;
+    use zenon_chain::ChainError;
     use zenon_common::types::Address;
     use zenon_nom::{Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
-    use zenon_vm::VmExecError;
+    use zenon_store::StoreError;
+    use zenon_vm::{
+        AutoReceiveFailedGenerationMismatchError, AutoReceiveMismatchError, ExecError, VmExecError,
+    };
 
     fn hash_of(b: u8) -> Hash {
         Hash::new(&[b])
@@ -383,22 +390,6 @@ mod tests {
                 true,
             ),
             (
-                "auto-receive mismatch",
-                ProtocolError::wrap(
-                    ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
-                    "expected a but got b",
-                ),
-                true,
-            ),
-            (
-                "auto-receive hash mismatch",
-                ProtocolError::wrap(
-                    ProtocolError::from(VmError::AutoReceiveHashMismatch),
-                    "expected a but got b",
-                ),
-                true,
-            ),
-            (
                 "contract-block cap",
                 ProtocolError::from(VerifierError::MContractBlocksTooMany { count: 3, max: 2 }),
                 true,
@@ -416,21 +407,6 @@ mod tests {
             (
                 "work price mismatch",
                 ProtocolError::from(VerifierError::MWorkPriceMismatch { have: 1, want: 2 }),
-                true,
-            ),
-            (
-                "plasma bound",
-                ProtocolError::from(VmError::NotEnoughPlasma),
-                true,
-            ),
-            (
-                "block plasma limit",
-                ProtocolError::from(VmError::BlockPlasmaLimitReached),
-                true,
-            ),
-            (
-                "total plasma bound",
-                ProtocolError::from(VmError::NotEnoughTotalPlasma),
                 true,
             ),
             (
@@ -487,6 +463,115 @@ mod tests {
                     !got.is_validation_tagged(),
                     "{name}: non-validation error must not be tagged"
                 );
+            }
+        }
+    }
+
+    /// go-zenon-v1 `UncommittedBodyError` around `ApplyBlock`: any failure of a block is one of the
+    /// delivered body, except what this node failed at itself.
+    #[test]
+    fn account_block_failures_blame_the_body_or_nobody() {
+        let id = signed_momentum(3).momentum.identifier();
+        let mismatch = |cause| AutoReceiveMismatchError {
+            cause,
+            expected_changes_hash: Hash::ZERO,
+            expected_hash: Hash::ZERO,
+            got_changes_hash: Hash::ZERO,
+            got_hash: Hash::ZERO,
+        };
+        let failed_here = AutoReceiveFailedGenerationMismatchError {
+            changes_hash_mismatch: true,
+            expected_changes_hash: Hash::ZERO,
+            expected_hash: Hash::ZERO,
+            got_changes_hash: Hash::ZERO,
+            got_hash: Hash::ZERO,
+            execution_err: Box::new(VmError::InsufficientBalance.into()),
+        };
+        let internal = || VerifierError::Internal("store".into());
+        // (failure, fault of a user block, fault of a contract receive)
+        let cases: Vec<(&str, VmExecError, bool, bool)> = vec![
+            ("verdict", VerifierError::AbAmountTooBig.into(), true, true),
+            (
+                "verdict on a descendant",
+                VerifierError::descendant_verify(VerifierError::AbVersionInvalid).into(),
+                true,
+                true,
+            ),
+            (
+                "changes hash differs",
+                mismatch(VmError::AutoReceiveChangesHashMismatch).into(),
+                true,
+                true,
+            ),
+            (
+                "hash differs",
+                mismatch(VmError::AutoReceiveHashMismatch).into(),
+                true,
+                true,
+            ),
+            ("refused", VmError::InsufficientBalance.into(), true, false),
+            ("plasma", VmError::NotEnoughPlasma.into(), true, false),
+            (
+                "too much plasma",
+                VmError::BlockPlasmaLimitReached.into(),
+                true,
+                false,
+            ),
+            (
+                "too little plasma in total",
+                VmError::NotEnoughTotalPlasma.into(),
+                true,
+                false,
+            ),
+            (
+                "refused with a text",
+                ExecError::revert_msg("no").into(),
+                true,
+                false,
+            ),
+            (
+                "refused outside a contract",
+                VmExecError::Other("got negative available plasma".into()),
+                true,
+                false,
+            ),
+            ("panic", VmExecError::vm_panic("boom"), true, false),
+            ("execution failed here", failed_here.into(), false, false),
+            ("internal", internal().into(), false, false),
+            (
+                "internal on a descendant",
+                VerifierError::descendant_verify(internal()).into(),
+                false,
+                false,
+            ),
+            (
+                "storage",
+                ExecError::FatalStore(StoreError::Corrupt("page".into())).into(),
+                false,
+                false,
+            ),
+            (
+                "chain",
+                ChainError::Other("stopped".into()).into(),
+                false,
+                false,
+            ),
+        ];
+        for (name, err, user_block, contract_receive) in cases {
+            let err = ProtocolError::from(err);
+            for (block_type, blamed) in [
+                (BLOCK_TYPE_USER_SEND, user_block),
+                (BLOCK_TYPE_CONTRACT_RECEIVE, contract_receive),
+            ] {
+                let got = account_block_failure(id, block_type, err.clone());
+                assert_eq!(
+                    got.is_uncommitted_body(),
+                    blamed,
+                    "{name}, type {block_type}"
+                );
+                assert_eq!(got.quarantines_peer(), blamed, "{name}, type {block_type}");
+                assert!(!got.poisons_candidate_hash(), "{name}, type {block_type}");
+                assert!(got.to_string().contains(&err.to_string()), "{name}: {got}");
             }
         }
     }
@@ -736,10 +821,11 @@ mod tests {
             ProtocolError::from(VerifierError::AbSignatureInvalid),
             ProtocolError::from(VmError::AutoReceiveChangesHashMismatch),
         ] {
+            let id = non_empty_mom.momentum.identifier();
             let err = crate::chain_bridge::reject_if_validation_with(
                 &rejected,
                 &non_empty_mom,
-                validation_failure(cause),
+                account_block_failure(id, BLOCK_TYPE_CONTRACT_RECEIVE, cause),
             );
             assert!(err.is_uncommitted_body());
             assert!(!err.poisons_candidate_hash());

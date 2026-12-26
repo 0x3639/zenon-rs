@@ -1062,7 +1062,7 @@ impl ChainBridgeImpl {
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(err));
+                            return Err(account_block_failure(momentum_id, block.block_type, err));
                         }
                         if block.hash != entry.hash {
                             let err = ProtocolError::wrap(
@@ -1075,7 +1075,7 @@ impl ChainBridgeImpl {
                                 account_block_header = ?block.header(),
                                 "error while applying account-block"
                             );
-                            return Err(validation_failure(err));
+                            return Err(account_block_failure(momentum_id, block.block_type, err));
                         }
                     } else if entry.has_soft_mismatch {
                         if let Some(soft_retry_after) = entry.soft_retry_after {

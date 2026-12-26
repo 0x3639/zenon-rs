@@ -63,7 +63,7 @@ use zenon_vm::verifier::{
     CanonicalBasePlasmaFunc, MomentumVerifier, Verifier, VerifierError,
 };
 use zenon_vm::{
-    canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor,
+    canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc, Supervisor, VmError,
     VmExecError,
 };
 
@@ -1724,6 +1724,40 @@ fn test_insert_chain_rejected_extension_is_remembered_and_attributed() {
     assert!(err3.unwrap().is_side_chain_known_invalid());
     assert_eq!(counting.rollbacks(), 0);
     expect_chain_equals(&z.chain(), &before);
+    z.stop_panic();
+}
+
+/// go-zenon-v1 blames the peer for every account-block that fails to execute, and never holds it
+/// against the hash of the momentum.
+#[tokio::test]
+async fn test_insert_chain_block_the_vm_refuses_is_a_body_failure() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let honest = build_fork(&z, 6, 7, 1).remove(0);
+    let overspent = clone_detailed_with(&honest, |d| {
+        let block = &mut d.account_blocks[0];
+        block.amount = WireInt::from(i64::MAX);
+        block.hash = block.compute_hash();
+        block.signature = g::USER1.sign(block.hash.bytes()).to_vec();
+        let mut momentum = d.momentum.clone();
+        momentum.content = MomentumContent(vec![block.header()]);
+        let key = elected_key(&z, momentum.timestamp_time());
+        d.momentum = signed_by(momentum, &key);
+    });
+    let (_c, _v, bridge) = new_side_chain_bridge(&z);
+    let before = snapshot_chain(&z.chain());
+
+    for delivery in 1..=2 {
+        let (_, err) = bridge.insert_chain(&[Arc::clone(&overspent)]);
+        let err = err.expect("more than the balance");
+        assert!(err.is_vm_error(VmError::InsufficientBalance), "{err:?}");
+        let failed =
+            uncommitted_body(&err).unwrap_or_else(|| panic!("delivery {delivery}: {err:?}"));
+        assert_eq!(failed.momentum, overspent.momentum.identifier());
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        expect_chain_equals(&z.chain(), &before);
+    }
+    assert!(bridge.insert_chain(&[honest]).1.is_none());
     z.stop_panic();
 }
 
