@@ -22,17 +22,20 @@ fn info(srv: &ModernBackend) -> AddrInfo {
     }
 }
 
-/// A node with hints that wants 2 of its 6 peers to be outbound: so 4 may be inbound, 2 of them
+/// For a node with hints that wants 2 of its 6 peers to be outbound: so 4 may be inbound, 2 of them
 /// from one origin.
-async fn node_with(hints: Vec<AddrInfo>, bootstrap_peers: Vec<AddrInfo>) -> Arc<ModernBackend> {
-    start_node(ModernBackendConfig {
+fn config_with(hints: Vec<AddrInfo>, bootstrap_peers: Vec<AddrInfo>) -> ModernBackendConfig {
+    ModernBackendConfig {
         dial_hints: hints,
         bootstrap_peers,
         max_peers: 6,
         min_connected_peers: 2,
         ..Default::default()
-    })
-    .await
+    }
+}
+
+async fn node_with(hints: Vec<AddrInfo>, bootstrap_peers: Vec<AddrInfo>) -> Arc<ModernBackend> {
+    start_node(config_with(hints, bootstrap_peers)).await
 }
 
 fn hinted(srv: &ModernBackend) -> Vec<ModernPeerId> {
@@ -124,14 +127,22 @@ async fn hints_are_dialed_but_not_exempt() {
 /// peer that has moved, which stays exempt.
 #[tokio::test]
 async fn a_hint_leads_to_a_configured_peer_that_moved() {
-    let moved = start_node(quiet(4)).await;
-    let info = info(&moved);
-    let srv = node_with(vec![info.clone()], vec![unreachable(info.id.clone())]).await;
-    eventually("the peer is found", || dialed_only(&srv, &info)).await;
-    moved.stop_server().await;
-    wait_for_peer_gone(&srv, &info.id, WAIT).await;
-    assert!(admitted_from_full_origin(&srv, &info.id).await);
-    srv.stop_server().await;
+    for by_hint in [true, false] {
+        let moved = start_node(quiet(4)).await;
+        let info = info(&moved);
+        let mut configured = vec![unreachable(info.id.clone())];
+        let mut hints = Vec::new();
+        // The new address may be a second entry of the configuration as well.
+        let known_by = if by_hint { &mut hints } else { &mut configured };
+        known_by.push(info.clone());
+        let srv = node_with(hints, configured).await;
+        eventually("the peer is found", || dialed_only(&srv, &info)).await;
+        assert_eq!(failed(&srv), [""; 0], "it took more than one dial");
+        moved.stop_server().await;
+        wait_for_peer_gone(&srv, &info.id, WAIT).await;
+        assert!(admitted_from_full_origin(&srv, &info.id).await);
+        srv.stop_server().await;
+    }
 }
 
 /// The first part of `TestLibp2pDialHintsBoundedExpiringAndShareBudgetWithPeerDB`.
@@ -141,26 +152,35 @@ async fn hints_are_bounded() {
     let mut hints: Vec<AddrInfo> = peers.iter().cloned().map(unreachable).collect();
     // Further addresses of a peer do not count as further peers.
     hints.insert(1, unreachable(peers[0].clone()));
-    let srv = node_with(hints, Vec::new()).await;
     let ids = |range: std::ops::Range<usize>| {
         let mut ids: Vec<String> = peers[range].iter().map(|p| p.to_string()).collect();
         ids.sort_unstable();
         ids
     };
-    // As many as there can be peers are kept, as many as are wanted are dialed at the start.
-    assert_eq!(hinted(&srv), peers[..6]);
-    dials_over(&srv).await;
-    assert_eq!(failed(&srv), ids(0..2));
-    // Then those that did not just fail.
-    srv.maintain_peers();
-    dials_over(&srv).await;
-    assert_eq!(failed(&srv), ids(0..4));
-    srv.stop_server().await;
+    // Even if no peers are wanted, a start tries to find one.
+    for (min_connected_peers, first, second) in [(2, 0..2, 0..4), (0, 0..1, 0..1)] {
+        let srv = start_node(ModernBackendConfig {
+            min_connected_peers,
+            ..config_with(hints.clone(), Vec::new())
+        })
+        .await;
+        // As many as there can be peers are kept, as many as are wanted are dialed at the start.
+        assert_eq!(hinted(&srv), peers[..6]);
+        dials_over(&srv).await;
+        assert_eq!(failed(&srv), ids(first));
+        // Then those that did not just fail.
+        srv.maintain_peers();
+        dials_over(&srv).await;
+        assert_eq!(failed(&srv), ids(second));
+        srv.stop_server().await;
+    }
 }
 
 /// Its last part. The time to live counts from the start, and zero means the default.
 #[tokio::test]
 async fn hints_expire_by_themselves() {
+    let go = (Duration::from_secs(600), Duration::from_secs(5));
+    assert_eq!((DIAL_HINT_TTL, REFRESH_PEERS_INTERVAL), go);
     for (dial_hint_ttl, kept) in [(Duration::from_nanos(1), false), (Duration::ZERO, true)] {
         let srv = start_node(ModernBackendConfig {
             dial_hints: vec![unreachable(node_pid())],

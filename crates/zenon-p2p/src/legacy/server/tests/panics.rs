@@ -59,14 +59,22 @@ async fn a_protocol_that_panics() {
     .await;
 }
 
-/// The connection is closed even if somebody else still has the peer.
+/// The connection is closed even if somebody else still has the peer, and no protocol starts.
 #[tokio::test]
 async fn a_new_peer_hook_that_panics() {
     let kept = Arc::new(Mutex::new(Vec::new()));
+    let runs = Arc::new(AtomicU32::new(0));
     leaves_nothing_behind(|panics| {
-        let kept = kept.clone();
+        let (kept, runs) = (kept.clone(), runs.clone());
+        let protocol = listening();
         LegacyServerConfig {
-            protocols: vec![listening()],
+            protocols: vec![Protocol {
+                run: Arc::new(move |peer, rw| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    (protocol.run)(peer, rw)
+                }),
+                ..listening()
+            }],
             new_peer_hook: Some(Arc::new(move |peer| {
                 kept.lock().push(peer);
                 panics.fetch_add(1, Ordering::SeqCst);
@@ -76,6 +84,7 @@ async fn a_new_peer_hook_that_panics() {
         }
     })
     .await;
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
 /// Before the peer is admitted, nothing we can make panic runs in a dial. This stands in for it.

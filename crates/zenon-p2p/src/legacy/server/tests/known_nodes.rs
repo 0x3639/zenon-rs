@@ -4,6 +4,9 @@
 use super::*;
 use crate::discover::clock::TestClock;
 
+/// How long `swap` takes a former peer into account.
+const AGE: Duration = Duration::from_secs(120);
+
 fn known(srv: &LegacyServer) -> Vec<(NodeId, u16)> {
     let nodes = srv.known_nodes();
     nodes.iter().map(|n| (n.id, n.tcp)).collect()
@@ -85,7 +88,7 @@ async fn peers_come_before_recent_ones_and_the_table() {
     assert_eq!(recent, want);
 
     // Both entries are as old as their last event.
-    clock.advance(RECENT_PEER_AGE);
+    clock.advance(AGE);
     assert_eq!(known(&srv).len(), 4);
     clock.advance(Duration::from_nanos(1));
     assert_eq!(known(&srv), [late_entry, seed_entry]);
@@ -113,15 +116,44 @@ async fn a_peer_that_ended_well_is_remembered() {
     ] {
         srv.add_peer(other.self_node());
         wait_until("connected", || srv.peer_count() == 1).await;
-        clock.advance(2 * RECENT_PEER_AGE);
+        if remembered {
+            // Not from its beginning, which nothing but a bad end makes us forget.
+            clock.advance(2 * AGE);
+        }
         srv.peers()[0].disconnect(reason);
         wait_until("disconnected", || srv.peer_count() == 0).await;
         let want = if remembered { vec![entry] } else { Vec::new() };
         assert_eq!(known(&srv), want, "{reason}");
-        clock.advance(2 * RECENT_PEER_AGE);
+        clock.advance(2 * AGE);
         assert_eq!(known(&srv), [], "{reason}");
         wait_until("the other side is done", || other.peer_count() == 0).await;
     }
     srv.stop_server().await;
     other.stop_server().await;
+}
+
+/// Port 0 stands for one that we do not know, also if the remote side named one that cannot be.
+#[tokio::test]
+async fn an_impossible_port_is_none() {
+    let key = generate_key();
+    let srv = started(LegacyServerConfig {
+        private_key: Some(key.clone()),
+        ..config()
+    })
+    .await;
+    for (listen_port, want) in [(0xffff, 0xffff), (0x1_0000 + 35995, 0)] {
+        let id = generate_key();
+        let node = Node::new(srv.self_node().id, Ipv4Addr::LOCALHOST.into(), 0, 0);
+        let stream = TcpStream::connect(srv.listen_addr().unwrap()).await;
+        let client = new_rlpx_tcp(stream.unwrap());
+        client.do_enc_handshake(&id, Some(&node)).await.unwrap();
+        let mut hello = make_proto_handshake(&id, BASE_PROTOCOL_VERSION, "probe", vec![]);
+        hello.listen_port = listen_port;
+        client.do_proto_handshake(&hello).await.unwrap();
+        wait_until("peer admitted", || srv.peer_count() == 1).await;
+        assert!(known(&srv).contains(&(privkey_id(&id), want)));
+        client.close(None).await;
+        wait_until("peer removed", || srv.peer_count() == 0).await;
+    }
+    srv.stop_server().await;
 }
