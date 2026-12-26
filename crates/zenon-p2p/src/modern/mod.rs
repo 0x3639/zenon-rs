@@ -39,6 +39,7 @@ pub mod noise;
 pub mod protocol_book;
 pub mod protocols;
 mod stream_limiter;
+mod tcp;
 pub mod yamux;
 
 use std::collections::hash_map::RandomState;
@@ -116,6 +117,9 @@ pub enum ModernError {
     NotConnected,
     /// Too many connections, or too many new ones, with the peer, its address or its network.
     TooManyConnections,
+    /// The remote seems to have dialed us at the same moment, from the port we dialed: TCP then
+    /// makes one connection of the two, on which both sides start the handshake.
+    SimultaneousOpen,
     /// The server was stopped.
     Stopped,
 }
@@ -135,6 +139,7 @@ impl fmt::Display for ModernError {
             Self::TooManyConnections => {
                 f.write_str("modern p2p too many connections with this peer or address")
             }
+            Self::SimultaneousOpen => f.write_str("modern p2p handshake collided or broke off"),
             Self::Stopped => f.write_str("modern p2p server stopped"),
         }
     }
@@ -680,7 +685,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<Self, ModernError> {
-        let listener = TcpListener::bind(listen_addr).await?;
+        let listener = tcp::listen(listen_addr).await?;
         let actual_addr = listener.local_addr()?;
         Ok(Self::start(listener, actual_addr, identity, config, None))
     }
@@ -692,7 +697,7 @@ impl ModernServer {
         identity: ModernIdentity,
         config: ModernConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ModernEvent>), ModernError> {
-        let listener = TcpListener::bind(listen_addr).await?;
+        let listener = tcp::listen(listen_addr).await?;
         let actual_addr = listener.local_addr()?;
         let (tx, rx) = mpsc::unbounded_channel();
         Ok((
@@ -1177,7 +1182,7 @@ async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<Server
         let Some(permit) = limiter.open(remote_addr.ip(), true, Instant::now()) else {
             continue;
         };
-        let _ = tcp.set_nodelay(true);
+        tcp::configure(&tcp);
         let conn_shared = Arc::clone(&shared);
         tokio::spawn(async move {
             let _ = handle_inbound_connection(tcp, remote_addr, conn_shared, permit).await;

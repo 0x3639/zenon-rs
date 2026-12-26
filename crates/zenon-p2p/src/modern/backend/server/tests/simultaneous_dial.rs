@@ -99,6 +99,12 @@ fn backing_off(srv: &ModernBackend, raw: &RawHost) -> bool {
     !srv.should_dial(&raw.pid.to_string())
 }
 
+/// Dials to `raw` that failed in a row.
+fn attempts(srv: &ModernBackend, raw: &RawHost) -> Option<u32> {
+    let table = srv.backoff_mu.lock();
+    table.get(&raw.pid.to_string()).map(|b| b.attempts)
+}
+
 fn identify_info(raw: &RawHost, protocols: &[&str]) -> IdentifyInfo {
     IdentifyInfo {
         public_key_pb: ecdsa_to_modern_identity(&raw.key)
@@ -707,6 +713,71 @@ async fn a_dial_without_a_stream_has_failed_even_if_the_peer_connected() {
     srv.stop_server().await;
 }
 
+/// A connection that both sides opened at the same moment cannot be used. Each dials once more,
+/// the lower id at once and the higher id later, unless the peer has come in by then
+/// (`dialAddrInfoClaimed`).
+#[tokio::test]
+async fn a_simultaneous_open_is_dialed_once_more() {
+    let (low, high) = low_high();
+    let retry = |wins: bool| if wins { 20..700 } else { 750..1500 };
+    for (us, them, wins) in [(&low, &high, true), (&high, &low, false)] {
+        let (srv, _received) = node(us).await;
+        let raw = RawHost::with_key(them.clone(), true).await;
+        let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = AddrInfo {
+            id: raw.pid.clone(),
+            addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+        };
+        let accept = || async {
+            let accepted = tokio::time::timeout(WAIT, way.accept()).await;
+            accepted.expect("no connection").unwrap().0
+        };
+        let dial = || {
+            let (srv, info) = (Arc::clone(&srv), info.clone());
+            tokio::spawn(async move { srv.dial_peer(info).await })
+        };
+
+        // It breaks off again.
+        let dialing = dial();
+        drop(accept().await);
+        let started = Instant::now();
+        drop(accept().await);
+        let took = started.elapsed().as_millis();
+        assert!(retry(wins).contains(&took), "{took} ms");
+        assert!(dialing.await.unwrap().is_err());
+        assert_eq!(attempts(&srv, &raw), Some(1));
+
+        // The peer comes in meanwhile, which only the higher id waits for.
+        if !wins {
+            let dialing = dial();
+            drop(accept().await);
+            let rw = raw.open(&srv).await;
+            raw.shake(&rw).await;
+            dialing.await.unwrap().unwrap();
+            assert!(adopted(&srv, &raw).unwrap().inbound);
+            assert_eq!(attempts(&srv, &raw), Some(1));
+            drop(rw);
+            raw.hang_up(&srv).await;
+            wait_for_peer_gone(&srv, &raw.pid, WAIT).await;
+        }
+
+        // The second connection works.
+        let dialing = dial();
+        drop(accept().await);
+        let mut near = accept().await;
+        let mut far = tokio::net::TcpStream::connect(raw.host.listen_addr())
+            .await
+            .unwrap();
+        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut near, &mut far).await });
+        let rw = raw.accept().await;
+        raw.shake(&rw).await;
+        dialing.await.unwrap().unwrap();
+        assert!(!adopted(&srv, &raw).unwrap().inbound);
+        assert_eq!(attempts(&srv, &raw), None);
+        srv.stop_server().await;
+    }
+}
+
 /// A dial that fails after the peer has connected to us succeeds with that connection
 /// (`dialWorker.dispatchError`).
 #[tokio::test]
@@ -939,8 +1010,11 @@ async fn simultaneous_dials_with_a_first_wins_peer_converge() {
         let accepting = tokio::spawn(Arc::clone(&legacy).accept_all());
         let _dial = start_dial(&srv, &legacy.raw);
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        let opened = legacy.raw.open(&srv).await;
-        tokio::spawn(Arc::clone(&legacy).run(opened));
+        match legacy.raw.try_open(&srv).await {
+            Ok(rw) => drop(tokio::spawn(Arc::clone(&legacy).run(rw))),
+            // Then only our node dials again.
+            Err(err) => assert!(matches!(err, ModernError::SimultaneousOpen), "{err}"),
+        }
 
         eventually("one working session", || {
             let connected = srv.peer_count() == 1 && idle(&srv);

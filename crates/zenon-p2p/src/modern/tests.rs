@@ -237,9 +237,8 @@ async fn inbound_per_ip_cap_drops_excess_concurrent_handshakes() {
         );
         // Once the stallers' handshakes time out the slots free up.
         for tcp in &mut stallers {
-            tokio::io::AsyncReadExt::read_to_end(tcp, &mut Vec::new())
-                .await
-                .unwrap();
+            let end = tokio::io::AsyncReadExt::read_to_end(tcp, &mut Vec::new()).await;
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
         }
         c.dial(server.listen_addr(), Some(server.local_peer_id()))
             .await
@@ -794,13 +793,133 @@ async fn dialing_stops_at_the_first_address_that_answers() {
     assert_eq!(session.remote_addr(), target.listen_addr());
     let mut sent = Vec::new();
     let read = tokio::io::AsyncReadExt::read_to_end(&mut accepted, &mut sent);
-    tokio::time::timeout(Duration::from_secs(2), read)
-        .await
-        .expect("the losing connection is closed")
-        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(2), read).await;
+    let end = end.expect("the losing connection is closed").unwrap_err();
+    assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
     assert_eq!(node.connected_peers(), vec![target.local_peer_id().clone()]);
     node.stop().await;
     target.stop().await;
+}
+
+/// Connections leave from the port we listen on, which is how a node behind a NAT learns its public
+/// address (`TestSimultaneousDialReuseportPreservesListenPortForNAT`), or from any other when a
+/// connection to the same address has that one. They end in a reset, so the port is free at once.
+#[tokio::test]
+async fn connections_leave_from_the_listen_port() {
+    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = remote.local_addr().unwrap();
+    for listen in ["127.0.0.1:0", "0.0.0.0:0"] {
+        let node = ModernServer::bind(listen.parse().unwrap(), ed(), ModernConfig::default());
+        let node = Arc::new(node.await.unwrap());
+        let port = node.listen_addr().port();
+        let connect = || async {
+            let dial = tokio::spawn({
+                let node = Arc::clone(&node);
+                async move { node.dial(to, None).await.map(drop) }
+            });
+            let accepted = tokio::time::timeout(Duration::from_secs(5), remote.accept()).await;
+            let (tcp, from) = accepted.expect("no connection").unwrap();
+            (dial, tcp, from.port() == port)
+        };
+        let (first, mut tcp, reused) = connect().await;
+        assert!(reused, "{listen}");
+        let (second, _tcp, reused) = connect().await;
+        assert!(!reused, "{listen}");
+        for dial in [first, second] {
+            dial.abort();
+            assert!(dial.await.unwrap_err().is_cancelled());
+        }
+        let end = tokio::io::AsyncReadExt::read_to_end(&mut tcp, &mut Vec::new()).await;
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        let (third, _tcp, reused) = connect().await;
+        assert!(reused, "{listen}");
+        third.abort();
+        node.stop().await;
+    }
+}
+
+/// Two nodes that dial each other at the same moment from their listen ports may share one
+/// connection, on which both start the handshake. This is told from other failures
+/// (`TestIsSimultaneousOpenDialErrClassification`).
+#[tokio::test]
+async fn a_simultaneous_open_is_told_from_other_failures() {
+    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = remote.local_addr().unwrap();
+    let config = ModernConfig {
+        handshake_timeout: Duration::from_millis(300),
+        ..ModernConfig::default()
+    };
+    let node = bind(ed(), config).await;
+    let other = ed();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    for (case, want) in [
+        ("hangs up", true),
+        ("hangs up during Noise", true),
+        ("sends 32 bytes", true),
+        ("sends 79 bytes", true),
+        ("sends 80 bytes", false),
+        ("has another protocol", false),
+        ("is someone else", false),
+        ("hangs up after Noise", false),
+        ("is silent", false),
+    ] {
+        let answer = async {
+            let (mut tcp, _) = remote.accept().await.unwrap();
+            if let Some(size) = case.strip_prefix("sends ") {
+                // It is dialing as well.
+                let size: u8 = size.trim_end_matches(" bytes").parse().unwrap();
+                dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await.unwrap();
+                tcp.write_all(&[0, size]).await.unwrap();
+                tcp.write_all(&vec![9; size.into()]).await.unwrap();
+                return Some(tcp);
+            }
+            match case {
+                "hangs up" => return None,
+                "is silent" => return Some(tcp),
+                "has another protocol" => {
+                    let _ = listener_select(&mut tcp, &["/tls/1.0.0"]).await;
+                    return None;
+                }
+                _ => {}
+            }
+            let agreed = listener_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await;
+            assert_eq!(agreed.unwrap(), NOISE_PROTOCOL_ID);
+            if case == "hangs up during Noise" {
+                tcp.read_exact(&mut [0; 34]).await.unwrap();
+            } else {
+                let _ = handshake_responder(tcp, &other).await;
+            }
+            None
+        };
+        let expected = match case {
+            "is someone else" => ed().peer_id(),
+            _ => other.peer_id(),
+        };
+        // macOS may drop the reset of a connection that left from the listen port, so the remote
+        // does not have to notice the end.
+        let answer = async {
+            let _open = answer.await;
+            std::future::pending::<()>().await;
+        };
+        let addrs = [to];
+        let err = tokio::select! {
+            () = answer => unreachable!(),
+            dialed = node.dial_any(&addrs, Some(&expected), deadline) => {
+                dialed.map(drop).unwrap_err()
+            }
+        };
+        let told = matches!(err, ModernError::SimultaneousOpen);
+        assert_eq!(told, want, "a remote that {case}: {err}");
+    }
+
+    // Not when another address took too long.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addrs = [to, silent.local_addr().unwrap()];
+    let hang_up = async { drop(remote.accept().await.unwrap()) };
+    let ((), dialed) = tokio::join!(hang_up, node.dial_any(&addrs, None, deadline));
+    let err = dialed.map(drop).unwrap_err();
+    assert!(matches!(err, ModernError::Timeout), "{err}");
+    node.stop().await;
 }
 
 /// No more than 160 dials are under way, whoever they are for (`ConcurrentFdDials`). The others

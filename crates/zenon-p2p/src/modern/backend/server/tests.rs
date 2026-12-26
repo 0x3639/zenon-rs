@@ -1965,6 +1965,10 @@ impl RawHost {
 
     /// Opens `/znn/eth/1` to `srv`, connecting first if needed.
     async fn open(&self, srv: &ModernBackend) -> Arc<StreamRw> {
+        self.try_open(srv).await.unwrap()
+    }
+
+    async fn try_open(&self, srv: &ModernBackend) -> Result<Arc<StreamRw>, ModernError> {
         let pid = srv.local_peer_id().unwrap();
         let session = match self.host.session(&pid) {
             Some(s) => s,
@@ -1972,12 +1976,11 @@ impl RawHost {
                 let (ip, port) = parse_multiaddr_ip_port(&srv.listen_multiaddrs()[0]).unwrap();
                 self.host
                     .dial(SocketAddr::new(ip, port), Some(&pid))
-                    .await
-                    .unwrap()
+                    .await?
             }
         };
-        let stream = session.open_protocol_stream(PROTO_ID).await.unwrap();
-        StreamRw::new(stream, StreamMeta::default())
+        let stream = session.open_protocol_stream(PROTO_ID).await?;
+        Ok(StreamRw::new(stream, StreamMeta::default()))
     }
 
     async fn accept(&self) -> Arc<StreamRw> {

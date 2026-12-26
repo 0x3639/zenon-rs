@@ -51,7 +51,7 @@ use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::modern::protocols::ETH_PROTOCOL_ID;
 use crate::modern::{
-    IncomingEthStream, ModernConfig, ModernEvent, ModernPeerSession, ModernServer,
+    IncomingEthStream, ModernConfig, ModernError, ModernEvent, ModernPeerSession, ModernServer,
 };
 use crate::peer::Peer;
 use crate::peer_error::{DiscReason, P2pError};
@@ -83,6 +83,10 @@ pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on the `/znn/eth/1` handshake, both directions together (`StreamWriteTimeout`).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to wait before dialing again after a simultaneous open. The node with the lower id goes
+/// first, and the other one takes its connection.
+const SIMULTANEOUS_OPEN_RETRY_LOW_ID: Duration = Duration::from_millis(20);
+const SIMULTANEOUS_OPEN_RETRY_HIGH_ID: Duration = Duration::from_millis(750);
 /// How long after its adoption a stream may still be one half of a simultaneous dial
 /// (`simultaneousDialWindow`).
 pub const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(5);
@@ -138,7 +142,7 @@ impl Default for ModernBackendConfig {
 }
 
 /// The connection a dial has made, or `None` if there was one already.
-type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, P2pError>>;
+type DialReply = oneshot::Sender<Result<Option<Arc<ModernPeerSession>>, Arc<ModernError>>>;
 
 enum TransportCmd {
     Dial {
@@ -148,7 +152,7 @@ enum TransportCmd {
     },
     DialDone {
         peer_id: ModernPeerId,
-        result: Result<Arc<ModernPeerSession>, String>,
+        result: Result<Arc<ModernPeerSession>, Arc<ModernError>>,
     },
     Protect {
         peer_id: ModernPeerId,
@@ -247,7 +251,7 @@ impl TransportShared {
 
     /// Connects to `info` unless it is connected, and waits for Identify on a new connection only
     /// (`Host.Connect`).
-    async fn connect(&self, info: &AddrInfo) -> Result<(), P2pError> {
+    async fn connect(&self, info: &AddrInfo) -> Result<(), Arc<ModernError>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(TransportCmd::Dial {
@@ -255,8 +259,8 @@ impl TransportShared {
                 addrs: info.addrs.clone(),
                 reply: tx,
             })
-            .map_err(|_| P2pError::ServerStopped)?;
-        if let Some(dialed) = rx.await.map_err(|_| P2pError::ServerStopped)?? {
+            .map_err(|_| ModernError::Stopped)?;
+        if let Some(dialed) = rx.await.map_err(|_| ModernError::Stopped)?? {
             dialed.identified().await;
         }
         Ok(())
@@ -1466,12 +1470,30 @@ impl ModernBackend {
 
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         let timed_out = |_| P2pError::other("dial timeout");
-        tokio::time::timeout_at(deadline, handles.transport.connect(&info))
-            .await
-            .map_err(timed_out)??;
+        let connect = || async {
+            let connect = handles.transport.connect(&info);
+            let done = tokio::time::timeout_at(deadline, connect).await;
+            done.unwrap_or_else(|_| Err(ModernError::Timeout.into()))
+        };
+        let ours_wins = handles.outbound_wins(expected_id);
+        let mut connected = connect().await;
+        if matches!(&connected, Err(err) if matches!(**err, ModernError::SimultaneousOpen)) {
+            // One more try, at different times on the two sides. It ends at once if the peer has
+            // connected by then.
+            tokio::time::sleep(if ours_wins {
+                SIMULTANEOUS_OPEN_RETRY_LOW_ID
+            } else {
+                SIMULTANEOUS_OPEN_RETRY_HIGH_ID
+            })
+            .await;
+            connected = connect().await;
+        }
+        connected.map_err(|err| match *err {
+            ModernError::Stopped => P2pError::ServerStopped,
+            _ => P2pError::other(format!("connect: {err}")),
+        })?;
 
         let server = &handles.transport.server;
-        let ours_wins = handles.outbound_wins(expected_id);
         let sessions = server.sessions(&info.id);
         let has_rule = handles.learn_tie_break(&info.id, &sessions).await;
         {
@@ -2174,7 +2196,7 @@ async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
-) -> Result<Arc<ModernPeerSession>, String> {
+) -> Result<Arc<ModernPeerSession>, Arc<ModernError>> {
     let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
     let resolve = async {
         let mut resolved = Vec::with_capacity(addrs.len());
@@ -2185,9 +2207,9 @@ async fn dial_any(
     };
     let resolved = tokio::time::timeout_at(deadline, resolve)
         .await
-        .map_err(|_| String::from("dial timeout"))?;
+        .map_err(|_| ModernError::Timeout)?;
     let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
-    dialed.map_err(|err| err.to_string())
+    dialed.map_err(Arc::new)
 }
 
 async fn run_transport_driver(
@@ -2261,12 +2283,7 @@ async fn run_transport_driver(
                         }
                         if let Some(waiters) = pending_dials.remove(&peer_id) {
                             for tx in waiters {
-                                let _ = tx.send(
-                                    result
-                                        .clone()
-                                        .map(Some)
-                                        .map_err(|e| P2pError::other(format!("connect: {e}"))),
-                                );
+                                let _ = tx.send(result.clone().map(Some));
                             }
                         }
                     }
@@ -2345,7 +2362,7 @@ async fn run_transport_driver(
 
     for (_, waiters) in pending_dials.drain() {
         for tx in waiters {
-            let _ = tx.send(Err(P2pError::ServerStopped));
+            let _ = tx.send(Err(ModernError::Stopped.into()));
         }
     }
     server.stop().await;

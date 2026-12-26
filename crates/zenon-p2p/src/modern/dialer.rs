@@ -3,6 +3,7 @@
 //! others a little later unless it has answered by then, and the first finished handshake wins.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,12 +14,12 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
 
 use super::conn_limiter::ConnPermit;
-use super::multistream::dialer_select;
+use super::multistream::{dialer_select, MultistreamError};
 use super::noise::{
-    handshake_initiator, ModernPeerId, ModernPublicKey, NoiseStream, NOISE_PROTOCOL_ID,
+    handshake_initiator, ModernPeerId, ModernPublicKey, NoiseError, NoiseStream, NOISE_PROTOCOL_ID,
 };
 use super::yamux::YAMUX_PROTOCOL_ID;
-use super::{ModernError, ServerShared};
+use super::{tcp, ModernError, ServerShared};
 
 /// Head start of one address over the next (`PublicTCPDelay`, `PrivateTCPDelay`).
 const PUBLIC_DELAY: Duration = Duration::from_millis(250);
@@ -100,6 +101,22 @@ fn rank(addrs: &[SocketAddr]) -> VecDeque<(SocketAddr, Duration)> {
     out.into()
 }
 
+/// Whether Noise, or agreeing on it, failed as it does on a connection that both sides opened
+/// (`isSimultaneousOpenSecurityCause`): the remote sent the first message instead of the second, or
+/// found the same about ours and hung up.
+fn is_simultaneous_open(err: &ModernError) -> bool {
+    let err = match err {
+        ModernError::Noise(NoiseError::ShortMessage) => return true,
+        ModernError::Noise(NoiseError::Io(err)) => err,
+        ModernError::Multistream(MultistreamError::Io(err)) => err,
+        _ => return false,
+    };
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    )
+}
+
 /// Connects to `addr` and runs Multistream -> Noise XX -> Multistream. `connected` hears of it
 /// when the TCP connection is up.
 async fn dial_addr(
@@ -117,14 +134,24 @@ async fn dial_addr(
         limit = limit.min(PRIVATE_DIAL_TIMEOUT);
     }
     let upgrade = async {
-        let mut tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let mut tcp = timeout(CONNECT_TIMEOUT, tcp::connect(addr, shared.listen_addr))
             .await
             .map_err(|_| ModernError::Timeout)??;
         let _ = connected.send(addr);
-        let _ = tcp.set_nodelay(true);
-        let local_addr = tcp.local_addr()?;
-        dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
-        let hs = handshake_initiator(tcp, &shared.identity, expected_peer_id).await?;
+        tcp::configure(&tcp);
+        let secure = async {
+            dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
+            let local_addr = tcp.local_addr()?;
+            let hs = handshake_initiator(tcp, &shared.identity, expected_peer_id).await?;
+            Ok((hs, local_addr))
+        };
+        let (hs, local_addr) = secure.await.map_err(|err: ModernError| {
+            if is_simultaneous_open(&err) {
+                ModernError::SimultaneousOpen
+            } else {
+                err
+            }
+        })?;
         let mut stream = hs.stream;
         dialer_select(&mut stream, &[YAMUX_PROTOCOL_ID]).await?;
         Ok(Upgraded {
@@ -141,7 +168,9 @@ async fn dial_addr(
 }
 
 /// Dials `addrs` side by side and returns the first connection to finish its handshake. The other
-/// attempts end there, before either side has a session for them.
+/// attempts end there, before either side has a session for them. If all of them fail, a
+/// simultaneous open is the reason given, unless one ran into its time limit
+/// (`isSimultaneousOpenDialErr`).
 pub(super) async fn dial_first(
     shared: &Arc<ServerShared>,
     addrs: &[SocketAddr],
@@ -155,6 +184,7 @@ pub(super) async fn dial_first(
     // Public addresses that have connected get a moment to finish before others are tried.
     let mut upgrading: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut last_err = ModernError::NoAddress;
+    let (mut collided, mut timed_out) = (false, false);
     loop {
         let next = waiting.front().map(|&(_, delay)| {
             let held = upgrading.values().max().copied().unwrap_or(start);
@@ -162,7 +192,11 @@ pub(super) async fn dial_first(
             (delay, if dials.is_empty() { start } else { due })
         });
         if next.is_none() && dials.is_empty() {
-            return Err(last_err);
+            return Err(if collided && !timed_out {
+                ModernError::SimultaneousOpen
+            } else {
+                last_err
+            });
         }
         let (delay, due) = next.unwrap_or((Duration::ZERO, start));
         tokio::select! {
@@ -170,6 +204,8 @@ pub(super) async fn dial_first(
                 Ok((_, Ok(upgraded))) => return Ok(upgraded),
                 Ok((addr, Err(err))) => {
                     upgrading.remove(&addr);
+                    collided |= matches!(err, ModernError::SimultaneousOpen);
+                    timed_out |= matches!(err, ModernError::Timeout);
                     last_err = err;
                 }
                 Err(err) => last_err = ModernError::Io(err.into()),
