@@ -319,11 +319,8 @@ fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
     if url.bytes().any(|b| b.is_ascii_control()) {
         return Err(P2pError::other("invalid control character in URL"));
     }
-    let in_scheme = |b: u8| b.is_ascii_alphanumeric() || b"+-.".contains(&b);
-    let (scheme, rest) = match url.split_once(':') {
-        Some((scheme, rest)) if scheme.bytes().all(in_scheme) => (scheme, rest),
-        _ => ("", url),
-    };
+    let (scheme, rest) = split_scheme(url)
+        .map_err(|why| P2pError::other(format!("parse {}: {why}", go_quote(url))))?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "enode" {
         let why = format!("invalid scheme {scheme:?} (want \"enode\")");
@@ -370,6 +367,25 @@ fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
         _ => tcp,
     };
     Ok(Node::new(id, ip, udp, tcp))
+}
+
+/// Splits off the scheme, which is empty if there is none (`getScheme` and the check for a colon in
+/// `parse` of `net/url`).
+fn split_scheme(url: &str) -> Result<(&str, &str), &'static str> {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Ok(("", url));
+    };
+    if scheme.is_empty() {
+        return Err("missing protocol scheme");
+    }
+    if scheme.contains(['/', '?']) {
+        return Ok(("", url));
+    }
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b"+-.".contains(&b);
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.bytes().all(valid) {
+        return Err("first path segment in URL cannot contain colon");
+    }
+    Ok((scheme, rest))
 }
 
 /// `strconv.ParseUint(s, 10, 16)`. Rust's own parser would take a leading `+` too.
@@ -869,6 +885,18 @@ mod tests {
             ),
             ("Foo:bar", r#"invalid scheme "foo" (want "enode")"#),
             ("a/b:c", r#"invalid scheme "" (want "enode")"#),
+            (
+                " enode://ID@192.0.2.10:1",
+                r#"parse " enode://ID@192.0.2.10:1": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "1x://ID@192.0.2.10:1",
+                r#"parse "1x://ID@192.0.2.10:1": first path segment in URL cannot contain colon"#,
+            ),
+            (
+                "://ID@192.0.2.10:1",
+                r#"parse "://ID@192.0.2.10:1": missing protocol scheme"#,
+            ),
             ("enode:ID@192.0.2.10:1", "missing node ID"),
             ("enode:/ID@192.0.2.10:1", "missing node ID"),
             ("enode:", "missing node ID"),
@@ -896,6 +924,7 @@ mod tests {
         for (url, want) in cases {
             let url = url.replace("OFF_CURVE", &"01".repeat(64)).replace("ID", id);
             let err = parse_node(&url).unwrap_err().to_string();
+            let want = want.replace("ID@", &format!("{id}@"));
             assert_eq!(err, format!("p2p: invalid enode URL: {want}"), "{url:?}");
         }
     }

@@ -194,9 +194,8 @@ async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLog
             .map(|l| l[l.find("msg=").unwrap()..].to_owned())
             .collect()
     };
-    let invalid_seeder = |raw: &str, scheme: &str| {
-        let err =
-            format!(r#"p2p: invalid enode URL: invalid scheme \"{scheme}\" (want \"enode\")"#);
+    let invalid_seeder = |raw: &str, why: &str| {
+        let err = format!("p2p: invalid enode URL: {why}");
         format!(r#"msg="legacy p2p: ignoring invalid seeder" raw={raw} err="{err}""#)
     };
 
@@ -210,8 +209,11 @@ async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLog
     })
     .await;
     let mut expected = vec![
-        invalid_seeder("nonsense", ""),
-        invalid_seeder(&format!("\"{spaced}\""), " enode"),
+        invalid_seeder("nonsense", r#"invalid scheme \"\" (want \"enode\")"#),
+        invalid_seeder(
+            &format!("\"{spaced}\""),
+            &format!(r#"parse \"{spaced}\": first path segment in URL cannot contain colon"#),
+        ),
     ];
     assert_eq!(about_entries(), expected);
 
