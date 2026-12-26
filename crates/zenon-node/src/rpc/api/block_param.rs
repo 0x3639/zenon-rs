@@ -281,38 +281,37 @@ fn find_lists(raw: &[u8]) -> Vec<List> {
     let mut lists: Vec<List> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     let mut pos = skip_ws(raw, 0);
-    // Whether the value at `pos` belongs to a member named `descendantBlocks` of a block.
-    let mut of_descendants = false;
+    // Whether the last name read is `descendantBlocks`, of a block.
+    let mut named_descendants = false;
     while let Some(&byte) = raw.get(pos) {
-        if !matches!(
-            byte,
-            b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' | b']' | b'}'
-        ) {
-            if let Some(Open::Blocks(number)) = open.last() {
-                lists[*number].len += 1;
-            }
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b',' | b':') {
+            pos += 1;
+            continue;
+        }
+        // A name is of the next value alone.
+        let of_descendants = std::mem::take(&mut named_descendants);
+        if let (Some(Open::Blocks(number)), false) = (open.last(), byte == b']') {
+            lists[*number].len += 1;
         }
         match byte {
             b'"' => {
                 let end = scan_string(raw, pos).unwrap_or(raw.len());
                 let is_name = raw.get(skip_ws(raw, end)) == Some(&b':');
-                of_descendants = is_name
+                named_descendants = is_name
                     && matches!(open.last(), Some(Open::Block))
-                    && match_field(&unquote(&raw[pos..end]), &[DESCENDANT_BLOCKS]).is_some();
+                    && names_descendants(&raw[pos..end]);
                 pos = end;
                 continue;
             }
             b'{' => {
                 let is_block = matches!(open.last(), None | Some(Open::Blocks(_)));
                 open.push(if is_block { Open::Block } else { Open::Other });
-                of_descendants = false;
             }
             b'[' if of_descendants => {
                 open.push(Open::Blocks(lists.len()));
                 let start = pos + 1;
                 let end = Pos { offset: 0, list: 0 };
                 lists.push(List { start, end, len: 0 });
-                of_descendants = false;
             }
             b'[' => open.push(Open::Other),
             b'}' | b']' => {
@@ -323,7 +322,6 @@ fn find_lists(raw: &[u8]) -> Vec<List> {
                     };
                 }
             }
-            b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' => {}
             _ => {
                 pos = value_end(raw, pos);
                 continue;
@@ -332,6 +330,14 @@ fn find_lists(raw: &[u8]) -> Vec<List> {
         pos += 1;
     }
     lists
+}
+
+/// Whether the name `quoted`, with its quotes, is `descendantBlocks` (`isDescendantBlocksKey`).
+fn names_descendants(quoted: &[u8]) -> bool {
+    // A letter takes six bytes at most, as `\uXXXX`, so a longer name need not be decoded.
+    let len = quoted.len().saturating_sub(2);
+    (DESCENDANT_BLOCKS.len()..=6 * DESCENDANT_BLOCKS.len()).contains(&len)
+        && match_field(&unquote(quoted), &[DESCENDANT_BLOCKS]).is_some()
 }
 
 fn set<T>(

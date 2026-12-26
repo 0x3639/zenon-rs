@@ -76,8 +76,22 @@ var vecBlockCombos = []string{
 	`{"momentumAcknowledged":{"height":"x"},"version":"y"}`, `{"momentumAcknowledged":{"height":"x","height":"y"},"version":"y"}`,
 	`{"token":{"totalSupply":5},"confirmationDetail":{"numConfirmations":"x"},"pairedAccountBlock":{"version":"x","descendantBlocks":[null]},"version":1}`,
 	`{"pairedAccountBlock":{"pairedAccountBlock":{"pairedAccountBlock":7}},"version":1}`,
+	`{"version":1,"descendantBlocks":[{"version":2,"descendantBlocks":null},[1]]}`, `{"version":1,"descendantBlocks":[{"version":2,"descendantBlocks":7},[{"version":3}]]}`,
+	`{"descendantBlocks":[{"version":2,"descendantBlocks":null},[[1]]],"descendantBlocks":[{"version":4,"descendantBlocks":[{"version":5}]}]}`,
+	`{"descendantBlocks":null,"data":[1],"descendantBlocks":[{"version":2}]}`, `{"descendantBlocks":null,"Data":[1,2],"height":3}`,
+	`{"version":1,"` + strings.ReplaceAll(`descendantBlocks`, `s`, `ſ`) + `":[{"version":2}]}`, `{"version":1,"` + vecEscaped(`DESCENDANTblocks`) + `":[{"version":2}]}`,
+	`{"version":1,"` + vecEscaped(`descendantBlocks`) + `x":[{"version":2}]}`, `{"version":1,"escendantBlocks":[{"version":2}]}`,
 	`{"version":1,}`, `{"version":01}`, `{"version":1 "height":2}`, `{version:1}`, `{"a":"` + "\x01" + `"}`, `{"a":"\x"}`, `{"a":tru}`, `nul`, `nulll`, `[1`, `1 2`,
 	"\xef\xbb\xbf{}", `{"a":1e}`, `{"a":-}`, `{"a":1.}`, `{"a":"\u12g4"}`, `{"a":"` + "\xff" + `"}`, "{\"\xff\":1}",
+}
+
+// vecEscaped writes every letter of an ASCII name as \uXXXX, the longest form of a member's name.
+func vecEscaped(name string) string {
+	var out strings.Builder
+	for _, c := range name {
+		fmt.Fprintf(&out, `\u%04x`, c)
+	}
+	return out.String()
 }
 
 func vecBlockParams() []string {

@@ -70,6 +70,31 @@ fn parses_every_parameter_as_go_zenon_v1_does() {
     );
 }
 
+#[test]
+fn only_arrays_named_descendant_blocks_count_as_lists() {
+    let escaped = |name: &str| {
+        let letters: String = name.bytes().map(|c| format!("\\u{c:04x}")).collect();
+        format!(r#"{{"{letters}":[{{}}]}}"#)
+    };
+    for (raw, lists) in [
+        (r#"{"descendantBlocks":[{"descendantBlocks":null},[1]]}"#, 1),
+        (
+            r#"{"descendantBlocks":[{"descendantBlocks":true},[{}]]}"#,
+            1,
+        ),
+        (r#"{"descendantBlocks":[{"descendantBlocks":""},[{}]]}"#, 1),
+        (r#"{"descendantBlocks":[{"descendantBlocks":{}},[{}]]}"#, 1),
+        (r#"{"descendantBlocks":[{"descendantBlocks":[]},[{}]]}"#, 2),
+        (r#"{"descendantBlocks":7,"data":[1]}"#, 0),
+        (r#"{"DescendantBlock\u017f":[{}]}"#, 1),
+        (&escaped("descendantBlocks"), 1),
+        (&escaped("descendantBlocksx"), 0),
+        (r#"{"escendantBlocks":[{}]}"#, 0),
+    ] {
+        assert_eq!(find_lists(raw.as_bytes()).len(), lists, "{raw}");
+    }
+}
+
 const BUDGET_ERROR: &str = "invalid argument 0: descendantBlocks exceeds max total blocks 10000";
 const DEPTH_ERROR: &str = "invalid argument 0: account block JSON invalid or exceeds max depth: \
                            jsonx: maximum JSON nesting depth exceeded";
