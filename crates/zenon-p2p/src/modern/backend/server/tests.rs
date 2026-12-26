@@ -2383,3 +2383,30 @@ async fn origin_limit_counts_handshakes_in_progress() {
     assert_eq!(code, LIBP2P_HANDSHAKE_MSG);
     srv.stop_server().await;
 }
+
+/// Dead addresses in front of a live one do not use up the time for the dial.
+#[tokio::test]
+async fn a_dead_address_does_not_hold_up_the_live_one() {
+    // The kernel accepts these connections and nothing ever answers on them.
+    let silent = [
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let target = start_node(quiet(4)).await;
+    let srv = start_node(quiet(4)).await;
+    let mut info = AddrInfo {
+        id: target.local_peer_id().unwrap(),
+        addrs: target.listen_multiaddrs(),
+    };
+    for listener in &silent {
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        info.addrs.insert(0, addr);
+    }
+    let started = Instant::now();
+    srv.dial_peer(info).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    wait_for_peers(&srv, 1, Duration::from_secs(5)).await;
+    srv.stop_server().await;
+    target.stop_server().await;
+}

@@ -548,7 +548,7 @@ async fn half_closed_peer_session_is_closed_cleanly() {
     let client_id = ed();
     let mut tcp = TcpStream::connect(server.listen_addr()).await.unwrap();
     let _ = dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await.unwrap();
-    let hs = handshake_initiator(tcp, &client_id, Some(server.local_peer_id()))
+    let hs = noise::handshake_initiator(tcp, &client_id, Some(server.local_peer_id()))
         .await
         .unwrap();
     let mut noise = hs.stream;
@@ -767,4 +767,81 @@ async fn identify_pushes_are_rate_limited() {
     assert_eq!(allowed(now + 100 * IDENTIFY_PUSH_PERIOD), 10);
     remote.stop().await;
     server.stop().await;
+}
+
+/// A lookup reaches a peer whose first known address is dead.
+#[tokio::test]
+async fn kad_lookup_passes_over_a_dead_address() {
+    // The kernel accepts the connection and nothing ever answers on it.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = ed().peer_id();
+    let far_addr = encode_tcp_multiaddr("127.0.0.1:44444".parse().unwrap());
+    let near = bind(ed(), ModernConfig::default()).await;
+    near.add_kad_peer(far.clone(), vec![far_addr]);
+    let node = bind(ed(), ModernConfig::default()).await;
+    node.add_kad_peer(
+        near.local_peer_id().clone(),
+        vec![
+            encode_tcp_multiaddr(silent.local_addr().unwrap()),
+            encode_tcp_multiaddr(near.listen_addr()),
+        ],
+    );
+    let found = node.kad_lookup(far.as_bytes()).await;
+    assert!(found.iter().any(|p| p.peer_id == far));
+    node.stop().await;
+    near.stop().await;
+}
+
+/// Once one address has answered, the attempts at the others are dropped.
+#[tokio::test]
+async fn dialing_stops_at_the_first_address_that_answers() {
+    let target = bind(ed(), ModernConfig::default()).await;
+    let node = bind(ed(), ModernConfig::default()).await;
+    // The lower port is dialed first, so this attempt is under way when the other one wins.
+    let mut lower = (1024..target.listen_addr().port()).rev();
+    let silent = lower
+        .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+        .unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let silent = TcpListener::from_std(silent).unwrap();
+    let (mut accepted, session) = tokio::join!(async { silent.accept().await.unwrap().0 }, async {
+        let addrs = [silent.local_addr().unwrap(), target.listen_addr()];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        node.dial_any(&addrs, Some(target.local_peer_id()), deadline)
+            .await
+            .unwrap()
+    });
+    assert_eq!(session.remote_addr(), target.listen_addr());
+    let mut sent = Vec::new();
+    let read = tokio::io::AsyncReadExt::read_to_end(&mut accepted, &mut sent);
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("the losing connection is closed")
+        .unwrap();
+    assert_eq!(node.connected_peers(), vec![target.local_peer_id().clone()]);
+    node.stop().await;
+    target.stop().await;
+}
+
+/// `Swarm.filterKnownUndialables`: a peer cannot make us dial ourselves or a meaningless address.
+#[tokio::test]
+async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
+    let any = "0.0.0.0:0".parse().unwrap();
+    let node = ModernServer::bind(any, ed(), ModernConfig::default());
+    let node = node.await.unwrap();
+    let port = node.listen_addr().port();
+    let kept: SocketAddr = "203.0.113.7:9".parse().unwrap();
+    let addrs = [
+        SocketAddr::new("0.0.0.0".parse().unwrap(), 9),
+        SocketAddr::new("::".parse().unwrap(), 9),
+        SocketAddr::new("fe80::1".parse().unwrap(), 9),
+        SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+        kept,
+        kept,
+    ];
+    assert_eq!(node.shared.dialable_addrs(&addrs), vec![kept]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let refused = node.dial_any(&addrs[..4], None, deadline).await;
+    assert!(matches!(refused, Err(ModernError::NoAddress)));
+    node.stop().await;
 }

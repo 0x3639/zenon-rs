@@ -28,6 +28,7 @@
 pub mod backend;
 pub mod chacha20poly1305;
 mod conn_limiter;
+mod dialer;
 pub mod multiaddr;
 pub mod multistream;
 pub mod noise;
@@ -52,8 +53,8 @@ use zenon_common::sync::{lock_rank, Mutex, RwLock};
 use self::conn_limiter::{ConnLimiter, ConnPermit};
 use self::multistream::{dialer_select, listener_select, MultistreamError};
 use self::noise::{
-    handshake_initiator, handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey,
-    NoiseError, NOISE_PROTOCOL_ID,
+    handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey, NoiseError,
+    NOISE_PROTOCOL_ID,
 };
 use self::protocol_book::{KnownProtocols, ProtocolBook};
 use self::protocols::{
@@ -65,8 +66,9 @@ use self::protocols::{
 };
 use self::yamux::{YamuxError, YamuxRole, YamuxSession, YamuxStream, YAMUX_PROTOCOL_ID};
 
-/// Default transport handshake timeout (Multistream + Noise XX + Yamux).
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default transport handshake timeout (Multistream + Noise XX + Yamux), go-libp2p's for both
+/// directions (`swarm.defaultDialTimeout`, `upgrader.defaultAcceptTimeout`).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bound on one Identify exchange, asked for or pushed (go-libp2p `identify.DefaultTimeout`).
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,7 +78,7 @@ const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const IDENTIFY_PUSH_BURST: u32 = 10;
 const IDENTIFY_PUSH_PERIOD: Duration = Duration::from_secs(5);
 
-/// Bound on one Kademlia `FIND_NODE` request (dial + stream + response).
+/// Bound on one Kademlia `FIND_NODE` request on an open connection (`dhtReadMessageTimeout`).
 const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Kademlia lookup parallelism (`alpha`).
@@ -100,6 +102,8 @@ pub enum ModernError {
     Timeout,
     /// The local `max_peers` cap refused a new peer session.
     MaxPeers,
+    /// None of the peer's addresses can be dialed.
+    NoAddress,
     /// Too many connections, or too many new ones, with the remote address or its network.
     TooManyConnections,
     /// The server was stopped.
@@ -116,6 +120,7 @@ impl fmt::Display for ModernError {
             Self::Protocol(e) => write!(f, "modern p2p protocol error: {e}"),
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
+            Self::NoAddress => f.write_str("modern p2p no dialable address"),
             Self::TooManyConnections => {
                 f.write_str("modern p2p too many connections with this address")
             }
@@ -454,6 +459,27 @@ impl ServerShared {
         if let Some(tx) = &self.events_tx {
             let _ = tx.send(event);
         }
+    }
+
+    /// The addresses worth dialing, once each (`Swarm.filterKnownUndialables`): no unspecified
+    /// ones, no IPv6 link-local ones, which lack their zone, and none we listen on ourselves.
+    fn dialable_addrs(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let own = self.listen_addr;
+        let ours = |a: &SocketAddr| {
+            let ip = a.ip();
+            let any = own.ip().is_unspecified()
+                && (ip.is_loopback() || self.interface_ips.read().contains(&ip));
+            a.port() == own.port() && (any || ip == own.ip())
+        };
+        let link_local =
+            |a: &SocketAddr| matches!(a.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for a in addrs {
+            if !a.ip().is_unspecified() && !link_local(a) && !ours(a) && !out.contains(a) {
+                out.push(*a);
+            }
+        }
+        out
     }
 
     /// Addresses advertised in Identify `listenAddrs` (and returned by
@@ -831,14 +857,26 @@ impl ModernServer {
         self.eth_rx.lock().await.recv().await
     }
 
-    /// Dials a remote libp2p / P2P-A peer over TCP, completing Multistream -> Noise XX ->
-    /// Multistream -> Yamux v0, admitting the session under `max_peers` (closing the new session
-    /// cleanly when the cap refuses it and closing any session it displaces), and spawning the
-    /// inbound substream router plus the identify-on-connect exchange.
+    /// [`ModernServer::dial_any`] with one address and the time one address may take.
     pub async fn dial(
         &self,
         addr: SocketAddr,
         expected_peer_id: Option<&ModernPeerId>,
+    ) -> Result<Arc<ModernPeerSession>, ModernError> {
+        let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
+        self.dial_any(&[addr], expected_peer_id, deadline).await
+    }
+
+    /// Dials a remote libp2p / P2P-A peer over TCP at any of `addrs`, completing Multistream ->
+    /// Noise XX -> Multistream -> Yamux v0 by `deadline`, admitting the session under `max_peers`
+    /// (closing the new session cleanly when the cap refuses it and closing any session it
+    /// displaces), and spawning the inbound substream router plus the identify-on-connect
+    /// exchange.
+    pub async fn dial_any(
+        &self,
+        addrs: &[SocketAddr],
+        expected_peer_id: Option<&ModernPeerId>,
+        deadline: tokio::time::Instant,
     ) -> Result<Arc<ModernPeerSession>, ModernError> {
         if self.shared.cancel.is_cancelled() {
             return Err(ModernError::Stopped);
@@ -849,32 +887,19 @@ impl ModernServer {
                 return Err(ModernError::MaxPeers);
             }
         }
-        let limiter = &self.shared.conn_limiter;
-        let permit = limiter
-            .open(addr.ip(), false, Instant::now())
-            .ok_or(ModernError::TooManyConnections)?;
-        let timeout = self.shared.config.handshake_timeout;
-        let fut = async {
-            let mut tcp = TcpStream::connect(addr).await?;
-            let _ = tcp.set_nodelay(true);
-            let local_addr = tcp.local_addr()?;
-            let _ = dialer_select(&mut tcp, &[NOISE_PROTOCOL_ID]).await?;
-            let hs = handshake_initiator(tcp, &self.shared.identity, expected_peer_id).await?;
-            let mut noise_stream = hs.stream;
-            let _ = dialer_select(&mut noise_stream, &[YAMUX_PROTOCOL_ID]).await?;
-            let (nr, nw) = noise_stream.into_split();
-            let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
-            let remote = (hs.remote_peer_id, hs.remote_public_key);
-            Ok::<_, ModernError>((remote, yamux, local_addr))
-        };
-
-        let (remote, yamux, local_addr) = tokio::time::timeout(timeout, fut)
+        let addrs = self.shared.dialable_addrs(addrs);
+        // Only the handshakes are given up at the deadline: a session in the peer table has to
+        // get its tasks.
+        let dial = dialer::dial_first(&self.shared, &addrs, expected_peer_id);
+        let won = tokio::time::timeout_at(deadline, dial)
             .await
             .map_err(|_| ModernError::Timeout)??;
 
-        let session = ModernPeerSession::new(remote, addr, local_addr, false, yamux);
+        let (nr, nw) = won.stream.into_split();
+        let yamux = Arc::new(YamuxSession::new(nr, nw, YamuxRole::Client));
+        let session = ModernPeerSession::new(won.remote, won.addr, won.local_addr, false, yamux);
         self.shared.admit_session(&session).await?;
-        spawn_session_tasks(&self.shared, &session, permit);
+        spawn_session_tasks(&self.shared, &session, won.permit);
         Ok(session)
     }
 
@@ -967,47 +992,27 @@ impl ModernServer {
         }
     }
 
-    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing its first dialable
-    /// TCP address.
+    /// Sends one `FIND_NODE` to `peer`, reusing a live session or dialing its TCP addresses.
     async fn find_node_via(
         &self,
         peer: KadPeer,
         target: &[u8],
     ) -> Result<Vec<KadPeer>, ModernError> {
-        {
-            let fut = async {
-                let session = match self.session(&peer.peer_id) {
-                    Some(s) => s,
-                    None => {
-                        let mut last_err = ModernError::Timeout;
-                        let mut dialed = None;
-                        for raw in peer.addrs.iter().take(protocols::MAX_KAD_ADDRS_PER_PEER) {
-                            let Some(sa) = protocols::decode_tcp_multiaddr(raw) else {
-                                continue;
-                            };
-                            match self.dial(sa, Some(&peer.peer_id)).await {
-                                Ok(s) => {
-                                    dialed = Some(s);
-                                    break;
-                                }
-                                Err(e) => last_err = e,
-                            }
-                        }
-                        match dialed {
-                            Some(s) => s,
-                            None => {
-                                self.remove_kad_peer(&peer.peer_id);
-                                return Err(last_err);
-                            }
-                        }
-                    }
-                };
-                session.find_node(target).await
-            };
-            tokio::time::timeout(KAD_REQUEST_TIMEOUT, fut)
-                .await
-                .map_err(|_| ModernError::Timeout)?
-        }
+        let session = match self.session(&peer.peer_id) {
+            Some(s) => s,
+            None => {
+                let known = peer.addrs.iter().take(protocols::MAX_KAD_ADDRS_PER_PEER);
+                let addrs: Vec<SocketAddr> = known
+                    .filter_map(|raw| protocols::decode_tcp_multiaddr(raw))
+                    .collect();
+                let deadline = tokio::time::Instant::now() + self.shared.config.handshake_timeout;
+                let dialed = self.dial_any(&addrs, Some(&peer.peer_id), deadline).await;
+                dialed.inspect_err(|_| self.remove_kad_peer(&peer.peer_id))?
+            }
+        };
+        tokio::time::timeout(KAD_REQUEST_TIMEOUT, session.find_node(target))
+            .await
+            .map_err(|_| ModernError::Timeout)?
     }
 
     /// Stops accepting new connections and closes all active peer sessions.

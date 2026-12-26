@@ -2220,22 +2220,25 @@ impl ObservedAddrTracker {
 // P2P-A transport driver
 // ---------------------------------------------------------------------------
 
-/// Dials `peer_id` at each resolvable TCP address in turn until one session is established.
+/// Dials `peer_id` at all its TCP addresses, names resolved first (`Host.Connect`).
 async fn dial_any(
     server: &ModernServer,
     peer_id: &ModernPeerId,
     addrs: &[Multiaddr],
 ) -> Result<(), String> {
-    let mut last_err = String::from("no dialable tcp address");
-    for addr in addrs {
-        for sa in resolve_tcp_multiaddr(addr).await {
-            match server.dial(sa, Some(peer_id)).await {
-                Ok(_) => return Ok(()),
-                Err(err) => last_err = format!("{sa}: {err}"),
-            }
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let resolve = async {
+        let mut resolved = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            resolved.extend(resolve_tcp_multiaddr(addr).await);
         }
-    }
-    Err(last_err)
+        resolved
+    };
+    let resolved = tokio::time::timeout_at(deadline, resolve)
+        .await
+        .map_err(|_| String::from("dial timeout"))?;
+    let dialed = server.dial_any(&resolved, Some(peer_id), deadline).await;
+    dialed.map(drop).map_err(|err| err.to_string())
 }
 
 async fn run_transport_driver(
@@ -2295,10 +2298,7 @@ async fn run_transport_driver(
                         let srv = Arc::clone(&server);
                         let done_tx = shared.cmd_tx.clone();
                         tokio::spawn(async move {
-                            let dial = dial_any(&srv, &peer_id, &addrs);
-                            let result = tokio::time::timeout(DIAL_TIMEOUT, dial)
-                                .await
-                                .unwrap_or_else(|_| Err("dial timeout".into()));
+                            let result = dial_any(&srv, &peer_id, &addrs).await;
                             let _ = done_tx.send(TransportCmd::DialDone { peer_id, result });
                         });
                     }
