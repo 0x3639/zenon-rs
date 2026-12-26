@@ -683,6 +683,15 @@
     "test": "node::config::tests::test_make_net_config_peerstore_dir_resolution"
   },
   {
+    "name": "p2p_backend_name_is_taken_as_written",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "            cfg.p2p_backend = backend;",
+    "replace": "            let _ = backend;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::p2p_backend_in_any_case_and_with_spaces"
+  },
+  {
     "name": "p2p_directory_of_a_corrupt_node_database_is_moved_aside",
     "file": "crates/zenon-p2p/src/discover/database.rs",
     "find": "match quarantine_corrupt_path(&snap_path) {",

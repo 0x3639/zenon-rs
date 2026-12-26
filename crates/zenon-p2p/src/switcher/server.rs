@@ -135,7 +135,10 @@ pub struct SwitcherServer {
 }
 
 impl SwitcherServer {
-    pub fn new(cfg: SwitcherConfig) -> Arc<Self> {
+    pub fn new(mut cfg: SwitcherConfig) -> Arc<Self> {
+        if let Some(backend) = cfg.p2p_backend.normalized() {
+            cfg.p2p_backend = backend;
+        }
         let activation_notify = cfg
             .activation_notify
             .clone()
@@ -1191,6 +1194,29 @@ mod tests {
         assert!(srv.start_server().await.is_err());
         assert!(!legacy_mock.is_started());
         assert!(!libp2p_mock.is_started());
+    }
+
+    /// The names go-zenon-v1 `NewServer` takes for each backend.
+    #[tokio::test]
+    async fn p2p_backend_in_any_case_and_with_spaces() {
+        for (raw, backend) in [
+            (" LibP2P\t", P2pBackend::libp2p()),
+            ("L\u{130}BP2P", P2pBackend::libp2p()),
+            ("LEGACY\n", P2pBackend::legacy()),
+            ("\u{a0}AUTO\u{2003}", P2pBackend::auto()),
+            (" ", P2pBackend::auto()),
+        ] {
+            let oracle = FakeOracle::new(true);
+            let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+                cfg.p2p_backend = P2pBackend::from(raw);
+            });
+            assert_eq!(srv.cfg.p2p_backend, backend, "{raw:?}");
+            srv.start_server().await.expect(raw);
+            let legacy = backend == P2pBackend::legacy();
+            assert_eq!(legacy_mock.is_started(), legacy, "{raw:?}");
+            assert_eq!(libp2p_mock.is_started(), !legacy, "{raw:?}");
+            srv.stop_server().await;
+        }
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Serialize, Serializer};
-use zenon_common::go_fmt::{go_quote, go_strings_to_lower};
+use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
 use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
@@ -319,9 +319,9 @@ impl Config {
         let invalid = |reason: String| Err(NodeError::InvalidConfig(reason));
         let (net, rpc) = (&self.net, &self.rpc);
 
-        let backend = go_strings_to_lower(net.p2p_backend.trim());
-        if !["", "auto", "legacy", "libp2p"].contains(&backend.as_str()) {
-            let backend = go_quote(&net.p2p_backend);
+        let backend = P2pBackend::from(net.p2p_backend.as_str());
+        if backend.normalized().is_none() {
+            let backend = go_quote(backend.as_str());
             return invalid(format!("unsupported P2PBackend {backend}"));
         }
         for (name, port) in [
