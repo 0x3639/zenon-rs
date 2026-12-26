@@ -34,7 +34,11 @@ fn import_unless(
 fn failed(err: ProtocolError, culprit: Option<Arc<str>>) -> ImportOutcome {
     ImportOutcome {
         imported: false,
-        failure: Some(ImportFailure { err, culprit }),
+        failure: Some(ImportFailure {
+            err,
+            momentum: Hash::ZERO,
+            culprit,
+        }),
     }
 }
 
@@ -234,16 +238,13 @@ async fn verdict_on_the_hash_list_drops_the_origin() {
 #[tokio::test(start_paused = true)]
 async fn local_import_failure_blames_nobody() {
     type Failure = fn() -> ProtocolError;
-    let failures: [(&str, Failure); 4] = [
+    let failures: [(&str, Failure); 3] = [
         ("store", || ProtocolError::msg("store: disk full")),
         ("verifier internal", || {
             VerifierError::Internal("rollback patch unavailable".into()).into()
         }),
         ("wrapped verifier internal", || {
             ProtocolError::wrap(VerifierError::InternalSentinel.into(), "apply momentum")
-        }),
-        ("import deferred", || {
-            ProtocolError::import_deferred(Instant::now() + Duration::from_secs(30), None)
         }),
     ];
     for (what, failure) in failures {

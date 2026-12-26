@@ -103,6 +103,8 @@ pub struct ImportOutcome {
 #[derive(Debug)]
 pub struct ImportFailure {
     pub err: ProtocolError,
+    /// The momentum it stopped at.
+    pub momentum: Hash,
     /// The peer that served what failed (`SideChainRejected.OriginPeer`), or `None` when the
     /// failure says nothing about a momentum.
     pub culprit: Option<Arc<str>>,

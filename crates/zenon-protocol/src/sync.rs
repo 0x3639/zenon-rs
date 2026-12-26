@@ -30,6 +30,7 @@ mod integrated {
     use tokio::task::JoinHandle;
     use zenon_common::logs::targets;
     use zenon_common::rand::WyRand;
+    use zenon_common::types::Hash;
     use zenon_common::{zdebug, zinfo, zwarn};
     use zenon_nom::DetailedMomentum;
 
@@ -243,7 +244,14 @@ mod integrated {
                 if let Some(id) = &culprit {
                     self.reject_peer(id, &err);
                 }
-                ImportFailure { err, culprit }
+                let momentum = momentums
+                    .get(index)
+                    .map_or(Hash::ZERO, |dm| dm.momentum.hash);
+                ImportFailure {
+                    err,
+                    momentum,
+                    culprit,
+                }
             });
             ImportOutcome { imported, failure }
         }

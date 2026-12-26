@@ -92,7 +92,7 @@ mod integrated {
     use zenon_common::cancel::CancellationToken;
     use zenon_common::logs::targets;
     use zenon_common::sync::{lock_rank, Mutex};
-    use zenon_common::types::HASH_SIZE;
+    use zenon_common::types::{Hash, HASH_SIZE};
     use zenon_common::{zdebug, zerror, zinfo};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
@@ -271,6 +271,7 @@ mod integrated {
                             imported: false,
                             failure: Some(ImportFailure {
                                 err: ProtocolError::ShuttingDown,
+                                momentum: Hash::ZERO,
                                 culprit: None,
                             }),
                         },

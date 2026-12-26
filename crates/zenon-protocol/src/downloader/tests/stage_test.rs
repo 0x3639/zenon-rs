@@ -364,7 +364,11 @@ async fn deliverer_of_a_spilled_momentum_is_blamed() {
             let culprit = attribution.culprit(batch, at, &err).cloned();
             ImportOutcome {
                 imported: false,
-                failure: Some(ImportFailure { err, culprit }),
+                failure: Some(ImportFailure {
+                    err,
+                    momentum: batch[at].momentum.hash,
+                    culprit,
+                }),
             }
         }),
         ..Default::default()

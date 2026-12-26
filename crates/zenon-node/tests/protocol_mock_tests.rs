@@ -3149,7 +3149,11 @@ impl DownloadHarness {
                     if let Some(id) = culprit.as_ref().filter(|_| err.quarantines_peer()) {
                         d_import.lock().push(id.to_string());
                     }
-                    ImportFailure { err, culprit }
+                    ImportFailure {
+                        err,
+                        momentum: momentums[index].momentum.hash,
+                        culprit,
+                    }
                 });
                 ImportOutcome { imported, failure }
             }),

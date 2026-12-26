@@ -21,6 +21,7 @@ const ACCOUNT_BLOCK_BYTES: u64 = 512 + 8;
 /// What a content entry takes, rounded up.
 const CONTENT_ENTRY_BYTES: u64 = 64;
 
+#[derive(Clone)]
 pub(super) struct CachedBlock {
     pub(super) dm: Arc<DetailedMomentum>,
     /// Who delivered it, in reply to a request for its hash.
@@ -114,6 +115,12 @@ impl BlockCache {
         let removed = self.blocks.remove(hash)?;
         self.bytes -= removed.bytes;
         Some(removed)
+    }
+
+    /// Drops `hash` and its size, once it is of no more use.
+    pub(super) fn forget(&mut self, hash: &Hash) {
+        self.remove(hash);
+        self.turned_away.remove(hash);
     }
 
     /// Drops everything `id` delivered. Its sizes are not kept: a peer that forged one

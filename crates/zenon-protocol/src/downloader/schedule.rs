@@ -87,6 +87,36 @@ impl Window {
         }
         ready
     }
+
+    /// Puts momentums the importer gave back in line again, lowest first. They need no fetching,
+    /// except for those the cache has no room for: it takes them as it takes a delivery.
+    pub(super) fn put_back(&mut self, blocks: Vec<CachedBlock>) {
+        for block in blocks {
+            let hash = block.dm.momentum.hash;
+            self.importing.remove(&hash);
+            if !self.queued.contains_key(&hash) && !self.queue_hash(hash, block.height) {
+                continue;
+            }
+            self.pending.remove(&hash);
+            self.hedge.remove(&hash);
+            self.retry_on_origin.remove(&hash);
+            if !self.cache.contains(&hash) {
+                let next = self.order.first_key_value().map(|(_, first)| *first);
+                self.cache.admit(hash, block, next == Some(hash));
+            }
+        }
+    }
+
+    /// Takes `hash` out of the line for good.
+    pub(super) fn drop_queued(&mut self, hash: &Hash) {
+        if let Some(height) = self.queued.remove(hash) {
+            self.order.remove(&height);
+        }
+        self.pending.remove(hash);
+        self.hedge.remove(hash);
+        self.retry_on_origin.remove(hash);
+        self.cache.forget(hash);
+    }
 }
 
 impl Downloader {

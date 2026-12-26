@@ -4,6 +4,7 @@
 //! readiness_a3,reorg_stage}_test.go`).
 
 mod cache_test;
+mod deferral_test;
 mod delivery_test;
 mod fork_test;
 mod readiness_test;
@@ -347,6 +348,7 @@ fn import_into(
         imported,
         failure: err.map(|err| ImportFailure {
             culprit: attribution.culprit(batch, index, &err).cloned(),
+            momentum: batch[index].momentum.hash,
             err,
         }),
     }

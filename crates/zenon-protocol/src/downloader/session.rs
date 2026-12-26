@@ -1,5 +1,6 @@
 //! One sync session, from the hashes of its origin to the import of their momentums.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -8,7 +9,7 @@ use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::logs::targets;
 use zenon_common::types::Hash;
-use zenon_common::zdebug;
+use zenon_common::{zdebug, zinfo};
 use zenon_nom::DetailedMomentum;
 use zenon_p2p::BoxFuture;
 
@@ -30,16 +31,11 @@ struct Batch {
     momentums: Vec<Arc<DetailedMomentum>>,
 }
 
-struct Imported {
-    hashes: Vec<Hash>,
-    outcome: ImportOutcome,
-}
-
 /// Imports the batches of a session one after the other, beside the session. It ends at the
-/// first failure.
+/// first failure, before the batches behind it.
 struct Importer {
     batches: mpsc::Sender<Batch>,
-    results: mpsc::Receiver<Imported>,
+    results: mpsc::Receiver<ImportOutcome>,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -61,7 +57,6 @@ impl Importer {
                 let Some(batch) = batch else {
                     return;
                 };
-                let hashes = batch.momentums.iter().map(|dm| dm.momentum.hash).collect();
                 let import = Arc::clone(&downloader.config.import);
                 let result = tokio::task::spawn_blocking(move || {
                     import(&batch.attribution, &batch.momentums)
@@ -75,7 +70,11 @@ impl Importer {
                         (downloader.config.fatal)("downloader import panicked", &err);
                         ImportOutcome {
                             imported: false,
-                            failure: Some(ImportFailure { err, culprit: None }),
+                            failure: Some(ImportFailure {
+                                err,
+                                momentum: Hash::ZERO,
+                                culprit: None,
+                            }),
                         }
                     }
                 };
@@ -84,7 +83,7 @@ impl Importer {
                     downloader.record_sync_progress();
                 }
                 let failed = outcome.failure.is_some();
-                let _ = done.send(Imported { hashes, outcome }).await;
+                let _ = done.send(outcome).await;
                 downloader.wake.notify_one();
                 if failed {
                     return;
@@ -126,8 +125,13 @@ struct Run {
     origin: Arc<dyn SyncPeer>,
     target: u64,
     importer: Importer,
-    /// Batches with the importer.
-    in_flight: usize,
+    /// The batches with the importer, in its order. They are kept until their results are in, so
+    /// that an import that is put off can go on where it stopped.
+    submitted: VecDeque<Vec<CachedBlock>>,
+    /// Nothing is imported before then.
+    deferred_until: Option<Instant>,
+    /// The momentum the last import was put off at, unless one went well since.
+    last_deferred: Option<Hash>,
     /// The start of a fork, taken from the cache but not handed over yet.
     stage: Stage,
     /// The session went back once to look for a fork.
@@ -190,7 +194,9 @@ impl Downloader {
             origin,
             target,
             importer: Importer::start(self),
-            in_flight: 0,
+            submitted: VecDeque::new(),
+            deferred_until: None,
+            last_deferred: None,
             stage: Stage::new(self.config.spill_dir.as_deref()),
             rewound: false,
         };
@@ -214,10 +220,14 @@ impl Run {
                 self.settle(done).await?;
             }
             let height = (downloader.config.height)();
-            if height >= self.target && self.in_flight == 0 {
+            if height >= self.target && self.submitted.is_empty() {
                 return Ok(());
             }
             let now = downloader.now();
+            if self.deferred_until.is_some_and(|until| now >= until) {
+                self.deferred_until = None;
+                self.drop_canonical_front();
+            }
             self.check_timers(now)?;
             // All planned at once, so what arrives while the requests are sent waits for the next
             // turn, which first looks who delivered it.
@@ -248,12 +258,12 @@ impl Run {
         if session.origin_rejected {
             return Err(ProtocolError::SyncOriginRejected);
         }
-        let idle = self.in_flight == 0 && session.window.order.is_empty();
+        let idle = self.submitted.is_empty() && session.window.order.is_empty();
         if session.origin_gone && idle {
             return Err(ProtocolError::SyncStalled);
         }
-        if self.in_flight > 0 {
-            // Local work is not the origin's delay.
+        if !self.submitted.is_empty() || self.deferred_until.is_some() {
+            // Local work is not the origin's delay, nor is waiting for its time.
             session.last_progress = now;
         }
         let mut stalled = now.saturating_duration_since(session.last_progress) >= STALL_TIMEOUT;
@@ -344,7 +354,9 @@ impl Run {
     fn take_ready(&self, state: &mut State) -> Option<Ready> {
         let session = state.session.as_mut()?;
         // Only this task sends, so a free slot stays free until the batch is sent.
-        if self.importer.batches.capacity() == 0 || (!session.origin_verified && self.in_flight > 0)
+        if self.deferred_until.is_some()
+            || self.importer.batches.capacity() == 0
+            || (!session.origin_verified && !self.submitted.is_empty())
         {
             return None;
         }
@@ -466,8 +478,8 @@ impl Run {
             return false;
         }
         let (momentums, deliverers) = ready
-            .into_iter()
-            .map(|block| (block.dm, block.deliverer))
+            .iter()
+            .map(|block| (Arc::clone(&block.dm), Arc::clone(&block.deliverer)))
             .unzip();
         let batch = Batch {
             attribution: BatchAttribution {
@@ -477,29 +489,25 @@ impl Run {
             momentums,
         };
         // Counted first: the result may be there before this task goes on.
-        self.count_import(1);
-        if self.importer.batches.try_send(batch).is_err() {
-            // The importer is gone after a failure whose result is waiting.
-            self.count_import(-1);
-            return false;
+        {
+            let mut state = self.downloader.state.lock();
+            if let Some(session) = state.session.as_mut() {
+                session.window.active_imports += 1;
+            }
         }
-        self.in_flight += 1;
+        self.submitted.push_back(ready);
+        // It fails when the importer is gone after a failure whose result is waiting. That result
+        // decides about this batch as well.
+        let _ = self.importer.batches.try_send(batch);
         true
     }
 
-    fn count_import(&self, change: isize) {
-        let mut state = self.downloader.state.lock();
-        if let Some(session) = state.session.as_mut() {
-            let imports = &mut session.window.active_imports;
-            *imports = imports.saturating_add_signed(change);
-        }
-    }
-
     /// Takes the result of an import, and ends the session or goes on.
-    async fn settle(&mut self, done: Imported) -> Result<(), ProtocolError> {
+    async fn settle(&mut self, outcome: ImportOutcome) -> Result<(), ProtocolError> {
         let downloader = Arc::clone(&self.downloader);
-        let Imported { hashes, outcome } = done;
-        self.in_flight = self.in_flight.saturating_sub(1);
+        // Results come in the order of the batches.
+        let batch = self.submitted.pop_front().unwrap_or_default();
+        let hashes: Vec<Hash> = batch.iter().map(|block| block.dm.momentum.hash).collect();
         {
             let now = downloader.now();
             let mut state = downloader.state.lock();
@@ -515,9 +523,22 @@ impl Run {
                 }
             }
         }
-        let Some(ImportFailure { err, culprit }) = outcome.failure else {
+        let Some(ImportFailure {
+            err,
+            momentum,
+            culprit,
+        }) = outcome.failure
+        else {
+            self.last_deferred = None;
             return Ok(());
         };
+        if let Some(until) = err.import_deferred_until() {
+            return if self.wait_for_import(batch, momentum, until).await {
+                Ok(())
+            } else {
+                Err(err)
+            };
+        }
         let origin = self.origin.id();
         let culprit = match culprit {
             Some(id) => id,
@@ -547,12 +568,90 @@ impl Run {
         Err(ProtocolError::wrap(verdict, err.to_string()))
     }
 
+    /// Keeps what an import put off at `momentum` left of `batch`, and everything behind it, to
+    /// be imported from `until` on (`handleImportDeferred`).
+    ///
+    /// Each momentum is waited for once. Reports false when it was put off the last time too, as
+    /// it may be forever, when the origin that listed it is gone, or when the start of a fork is
+    /// staged, which cannot be put back in line.
+    async fn wait_for_import(
+        &mut self,
+        batch: Vec<CachedBlock>,
+        momentum: Hash,
+        until: Instant,
+    ) -> bool {
+        let repeated = self.last_deferred == Some(momentum);
+        let origin_gone = {
+            let state = self.downloader.state.lock();
+            state.session.as_ref().is_none_or(|s| s.origin_gone)
+        };
+        if repeated || origin_gone || self.stage.len() > 0 {
+            zinfo!(
+                target: targets::PROTOCOL,
+                peer_id = self.origin.id(),
+                momentum = %momentum,
+                repeated = repeated,
+                origin_gone = origin_gone,
+                "import is put off, ending the sync session"
+            );
+            return false;
+        }
+        self.last_deferred = Some(momentum);
+        self.restart_importer().await;
+        let on_chain =
+            |block: &CachedBlock| (self.downloader.config.has_momentum)(block.dm.momentum.hash);
+        let mut left: Vec<CachedBlock> = batch.into_iter().skip_while(on_chain).collect();
+        left.extend(self.submitted.drain(..).flatten());
+        zinfo!(
+            target: targets::PROTOCOL,
+            peer_id = self.origin.id(),
+            momentum = %momentum,
+            kept = left.len(),
+            "import is put off, keeping its momentums"
+        );
+        self.deferred_until = Some(until);
+        let now = self.downloader.now();
+        let mut state = self.downloader.state.lock();
+        if let Some(session) = state.session.as_mut() {
+            session.window.active_imports = 0;
+            session.window.put_back(left);
+            session.last_progress = now;
+        }
+        true
+    }
+
+    /// Drops the front of the queue as far as it is on the local chain: gossip may have brought it
+    /// while the session waited (`pruneCanonicalHeadLocked`).
+    fn drop_canonical_front(&self) {
+        let line: Vec<Hash> = {
+            let state = self.downloader.state.lock();
+            let Some(session) = state.session.as_ref() else {
+                return;
+            };
+            session.window.order.values().copied().collect()
+        };
+        let has_momentum = &self.downloader.config.has_momentum;
+        let known: Vec<Hash> = line.into_iter().take_while(|h| has_momentum(*h)).collect();
+        let mut state = self.downloader.state.lock();
+        if let Some(session) = state.session.as_mut() {
+            for hash in &known {
+                session.window.drop_queued(hash);
+            }
+        }
+    }
+
+    /// Replaces the importer by one without any batches.
+    async fn restart_importer(&mut self) {
+        let fresh = Importer::start(&self.downloader);
+        std::mem::replace(&mut self.importer, fresh).stop().await;
+    }
+
     /// Starts over from the deepest fork the local chain may give up.
     async fn rewind(&mut self, height: u64) {
         self.rewound = true;
-        let fresh = Importer::start(&self.downloader);
-        std::mem::replace(&mut self.importer, fresh).stop().await;
-        self.in_flight = 0;
+        self.restart_importer().await;
+        self.submitted.clear();
+        self.deferred_until = None;
         self.stage.clear();
         let now = self.downloader.now();
         let mut state = self.downloader.state.lock();
