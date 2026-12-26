@@ -667,8 +667,8 @@
   {
     "name": "libznn_default_wallet_stays_in_the_default_data_directory",
     "file": "crates/zenon-app/src/config.rs",
-    "find": "    cfg.wallet_path = cfg.wallet_dir();\n    overlay_config(&mut cfg, json)",
-    "replace": "    overlay_config(&mut cfg, json)",
+    "find": "    cfg.wallet_path = cfg.wallet_dir();\n    cfg.apply_json_overlay(json)?;",
+    "replace": "    cfg.apply_json_overlay(json)?;",
     "package": "zenon-app",
     "lib": true,
     "test": "config::tests::startup_paths_match_go_v1"
@@ -789,5 +789,86 @@
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_start_rpc_empty_host_is_the_default_one"
+  },
+  {
+    "name": "node_config_file_depth_33_accepted",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "const MAX_DEPTH: usize = 32;",
+    "replace": "const MAX_DEPTH: usize = 33;",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_file_only_ascii_space_around_it",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "    let file = go_trim_space(file);\n",
+    "replace": "    let _ = go_trim_space;\n    let file = file.trim_ascii();\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_list_null_clears_the_element",
+    "file": "crates/zenon-common/src/go_unmarshal.rs",
+    "find": "            d.string(raw, slot.get_or_insert_default())\n",
+    "replace": "            d.string(raw, slot.insert(String::new()))\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_null_virtual_hosts_are_none",
+    "file": "crates/zenon-node/src/node/config_json.rs",
+    "find": "            if raw == b\"null\" {\n",
+    "replace": "            if false && raw == b\"null\" {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_negative_peer_limit_accepted",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if peer_limits.iter().any(|&limit| limit < 0) {\n",
+    "replace": "        if peer_limits.iter().any(|&limit| limit < -1) {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_empty_name_stays_empty",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if self.name.is_empty() {\n",
+    "replace": "        if false && self.name.is_empty() {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_config_ports_are_checked_after_the_limits",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            if u16::try_from(port).is_err() {\n",
+    "replace": "            if u16::try_from(port).is_err() && net.min_connected_peers >= 0 {\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::config_files_are_read_like_go_v1"
+  },
+  {
+    "name": "node_hot_cache_is_larger_than_the_shared_one",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);\n",
+    "replace": "",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::cache_sizes_reach_the_store"
+  },
+  {
+    "name": "libznn_config_error_has_no_origin",
+    "file": "crates/zenon-app/src/libznn.rs",
+    "find": "map_err(|err| format!(\"libznn: invalid config JSON: {err}\"))",
+    "replace": "map_err(|err| err.to_string())",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "libznn::tests::host_config_is_read_like_go_v1"
   }
 ]

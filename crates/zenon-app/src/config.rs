@@ -61,7 +61,7 @@ pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
 /// 1. Starts from a fresh [`default_node_config()`].
 /// 2. Overlays the JSON config file (`--config` or `<data>/config.json`) and validates it.
 /// 3. Applies overriding command-line flags.
-/// 4. Expands and cleans the paths again (`normalize_paths`) and validates again.
+/// 4. Expands and cleans the paths again (`normalize`) and validates again.
 /// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
 ///    configuration (with `Producer.Password` redacted).
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
@@ -92,7 +92,7 @@ fn make_config_inner<W: Write>(
     apply_flags_to_config(flags, &mut cfg);
 
     // 3: Expand and clean the paths.
-    cfg.normalize_paths();
+    cfg.normalize();
     cfg.validate()?;
 
     // 4 & 5: Configure file logging and print/log the effective config.
@@ -213,25 +213,11 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     }
 }
 
-/// Overlays the text of a config file onto `cfg` (go-zenon-v1 `node.OverlayConfigJSON`).
-fn overlay_config(cfg: &mut Config, json: &[u8]) -> serde_json::Result<()> {
-    let (data_path, wallet_path) = (cfg.data_path.clone(), cfg.wallet_path.clone());
-    cfg.apply_json_overlay(json)?;
-    // A wallet directory that is still the default one moves along with the data directory.
-    if cfg.data_path != data_path && cfg.wallet_path == wallet_path {
-        cfg.wallet_path.clear();
-        cfg.wallet_path = cfg.wallet_dir();
-    }
-    cfg.normalize_paths();
-    Ok(())
-}
-
 /// The config `json` that a host process passes to `libznn` (go-zenon-v1 `RunWithConfigJSON`).
 pub(crate) fn config_from_json(json: &[u8]) -> Result<Config> {
     let mut cfg = default_node_config();
     cfg.wallet_path = cfg.wallet_dir();
-    overlay_config(&mut cfg, json).map_err(|err| app_err!("{err}"))?;
-    cfg.validate()?;
+    cfg.apply_json_overlay(json)?;
     Ok(cfg)
 }
 
@@ -263,16 +249,14 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             );
             app_err!("read {file}: {err}")
         })?;
-        overlay_config(cfg, &json_conf).map_err(|err| {
+        return Ok(cfg.apply_json_overlay(&json_conf).inspect_err(|err| {
             zerror!(
                 target: targets::ZENON,
                 configPath = file,
                 error = %err,
                 "Config malformed: cannot unmarshal the config file content"
             );
-            app_err!("parse {file}: {err}")
-        })?;
-        return Ok(cfg.validate()?);
+        })?);
     }
 
     // Second: read default settings from `<data_path>/config.json`.
@@ -290,8 +274,8 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
                         configPath = %config_path,
                         "Config file missing: you can provide a data path using the --data flag or provide a config file using the --config flag"
                     );
-                    cfg.normalize_paths();
-                    return Ok(());
+                    cfg.normalize();
+                    return Ok(cfg.validate()?);
                 }
                 _ => {
                     let wrapped = app_err!(
@@ -318,15 +302,14 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
         }
     };
 
-    overlay_config(cfg, &json_conf).map_err(|err| {
+    Ok(cfg.apply_json_overlay(&json_conf).inspect_err(|err| {
         zerror!(
             target: targets::ZENON,
+            configPath = %config_path,
             error = %err,
             "Config malformed: please check"
         );
-        app_err!("parse {config_path}: {err}")
-    })?;
-    Ok(cfg.validate()?)
+    })?)
 }
 
 #[cfg(test)]
@@ -814,7 +797,7 @@ mod tests {
 
         // The flag applies once more as it was given; the node expands it when it starts.
         let mut cfg = load(&["--data=~/no-such-zenon-dir"]).unwrap();
-        cfg.normalize_paths();
+        cfg.normalize();
         assert_eq!(cfg.data_path, below_home);
         assert_eq!(cfg.wallet_path, wallet);
     }
@@ -890,7 +873,7 @@ mod tests {
                             && extra.is_empty()
                         {
                             let mut cfg = config_from_json(file.to_string().as_bytes()).unwrap();
-                            cfg.normalize_paths();
+                            cfg.normalize();
                             got.push(paths(&cfg));
                         }
                         let want = &outcomes[expected.next().unwrap().parse::<usize>().unwrap()];
@@ -915,7 +898,7 @@ mod tests {
     fn default_wallet_directory_follows_the_data_directory() {
         let wallet = |file: &str, args: &[&str]| {
             let mut cfg = effective_config(file, args).unwrap();
-            cfg.normalize_paths();
+            cfg.normalize();
             cfg.wallet_path
         };
         let clean = go_filepath_clean;

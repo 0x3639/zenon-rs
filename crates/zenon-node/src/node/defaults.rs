@@ -14,11 +14,17 @@ use crate::node::config::{Config, NetConfig, RPCConfig};
 /// Wallet subdirectory under the data path when no wallet path is configured (`DefaultWalletDir`).
 pub const DEFAULT_WALLET_DIR: &str = "wallet";
 
+/// Default log level.
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+
 /// Default HTTP RPC bind host (`127.0.0.1`).
 pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
 
 /// Default WebSocket RPC bind host (`127.0.0.1`).
 pub const DEFAULT_WS_HOST: &str = "127.0.0.1";
+
+/// The only name in `RPC.HTTPVirtualHosts` by default.
+pub const DEFAULT_HTTP_VIRTUAL_HOST: &str = "localhost";
 
 /// Default per-connection subscription cap (`rpc.DefaultMaxSubscriptionsPerConn`).
 pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN: usize = 64;
@@ -42,8 +48,10 @@ pub fn default_node_config() -> Config {
         wallet_path: String::new(),
         genesis_file: String::new(),
         name: DEFAULT_NODE_NAME.to_string(),
-        log_level: "info".to_string(),
+        log_level: DEFAULT_LOG_LEVEL.to_string(),
         plasma_profile: String::new(),
+        shared_cache_bytes: 0,
+        hot_cache_bytes: 0,
         producer: None,
         rpc: RPCConfig {
             http_port: DEFAULT_HTTP_PORT as i64,
@@ -53,7 +61,7 @@ pub fn default_node_config() -> Config {
             ws_host: DEFAULT_WS_HOST.to_string(),
             enable_ws: true,
             endpoints: Vec::new(),
-            http_virtual_hosts: vec!["localhost".to_string()],
+            http_virtual_hosts: vec![DEFAULT_HTTP_VIRTUAL_HOST.to_string()],
             http_cors: Vec::new(),
             ws_origins: Vec::new(),
             max_subscriptions_per_conn: DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as i64,

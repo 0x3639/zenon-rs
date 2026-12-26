@@ -96,7 +96,7 @@ impl Node {
         mut conf: Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Arc<Self>, NodeError> {
-        conf.normalize_paths();
+        conf.normalize();
         conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
 

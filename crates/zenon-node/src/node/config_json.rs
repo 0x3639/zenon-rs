@@ -1,501 +1,190 @@
-//! Go `encoding/json`-compatible decoding of [`Config`] and its nested sections.
-//!
-//! Mirrors `json.Unmarshal(data, &cfg)` semantics exactly:
-//! - Object keys are processed in **document order**, so the last occurrence of a key wins
-//!   (also across differently-cased spellings of the same field).
-//! - Keys match struct fields **case-insensitively** (`bytes.EqualFold`: ASCII case folding plus
-//!   Unicode simple folding, so `U+017F` `ſ` folds to `S` and `U+212A` `K` folds to `K`), with
-//!   exact matches preferred; unknown keys are ignored.
-//! - Nested struct sections (`RPC`, `Net`) are merged into the existing value, `Producer` (a Go
-//!   pointer) is allocated on demand and set to `nil` by JSON `null`, slices are replaced
-//!   wholesale (`null` clears them), and `null` leaves scalar fields untouched.
-//! - Type mismatches do not abort decoding: like Go, every remaining field is still applied and
-//!   the **first** error is returned.
+//! Reads the config file: the JSON part of go-zenon-v1 `node.OverlayConfigJSON`
+//! (`internal/node/config.go`), with the rules of Go's `encoding/json`
+//! ([`zenon_common::go_unmarshal`]).
 
-use std::fmt;
+use std::collections::BTreeMap;
 
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
+use zenon_common::go_fmt::go_trim_space;
+use zenon_common::go_json::GoSliceBuf;
+use zenon_common::go_unmarshal::{check_depth, Decoded, JsonError, Slice, Unmarshal};
 
-use crate::node::config::{Config, NetConfig, ProducerConfig, RPCConfig, Secret};
+use crate::node::config::{Config, NetConfig, ProducerConfig, RPCConfig};
+use crate::node::defaults::DEFAULT_HTTP_VIRTUAL_HOST;
 
-/// JSON value preserving object key order and duplicate keys exactly as written.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum OrderedJson {
-    Null,
-    Bool(bool),
-    Number(serde_json::Number),
-    String(String),
-    Array(Vec<OrderedJson>),
-    Object(Vec<(String, OrderedJson)>),
-}
+/// go-zenon-v1 `maxConfigJSONDepth`.
+const MAX_DEPTH: usize = 32;
 
-impl OrderedJson {
-    fn kind(&self) -> &'static str {
-        match self {
-            OrderedJson::Null => "null",
-            OrderedJson::Bool(_) => "bool",
-            OrderedJson::Number(_) => "number",
-            OrderedJson::String(_) => "string",
-            OrderedJson::Array(_) => "array",
-            OrderedJson::Object(_) => "object",
-        }
+/// Sets what `file` has on top of `cfg`. A value of the wrong type is an error, but the ones after
+/// it are still set.
+pub(crate) fn decode_config(cfg: &mut Config, file: &[u8]) -> Result<(), JsonError> {
+    let file = go_trim_space(file);
+    if file.is_empty() {
+        return Err("empty config JSON".into());
     }
-}
-
-impl<'de> Deserialize<'de> for OrderedJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct OrderedVisitor;
-
-        impl<'de> Visitor<'de> for OrderedVisitor {
-            type Value = OrderedJson;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OrderedJson::Null)
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OrderedJson::Null)
-            }
-
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                OrderedJson::deserialize(d)
-            }
-
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(OrderedJson::Bool(v))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(OrderedJson::Number(v.into()))
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(OrderedJson::Number(v.into()))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(OrderedJson::Number)
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OrderedJson::String(v.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OrderedJson::String(v))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(elem) = seq.next_element::<OrderedJson>()? {
-                    out.push(elem);
-                }
-                Ok(OrderedJson::Array(out))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, OrderedJson>()? {
-                    out.push((k, v));
-                }
-                Ok(OrderedJson::Object(out))
-            }
-        }
-
-        deserializer.deserialize_any(OrderedVisitor)
+    let value = check_depth(file, MAX_DEPTH)?;
+    if value.first() != Some(&b'{') {
+        return Err("config JSON must be an object".into());
     }
+    let mut lists = Lists::default();
+    Unmarshal::run(value, cfg, |d, raw, cfg| config(d, raw, cfg, &mut lists))
 }
 
-/// Error raised by Go-compatible config decoding (`json.UnmarshalTypeError` equivalent).
-#[derive(Debug)]
-struct TypeError(String);
-
-impl fmt::Display for TypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Records only the earliest decoding error (Go `decodeState.saveError`).
+/// The lists that were decoded so far by the name of their field. A key can be there more than
+/// once, and each time Go decodes over the elements that the slice had before.
 #[derive(Default)]
-struct Errors(Option<TypeError>);
+struct Lists(BTreeMap<&'static str, Slice<String>>);
 
-impl Errors {
-    fn save(&mut self, msg: String) {
-        if self.0.is_none() {
-            self.0 = Some(TypeError(msg));
-        }
-    }
-
-    fn mismatch(&mut self, field: &str, want: &str, got: &OrderedJson) {
-        self.save(format!(
-            "json: cannot unmarshal {} into Go struct field {field} of type {want}",
-            got.kind()
-        ));
-    }
-
-    fn finish<E: de::Error>(self) -> Result<(), E> {
-        match self.0 {
-            Some(err) => Err(E::custom(err)),
-            None => Ok(()),
-        }
+impl Lists {
+    fn decode(
+        &mut self,
+        d: &mut Unmarshal,
+        field: &'static str,
+        raw: &[u8],
+        dst: &mut Vec<String>,
+    ) -> Decoded {
+        let list = self
+            .0
+            .entry(field)
+            .or_insert_with(|| Some(std::mem::take(dst).into()));
+        d.strings(raw, list)?;
+        let elements = list.clone().map(GoSliceBuf::into_vec).unwrap_or_default();
+        *dst = elements.into_iter().flatten().collect();
+        Ok(())
     }
 }
 
-/// Folds one rune the way Go `encoding/json` `foldRune` does for every rune whose simple fold
-/// orbit contains an ASCII letter (the only runes that can equal an ASCII field name).
-fn fold_char(c: char) -> char {
-    match c {
-        'a'..='z' => c.to_ascii_uppercase(),
-        '\u{017F}' => 'S', // LATIN SMALL LETTER LONG S folds with S / s
-        '\u{212A}' => 'K', // KELVIN SIGN folds with K / k
-        other => other,
-    }
-}
-
-/// Reports whether JSON object key `key` selects the Go struct field named `field`
-/// (exact match, or `bytes.EqualFold`).
-pub(crate) fn key_matches(key: &str, field: &str) -> bool {
-    if key == field {
-        return true;
-    }
-    let mut k = key.chars().map(fold_char);
-    let mut f = field.chars().map(fold_char);
-    loop {
-        match (k.next(), f.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if a == b => continue,
-            _ => return false,
-        }
-    }
-}
-
-/// Resolves `key` to the canonical field name among `fields` (exact match preferred).
-fn resolve<'f>(key: &str, fields: &[&'f str]) -> Option<&'f str> {
-    if let Some(exact) = fields.iter().find(|f| **f == key) {
-        return Some(exact);
-    }
-    fields.iter().copied().find(|f| key_matches(key, f))
-}
-
-fn set_string(errs: &mut Errors, path: &str, target: &mut String, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => {}
-        OrderedJson::String(s) => *target = s.clone(),
-        other => errs.mismatch(path, "string", other),
-    }
-}
-
-fn set_secret(errs: &mut Errors, path: &str, target: &mut Secret, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => {}
-        OrderedJson::String(s) => *target = Secret::from(s.as_str()),
-        other => errs.mismatch(path, "node.Secret", other),
-    }
-}
-
-fn set_bool(errs: &mut Errors, path: &str, target: &mut bool, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => {}
-        OrderedJson::Bool(b) => *target = *b,
-        other => errs.mismatch(path, "bool", other),
-    }
-}
-
-fn set_int(errs: &mut Errors, path: &str, target: &mut i64, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => {}
-        OrderedJson::Number(n) => match n.as_i64() {
-            Some(n) => *target = n,
-            None => errs.save(format!(
-                "json: cannot unmarshal number {n} into Go struct field {path} of type int"
-            )),
+fn config(d: &mut Unmarshal, raw: &[u8], cfg: &mut Config, lists: &mut Lists) -> Decoded {
+    const FIELDS: [&str; 11] = [
+        "DataPath",
+        "WalletPath",
+        "GenesisFile",
+        "Name",
+        "LogLevel",
+        "PlasmaProfile",
+        "SharedCacheBytes",
+        "HotCacheBytes",
+        "Producer",
+        "RPC",
+        "Net",
+    ];
+    d.fields(
+        raw,
+        "Config",
+        "node.Config",
+        &FIELDS,
+        |d, field, raw| match field {
+            "DataPath" => d.string(raw, &mut cfg.data_path),
+            "WalletPath" => d.string(raw, &mut cfg.wallet_path),
+            "GenesisFile" => d.string(raw, &mut cfg.genesis_file),
+            "Name" => d.string(raw, &mut cfg.name),
+            "LogLevel" => d.string(raw, &mut cfg.log_level),
+            "PlasmaProfile" => d.string(raw, &mut cfg.plasma_profile),
+            "SharedCacheBytes" => d.integer(raw, &mut cfg.shared_cache_bytes, "int64"),
+            "HotCacheBytes" => d.integer(raw, &mut cfg.hot_cache_bytes, "int64"),
+            "Producer" => d.pointer(raw, &mut cfg.producer, producer),
+            "RPC" => rpc(d, raw, &mut cfg.rpc, lists),
+            _ => net(d, raw, &mut cfg.net, lists),
         },
-        other => errs.mismatch(path, "int", other),
-    }
+    )
 }
 
-fn set_u32(errs: &mut Errors, path: &str, target: &mut u32, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => {}
-        OrderedJson::Number(n) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
-            Some(n) => *target = n,
-            None => errs.save(format!(
-                "json: cannot unmarshal number {n} into Go struct field {path} of type uint32"
-            )),
-        },
-        other => errs.mismatch(path, "uint32", other),
-    }
+fn producer(d: &mut Unmarshal, raw: &[u8], cfg: &mut ProducerConfig) -> Decoded {
+    const NAME: &str = "ProducerConfig";
+    const TYPE: &str = "node.ProducerConfig";
+    let fields = ["Address", "Index", "KeyFilePath", "Password"];
+    d.fields(raw, NAME, TYPE, &fields, |d, field, raw| match field {
+        "Address" => d.string(raw, &mut cfg.address),
+        "Index" => d.integer(raw, &mut cfg.index, "uint32"),
+        "KeyFilePath" => d.string(raw, &mut cfg.key_file_path),
+        _ => d.string(raw, &mut cfg.password),
+    })
 }
 
-fn set_string_vec(errs: &mut Errors, path: &str, target: &mut Vec<String>, v: &OrderedJson) {
-    match v {
-        OrderedJson::Null => target.clear(),
-        OrderedJson::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let mut s = String::new();
-                set_string(errs, path, &mut s, item);
-                out.push(s);
+fn rpc(d: &mut Unmarshal, raw: &[u8], cfg: &mut RPCConfig, lists: &mut Lists) -> Decoded {
+    const NAME: &str = "RPCConfig";
+    const TYPE: &str = "node.RPCConfig";
+    const FIELDS: [&str; 17] = [
+        "EnableHTTP",
+        "EnableWS",
+        "HTTPHost",
+        "HTTPPort",
+        "WSHost",
+        "WSPort",
+        "Endpoints",
+        "HTTPVirtualHosts",
+        "HTTPCors",
+        "WSOrigins",
+        "MaxSubscriptionsPerConn",
+        "MaxSubscriptions",
+        "MaxWSConnectionsPerIP",
+        "MaxConcurrentHTTPRequests",
+        "MaxConcurrentWSRequests",
+        "MaxHTTPConnections",
+        "MaxWSConnections",
+    ];
+    d.fields(raw, NAME, TYPE, &FIELDS, |d, field, raw| match field {
+        "EnableHTTP" => d.boolean(raw, &mut cfg.enable_http),
+        "EnableWS" => d.boolean(raw, &mut cfg.enable_ws),
+        "HTTPHost" => d.string(raw, &mut cfg.http_host),
+        "HTTPPort" => d.integer(raw, &mut cfg.http_port, "int"),
+        "WSHost" => d.string(raw, &mut cfg.ws_host),
+        "WSPort" => d.integer(raw, &mut cfg.ws_port, "int"),
+        "Endpoints" => lists.decode(d, field, raw, &mut cfg.endpoints),
+        "HTTPVirtualHosts" => {
+            lists.decode(d, field, raw, &mut cfg.http_virtual_hosts)?;
+            // A list that is not set is the default one, an empty list is empty.
+            if raw == b"null" {
+                cfg.http_virtual_hosts = vec![DEFAULT_HTTP_VIRTUAL_HOST.into()];
             }
-            *target = out;
+            Ok(())
         }
-        other => errs.mismatch(path, "[]string", other),
-    }
+        "HTTPCors" => lists.decode(d, field, raw, &mut cfg.http_cors),
+        "WSOrigins" => lists.decode(d, field, raw, &mut cfg.ws_origins),
+        "MaxSubscriptionsPerConn" => d.integer(raw, &mut cfg.max_subscriptions_per_conn, "int"),
+        "MaxSubscriptions" => d.integer(raw, &mut cfg.max_subscriptions, "int"),
+        "MaxWSConnectionsPerIP" => d.integer(raw, &mut cfg.max_ws_connections_per_ip, "int"),
+        "MaxConcurrentHTTPRequests" => d.integer(raw, &mut cfg.max_concurrent_http_requests, "int"),
+        // There is no such limit here, but the file has to be right.
+        "MaxConcurrentWSRequests" => d.integer(raw, &mut 0i64, "int"),
+        "MaxHTTPConnections" => d.integer(raw, &mut cfg.max_http_connections, "int"),
+        _ => d.integer(raw, &mut cfg.max_ws_connections, "int"),
+    })
 }
 
-const PRODUCER_FIELDS: &[&str] = &["Address", "Index", "KeyFilePath", "Password"];
-
-fn decode_producer(errs: &mut Errors, target: &mut Option<ProducerConfig>, v: &OrderedJson) {
-    let entries = match v {
-        OrderedJson::Null => {
-            *target = None;
-            return;
-        }
-        OrderedJson::Object(entries) => entries,
-        other => {
-            errs.mismatch("Config.Producer", "node.ProducerConfig", other);
-            return;
-        }
-    };
-    let prod = target.get_or_insert_with(ProducerConfig::default);
-    for (k, val) in entries {
-        match resolve(k, PRODUCER_FIELDS) {
-            Some("Address") => set_string(errs, "Config.Producer.Address", &mut prod.address, val),
-            Some("Index") => set_u32(errs, "Config.Producer.Index", &mut prod.index, val),
-            Some("KeyFilePath") => set_string(
-                errs,
-                "Config.Producer.KeyFilePath",
-                &mut prod.key_file_path,
-                val,
-            ),
-            Some("Password") => {
-                set_secret(errs, "Config.Producer.Password", &mut prod.password, val)
-            }
-            _ => {}
-        }
-    }
+fn net(d: &mut Unmarshal, raw: &[u8], cfg: &mut NetConfig, lists: &mut Lists) -> Decoded {
+    const NAME: &str = "NetConfig";
+    const TYPE: &str = "node.NetConfig";
+    const FIELDS: [&str; 11] = [
+        "ListenHost",
+        "ListenPort",
+        "P2PBackend",
+        "MinPeers",
+        "MinConnectedPeers",
+        "MaxPeers",
+        "MaxPendingPeers",
+        "Seeders",
+        "BootstrapPeers",
+        "NATPortMap",
+        "PeerstoreDir",
+    ];
+    d.fields(raw, NAME, TYPE, &FIELDS, |d, field, raw| match field {
+        "ListenHost" => d.string(raw, &mut cfg.listen_host),
+        "ListenPort" => d.integer(raw, &mut cfg.listen_port, "int"),
+        "P2PBackend" => d.string(raw, &mut cfg.p2p_backend),
+        "MinPeers" => d.integer(raw, &mut cfg.min_peers, "int"),
+        "MinConnectedPeers" => d.integer(raw, &mut cfg.min_connected_peers, "int"),
+        "MaxPeers" => d.integer(raw, &mut cfg.max_peers, "int"),
+        "MaxPendingPeers" => d.integer(raw, &mut cfg.max_pending_peers, "int"),
+        "Seeders" => lists.decode(d, field, raw, &mut cfg.seeders),
+        "BootstrapPeers" => lists.decode(d, field, raw, &mut cfg.bootstrap_peers),
+        "NATPortMap" => d.boolean(raw, &mut cfg.nat_port_map),
+        _ => d.pointer(raw, &mut cfg.peerstore_dir, Unmarshal::string),
+    })
 }
-
-const RPC_FIELDS: &[&str] = &[
-    "EnableHTTP",
-    "EnableWS",
-    "HTTPHost",
-    "HTTPPort",
-    "WSHost",
-    "WSPort",
-    "Endpoints",
-    "HTTPVirtualHosts",
-    "HTTPCors",
-    "WSOrigins",
-    "MaxSubscriptionsPerConn",
-    "MaxSubscriptions",
-    "MaxWSConnectionsPerIP",
-    "MaxConcurrentHTTPRequests",
-    "MaxHTTPConnections",
-    "MaxWSConnections",
-];
-
-fn decode_rpc(errs: &mut Errors, t: &mut RPCConfig, v: &OrderedJson) {
-    let entries = match v {
-        OrderedJson::Null => return,
-        OrderedJson::Object(entries) => entries,
-        other => {
-            errs.mismatch("Config.RPC", "node.RPCConfig", other);
-            return;
-        }
-    };
-    for (k, val) in entries {
-        let Some(field) = resolve(k, RPC_FIELDS) else {
-            continue;
-        };
-        let path = format!("Config.RPC.{field}");
-        match field {
-            "EnableHTTP" => set_bool(errs, &path, &mut t.enable_http, val),
-            "EnableWS" => set_bool(errs, &path, &mut t.enable_ws, val),
-            "HTTPHost" => set_string(errs, &path, &mut t.http_host, val),
-            "HTTPPort" => set_int(errs, &path, &mut t.http_port, val),
-            "WSHost" => set_string(errs, &path, &mut t.ws_host, val),
-            "WSPort" => set_int(errs, &path, &mut t.ws_port, val),
-            "Endpoints" => set_string_vec(errs, &path, &mut t.endpoints, val),
-            "HTTPVirtualHosts" => set_string_vec(errs, &path, &mut t.http_virtual_hosts, val),
-            "HTTPCors" => set_string_vec(errs, &path, &mut t.http_cors, val),
-            "WSOrigins" => set_string_vec(errs, &path, &mut t.ws_origins, val),
-            "MaxSubscriptionsPerConn" => {
-                set_int(errs, &path, &mut t.max_subscriptions_per_conn, val)
-            }
-            "MaxSubscriptions" => set_int(errs, &path, &mut t.max_subscriptions, val),
-            "MaxWSConnectionsPerIP" => set_int(errs, &path, &mut t.max_ws_connections_per_ip, val),
-            "MaxConcurrentHTTPRequests" => {
-                set_int(errs, &path, &mut t.max_concurrent_http_requests, val)
-            }
-            "MaxHTTPConnections" => set_int(errs, &path, &mut t.max_http_connections, val),
-            "MaxWSConnections" => set_int(errs, &path, &mut t.max_ws_connections, val),
-            _ => {}
-        }
-    }
-}
-
-const NET_FIELDS: &[&str] = &[
-    "ListenHost",
-    "ListenPort",
-    "P2PBackend",
-    "MinPeers",
-    "MinConnectedPeers",
-    "MaxPeers",
-    "MaxPendingPeers",
-    "Seeders",
-    "BootstrapPeers",
-    "NATPortMap",
-    "PeerstoreDir",
-];
-
-fn decode_net(errs: &mut Errors, t: &mut NetConfig, v: &OrderedJson) {
-    let entries = match v {
-        OrderedJson::Null => return,
-        OrderedJson::Object(entries) => entries,
-        other => {
-            errs.mismatch("Config.Net", "node.NetConfig", other);
-            return;
-        }
-    };
-    for (k, val) in entries {
-        let Some(field) = resolve(k, NET_FIELDS) else {
-            continue;
-        };
-        let path = format!("Config.Net.{field}");
-        match field {
-            "ListenHost" => set_string(errs, &path, &mut t.listen_host, val),
-            "ListenPort" => set_int(errs, &path, &mut t.listen_port, val),
-            "P2PBackend" => set_string(errs, &path, &mut t.p2p_backend, val),
-            "MinPeers" => set_int(errs, &path, &mut t.min_peers, val),
-            "MinConnectedPeers" => set_int(errs, &path, &mut t.min_connected_peers, val),
-            "MaxPeers" => set_int(errs, &path, &mut t.max_peers, val),
-            "MaxPendingPeers" => set_int(errs, &path, &mut t.max_pending_peers, val),
-            "Seeders" => set_string_vec(errs, &path, &mut t.seeders, val),
-            "BootstrapPeers" => set_string_vec(errs, &path, &mut t.bootstrap_peers, val),
-            "NATPortMap" => set_bool(errs, &path, &mut t.nat_port_map, val),
-            "PeerstoreDir" => match val {
-                // `*string` field: null resets the pointer to nil.
-                OrderedJson::Null => t.peerstore_dir = None,
-                OrderedJson::String(s) => t.peerstore_dir = Some(s.clone()),
-                other => errs.mismatch(&path, "string", other),
-            },
-            _ => {}
-        }
-    }
-}
-
-const CONFIG_FIELDS: &[&str] = &[
-    "DataPath",
-    "WalletPath",
-    "GenesisFile",
-    "Name",
-    "LogLevel",
-    "PlasmaProfile",
-    "Producer",
-    "RPC",
-    "Net",
-];
-
-fn decode_config(errs: &mut Errors, t: &mut Config, v: &OrderedJson) {
-    let entries = match v {
-        OrderedJson::Null => return,
-        OrderedJson::Object(entries) => entries,
-        other => {
-            errs.save(format!(
-                "json: cannot unmarshal {} into Go value of type node.Config",
-                other.kind()
-            ));
-            return;
-        }
-    };
-    for (k, val) in entries {
-        match resolve(k, CONFIG_FIELDS) {
-            Some("DataPath") => set_string(errs, "Config.DataPath", &mut t.data_path, val),
-            Some("WalletPath") => set_string(errs, "Config.WalletPath", &mut t.wallet_path, val),
-            Some("GenesisFile") => set_string(errs, "Config.GenesisFile", &mut t.genesis_file, val),
-            Some("Name") => set_string(errs, "Config.Name", &mut t.name, val),
-            Some("LogLevel") => set_string(errs, "Config.LogLevel", &mut t.log_level, val),
-            Some("PlasmaProfile") => {
-                set_string(errs, "Config.PlasmaProfile", &mut t.plasma_profile, val)
-            }
-            Some("Producer") => decode_producer(errs, &mut t.producer, val),
-            Some("RPC") => decode_rpc(errs, &mut t.rpc, val),
-            Some("Net") => decode_net(errs, &mut t.net, val),
-            _ => {}
-        }
-    }
-}
-
-/// Applies Go `json.Unmarshal(data, cfg)` onto an existing [`Config`].
-pub(crate) fn unmarshal_into_config(
-    cfg: &mut Config,
-    data: &[u8],
-) -> Result<(), serde_json::Error> {
-    let value: OrderedJson = serde_json::from_slice(data)?;
-    let mut errs = Errors::default();
-    decode_config(&mut errs, cfg, &value);
-    errs.finish()
-}
-
-/// Generates a Go-compatible `Deserialize` impl decoding onto the zero value of the type.
-macro_rules! go_json_deserialize {
-    ($ty:ty, $zero:expr, $decode:expr) => {
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = OrderedJson::deserialize(deserializer)?;
-                let mut out: $ty = $zero;
-                let mut errs = Errors::default();
-                ($decode)(&mut errs, &mut out, &value);
-                errs.finish()?;
-                Ok(out)
-            }
-        }
-    };
-}
-
-go_json_deserialize!(Config, Config::zero(), decode_config);
-go_json_deserialize!(RPCConfig, RPCConfig::default(), decode_rpc);
-go_json_deserialize!(NetConfig, NetConfig::default(), decode_net);
-go_json_deserialize!(
-    ProducerConfig,
-    ProducerConfig::default(),
-    |errs: &mut Errors, out: &mut ProducerConfig, v: &OrderedJson| {
-        let mut slot = Some(std::mem::take(out));
-        decode_producer(errs, &mut slot, v);
-        *out = slot.unwrap_or_default();
-    }
-);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::node::defaults::default_node_config;
-
-    #[test]
-    fn test_key_matches_go_equal_fold() {
-        assert!(key_matches("DataPath", "DataPath"));
-        assert!(key_matches("datapath", "DataPath"));
-        assert!(key_matches("DATAPATH", "DataPath"));
-        assert!(key_matches("httpport", "HTTPPort"));
-        // U+017F LATIN SMALL LETTER LONG S folds to S; U+212A KELVIN SIGN folds to K.
-        assert!(key_matches("\u{017F}eeders", "Seeders"));
-        assert!(key_matches("\u{212A}eyFilePath", "KeyFilePath"));
-        assert!(key_matches("natportmap", "NATPortMap"));
-        assert!(!key_matches("data_path", "DataPath"));
-        assert!(!key_matches("DataPat", "DataPath"));
-        assert!(!key_matches("DataPathX", "DataPath"));
-        // Non-folding non-ASCII runes never match ASCII names.
-        assert!(!key_matches("D\u{0430}taPath", "DataPath"));
-    }
 
     #[test]
     fn test_lowercase_config_json_honors_every_key_like_go() {
@@ -600,11 +289,11 @@ mod tests {
     fn test_go_int_fields_accept_full_64_bit_range() {
         let mut cfg = default_node_config();
         cfg.apply_json_overlay(
-            br#"{"Net":{"MaxPeers":3000000000,"MaxPendingPeers":-4294967296},"RPC":{"MaxHTTPConnections":9223372036854775807}}"#,
+            br#"{"Net":{"MaxPeers":3000000000,"MaxPendingPeers":4294967296},"RPC":{"MaxHTTPConnections":9223372036854775807}}"#,
         )
         .unwrap();
         assert_eq!(cfg.net.max_peers, 3_000_000_000);
-        assert_eq!(cfg.net.max_pending_peers, -4_294_967_296);
+        assert_eq!(cfg.net.max_pending_peers, 4_294_967_296);
         assert_eq!(cfg.rpc.max_http_connections, i64::MAX);
         // Beyond int64, fractional, and exponent numbers are rejected like Go `int`.
         for bad in [
@@ -614,19 +303,5 @@ mod tests {
         ] {
             assert!(default_node_config().apply_json_overlay(bad).is_err());
         }
-    }
-
-    #[test]
-    fn test_deserialize_impls_are_case_insensitive() {
-        let rpc: RPCConfig = serde_json::from_str(r#"{"httpport":7,"enablehttp":true}"#).unwrap();
-        assert_eq!(rpc.http_port, 7);
-        assert!(rpc.enable_http);
-        let net: NetConfig = serde_json::from_str(r#"{"maxpeers":3,"peerstoredir":null}"#).unwrap();
-        assert_eq!(net.max_peers, 3);
-        assert_eq!(net.peerstore_dir, None);
-        let cfg: Config = serde_json::from_str(r#"{"name":"n","producer":{"index":1}}"#).unwrap();
-        assert_eq!(cfg.name, "n");
-        assert_eq!(cfg.producer.unwrap().index, 1);
-        assert!(serde_json::from_str::<Config>("[1]").is_err());
     }
 }

@@ -142,6 +142,16 @@ impl<T> Default for GoSliceBuf<T> {
     }
 }
 
+/// The slice with these elements and nothing behind them.
+impl<T> From<Vec<T>> for GoSliceBuf<T> {
+    fn from(elements: Vec<T>) -> Self {
+        Self {
+            len: elements.len(),
+            slots: elements.into_iter().map(Some).collect(),
+        }
+    }
+}
+
 impl<T> GoSliceBuf<T> {
     /// Clears the backing array (Go `null` or empty `[]` slice assignment).
     #[inline]

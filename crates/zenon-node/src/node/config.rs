@@ -5,20 +5,21 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zenon_common::go_fmt::go_quote;
+use serde::{Serialize, Serializer};
+use zenon_common::go_fmt::{go_quote, go_strings_to_lower};
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
 use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
 use zenon_p2p::{
-    Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_PEERSTORE_DIR_NAME,
+    Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_NODE_NAME,
+    DEFAULT_PEERSTORE_DIR_NAME,
 };
 use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::node::defaults::{
     default_data_dir, default_node_config, expand_path_in, home_dir, DEFAULT_HTTP_HOST,
-    DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
+    DEFAULT_LOG_LEVEL, DEFAULT_WALLET_DIR, DEFAULT_WS_HOST,
 };
 use crate::node::errors::NodeError;
 use crate::zenon::{NodeFatalPolicy, ZenonConfig};
@@ -35,8 +36,8 @@ fn production_store_config() -> zenon_store::StoreConfig {
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
 
-/// A string that redacts itself on [`fmt::Display`], [`fmt::Debug`], and JSON serialization,
-/// while deserializing from plain JSON strings so `config.json` keeps working (`node.Secret`).
+/// A string that redacts itself on [`fmt::Display`], [`fmt::Debug`], and JSON serialization
+/// (`node.Secret`).
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Secret(String);
 
@@ -97,13 +98,6 @@ impl fmt::Debug for Secret {
 impl Serialize for Secret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.redacted_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(s))
     }
 }
 
@@ -248,6 +242,12 @@ pub struct Config {
         skip_serializing_if = "String::is_empty"
     )]
     pub plasma_profile: String,
+    /// Size of the database page cache; the default size when `0`.
+    #[serde(rename = "SharedCacheBytes", default, skip_serializing_if = "is_zero")]
+    pub shared_cache_bytes: i64,
+    /// Size of the state cache above it, at most `SharedCacheBytes`; the default size when `0`.
+    #[serde(rename = "HotCacheBytes", default, skip_serializing_if = "is_zero")]
+    pub hot_cache_bytes: i64,
 
     #[serde(rename = "Producer", default)]
     pub producer: Option<ProducerConfig>,
@@ -255,6 +255,10 @@ pub struct Config {
     pub rpc: RPCConfig,
     #[serde(rename = "Net", default)]
     pub net: NetConfig,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// Alias matching Go's `node.Config` / `NodeConfig` naming.
@@ -267,15 +271,28 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Applies a Go-compatible JSON overlay onto `self` in place (`json.Unmarshal(data, cfg)`).
+    /// Overlays the text of a config file, normalizes the result and checks it (go-zenon-v1
+    /// `node.OverlayConfigJSON`).
     ///
     /// Keys match fields case-insensitively exactly like Go `encoding/json` (document order,
     /// last occurrence wins), nested `RPC`/`Net`/`Producer` objects are merged into the existing
-    /// values, non-pointer fields stay unchanged on JSON `null` (including `Producer.Password`),
-    /// and malformed JSON or field type mismatches return the earliest error (see
-    /// [`crate::node::config_json`]).
-    pub fn apply_json_overlay(&mut self, data: &[u8]) -> Result<(), serde_json::Error> {
-        crate::node::config_json::unmarshal_into_config(self, data)
+    /// values, and non-pointer fields stay unchanged on JSON `null` (including
+    /// `Producer.Password`). See [`crate::node::config_json`].
+    pub fn apply_json_overlay(&mut self, data: &[u8]) -> Result<(), NodeError> {
+        self.apply_json_overlay_in(data, &home_dir())
+    }
+
+    fn apply_json_overlay_in(&mut self, data: &[u8], home: &str) -> Result<(), NodeError> {
+        let (data_path, wallet_path) = (self.data_path.clone(), self.wallet_path.clone());
+        crate::node::config_json::decode_config(self, data)
+            .map_err(|err| NodeError::InvalidConfigJson(err.to_string()))?;
+        // A wallet directory that is still the default one moves along with the data directory.
+        if self.data_path != data_path && self.wallet_path == wallet_path {
+            self.wallet_path.clear();
+            self.wallet_path = self.wallet_dir();
+        }
+        self.normalize_in(home);
+        self.validate()
     }
 
     /// Returns the Go zero value of [`Config`] (`node.Config{}`), the target `json.Unmarshal`
@@ -288,33 +305,65 @@ impl Config {
             name: String::new(),
             log_level: String::new(),
             plasma_profile: String::new(),
+            shared_cache_bytes: 0,
+            hot_cache_bytes: 0,
             producer: None,
             rpc: RPCConfig::default(),
             net: NetConfig::default(),
         }
     }
 
-    /// Refuses settings no node can run with (`Config.Validate`).
+    /// Refuses settings no node can run with (go-zenon-v1 `Config.Validate`). An unknown `LogLevel`
+    /// is none of them: it means `info`.
     pub fn validate(&self) -> Result<(), NodeError> {
+        let invalid = |reason: String| Err(NodeError::InvalidConfig(reason));
+        let (net, rpc) = (&self.net, &self.rpc);
+
+        let backend = go_strings_to_lower(net.p2p_backend.trim());
+        if !["", "auto", "legacy", "libp2p"].contains(&backend.as_str()) {
+            let backend = go_quote(&net.p2p_backend);
+            return invalid(format!("unsupported P2PBackend {backend}"));
+        }
+        for (name, port) in [
+            ("Net.ListenPort", net.listen_port),
+            ("RPC.HTTPPort", rpc.http_port),
+            ("RPC.WSPort", rpc.ws_port),
+        ] {
+            if u16::try_from(port).is_err() {
+                return invalid(format!("invalid {name} {port}"));
+            }
+        }
+        let peer_limits = [
+            net.max_peers,
+            net.max_pending_peers,
+            net.min_peers,
+            net.min_connected_peers,
+        ];
+        if peer_limits.iter().any(|&limit| limit < 0) {
+            return invalid("negative peer limit".into());
+        }
+        if self.shared_cache_bytes < 0 || self.hot_cache_bytes < 0 {
+            return invalid("negative cache size".into());
+        }
         if PlasmaProfile::from_name(&self.plasma_profile).is_none() {
-            return Err(NodeError::InvalidConfig(format!(
-                "unsupported PlasmaProfile {} (want default, flat, stress, or high)",
-                go_quote(&self.plasma_profile)
-            )));
+            let profile = go_quote(&self.plasma_profile);
+            return invalid(format!(
+                "unsupported PlasmaProfile {profile} (want default, flat, stress, or high)"
+            ));
         }
         Ok(())
     }
 
-    /// Expands `~` in every configured path, cleans it, and fills in the default directories (the
-    /// paths of go-zenon-v1 `Config.Normalize`). A relative path stays relative.
+    /// Expands `~` in every configured path, cleans it, and fills in the default directories, name
+    /// and log level (go-zenon-v1 `Config.Normalize`). A relative path stays relative.
     ///
     /// Go does this after reading the config file, after the flags, and in `node.New`. More than
     /// once matters: `./~/a` is cleaned to `~/a`, which the next time is below the home directory.
-    pub fn normalize_paths(&mut self) {
-        self.normalize_paths_in(&home_dir());
+    pub fn normalize(&mut self) {
+        self.normalize_in(&home_dir());
     }
 
-    fn normalize_paths_in(&mut self, home: &str) {
+    fn normalize_in(&mut self, home: &str) {
         let normalize = |path: &mut String| {
             if !path.is_empty() {
                 *path = go_filepath_clean(&expand_path_in(path, home));
@@ -333,13 +382,34 @@ impl Config {
         if let Some(dir) = &mut self.net.peerstore_dir {
             normalize(dir);
         }
+        if self.name.is_empty() {
+            self.name = DEFAULT_NODE_NAME.into();
+        }
+        if self.log_level.is_empty() {
+            self.log_level = DEFAULT_LOG_LEVEL.into();
+        }
     }
 
-    /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`).
+    /// The configured cache sizes over the ones of this host. Like go-zenon-v1, the state cache
+    /// never gets more than what is configured for the page cache.
+    fn store_config(&self) -> zenon_store::StoreConfig {
+        let mut store = production_store_config();
+        if self.hot_cache_bytes > 0 {
+            store.hot_cache_bytes = self.hot_cache_bytes as usize;
+        }
+        if self.shared_cache_bytes > 0 {
+            store.redb_cache_bytes = self.shared_cache_bytes as usize;
+            store.hot_cache_bytes = store.hot_cache_bytes.min(store.redb_cache_bytes);
+        }
+        store
+    }
+
+    /// Builds the [`ZenonConfig`] for the core Zenon engine (`Config.makeZenonConfig`), for a config
+    /// that [`Config::validate`] accepts.
     pub fn make_zenon_config(&self) -> ZenonConfig {
         ZenonConfig {
-            min_peers: self.net.min_peers.max(0) as usize,
-            min_connected_peers: self.net.min_connected_peers.max(0) as usize,
+            min_peers: self.net.min_peers as usize,
+            min_connected_peers: self.net.min_connected_peers as usize,
             data_dir: PathBuf::from(&self.data_path),
             genesis_config: None,
             genesis_file: self.genesis_file.clone(),
@@ -348,7 +418,7 @@ impl Config {
             params: None,
             fatal_policy: NodeFatalPolicy::default(),
             fatal_handler: None,
-            store_config: production_store_config(),
+            store_config: self.store_config(),
         }
     }
 
@@ -408,7 +478,8 @@ impl Config {
         self.wallet_path.clone()
     }
 
-    /// Derives the P2P networking configuration (`Config.makeNetConfig`).
+    /// Derives the P2P networking configuration (`Config.makeNetConfig`) from a config that
+    /// [`Config::validate`] accepts.
     pub fn make_net_config(&self) -> Net {
         let node_database = match &self.net.peerstore_dir {
             Some(dir) => dir.clone(),
@@ -423,9 +494,9 @@ impl Config {
         Net {
             private_key: None,
             private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
-            max_peers: self.net.max_peers.max(0) as usize,
-            max_pending_peers: self.net.max_pending_peers.max(0) as usize,
-            min_connected_peers: self.net.min_connected_peers.max(0) as usize,
+            max_peers: self.net.max_peers as usize,
+            max_pending_peers: self.net.max_pending_peers as usize,
+            min_connected_peers: self.net.min_connected_peers as usize,
             name: format!("{} {}", metadata::VERSION, self.name),
             seeders: self.net.seeders.clone(),
             bootstrap_peers: self.net.bootstrap_peers.clone(),
@@ -434,7 +505,7 @@ impl Config {
             node_database,
             p2p_backend: P2pBackend::from(self.net.p2p_backend.as_str()),
             listen_addr: self.net.listen_host.clone(),
-            listen_port: self.net.listen_port.clamp(0, i64::from(u16::MAX)) as u16,
+            listen_port: self.net.listen_port as u16,
         }
     }
 
@@ -488,8 +559,11 @@ pub fn join_host_port(host: &str, port: i64) -> Result<String, NodeError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::net::ToSocketAddrs;
     use std::path::Path;
+
+    use serde_json::Value;
 
     use super::*;
 
@@ -529,7 +603,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn paths_are_normalized_like_go_v1() {
-        let fixture: serde_json::Value =
+        let fixture: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/go_v1_config_paths.json"))
                 .unwrap();
         let normalized = |path: &str, home: &str| {
@@ -542,11 +616,11 @@ mod tests {
                 key_file_path: path.into(),
                 ..ProducerConfig::default()
             });
-            cfg.normalize_paths_in(home);
+            cfg.normalize_in(home);
             let net = cfg.make_net_config();
             let mut defaults = Config::zero();
             defaults.data_path = if path.is_empty() { "d/" } else { path }.into();
-            defaults.normalize_paths_in(home);
+            defaults.normalize_in(home);
             let default_net = defaults.make_net_config();
             serde_json::json!({
                 "path": path,
@@ -576,6 +650,115 @@ mod tests {
             }
         }
         assert_eq!(normalized("", home), fixture["unset"]);
+    }
+
+    /// go-zenon-v1 `resolvePebbleSizing`: `0` is the default size, and the hot cache is not larger
+    /// than the shared one.
+    #[test]
+    fn cache_sizes_reach_the_store() {
+        let sizes = |shared, hot| {
+            let mut cfg = default_node_config();
+            cfg.shared_cache_bytes = shared;
+            cfg.hot_cache_bytes = hot;
+            let store = cfg.make_zenon_config().store_config;
+            (store.redb_cache_bytes, store.hot_cache_bytes)
+        };
+        let (shared, hot) = sizes(0, 0);
+        assert_eq!(
+            (shared, hot),
+            (
+                production_store_config().redb_cache_bytes,
+                production_store_config().hot_cache_bytes
+            )
+        );
+        assert_eq!(sizes(9000, 0), (9000, 9000));
+        assert_eq!(sizes(9000, 700), (9000, 700));
+        assert_eq!(sizes(9000, 9001), (9000, 9000));
+        assert_eq!(sizes(0, 700), (shared, 700));
+    }
+
+    /// The settings of `cfg` by the path that `go_v1_config_overlay.json` has for them.
+    fn settings(cfg: &Config) -> BTreeMap<String, Value> {
+        fn walk(path: &str, value: Value, out: &mut BTreeMap<String, Value>) {
+            match value {
+                Value::Object(section) => {
+                    for (key, value) in section {
+                        walk(&format!("{path}.{key}"), value, out);
+                    }
+                }
+                value => {
+                    out.insert(path.into(), value);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk("Config", serde_json::to_value(cfg).unwrap(), &mut out);
+        if let Some(producer) = &cfg.producer {
+            let password = producer.password.expose().into();
+            out.insert("Config.Producer.Password".into(), password);
+        }
+        let hosts = out.remove("Config.RPC.HTTPVirtualHosts").unwrap();
+        out.insert("HTTPVirtualHosts".into(), hosts);
+        if cfg.net.peerstore_dir.is_none() {
+            out.remove("Config.Net.PeerstoreDir");
+        }
+        out.insert("HTTPHost".into(), cfg.rpc.http_listen_host().into());
+        out.insert("WSHost".into(), cfg.rpc.ws_listen_host().into());
+        out
+    }
+
+    /// Every config file of the fixture, against what the real go-zenon-v1 makes of it
+    /// (`tools/go-v1-config/run.sh`).
+    #[cfg(unix)]
+    #[test]
+    fn config_files_are_read_like_go_v1() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/go_v1_config_overlay.json"
+        ))
+        .unwrap();
+        let home = fixture["home"].as_str().unwrap();
+        let mut base = default_node_config();
+        base.data_path = "/base".into();
+        base.wallet_path = "/base/wallet".into();
+
+        let go_settings = |changed: Option<&Value>| {
+            let mut settings: BTreeMap<String, Value> =
+                serde_json::from_value(fixture["base"].clone()).unwrap();
+            if let Some(changed) = changed {
+                settings.extend(changed.as_object().unwrap().clone());
+            }
+            // Not a setting here.
+            settings.remove("Config.RPC.MaxConcurrentWSRequests");
+            // The server's list says more: it has the default one in place of null.
+            settings.remove("Config.RPC.HTTPVirtualHosts");
+            if settings.contains_key("Config.Producer.Address") {
+                settings.remove("Config.Producer");
+            }
+            for (path, value) in &mut settings {
+                // A list that is not set is null in Go and empty here.
+                if value.is_null() && path != "Config.Producer" {
+                    *value = Value::Array(Vec::new());
+                }
+            }
+            settings
+        };
+        assert_eq!(settings(&base), go_settings(None));
+
+        let files = fixture["files"].as_array().unwrap();
+        assert_eq!(files.len(), 574);
+        for file in files {
+            let raw = match &file["hex"] {
+                Value::String(hex) => zenon_common::encoding::hex::decode_hex(hex).unwrap(),
+                _ => file["json"].as_str().unwrap_or_default().into(),
+            };
+            let mut cfg = base.clone();
+            let error = cfg.apply_json_overlay_in(&raw, home).err();
+            let error = error.map(|err| Value::from(err.to_string()));
+            assert_eq!(error.as_ref(), file.get("error"), "{file}");
+            if error.is_none() {
+                assert_eq!(settings(&cfg), go_settings(file.get("is")), "{file}");
+            }
+        }
     }
 
     /// Port of Go `TestConfigClone` (`node/config_test.go:59-119`).
@@ -774,7 +957,8 @@ mod tests {
         let raw_in = format!(
             r#"{{"Producer":{{"Address":"a","KeyFilePath":"k","Password":"{SENTINEL}"}}}}"#
         );
-        let parsed: Config = serde_json::from_str(&raw_in).expect("parse secret");
+        let mut parsed = default_node_config();
+        parsed.apply_json_overlay(raw_in.as_bytes()).unwrap();
         assert_eq!(
             parsed.producer.as_ref().unwrap().password.expose(),
             SENTINEL
@@ -891,7 +1075,10 @@ mod tests {
     fn test_secret_encoded_form_decodes_to_marker() {
         let cfg = producer_config();
         let pretty = serde_json::to_string_pretty(&cfg).expect("marshal pretty");
-        let decoded_from_redacted: Config = serde_json::from_str(&pretty).expect("unmarshal");
+        let mut decoded_from_redacted = default_node_config();
+        decoded_from_redacted
+            .apply_json_overlay(pretty.as_bytes())
+            .unwrap();
         assert_eq!(
             decoded_from_redacted
                 .producer

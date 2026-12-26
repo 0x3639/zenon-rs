@@ -117,6 +117,11 @@ func overlayFiles() []string {
 		`{"Net":{"PeerstoreDir":""}}`, `{"Net":{"PeerstoreDir":"p/"}}`, `{"Net":{"PeerstoreDir":"p","peerstoredir":null}}`,
 		`{"Net":{"Seeders":null}}`, `{"Net":{"Seeders":[]}}`, `{"Net":{"Seeders":["a"]}}`, `{"Net":{"Seeders":["a",null]}}`,
 		`{"Net":{"BootstrapPeers":[null,"b"]}}`, `{"Net":{"BootstrapPeers":["a","b"],"bootstrappeers":[null]}}`,
+		// What a shorter list hides comes back in a longer one.
+		`{"Net":{"BootstrapPeers":["a","b"],"bootstrappeers":["c"]},"net":{"BOOTSTRAPPEERS":["d",null]}}`,
+		`{"Net":{"Seeders":["a"],"seeders":["b",null]}}`, `{"Net":{"Seeders":["a",5],"seeders":[null,null]}}`,
+		`{"Net":{"BootstrapPeers":["a","b"],"bootstrappeers":null,"BOOTSTRAPPEERS":[null,null]}}`,
+		`{"Net":{"BootstrapPeers":["a","b"],"bootstrappeers":[],"BOOTSTRAPPEERS":[null,null]}}`,
 		`{"RPC":{"Endpoints":["ledger"],"HTTPCors":["*"],"WSOrigins":["*","b"]}}`,
 		`{"RPC":{"HTTPVirtualHosts":null}}`, `{"RPC":{"HTTPVirtualHosts":[]}}`, `{"RPC":{"HTTPVirtualHosts":[null]}}`,
 		`{"RPC":{"HTTPVirtualHosts":["a",null]}}`, `{"RPC":{"HTTPVirtualHosts":[],"httpvirtualhosts":[null]}}`,
@@ -139,8 +144,8 @@ func overlayFiles() []string {
 		"":         "DataPath WalletPath GenesisFile Name LogLevel PlasmaProfile SharedCacheBytes HotCacheBytes Producer RPC Net",
 		"Producer": "Address Index KeyFilePath Password",
 		"RPC": "EnableHTTP EnableWS HTTPHost HTTPPort WSHost WSPort Endpoints HTTPVirtualHosts HTTPCors WSOrigins " +
-			"MaxSubscriptionsPerConn MaxSubscriptions MaxWSConnectionsPerIP MaxConcurrentHTTPRequests MaxHTTPConnections " +
-			"MaxWSConnections",
+			"MaxSubscriptionsPerConn MaxSubscriptions MaxWSConnectionsPerIP MaxConcurrentHTTPRequests MaxConcurrentWSRequests " +
+			"MaxHTTPConnections MaxWSConnections",
 		"Net": "ListenHost ListenPort P2PBackend MinPeers MinConnectedPeers MaxPeers MaxPendingPeers Seeders " +
 			"BootstrapPeers NATPortMap PeerstoreDir",
 	}

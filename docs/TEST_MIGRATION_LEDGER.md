@@ -715,6 +715,9 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `node::tests::test_new_node_fails_when_data_dir_locked` | Changed | Compares the text of `go-zenon-v1`, which names the lock file, instead of the variant |
 | `zenon-node` `node::tests::test_start_rpc_empty_host_stays_disabled` | Renamed `test_start_rpc_empty_host_is_the_default_one` | An empty `HTTPHost` or `WSHost` is the default host in `go-zenon-v1` (`RPCConfig.ToServerConfig`); only `EnableHTTP` and `EnableWS` switch a server off |
 | `zenon-node` `node::tests::{test_rpc_exposure_warning, test_start_rpc_shared_port_host_mismatch}` | Changed | A server is switched off with its flag, not with an empty host; an empty HTTP host shares its port with WebSocket on `127.0.0.1` |
+| `zenon-node` `node::config_json::tests::test_key_matches_go_equal_fold` | `PORTED -> zenon-common go_json::tests::unicode_simple_case_folding_kelvin_and_long_s` | The config file is read with the decoder of `zenon-common`; its keys are also in `node::config::tests::config_files_are_read_like_go_v1` |
+| `zenon-node` `node::config_json::tests::test_deserialize_impls_are_case_insensitive` | `OBSOLETE` | Only tests used the `Deserialize` impls of the config, they are gone. The tests that used them read a config file |
+| `zenon-node` `node::config_json::tests::test_go_int_fields_accept_full_64_bit_range` | Changed | `go-zenon-v1` refuses a negative `MaxPendingPeers`, so the large value is positive |
 | `zenon-p2p` `config::tests::key_save_and_load_roundtrip` | Changed, second half `PORTED -> network_key_files_load_like_go_v1` | It pinned the key format of go-ethereum: at most two line ends after the key. `go-zenon-v1` allows any white space; `43` files with its answers are in `tests/fixtures/go_v1_network_keys.json` |
 
 `scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`; `node_zenon_init_fails_closed_on_unimplemented_spork` is re-anchored to the opening of the database, where that spork is refused now, and `node_zenon_init_ignores_the_chain_error` keeps its old anchor with the new test `init_returns_the_error_of_the_chain`.
@@ -734,6 +737,8 @@ New tests for the joined paths and the files of the data directory: `zenon-app` 
 `p7.json` has `p2p_directory_of_a_corrupt_{node,peer}_database_is_moved_aside`.
 
 The default data directory is compared with the real `go-zenon-v1` for every system: `zenon-node` `node::defaults::tests::default_data_dirs_match_go_v1` (`tests/fixtures/go_v1_default_data_paths.json`), with three mutations in `p7.json`. An empty `DataPath` is refused, no longer a node without a lock: `node::tests::unusable_data_dir_is_reported_with_its_path`.
+
+The config file is compared with the real `go-zenon-v1` as well: `zenon-node` `node::config::tests::config_files_are_read_like_go_v1` reads `574` files and checks all settings or the error (`tests/fixtures/go_v1_config_overlay.json`). `cache_sizes_reach_the_store` next to it and `zenon-app` `libznn::tests::host_config_is_read_like_go_v1` are new too. `p7.json` has nine mutations for them.
 
 ### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 

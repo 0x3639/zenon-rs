@@ -265,6 +265,25 @@ impl Unmarshal {
         target: &'static str,
         mut decode: impl FnMut(&mut Self, &[u8], &mut T) -> Decoded,
     ) -> Decoded {
+        self.elements(raw, dst, target, |d, raw, slot| {
+            d.pointer(raw, slot, &mut decode)
+        })
+    }
+
+    /// A `[]string`, decoded over the old elements too: `null` keeps the one in its place.
+    pub fn strings(&mut self, raw: &[u8], dst: &mut Slice<String>) -> Decoded {
+        self.elements(raw, dst, "[]string", |d, raw, slot| {
+            d.string(raw, slot.get_or_insert_default())
+        })
+    }
+
+    fn elements<T>(
+        &mut self,
+        raw: &[u8],
+        dst: &mut Slice<T>,
+        target: &'static str,
+        mut decode: impl FnMut(&mut Self, &[u8], &mut Option<T>) -> Decoded,
+    ) -> Decoded {
         match raw.first() {
             Some(b'n') => *dst = None,
             Some(b'[') => {
@@ -273,7 +292,7 @@ impl Unmarshal {
                 for_each_member(raw, |_, value| {
                     let slot = slice.slot_mut(len);
                     len += 1;
-                    self.pointer(value, slot, &mut decode)
+                    decode(self, value, slot)
                 })?;
                 slice.set_len(len);
                 if len == 0 {

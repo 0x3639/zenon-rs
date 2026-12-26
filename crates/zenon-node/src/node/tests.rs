@@ -1187,9 +1187,10 @@ fn test_rpc_config_json_max_ws_connections() {
         );
         assert_eq!(c.rpc.max_ws_connections_per_ip, 0);
 
-        let encoded = serde_json::to_vec(&c.rpc).unwrap();
-        let decoded: RPCConfig = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, c.rpc);
+        let encoded = serde_json::to_vec(&c).unwrap();
+        let mut decoded = default_node_config();
+        decoded.apply_json_overlay(&encoded).unwrap();
+        assert_eq!(decoded.rpc, c.rpc);
     }
 }
 
@@ -2596,7 +2597,7 @@ fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
     cfg.data_path = dir.path().to_string_lossy().into_owned();
     cfg.genesis_file = genesis_file.to_string_lossy().into_owned();
     cfg.plasma_profile = "flat".into();
-    cfg.normalize_paths();
+    cfg.normalize();
     let mut with_producer = cfg.clone();
     with_producer.producer = Some(ProducerConfig {
         key_file_path: "missing-producer".into(),
@@ -2635,7 +2636,7 @@ fn producer_keyfile_opens_from_any_path() {
 
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
-    cfg.normalize_paths();
+    cfg.normalize();
     let open = |key_file_path: &str| {
         let mut cfg = cfg.clone();
         cfg.producer = Some(ProducerConfig {
@@ -2684,7 +2685,7 @@ fn wallet_path_must_be_a_directory() {
     let dir = scratch_dir();
     let mut cfg = default_node_config();
     cfg.data_path = dir.path().to_string_lossy().into_owned();
-    cfg.normalize_paths();
+    cfg.normalize();
     fs::write(&cfg.wallet_path, "").unwrap();
     assert_eq!(
         Node::new(cfg.clone())

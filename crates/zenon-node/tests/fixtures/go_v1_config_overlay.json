@@ -465,6 +465,46 @@
    }
   },
   {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":[\"c\"]},\"net\":{\"BOOTSTRAPPEERS\":[\"d\",null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "d",
+     "b"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\"],\"seeders\":[\"b\",null]}}",
+   "is": {
+    "Config.Net.Seeders": [
+     "b",
+     "enode://895a7ad858af86a0f85578d549a41b35b8565da2833a3731e6605f2efbc90c08d7a12d44f808729d703ef14f99034e57c7261d1808a021810316ecd5b9153410@135.148.121.53:35995"
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"Seeders\":[\"a\",5],\"seeders\":[null,null]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number into Go struct field NetConfig.Net.Seeders of type string"
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":null,\"BOOTSTRAPPEERS\":[null,null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "",
+     ""
+    ]
+   }
+  },
+  {
+   "json": "{\"Net\":{\"BootstrapPeers\":[\"a\",\"b\"],\"bootstrappeers\":[],\"BOOTSTRAPPEERS\":[null,null]}}",
+   "is": {
+    "Config.Net.BootstrapPeers": [
+     "",
+     ""
+    ]
+   }
+  },
+  {
    "json": "{\"RPC\":{\"Endpoints\":[\"ledger\"],\"HTTPCors\":[\"*\"],\"WSOrigins\":[\"*\",\"b\"]}}",
    "is": {
     "Config.RPC.Endpoints": [
@@ -1393,6 +1433,32 @@
   {
    "json": "{\"RPC\":{\"MaxConcurrentHTTPRequests\":{\"x\":7}}}",
    "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxConcurrentHTTPRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":\"x\"}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal string into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":7}}",
+   "is": {
+    "Config.RPC.MaxConcurrentWSRequests": 7
+   }
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":1.5}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal number 1.5 into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":true}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal bool into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":[\"x\",7]}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal array into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
+  },
+  {
+   "json": "{\"RPC\":{\"MaxConcurrentWSRequests\":{\"x\":7}}}",
+   "error": "node: invalid config JSON: json: cannot unmarshal object into Go struct field RPCConfig.RPC.MaxConcurrentWSRequests of type int"
   },
   {
    "json": "{\"RPC\":{\"MaxHTTPConnections\":\"x\"}}",
