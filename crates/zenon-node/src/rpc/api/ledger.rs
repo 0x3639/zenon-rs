@@ -33,7 +33,7 @@ use crate::rpc::api::utils::{
     RPC_MAX_PAGE_SIZE,
 };
 use crate::rpc::server::{
-    check_max_args, decode_arg, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
 };
 use crate::zenon::Zenon;
 
@@ -559,22 +559,22 @@ impl RpcService for LedgerApi {
             ctx,
         };
 
-        builder.method_inline("string", |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("string", |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             Ok(serde_json::Value::String("LedgerApi".to_owned()))
         });
 
         let m = make.clone();
-        builder.method("publishRawTransaction", move |ctx, args| {
-            check_max_args(&args, 1)?;
-            let block = parse_block_param(args.get(0).map_or(b"null", |raw| raw.get().as_bytes()))?;
+        builder.method("publishRawTransaction", move |ctx, params| {
+            let args = decode_params(&params, 0, 1)?;
+            let block = parse_block_param(args.get(0).unwrap_or("null").as_bytes())?;
             m(ctx).publish_raw_transaction(block)?;
             Ok(serde_json::Value::Null)
         });
 
         let m = make.clone();
-        builder.method("getUnconfirmedBlocksByAddress", move |ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getUnconfirmedBlocksByAddress", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -582,22 +582,22 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getFrontierAccountBlock", move |ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getFrontierAccountBlock", move |ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             m(ctx).get_frontier_account_block(addr)
         });
 
         let m = make.clone();
-        builder.method("getAccountBlockByHash", move |ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getAccountBlockByHash", move |ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             m(ctx).get_account_block_by_hash(hash)
         });
 
         let m = make.clone();
-        builder.method("getAccountBlocksByHeight", move |ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getAccountBlocksByHeight", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let height: u64 = decode_arg(&args, 1)?;
             let count: u64 = decode_arg(&args, 2)?;
@@ -605,8 +605,8 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getAccountBlocksByPage", move |ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getAccountBlocksByPage", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -614,15 +614,15 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getAccountInfoByAddress", move |ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getAccountInfoByAddress", move |ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             m(ctx).get_account_info_by_address(addr)
         });
 
         let m = make.clone();
-        builder.method("getUnreceivedBlocksByAddress", move |ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method("getUnreceivedBlocksByAddress", move |ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -630,44 +630,44 @@ impl RpcService for LedgerApi {
         });
 
         let m = make.clone();
-        builder.method("getFrontierMomentum", move |ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method("getFrontierMomentum", move |ctx, params| {
+            decode_params(&params, 0, 0)?;
             m(ctx).get_frontier_momentum()
         });
 
         let m = make.clone();
-        builder.method("getMomentumBeforeTime", move |ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getMomentumBeforeTime", move |ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let ts: i64 = decode_arg(&args, 0)?;
             m(ctx).get_momentum_before_time(ts)
         });
 
         let m = make.clone();
-        builder.method("getMomentumByHash", move |ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("getMomentumByHash", move |ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             m(ctx).get_momentum_by_hash(hash)
         });
 
         let m = make.clone();
-        builder.method("getMomentumsByHeight", move |ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("getMomentumsByHeight", move |ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;
             m(ctx).get_momentums_by_height(height, count)
         });
 
         let m = make.clone();
-        builder.method("getMomentumsByPage", move |ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("getMomentumsByPage", move |ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             m(ctx).get_momentums_by_page(page_index, page_size)
         });
 
         let m = make;
-        builder.method("getDetailedMomentumsByHeight", move |ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("getDetailedMomentumsByHeight", move |ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let height: u64 = decode_arg(&args, 0)?;
             let count: u64 = decode_arg(&args, 1)?;
             m(ctx).get_detailed_momentums_by_height(height, count)

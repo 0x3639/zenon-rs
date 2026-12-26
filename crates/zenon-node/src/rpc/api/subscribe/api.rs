@@ -23,7 +23,7 @@ use crate::rpc::api::subscribe::subscription::{
     Subscription, SubscriptionOptions, SubscriptionType,
 };
 use crate::rpc::server::{
-    check_max_args, decode_arg, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+    decode_arg, RpcCallError, RpcContext, RpcService, ServiceBuilder,
     Subscription as RpcSubscription, SubscriptionId, ERR_NOTIFICATIONS_UNSUPPORTED,
 };
 use crate::zenon::{BoxFuture, SubscribeHook, ZenonError};
@@ -738,28 +738,24 @@ impl SubscribeApi {
 impl RpcService for SubscribeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let srv = Arc::clone(&self.server);
-        builder.subscription("momentums", move |ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.subscription("momentums", 1, move |ctx, _args| {
             srv.subscribe(&ctx, SubscriptionOptions::momentums())
         });
 
         let srv = Arc::clone(&self.server);
-        builder.subscription("allAccountBlocks", move |ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.subscription("allAccountBlocks", 1, move |ctx, _args| {
             srv.subscribe(&ctx, SubscriptionOptions::blocks())
         });
 
         let srv = Arc::clone(&self.server);
-        builder.subscription("accountBlocksByAddress", move |ctx, args| {
-            check_max_args(&args, 1)?;
-            let address: Address = decode_arg(&args, 0)?;
+        builder.subscription("accountBlocksByAddress", 2, move |ctx, args| {
+            let address: Address = decode_arg(&args, 1)?;
             srv.subscribe(&ctx, SubscriptionOptions::blocks_by_address(address))
         });
 
         let srv = Arc::clone(&self.server);
-        builder.subscription("unreceivedAccountBlocksByAddress", move |ctx, args| {
-            check_max_args(&args, 1)?;
-            let address: Address = decode_arg(&args, 0)?;
+        builder.subscription("unreceivedAccountBlocksByAddress", 2, move |ctx, args| {
+            let address: Address = decode_arg(&args, 1)?;
             srv.subscribe(
                 &ctx,
                 SubscriptionOptions::unreceived_blocks_by_address(address),

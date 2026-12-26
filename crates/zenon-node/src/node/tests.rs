@@ -39,7 +39,7 @@ use crate::node::rpcstack::{
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
-    Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    decode_params, Api, Params, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
@@ -3637,13 +3637,16 @@ struct SlowProbe {
     batch_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+fn first_argument(params: &Params) -> Value {
+    let args = decode_params(params, 0, 1).expect("at most one argument");
+    let raw = args.get(0).unwrap_or("null");
+    serde_json::from_str(raw).expect("argument")
+}
+
 impl RpcService for SlowProbe {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method_async("slow", |_ctx, args| {
-            let echo: Value = args
-                .get(0)
-                .and_then(|raw| serde_json::from_str(raw.get()).ok())
-                .unwrap_or(Value::Null);
+        builder.method_async("slow", |_ctx, params| {
+            let echo = first_argument(&params);
             async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 Ok(serde_json::json!({ "echo": [echo] }))
@@ -3652,11 +3655,8 @@ impl RpcService for SlowProbe {
         let started = Arc::clone(&self.batch_started);
         let release = Arc::clone(&self.batch_release);
         let calls = Arc::clone(&self.batch_calls);
-        builder.method_async("gated", move |_ctx, args| {
-            let echo: Value = args
-                .get(0)
-                .and_then(|raw| serde_json::from_str(raw.get()).ok())
-                .unwrap_or(Value::Null);
+        builder.method_async("gated", move |_ctx, params| {
+            let echo = first_argument(&params);
             let started = Arc::clone(&started);
             let release = Arc::clone(&release);
             let calls = Arc::clone(&calls);

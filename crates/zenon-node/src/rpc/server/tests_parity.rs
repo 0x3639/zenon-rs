@@ -48,7 +48,7 @@ use crate::rpc::server::json::{
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
-    check_max_args, decode_arg, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
@@ -114,8 +114,8 @@ impl RpcService for BlockingService {
             }
         });
 
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
@@ -150,7 +150,7 @@ impl RpcService for SubLimitService {
         let fa = Arc::clone(&self.fail_after_create);
         let pb = Arc::clone(&self.panic_before_create);
         let pa = Arc::clone(&self.panic_after_create);
-        builder.subscription("events", move |ctx, _args| {
+        builder.subscription("events", 1, move |ctx, _args| {
             if pb.load(Ordering::Acquire) {
                 panic!("panic before create");
             }

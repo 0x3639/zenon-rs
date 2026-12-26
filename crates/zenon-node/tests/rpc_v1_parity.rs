@@ -454,4 +454,47 @@ scenario_tests! { "rpc_v1_results.json":
     results_cut_at_the_response_budget => "budget",
     results_of_publishing => "publish",
     results_of_publishing_after_sporks => "publish_after_sporks",
+    refusals_of_parameters => "params",
+}
+
+/// Port of Go `TestOversizedParamsArrayParityAcrossAllMethods`: whatever a method accepts, an
+/// array of a hundred thousand arguments is refused with the same bytes as one of six.
+#[tokio::test]
+async fn every_method_refuses_a_long_array_like_a_short_one() {
+    let vectors = load("rpc_v1_results.json");
+    let scenario = &vectors.scenarios["params"];
+    let mut methods = std::collections::BTreeSet::new();
+    for case in &scenario.cases {
+        let request = String::from_utf8_lossy(&case.request_bytes()).into_owned();
+        let (_, rest) = request.split_once(r#""method":""#).expect("a method");
+        let (method, _) = rest.split_once('"').expect("a method name");
+        if !case.response.contains(r#""code":-32601"#) {
+            methods.insert(method.to_owned());
+        }
+    }
+    assert_eq!(methods.len(), 82);
+
+    let server = VectorNode::replay(scenario).serve();
+    let ask = |method: &str, arguments: usize| {
+        let params = vec!["0"; arguments].join(",");
+        let request =
+            format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":[{params}]}}"#);
+        let server = Arc::clone(&server);
+        async move {
+            let ctx = RpcContext::new(CancellationToken::new());
+            let reply = server.serve_single_request_bytes(ctx, request.as_bytes());
+            String::from_utf8(reply.await.expect("reply")).expect("UTF-8")
+        }
+    };
+    for method in &methods {
+        let short = ask(method, 6).await;
+        assert_eq!(ask(method, 100_000).await, short, "{method}");
+        // Subscribing is refused over HTTP before its arguments are looked at.
+        let refusal = if method == "ledger.subscribe" {
+            "notifications not supported on HTTP"
+        } else {
+            "too many arguments, want at most "
+        };
+        assert!(short.contains(refusal), "{method}: {short}");
+    }
 }

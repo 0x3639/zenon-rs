@@ -39,7 +39,7 @@ use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
 use crate::rpc::api::utils::FrontierStore;
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
-use crate::rpc::server::{Args, RpcContext, ServiceRegistry};
+use crate::rpc::server::{Params, RpcContext, ServiceRegistry};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, MockZenon, MockZenonImpl,
     SKIP_VM_CHANGES,
@@ -1122,7 +1122,7 @@ fn test_ledger_reads_do_not_occupy_async_workers() {
             let method = method.to_owned();
             async move {
                 callback
-                    .call_method(RpcContext::default(), &method, Args::from_values(args))
+                    .call_method(RpcContext::default(), &method, Params::from_values(args))
                     .await
             }
         };

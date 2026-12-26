@@ -362,48 +362,6 @@ pub fn parse_message(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), CodecRea
     Ok((msgs, true))
 }
 
-/// Extracts the subscription name from the first element of a positional params array
-/// (Go `parseSubscriptionName`).
-pub fn parse_subscription_name(raw_args: Option<&RawJson>) -> Result<String, String> {
-    let Some(raw) = raw_args else {
-        return Err("non-array args".to_owned());
-    };
-    let text = raw.get();
-    if !text.starts_with('[') {
-        return Err("non-array args".to_owned());
-    }
-    let ranges =
-        array_elements(text.as_bytes(), usize::MAX).map_err(|()| "non-array args".to_owned())?;
-    match ranges.first() {
-        Some(&(s, e)) if text[s..e].starts_with('"') => Ok(unquote(&text[s..e])),
-        _ => Err("expected subscription name as first argument".to_owned()),
-    }
-}
-
-/// Splits `params` into raw positional arguments matching Go's `parsePositionalArguments`:
-/// - Absent or `null` params => no arguments.
-/// - Non-array params => `"non-array args"`.
-/// - Array params => each element kept verbatim (no depth-limited re-parse) for typed
-///   per-index decoding.
-pub fn parse_positional_params(raw_args: Option<&RawJson>) -> Result<Vec<RawJson>, RpcCallError> {
-    let Some(raw) = raw_args else {
-        return Ok(Vec::new());
-    };
-    let text = raw.get();
-    if text == "null" {
-        return Ok(Vec::new());
-    }
-    if !text.starts_with('[') {
-        return Err(RpcCallError::invalid_params("non-array args"));
-    }
-    let ranges = array_elements(text.as_bytes(), usize::MAX)
-        .map_err(|()| RpcCallError::invalid_params("non-array args"))?;
-    Ok(ranges
-        .into_iter()
-        .map(|(s, e)| RawJson::from_validated(&text[s..e]))
-        .collect())
-}
-
 /// Maximum byte length of a single JSON value read by `StreamCodec` (32 MiB, matching WS limit).
 pub const MAX_STREAM_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 

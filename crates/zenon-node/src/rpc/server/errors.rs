@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use zenon_abi::definition::DefinitionError;
 use zenon_common::errors::{ErrorWithCode, RpcError};
 
+use crate::rpc::server::decode::echo;
+
 /// Default application/server error code when an error does not carry a code.
 pub const DEFAULT_ERROR_CODE: i32 = -32000;
 /// Error code for batch elements skipped after exceeding `MAX_BATCH_RESPONSE_BYTES`.
@@ -180,14 +182,20 @@ impl RpcCallError {
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,
-            format!("the method {method} does not exist/is not available"),
+            format!(
+                "the method {} does not exist/is not available",
+                echo(method)
+            ),
         )
     }
 
-    pub fn subscription_not_found(namespace: &str, subscription: &str) -> Self {
+    pub fn subscription_not_found(subscription: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND_CODE,
-            format!("no \"{subscription}\" subscription in {namespace} namespace"),
+            format!(
+                "the subscription {} does not exist/is not available",
+                echo(subscription)
+            ),
         )
     }
 

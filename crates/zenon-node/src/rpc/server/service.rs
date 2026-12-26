@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::BoxFuture;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::decode::FromArg;
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::SERVICE_METHOD_SEPARATOR;
-use crate::rpc::server::raw::RawJson;
+use crate::rpc::server::raw::{array_elements, RawJson};
 use crate::rpc::server::subscription::{Notifier, Subscription};
 use zenon_common::zerror;
 
@@ -66,62 +66,51 @@ impl RpcContext {
     }
 }
 
-/// Positional call arguments, each kept verbatim (Go decodes every element lazily into
-/// its parameter type, so no depth-limited intermediate parse happens here).
-///
-/// `offset` is added to argument indices in error messages: subscription callbacks
-/// receive their arguments after the subscription name, which Go counts as argument 0.
+/// The `params` of a call, as sent. An array is taken apart only once the handler has said how
+/// many arguments it accepts ([`decode_params`]).
 #[derive(Clone, Debug, Default)]
+pub struct Params(Option<RawJson>);
+
+impl Params {
+    pub fn new(raw: Option<RawJson>) -> Self {
+        Self(raw)
+    }
+
+    /// Builds the params of a call from JSON values, for calling a [`Callback`] directly.
+    pub fn from_values(values: Vec<Value>) -> Self {
+        Self(RawJson::from_serialize(&values).ok())
+    }
+}
+
+/// The accepted positional arguments of a call.
+#[derive(Clone, Debug)]
 pub struct Args {
-    items: Vec<RawJson>,
-    offset: usize,
+    raw: RawJson,
+    /// Where each argument lies in `raw`.
+    spans: Vec<(usize, usize)>,
 }
 
 impl Args {
-    pub fn new(items: Vec<RawJson>) -> Self {
-        Self { items, offset: 0 }
-    }
-
-    pub(crate) fn with_offset(items: Vec<RawJson>, offset: usize) -> Self {
-        Self { items, offset }
-    }
-
-    /// Builds arguments from JSON values (convenience for direct callback invocation).
-    pub fn from_values(values: Vec<Value>) -> Self {
-        Self::new(
-            values
-                .iter()
-                .map(|v| RawJson::from_serialize(v).unwrap_or_else(|_| RawJson::null()))
-                .collect(),
-        )
-    }
-
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.spans.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.spans.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> Option<&RawJson> {
-        self.items.get(index)
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, RawJson> {
-        self.items.iter()
-    }
-
-    /// Index of `index` as Go reports it (shifted past a subscription name).
-    pub fn display_index(&self, index: usize) -> usize {
-        index + self.offset
+    /// The JSON text of an argument.
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.spans
+            .get(index)
+            .map(|&(start, end)| &self.raw.get()[start..end])
     }
 }
 
 /// Async method handler function type. The result is already encoded: Go writes an object's
 /// members in struct declaration order, which any detour over a `serde_json::Value` loses.
 pub type MethodHandlerFn = Arc<
-    dyn Fn(RpcContext, Args) -> BoxFuture<'static, Result<RawJson, RpcCallError>> + Send + Sync,
+    dyn Fn(RpcContext, Params) -> BoxFuture<'static, Result<RawJson, RpcCallError>> + Send + Sync,
 >;
 
 /// Async subscription handler function type.
@@ -143,12 +132,12 @@ impl Callback {
         &self,
         ctx: RpcContext,
         method: &str,
-        args: Args,
+        params: Params,
     ) -> Result<RawJson, RpcCallError> {
         let Self::Method(f) = self else {
             return Err(RpcCallError::method_not_found(method));
         };
-        let fut = match catch_unwind(AssertUnwindSafe(|| f(ctx, args))) {
+        let fut = match catch_unwind(AssertUnwindSafe(|| f(ctx, params))) {
             Ok(fut) => fut,
             Err(payload) => {
                 log_handler_panic(method, &*payload);
@@ -224,7 +213,8 @@ pub trait RpcService: Send + Sync + 'static {
 #[derive(Default)]
 pub struct ServiceBuilder {
     pub(crate) callbacks: HashMap<String, Callback>,
-    pub(crate) subscriptions: HashMap<String, Callback>,
+    /// Subscriptions with the number of arguments they take, their name included.
+    pub(crate) subscriptions: HashMap<String, (Callback, usize)>,
 }
 
 impl ServiceBuilder {
@@ -241,14 +231,14 @@ impl ServiceBuilder {
     /// awaiting task and caught by [`Callback::call_method`].
     pub fn method<F, R>(&mut self, name: impl Into<String>, f: F)
     where
-        F: Fn(RpcContext, Args) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
         R: Serialize,
     {
         let f = Arc::new(f);
-        let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
+        let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
             Box::pin(async move {
-                match tokio::task::spawn_blocking(move || encode_result(f(ctx, args))).await {
+                match tokio::task::spawn_blocking(move || encode_result(f(ctx, params))).await {
                     Ok(res) => res,
                     Err(join_err) if join_err.is_panic() => {
                         std::panic::resume_unwind(join_err.into_panic())
@@ -267,13 +257,13 @@ impl ServiceBuilder {
     /// its arguments belongs in [`Self::method`].
     pub fn method_inline<F, R>(&mut self, name: impl Into<String>, f: F)
     where
-        F: Fn(RpcContext, Args) -> Result<R, RpcCallError> + Send + Sync + 'static,
+        F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,
         R: Serialize,
     {
         let f = Arc::new(f);
-        let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
+        let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
-            Box::pin(async move { encode_result(f(ctx, args)) })
+            Box::pin(async move { encode_result(f(ctx, params)) })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
@@ -282,21 +272,22 @@ impl ServiceBuilder {
     /// Registers an asynchronous RPC method.
     pub fn method_async<F, Fut, R>(&mut self, name: impl Into<String>, f: F)
     where
-        F: Fn(RpcContext, Args) -> Fut + Send + Sync + 'static,
+        F: Fn(RpcContext, Params) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<R, RpcCallError>> + Send + 'static,
         R: Serialize,
     {
         let f = Arc::new(f);
-        let wrapped: MethodHandlerFn = Arc::new(move |ctx, args| {
+        let wrapped: MethodHandlerFn = Arc::new(move |ctx, params| {
             let f = Arc::clone(&f);
-            Box::pin(async move { encode_result(f(ctx, args).await) })
+            Box::pin(async move { encode_result(f(ctx, params).await) })
         });
         self.callbacks
             .insert(name.into(), Callback::Method(wrapped));
     }
 
-    /// Registers a synchronous subscription method (returns `Arc<Subscription>`).
-    pub fn subscription<F>(&mut self, name: impl Into<String>, f: F)
+    /// Registers a synchronous subscription method (returns `Arc<Subscription>`) that takes
+    /// `args` arguments, the subscription name, argument 0, included.
+    pub fn subscription<F>(&mut self, name: impl Into<String>, args: usize, f: F)
     where
         F: Fn(RpcContext, Args) -> Result<Arc<Subscription>, RpcCallError> + Send + Sync + 'static,
     {
@@ -306,11 +297,11 @@ impl ServiceBuilder {
             Box::pin(async move { f(ctx, args) })
         });
         self.subscriptions
-            .insert(name.into(), Callback::Subscription(wrapped));
+            .insert(name.into(), (Callback::Subscription(wrapped), args));
     }
 
     /// Registers an asynchronous subscription method.
-    pub fn subscription_async<F, Fut>(&mut self, name: impl Into<String>, f: F)
+    pub fn subscription_async<F, Fut>(&mut self, name: impl Into<String>, args: usize, f: F)
     where
         F: Fn(RpcContext, Args) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Arc<Subscription>, RpcCallError>> + Send + 'static,
@@ -321,7 +312,7 @@ impl ServiceBuilder {
             Box::pin(async move { f(ctx, args).await })
         });
         self.subscriptions
-            .insert(name.into(), Callback::Subscription(wrapped));
+            .insert(name.into(), (Callback::Subscription(wrapped), args));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -329,91 +320,46 @@ impl ServiceBuilder {
     }
 }
 
-/// Validates that `args.len() <= max_args`, matching Go's `too many arguments, want at most N`
-/// (N counts a subscription name, like Go's argument list).
-pub fn check_max_args(args: &Args, max_args: usize) -> Result<(), RpcCallError> {
-    if args.len() > max_args {
-        return Err(RpcCallError::invalid_params(format!(
-            "too many arguments, want at most {}",
-            args.display_index(max_args)
-        )));
-    }
-    Ok(())
-}
-
-/// Decodes required positional argument `index`, matching Go `parsePositionalArguments`:
-/// - a missing argument is `missing value for required argument N`;
-/// - an explicit JSON `null` yields the parameter type's zero value (Go decodes `null`
-///   into a freshly allocated value, leaving it zero);
-/// - a decode failure is `invalid argument N: <err>`.
-pub fn decode_arg<T: DeserializeOwned + Default>(
-    args: &Args,
-    index: usize,
-) -> Result<T, RpcCallError> {
-    decode_arg_with(args, index, |raw| {
-        serde_json::from_str(raw).map_err(|e| e.to_string())
-    })
-}
-
-/// Like [`decode_arg`], decoding with a custom parser (used for types whose JSON decoder
-/// must bypass `serde_json`'s recursion limit, e.g. deep account-block trees).
-pub fn decode_arg_with<T: Default>(
-    args: &Args,
-    index: usize,
-    parse: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<T, RpcCallError> {
-    let Some(raw) = args.get(index) else {
-        return Err(RpcCallError::invalid_params(format!(
-            "missing value for required argument {}",
-            args.display_index(index)
-        )));
+/// Takes `params` apart into `min..=max` arguments (`decodeParams`).
+///
+/// An array is not looked at past its first surplus element, so refusing one costs no more than
+/// refusing `max + 1` arguments, however long it is.
+pub fn decode_params(params: &Params, min: usize, max: usize) -> Result<Args, RpcCallError> {
+    let refused = |message: String| Err(RpcCallError::invalid_params(message));
+    let spans = match &params.0 {
+        Some(raw) if !raw.is_null() => {
+            if !raw.get().starts_with('[') {
+                return refused("invalid params: expected JSON array".to_owned());
+            }
+            match array_elements(raw.get().as_bytes(), max) {
+                Ok(spans) => spans,
+                Err(()) => return refused(format!("too many arguments, want at most {max}")),
+            }
+        }
+        _ => Vec::new(),
     };
-    if raw.is_null() {
-        return Ok(T::default());
+    if spans.len() < min {
+        return refused(format!("too few arguments, want at least {min}"));
     }
-    parse(raw.get()).map_err(|e| {
-        RpcCallError::invalid_params(format!(
-            "invalid argument {}: {e}",
-            args.display_index(index)
-        ))
+    Ok(Args {
+        raw: params.0.clone().unwrap_or_else(RawJson::null),
+        spans,
     })
 }
 
-/// Decodes optional/pointer positional argument at `index` (`None` when omitted or `null`),
-/// matching Go pointer parameter semantics in `parsePositionalArguments`.
-pub fn decode_opt_arg<T: DeserializeOwned>(
-    args: &Args,
-    index: usize,
-) -> Result<Option<T>, RpcCallError> {
-    decode_opt_arg_with(args, index, |raw| {
-        serde_json::from_str(raw).map_err(|e| e.to_string())
-    })
-}
-
-/// Like [`decode_opt_arg`], decoding with a custom parser.
-pub fn decode_opt_arg_with<T>(
-    args: &Args,
-    index: usize,
-    parse: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<Option<T>, RpcCallError> {
-    let Some(raw) = args.get(index) else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    parse(raw.get()).map(Some).map_err(|e| {
-        RpcCallError::invalid_params(format!(
-            "invalid argument {}: {e}",
-            args.display_index(index)
-        ))
-    })
+/// Decodes argument `index` (`decodeArg`). One that is `null`, or optional and not there, is the
+/// zero value of its type.
+pub fn decode_arg<T: FromArg>(args: &Args, index: usize) -> Result<T, RpcCallError> {
+    let raw = args.get(index).unwrap_or("null");
+    T::from_arg(raw.as_bytes())
+        .map(Option::unwrap_or_default)
+        .map_err(|err| err.into_argument_error(index))
 }
 
 #[derive(Default)]
 struct ServiceEntry {
     callbacks: HashMap<String, Callback>,
-    subscriptions: HashMap<String, Callback>,
+    subscriptions: HashMap<String, (Callback, usize)>,
 }
 
 /// Thread-safe registry mapping namespaces to registered RPC methods and subscriptions.
@@ -463,8 +409,16 @@ impl ServiceRegistry {
             .cloned()
     }
 
-    /// Looks up a subscription callback in `service` by subscription `name`.
-    pub fn subscription(&self, service: &str, name: &str) -> Option<Callback> {
+    /// The most arguments any subscription of `service` takes, or `None` without subscriptions.
+    pub(crate) fn max_subscription_args(&self, service: &str) -> Option<usize> {
+        let services = self.services.lock();
+        let subscriptions = &services.get(service)?.subscriptions;
+        subscriptions.values().map(|(_, args)| *args).max()
+    }
+
+    /// Looks up a subscription in `service` by `name`: its callback, and how many arguments it
+    /// takes with its name.
+    pub fn subscription(&self, service: &str, name: &str) -> Option<(Callback, usize)> {
         let services = self.services.lock();
         services
             .get(service)

@@ -27,13 +27,10 @@ use crate::rpc::server::http::{
     MAX_REQUEST_CONTENT_LENGTH,
 };
 use crate::rpc::server::inproc::dial_in_proc;
-use crate::rpc::server::json::{
-    parse_message, parse_positional_params, parse_subscription_name, JsonRpcMessage, StreamCodec,
-    MAX_BATCH_REQUESTS,
-};
+use crate::rpc::server::json::{parse_message, JsonRpcMessage, StreamCodec, MAX_BATCH_REQUESTS};
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{check_max_args, decode_arg, RpcService, ServiceBuilder};
+use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
 use crate::rpc::server::subscription::{
     encode_id, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
     ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
@@ -51,13 +48,13 @@ struct TestEchoService;
 
 impl RpcService for TestEchoService {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(Value::String(s))
         });
-        builder.method("add", |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("add", |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let a: i64 = decode_arg(&args, 0)?;
             let b: i64 = decode_arg(&args, 1)?;
             Ok(json!(a + b))
@@ -65,8 +62,8 @@ impl RpcService for TestEchoService {
         builder.method("panicMethod", |_ctx, _args| -> Result<(), RpcCallError> {
             panic!("boom in handler");
         });
-        builder.method_async("slow", |ctx, args| async move {
-            check_max_args(&args, 1)?;
+        builder.method_async("slow", |ctx, params| async move {
+            let args = decode_params(&params, 1, 1)?;
             let ms: u64 = decode_arg(&args, 0)?;
             tokio::select! {
                 _ = ctx.cancel.cancelled() => Err(RpcCallError::default_code("cancelled")),
@@ -126,8 +123,7 @@ impl RpcService for ArcSubTestService {
     fn register(&self, builder: &mut ServiceBuilder) {
         let state = Arc::clone(&self.inner);
         let notifiers = Arc::clone(&self.notifiers);
-        builder.subscription("events", move |ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.subscription("events", 1, move |ctx, _args| {
             let Some(notifier) = ctx.notifier() else {
                 return Err(RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
             };
@@ -241,21 +237,6 @@ fn test_parse_message_single_batch_and_limits() {
     assert_eq!(
         parse_message(&raw).unwrap_err(),
         CodecReadError::BatchTooLarge
-    );
-
-    // Positional args & subscription name parsing
-    assert!(parse_positional_params(None).unwrap().is_empty());
-    let null_raw = RawJson::from_string("null".to_owned()).unwrap();
-    assert!(parse_positional_params(Some(&null_raw)).unwrap().is_empty());
-    let obj_raw = RawJson::from_string("{}".to_owned()).unwrap();
-    assert_eq!(
-        parse_positional_params(Some(&obj_raw)).unwrap_err().code(),
-        INVALID_PARAMS_CODE
-    );
-    let sub_raw = RawJson::from_string(r#"["momentums"]"#.to_owned()).unwrap();
-    assert_eq!(
-        parse_subscription_name(Some(&sub_raw)).unwrap(),
-        "momentums"
     );
 }
 

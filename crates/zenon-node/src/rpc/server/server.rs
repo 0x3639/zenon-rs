@@ -17,7 +17,7 @@ use crate::rpc::server::handler::Handler;
 use crate::rpc::server::json::{error_message, parse_message};
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::service::{
-    check_max_args, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     random_id_generator, IdGenerator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
@@ -289,8 +289,8 @@ struct RpcMetadataService {
 impl RpcService for RpcMetadataService {
     fn register(&self, builder: &mut ServiceBuilder) {
         let services = Arc::clone(&self.services);
-        builder.method("modules", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method("modules", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             Ok(services.modules())
         });
     }

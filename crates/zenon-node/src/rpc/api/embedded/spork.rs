@@ -11,7 +11,7 @@ use zenon_common::types::SPORK_CONTRACT;
 
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -53,8 +53,8 @@ impl SporkApi {
 impl RpcService for SporkApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAll", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all(page_index, page_size)

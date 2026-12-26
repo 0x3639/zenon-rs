@@ -17,7 +17,7 @@ use zenon_vm::embedded::implementation::group_a::swap::apply_decay;
 
 use crate::rpc::api::utils::get_frontier_context;
 use crate::rpc::api::utils::ToWire;
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,21 +198,21 @@ impl SwapApi {
 impl RpcService for SwapApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAssetsByKeyIdHash", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getAssetsByKeyIdHash", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             api.get_assets_by_key_id_hash(hash)
         });
 
         let api = self.clone();
-        builder.method_inline("getAssets", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getAssets", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_assets()
         });
 
         let api = self.clone();
-        builder.method_inline("getLegacyPillars", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getLegacyPillars", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_legacy_pillars()
         });
     }

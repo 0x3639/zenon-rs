@@ -238,7 +238,7 @@ async fn test_rejected_subscribe_leaves_no_handler_owned_subscription() {
         fn register(&self, builder: &mut ServiceBuilder) {
             let srv = Arc::clone(&self.sub_srv);
             let flag = Arc::clone(&self.rejected_without_sub);
-            builder.subscription("momentums", move |ctx, _args| {
+            builder.subscription("momentums", 1, move |ctx, _args| {
                 let res = srv.subscribe_with_ctx(&ctx, SubscriptionOptions::momentums());
                 if let Err(ref e) = res {
                     if e.message() == ERR_SUBSCRIBE_BACKLOG_FULL {

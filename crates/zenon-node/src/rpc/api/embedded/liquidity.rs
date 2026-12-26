@@ -23,7 +23,7 @@ use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::utils::{
     get_frontier_context, get_range, ChainFrontier, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,20 +165,20 @@ impl LiquidityApi {
 impl RpcService for LiquidityApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getLiquidityInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getLiquidityInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_liquidity_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getSecurityInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getSecurityInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_security_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getLiquidityStakeEntriesByAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method_inline("getLiquidityStakeEntriesByAddress", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -186,15 +186,15 @@ impl RpcService for LiquidityApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getUncollectedReward", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getUncollectedReward", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getFrontierRewardByPage", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method_inline("getFrontierRewardByPage", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -202,8 +202,8 @@ impl RpcService for LiquidityApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getTimeChallengesInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_time_challenges_info()
         });
     }

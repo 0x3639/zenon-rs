@@ -7,7 +7,7 @@ use zenon_common::metadata;
 use zenon_p2p::{discover::Node as DiscoverNode, Peer as P2pPeer, RemoteAddr, Server as P2pServer};
 use zenon_protocol::SyncInfo;
 
-use crate::rpc::server::{check_max_args, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 /// Host OS, memory, and runtime details returned by `stats.osInfo`.
@@ -180,31 +180,31 @@ impl StatsApi {
 
 impl RpcService for StatsApi {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method_async("osInfo", move |_ctx, args| async move {
-            check_max_args(&args, 0)?;
+        builder.method_async("osInfo", move |_ctx, params| async move {
+            decode_params(&params, 0, 0)?;
             Ok(StatsApi::os_info().await)
         });
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method_inline("processInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("processInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             Ok(api.process_info())
         });
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method_inline("networkInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("networkInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             api.network_info()
         });
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method_inline("syncInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("syncInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             let wire: SyncInfoWire = api.sync_info().into();
             Ok(wire)

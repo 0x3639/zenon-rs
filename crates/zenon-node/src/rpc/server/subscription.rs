@@ -33,7 +33,7 @@ pub const MAX_CLIENT_SUBSCRIPTION_BUFFER: usize = 20_000;
 /// Maximum total encoded bytes buffered in a `ClientSubscription` before overflow.
 pub const MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
-pub const ERR_NOTIFICATIONS_UNSUPPORTED: &str = "notifications not supported";
+pub const ERR_NOTIFICATIONS_UNSUPPORTED: &str = "notifications not supported on HTTP";
 pub const ERR_SUBSCRIPTION_NOT_FOUND: &str = "subscription not found";
 pub const ERR_TOO_MANY_SUBSCRIPTIONS: &str = "too many subscriptions on this connection";
 pub const ERR_NOTIFICATION_BUFFER_FULL: &str =

@@ -303,12 +303,16 @@ func (e *vecEnv) pool(tx *chain.AccountBlockTransaction) {
 	e.out.Pool = append(e.out.Pool, vecPoolBlock{Block: vecHex(raw), Changes: vecHex(tx.Changes.Dump())})
 }
 
-func (e *vecEnv) raw(req []byte) {
-	e.t.Helper()
+func (e *vecEnv) dispatcher() *rpc.Dispatcher {
 	if e.disp == nil {
 		e.disp = rpc.NewServer(rpc.DefaultConfig(), e.backend).Dispatcher()
 	}
-	resp, ok := e.disp.HandlePayload(context.Background(), req)
+	return e.disp
+}
+
+func (e *vecEnv) raw(req []byte) {
+	e.t.Helper()
+	resp, ok := e.dispatcher().HandlePayload(context.Background(), req)
 	c := vecCase{NoReply: !ok}
 	if utf8.Valid(req) {
 		c.Request = string(req)

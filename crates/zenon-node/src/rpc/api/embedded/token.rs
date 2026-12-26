@@ -13,7 +13,7 @@ use zenon_common::types::{Address, ZenonTokenStandard, TOKEN_CONTRACT};
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, ledger_token_infos_to_rpc, Token};
 use crate::rpc::api::utils::{get_frontier_context, get_range, RPC_MAX_PAGE_SIZE};
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,16 +88,16 @@ impl TokenApi {
 impl RpcService for TokenApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAll", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getByOwner", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method_inline("getByOwner", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let owner: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -105,8 +105,8 @@ impl RpcService for TokenApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getByZts", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getByZts", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             api.get_by_zts(zts)
         });

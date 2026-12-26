@@ -49,7 +49,7 @@ use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::RawJson;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
-    check_max_args, decode_arg, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     random_id_generator, ERR_DUPLICATE_SUBSCRIPTION_ID, ERR_SUBSCRIPTION_QUEUE_OVERFLOW,
@@ -120,13 +120,13 @@ impl RpcService for BasicSvc {
             signaled.fetch_add(1, Ordering::AcqRel);
             Ok(json!("ok"))
         });
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
         builder.method("ok", |_ctx, _args| Ok(json!("ok")));
-        builder.subscription("events", |ctx, _args| {
+        builder.subscription("events", 1, |ctx, _args| {
             let n = ctx.notifier().unwrap();
             Ok(n.create_subscription())
         });

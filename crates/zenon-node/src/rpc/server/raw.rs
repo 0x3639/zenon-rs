@@ -345,28 +345,48 @@ pub(crate) fn first_json_value(body: &[u8]) -> Result<Option<&[u8]>, String> {
     Ok(Some(&body[start..end]))
 }
 
-/// Splits the elements of a validated JSON array (`raw` starts with `[`), returning each
-/// element's byte range. Stops early with `Err(())` when more than `limit` elements exist.
-pub(crate) fn array_elements(raw: &[u8], limit: usize) -> Result<Vec<(usize, usize)>, ()> {
-    let mut out = Vec::new();
-    let mut pos = skip_ws(raw, 0);
-    debug_assert_eq!(raw.get(pos), Some(&b'['));
-    pos = skip_ws(raw, pos + 1);
-    if raw.get(pos) == Some(&b']') {
-        return Ok(out);
+/// The elements of a validated JSON array, as byte ranges. Each is scanned when it is asked for.
+pub(crate) struct Elements<'a> {
+    raw: &'a [u8],
+    /// Offset of the next element, or `None` past the last one.
+    next: Option<usize>,
+}
+
+impl<'a> Elements<'a> {
+    /// `raw` starts with the opening bracket.
+    pub(crate) fn new(raw: &'a [u8]) -> Self {
+        debug_assert_eq!(raw.first(), Some(&b'['));
+        let first = skip_ws(raw, 1);
+        Self {
+            raw,
+            next: raw.get(first).is_some_and(|b| *b != b']').then_some(first),
+        }
     }
-    loop {
-        if out.len() == limit {
-            return Err(());
+}
+
+impl Iterator for Elements<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.next.take()?;
+        // The array is known to be valid, so this cannot fail.
+        let end = scan_value(self.raw, start).ok()?;
+        let after = skip_ws(self.raw, end);
+        if self.raw.get(after) == Some(&b',') {
+            self.next = Some(skip_ws(self.raw, after + 1));
         }
-        // `raw` is validated, so scanning cannot fail here.
-        let end = scan_value(raw, pos).map_err(|_| ())?;
-        out.push((pos, end));
-        pos = skip_ws(raw, end);
-        match raw.get(pos) {
-            Some(b',') => pos = skip_ws(raw, pos + 1),
-            _ => return Ok(out),
-        }
+        Some((start, end))
+    }
+}
+
+/// The elements of a validated JSON array, or `Err(())` if there are more than `limit`, in which
+/// case nothing after the first `limit` is read.
+pub(crate) fn array_elements(raw: &[u8], limit: usize) -> Result<Vec<(usize, usize)>, ()> {
+    let mut elements = Elements::new(raw);
+    let found = elements.by_ref().take(limit).collect();
+    match elements.next {
+        None => Ok(found),
+        Some(_) => Err(()),
     }
 }
 

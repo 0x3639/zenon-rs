@@ -16,12 +16,16 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::types::{Address, Hash, ACCELERATOR_CONTRACT};
 
 use crate::rpc::api::embedded::shared::check_pillar_name;
-use crate::rpc::api::errors::{err_list_param_too_big, err_page_size_param_too_big};
+use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::utils::{
     get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::decode::decode_hash_list;
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
+
+/// Most projects and phases that one `getPillarVotes` call asks about.
+const MAX_PILLAR_VOTE_HASHES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phase {
@@ -219,9 +223,6 @@ impl AcceleratorApi {
         hashes: &[Hash],
     ) -> Result<Vec<Option<PillarVote>>, RpcCallError> {
         check_pillar_name(name)?;
-        if hashes.len() > RPC_MAX_PAGE_SIZE as usize {
-            return Err(err_list_param_too_big().into());
-        }
         let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let storage = ctx.storage();
         let mut result = Vec::with_capacity(hashes.len());
@@ -239,39 +240,40 @@ impl AcceleratorApi {
 impl RpcService for AcceleratorApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAll", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getProjectById", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getProjectById", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_project_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getPhaseById", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getPhaseById", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_phase_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getVoteBreakdown", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getVoteBreakdown", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_vote_breakdown(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getPillarVotes", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getPillarVotes", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let name: String = decode_arg(&args, 0)?;
-            let hashes: Vec<Hash> = decode_arg(&args, 1)?;
+            check_pillar_name(&name)?;
+            let hashes = decode_hash_list(&args, 1, MAX_PILLAR_VOTE_HASHES)?;
             api.get_pillar_votes(&name, &hashes)
         });
     }

@@ -6,14 +6,13 @@
 //! text, however deep or wide the tree is. Members that are not part of a published block, such
 //! as `pairedAccountBlock`, are skipped unread.
 
-use zenon_common::encoding::base64::decode_base64;
 use zenon_common::math::WireInt;
 use zenon_common::types::HashHeight;
 use zenon_nom::{AccountBlock, Nonce};
 
 use crate::rpc::server::decode::{
-    address, byte_array, hash, string, token_standard, unsigned, value_end, DecodeError,
-    FirstTypeError, Members,
+    address, bytes, hash, string, token_standard, unsigned, value_end, DecodeError, FirstTypeError,
+    Members,
 };
 use crate::rpc::server::raw::{match_field, scan_string, scan_value, skip_ws, unquote};
 use crate::rpc::server::RpcCallError;
@@ -393,20 +392,6 @@ fn amount(raw: &[u8]) -> Result<WireInt, DecodeError> {
         return Err(invalid("jsonx: amount exceeds maximum digits"));
     }
     Ok(WireInt::from_go_string(&text))
-}
-
-/// Reads bytes given in base64 or as an array of numbers (`B64Bytes`).
-fn bytes(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let decoded = if raw[0] == b'[' {
-        byte_array(raw)
-    } else {
-        match string(raw) {
-            Ok(None) => return Ok(Vec::new()),
-            Ok(Some(text)) => return decode_base64(&text).map_err(DecodeError::text),
-            Err(err) => Err(err),
-        }
-    };
-    decoded.map_err(|err| DecodeError::Text(format!("invalid base64 value: {}", err.message())))
 }
 
 #[cfg(test)]

@@ -4,13 +4,18 @@
 //! Every function takes values that have passed [`scan_value`]; `raw` starts at the value's
 //! first byte. `null` leaves a Go variable as it is, which `Ok(None)` stands for.
 
-use zenon_common::types::{Address, Hash, TypeError, ZenonTokenStandard};
+use zenon_common::encoding::base64::decode_base64;
+use zenon_common::types::{Address, Hash, TypeError, ZenonTokenStandard, HASH_SIZE};
 
 use super::errors::RpcCallError;
-use super::raw::{scan_string, scan_value, skip_ws, unquote};
+use super::raw::{scan_string, scan_value, skip_ws, unquote, Elements};
+use super::service::Args;
 
 /// Longest client text repeated in an error message (`maxEchoBytes`).
 const MAX_ECHO_BYTES: usize = 128;
+
+/// The longest string literal that spells a hash: every digit escaped, and the quotes.
+const MAX_QUOTED_HASH: usize = 2 * HASH_SIZE * "\\u0030".len() + 2;
 
 /// Shortens client text for an error message: whole characters within [`MAX_ECHO_BYTES`],
 /// followed by `...` if anything is missing (`truncateForEcho`).
@@ -27,7 +32,7 @@ pub(crate) fn echo(text: &str) -> String {
 
 /// Why a value was refused.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum DecodeError {
+pub enum DecodeError {
     /// `*json.UnmarshalTypeError`: a value of another kind, or a number that does not fit.
     Type { value: String, field: String },
     /// Any other error, as its text.
@@ -67,6 +72,14 @@ impl DecodeError {
                 value,
                 field: format!("{name}.{field}"),
             },
+            other => other,
+        }
+    }
+
+    /// Puts `context` before the text of an error that is not about the JSON type.
+    pub(crate) fn about(self, context: &str) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(format!("{context}: {text}")),
             other => other,
         }
     }
@@ -184,21 +197,29 @@ fn number<T>(raw: &[u8], parse: impl Fn(&str) -> Option<T>) -> Result<Option<T>,
 }
 
 /// A `[]byte` written as an array of numbers.
-pub(crate) fn byte_array(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let mut bytes = Vec::new();
+fn byte_array(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
     let mut first_error = FirstTypeError::default();
-    let mut pos = skip_ws(raw, 1);
-    while raw.get(pos).is_some_and(|b| *b != b']') {
-        let end = value_end(raw, pos);
+    let bytes = Elements::new(raw).map(|(start, end)| {
         let mut byte = 0;
-        first_error.set("", &mut byte, unsigned(&raw[pos..end], u8::MAX.into()));
-        bytes.push(byte as u8);
-        pos = skip_ws(raw, end);
-        if raw.get(pos) == Some(&b',') {
-            pos = skip_ws(raw, pos + 1);
-        }
-    }
+        first_error.set("", &mut byte, unsigned(&raw[start..end], u8::MAX.into()));
+        byte as u8
+    });
+    let bytes = bytes.collect();
     first_error.into_result().map(|()| bytes)
+}
+
+/// Reads bytes given in base64 or as an array of numbers (`B64Bytes`).
+pub(crate) fn bytes(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let decoded = if raw[0] == b'[' {
+        byte_array(raw)
+    } else {
+        match string(raw) {
+            Ok(None) => return Ok(Vec::new()),
+            Ok(Some(text)) => return decode_base64(&text).map_err(DecodeError::text),
+            Err(err) => Err(err),
+        }
+    };
+    decoded.map_err(|err| DecodeError::Text(format!("invalid base64 value: {}", err.message())))
 }
 
 /// The offset just past the value at `pos`.
@@ -218,7 +239,44 @@ fn parsed<T>(
 }
 
 pub(crate) fn hash(raw: &[u8]) -> Result<Option<Hash>, DecodeError> {
+    // A longer literal cannot spell 64 digits, so there is no need to unescape it.
+    if raw.len() > MAX_QUOTED_HASH && raw[0] == b'"' {
+        return Hash::from_hex("").map(Some).map_err(DecodeError::text);
+    }
     parsed(raw, Hash::from_hex)
+}
+
+/// The first `max` elements of an array and the number of all its elements. No more than `max`
+/// are ever held.
+fn first_elements(raw: &[u8], max: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut elements = Elements::new(raw);
+    let kept: Vec<_> = elements.by_ref().take(max).collect();
+    let count = kept.len() + elements.count();
+    (kept, count)
+}
+
+/// A list of at most `max` hashes (`decodeHashListArg`); a `null` entry is the zero hash. All
+/// entries are counted for the error message, before any is decoded.
+fn hash_list(raw: &[u8], max: usize) -> Result<Vec<Hash>, DecodeError> {
+    match raw.first() {
+        Some(b'[') => {}
+        Some(b'n') => return Ok(Vec::new()),
+        _ => return Err(DecodeError::kind(raw)),
+    }
+    let (kept, count) = first_elements(raw, max);
+    if count > max {
+        return Err(DecodeError::Rpc(RpcCallError::default_code(format!(
+            "hashes count {count} exceeds max {max}"
+        ))));
+    }
+    let entries = kept.into_iter().enumerate();
+    entries
+        .map(|(i, (start, end))| {
+            hash(&raw[start..end])
+                .map(Option::unwrap_or_default)
+                .map_err(|err| err.about(&format!("invalid hash at index {i}")))
+        })
+        .collect()
 }
 
 pub(crate) fn address(raw: &[u8]) -> Result<Option<Address>, DecodeError> {
@@ -227,4 +285,176 @@ pub(crate) fn address(raw: &[u8]) -> Result<Option<Address>, DecodeError> {
 
 pub(crate) fn token_standard(raw: &[u8]) -> Result<Option<ZenonTokenStandard>, DecodeError> {
     parsed(raw, ZenonTokenStandard::parse)
+}
+
+/// Decodes argument `index` as a list of at most `max` hashes.
+pub(crate) fn decode_hash_list(
+    args: &Args,
+    index: usize,
+    max: usize,
+) -> Result<Vec<Hash>, RpcCallError> {
+    let raw = args.get(index).unwrap_or("null");
+    hash_list(raw.as_bytes(), max).map_err(|err| err.into_argument_error(index))
+}
+
+/// A type that a positional argument can have.
+pub trait FromArg: Default {
+    /// Decodes the JSON value `raw`; `None` for `null`.
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError>;
+}
+
+impl FromArg for u32 {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        number(raw, |digits| digits.parse().ok())
+    }
+}
+
+impl FromArg for u64 {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        number(raw, |digits| digits.parse().ok())
+    }
+}
+
+impl FromArg for i64 {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        number(raw, |digits| digits.parse().ok())
+    }
+}
+
+impl FromArg for String {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        string(raw)
+    }
+}
+
+impl FromArg for Address {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        address(raw).map_err(|err| err.about("invalid address"))
+    }
+}
+
+impl FromArg for Hash {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        hash(raw).map_err(|err| err.about("invalid hash"))
+    }
+}
+
+impl FromArg for ZenonTokenStandard {
+    fn from_arg(raw: &[u8]) -> Result<Option<Self>, DecodeError> {
+        token_standard(raw).map_err(|err| err.about("invalid token standard"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::server::raw::RawJson;
+    use crate::rpc::server::service::{decode_params, Params};
+
+    fn params(raw: &str) -> Params {
+        Params::new(Some(RawJson::from_validated(raw)))
+    }
+
+    /// Port of Go `TestDecodeParams*` (`decode_params_test.go`).
+    #[test]
+    fn params_are_taken_apart_within_the_accepted_count() {
+        let taken = |raw: &str, min, max| {
+            decode_params(&params(raw), min, max)
+                .map(|args| {
+                    let all = (0..args.len()).filter_map(|i| args.get(i));
+                    all.map(str::to_owned).collect::<Vec<_>>()
+                })
+                .map_err(|err| (err.code(), err.message()))
+        };
+        let refused = |text: &str| Err((-32602, text.to_owned()));
+
+        assert!(decode_params(&Params::default(), 0, 0).unwrap().is_empty());
+        assert!(taken("null", 0, 0).unwrap().is_empty());
+        assert!(taken("[ ]", 0, 0).unwrap().is_empty());
+        assert_eq!(
+            taken(r#"[ 1 , "a,]" ,{"b":[2,3]},[4,[5]], null ]"#, 5, 5).unwrap(),
+            ["1", r#""a,]""#, r#"{"b":[2,3]}"#, "[4,[5]]", "null"]
+        );
+        assert_eq!(taken("[1]", 1, 2).unwrap(), ["1"]);
+
+        for raw in [r#"{"a":1}"#, r#""x""#, "5", "true"] {
+            let want = refused("invalid params: expected JSON array");
+            assert_eq!(taken(raw, 0, 2), want, "{raw}");
+        }
+        for raw in ["null", "[]", "[1]"] {
+            let want = refused("too few arguments, want at least 2");
+            assert_eq!(taken(raw, 2, 3), want, "{raw}");
+        }
+        let want = refused("too many arguments, want at most 1");
+        assert_eq!(taken("[1,2]", 1, 1), want);
+        let want = refused("too many arguments, want at most 0");
+        assert_eq!(taken("[null]", 0, 0), want);
+    }
+
+    /// What follows the first surplus argument is not JSON here, so reading on would show: the
+    /// array would seem to end there.
+    #[test]
+    fn params_are_not_read_past_the_first_surplus_argument() {
+        for max in 0..6 {
+            let raw = format!("[{}?", "0,".repeat(max));
+            let err = decode_params(&params(&raw), 0, max).unwrap_err();
+            let want = format!("too many arguments, want at most {max}");
+            assert_eq!(err.message(), want);
+        }
+    }
+
+    #[test]
+    fn a_hash_list_is_counted_without_being_held() {
+        let list = format!("[{}7]", "7,".repeat(999_999));
+        let (kept, count) = first_elements(list.as_bytes(), 1024);
+        assert_eq!((kept.len(), count), (1024, 1_000_000));
+        assert!(kept.capacity() <= 2048, "{}", kept.capacity());
+        assert_eq!(
+            hash_list(list.as_bytes(), 1024).unwrap_err().message(),
+            "hashes count 1000000 exceeds max 1024"
+        );
+    }
+
+    /// Port of Go `TestDecodeHashListArg*` (`hash_list_test.go`). The refusals are compared in
+    /// `rpc_v1_parity.rs`.
+    #[test]
+    fn a_hash_list_keeps_order_and_reads_null_as_the_zero_hash() {
+        let hashes: Vec<Hash> = (0..1024u32).map(|i| Hash::new(&i.to_be_bytes())).collect();
+        let mut entries: Vec<String> = hashes.iter().map(|h| format!("\"{h}\"")).collect();
+        let mut want = hashes.clone();
+        entries[7] = "null".to_owned();
+        want[7] = Hash::ZERO;
+        entries[9] = entries[9].to_uppercase();
+        let escaped: String = hashes[1023]
+            .to_string()
+            .bytes()
+            .map(|digit| format!("\\u{digit:04x}"))
+            .collect();
+        entries[1023] = format!("\"{escaped}\"");
+        assert_eq!(entries[1023].len(), MAX_QUOTED_HASH);
+        let list = format!("[ {} ]", entries.join(" , "));
+        assert_eq!(hash_list(list.as_bytes(), 1024).unwrap(), want);
+    }
+
+    /// Port of Go `TestTruncateForEcho*` (`echo_bound_test.go`).
+    #[test]
+    fn echoed_text_is_cut_between_characters() {
+        let longest = "embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId";
+        for text in ["", longest, &"m".repeat(128), &"é".repeat(64)] {
+            assert_eq!(echo(text), text);
+        }
+        assert_eq!(echo(&"a".repeat(129)), "a".repeat(128) + "...");
+        for (character, width) in [('é', 2), ('€', 3), ('😀', 4)] {
+            for pad in 128 - width - 1..=129 {
+                let head = "a".repeat(pad);
+                let text = format!("{head}{character}bbbbbbbb");
+                let kept: String = if pad + width > 128 {
+                    head[..pad.min(128)].to_owned()
+                } else {
+                    text[..128].to_owned()
+                };
+                assert_eq!(echo(&text), kept + "...", "{character} at {pad}");
+            }
+        }
+    }
 }

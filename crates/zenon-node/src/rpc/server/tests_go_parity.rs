@@ -43,7 +43,7 @@ use crate::rpc::server::json::{parse_message, read_next_json_value, StreamCodec}
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
-    check_max_args, decode_arg, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
 use crate::rpc::server::subscription::{
     random_id_generator, Notifier, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
@@ -138,8 +138,8 @@ impl RpcService for GateSvc {
         builder.method("panic", |_ctx, _args| -> Result<Value, RpcCallError> {
             panic!("boom");
         });
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
@@ -171,7 +171,7 @@ impl RpcService for SubTestSvc {
         let pac = Arc::new(AtomicBool::new(
             self.panic_after_create.load(Ordering::Relaxed),
         ));
-        builder.subscription("events", move |ctx, _args| {
+        builder.subscription("events", 1, move |ctx, _args| {
             let notifier = ctx
                 .notifier()
                 .ok_or_else(|| RpcCallError::default_code("notifications not supported"))?;
@@ -187,9 +187,8 @@ impl RpcService for SubTestSvc {
             }
             Ok(sub)
         });
-        builder.subscription("withArg", |ctx, args| {
-            check_max_args(&args, 1)?;
-            let _: u64 = decode_arg(&args, 0)?;
+        builder.subscription("withArg", 2, |ctx, args| {
+            let _: u64 = decode_arg(&args, 1)?;
             let notifier = ctx
                 .notifier()
                 .ok_or_else(|| RpcCallError::default_code("notifications not supported"))?;
@@ -224,7 +223,7 @@ async fn test_stopped_batch_keeps_what_it_ran() {
                 }
                 Ok(json!(n))
             });
-            builder.subscription("events", |ctx, _args| {
+            builder.subscription("events", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
                 let sub = n.create_subscription();
                 n.notify_buffered(&sub.id, &json!("buffered")).unwrap();
@@ -2451,7 +2450,7 @@ async fn test_connection_loss_ends_subscriptions_before_blocked_call_write_retur
     impl RpcService for WatchSubSvc {
         fn register(&self, builder: &mut ServiceBuilder) {
             let ended = Arc::clone(&self.ended);
-            builder.subscription("watch", move |ctx, _args| {
+            builder.subscription("watch", 1, move |ctx, _args| {
                 let n = ctx.notifier().unwrap();
                 let sub = n.create_subscription();
                 let sub_clone = Arc::clone(&sub);
@@ -2501,7 +2500,7 @@ async fn test_subscription_registered_during_teardown_is_ended() {
             let entered = Arc::clone(&self.entered);
             let release = Arc::clone(&self.release);
             let ended = Arc::clone(&self.ended);
-            builder.subscription_async("slow", move |ctx, _args| {
+            builder.subscription_async("slow", 1, move |ctx, _args| {
                 let entered = Arc::clone(&entered);
                 let release = Arc::clone(&release);
                 let ended = Arc::clone(&ended);
@@ -2738,7 +2737,7 @@ async fn test_subscription_limit_checked_after_validation() {
         .subscribe::<Value>("sub", vec![json!("events")], 4)
         .await
         .unwrap();
-    // Unknown subscription name returns "does not exist" (not "too many subscriptions")
+    // An unknown name is refused as such, not for the limit.
     let err = match client
         .subscribe::<Value>("sub", vec![json!("nonexistent")], 4)
         .await
@@ -2747,7 +2746,8 @@ async fn test_subscription_limit_checked_after_validation() {
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains(r#"no "nonexistent" subscription"#),
+        err.to_string()
+            .contains("the subscription nonexistent does not exist/is not available"),
         "expected validation error before limit check, got: {err}"
     );
     s1.unsubscribe().await;
@@ -3030,7 +3030,7 @@ async fn test_activation_flush_failure_through_handler() {
     struct BufSubSvc;
     impl RpcService for BufSubSvc {
         fn register(&self, builder: &mut ServiceBuilder) {
-            builder.subscription("buf", |ctx, _args| {
+            builder.subscription("buf", 1, |ctx, _args| {
                 let n = ctx.notifier().unwrap();
                 let sub = n.create_subscription();
                 n.notify_buffered(&sub.id, &json!("hello")).unwrap();

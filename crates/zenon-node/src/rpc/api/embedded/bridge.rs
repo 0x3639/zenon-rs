@@ -29,7 +29,7 @@ use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
 use crate::rpc::api::utils::{
     get_range, string_to_i512, ChainFrontier, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -730,63 +730,63 @@ impl BridgeApi {
 impl RpcService for BridgeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getBridgeInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getBridgeInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_bridge_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getSecurityInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getSecurityInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_security_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getOrchestratorInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getOrchestratorInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_orchestrator_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getTimeChallengesInfo", move |_ctx, args| {
-            check_max_args(&args, 0)?;
+        builder.method_inline("getTimeChallengesInfo", move |_ctx, params| {
+            decode_params(&params, 0, 0)?;
             api.get_time_challenges_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getNetworkInfo", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getNetworkInfo", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let network_class: u32 = decode_arg(&args, 0)?;
             let chain_id: u32 = decode_arg(&args, 1)?;
             api.get_network_info(network_class, chain_id)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllNetworks", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAllNetworks", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all_networks(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getWrapTokenRequestById", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getWrapTokenRequestById", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_wrap_token_request_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllWrapTokenRequests", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAllWrapTokenRequests", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all_wrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllWrapTokenRequestsByToAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
+        builder.method_inline("getAllWrapTokenRequestsByToAddress", move |_ctx, params| {
+            let args = decode_params(&params, 3, 3)?;
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
             let page_size: u32 = decode_arg(&args, 2)?;
@@ -796,8 +796,8 @@ impl RpcService for BridgeApi {
         let api = self.clone();
         builder.method_inline(
             "getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
-            move |_ctx, args| {
-                check_max_args(&args, 5)?;
+            move |_ctx, params| {
+                let args = decode_params(&params, 5, 5)?;
                 let to_address: String = decode_arg(&args, 0)?;
                 let network_class: u32 = decode_arg(&args, 1)?;
                 let chain_id: u32 = decode_arg(&args, 2)?;
@@ -814,41 +814,44 @@ impl RpcService for BridgeApi {
         );
 
         let api = self.clone();
-        builder.method_inline("getAllUnsignedWrapTokenRequests", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAllUnsignedWrapTokenRequests", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all_unsigned_wrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getUnwrapTokenRequestByHashAndLog", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getUnwrapTokenRequestByHashAndLog", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let tx_hash: Hash = decode_arg(&args, 0)?;
             let log_index: u32 = decode_arg(&args, 1)?;
             api.get_unwrap_token_request_by_hash_and_log(tx_hash, log_index)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllUnwrapTokenRequests", move |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method_inline("getAllUnwrapTokenRequests", move |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
             api.get_all_unwrap_token_requests(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllUnwrapTokenRequestsByToAddress", move |_ctx, args| {
-            check_max_args(&args, 3)?;
-            let to_address: String = decode_arg(&args, 0)?;
-            let page_index: u32 = decode_arg(&args, 1)?;
-            let page_size: u32 = decode_arg(&args, 2)?;
-            api.get_all_unwrap_token_requests_by_to_address(&to_address, page_index, page_size)
-        });
+        builder.method_inline(
+            "getAllUnwrapTokenRequestsByToAddress",
+            move |_ctx, params| {
+                let args = decode_params(&params, 3, 3)?;
+                let to_address: String = decode_arg(&args, 0)?;
+                let page_index: u32 = decode_arg(&args, 1)?;
+                let page_size: u32 = decode_arg(&args, 2)?;
+                api.get_all_unwrap_token_requests_by_to_address(&to_address, page_index, page_size)
+            },
+        );
 
         let api = self.clone();
-        builder.method_inline("getFeeTokenPair", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getFeeTokenPair", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             api.get_fee_token_pair(zts)
         });

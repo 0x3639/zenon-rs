@@ -20,27 +20,26 @@ use tokio::sync::Notify;
 use crate::rpc::server::http::serve_http;
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::server::Server;
-use crate::rpc::server::service::{check_max_args, decode_arg, RpcService, ServiceBuilder};
+use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
 use crate::rpc::server::websocket::{handle_websocket_upgrade, WsOriginValidator};
 
 struct Phase6EchoService;
 
 impl RpcService for Phase6EchoService {
     fn register(&self, builder: &mut ServiceBuilder) {
-        builder.method("echo", |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method("echo", |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let s: String = decode_arg(&args, 0)?;
             Ok(json!(s))
         });
-        builder.method("pair", |_ctx, args| {
-            check_max_args(&args, 2)?;
+        builder.method("pair", |_ctx, params| {
+            let args = decode_params(&params, 2, 2)?;
             let a: String = decode_arg(&args, 0)?;
-            let b: Vec<String> = decode_arg(&args, 1)?;
+            let b: i64 = decode_arg(&args, 1)?;
             Ok(json!({ "a": a, "b": b }))
         });
-        builder.subscription("events", |ctx, args| {
-            check_max_args(&args, 1)?;
-            let filter: String = decode_arg(&args, 0)?;
+        builder.subscription("events", 2, |ctx, args| {
+            let filter: String = decode_arg(&args, 1)?;
             let notifier = ctx.notifier().ok_or_else(|| {
                 crate::rpc::server::RpcCallError::default_code("notifications not supported")
             })?;
@@ -469,7 +468,7 @@ async fn test_explicit_null_positional_arg_substitutes_default() {
     let body = to_bytes(resp.into_body(), 1024).await.unwrap();
     let parsed: Value = serde_json::from_slice(&body).unwrap();
     assert!(parsed.get("error").is_none(), "unexpected error: {parsed}");
-    assert_eq!(parsed["result"], json!({ "a": "dev1", "b": [] }));
+    assert_eq!(parsed["result"], json!({ "a": "dev1", "b": 0 }));
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +492,7 @@ async fn test_subscription_arg_error_messages_count_subscription_name() {
     assert!(
         err_missing
             .to_string()
-            .contains("missing value for required argument 1"),
+            .contains("too few arguments, want at least 2"),
         "expected 'argument 1' in error, got: {err_missing}"
     );
 

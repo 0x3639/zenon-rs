@@ -36,8 +36,8 @@ use tokio::sync::mpsc;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rand::WyRand;
 use zenon_node::rpc::server::{
-    decode_arg, error_message, CodecOption, RpcCallError, RpcContext, RpcService, Server,
-    ServiceBuilder, StreamCodec, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE,
+    decode_arg, decode_params, error_message, CodecOption, RpcCallError, RpcContext, RpcService,
+    Server, ServiceBuilder, StreamCodec, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE,
     MAX_BATCH_REQUESTS, MAX_BATCH_RESPONSE_BYTES,
 };
 
@@ -334,8 +334,9 @@ fn blob(n: u64) -> Value {
 impl RpcService for BlobService {
     fn register(&self, builder: &mut ServiceBuilder) {
         let executed = Arc::clone(&self.executed);
-        builder.method_inline("blob", move |_ctx, args| {
+        builder.method_inline("blob", move |_ctx, params| {
             executed.fetch_add(1, Ordering::SeqCst);
+            let args = decode_params(&params, 1, 1)?;
             let n: u64 = decode_arg(&args, 0)?;
             Ok(blob(n))
         });

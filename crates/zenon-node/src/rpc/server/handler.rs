@@ -14,11 +14,13 @@ use zenon_common::sync::Mutex;
 
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{
-    encode_batch, error_message, parse_positional_params, parse_subscription_name, JsonRpcMessage,
-    SubscriptionResult, MAX_BATCH_RESPONSE_BYTES, NOTIFICATION_METHOD_SUFFIX,
+    encode_batch, error_message, JsonRpcMessage, SubscriptionResult, MAX_BATCH_RESPONSE_BYTES,
+    NOTIFICATION_METHOD_SUFFIX,
 };
 use crate::rpc::server::metrics::RpcMetrics;
-use crate::rpc::server::service::{check_max_args, decode_arg, Args, RpcContext, ServiceRegistry};
+use crate::rpc::server::service::{
+    decode_arg, decode_params, Args, Callback, Params, RpcContext, ServiceRegistry,
+};
 use crate::rpc::server::subscription::{
     ClientSubEntry, IdGenerator, Notifier, Subscription, SubscriptionId,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED, ERR_SUBSCRIPTION_NOT_FOUND,
@@ -422,14 +424,8 @@ impl Handler {
         let Some(cb) = self.reg.callback(&msg.method) else {
             return msg.error_response(&RpcCallError::method_not_found(&msg.method));
         };
-        let args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
-            Err(e) => return msg.error_response(&e),
-        };
-        let answer = match cb
-            .call_method(cp.ctx.clone(), &msg.method, Args::new(args))
-            .await
-        {
+        let params = Params::new(msg.params.clone());
+        let answer = match cb.call_method(cp.ctx.clone(), &msg.method, params).await {
             Ok(res) => msg.raw_response(res),
             Err(err) => msg.error_response(&err),
         };
@@ -441,32 +437,23 @@ impl Handler {
         if !self.allow_subscribe {
             return msg.error_response(&RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
         }
-        let sub_name = match parse_subscription_name(msg.params.as_ref()) {
-            Ok(n) => n,
-            Err(e) => return msg.error_response(&RpcCallError::invalid_params(e)),
-        };
-        let namespace = msg.namespace();
-        let Some(cb) = self.reg.subscription(namespace, &sub_name) else {
-            return msg.error_response(&RpcCallError::subscription_not_found(namespace, &sub_name));
-        };
-        let mut all_args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
+        let (cb, args) = match self.requested_subscription(msg) {
+            Ok(found) => found,
             Err(e) => return msg.error_response(&e),
         };
-        if !all_args.is_empty() {
-            all_args.remove(0); // strip subscription name
-        }
-        // Go counts the subscription name as argument 0 in error messages.
-        let all_args = Args::with_offset(all_args, 1);
 
         if let Err(err) = self.reserve_subscription() {
             return msg.error_response(&err);
         }
 
-        let notifier = Notifier::new(Arc::clone(&self.conn), Arc::clone(&self.idgen), namespace);
+        let notifier = Notifier::new(
+            Arc::clone(&self.conn),
+            Arc::clone(&self.idgen),
+            msg.namespace(),
+        );
         let ctx = cp.ctx.clone().with_notifier(Arc::clone(&notifier));
 
-        let answer = match cb.call_subscription(ctx, &msg.method, all_args).await {
+        let answer = match cb.call_subscription(ctx, &msg.method, args).await {
             Ok(sub) => msg.response(&sub.id),
             Err(err) => msg.error_response(&err),
         };
@@ -482,19 +469,34 @@ impl Handler {
         answer
     }
 
-    fn handle_unsubscribe(&self, msg: &JsonRpcMessage) -> JsonRpcMessage {
-        let args = match parse_positional_params(msg.params.as_ref()) {
-            Ok(a) => a,
-            Err(e) => return msg.error_response(&e),
-        };
-        let args = Args::new(args);
-        if let Err(e) = check_max_args(&args, 1) {
-            return msg.error_response(&e);
+    /// Finds the subscription that a subscribe call names in argument 0, and its arguments.
+    fn requested_subscription(
+        &self,
+        msg: &JsonRpcMessage,
+    ) -> Result<(Callback, Args), RpcCallError> {
+        let namespace = msg.namespace();
+        let max_args = self
+            .reg
+            .max_subscription_args(namespace)
+            .ok_or_else(|| RpcCallError::method_not_found(&msg.method))?;
+        let params = Params::new(msg.params.clone());
+        let name: String = decode_arg(&decode_params(&params, 1, max_args)?, 0)?;
+        match self.reg.subscription(namespace, &name) {
+            Some((cb, args)) => Ok((cb, decode_params(&params, args, args)?)),
+            None => Err(RpcCallError::subscription_not_found(&name)),
         }
-        let sub_id: SubscriptionId = match decode_arg(&args, 0) {
-            Ok(id) => id,
-            Err(e) => return msg.error_response(&e),
-        };
+    }
+
+    fn handle_unsubscribe(&self, msg: &JsonRpcMessage) -> JsonRpcMessage {
+        let params = Params::new(msg.params.clone());
+        let sub_id: SubscriptionId =
+            match decode_params(&params, 1, 1).and_then(|args| decode_arg::<String>(&args, 0)) {
+                Ok(id) => SubscriptionId(id),
+                Err(e) => return msg.error_response(&e),
+            };
+        if !self.allow_subscribe {
+            return msg.error_response(&RpcCallError::default_code(ERR_NOTIFICATIONS_UNSUPPORTED));
+        }
         let mut state = self.sub_state.lock();
         if let Some(sub) = state.server_subs.remove(&sub_id) {
             sub.close_unsubscribed();

@@ -25,8 +25,7 @@ use crate::rpc::api::embedded::{
 };
 use crate::rpc::api::errors::{
     err_count_param_too_big, err_embedded_address_not_allowed, err_height_param_is_zero,
-    err_list_param_too_big, err_name_param_too_long, err_page_index_param_too_big,
-    err_page_size_param_too_big,
+    err_name_param_too_long, err_page_index_param_too_big, err_page_size_param_too_big,
 };
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::{
@@ -39,6 +38,7 @@ use crate::rpc::api::subscribe::{
 };
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE, RPC_MAX_PAGE_SIZE};
 use crate::rpc::apis::get_apis;
+use crate::rpc::server::decode::FromArg;
 use crate::rpc::server::{dial_in_proc, Server};
 use crate::zenon::mock::{new_mock_zenon, MockZenon};
 use crate::zenon::Zenon;
@@ -298,12 +298,14 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     );
 
     // GetRequiredParam accepts null and base64 data
-    let gp: GetRequiredParam = serde_json::from_value(json!({
+    let raw = json!({
         "address": Address::ZERO,
         "blockType": BLOCK_TYPE_USER_SEND,
         "data": null
-    }))
-    .unwrap();
+    });
+    let gp = GetRequiredParam::from_arg(raw.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
     assert!(gp.data.is_empty());
 
     // Project JSON round-trip
@@ -722,7 +724,7 @@ async fn test_mock_zenon_all_rpc_namespaces_and_validation_errors() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.message(), err_list_param_too_big().message());
+    assert_eq!(err.message(), "hashes count 1025 exceeds max 1024");
 
     let htlc_proxy: bool = client
         .call(
@@ -938,7 +940,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     srv.register_name("ledger", sub_srv.api().as_ref()).unwrap();
     let client = dial_in_proc(Arc::clone(&srv));
 
-    // Missing required address arg -> "missing value for required argument 1"
+    // Missing required address arg -> "too few arguments, want at least 2"
     let err_missing = match client
         .subscribe::<Value>("ledger", vec![json!("accountBlocksByAddress")], 4)
         .await
@@ -949,7 +951,7 @@ async fn test_phase6_l2_ledger_subscribe_arg_error_indices() {
     assert!(
         err_missing
             .to_string()
-            .contains("missing value for required argument 1"),
+            .contains("too few arguments, want at least 2"),
         "expected 'argument 1', got: {err_missing}"
     );
 

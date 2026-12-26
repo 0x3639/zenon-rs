@@ -54,14 +54,12 @@ use crate::rpc::api::embedded::plasma::{
 };
 use crate::rpc::api::embedded::shared::{check_pillar_name, get_frontier_reward_by_page};
 use crate::rpc::api::embedded::spork::SporkApi;
-use crate::rpc::api::errors::{
-    err_list_param_too_big, err_name_param_too_long, err_page_size_param_too_big,
-};
+use crate::rpc::api::errors::{err_name_param_too_long, err_page_size_param_too_big};
 use crate::rpc::api::ledger_types::ledger_token_info_to_rpc;
 use crate::rpc::api::utils::{
     get_range, DynKv, FrontierContext, FrontierSource, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::RpcCallError;
+use crate::rpc::server::{Params, RpcCallError, RpcContext, ServiceRegistry};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, new_mock_zenon_with_params,
     MockZenon, SKIP_VM_CHANGES,
@@ -688,9 +686,24 @@ fn test_pillar_votes_rejects_oversized_name_and_list_before_reading_state() {
     assert_eq!(err.message(), err_name_param_too_long().message());
     assert_eq!(chain.store_lookups(), 0);
 
+    // The list is bounded where it is decoded, before the state is read.
+    let registry = ServiceRegistry::new();
+    registry.register_name("accelerator", &accel_api).unwrap();
+    let votes = registry
+        .callback("accelerator.getPillarVotes")
+        .expect("getPillarVotes is registered");
     let too_many = vec![Hash::ZERO; (RPC_MAX_PAGE_SIZE + 1) as usize];
-    let err = accel_api.get_pillar_votes("p", &too_many).unwrap_err();
-    assert_eq!(err.message(), err_list_param_too_big().message());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = runtime
+        .block_on(votes.call_method(
+            RpcContext::default(),
+            "getPillarVotes",
+            Params::from_values(vec!["p".into(), serde_json::json!(too_many)]),
+        ))
+        .unwrap_err();
+    assert_eq!(err.message(), "hashes count 1025 exceeds max 1024");
     assert_eq!(chain.store_lookups(), 0);
 
     let mut fullest = vec![Hash::ZERO; RPC_MAX_PAGE_SIZE as usize];

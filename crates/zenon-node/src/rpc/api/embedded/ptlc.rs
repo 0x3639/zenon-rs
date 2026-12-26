@@ -9,7 +9,7 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Hash, PTLC_CONTRACT};
 
 use crate::rpc::api::utils::get_frontier_context;
-use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
 
 /// Implements the `"embedded.ptlc"` JSON-RPC namespace.
@@ -41,15 +41,15 @@ impl PtlcApi {
 impl RpcService for PtlcApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getById", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getById", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getReclaimLockById", move |_ctx, args| {
-            check_max_args(&args, 1)?;
+        builder.method_inline("getReclaimLockById", move |_ctx, params| {
+            let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_reclaim_lock_by_id(id)
         });

@@ -4,7 +4,7 @@
 
 pub mod admission;
 pub mod client;
-pub(crate) mod decode;
+pub mod decode;
 pub mod errors;
 pub mod handler;
 pub mod http;
@@ -52,9 +52,8 @@ pub use http::{
 };
 pub use inproc::dial_in_proc;
 pub use json::{
-    encode_batch, error_message, is_batch, parse_message, parse_positional_params,
-    parse_subscription_name, raw_null, JsonRpcMessage, StreamCodec, SubscriptionResult,
-    DEFAULT_WRITE_TIMEOUT, MAX_BATCH_REQUESTS, MAX_BATCH_RESPONSE_BYTES,
+    encode_batch, error_message, is_batch, parse_message, raw_null, JsonRpcMessage, StreamCodec,
+    SubscriptionResult, DEFAULT_WRITE_TIMEOUT, MAX_BATCH_REQUESTS, MAX_BATCH_RESPONSE_BYTES,
     NOTIFICATION_METHOD_SUFFIX, SERVICE_METHOD_SEPARATOR, SUBSCRIBE_METHOD_SUFFIX,
     UNSUBSCRIBE_METHOD_SUFFIX, VSN,
 };
@@ -63,8 +62,8 @@ pub(crate) use raw::GoLenCounter;
 pub use raw::RawJson;
 pub use server::{Server, METADATA_API};
 pub use service::{
-    check_max_args, decode_arg, decode_arg_with, decode_opt_arg, decode_opt_arg_with, format_name,
-    Args, Callback, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
+    decode_arg, decode_params, format_name, Args, Callback, Params, RpcContext, RpcService,
+    ServiceBuilder, ServiceRegistry,
 };
 pub use stdio::{dial_io, dial_stdio};
 pub use subscription::{

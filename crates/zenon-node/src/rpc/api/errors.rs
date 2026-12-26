@@ -35,9 +35,5 @@ pub fn err_embedded_address_not_allowed() -> ErrorWithCode {
 }
 
 pub fn err_name_param_too_long() -> ErrorWithCode {
-    new_error_with_code(-32000, "name parameter is too long")
-}
-
-pub fn err_list_param_too_big() -> ErrorWithCode {
-    new_error_with_code(-32000, "list parameter is too big")
+    new_error_with_code(-32000, "pillar name exceeds 40 bytes")
 }
