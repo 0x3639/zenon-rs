@@ -683,7 +683,7 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 
 ### 14.1 `zenon-genesis` Parsing and Checks (rows `#69`, `#70`)
 
-`tests/go_v1_parity.rs` (new, `3` tests) compares outcome, genesis hash and exact error text with `tests/fixtures/go_v1_genesis.json`, the recorded output of the real `go-zenon-v1` package (`tools/go-v1-genesis/run.sh`): `7,451` one- and two-value mutations of a full document plus `266` hand-written documents and the embedded genesis with `7` settings.
+`tests/go_v1_parity.rs` (new, `4` tests) compares outcome, genesis hash and exact error text with `tests/fixtures/go_v1_genesis.json`, the recorded output of the real `go-zenon-v1` package (`tools/go-v1-genesis/run.sh`): `7,451` one- and two-value mutations of a full document plus `266` hand-written documents and the embedded genesis with `7` settings.
 
 | Test in `src/tests.rs` | Verdict | Reason and replacement |
 |---|---|---|
@@ -696,6 +696,8 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `test_partially_written_file` | Changed | All prefixes, not all but the last five; `go-zenon-v1` reports truncated and malformed JSON the same way |
 | `test_check_genesis_rejects_invalid_entries`, `test_check_genesis_rejects_nil_entries` | Changed | `go-zenon-v1` error kinds, and the error from a file must equal the direct one. Negative, null and wider than 256 bit amounts can no longer reach `check_genesis`; the parser cases are in `go_v1_parity` and in the property test |
 | `prop_check_genesis_fusion_amount_classification_and_json_roundtrip` | Changed | Negative and oversized amounts are refused by the parser |
+
+`go_quote_matches_strconv_quote` moved from `zenon-app` `goflag.rs` to `zenon-common` `go_fmt.rs` with the function it tests.
 
 `scripts/mutations/p5.json`: the `10` mutations of the rewritten files are re-anchored (`genesis_fusion_min_and_divisibility_check` is now two mutations). `genesis_checksum_mismatch_rejected`, `genesis_json_eof_vs_syntax_taxonomy` and `genesis_json_depth_exceeded_is_invalid_not_incomplete` guarded code that no longer exists and are replaced by `genesis_token_supply_mismatch_rejected`, `genesis_json_trailing_data_rejected` and `genesis_json_depth_65_rejected`.
 
