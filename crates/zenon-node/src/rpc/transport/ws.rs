@@ -18,6 +18,7 @@ use zenon_common::rand::WyRand;
 use super::client::read_response_head;
 use super::http::{header, BoxFuture, HeaderMap, Response, StatusCode};
 use super::letter_case::equal_fold;
+use super::read_ahead::ReadAhead;
 use super::sha1::sha1;
 use super::url::{parse_url, Scheme};
 use super::{BoxedIo, Upgraded};
@@ -126,7 +127,7 @@ impl std::error::Error for WsError {}
 /// Reading half of a WebSocket.
 pub struct WsReader {
     io: ReadHalf<BoxedIo>,
-    pending: Vec<u8>,
+    pending: ReadAhead,
     role: Role,
     max_message_size: usize,
     /// Partially assembled fragmented message (kept across interleaved control frames).
@@ -154,7 +155,7 @@ impl WebSocket {
         Self {
             reader: WsReader {
                 io: rd,
-                pending: up.read_buf,
+                pending: up.read_buf.into(),
                 role,
                 max_message_size,
                 assembling: None,
@@ -195,9 +196,10 @@ struct Frame {
 
 impl WsReader {
     async fn read_exact(&mut self, out: &mut [u8]) -> Result<(), WsError> {
-        let from_pending = out.len().min(self.pending.len());
-        out[..from_pending].copy_from_slice(&self.pending[..from_pending]);
-        self.pending.drain(..from_pending);
+        let pending = self.pending.unread();
+        let from_pending = out.len().min(pending.len());
+        out[..from_pending].copy_from_slice(&pending[..from_pending]);
+        self.pending.consume(from_pending);
         if from_pending < out.len() {
             self.io
                 .read_exact(&mut out[from_pending..])

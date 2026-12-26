@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use tokio::task::coop::consume_budget;
 use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 
@@ -30,6 +31,7 @@ use super::http::{
     Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard, StatusCode,
     Uri, Version,
 };
+use super::read_ahead::{ReadAhead, READ_BYTES};
 use super::{Io, Upgraded};
 
 /// Go `http.DefaultMaxHeaderBytes`.
@@ -43,8 +45,6 @@ const MAX_UNCHUNKED_BYTES: usize = 2048;
 const MAX_UNREAD_BYTES: usize = 256 << 10;
 /// The same for `OPTIONS *` (Go `globalOptionsHandler`).
 const MAX_OPTIONS_BYTES: usize = 4 << 10;
-/// Room for one read from the connection.
-const READ_BYTES: usize = 16 << 10;
 /// Longest chunk-size line, and longest trailer of a chunked body (the size of the buffer through
 /// which Go reads).
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -304,7 +304,7 @@ pub async fn serve_connection<I: Io + 'static>(
 ) {
     let conn = Conn {
         io,
-        buf: Vec::new(),
+        ahead: ReadAhead::default(),
         cfg,
     };
     tokio::select! {
@@ -391,14 +391,14 @@ enum Unread {
 /// How far and how long to read.
 #[derive(Clone, Copy)]
 struct Until {
-    /// End of the readable part of the buffer.
+    /// End of the readable part of what is read ahead.
     limit: usize,
     deadline: Option<Instant>,
 }
 
 struct Conn<I> {
     io: I,
-    buf: Vec<u8>,
+    ahead: ReadAhead,
     cfg: ConnConfig,
 }
 
@@ -761,8 +761,7 @@ enum ClientEnd {
 
 impl<I: Io + 'static> Conn<I> {
     async fn fill(&mut self) -> std::io::Result<usize> {
-        self.buf.reserve(READ_BYTES);
-        self.io.read_buf(&mut self.buf).await
+        self.ahead.fill(&mut self.io, READ_BYTES).await
     }
 
     async fn fill_by(&mut self, by: Option<Instant>) -> Result<usize, ReadErr> {
@@ -776,16 +775,17 @@ impl<I: Io + 'static> Conn<I> {
         let start = *at;
         let mut seen = start;
         loop {
-            if let Some(found) = self.buf[seen..].iter().position(|&b| b == b'\n') {
+            let unread = self.ahead.unread();
+            if let Some(found) = unread[seen..].iter().position(|&b| b == b'\n') {
                 let end = seen + found;
                 if end >= until.limit {
                     return Err(ReadErr::TooLarge);
                 }
                 *at = end + 1;
-                let cr = self.buf[start..end].ends_with(b"\r");
+                let cr = unread[start..end].ends_with(b"\r");
                 return Ok(start..end - usize::from(cr));
             }
-            seen = self.buf.len();
+            seen = unread.len();
             if seen >= until.limit {
                 return Err(ReadErr::TooLarge);
             }
@@ -803,12 +803,12 @@ impl<I: Io + 'static> Conn<I> {
 
     /// The byte at `at`, unless the client stops before it.
     async fn peek(&mut self, at: usize, until: &Until) -> Option<u8> {
-        while self.buf.len() <= at {
+        while self.ahead.unread().len() <= at {
             if at >= until.limit || !matches!(self.fill_by(until.deadline).await, Ok(n) if n > 0) {
                 return None;
             }
         }
-        Some(self.buf[at])
+        Some(self.ahead.unread()[at])
     }
 
     /// Go `textproto.Reader.ReadMIMEHeader`: the fields from `*at` up to the first empty line. A
@@ -822,11 +822,13 @@ impl<I: Io + 'static> Conn<I> {
         }
         let mut headers = HeaderMap::new();
         loop {
+            // Thousands of lines may have been read ahead.
+            consume_budget().await;
             let line = self.read_line(at, until).await?;
             if line.is_empty() {
                 return Ok(headers);
             }
-            let line = &self.buf[line];
+            let line = &self.ahead.unread()[line];
             if !line.contains(&b':') {
                 return Err(ReadErr::Bad);
             }
@@ -837,7 +839,7 @@ impl<I: Io + 'static> Conn<I> {
                 }
                 let more = self.read_line(at, until).await?;
                 field.push(b' ');
-                field.extend_from_slice(trim_ows(&self.buf[more]));
+                field.extend_from_slice(trim_ows(&self.ahead.unread()[more]));
             }
             push_field(&mut headers, &field)?;
         }
@@ -849,14 +851,14 @@ impl<I: Io + 'static> Conn<I> {
         let until = Until { limit, deadline };
         let mut at = 0;
         let line = self.read_line(&mut at, &until).await?;
-        let mut head = parse_request_line(&self.buf[line])?;
+        let mut head = parse_request_line(&self.ahead.unread()[line])?;
         let headers = self.read_fields(&mut at, &until).await;
         head.headers = headers.map_err(|err| match err {
             ReadErr::Eof => ReadErr::Bad,
             err => err,
         })?;
         // What follows is the body or the next request.
-        self.buf.drain(..at);
+        self.ahead.consume(at);
         if head.headers.get_all(header::HOST).iter().count() > 1 {
             return Err(ReadErr::Bad);
         }
@@ -867,8 +869,9 @@ impl<I: Io + 'static> Conn<I> {
     async fn read_body(&mut self, n: usize, out: &mut Vec<u8>) -> Result<(), ReadErr> {
         let mut left = n;
         loop {
-            let taken = left.min(self.buf.len());
-            out.extend(self.buf.drain(..taken));
+            let taken = left.min(self.ahead.unread().len());
+            out.extend_from_slice(&self.ahead.unread()[..taken]);
+            self.ahead.consume(taken);
             left -= taken;
             if left == 0 || self.fill().await.map_err(|_| ReadErr::Io)? == 0 {
                 return Ok(());
@@ -876,32 +879,33 @@ impl<I: Io + 'static> Conn<I> {
         }
     }
 
-    async fn read_exact_body(&mut self, n: usize) -> Result<Vec<u8>, ReadErr> {
-        let mut out = Vec::new();
-        self.read_body(n, &mut out).await?;
-        match out.len() == n {
-            true => Ok(out),
+    /// Reads the line end after the data of a chunk.
+    async fn read_chunk_end(&mut self) -> Result<(), ReadErr> {
+        let mut end = Vec::with_capacity(2);
+        self.read_body(2, &mut end).await?;
+        match end == b"\r\n" {
+            true => Ok(()),
             false => Err(ReadErr::Bad),
         }
     }
 
     /// Reads one chunk-size line, which (Go `readChunkLine`) must end in CRLF with no other CR.
-    async fn read_chunk_line(&mut self) -> Result<Vec<u8>, ReadErr> {
+    /// Gives the size and the length of the line.
+    async fn read_chunk_line(&mut self) -> Result<(u64, usize), ReadErr> {
         let mut scan_from = 0;
         loop {
-            let unseen = &self.buf[scan_from..];
-            if let Some(pos) = unseen.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=scan_from + pos).collect();
-                line.pop();
-                if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+            let unread = self.ahead.unread();
+            if let Some(pos) = unread[scan_from..].iter().position(|&b| b == b'\n') {
+                let end = scan_from + pos + 1;
+                let line = unread[..end].strip_suffix(b"\r\n").ok_or(ReadErr::Bad)?;
+                if line.contains(&b'\r') || end > MAX_CHUNK_LINE_BYTES {
                     return Err(ReadErr::Bad);
                 }
-                if line.len() + 2 > MAX_CHUNK_LINE_BYTES {
-                    return Err(ReadErr::Bad);
-                }
-                return Ok(line);
+                let size = parse_chunk_size(line)?;
+                self.ahead.consume(end);
+                return Ok((size, end));
             }
-            scan_from = self.buf.len();
+            scan_from = unread.len();
             if scan_from >= MAX_CHUNK_LINE_BYTES {
                 return Err(ReadErr::Bad);
             }
@@ -919,11 +923,12 @@ impl<I: Io + 'static> Conn<I> {
     async fn read_trailer(&mut self) -> Result<(), ReadErr> {
         let mut scan_from = 0;
         loop {
-            if self.buf.starts_with(b"\r\n") {
-                self.buf.drain(..2);
+            let unread = self.ahead.unread();
+            if unread.starts_with(b"\r\n") {
+                self.ahead.consume(2);
                 return Ok(());
             }
-            let seen = &self.buf[..self.buf.len().min(MAX_CHUNK_LINE_BYTES)];
+            let seen = &unread[..unread.len().min(MAX_CHUNK_LINE_BYTES)];
             if seen[scan_from..].windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }
@@ -941,7 +946,7 @@ impl<I: Io + 'static> Conn<I> {
         };
         let mut at = 0;
         self.read_fields(&mut at, &until).await?;
-        self.buf.drain(..at);
+        self.ahead.consume(at);
         Ok(())
     }
 
@@ -954,19 +959,19 @@ impl<I: Io + 'static> Conn<I> {
         out: &mut Vec<u8>,
     ) -> Result<(), ReadErr> {
         while out.len() < limit && !at.done {
+            // Thousands of chunks may have been read ahead.
+            consume_budget().await;
             if at.at_end {
-                if self.read_exact_body(2).await? != b"\r\n" {
-                    return Err(ReadErr::Bad);
-                }
+                self.read_chunk_end().await?;
                 at.at_end = false;
             }
             if at.left == 0 {
-                let line = self.read_chunk_line().await?;
-                at.left = parse_chunk_size(&line)?;
+                let (size, line) = self.read_chunk_line().await?;
+                at.left = size;
                 // Each chunk may cost 16 bytes and twice its data; more adds up. Go's 64-bit sum
                 // wraps around for the largest sizes. The last chunk ends the body all the same.
                 let allowance = at.left.cast_signed().wrapping_mul(2).wrapping_add(16);
-                let excess = (at.excess + line.len() as i64 + 2).wrapping_sub(allowance);
+                let excess = (at.excess + line as i64).wrapping_sub(allowance);
                 at.excess = excess.max(0);
                 if at.excess > MAX_CHUNK_EXCESS && at.left > 0 {
                     return Err(ReadErr::Bad);
@@ -977,10 +982,13 @@ impl<I: Io + 'static> Conn<I> {
                 }
                 continue;
             }
-            let room = (limit - out.len()) as u64;
-            let data = self.read_exact_body(at.left.min(room) as usize).await?;
-            out.extend_from_slice(&data);
-            at.left -= data.len() as u64;
+            let n = at.left.min((limit - out.len()) as u64);
+            let end = out.len() + n as usize;
+            self.read_body(n as usize, out).await?;
+            if out.len() < end {
+                return Err(ReadErr::Bad);
+            }
+            at.left -= n;
             at.at_end = at.left == 0;
         }
         Ok(())
@@ -1054,7 +1062,7 @@ impl<I: Io + 'static> Conn<I> {
     async fn watch_client_gone(&mut self) -> ClientEnd {
         let cap = self.cfg.max_header_bytes.saturating_add(4096);
         loop {
-            if self.buf.len() >= cap {
+            if self.ahead.unread().len() >= cap {
                 std::future::pending::<()>().await;
             }
             match self.fill().await {
@@ -1165,7 +1173,7 @@ impl<I: Io + 'static> Conn<I> {
 
     /// Waits for the next request on a kept connection. Go looks for its first 4 bytes.
     async fn wait_for_next(&mut self) -> bool {
-        while self.buf.len() < 4 {
+        while self.ahead.unread().len() < 4 {
             if !matches!(self.fill().await, Ok(n) if n > 0) {
                 return false;
             }
@@ -1191,11 +1199,9 @@ impl<I: Io + 'static> Conn<I> {
                 }
                 if *previous == Method::POST {
                     // Old clients end a body with a line end that its length does not count.
-                    let blanks = self.buf[..4]
-                        .iter()
-                        .take_while(|b| matches!(b, b'\r' | b'\n'));
-                    let blanks = blanks.count();
-                    self.buf.drain(..blanks);
+                    let first = &self.ahead.unread()[..4];
+                    let blanks = first.iter().take_while(|b| matches!(b, b'\r' | b'\n'));
+                    self.ahead.consume(blanks.count());
                 }
                 read_by = deadline_after(self.cfg.read_timeout);
             } else {
@@ -1279,7 +1285,7 @@ impl<I: Io + 'static> Conn<I> {
                         if self.write_all_by(&encode_switch(&resp), write_by).await {
                             let upgraded = Upgraded {
                                 io: Box::new(self.io),
-                                read_buf: self.buf,
+                                read_buf: self.ahead.into_unread(),
                             };
                             take_over(upgraded).await;
                         }
@@ -1614,7 +1620,7 @@ mod tests {
                 let (mut client, server) = duplex(1 << 10);
                 let mut conn = Conn {
                     io: server,
-                    buf: Vec::new(),
+                    ahead: ReadAhead::default(),
                     cfg: ConnConfig::default(),
                 };
                 let (first, second) = raw.split_at(split);
@@ -1630,8 +1636,9 @@ mod tests {
                 };
                 let host = head.headers.get_str(header::HOST);
                 assert_eq!((head.method.as_str(), host), ("GET", Some("x")));
-                conn.io.read_to_end(&mut conn.buf).await.unwrap();
-                let left = String::from_utf8_lossy(&conn.buf);
+                let mut left = conn.ahead.into_unread();
+                conn.io.read_to_end(&mut left).await.unwrap();
+                let left = String::from_utf8_lossy(&left);
                 let extra = if raw.ends_with(b"\n\r\n\r\nrest") {
                     "\r\n"
                 } else {
@@ -1718,6 +1725,63 @@ mod tests {
         let out = String::from_utf8_lossy(&out);
         assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
         assert!(out.ends_with(&format!("pad={}", pad.len())), "{out}");
+    }
+
+    /// A connection that has sent all of `sent`.
+    fn conn_after(sent: String) -> Conn<impl Io> {
+        Conn {
+            io: tokio::io::join(std::io::Cursor::new(sent), tokio::io::sink()),
+            ahead: ReadAhead::default(),
+            cfg: ConnConfig::default(),
+        }
+    }
+
+    /// A head of 1 MiB takes its memory only as long as it is read: an idle connection costs little
+    /// whatever came before.
+    #[tokio::test]
+    async fn a_long_head_does_not_keep_its_memory() {
+        let pad = "a".repeat(DEFAULT_MAX_HEADER_BYTES - 64);
+        let raw = format!("GET / HTTP/1.1\r\nHost: x\r\nX-Pad: {pad}\r\n\r\nGET");
+        let mut conn = conn_after(raw);
+        assert!(conn.read_head(None).await.is_ok());
+        assert_eq!(conn.ahead.unread(), b"GET");
+        assert!(
+            conn.ahead.capacity() <= 2 * READ_BYTES,
+            "{} bytes",
+            conn.ahead.capacity()
+        );
+    }
+
+    /// How often `fut` lets others run before it is done.
+    async fn pauses<F: Future>(fut: F) -> (F::Output, usize) {
+        let mut fut = std::pin::pin!(fut);
+        let mut pauses = 0;
+        let out = std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            pauses += usize::from(poll.is_pending());
+            poll
+        });
+        (out.await, pauses)
+    }
+
+    /// Reading what has already arrived never waits, so it has to make room for others by itself.
+    #[tokio::test]
+    async fn long_runs_of_small_parts_let_others_run() {
+        const PARTS: usize = 200_000;
+        let chunks = "1\r\nx\r\n".repeat(PARTS) + "0\r\n\r\nGET";
+        let mut conn = conn_after(chunks);
+        let mut body = Vec::new();
+        let mut at = Chunks::default();
+        let (read, paused) = pauses(conn.read_chunks(&mut at, usize::MAX, &mut body)).await;
+        assert!(read.is_ok());
+        assert_eq!((body.len(), conn.ahead.unread()), (PARTS, &b"GET"[..]));
+        assert!(paused >= PARTS / 256, "{paused} pauses");
+
+        let raw = format!("GET / HTTP/1.1\r\n{}\r\n", "a:\r\n".repeat(PARTS));
+        let mut conn = conn_after(raw);
+        let (head, paused) = pauses(conn.read_head(None)).await;
+        assert_eq!(head.map(|head| head.headers.len()).ok(), Some(PARTS));
+        assert!(paused >= PARTS / 256, "{paused} pauses");
     }
 
     #[tokio::test]

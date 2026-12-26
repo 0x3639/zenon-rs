@@ -9,6 +9,7 @@
 //! - [`client`]: localhost HTTP/1.1 client used by the JSON-RPC client, tests and the fuzzer.
 //! - [`gzip`]: RFC 1952 gzip encoder (RFC 1951 fixed-Huffman deflate with LZ77).
 //! - `letter_case`: upper and lower case as Go knows it.
+//! - `read_ahead`: what a connection has sent and nobody has used yet.
 //! - [`sha1`]: FIPS 180-4 SHA-1 for the WebSocket accept key only.
 //! - [`url`]: `http://` / `ws://` endpoint parser.
 
@@ -17,6 +18,7 @@ pub mod conn;
 pub mod gzip;
 pub mod http;
 pub(crate) mod letter_case;
+mod read_ahead;
 pub mod sha1;
 pub mod url;
 pub mod ws;
