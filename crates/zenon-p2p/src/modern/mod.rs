@@ -687,11 +687,11 @@ impl ServerShared {
         book.heard_of(peer_id, addrs, Instant::now());
     }
 
-    /// The answer to a `FIND_NODE` of `asker`: the `limit` peers of the routing table closest to
-    /// `key` but the asker, and before them the peer whose id is `key`, whoever that is. Those we
-    /// know no address of are left out then (go-libp2p-kad-dht `handleFindPeer`).
+    /// The answer to a `FIND_NODE` of `asker`: the `limit` DHT servers we have met closest to `key`
+    /// but the asker, and before them the peer whose id is `key`, whoever that is. Those we know no
+    /// address of are left out then (go-libp2p-kad-dht `handleFindPeer`).
     fn find_node(&self, asker: &ModernPeerId, key: &[u8], limit: usize) -> Vec<KadPeer> {
-        let closest = self.kad_table.read().closest_peers(key, limit + 1);
+        let closest = self.kad_table.read().closest_met(key, limit + 1);
         let closest = closest.into_iter().map(|p| p.peer_id);
         let others = closest.filter(|id| id != asker && *id != self.local_peer_id);
         let mut found: Vec<ModernPeerId> = others.take(limit).collect();

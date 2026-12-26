@@ -627,6 +627,8 @@ impl KadRoutingTable {
     /// Inserts or updates a peer's advertised multiaddrs in the routing table, enforcing
     /// [`MAX_KAD_PEERS`], [`MAX_KAD_ADDRS_PER_PEER`], and [`MAX_MULTIADDR_BYTES`] so adversarial
     /// announcements cannot grow the table without bound or push `FIND_NODE` replies over 256 KiB.
+    /// Only peers that we have met as DHT servers come with [`KAD_CONN_CONNECTED`], and they keep
+    /// it.
     pub fn upsert(&mut self, peer_id: ModernPeerId, mut addrs: Vec<Vec<u8>>, connection: u64) {
         addrs.retain(|raw| raw.len() <= MAX_MULTIADDR_BYTES);
         addrs.truncate(MAX_KAD_ADDRS_PER_PEER);
@@ -635,6 +637,8 @@ impl KadRoutingTable {
                 self.peers.remove(&evict);
             }
         }
+        let met = self.peers.get(&peer_id).map_or(0, |peer| peer.connection);
+        let connection = connection.max(met);
         self.peers.insert(
             peer_id.clone(),
             KadPeer {
@@ -665,10 +669,28 @@ impl KadRoutingTable {
     /// Returns up to `limit` peers closest to `target_key` under libp2p Kademlia SHA-256 XOR metric.
     #[must_use]
     pub fn closest_peers(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
+        self.closest(target_key, limit, |_| true)
+    }
+
+    /// [`KadRoutingTable::closest_peers`] among those that we have met as DHT servers, and not only
+    /// been told of.
+    pub(super) fn closest_met(&self, target_key: &[u8], limit: usize) -> Vec<KadPeer> {
+        self.closest(target_key, limit, |peer| {
+            peer.connection == KAD_CONN_CONNECTED
+        })
+    }
+
+    fn closest(
+        &self,
+        target_key: &[u8],
+        limit: usize,
+        which: impl Fn(&KadPeer) -> bool,
+    ) -> Vec<KadPeer> {
         let target_hash: [u8; 32] = Sha256::digest(target_key).into();
         let mut ranked: Vec<([u8; 32], &KadPeer)> = self
             .peers
             .values()
+            .filter(|peer| which(peer))
             .map(|peer| {
                 let ph: [u8; 32] = Sha256::digest(peer.peer_id.as_bytes()).into();
                 let mut dist = [0u8; 32];
@@ -966,7 +988,8 @@ mod tests {
     fn identify_and_kad_decode_cap_addr_bytes_and_protocol_count() {
         const {
             assert!(
-                KAD_K_VALUE * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES <= MAX_PROTO_FRAME_LEN,
+                (KAD_K_VALUE + 1) * MAX_KAD_ADDRS_PER_PEER * MAX_MULTIADDR_BYTES
+                    <= MAX_PROTO_FRAME_LEN,
                 "worst-case FIND_NODE payload must fit inside MAX_PROTO_FRAME_LEN"
             );
         }

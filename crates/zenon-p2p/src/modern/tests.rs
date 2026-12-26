@@ -752,6 +752,36 @@ async fn identify_pushes_over_the_limit_are_reset() {
     server.stop().await;
 }
 
+/// Peers that others have told us of are in no answer until we have met them as DHT servers, except
+/// to those who ask for them: only then are they in go-libp2p-kad-dht's routing table.
+#[tokio::test]
+async fn find_node_passes_on_no_hearsay() {
+    let addr = encode_tcp_multiaddr("127.0.0.1:44444".parse().unwrap());
+    let (met, told) = (ed().peer_id(), ed().peer_id());
+    let near = bind(ed(), ModernConfig::default()).await;
+    let node = bind(ed(), ModernConfig::default()).await;
+    node.add_kad_peer(met.clone(), vec![addr.clone()]);
+    // More than one lookup asks, so that some stay unasked.
+    for i in 0..40 {
+        let peer = if i == 0 { &told } else { &ed().peer_id() };
+        node.shared.heard_of(peer, std::slice::from_ref(&addr));
+        let mut table = node.shared.kad_table.write();
+        table.upsert(peer.clone(), vec![addr.clone()], KAD_CONN_NOT_CONNECTED);
+    }
+    // Being told of one that we have met changes nothing.
+    let mut table = node.shared.kad_table.write();
+    table.upsert(met.clone(), vec![addr], KAD_CONN_NOT_CONNECTED);
+    drop(table);
+    let session = near.dial(node.listen_addr(), None).await.unwrap();
+    let ids = |found: Vec<KadPeer>| found.into_iter().map(|p| p.peer_id).collect::<Vec<_>>();
+    let found = session.find_node(b"key").await.unwrap();
+    assert_eq!(ids(found), std::slice::from_ref(&met));
+    let found = session.find_node(told.as_bytes()).await.unwrap();
+    assert_eq!(ids(found), [told, met]);
+    near.stop().await;
+    node.stop().await;
+}
+
 /// Who is in the answer to a `FIND_NODE`, printed by the real go-libp2p-kad-dht v0.43.1 with the
 /// options of go-zenon-v1: `(asker, target, answer)`, where `*` marks those it is connected with. The
 /// peers have the SHA-256 of their names as keys. `server` and `client` are connected, `hidden` as
