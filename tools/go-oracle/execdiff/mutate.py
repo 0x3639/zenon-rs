@@ -2,7 +2,7 @@
 """Negative control: can the harness fail?
 
 Every entry changes one place of the Go reference through a build overlay (the exported tree stays
-unchanged) and runs up to seven chains; at least one of them has to diverge. The Rust side is
+unchanged) and runs up to eight chains; at least one of them has to diverge. The Rust side is
 covered by scripts/mutations/v1_execution.json. Usage: mutate.py [name ...], after build.sh.
 """
 import json
@@ -146,6 +146,12 @@ MUTANTS = [
         "loss := numTicks*stepPct + 1",
         PRE,
     ),
+    (
+        "future-timestamp", "verifier/momentum.go",
+        "m.TimestampUnix-nowUnix > maxFuture",
+        "m.TimestampUnix-nowUnix > maxFuture+1",
+        PRE,
+    ),
 ]
 
 CHAINS = [
@@ -156,6 +162,7 @@ CHAINS = [
     "-mode random -n 400 -seed 73 -producer go",
     "-mode scenario -producer go",
     "-mode scenario -producer rust",
+    "-mode random -n 40 -seed 74 -producer go -forge 100 -forge-kinds ^early",
 ]
 
 

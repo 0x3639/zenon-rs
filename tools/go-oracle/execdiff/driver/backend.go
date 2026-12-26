@@ -44,7 +44,7 @@ type Backend interface {
 	Name() string
 	Submit(blk *nom.AccountBlock) error
 	Produce(t uint64) (*Produced, error)
-	Import(raw []byte, t uint64) error
+	Import(raw []byte, now uint64) error
 	Dump(path string, at types.HashHeight) (int, error)
 	Explain(raw []byte) ([]explainRow, error)
 	Close() error
@@ -282,7 +282,7 @@ func (n *GoNode) Produce(t uint64) (*Produced, error) {
 	return &Produced{Raw: raw, Reasons: hookTake()}, nil
 }
 
-func (n *GoNode) Import(raw []byte, t uint64) error {
+func (n *GoNode) Import(raw []byte, now uint64) error {
 	dm, err := nom.DecodeDetailedMomentumRLP(raw)
 	if err != nil {
 		return fmt.Errorf("decode: %w", err)
@@ -294,9 +294,9 @@ func (n *GoNode) Import(raw []byte, t uint64) error {
 	if !bytes.Equal(back, raw) {
 		return errors.New("wire re-encoding differs")
 	}
-	n.clock.SetUnix(int64(t))
+	n.clock.SetUnix(int64(now))
 	hookReset()
-	r, err := n.pipe.ImportBatch(context.Background(), []*nom.DetailedMomentum{dm}, pipeline.ImportOptions{NowUnix: t})
+	r, err := n.pipe.ImportBatch(context.Background(), []*nom.DetailedMomentum{dm}, pipeline.ImportOptions{NowUnix: now})
 	if err != nil {
 		return err
 	}
@@ -553,8 +553,8 @@ func (r *RustNode) Produce(t uint64) (*Produced, error) {
 	}
 	return p, nil
 }
-func (r *RustNode) Import(raw []byte, t uint64) error {
-	_, err := r.do(map[string]any{"op": "import", "m": hex.EncodeToString(raw)})
+func (r *RustNode) Import(raw []byte, now uint64) error {
+	_, err := r.do(map[string]any{"op": "import", "m": hex.EncodeToString(raw), "t": now})
 	return err
 }
 

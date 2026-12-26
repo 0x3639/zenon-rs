@@ -34,8 +34,12 @@ def broken_answer(request):
         return json.dumps({"ok": False, "refused": True, "err": "refused by fault_node.py"})
     if fault == "accept":
         return json.dumps({"ok": True})
+    if fault == "late-clock":
+        request["t"] += 1000
     answer = forward(request)
-    if fault == "miscount":
+    if fault == "late-clock":
+        pass
+    elif fault == "miscount":
         answer["n"] += 1
     else:
         with open(request["path"]) as dump:

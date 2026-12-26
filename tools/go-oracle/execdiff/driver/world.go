@@ -439,13 +439,16 @@ func (w *World) step(slots uint64) error {
 	if w.vec != nil {
 		w.vec.record(recMomentum, raw)
 	}
+	arrived := false
 	if w.forger != nil {
-		if err := w.forgeMomentums(raw); err != nil {
+		if arrived, err = w.forgeMomentums(raw, t); err != nil {
 			return err
 		}
 	}
 	fmt.Fprintf(w.arch, "%d %x\n", t, raw)
-	if err := w.imp.Import(raw, t); err != nil {
+	if arrived {
+		// Rust has it already.
+	} else if err := w.imp.Import(raw, t); err != nil {
 		if failure := failureOf(err); failure != nil {
 			return fmt.Errorf("%w, on momentum %d (t=%d)", failure, w.height+1, t)
 		}

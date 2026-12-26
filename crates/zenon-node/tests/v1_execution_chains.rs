@@ -80,7 +80,7 @@ impl Chain {
                 continue;
             }
             assert_eq!(*kind, MOMENTUM, "record kind");
-            node.import(wire)
+            node.import(wire, slot(wire))
                 .map_err(|e| format!("momentum {}: {e}", momentums + 2))?;
             momentums += 1;
             for block in &decode_detailed_momentum(wire)
@@ -114,6 +114,12 @@ impl Chain {
         }
         Ok(())
     }
+}
+
+/// The slot of a recorded momentum: the time at which the Go node made it.
+fn slot(wire: &[u8]) -> i64 {
+    let detailed = decode_detailed_momentum(wire).expect("momentum");
+    i64::try_from(detailed.momentum.timestamp_unix).expect("Unix time")
 }
 
 fn state(node: &Node) -> (u64, String) {
@@ -170,7 +176,7 @@ fn a_changed_byte_in_a_chain_is_caught() {
     let node = chain.start();
     let mut changed_receives = 0;
     for (i, (_, wire)) in chain.records.iter().enumerate() {
-        let refusal = |what: &str, changed: &[u8]| match node.import(changed) {
+        let refusal = |what: &str, changed: &[u8]| match node.import(changed, slot(wire)) {
             Ok(()) => panic!("momentum {}: a change of {what} was not noticed", i + 2),
             Err(Failure::Refused(reason)) => reason,
             Err(Failure::Broken(e)) => panic!("momentum {}: {e}", i + 2),
@@ -207,7 +213,7 @@ fn a_changed_byte_in_a_chain_is_caught() {
                 changed_receives += 1;
             }
         }
-        node.import(wire)
+        node.import(wire, slot(wire))
             .unwrap_or_else(|e| panic!("momentum {}: {e}", i + 2));
     }
     assert!(

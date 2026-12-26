@@ -54,6 +54,31 @@ type forgery struct {
 	raw bool
 	// unsealed forgeries keep the hash and the signature of the momentum.
 	unsealed bool
+	// clock is the time both nodes have when they get the forgery, by default the one of the slot
+	// of the genuine momentum.
+	clock func(forged *nom.Momentum) uint64
+}
+
+// genuine marks a forgery that changes nothing but the time of arrival.
+func (f forgery) genuine() bool { return f.fn == nil }
+
+// before is the clock of a node that gets a momentum sec seconds before its timestamp.
+func before(sec uint64) func(*nom.Momentum) uint64 {
+	return func(m *nom.Momentum) uint64 { return m.TimestampUnix - sec }
+}
+
+// nextSlot moves dm to the next slot, sealed by the pillar elected there.
+func nextSlot(w *World, _ *rand.Rand, dm *nom.DetailedMomentum) bool {
+	dm.Momentum.TimestampUnix += 10
+	elected, err := w.g.producerAt(dm.Momentum.TimestampUnix)
+	must(err)
+	for _, k := range w.k.producers() {
+		if k.Address == elected {
+			dm.Momentum.PublicKey = k.Public
+			return true
+		}
+	}
+	return false // a pillar registered by the chain, whose key is not kept
 }
 
 func pick(r *rand.Rand, blocks []*nom.AccountBlock, ok func(b *nom.AccountBlock) bool) int {
@@ -301,7 +326,13 @@ var forgeries = []forgery{
 		return true
 	}},
 	{name: "time-between-slots", raw: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.TimestampUnix += uint64(1 + r.Intn(9)) })},
-	{name: "time-next-slot", raw: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.TimestampUnix += 10 * uint64(1+r.Intn(40)) })},
+	// Not in the future, but late: the slot of another pillar or of another epoch.
+	{name: "time-next-slot", raw: true, clock: before(0), fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.TimestampUnix += 10 * uint64(1+r.Intn(40)) })},
+	// A momentum may be 10 seconds ahead of the clock of a node. These are valid but for their time.
+	{name: "next-slot-10s", raw: true, clock: before(10), fn: nextSlot},
+	{name: "next-slot-11s", raw: true, clock: before(11), fn: nextSlot},
+	{name: "early-10s", clock: before(10)},
+	{name: "early-11s", clock: before(11)},
 	{name: "time-zero", raw: true, fn: onMomentum(func(_ *rand.Rand, m *nom.Momentum) { m.TimestampUnix = 0 })},
 	{name: "version", raw: true, fn: onMomentum(func(r *rand.Rand, m *nom.Momentum) { m.Version = uint64(r.Intn(4)) })},
 	{name: "data", raw: true, fn: onMomentum(func(_ *rand.Rand, m *nom.Momentum) { m.Data = []byte{0} })},
@@ -436,14 +467,14 @@ func (w *World) oldMomentum(r *rand.Rand) types.HashHeight {
 
 var havePrice = regexp.MustCompile(`have (\d+), want \d+`)
 
-// judge is Go's verdict on a momentum that extends prev, without a commit.
-func (n *GoNode) judge(dm *nom.DetailedMomentum, opts supervisor.ApplyMomentumOptions) (*nom.Momentum, error) {
+// judge is Go's verdict at time now on a momentum that extends prev, without a commit.
+func (n *GoNode) judge(dm *nom.DetailedMomentum, now uint64, opts supervisor.ApplyMomentumOptions) (*nom.Momentum, error) {
 	ms, rel, err := n.mp.GetMomentumStoreAt(dm.Momentum.Previous())
 	if err != nil { // no forgery changes the parent
 		return nil, &nodeFailure{"go", err}
 	}
 	defer rel()
-	opts.NowUnix = max(dm.Momentum.TimestampUnix, 1)
+	opts.NowUnix = now
 	opts.StoreLoader = n.mp.GetMomentumStoreAt
 	tx, err := n.mvm.ApplyMomentum(ms, dm, opts)
 	if err != nil {
@@ -469,7 +500,10 @@ func (w *World) producerKey(m *nom.Momentum) *wallet.KeyPair {
 }
 
 // forge makes one altered copy of raw. It returns nil if the forgery does not apply to raw.
-func (w *World) forge(f forgery, raw []byte) []byte {
+func (w *World) forge(f forgery, raw []byte, slot uint64) []byte {
+	if f.genuine() {
+		return raw
+	}
 	dm, err := nom.DecodeDetailedMomentumRLP(raw)
 	must(err)
 	if !f.fn(w, w.forger.rng, dm) {
@@ -486,13 +520,13 @@ func (w *World) forge(f forgery, raw []byte) []byte {
 		for _, blocks := range [][]*nom.AccountBlock{dm.AccountBlocks, regular(dm.AccountBlocks)} {
 			x := &nom.DetailedMomentum{Momentum: m.Copy(), AccountBlocks: blocks}
 			x.Momentum.Content = nom.NewMomentumContent(blocks)
-			if tx, err := w.g.judge(x, supervisor.ApplyMomentumOptions{SkipHeaderVerify: true, BuildChangesHash: true}); err == nil {
+			if tx, err := w.g.judge(x, slot, supervisor.ApplyMomentumOptions{SkipHeaderVerify: true, BuildChangesHash: true}); err == nil {
 				m.ChangesHash = tx.ChangesHash
 				break
 			}
 		}
 		for i := 0; i < 2; i++ {
-			_, err := w.g.judge(dm, supervisor.ApplyMomentumOptions{})
+			_, err := w.g.judge(dm, slot, supervisor.ApplyMomentumOptions{})
 			if err == nil {
 				break
 			}
@@ -521,39 +555,43 @@ func (w *World) forge(f forgery, raw []byte) []byte {
 	return out
 }
 
-// forgeMomentums offers altered copies of raw, the next momentum, to both nodes.
-func (w *World) forgeMomentums(raw []byte) error {
+// forgeMomentums offers altered copies of raw, the momentum of the given slot, to both nodes. It says
+// whether Rust took raw itself, which can arrive early.
+func (w *World) forgeMomentums(raw []byte, slot uint64) (bool, error) {
 	r := w.forger.rng
 	if r.Intn(100) >= w.forger.percent {
-		return nil
+		return false, nil
 	}
 	for n := 1 + r.Intn(4); n > 0; n-- {
 		f := w.forger.kinds[r.Intn(len(w.forger.kinds))]
-		forged := w.forge(f, raw)
+		forged := w.forge(f, raw, slot)
 		if forged == nil {
 			continue
 		}
-		var t uint64
+		now := slot
 		dm, goErr := nom.DecodeDetailedMomentumRLP(forged)
 		if goErr == nil {
-			t = dm.Momentum.TimestampUnix
-			_, goErr = w.g.judge(dm, supervisor.ApplyMomentumOptions{SealVerifier: w.g.cons})
+			if f.clock != nil {
+				now = f.clock(dm.Momentum)
+			}
+			_, goErr = w.g.judge(dm, now, supervisor.ApplyMomentumOptions{SealVerifier: w.g.cons})
 		}
-		if goErr == nil && w.height < w.forger.end {
+		ends := goErr == nil && !f.genuine()
+		if ends && w.height < w.forger.end {
 			w.st.Forged[f.name+"|accepted by go, not offered"]++
 			w.st.NotOffered++
 			continue
 		}
-		if goErr == nil {
+		if ends {
 			// Rust is about to leave the chain, so this is the last state that can be compared.
 			if err := w.dumpCompare(); err != nil {
-				return err
+				return false, err
 			}
 		}
-		rustErr := w.imp.Import(forged, t)
+		rustErr := w.imp.Import(forged, now)
 		if failure := failureOf(goErr, rustErr); failure != nil {
 			w.st.Extra = map[string]string{"forged": fmt.Sprintf("%x", forged), "genuine": fmt.Sprintf("%x", raw)}
-			return fmt.Errorf("%w, on a forged momentum %d (%s)", failure, w.height+1, f.name)
+			return false, fmt.Errorf("%w, on a forged momentum %d (%s)", failure, w.height+1, f.name)
 		}
 		verdict := fmt.Sprintf("%s|%s|%s", f.name, errText(goErr), errText(rustErr))
 		w.st.Forged[verdict]++
@@ -563,14 +601,17 @@ func (w *World) forgeMomentums(raw []byte) error {
 		}
 		if (goErr == nil) != (rustErr == nil) {
 			w.st.Extra = map[string]string{"forged": fmt.Sprintf("%x", forged), "genuine": fmt.Sprintf("%x", raw)}
-			return &Divergence{fmt.Sprintf("forged momentum %d (%s): go says %v, rust says %v", w.height+1, f.name, goErr, rustErr)}
+			return false, &Divergence{fmt.Sprintf("forged momentum %d (%s): go says %v, rust says %v", w.height+1, f.name, goErr, rustErr)}
+		}
+		if ends {
+			w.st.EndedEarly = fmt.Sprintf("%s as momentum %d", f.name, w.height+1)
+			return false, errForgeryAccepted
 		}
 		if goErr == nil {
-			w.st.EndedEarly = fmt.Sprintf("%s as momentum %d", f.name, w.height+1)
-			return errForgeryAccepted
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 var (

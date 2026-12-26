@@ -5,7 +5,7 @@
 
 use std::fmt::{self, Display};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value;
 use zenon_chain::Chain;
@@ -193,21 +193,17 @@ impl Node {
         Ok(node)
     }
 
-    /// Imports one momentum from its wire bytes, as the sync path does: every signature, plasma
-    /// amount, contract receive and `ChangesHash` in it is recomputed and compared.
-    pub fn import(&self, wire: &[u8]) -> Result<(), Failure> {
+    /// Imports one momentum from its wire bytes at the Unix time `now`, as the sync path does: every
+    /// signature, plasma amount, contract receive and `ChangesHash` in it is recomputed and
+    /// compared.
+    pub fn import(&self, wire: &[u8], now: i64) -> Result<(), Failure> {
         let detailed =
             decode_detailed_momentum(wire).map_err(|e| refused(format!("decode: {e}")))?;
         if encode_detailed_momentum(&detailed).map_err(refused)? != wire {
             return Err(refused("encoding the decoded momentum gives other bytes"));
         }
         let expected = detailed.momentum.identifier();
-        let time = detailed
-            .momentum
-            .timestamp_time()
-            .duration_since(UNIX_EPOCH);
-        let time = time.map_err(refused)?.as_secs();
-        self.clock.set_unix(i64::try_from(time).map_err(refused)?);
+        self.clock.set_unix(now);
         let (_, error) = self.bridge.insert_chain(&[Arc::new(detailed)]);
         if let Some(reason) = self.fatal.lock().unwrap().take() {
             return Err(broken(reason));

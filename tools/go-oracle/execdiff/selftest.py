@@ -39,6 +39,10 @@ CASES = [
     ("forge-compares-state", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", NO_FAULT, 0, "dumps=2 .* ENDED EARLY: both nodes accepted drop-user as momentum"),
     ("forge-state-differs", f"{SHORT} -forge 100 -forge-end 6 -forge-kinds ^drop-user$", "dump 2 drop-line", DIVERGED, "state differs"),
     ("forge-without-forgery", f"{SHORT} -forge 100 -forge-kinds ^user-cheap$", NO_FAULT, BROKEN, "-forge offered no momentum"),
+    # A node whose clock runs ahead does not see that a momentum comes from the future.
+    ("early-momentum", f"{SHORT} -forge 100 -forge-kinds ^early", NO_FAULT, *AGREE),
+    ("late-clock", f"{SHORT} -forge 100 -forge-kinds ^early-11s$", "import 1 late-clock", DIVERGED, r"\(early-11s\): go says .* in the future .* rust says <nil>"),
+    ("late-clock-next-slot", f"{SHORT} -forge 100 -forge-kinds ^next-slot-11s$", "import 1 late-clock", DIVERGED, r"\(next-slot-11s\): go says .* in the future .* rust says <nil>"),
     ("gossip-without-block", "-mode empty -n 5 -gossip", NO_FAULT, BROKEN, "-gossip compared no verdict"),
     ("dead-on-dump", SHORT, "dump 2 die", BROKEN, "exit status 9"),
     # This script sends its last block, the 323rd, after its last momentum.

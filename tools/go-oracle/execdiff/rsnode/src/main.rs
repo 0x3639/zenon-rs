@@ -333,7 +333,7 @@ impl Node {
             "produce" => self.produce(time()?),
             "import" => self
                 .core
-                .import(&hex_bytes(&request["m"])?)
+                .import(&hex_bytes(&request["m"])?, time()?)
                 .map(|()| json!({"ok": true})),
             "dump" => self
                 .dump(

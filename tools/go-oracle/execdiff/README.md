@@ -36,7 +36,7 @@ in memory, and time and random numbers come from the driver, so equal flags give
 ./batch.py                             # the standard set, about 12 minutes with 4 jobs
 ./batch.py --known                     # the chains on which zenon-rs once differed
 ./selftest.py                          # breaks the answers of the Rust node: no run may say AGREE then
-./mutate.py                            # changes the Go code in 20 places: 18 must be noticed, 2 change nothing here
+./mutate.py                            # changes the Go code in 21 places: 19 must be noticed, 2 change nothing here
 ```
 
 Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`). `JOBS` limits the build. Go fetches
@@ -84,6 +84,12 @@ A forgery is a real momentum with one change: a block is left out, repeated, mov
 field differs, or bytes that no hash covers. The driver gives it the prices and the `ChangesHash` that Go
 computes for the new content and seals it with the key of its pillar, so the change itself has to be
 noticed. Go judges it without a commit.
+
+Both nodes get every momentum with the time of its arrival, normally its slot. A node refuses a
+timestamp that is more than 10 seconds ahead of its clock, so `early-10s` and `early-11s` offer the
+genuine momentum that much too early, and `next-slot-10s` and `next-slot-11s` a momentum of the next
+elected pillar. The first of each pair is valid. The genuine momentum has to be accepted in its slot
+after it was refused as too early.
 
 Some forgeries are valid momentums. If Rust accepts one it is on another chain, and the run cannot go on.
 The driver therefore keeps them back (`not-offered` in the last line) until the chain is long enough: a
