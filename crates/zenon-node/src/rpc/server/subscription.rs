@@ -577,3 +577,48 @@ impl<T> Drop for ClientSubscription<T> {
         let _ = self.quit_tx.send(Ok(()));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxFuture;
+
+    struct NoWriter;
+
+    impl JsonWriter for NoWriter {
+        fn write_json(
+            &self,
+            _: CancellationToken,
+            _: Option<Duration>,
+            _: Vec<u8>,
+        ) -> BoxFuture<'_, Result<(), RpcCallError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn closed(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+
+        fn remote_addr(&self) -> String {
+            String::new()
+        }
+    }
+
+    // Before the reply nothing is in the connection's queue, so its bound does not help.
+    #[tokio::test]
+    async fn no_more_than_a_full_queue_is_held_until_the_reply() {
+        let subs = ConnSubscriptions::new(
+            Arc::new(NoWriter),
+            CancellationToken::new(),
+            random_id_generator(),
+            1,
+        );
+        let notifier = Notifier::new(&subs, "ns");
+        let _sub = notifier.create_subscription().unwrap();
+        for _ in 0..MAX_QUEUED_NOTIFICATIONS + 50 {
+            notifier.notify(&RawJson::null());
+        }
+        let held = notifier.state.lock().held.as_ref().map(Vec::len);
+        assert_eq!(held, Some(MAX_QUEUED_NOTIFICATIONS));
+    }
+}
