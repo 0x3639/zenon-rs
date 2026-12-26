@@ -723,6 +723,31 @@ mod tests {
         }
     }
 
+    /// Opening the database checks its genesis; what only `Chain::init` finds, such as params for
+    /// another spork address, has to stop the node as well.
+    #[test]
+    fn init_returns_the_error_of_the_chain() {
+        let dir = ScratchDir::new("zenon-node-init-error").expect("tempdir");
+        let other = zenon_common::types::Address::default();
+        let z = new_zenon(ZenonConfig {
+            data_dir: dir.path().to_path_buf(),
+            params: Some(Arc::new(
+                ProtocolParams::default().with_spork_address(Some(other)),
+            )),
+            ..ZenonConfig::default()
+        })
+        .expect("open");
+        let err = Zenon::init(&*z).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                ZenonError::Chain(zenon_chain::ChainError::SporkAddressMismatch(_))
+            ),
+            "{err}"
+        );
+        z.close_unstarted().expect("close store");
+    }
+
     /// Carry-over: `ZenonImpl::start` really attaches the `Libp2pSpork` activation listener
     /// installed by `set_libp2p_switcher` to the chain (so an already-active spork wakes the
     /// switcher at start and later momentums reach it), and `stop` detaches it again.

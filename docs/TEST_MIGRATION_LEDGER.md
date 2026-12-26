@@ -712,7 +712,7 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `zenon-chain` `chain::tests` failing metadata write | Changed | The metadata is the first commit, not the second. `network_metadata_is_stored_before_height_one` covers a crash before each commit |
 | `zenon-node` `tests/chain_tests.rs` `test_chain_init_rejects_corrupt_spork_address_record` | Changed | `go-zenon-v1` reports a record of another length as a mismatch |
 
-`scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`.
+`scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`; `node_zenon_init_fails_closed_on_unimplemented_spork` is re-anchored to the opening of the database, where that spork is refused now, and `node_zenon_init_ignores_the_chain_error` keeps its old anchor with the new test `init_returns_the_error_of_the_chain`.
 
 ### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
