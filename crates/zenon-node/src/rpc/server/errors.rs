@@ -5,6 +5,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zenon_abi::definition::DefinitionError;
 use zenon_common::errors::{ErrorWithCode, RpcError};
 
 /// Default application/server error code when an error does not carry a code.
@@ -234,6 +235,12 @@ impl From<JsonError> for RpcCallError {
 impl From<HttpError> for RpcCallError {
     fn from(value: HttpError) -> Self {
         Self::Http(value)
+    }
+}
+
+impl From<DefinitionError> for RpcCallError {
+    fn from(value: DefinitionError) -> Self {
+        Self::from_display(value)
     }
 }
 

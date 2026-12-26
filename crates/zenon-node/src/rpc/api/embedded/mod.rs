@@ -20,8 +20,8 @@ mod tests;
 
 pub use accelerator::{AcceleratorApi, Phase, Project, ProjectList, ProjectMarshal};
 pub use bridge::{
-    countdown_from, select_unsigned_wrap_requests, BridgeApi, NetworkInfoList, TimeChallengesList,
-    UnwrapTokenRequest, UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
+    countdown_from, select_unsigned_wrap_requests, BridgeApi, NetworkInfoList, UnwrapTokenRequest,
+    UnwrapTokenRequestList, WrapTokenRequest, WrapTokenRequestList,
 };
 pub use consensus_cache::{
     new_consensus_cache, ConsensusCache, ConsensusCacheImpl, ConsensusCacheSnapshot,
@@ -41,7 +41,7 @@ pub use ptlc::PtlcApi;
 pub use sentinel::{SentinelApi, SentinelInfo, SentinelInfoList};
 pub use shared::{
     check_pillar_name, get_deposited_qsr, get_frontier_reward_by_page, get_uncollected_reward,
-    RewardHistoryEntry, RewardHistoryEntryMarshal, RewardHistoryList,
+    RewardHistoryEntry, RewardHistoryEntryMarshal, RewardHistoryList, TimeChallengesList,
 };
 pub use spork::{SporkApi, SporkList};
 pub use stake::{StakeApi, StakeEntry, StakeEntryMarshal, StakeList, StakeListMarshal};

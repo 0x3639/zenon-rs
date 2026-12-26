@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
-use zenon_abi::definition::{
-    get_legacy_pillar_list, get_swap_assets, get_swap_assets_by_key_id_hash, DefinitionError,
-};
+use zenon_abi::definition::{get_swap_assets_by_key_id_hash, DefinitionError, Listing};
 use zenon_common::math::WireInt;
 
 use zenon_chain::Chain;
@@ -158,7 +156,7 @@ impl SwapApi {
 
     pub fn get_assets(&self) -> Result<BTreeMap<Hash, SwapAssetEntrySimple>, RpcCallError> {
         let (m, ctx) = get_frontier_context(&self.chain, &self.params, SWAP_CONTRACT)?;
-        let list_raw = get_swap_assets(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        let list_raw = Listing::swap_entries().collect(&*ctx.storage())?;
         let current_m = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
@@ -186,8 +184,7 @@ impl SwapApi {
 
     pub fn get_legacy_pillars(&self) -> Result<Vec<SwapLegacyPillarEntry>, RpcCallError> {
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, PILLAR_CONTRACT)?;
-        let entries =
-            get_legacy_pillar_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        let entries = Listing::legacy_pillars().collect(&*ctx.storage())?;
         Ok(entries
             .into_iter()
             .map(|e| SwapLegacyPillarEntry {

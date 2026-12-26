@@ -4,12 +4,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::PILLAR_NAME_LENGTH_MAX;
 use zenon_abi::definition::{
     get_last_epoch_update, get_qsr_deposit, get_reward_deposit, get_reward_deposit_history,
-    RewardDeposit,
+    get_time_challenge_info_variable, RewardDeposit, TimeChallengeInfo,
 };
 use zenon_common::math::WireInt;
 
 use zenon_common::bytes::string_to_wire_int;
-use zenon_common::types::Address;
+use zenon_common::storage::KvRead;
+use zenon_common::types::{Address, Hash};
 
 use crate::rpc::api::errors::{err_name_param_too_long, err_page_size_param_too_big};
 use crate::rpc::api::utils::{FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
@@ -40,6 +41,47 @@ pub fn get_uncollected_reward(
 ) -> Result<RewardDeposit, RpcCallError> {
     let (_, ctx) = source.frontier_context(contract)?;
     get_reward_deposit(&*ctx.storage(), &address).map_err(RpcCallError::from_display)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TimeChallengesList {
+    pub count: usize,
+    pub list: Vec<TimeChallengeInfo>,
+}
+
+/// The open time challenges of `methods`, in that order. A finished challenge leaves a zero
+/// record behind, which is not listed.
+pub fn get_time_challenges(
+    storage: &dyn KvRead,
+    methods: &[&str],
+) -> Result<TimeChallengesList, RpcCallError> {
+    let mut list = Vec::new();
+    for method in methods {
+        if let Some(tc) = get_time_challenge_info_variable(storage, method)? {
+            if tc.challenge_start_height != 0 || tc.params_hash != Hash::ZERO {
+                list.push(tc);
+            }
+        }
+    }
+    Ok(TimeChallengesList {
+        count: list.len(),
+        list,
+    })
+}
+
+/// The epochs on one page of a history that has reached `last_epoch`, newest first. A history
+/// that has not started, whatever negative number marks that, has none.
+pub fn epochs_on_page(
+    last_epoch: i64,
+    page_index: u32,
+    page_size: u32,
+) -> impl Iterator<Item = u64> {
+    let newest = if last_epoch < 0 {
+        -1
+    } else {
+        last_epoch - i64::from(page_index) * i64::from(page_size)
+    };
+    (0..i64::from(page_size)).map_while(move |i| u64::try_from(newest - i).ok())
 }
 
 /// Reward earned by an address from one embedded contract during one epoch.
@@ -108,25 +150,18 @@ pub fn get_frontier_reward_by_page(
     let (_, ctx) = source.frontier_context(contract)?;
     let last_epoch = get_last_epoch_update(&*ctx.storage()).map_err(RpcCallError::from_display)?;
 
-    let mut epoch = last_epoch.last_epoch - (page_index as i64) * (page_size as i64);
-    let mut list = Vec::with_capacity(page_size as usize);
-
-    for _ in 0..page_size {
-        if epoch < 0 {
-            break;
-        }
-        let d = get_reward_deposit_history(&*ctx.storage(), epoch as u64, &address)
-            .map_err(RpcCallError::from_display)?;
+    let mut list = Vec::new();
+    for epoch in epochs_on_page(last_epoch.last_epoch, page_index, page_size) {
+        let d = get_reward_deposit_history(&*ctx.storage(), epoch, &address)?;
         list.push(RewardHistoryEntry {
-            epoch,
+            epoch: epoch as i64,
             znn: d.znn.to_wire(),
             qsr: d.qsr.to_wire(),
         });
-        epoch -= 1;
     }
 
     Ok(RewardHistoryList {
-        count: last_epoch.last_epoch + 1,
+        count: last_epoch.last_epoch.wrapping_add(1),
         list,
     })
 }

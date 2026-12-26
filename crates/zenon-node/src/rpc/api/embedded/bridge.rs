@@ -1,26 +1,29 @@
 //! `"embedded.bridge"` JSON-RPC namespace (`rpc/api/embedded/bridge.go`).
 
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use zenon_abi::abi::{go_strings_to_lower, GoString};
 use zenon_abi::constants::{ERR_DATA_NON_EXISTENT, ERR_TOKEN_NOT_FOUND, ERR_UNKNOWN_NETWORK};
 use zenon_abi::definition::{
     get_bridge_info_variable_with_params, get_network_info_variable, get_network_list,
-    get_orchestrator_info_variable, get_security_info_variable_with_params,
-    get_time_challenge_info_variable, get_token_info, get_unwrap_token_request_by_tx_hash_and_log,
-    get_wrap_token_request_by_id, get_zts_fees_info_variable, parse_unwrap_token_request,
-    parse_wrap_token_request, scan_unwrap_token_requests, scan_wrap_token_requests,
-    BridgeInfoVariable, DefinitionError, NetworkInfo, OrchestratorInfo, SecurityInfoVariable,
-    TimeChallengeInfo, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest,
-    WrapTokenRequest as DefWrapTokenRequest, ZtsFeesInfo,
+    get_orchestrator_info_variable, get_security_info_variable_with_params, get_token_info,
+    get_unwrap_token_request_by_tx_hash_and_log, get_wrap_token_request_by_id,
+    get_zts_fees_info_variable, parse_unwrap_token_request, parse_wrap_token_request,
+    scan_unwrap_token_requests, scan_wrap_token_requests, BridgeInfoVariable, DefinitionError,
+    NetworkInfo, OrchestratorInfo, SecurityInfoVariable, TokenPair,
+    UnwrapTokenRequest as DefUnwrapTokenRequest, WrapTokenRequest as DefWrapTokenRequest,
+    ZtsFeesInfo,
 };
-use zenon_abi::GoString;
 
 use zenon_common::params::ProtocolParams;
 use zenon_common::storage::KvRead;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard, BRIDGE_CONTRACT, TOKEN_CONTRACT};
 
+use crate::rpc::api::embedded::shared::{get_time_challenges, TimeChallengesList};
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::ledger_types::{ledger_token_info_to_rpc, Token};
 use crate::rpc::api::utils::{
@@ -28,12 +31,6 @@ use crate::rpc::api::utils::{
 };
 use crate::rpc::server::{check_max_args, decode_arg, RpcCallError, RpcService, ServiceBuilder};
 use crate::zenon::Zenon;
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TimeChallengesList {
-    pub count: usize,
-    pub list: Vec<TimeChallengeInfo>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NetworkInfoList {
@@ -250,9 +247,8 @@ where
             page.push(request);
         }
         count += 1;
-        Ok(())
-    })
-    .map_err(RpcCallError::from_display)?;
+        Ok::<_, RpcCallError>(())
+    })?;
 
     Ok((page, count))
 }
@@ -289,92 +285,60 @@ pub fn select_unsigned_wrap_requests(
 struct UnwrapPairKey {
     network_class: u32,
     chain_id: u32,
-    token_address: Vec<u8>,
+    token_address: GoString,
 }
 
-type ActiveUnwrapRequests = (
-    Vec<DefUnwrapTokenRequest>,
-    HashMap<UnwrapPairKey, Option<TokenPair>>,
-);
 type BytePredicate = Box<dyn Fn(&[u8]) -> bool>;
 
-/// Read-only `implementation.CheckNetworkAndPairExist`: the network's token pair whose ZTS or
-/// token address equals `zts_or_token`, else `ErrUnknownNetwork` / `ErrTokenNotFound`.
-fn check_network_and_pair_exist(
+/// The network's token pair for `token_address`, else `ErrUnknownNetwork` / `ErrTokenNotFound`.
+fn active_pair(
     storage: &dyn KvRead,
     network_class: u32,
     chain_id: u32,
-    zts_or_token: &str,
-) -> Result<TokenPair, RpcCallError> {
-    let network = get_network_info_variable(storage, network_class, chain_id)
-        .map_err(RpcCallError::from_display)?;
+    token_address: &GoString,
+) -> Result<TokenPair, DefinitionError> {
+    let network = get_network_info_variable(storage, network_class, chain_id)?;
     if network.name.is_empty() {
-        return Err(RpcCallError::from_display(ERR_UNKNOWN_NETWORK));
+        return Err(DefinitionError::Vm(ERR_UNKNOWN_NETWORK));
     }
     network
-        .token_pairs_slice()
-        .iter()
-        .find(|pair| {
-            zts_or_token == pair.token_standard.to_string() || pair.token_address == zts_or_token
-        })
-        .cloned()
-        .ok_or_else(|| RpcCallError::from_display(ERR_TOKEN_NOT_FOUND))
+        .token_pairs
+        .into_iter()
+        .flatten()
+        .find(|pair| pair.token_address == *token_address)
+        .ok_or(DefinitionError::Vm(ERR_TOKEN_NOT_FOUND))
 }
 
-/// [`check_network_and_pair_exist`] mapping `ErrUnknownNetwork` / `ErrTokenNotFound` to `None`.
-fn network_and_pair(
+/// The redeem delay of the pair each request was made for; requests whose network or pair has
+/// been removed since are left out.
+fn with_redeem_delay(
     storage: &dyn KvRead,
-    network_class: u32,
-    chain_id: u32,
-    zts_or_token: &str,
-) -> Result<Option<TokenPair>, RpcCallError> {
-    match check_network_and_pair_exist(storage, network_class, chain_id, zts_or_token) {
-        Ok(p) => Ok(Some(p)),
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains(&ERR_TOKEN_NOT_FOUND.to_string())
-                || msg.contains(&ERR_UNKNOWN_NETWORK.to_string())
-            {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-fn filter_active_unwrap_requests(
-    ctx: &FrontierContext,
     requests: Vec<DefUnwrapTokenRequest>,
-) -> Result<ActiveUnwrapRequests, RpcCallError> {
+) -> Result<Vec<(DefUnwrapTokenRequest, u32)>, DefinitionError> {
     let mut active = Vec::with_capacity(requests.len());
-    let mut pairs: HashMap<UnwrapPairKey, Option<TokenPair>> = HashMap::new();
-
+    let mut delays: HashMap<UnwrapPairKey, Option<u32>> = HashMap::new();
     for req in requests {
-        let key = UnwrapPairKey {
+        let delay = match delays.entry(UnwrapPairKey {
             network_class: req.network_class,
             chain_id: req.chain_id,
-            token_address: req.token_address.as_bytes().to_vec(),
+            token_address: req.token_address.clone(),
+        }) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let pair =
+                    active_pair(storage, req.network_class, req.chain_id, &req.token_address);
+                *new.insert(match pair {
+                    Ok(pair) => Some(pair.redeem_delay),
+                    Err(DefinitionError::Vm(ERR_UNKNOWN_NETWORK | ERR_TOKEN_NOT_FOUND)) => None,
+                    Err(e) => return Err(e),
+                })
+            }
         };
-        let pair_exists = if let Some(cached) = pairs.get(&key) {
-            cached.is_some()
-        } else {
-            let token_addr_str = req.token_address.to_string_lossy();
-            let pair = network_and_pair(
-                &*ctx.storage(),
-                req.network_class,
-                req.chain_id,
-                &token_addr_str,
-            )?;
-            let exists = pair.is_some();
-            pairs.insert(key, pair);
-            exists
-        };
-        if pair_exists {
-            active.push(req);
+        if let Some(delay) = delay {
+            active.push((req, delay));
         }
     }
-    Ok((active, pairs))
+    Ok(active)
 }
 
 /// Implements the `"embedded.bridge"` JSON-RPC namespace.
@@ -428,25 +392,15 @@ impl BridgeApi {
 
     pub fn get_time_challenges_info(&self) -> Result<TimeChallengesList, RpcCallError> {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        let storage = ctx.storage();
-        let methods = [
-            "NominateGuardians",
-            "ChangeTssECDSAPubKey",
-            "ChangeAdministrator",
-            "SetTokenPair",
-        ];
-        let mut ans = Vec::new();
-        for m in methods {
-            if let Some(tc) = get_time_challenge_info_variable(&*storage, m)
-                .map_err(RpcCallError::from_display)?
-            {
-                ans.push(tc);
-            }
-        }
-        Ok(TimeChallengesList {
-            count: ans.len(),
-            list: ans,
-        })
+        get_time_challenges(
+            &*ctx.storage(),
+            &[
+                "NominateGuardians",
+                "ChangeTssECDSAPubKey",
+                "ChangeAdministrator",
+                "SetTokenPair",
+            ],
+        )
     }
 
     pub fn get_network_info(
@@ -455,8 +409,11 @@ impl BridgeApi {
         chain_id: u32,
     ) -> Result<NetworkInfo, RpcCallError> {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
-        get_network_info_variable(&*ctx.storage(), network_class, chain_id)
-            .map_err(RpcCallError::from_display)
+        // A network that cannot be read is reported like one that is not there.
+        Ok(
+            get_network_info_variable(&*ctx.storage(), network_class, chain_id)
+                .unwrap_or_else(|_| NetworkInfo::missing()),
+        )
     }
 
     pub fn get_all_networks(
@@ -554,7 +511,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let to_lower = to_address.to_lowercase();
+        let to_lower = go_strings_to_lower(to_address);
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let (page, count) = if to_lower.is_empty() {
             scan_wrap_requests::<fn(&[u8]) -> bool, fn(&DefWrapTokenRequest) -> bool>(
@@ -591,7 +548,7 @@ impl BridgeApi {
         if page_size > RPC_MAX_PAGE_SIZE {
             return Err(err_page_size_param_too_big().into());
         }
-        let to_lower = to_address.to_lowercase();
+        let to_lower = go_strings_to_lower(to_address);
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
 
         let cand: Option<BytePredicate> = if to_lower.is_empty() {
@@ -625,9 +582,9 @@ impl BridgeApi {
             if req.signature.as_bytes().is_empty() {
                 unsigned.push(req);
             }
-            Ok(())
-        })
-        .map_err(RpcCallError::from_display)?;
+            Ok::<_, RpcCallError>(())
+        })?;
+        unsigned.sort_by_key(|req| (Reverse(req.creation_momentum_height), req.id));
 
         let (page, count) = select_unsigned_wrap_requests(&unsigned, page_index, page_size);
         self.wrap_request_list(&ctx, page, count)
@@ -641,18 +598,17 @@ impl BridgeApi {
         let (_, ctx) = self.source.frontier_context(BRIDGE_CONTRACT)?;
         let req = get_unwrap_token_request_by_tx_hash_and_log(&*ctx.storage(), tx_hash, log_index)
             .map_err(RpcCallError::from_display)?;
+        let token_pair = active_pair(
+            &*ctx.storage(),
+            req.network_class,
+            req.chain_id,
+            &req.token_address,
+        )?;
         let token = self.get_token(req.token_standard)?;
         let momentum = ctx
             .get_frontier_momentum()
             .map_err(RpcCallError::from_display)?
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
-        let token_addr_str = req.token_address.to_string_lossy();
-        let token_pair = check_network_and_pair_exist(
-            &*ctx.storage(),
-            req.network_class,
-            req.chain_id,
-            &token_addr_str,
-        )?;
         let redeemable_in = countdown_from(
             req.registration_momentum_height,
             token_pair.redeem_delay,
@@ -729,14 +685,16 @@ impl BridgeApi {
             if match_fn.as_ref().is_none_or(|m| m(&req)) {
                 requests.push(req);
             }
-            Ok(())
-        })
-        .map_err(RpcCallError::from_display)?;
+            Ok::<_, RpcCallError>(())
+        })?;
 
-        let (mut requests, pairs) = filter_active_unwrap_requests(ctx, requests)?;
-        requests.sort_by(|a, b| {
-            b.registration_momentum_height
-                .cmp(&a.registration_momentum_height)
+        let mut requests = with_redeem_delay(&*ctx.storage(), requests)?;
+        requests.sort_by_key(|(req, _)| {
+            (
+                Reverse(req.registration_momentum_height),
+                req.transaction_hash,
+                req.log_index,
+            )
         });
 
         let count = requests.len();
@@ -747,21 +705,11 @@ impl BridgeApi {
             .ok_or_else(|| RpcCallError::default_code("frontier momentum is missing"))?;
 
         let mut list = Vec::with_capacity(end - start);
-        for req in &requests[start..end] {
+        for (req, redeem_delay) in &requests[start..end] {
             let token = self.get_token(req.token_standard)?;
-            let key = UnwrapPairKey {
-                network_class: req.network_class,
-                chain_id: req.chain_id,
-                token_address: req.token_address.as_bytes().to_vec(),
-            };
-            let redeem_delay = pairs
-                .get(&key)
-                .and_then(|opt| opt.as_ref())
-                .map(|p| p.redeem_delay)
-                .unwrap_or(0);
             let redeemable_in = countdown_from(
                 req.registration_momentum_height,
-                redeem_delay,
+                *redeem_delay,
                 momentum.height,
             );
             list.push(UnwrapTokenRequest {

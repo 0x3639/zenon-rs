@@ -8,6 +8,7 @@
 //! - `page_offset_test.go` (3)
 //! - `plasma_test.go` (5)
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,11 +18,12 @@ use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::{COST_PER_FUSION_UNIT, PILLAR_NAME_LENGTH_MAX, PROJECT_CREATION_AMOUNT};
 use zenon_abi::definition::{
     encode_network_info, get_orchestrator_info_variable, get_unwrap_token_requests,
-    get_wrap_token_requests, scan_unwrap_token_requests, scan_wrap_token_requests, LastEpochUpdate,
-    NetworkInfo, OrchestratorInfo, Phase as DefPhase, PillarEpochHistory, PillarVote,
-    PlasmaVariables, RewardDepositHistory, TokenPair, UnwrapTokenRequest as DefUnwrapTokenRequest,
-    VoteBreakdown, WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK,
-    ACTIVE_STATUS, ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
+    get_wrap_token_requests, scan_unwrap_token_requests, scan_wrap_token_requests, DefinitionError,
+    LastEpochUpdate, NetworkInfo, OrchestratorInfo, Phase as DefPhase, PillarEpochHistory,
+    PillarVote, PlasmaVariables, RewardDepositHistory, TokenPair,
+    UnwrapTokenRequest as DefUnwrapTokenRequest, VoteBreakdown,
+    WrapTokenRequest as DefWrapTokenRequest, ABI_ACCELERATOR, ABI_SPORK, ACTIVE_STATUS,
+    ADD_PHASE_METHOD_NAME, CREATE_PROJECT_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME,
     SPORK_CREATE_METHOD_NAME, VOTE_BY_PROD_ADDRESS_METHOD_NAME, VOTE_YES, VOTING_STATUS,
 };
 use zenon_abi::GoString;
@@ -303,9 +305,9 @@ fn test_project_unmarshal_fresh_receiver() {
     let original = Project {
         id: Hash::new(&[1]),
         owner: ACCELERATOR_CONTRACT,
-        name: "project".to_owned(),
-        description: String::new(),
-        url: String::new(),
+        name: GoString::from("project"),
+        description: GoString::new(),
+        url: GoString::new(),
         znn_funds_needed: WireInt::from(100_i64),
         qsr_funds_needed: WireInt::from(200_i64),
         creation_timestamp: 0,
@@ -318,7 +320,7 @@ fn test_project_unmarshal_fresh_receiver() {
             yes: 0,
             no: 0,
         },
-        phases: vec![Some(Phase {
+        phases: vec![Phase {
             phase: DefPhase {
                 id: Hash::new(&[2]),
                 project_id: Hash::new(&[1]),
@@ -337,7 +339,7 @@ fn test_project_unmarshal_fresh_receiver() {
                 yes: 0,
                 no: 0,
             },
-        })],
+        }],
     };
     let data = serde_json::to_vec(&original).unwrap();
     let decoded: Project = serde_json::from_slice(&data).unwrap();
@@ -1423,15 +1425,7 @@ fn test_accelerator_get_all_enriches_only_the_page() {
     assert_eq!(full.list[0].votes.yes, 2);
     assert_eq!(full.list[0].votes.total, 2);
     assert_eq!(full.list[0].phases.len(), 1);
-    assert_eq!(
-        full.list[0].phases[0]
-            .as_ref()
-            .unwrap()
-            .phase
-            .name
-            .to_string_lossy(),
-        "Phase 1"
-    );
+    assert_eq!(full.list[0].phases[0].phase.name, "Phase 1");
 
     assert_eq!(project_ids(&get_all(0, 4)), want[..4]);
     assert_eq!(project_ids(&get_all(1, 4)), want[4..]);
@@ -1634,9 +1628,12 @@ fn legacy_unwrap_oracle(
         };
         filtered.push((req, pair.clone()));
     }
-    filtered.sort_by(|a, b| {
-        b.0.registration_momentum_height
-            .cmp(&a.0.registration_momentum_height)
+    filtered.sort_by_key(|(req, _)| {
+        (
+            Reverse(req.registration_momentum_height),
+            req.transaction_hash,
+            req.log_index,
+        )
     });
     let count = filtered.len();
     let (start, end) = get_range(page_index, page_size, count as u32);
@@ -1842,7 +1839,7 @@ fn test_bridge_request_pages_decode_only_what_they_need() {
 }
 
 #[test]
-fn test_bridge_request_pages_reject_malformed_keys() {
+fn test_bridge_request_pages_skip_keys_too_short_for_an_id() {
     let mock = new_mock_zenon_with_custom_epoch_duration(Duration::from_secs(3600));
     mock.insert_momentums_to(40);
     let mut source = MemKv::new();
@@ -1851,17 +1848,18 @@ fn test_bridge_request_pages_reject_malformed_keys() {
     let mut wrap_val = Vec::new();
     scan_wrap_token_requests(&source, |_, v| {
         wrap_val = v.to_vec();
-        Ok(())
+        Ok::<_, DefinitionError>(())
     })
     .unwrap();
     let mut unwrap_val = Vec::new();
     scan_unwrap_token_requests(&source, |_, v| {
         unwrap_val = v.to_vec();
-        Ok(())
+        Ok::<_, DefinitionError>(())
     })
     .unwrap();
 
-    for short in [0usize, 5, HASH_SIZE - 1] {
+    // The id is the end of the key, so 31 of its bytes and the height still make an entry.
+    for (short, listed) in [(0usize, 20), (5, 20), (HASH_SIZE - 1, 21)] {
         let mut storage = MemKv::new();
         stage_paging_fixture(&mut storage, 20, 0);
         let full_key = join_bytes(&[&[1u8], b"9999999999999999999", &[0u8; HASH_SIZE - 1]]);
@@ -1872,10 +1870,11 @@ fn test_bridge_request_pages_reject_malformed_keys() {
             mock.params(),
             Arc::clone(&overlay) as Arc<dyn FrontierSource>,
         );
-        assert!(b.get_all_wrap_token_requests(0, 1).is_err());
-        assert!(b
-            .get_all_wrap_token_requests_by_to_address(PAGING_EVM_ADDRESSES[0], 0, 1)
-            .is_err());
+        assert_eq!(
+            b.get_all_wrap_token_requests(0, 1).unwrap().count,
+            listed,
+            "{short} bytes of the id"
+        );
     }
 
     for len in [1usize, 33, 36] {
@@ -1889,9 +1888,12 @@ fn test_bridge_request_pages_reject_malformed_keys() {
             mock.params(),
             Arc::clone(&overlay) as Arc<dyn FrontierSource>,
         );
-        assert!(b
-            .get_all_unwrap_token_requests_by_to_address(&g::USER5.address.to_string(), 0, 1)
-            .is_err());
+        let got = b.get_all_unwrap_token_requests(0, 20).unwrap();
+        let mut whole = MemKv::new();
+        stage_paging_fixture(&mut whole, 0, 20);
+        overlay.replace_storage(BRIDGE_CONTRACT, whole);
+        let want = b.get_all_unwrap_token_requests(0, 20).unwrap();
+        assert_eq!(got, want, "a {len}-byte key");
     }
     mock.stop_panic();
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
-use zenon_abi::definition::{get_token_info, get_token_info_list, DefinitionError};
+use zenon_abi::definition::{get_token_info, DefinitionError, Listing};
 
 use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
@@ -42,7 +42,7 @@ impl TokenApi {
             return Err(err_page_size_param_too_big().into());
         }
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, TOKEN_CONTRACT)?;
-        let raw = get_token_info_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        let raw = Listing::tokens().collect(&*ctx.storage())?;
         let token_list = ledger_token_infos_to_rpc(&raw);
         let count = token_list.len();
         let (start, end) = get_range(page_index, page_size, count as u32);
@@ -62,7 +62,7 @@ impl TokenApi {
             return Err(err_page_size_param_too_big().into());
         }
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, TOKEN_CONTRACT)?;
-        let raw = get_token_info_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        let raw = Listing::tokens().collect(&*ctx.storage())?;
         let filtered: Vec<Token> = ledger_token_infos_to_rpc(&raw)
             .into_iter()
             .filter(|t| t.owner == owner)

@@ -121,7 +121,7 @@ pub fn get_token_info_key(ts: ZenonTokenStandard) -> Vec<u8> {
     key_with_prefix(TOKEN_INFO_KEY_PREFIX[0], &[ts.bytes()])
 }
 
-fn parse_token_info(key: &[u8], data: &[u8]) -> Result<TokenInfo, DefinitionError> {
+pub(super) fn parse_token_info(key: &[u8], data: &[u8]) -> Result<TokenInfo, DefinitionError> {
     let mut vals = decode_var_values(&ABI_TOKEN, TOKEN_INFO_VARIABLE_NAME, data)?;
     let token_standard = unmarshal_prefixed_zts(
         key,

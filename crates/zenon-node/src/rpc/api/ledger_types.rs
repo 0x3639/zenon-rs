@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zenon_abi::abi::GoString;
 use zenon_abi::definition::TokenInfo;
 use zenon_chain::momentum::MomentumStore;
 use zenon_chain::ChainError;
@@ -153,9 +154,9 @@ pub struct AccountBlockConfirmationDetail {
 /// Wire form of a token (`TokenMarshal` renders `totalSupply` and `maxSupply` as base-10 strings).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
-    pub token_name: String,
-    pub token_symbol: String,
-    pub token_domain: String,
+    pub token_name: GoString,
+    pub token_symbol: GoString,
+    pub token_domain: GoString,
     pub total_supply: WireInt,
     pub decimals: u8,
     pub owner: Address,
@@ -170,11 +171,11 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenMarshal {
     #[serde(rename = "name", default)]
-    pub token_name: String,
+    pub token_name: GoString,
     #[serde(rename = "symbol", default)]
-    pub token_symbol: String,
+    pub token_symbol: GoString,
     #[serde(rename = "domain", default)]
-    pub token_domain: String,
+    pub token_domain: GoString,
     #[serde(rename = "totalSupply", default)]
     pub total_supply: String,
     #[serde(default)]
@@ -801,9 +802,9 @@ fn is_false(b: &bool) -> bool {
 /// Converts an embedded-contract [`TokenInfo`] to the RPC wire [`Token`].
 pub fn ledger_token_info_to_rpc(token_info: &TokenInfo) -> Token {
     Token {
-        token_name: token_info.token_name.to_string_lossy().into_owned(),
-        token_symbol: token_info.token_symbol.to_string_lossy().into_owned(),
-        token_domain: token_info.token_domain.to_string_lossy().into_owned(),
+        token_name: token_info.token_name.clone(),
+        token_symbol: token_info.token_symbol.clone(),
+        token_domain: token_info.token_domain.clone(),
         total_supply: WireInt::from_i512(token_info.total_supply),
         decimals: token_info.decimals,
         owner: token_info.owner,

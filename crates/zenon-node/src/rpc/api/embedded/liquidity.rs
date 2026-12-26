@@ -5,9 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::definition::{
     get_liquidity_info_with_params, get_liquidity_stake_list_by_address,
-    get_security_info_variable_with_params, get_time_challenge_info_variable,
-    sort_liquidity_stake_by_expiration_time, LiquidityInfo, LiquidityStakeEntry, RewardDeposit,
-    SecurityInfoVariable,
+    get_security_info_variable_with_params, sort_liquidity_stake_by_expiration_time, LiquidityInfo,
+    LiquidityStakeEntry, RewardDeposit, SecurityInfoVariable,
 };
 use zenon_common::math::WireInt;
 
@@ -16,9 +15,9 @@ use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, LIQUIDITY_CONTRACT};
 
-use crate::rpc::api::embedded::bridge::TimeChallengesList;
 use crate::rpc::api::embedded::shared::{
-    get_frontier_reward_by_page, get_uncollected_reward, RewardHistoryList,
+    get_frontier_reward_by_page, get_time_challenges, get_uncollected_reward, RewardHistoryList,
+    TimeChallengesList,
 };
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::utils::{
@@ -151,25 +150,15 @@ impl LiquidityApi {
 
     pub fn get_time_challenges_info(&self) -> Result<TimeChallengesList, RpcCallError> {
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, LIQUIDITY_CONTRACT)?;
-        let storage = ctx.storage();
-        let methods = [
-            "NominateGuardians",
-            "SetTokenTuple",
-            "ChangeAdministrator",
-            "SetAdditionalReward",
-        ];
-        let mut ans = Vec::new();
-        for m in methods {
-            if let Some(tc) = get_time_challenge_info_variable(&*storage, m)
-                .map_err(RpcCallError::from_display)?
-            {
-                ans.push(tc);
-            }
-        }
-        Ok(TimeChallengesList {
-            count: ans.len(),
-            list: ans,
-        })
+        get_time_challenges(
+            &*ctx.storage(),
+            &[
+                "NominateGuardians",
+                "SetTokenTuple",
+                "ChangeAdministrator",
+                "SetAdditionalReward",
+            ],
+        )
     }
 }
 

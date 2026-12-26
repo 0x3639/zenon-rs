@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zenon_abi::abi::GoString;
 use zenon_abi::constants::ERR_DATA_NON_EXISTENT;
 use zenon_abi::definition::{
-    get_phase_entry, get_pillar_vote, get_project_entry, get_project_list, get_vote_breakdown,
-    DefinitionError, Phase as DefPhase, PillarVote, Project as DefProject, VoteBreakdown,
+    get_phase_entry, get_pillar_vote, get_project_entry, get_project_list,
+    get_readable_vote_breakdown, DefinitionError, Phase as DefPhase, PillarVote,
+    Project as DefProject, VoteBreakdown,
 };
 use zenon_common::math::WireInt;
 
@@ -31,9 +33,9 @@ pub struct Phase {
 pub struct Project {
     pub id: Hash,
     pub owner: Address,
-    pub name: String,
-    pub description: String,
-    pub url: String,
+    pub name: GoString,
+    pub description: GoString,
+    pub url: GoString,
     pub znn_funds_needed: WireInt,
     pub qsr_funds_needed: WireInt,
     pub creation_timestamp: i64,
@@ -41,7 +43,7 @@ pub struct Project {
     pub status: u8,
     pub phase_ids: Vec<Hash>,
     pub votes: VoteBreakdown,
-    pub phases: Vec<Option<Phase>>,
+    pub phases: Vec<Phase>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,11 +53,11 @@ pub struct ProjectMarshal {
     #[serde(default)]
     pub owner: Address,
     #[serde(default)]
-    pub name: String,
+    pub name: GoString,
     #[serde(default)]
-    pub description: String,
+    pub description: GoString,
     #[serde(default)]
-    pub url: String,
+    pub url: GoString,
     #[serde(rename = "znnFundsNeeded", default)]
     pub znn_funds_needed: String,
     #[serde(rename = "qsrFundsNeeded", default)]
@@ -71,7 +73,7 @@ pub struct ProjectMarshal {
     #[serde(default)]
     pub votes: Option<VoteBreakdown>,
     #[serde(default)]
-    pub phases: Vec<Option<Phase>>,
+    pub phases: Vec<Phase>,
 }
 
 impl Serialize for Project {
@@ -153,29 +155,25 @@ impl AcceleratorApi {
         let storage = ctx.storage();
         let mut phases = Vec::with_capacity(abi_project.phase_ids.len());
         for &id in &abi_project.phase_ids {
-            match get_phase_entry(&*storage, id) {
-                Ok(phase) => {
-                    let votes = get_vote_breakdown(&*storage, phase.id)
-                        .map_err(RpcCallError::from_display)?;
-                    phases.push(Some(Phase { phase, votes }));
-                }
-                Err(_) => phases.push(None),
+            // `phaseIds` still lists a phase that cannot be read; `phases` leaves it out.
+            if let Ok(phase) = get_phase_entry(&*storage, id) {
+                let votes = get_readable_vote_breakdown(&*storage, id)?;
+                phases.push(Phase { phase, votes });
             }
         }
         Ok(Project {
             id: abi_project.id,
             owner: abi_project.owner,
-            name: abi_project.name.to_string_lossy().into_owned(),
-            description: abi_project.description.to_string_lossy().into_owned(),
-            url: abi_project.url.to_string_lossy().into_owned(),
+            name: abi_project.name.clone(),
+            description: abi_project.description.clone(),
+            url: abi_project.url.clone(),
             znn_funds_needed: abi_project.znn_funds_needed.to_wire(),
             qsr_funds_needed: abi_project.qsr_funds_needed.to_wire(),
             creation_timestamp: abi_project.creation_timestamp,
             last_update_timestamp: abi_project.last_update_timestamp,
             status: abi_project.status,
             phase_ids: abi_project.phase_ids.clone(),
-            votes: get_vote_breakdown(&*storage, abi_project.id)
-                .map_err(RpcCallError::from_display)?,
+            votes: get_readable_vote_breakdown(&*storage, abi_project.id)?,
             phases,
         })
     }
@@ -186,8 +184,7 @@ impl AcceleratorApi {
         }
         let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let mut projects = get_project_list(&*ctx.storage()).map_err(RpcCallError::from_display)?;
-        // Stable sort descending by last_update_timestamp.
-        projects.sort_by_key(|a| std::cmp::Reverse(a.last_update_timestamp));
+        projects.sort_by_key(|p| (std::cmp::Reverse(p.last_update_timestamp), p.id));
 
         let count = projects.len();
         let (start, end) = get_range(page_index, page_size, count as u32);
@@ -207,14 +204,13 @@ impl AcceleratorApi {
     pub fn get_phase_by_id(&self, id: Hash) -> Result<Phase, RpcCallError> {
         let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
         let phase = get_phase_entry(&*ctx.storage(), id).map_err(RpcCallError::from_display)?;
-        let votes =
-            get_vote_breakdown(&*ctx.storage(), phase.id).map_err(RpcCallError::from_display)?;
+        let votes = get_readable_vote_breakdown(&*ctx.storage(), id)?;
         Ok(Phase { phase, votes })
     }
 
     pub fn get_vote_breakdown(&self, id: Hash) -> Result<VoteBreakdown, RpcCallError> {
         let (_, ctx) = self.source.frontier_context(ACCELERATOR_CONTRACT)?;
-        get_vote_breakdown(&*ctx.storage(), id).map_err(RpcCallError::from_display)
+        Ok(get_readable_vote_breakdown(&*ctx.storage(), id)?)
     }
 
     pub fn get_pillar_votes(

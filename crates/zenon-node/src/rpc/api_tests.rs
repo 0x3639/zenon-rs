@@ -133,9 +133,9 @@ fn test_ledger_types_json_wire_parity() {
 
     // Token & BalanceInfo stringified BigInt round-trip
     let tok = Token {
-        token_name: "Zenon".to_owned(),
-        token_symbol: "ZNN".to_owned(),
-        token_domain: "zenon.network".to_owned(),
+        token_name: "Zenon".into(),
+        token_symbol: "ZNN".into(),
+        token_domain: "zenon.network".into(),
         total_supply: WireInt::from(1_000_000_000_u64),
         decimals: 8,
         owner: Address::ZERO,
@@ -211,7 +211,7 @@ fn test_embedded_wire_types_stringified_bigints_and_helpers() {
     assert_eq!(serde_json::from_value::<RewardHistoryEntry>(v).unwrap(), rh);
 
     let pi = PillarInfo {
-        name: "Alpha".to_owned(),
+        name: "Alpha".into(),
         rank: 0,
         pillar_type: 2,
         stake_address: Address::ZERO,

@@ -355,7 +355,7 @@ pub fn get_legacy_pillar_entry_key(key_id_hash: Hash) -> Vec<u8> {
     key_with_prefix(LEGACY_PILLAR_ENTRY_KEY_PREFIX[0], &[key_id_hash.bytes()])
 }
 
-fn parse_legacy_pillar_entry(
+pub(super) fn parse_legacy_pillar_entry(
     key: &[u8],
     data: &[u8],
 ) -> Result<LegacyPillarEntry, DefinitionError> {
@@ -436,7 +436,7 @@ pub fn get_pillar_epoch_history_entry_key(epoch: u64, name: impl AsRef<[u8]>) ->
     )
 }
 
-fn parse_pillar_epoch_history_entry(
+pub(super) fn parse_pillar_epoch_history_entry(
     key: &[u8],
     data: &[u8],
 ) -> Result<PillarEpochHistory, DefinitionError> {

@@ -1282,22 +1282,20 @@ fn test_storage_roundtrips_bridge_scanners_and_json_formats() {
         unwrap_req
     );
     let mut scanned_unwraps = Vec::new();
-    scan_unwrap_token_requests(&bridge_store, |k, v| {
+    scan_unwrap_token_requests::<DefinitionError, _>(&bridge_store, |k, v| {
         scanned_unwraps.push(parse_unwrap_token_request(k, v)?);
         Ok(())
     })
     .unwrap();
     assert_eq!(scanned_unwraps, vec![unwrap_req.clone()]);
 
-    // Malformed wrap key triggers MalformedRequestKey in scanner
+    // A wrap key too short to hold an id is not a request; go-zenon-v1's scan walks past it.
     let mut bad_store = MemKv::new();
     bad_store
         .put(&[WRAP_TOKEN_REQUEST_KEY_PREFIX[0], 1, 2], &[1])
         .unwrap();
-    assert!(matches!(
-        scan_wrap_token_requests(&bad_store, |_, _| Ok(())),
-        Err(DefinitionError::MalformedRequestKey)
-    ));
+    scan_wrap_token_requests::<DefinitionError, _>(&bad_store, |key, _| panic!("visited {key:?}"))
+        .unwrap();
 
     // LiquidityInfo defaults with_params + encode/decode + JSON
     let mut liq_store = MemKv::new();
@@ -2106,9 +2104,11 @@ mod props {
     }
 
     /// #261/#262 (`b40c46a9`, `8d66789e`): tombstoned (empty-valued) rows are skipped by collection
-    /// readers; #165 (`b4b73762`): bridge request scans FAIL on tombstones and malformed keys.
+    /// readers. Bridge request scans follow go-zenon-v1 `ScanWrapTokenRequests` and
+    /// `ScanUnwrapTokenRequests`: a key without room for an id is no request, a wrap request
+    /// without a value fails the scan, and the id is the end of the key whatever its height is.
     #[test]
-    fn prop_tombstones_skipped_and_bridge_scans_fail_closed() {
+    fn prop_tombstones_skipped_and_bridge_scans_match_v1() {
         check_prop("prop_tombstones_and_bridge_scans", |g| {
             let mut mem = MemKv::new();
             let backers: Vec<Address> = (0..g.range_usize(1..=6))
@@ -2138,38 +2138,41 @@ mod props {
 
             let mut db = MemKv::new();
             let id = rand_hash(g);
-            // `WRAP_TOKEN_REQUEST_ID_OFFSET` assumes a 19-digit complement (Go-faithful).
-            let height = g.range_u64(0..=(i64::MAX as u64 - 1_000_000_000_000_000_000));
+            let height = g.u64();
             let key = get_wrap_token_request_key(height, id);
-            prop_assert_eq!(key.len(), WRAP_TOKEN_REQUEST_ID_OFFSET + HASH_SIZE);
             let mode = g.range_u64(0..=2);
             match mode {
                 0 => db.put(&key, &[]).map_err(|e| e.to_string())?,
                 1 => db
-                    .put(&key[..WRAP_TOKEN_REQUEST_ID_OFFSET - 1], &[1])
+                    .put(&key[..g.range_usize(1..=HASH_SIZE)], &[1])
                     .map_err(|e| e.to_string())?,
-                _ => db
-                    .put(&key[..key.len() - 1], &[1])
-                    .map_err(|e| e.to_string())?,
+                _ => db.put(&key, &[1]).map_err(|e| e.to_string())?,
             }
-            let res = scan_wrap_token_requests(&db, |_, _| Ok(()));
+            let mut seen = Vec::new();
+            let res = scan_wrap_token_requests::<DefinitionError, _>(&db, |key, _| {
+                seen.push(key[key.len() - HASH_SIZE..].to_vec());
+                Ok(())
+            });
             match mode {
                 0 => prop_assert!(matches!(
                     res,
                     Err(DefinitionError::Vm(VmError::DataNonExistent))
                 )),
-                1 => prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey))),
-                _ => prop_assert!(
-                    res.is_err() && !matches!(res, Err(DefinitionError::MalformedRequestKey))
-                ),
+                1 => prop_assert!(res.is_ok() && seen.is_empty()),
+                _ => prop_assert!(res.is_ok() && seen == [id.bytes().to_vec()]),
             }
 
             let mut db = MemKv::new();
             let ukey = get_unwrap_token_request_key(id, g.u32());
             let cut = g.range_usize(1..=ukey.len() - 1);
             db.put(&ukey[..cut], &[1]).map_err(|e| e.to_string())?;
-            let res = scan_unwrap_token_requests(&db, |_, _| Ok(()));
-            prop_assert!(matches!(res, Err(DefinitionError::MalformedRequestKey)));
+            db.put(&ukey, &[]).map_err(|e| e.to_string())?;
+            let mut visited = 0;
+            let res = scan_unwrap_token_requests::<DefinitionError, _>(&db, |_, _| {
+                visited += 1;
+                Ok(())
+            });
+            prop_assert!(res.is_ok() && visited == 0);
             Ok(())
         });
     }

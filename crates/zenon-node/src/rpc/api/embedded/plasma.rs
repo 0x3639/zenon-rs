@@ -1,13 +1,10 @@
 //! `"embedded.plasma"` JSON-RPC namespace (`rpc/api/embedded/plasma.go`).
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_abi::constants::ERR_FORBIDDEN_PARAM;
-use zenon_abi::definition::{
-    get_fusion_info_list_by_owner, get_plasma_variables_with_params, PlasmaVariables,
-};
+use zenon_abi::definition::{get_plasma_variables_with_params, Listing, PlasmaVariables};
 
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::crypto::{decode_base64_go_std, encode_base64_std};
@@ -270,13 +267,13 @@ impl PlasmaApi {
         }
 
         let (momentum, ctx) = self.source.frontier_context(PLASMA_CONTRACT)?;
-        let (mut list, amount) = get_fusion_info_list_by_owner(&*ctx.storage(), address)
-            .map_err(RpcCallError::from_display)?;
+        let mut list = Listing::fusions_of(address).collect(&*ctx.storage())?;
+        let amount = list
+            .iter()
+            .try_fold(I512::ZERO, |sum, f| sum.checked_add(f.amount))
+            .ok_or_else(|| RpcCallError::default_code("fused amount overflow"))?;
 
-        list.sort_by(|a, b| match a.expiration_height.cmp(&b.expiration_height) {
-            Ordering::Equal => a.beneficiary.to_string().cmp(&b.beneficiary.to_string()),
-            ord => ord,
-        });
+        list.sort_by_cached_key(|f| (f.expiration_height, f.beneficiary.to_string(), f.id));
 
         let list_len = list.len();
         let (start, end) = get_range(page_index, page_size, list_len as u32);

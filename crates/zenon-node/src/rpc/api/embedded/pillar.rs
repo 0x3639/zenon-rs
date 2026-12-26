@@ -1,6 +1,6 @@
 //! `"embedded.pillar"` JSON-RPC namespace (`rpc/api/embedded/pillar.go`).
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,7 +10,7 @@ use zenon_abi::constants::{
 };
 use zenon_abi::definition::{
     get_delegation_info, get_last_epoch_update, get_pillar_epoch_history_list, get_pillar_info,
-    get_pillars_list, DefinitionError, PillarEpochHistory, RewardDeposit, ANY_PILLAR_TYPE,
+    get_pillars_list, DefinitionError, Listing, PillarEpochHistory, RewardDeposit,
     NORMAL_PILLAR_TYPE,
 };
 use zenon_common::math::{WireInt, I512};
@@ -23,8 +23,8 @@ use zenon_vm::embedded::implementation::group_b::pillars::pillar_get_revoke_stat
 
 use crate::rpc::api::embedded::consensus_cache::{new_consensus_cache, ConsensusCache};
 use crate::rpc::api::embedded::shared::{
-    check_pillar_name, get_deposited_qsr, get_frontier_reward_by_page, get_uncollected_reward,
-    RewardHistoryList,
+    check_pillar_name, epochs_on_page, get_deposited_qsr, get_frontier_reward_by_page,
+    get_uncollected_reward, RewardHistoryList,
 };
 use crate::rpc::api::errors::err_page_size_param_too_big;
 use crate::rpc::api::utils::{get_range, ChainFrontier, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE};
@@ -44,7 +44,7 @@ pub struct PillarStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PillarInfo {
-    pub name: String,
+    pub name: GoString,
     pub rank: usize,
     pub pillar_type: u8,
     pub stake_address: Address,
@@ -62,7 +62,7 @@ pub struct PillarInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PillarInfoMarshal {
     #[serde(default)]
-    pub name: String,
+    pub name: GoString,
     #[serde(default)]
     pub rank: usize,
     #[serde(rename = "type", default)]
@@ -144,7 +144,7 @@ pub struct PillarInfoList {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetDelegatedPillarResponse {
-    pub name: String,
+    pub name: GoString,
     pub node_status: u8,
     pub balance: WireInt,
 }
@@ -152,7 +152,7 @@ pub struct GetDelegatedPillarResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GetDelegatedPillarResponseMarshal {
     #[serde(default)]
-    pub name: String,
+    pub name: GoString,
     #[serde(rename = "status", default)]
     pub node_status: u8,
     #[serde(rename = "weight", default)]
@@ -268,22 +268,31 @@ impl PillarApi {
         Ok(cost.to_string())
     }
 
-    pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<PillarInfoList, RpcCallError> {
-        if page_size > RPC_MAX_PAGE_SIZE {
-            return Err(err_page_size_param_too_big().into());
-        }
-
+    /// Every active pillar, heaviest first, then by name.
+    fn ranking(&self) -> Result<Vec<PillarInfo>, RpcCallError> {
         let (m, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
-        let candidate_list = get_pillars_list(&*ctx.storage(), true, ANY_PILLAR_TYPE)
-            .map_err(RpcCallError::from_display)?;
-
-        let mut target_list: Vec<PillarInfo> = candidate_list
-            .iter()
+        let snapshot = self.consensus_cache.get();
+        let mut pillars: Vec<PillarInfo> = Listing::pillars()
+            .collect(&*ctx.storage())?
+            .into_iter()
+            .filter(|pillar| pillar.revoke_time == 0)
             .map(|pillar| {
+                let name = pillar.name.to_string_lossy();
+                let weight = snapshot
+                    .as_ref()
+                    .and_then(|s| s.weights.get(name.as_ref()))
+                    .map_or(WireInt::ZERO, ToWire::to_wire);
+                let current_stats = snapshot
+                    .as_ref()
+                    .and_then(|s| s.current_stats.as_ref()?.pillars.get(name.as_ref()))
+                    .map_or_else(PillarStats::default, |ps| PillarStats {
+                        produced_momentums: ps.block_num,
+                        expected_momentums: ps.expected_block_num,
+                    });
                 let (can_be_revoked, revoke_cooldown) =
-                    pillar_get_revoke_status(pillar, &m, &self.params);
+                    pillar_get_revoke_status(&pillar, &m, &self.params);
                 PillarInfo {
-                    name: pillar.name.to_string_lossy().into_owned(),
+                    name: pillar.name,
                     rank: 0,
                     pillar_type: pillar.pillar_type,
                     stake_address: pillar.stake_address,
@@ -294,66 +303,51 @@ impl PillarApi {
                     give_delegate_reward_percentage: pillar.give_delegate_reward_percentage,
                     can_be_revoked,
                     revoke_cooldown,
-                    current_stats: PillarStats::default(),
-                    weight: WireInt::ZERO,
+                    current_stats,
+                    weight,
                 }
             })
             .collect();
 
-        let snapshot = self.consensus_cache.get();
-        if let Some(ref snap) = snapshot {
-            for pillar in &mut target_list {
-                pillar.weight = snap
-                    .weights
-                    .get(&pillar.name)
-                    .map_or(WireInt::ZERO, ToWire::to_wire);
-            }
+        pillars.sort_by(|a, b| (Reverse(&a.weight), &a.name).cmp(&(Reverse(&b.weight), &b.name)));
+        for (rank, pillar) in pillars.iter_mut().enumerate() {
+            pillar.rank = rank;
         }
-        if let Some(stats) = snapshot.as_ref().and_then(|s| s.current_stats.as_ref()) {
-            for pillar in &mut target_list {
-                if let Some(ps) = stats.pillars.get(&pillar.name) {
-                    pillar.current_stats.produced_momentums = ps.block_num;
-                    pillar.current_stats.expected_momentums = ps.expected_block_num;
-                }
-            }
-        }
+        Ok(pillars)
+    }
 
-        // Descending weight, ties broken by ascending name.
-        target_list.sort_by(|a, b| match b.weight.cmp(&a.weight) {
-            Ordering::Equal => a.name.cmp(&b.name),
-            ord => ord,
-        });
-        for (i, p) in target_list.iter_mut().enumerate() {
-            p.rank = i;
+    pub fn get_all(&self, page_index: u32, page_size: u32) -> Result<PillarInfoList, RpcCallError> {
+        if page_size > RPC_MAX_PAGE_SIZE {
+            return Err(err_page_size_param_too_big().into());
         }
-
-        let total = target_list.len() as u32;
+        let pillars = self.ranking()?;
+        let total = pillars.len() as u32;
         let (start, end) = get_range(page_index, page_size, total);
         Ok(PillarInfoList {
             count: total,
-            list: target_list[start..end].to_vec(),
+            list: pillars[start..end].to_vec(),
         })
     }
 
     pub fn get_by_owner(&self, stake_address: Address) -> Result<Vec<PillarInfo>, RpcCallError> {
-        let list = self.get_all(0, RPC_MAX_PAGE_SIZE)?;
-        Ok(list
-            .list
+        Ok(self
+            .ranking()?
             .into_iter()
             .filter(|p| p.stake_address == stake_address)
             .collect())
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<PillarInfo>, RpcCallError> {
-        let list = self.get_all(0, RPC_MAX_PAGE_SIZE)?;
-        Ok(list.list.into_iter().find(|p| p.name == name))
+        Ok(self.ranking()?.into_iter().find(|p| p.name == name))
     }
 
     pub fn check_name_availability(&self, name: &str) -> Result<bool, RpcCallError> {
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
-        let pillars = get_pillars_list(&*ctx.storage(), false, ANY_PILLAR_TYPE)
-            .map_err(RpcCallError::from_display)?;
-        Ok(!pillars.iter().any(|p| p.name == name))
+        match get_pillar_info(&*ctx.storage(), name) {
+            Ok(_) => Ok(false),
+            Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get_delegated_pillar(
@@ -364,8 +358,12 @@ impl PillarApi {
         let delegation_info = match get_delegation_info(&*ctx.storage(), addr) {
             Ok(info) => info,
             Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => return Ok(None),
-            Err(e) => return Err(RpcCallError::from_display(e)),
+            Err(e) => return Err(e.into()),
         };
+        // Undelegating leaves an empty name behind.
+        if delegation_info.name.is_empty() {
+            return Ok(None);
+        }
 
         let store = self
             .chain
@@ -377,19 +375,12 @@ impl PillarApi {
             .map_err(RpcCallError::from_display)?;
 
         let status = match get_pillar_info(&*ctx.storage(), delegation_info.name.as_bytes()) {
-            Ok(pillar) => {
-                if pillar.revoke_time == 0 {
-                    PILLAR_ACTIVE
-                } else {
-                    PILLAR_INACTIVE
-                }
-            }
-            Err(DefinitionError::Vm(ERR_DATA_NON_EXISTENT)) => PILLAR_INACTIVE,
-            Err(e) => return Err(RpcCallError::from_display(e)),
+            Ok(pillar) if pillar.revoke_time == 0 => PILLAR_ACTIVE,
+            _ => PILLAR_INACTIVE,
         };
 
         Ok(Some(GetDelegatedPillarResponse {
-            name: delegation_info.name.to_string_lossy().into_owned(),
+            name: delegation_info.name,
             node_status: status,
             balance: balance.to_wire(),
         }))
@@ -410,14 +401,9 @@ impl PillarApi {
         let last_epoch =
             get_last_epoch_update(&*ctx.storage()).map_err(RpcCallError::from_display)?;
 
-        let mut epoch = last_epoch.last_epoch - (page_index as i64) * (page_size as i64);
-        let mut list = Vec::with_capacity(page_size as usize);
-
-        for _ in 0..page_size {
-            if epoch < 0 {
-                break;
-            }
-            let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch as u64)
+        let mut list = Vec::new();
+        for epoch in epochs_on_page(last_epoch.last_epoch, page_index, page_size) {
+            let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch)
                 .map_err(RpcCallError::from_display)?;
             if let Some(found) = pillars
                 .into_iter()
@@ -427,7 +413,7 @@ impl PillarApi {
             } else {
                 list.push(PillarEpochHistory {
                     name: GoString::from(pillar_name),
-                    epoch: epoch as u64,
+                    epoch,
                     give_delegate_reward_percentage: 0,
                     give_block_reward_percentage: 0,
                     produced_block_num: 0,
@@ -435,11 +421,10 @@ impl PillarApi {
                     weight: I512::ZERO,
                 });
             }
-            epoch -= 1;
         }
 
         Ok(PillarEpochHistoryList {
-            count: last_epoch.last_epoch + 1,
+            count: last_epoch.last_epoch.wrapping_add(1),
             list,
         })
     }
@@ -455,8 +440,7 @@ impl PillarApi {
         }
 
         let (_, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
-        let pillars = get_pillar_epoch_history_list(&*ctx.storage(), epoch)
-            .map_err(RpcCallError::from_display)?;
+        let pillars = Listing::pillar_history(epoch).collect(&*ctx.storage())?;
         let count = pillars.len() as i64;
         let (start, end) = get_range(page_index, page_size, pillars.len() as u32);
         Ok(PillarEpochHistoryList {

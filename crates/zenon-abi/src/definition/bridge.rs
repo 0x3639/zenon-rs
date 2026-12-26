@@ -102,9 +102,6 @@ pub static ADDRESS_TY: LazyLock<AbiType> =
 pub static STRING_TY: LazyLock<AbiType> =
     LazyLock::new(|| AbiType::new("string").expect("valid string"));
 
-/// Offset in a wrap-request key where the 32-byte request ID starts (`1` prefix byte + `19` decimal digits).
-pub const WRAP_TOKEN_REQUEST_ID_OFFSET: usize = 20;
-
 // === BridgeInfoVariable ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +284,18 @@ pub struct NetworkInfo {
 }
 
 impl NetworkInfo {
+    /// What stands for a network that is not stored.
+    pub fn missing() -> Self {
+        Self {
+            network_class: 0,
+            id: 0,
+            name: GoString::new(),
+            contract_address: GoString::new(),
+            metadata: GoString::from("{}"),
+            token_pairs: None,
+        }
+    }
+
     #[inline]
     pub fn token_pairs_slice(&self) -> &[TokenPair] {
         self.token_pairs.as_deref().unwrap_or(&[])
@@ -375,14 +384,7 @@ pub fn get_network_info_variable(
     chain_id: u32,
 ) -> Result<NetworkInfo, DefinitionError> {
     let data = get_or_empty(db, &get_network_info_key(network_class, chain_id))?;
-    or_default_if_nonexistent(parse_network_info_variable(&data), || NetworkInfo {
-        network_class: 0,
-        id: 0,
-        name: GoString::new(),
-        contract_address: GoString::new(),
-        metadata: GoString::from("{}"),
-        token_pairs: None,
-    })
+    or_default_if_nonexistent(parse_network_info_variable(&data), NetworkInfo::missing)
 }
 
 pub fn get_network_list(db: &dyn KvRead) -> Result<Vec<NetworkInfo>, DefinitionError> {
@@ -566,12 +568,9 @@ pub fn get_wrap_token_request_key(creation_momentum_height: u64, id: Hash) -> Ve
     )
 }
 
-fn check_wrap_token_request_key(key: &[u8]) -> Result<(), DefinitionError> {
-    if key.len() < WRAP_TOKEN_REQUEST_ID_OFFSET {
-        return Err(DefinitionError::MalformedRequestKey);
-    }
-    Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?;
-    Ok(())
+/// The request id is the end of the key: the decimal height in front of it has no fixed width.
+fn wrap_token_request_id(key: &[u8]) -> Option<&[u8]> {
+    (key.len() > HASH_SIZE).then(|| &key[key.len() - HASH_SIZE..])
 }
 
 pub fn parse_wrap_token_request(
@@ -581,9 +580,7 @@ pub fn parse_wrap_token_request(
     if value.is_empty() {
         return Err(VmError::DataNonExistent.into());
     }
-    if key.len() < WRAP_TOKEN_REQUEST_ID_OFFSET {
-        return Err(DefinitionError::MalformedRequestKey);
-    }
+    let id = wrap_token_request_id(key).ok_or(DefinitionError::MalformedRequestKey)?;
     let mut vals = decode_var_values(&ABI_BRIDGE, WRAP_REQUEST_VARIABLE_NAME, value)?;
     Ok(WrapTokenRequest {
         network_class: abi_next!(vals),
@@ -595,7 +592,7 @@ pub fn parse_wrap_token_request(
         fee: abi_next!(vals),
         signature: abi_next!(vals),
         creation_momentum_height: abi_next!(vals),
-        id: Hash::from_bytes(&key[WRAP_TOKEN_REQUEST_ID_OFFSET..])?,
+        id: Hash::from_bytes(id)?,
     })
 }
 
@@ -612,35 +609,27 @@ pub fn get_wrap_token_requests(db: &dyn KvRead) -> Result<Vec<WrapTokenRequest>,
     collect_strict(db, &WRAP_TOKEN_REQUEST_KEY_PREFIX, parse_wrap_token_request)
 }
 
-pub fn scan_wrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
+/// Walks the wrap requests in key order, newest height first. A key too short to hold an id is
+/// no request; an empty value fails the walk.
+pub fn scan_wrap_token_requests<E, F>(db: &dyn KvRead, mut visit: F) -> Result<(), E>
 where
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
+    E: From<DefinitionError>,
+    F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
-    scan_entries(
-        db,
-        &WRAP_TOKEN_REQUEST_KEY_PREFIX,
-        check_wrap_token_request_key,
-        visit,
-    )
-}
-
-fn scan_entries<C, F>(
-    db: &dyn KvRead,
-    prefix: &[u8],
-    check_key: C,
-    mut visit: F,
-) -> Result<(), DefinitionError>
-where
-    C: Fn(&[u8]) -> Result<(), DefinitionError>,
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
-{
-    scan_prefix(db, prefix, |key, val| {
-        if val.is_empty() {
-            return Err(VmError::DataNonExistent.into());
+    for item in db
+        .iter_prefix(&WRAP_TOKEN_REQUEST_KEY_PREFIX)
+        .map_err(DefinitionError::from)?
+    {
+        let (key, value) = item.map_err(DefinitionError::from)?;
+        if wrap_token_request_id(&key).is_none() {
+            continue;
         }
-        check_key(key)?;
-        visit(key, val)
-    })
+        if value.is_empty() {
+            return Err(DefinitionError::from(VmError::DataNonExistent).into());
+        }
+        visit(&key, &value)?;
+    }
+    Ok(())
 }
 
 // === UnwrapTokenRequest ===
@@ -765,16 +754,23 @@ pub fn get_unwrap_token_requests(
     )
 }
 
-pub fn scan_unwrap_token_requests<F>(db: &dyn KvRead, visit: F) -> Result<(), DefinitionError>
+/// Walks the unwrap requests in key order, by transaction hash and log index. Keys too short to
+/// hold both and empty values are skipped.
+pub fn scan_unwrap_token_requests<E, F>(db: &dyn KvRead, mut visit: F) -> Result<(), E>
 where
-    F: FnMut(&[u8], &[u8]) -> Result<(), DefinitionError>,
+    E: From<DefinitionError>,
+    F: FnMut(&[u8], &[u8]) -> Result<(), E>,
 {
-    scan_entries(
-        db,
-        &UNWRAP_TOKEN_REQUEST_KEY_PREFIX,
-        check_unwrap_token_request_key,
-        visit,
-    )
+    for item in db
+        .iter_prefix(&UNWRAP_TOKEN_REQUEST_KEY_PREFIX)
+        .map_err(DefinitionError::from)?
+    {
+        let (key, value) = item.map_err(DefinitionError::from)?;
+        if check_unwrap_token_request_key(&key).is_ok() && !value.is_empty() {
+            visit(&key, &value)?;
+        }
+    }
+    Ok(())
 }
 
 // === OrchestratorInfo ===

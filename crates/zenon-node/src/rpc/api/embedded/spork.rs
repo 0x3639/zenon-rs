@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use zenon_abi::definition::{get_all_sporks, Spork};
+use zenon_abi::definition::{Listing, Spork};
 
 use zenon_chain::Chain;
 use zenon_common::params::ProtocolParams;
@@ -40,7 +40,7 @@ impl SporkApi {
             return Err(err_page_size_param_too_big().into());
         }
         let (_, ctx) = get_frontier_context(&self.chain, &self.params, SPORK_CONTRACT)?;
-        let sporks = get_all_sporks(&*ctx.storage()).map_err(RpcCallError::from_display)?;
+        let sporks = Listing::sporks().collect(&*ctx.storage())?;
         let list_len = sporks.len() as u32;
         let (start, end) = get_range(page_index, page_size, list_len);
         Ok(SporkList {
