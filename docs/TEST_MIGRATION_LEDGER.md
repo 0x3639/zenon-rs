@@ -740,7 +740,7 @@ New tests for the joined paths and the files of the data directory: `zenon-app` 
 
 The default data directory is compared with the real `go-zenon-v1` for every system: `zenon-node` `node::defaults::tests::default_data_dirs_match_go_v1` (`tests/fixtures/go_v1_default_data_paths.json`), with three mutations in `p7.json`. An empty `DataPath` is refused, no longer a node without a lock: `node::tests::unusable_data_dir_is_reported_with_its_path`. The path and the mode of the lock file are checked by `test_new_node_fails_when_data_dir_locked` and `data_dir_becomes_private`, each with a mutation.
 
-The config file is compared with the real `go-zenon-v1` as well: `zenon-node` `node::config::tests::config_files_are_read_like_go_v1` reads `574` files and checks all settings or the error (`tests/fixtures/go_v1_config_overlay.json`). `cache_sizes_reach_the_store` next to it and `zenon-app` `libznn::tests::host_config_is_read_like_go_v1` are new too. `p7.json` has nine mutations for them. `zenon-p2p` `switcher::server::tests::p2p_backend_in_any_case_and_with_spaces` starts the backends that `Net.P2PBackend` can name, with one mutation.
+The config file is compared with the real `go-zenon-v1` as well: `zenon-node` `node::config::tests::config_files_are_read_like_go_v1` reads `574` files and checks all settings or the error (`tests/fixtures/go_v1_config_overlay.json`). `cache_sizes_reach_the_store` next to it and `zenon-app` `libznn::tests::host_config_is_read_like_go_v1` are new too. `p7.json` has nine mutations for them. `zenon-p2p` `switcher::server::tests::p2p_backend_in_any_case_and_with_spaces` starts the backends that `Net.P2PBackend` can name, with one mutation. `node::tests::node_starts_with_the_largest_limits` starts a node with limits of `math.MaxInt64`, also with one mutation.
 
 ### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
 
@@ -757,7 +757,7 @@ The config file is compared with the real `go-zenon-v1` as well: `zenon-node` `n
 | `test_zeroize_on_drop_and_default_config_bounds` | Renamed `test_zeroize_on_drop` | The manager has no `Config` any more |
 | `prop_keyfile_atomic_write_and_defensive_copy_pr258` | Renamed `prop_keyfile_atomic_write_and_open_pr258` | The manager hands out no keyfiles that could be changed |
 
-New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wallet_path_must_be_a_directory`. New in `zenon-wallet` `src/tests.rs`: `test_manager_lists_the_working_directory_without_a_prefix`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations and `wallet_lists_the_working_directory_with_a_prefix`; `wallet_manager_relative_path_ignores_wallet_dir` is re-anchored to `go_filepath_join`.
+New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `producer_key_is_the_one_of_the_address` (one mutation in `p7.json`), `wallet_path_must_be_a_directory`. New in `zenon-wallet` `src/tests.rs`: `test_manager_lists_the_working_directory_without_a_prefix`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations and `wallet_lists_the_working_directory_with_a_prefix`; `wallet_manager_relative_path_ignores_wallet_dir` is re-anchored to `go_filepath_join`.
 
 ### 14.4 Keyfile Checks (rows `#214`, `#215`)
 

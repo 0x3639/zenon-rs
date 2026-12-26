@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Serialize, Serializer};
+use tokio::sync::Semaphore;
 use zenon_common::go_fmt::go_quote;
 use zenon_common::go_fs::{go_filepath_clean, go_filepath_join};
 use zenon_common::metadata;
@@ -422,8 +423,8 @@ impl Config {
         }
     }
 
-    /// Opens the producer keyfile and derives the configured [`KeyPair`] (go-zenon-v1
-    /// `Node.initProducerKey`).
+    /// Opens the producer keyfile and derives the [`KeyPair`] of `Producer.Address`, or without an
+    /// address the one of `Producer.Index` (go-zenon-v1 `Node.initProducerKey`).
     pub fn parse_producer(
         &self,
         wallet_manager: &mut WalletManager,
@@ -446,26 +447,28 @@ impl Config {
                 ))
             })?;
 
+        let index = producer.index;
+        let derive = || {
+            let key_pair = key_store.derive_for_index(index);
+            key_pair.map_err(|err| {
+                NodeError::Other(format!("node: derive producer index {index}: {err}"))
+            })
+        };
         if producer.address.is_empty() {
-            return Err(NodeError::Other(
-                "unable to parse producer address. Reason:missing".into(),
-            ));
+            return derive().map(Some);
         }
         let address = Address::parse(&producer.address).map_err(|err| {
-            NodeError::Other(format!("unable to parse producer address. Reason:{err}"))
+            let address = go_quote(&producer.address);
+            NodeError::Other(format!("node: invalid Producer.Address {address}: {err}"))
         })?;
-
-        let (_path, key_pair) = key_store
-            .derive_for_index_path(producer.index)
-            .map_err(|err| NodeError::Other(err.to_string()))?;
-
+        let mut key_pair = derive()?;
         if key_pair.address != address {
-            return Err(NodeError::Other(format!(
-                "producer address doesn't match. Expected {address} but got {}",
-                key_pair.address
-            )));
+            (key_pair, _) = key_store.find_address(address).map_err(|err| {
+                NodeError::Other(format!(
+                    "node: producer address {address} not found in keyfile: {err}"
+                ))
+            })?;
         }
-
         Ok(Some(key_pair))
     }
 
@@ -494,8 +497,8 @@ impl Config {
         Net {
             private_key: None,
             private_key_file: go_filepath_join(&self.data_path, DEFAULT_NET_PRIVATE_KEY_FILE),
-            max_peers: self.net.max_peers as usize,
-            max_pending_peers: self.net.max_pending_peers as usize,
+            max_peers: slots(self.net.max_peers),
+            max_pending_peers: slots(self.net.max_pending_peers),
             min_connected_peers: self.net.min_connected_peers as usize,
             name: format!("{} {}", metadata::VERSION, self.name),
             seeders: self.net.seeders.clone(),
@@ -520,6 +523,11 @@ impl Config {
     pub fn ws_endpoint(&self) -> String {
         join_host_port(self.rpc.ws_listen_host(), self.rpc.ws_port).unwrap_or_default()
     }
+}
+
+/// A configured limit, as far as a semaphore can count.
+fn slots(limit: i64) -> usize {
+    (limit as usize).min(Semaphore::MAX_PERMITS)
 }
 
 /// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting

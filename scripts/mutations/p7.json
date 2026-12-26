@@ -683,6 +683,24 @@
     "test": "node::config::tests::test_make_net_config_peerstore_dir_resolution"
   },
   {
+    "name": "node_producer_key_is_the_one_of_the_index",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "        if key_pair.address != address {",
+    "replace": "        if false {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::producer_key_is_the_one_of_the_address"
+  },
+  {
+    "name": "node_limits_exceed_what_a_semaphore_counts",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "    (limit as usize).min(Semaphore::MAX_PERMITS)",
+    "replace": "    limit as usize",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::node_starts_with_the_largest_limits"
+  },
+  {
     "name": "p2p_backend_name_is_taken_as_written",
     "file": "crates/zenon-p2p/src/switcher/server.rs",
     "find": "            cfg.p2p_backend = backend;",

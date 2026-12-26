@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use zenon_chain::{Chain, Genesis as _};
 use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
+use zenon_common::types::Address;
 use zenon_consensus::Consensus;
 use zenon_p2p::{discover::Node as P2pNode, P2pError, Peer, Server as P2pServer};
 use zenon_pillar::Manager as PillarManager;
@@ -35,13 +36,13 @@ use crate::node::errors::NodeError;
 use crate::node::node::Node;
 use crate::node::rpc_exposure::{cors_pattern_wildcards_host, RpcExposureWarning};
 use crate::node::rpcstack::{
-    effective_max_http_connections, effective_max_ws_connections, ws_remote_ip, CorsPolicy,
-    HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
+    effective_max_connections, effective_max_http_connections, effective_max_ws_connections,
+    ws_remote_ip, CorsPolicy, HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
 };
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
-    Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    AdmissionLimiter, Api, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
@@ -2684,6 +2685,97 @@ fn producer_keyfile_opens_from_any_path() {
                 .into()
         )
     );
+}
+
+/// go-zenon-v1 `Node.initProducerKey`: `Producer.Address` counts, and `Producer.Index` only says
+/// where to look first.
+#[test]
+fn producer_key_is_the_one_of_the_address() {
+    let dir = scratch_dir();
+    let ks = KeyStore::from_entropy(vec![7; 32]).unwrap();
+    let mut keyfile = ks.encrypt("secret").unwrap();
+    keyfile
+        .write(dir.path().join("key").to_str().unwrap())
+        .unwrap();
+
+    let mut wallet = zenon_wallet::Manager::new("");
+    let mut key = |address: &str, index| {
+        let mut cfg = default_node_config();
+        cfg.producer = Some(ProducerConfig {
+            address: address.into(),
+            index,
+            key_file_path: keyfile.path.clone(),
+            password: "secret".into(),
+        });
+        let key = cfg.parse_producer(&mut wallet).map_err(|e| e.to_string())?;
+        Ok::<_, String>(key.expect("a producer").address)
+    };
+    let of = |index| ks.derive_for_index(index).unwrap().address;
+
+    assert_eq!(key("", 2), Ok(of(2)));
+    for (address, index) in [(5, 5), (5, 0), (0, 5), (127, 1 << 30), (128, 128)] {
+        assert_eq!(key(&of(address).to_string(), index), Ok(of(address)));
+    }
+    let far = of(128);
+    assert_eq!(
+        key(&far.to_string(), 0),
+        Err(format!(
+            "node: producer address {far} not found in keyfile: \
+             wallet: address not found within search index limit"
+        ))
+    );
+    let invalid = Address::parse("bogus\n").unwrap_err();
+    assert_eq!(
+        key("bogus\n", 0),
+        Err(format!(
+            "node: invalid Producer.Address \"bogus\\n\": {invalid}"
+        ))
+    );
+    let range = ks.derive_for_index(1 << 31).unwrap_err();
+    for address in [String::new(), of(0).to_string()] {
+        assert_eq!(
+            key(&address, 1 << 31),
+            Err(format!("node: derive producer index 2147483648: {range}"))
+        );
+    }
+}
+
+/// Limits as large as go-zenon-v1 takes them, where a semaphore cannot count that far.
+#[tokio::test]
+async fn node_starts_with_the_largest_limits() {
+    let dir = scratch_dir();
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    (cfg.net.listen_host, cfg.net.listen_port) = ("127.0.0.1".into(), 0);
+    (cfg.net.seeders, cfg.net.bootstrap_peers) = (Vec::new(), Vec::new());
+    cfg.net.nat_port_map = false;
+    (cfg.net.max_peers, cfg.net.max_pending_peers) = (i64::MAX, i64::MAX);
+    (cfg.rpc.http_host, cfg.rpc.http_port) = ("127.0.0.1".into(), 0);
+    (cfg.rpc.ws_host, cfg.rpc.ws_port) = ("127.0.0.1".into(), 0);
+    (cfg.rpc.enable_http, cfg.rpc.enable_ws) = (true, true);
+    cfg.rpc.max_http_connections = i64::MAX;
+    cfg.rpc.max_ws_connections = i64::MAX;
+    cfg.rpc.max_concurrent_http_requests = i64::MAX;
+    cfg.normalize();
+
+    let net = cfg.make_net_config();
+    for slots in [
+        net.max_peers,
+        net.max_pending_peers,
+        effective_max_connections(i64::MAX, 1),
+        AdmissionLimiter::new(usize::MAX).limit(),
+    ] {
+        // Panics on more than a semaphore can count.
+        let _ = tokio::sync::Semaphore::new(slots);
+        assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
+    }
+
+    let node = Node::new(cfg).unwrap();
+    node.start().await.unwrap();
+    assert!(tokio::net::TcpStream::connect(node.http.listen_addr())
+        .await
+        .is_ok());
+    node.stop().await.unwrap();
 }
 
 #[test]
