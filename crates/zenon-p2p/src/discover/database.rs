@@ -38,7 +38,7 @@ use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::clock::Clock;
-use super::node::{ip_from_bytes, ip_to_bytes, Node, NodeId};
+use super::node::{ip_from_bytes, ip_to_bytes, normalize_ip, Node, NodeId};
 use super::udp::DiscoverError;
 use crate::message::{RlpDecode, RlpEncode};
 use crate::peer_error::P2pError;
@@ -711,6 +711,7 @@ impl NodeDb {
         port: u16,
         max_age: Duration,
     ) -> bool {
+        let ip = normalize_ip(ip);
         self.bonded_node(id, max_age)
             .is_some_and(|(n, _)| n.ip == ip && n.udp == port)
     }
@@ -719,6 +720,7 @@ impl NodeDb {
     /// never vouches for an endpoint; it only tells whether a changed port is worth a PING.
     pub fn has_bond_with_ip(&self, id: NodeId, ip: IpAddr, max_age: Duration) -> bool {
         let now = self.clock.wall();
+        let ip = normalize_ip(ip);
         self.read(id, |e| e.bond_ip == Some(ip) && e.pong_within(now, max_age))
             .unwrap_or(false)
     }
@@ -726,7 +728,7 @@ impl NodeDb {
     /// Reports whether the bond read earlier at `generation` still stands at `(ip, port)`.
     pub fn bond_current(&self, id: NodeId, ip: IpAddr, port: u16, generation: u64) -> bool {
         let st = self.state.lock();
-        !st.closed && st.bond_is(id, ip, port, generation)
+        !st.closed && st.bond_is(id, normalize_ip(ip), port, generation)
     }
 
     /// Returns `id`'s bond generation: 0 when it is unknown or its bond has not changed since the
@@ -2093,6 +2095,27 @@ mod tests {
         for len in [0, 1, 3, 5, 15, 17] {
             assert_eq!(record(&vec![8; len]), None, "{len} bytes");
         }
+    }
+
+    /// Port of Go `canonicalNodeIP` in `HasBondWithEndpoint`, `HasBondWithIP` and `BondCurrent`: an
+    /// IPv4-mapped address is its IPv4 address.
+    #[test]
+    fn bonds_are_found_under_the_ipv4_mapped_address() {
+        let db = TestDb::new(8, 8);
+        let id = random_id();
+        let generation = db.bond(id, v4(8, 8, 8, 8), 30303);
+        let holds = |ip: &str| {
+            let ip = ip.parse().unwrap();
+            [
+                db.has_bond_with_endpoint(id, ip, 30303, DAY),
+                db.has_bond_with_ip(id, ip, DAY),
+                db.bond_current(id, ip, 30303, generation),
+            ]
+        };
+        assert_eq!(holds("8.8.8.8"), [true; 3]);
+        assert_eq!(holds("::ffff:8.8.8.8"), [true; 3]);
+        assert_eq!(holds("::ffff:8.8.4.4"), [false; 3]);
+        assert_eq!(holds("::8.8.8.8"), [false; 3]);
     }
 
     /// Snapshots of earlier zenon-rs builds name three fields `:discover:<field>`.
