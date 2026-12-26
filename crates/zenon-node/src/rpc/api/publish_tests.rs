@@ -2,10 +2,10 @@
 //! `internal/rpc/publish_reorg_fence_test.go`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, Scope, ScopedJoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zenon_abi::abi::AbiValue;
 use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
@@ -13,10 +13,11 @@ use zenon_abi::definition::{
     ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
 };
 use zenon_chain::test_hooks::ChainTestHooks;
-use zenon_chain::Chain;
+use zenon_chain::{Chain, MomentumEventListener};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::sync::Mutex;
 use zenon_common::types::{
     HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
     ZNN_TOKEN_STANDARD,
@@ -24,13 +25,13 @@ use zenon_common::types::{
 use zenon_consensus::Consensus;
 use zenon_genesis::mock as g;
 use zenon_nom::{
-    AccountBlock as NomAccountBlock, MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND,
-    BLOCK_TYPE_USER_SEND,
+    AccountBlock as NomAccountBlock, DetailedMomentum, MomentumTransaction,
+    BLOCK_TYPE_CONTRACT_SEND, BLOCK_TYPE_USER_SEND,
 };
 use zenon_pillar::Manager as PillarManager;
-use zenon_protocol::{Broadcaster, ProtocolManager};
-use zenon_vm::verifier::Verifier;
-use zenon_vm::{SignFunc, Supervisor};
+use zenon_protocol::{new_chain_bridge, Broadcaster, ChainManager, ProtocolManager};
+use zenon_vm::verifier::{new_verifier_with_params, Verifier, VerifierError};
+use zenon_vm::{canonical_base_plasma_with_params, SignFunc, Supervisor};
 
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::AccountBlock;
@@ -652,6 +653,103 @@ fn stopping_the_chain_ends_waiting_publishes() {
             insert.unlock();
         });
     }
+}
+
+/// Holds up the first rollback until a publish waits for it.
+struct WaitsForPublish {
+    chain: Arc<Chain>,
+    begun: Mutex<Option<Sender<()>>>,
+}
+
+impl MomentumEventListener for WaitsForPublish {
+    fn insert_momentum(&self, _detailed: &DetailedMomentum) {}
+    fn delete_momentum(&self, _detailed: &DetailedMomentum) {
+        let Some(begun) = self.begun.lock().take() else {
+            return;
+        };
+        begun.send(()).unwrap();
+        let give_up = Instant::now() + LONG / 3;
+        while self.chain.account_pool().admissions_waiting_on_reorg() == 0 {
+            assert!(Instant::now() < give_up, "no publish is waiting");
+            thread::yield_now();
+        }
+    }
+}
+
+/// `TestReorgAdmissionFenceRestoreFailurePoisonsAdmissions`: an import that can put back only
+/// part of the old branch leaves a chain nothing may be published on.
+#[test]
+fn publish_is_refused_once_an_import_could_not_restore_the_old_branch() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    z.insert_momentums_to(3);
+    let fork = frontier(&chain);
+    z.insert_send_block(signed_send(&z, &g::USER3, 1), None, SKIP_VM_CHANGES)
+        .unwrap();
+    z.insert_momentums_to(6);
+    let theirs: Vec<_> = {
+        let insert = chain.acquire_insert("take their branch");
+        let theirs = chain.capture_branch_above(&insert, fork).unwrap();
+        chain.rollback_to(&insert, fork).unwrap();
+        theirs.into_iter().map(|m| Arc::new(m.detailed)).collect()
+    };
+    z.insert_momentums_to(5);
+    let ours = frontier(&chain);
+    let block = signed_send(&z, &g::USER1, 1);
+
+    let params = z.params();
+    let verifier = new_verifier_with_params(
+        z.chain(),
+        Some(z.consensus()),
+        Arc::new(move |chain, block| {
+            canonical_base_plasma_with_params(chain.unwrap(), block, Arc::clone(&params))
+                .map_err(|err| VerifierError::Other(err.to_string()))
+        }),
+        z.params(),
+    );
+    let (fatal, stopped) = mpsc::channel();
+    let bridge = new_chain_bridge(
+        z.chain(),
+        z.consensus(),
+        Arc::new(verifier),
+        z.supervisor(),
+        Arc::new(move |_, err| fatal.send(err.to_string()).unwrap()),
+    );
+    let (begun, reorg_begun) = mpsc::channel();
+    let (ledger, block) = (ledger(&z).with_publish_limits(LONG, 1), &block);
+    let ledger = &ledger;
+    chain.register(Arc::new(WaitsForPublish {
+        chain: z.chain(),
+        begun: Mutex::new(Some(begun)),
+    }));
+    hooks.set_fail_after_commit_of(Some(theirs[0].momentum.hash));
+    hooks.set_fail_commit_of(Some(ours.hash));
+
+    let parked = thread::scope(|scope| {
+        let published = Publishing::start(scope, move || {
+            reorg_begun.recv_timeout(LONG / 3).unwrap();
+            publish(ledger, block)
+        });
+        bridge.insert_chain(&theirs).1.unwrap();
+        published.answer()
+    });
+    let lost = stopped.try_recv().expect("the node goes on");
+    assert_eq!(frontier(&chain).height, ours.height - 1);
+
+    let refused = parked.unwrap_err();
+    assert!(
+        refused.starts_with(
+            "-32000 chain: account-block admissions halted after an unrecoverable momentum reorg \
+             failure: chain: canonical state uncertain after failed rollback\n"
+        ),
+        "{refused}"
+    );
+    assert!(refused.contains(&lost), "{refused}");
+    assert_eq!(publish(ledger, block), Err(refused));
+    assert_eq!(pending(&chain, block), 0);
+    z.stop_panic();
 }
 
 #[test]

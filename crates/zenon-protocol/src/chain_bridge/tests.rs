@@ -1127,6 +1127,7 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         err.is_canonical_state_uncertain(),
         "expected CanonicalStateUncertain, got {err}"
     );
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1134,6 +1135,10 @@ fn insert_chain_calls_fatal_when_side_chain_rollback_cache_fails() {
         "fatal handler must be invoked on uncertain side-chain rollback"
     );
     assert!(fatals[0].0.contains("failed side-chain rollback"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+        "no account block may be admitted on a chain its cache does not match"
+    );
 }
 
 struct StopCacheOnInsertHashListener {
@@ -1169,6 +1174,7 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
 
     let (_idx, _moved, err) = f.bridge.insert_chain_moved(&fork);
     assert!(err.is_some(), "expected restore failure error");
+    let halted = f.chain.account_pool().admission_halted_error();
     let fatals = f.fatal_calls.lock();
     assert_eq!(
         fatals.len(),
@@ -1176,6 +1182,10 @@ fn insert_chain_calls_fatal_when_side_chain_restore_fails() {
         "fatal handler must be invoked on failed side-chain restore"
     );
     assert!(fatals[0].0.contains("failed side-chain restore"));
+    assert!(
+        halted.is_some_and(|halted| halted.to_string().contains(&fatals[0].1)),
+        "no account block may be admitted on a half-restored chain"
+    );
 }
 
 /// Binds `(self.fatal)` site 3 (`chain_bridge.rs`: `add_momentum_transaction` -> `CanonicalStateUncertain`).
