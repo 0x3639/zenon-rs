@@ -323,7 +323,7 @@ fn decode_blocks_reply(r: &RequestReply) -> Vec<DetailedMomentum> {
 
 fn decode_hashes_reply(r: &RequestReply) -> Vec<Hash> {
     assert_eq!(r.code, BLOCK_HASHES_MSG);
-    decode_hash_list(&r.payload).expect("decode hashes reply")
+    decode_hash_list(&r.payload, usize::MAX).expect("decode hashes reply")
 }
 
 fn is_budget_error(err: &Error) -> bool {

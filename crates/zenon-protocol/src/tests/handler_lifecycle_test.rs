@@ -2,7 +2,7 @@
 //! `handler_stop_test.go`, `fetcher_relay_test.go`, the two ProtocolManager
 //! tests in `sidechain_rejection_test.go`, plus `broadcaster.rs` unit tests.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
@@ -13,7 +13,7 @@ use zenon_common::types::{Hash, HashHeight};
 use zenon_nom::{
     AccountBlock, AccountBlockTransaction, DetailedMomentum, Momentum, MomentumTransaction,
 };
-use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
+use zenon_p2p::{BoxFuture, DiscReason, Msg, MsgReadWriter, MsgReader, MsgWriter, P2pError};
 use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
 
@@ -917,14 +917,14 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
     pm.stop().await;
 }
 
-/// Regression test (L1): trailing bytes after the first RLP item are ignored
-/// on `BLOCKS_MSG`, `NEW_BLOCK_MSG`, and `TX_MSG` (matching Go `rlp.Stream`).
+/// Bytes after the RLP list make `BLOCKS_MSG`, `NEW_BLOCK_MSG` and `TX_MSG` invalid: the
+/// peer is told so and nothing in the message is used (go-zenon-v1 `wire.go`).
 #[tokio::test]
-async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
+async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
     struct TrailingBridge {
         parent: Momentum,
         inserted_dm: Notify,
-        inserted_dm_flag: AtomicBool,
+        inserted_dm_count: AtomicUsize,
         added_txs: Mutex<Vec<Hash>>,
         tx_notify: Notify,
     }
@@ -934,7 +934,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
             for b in blocks {
                 g.push(b.hash);
             }
-            self.tx_notify.notify_waiters();
+            self.tx_notify.notify_one();
             Ok(())
         }
         fn get_transactions(&self) -> Vec<AccountBlock> {
@@ -973,8 +973,8 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
             &self,
             _chain: &[Arc<DetailedMomentum>],
         ) -> (usize, bool, Option<Error>) {
-            self.inserted_dm_flag.store(true, Ordering::SeqCst);
-            self.inserted_dm.notify_waiters();
+            self.inserted_dm_count.fetch_add(1, Ordering::SeqCst);
+            self.inserted_dm.notify_one();
             (0, false, None)
         }
     }
@@ -996,7 +996,7 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
     let bridge = Arc::new(TrailingBridge {
         parent,
         inserted_dm: Notify::new(),
-        inserted_dm_flag: AtomicBool::new(false),
+        inserted_dm_count: AtomicUsize::new(0),
         added_txs: Mutex::with_rank(Vec::new(), lock_rank::L6),
         tx_notify: Notify::new(),
     });
@@ -1026,45 +1026,12 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         }
     };
 
-    // 1. BLOCKS_MSG: `[0xc0, 0x00]` and valid momentum list + trailing `0x00`.
-    send_raw(crate::protocol::BLOCKS_MSG, vec![0xc0, 0x00])
-        .await
-        .expect("BLOCKS_MSG [0xc0, 0x00] should succeed");
     let mut blocks_payload =
         zenon_nom::encode_detailed_momentums(&[DetailedMomentum::new(child.clone(), Vec::new())])
             .unwrap();
-    blocks_payload.push(0x00);
-    send_raw(crate::protocol::BLOCKS_MSG, blocks_payload)
-        .await
-        .expect("BLOCKS_MSG with trailing 0x00 should succeed");
-
-    // 2. NEW_BLOCK_MSG: valid DetailedMomentum + trailing `0x00` succeeds and imports;
-    //    `[0xc0, 0x00]` still fails as an invalid DetailedMomentum (not trailing-byte error).
     let mut nb_payload =
         zenon_nom::encode_detailed_momentum(&DetailedMomentum::new(child.clone(), Vec::new()))
             .unwrap();
-    nb_payload.push(0x00);
-    send_raw(crate::protocol::NEW_BLOCK_MSG, nb_payload)
-        .await
-        .expect("NEW_BLOCK_MSG with trailing 0x00 should succeed");
-    timeout(Duration::from_secs(5), async {
-        while !bridge.inserted_dm_flag.load(Ordering::SeqCst) {
-            bridge.inserted_dm.notified().await;
-        }
-    })
-    .await
-    .expect("NEW_BLOCK_MSG with trailing 0x00 was not imported");
-    assert!(
-        send_raw(crate::protocol::NEW_BLOCK_MSG, vec![0xc0, 0x00])
-            .await
-            .is_err(),
-        "empty list is still not a valid DetailedMomentum"
-    );
-
-    // 3. TX_MSG: `[0xc0, 0x00]` and valid AccountBlock list + trailing `0x00`.
-    send_raw(crate::protocol::TX_MSG, vec![0xc0, 0x00])
-        .await
-        .expect("TX_MSG [0xc0, 0x00] should succeed");
     let mut ab = AccountBlock {
         height: 1,
         ..Default::default()
@@ -1072,17 +1039,48 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
     ab.hash = ab.compute_hash();
     let ab_hash = ab.hash;
     let mut tx_payload = zenon_nom::encode_account_blocks(&[ab]).unwrap();
-    tx_payload.push(0x00);
+
+    let refused = |res: Result<(), Error>, what: &str| {
+        let err = res.expect_err(what);
+        assert_eq!(err.disc_reason(), DiscReason::PROTOCOL_ERROR, "{what}");
+    };
+    for (code, payload) in [
+        (crate::protocol::BLOCKS_MSG, &mut blocks_payload),
+        (crate::protocol::NEW_BLOCK_MSG, &mut nb_payload),
+        (crate::protocol::TX_MSG, &mut tx_payload),
+    ] {
+        refused(
+            send_raw(code, vec![0xc0, 0x00]).await,
+            &format!("message {code}: empty list + 0x00"),
+        );
+        payload.push(0x00);
+        refused(
+            send_raw(code, payload.clone()).await,
+            &format!("message {code}: valid list + 0x00"),
+        );
+    }
+
+    // Without the extra byte the same messages are taken; that is all that arrives.
+    nb_payload.pop();
+    tx_payload.pop();
+    send_raw(crate::protocol::NEW_BLOCK_MSG, nb_payload)
+        .await
+        .expect("NEW_BLOCK_MSG");
     send_raw(crate::protocol::TX_MSG, tx_payload)
         .await
-        .expect("TX_MSG with trailing 0x00 should succeed");
+        .expect("TX_MSG");
     timeout(Duration::from_secs(5), async {
-        while !bridge.added_txs.lock().contains(&ab_hash) {
+        while bridge.inserted_dm_count.load(Ordering::SeqCst) == 0 {
+            bridge.inserted_dm.notified().await;
+        }
+        while bridge.added_txs.lock().is_empty() {
             bridge.tx_notify.notified().await;
         }
     })
     .await
-    .expect("TX_MSG with trailing 0x00 was not added to txpool");
+    .expect("well-formed messages were not used");
+    assert_eq!(*bridge.added_txs.lock(), vec![ab_hash]);
+    assert_eq!(bridge.inserted_dm_count.load(Ordering::SeqCst), 1);
 
     app.close();
     pm.fetcher.stop().await;

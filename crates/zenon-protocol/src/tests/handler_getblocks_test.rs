@@ -356,7 +356,8 @@ async fn handle_get_blocks_unsplit_legacy_request() {
     }
 }
 
-/// `TestHandleGetBlocks_MalformedPayloadIsRejected`.
+/// `TestHandleGetBlocks_MalformedPayloadIsRejected`. The request is decoded before anything
+/// is looked up (go-zenon-v1 `DecodeHashListMsg`).
 #[tokio::test]
 async fn handle_get_blocks_malformed_payload_is_rejected() {
     let valid = unknown_hashes(1)[0];
@@ -387,41 +388,27 @@ async fn handle_get_blocks_malformed_payload_is_rejected() {
 
     let enc_nested = encode_raw_list(&[enc_valid.clone()]);
 
-    let cases: [(&str, Vec<u8>, usize, bool); 4] = [
-        ("not a list", not_a_list, 0, false),
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("not a list", not_a_list),
         (
             "short hash",
             encode_raw_list(&[enc_valid.clone(), enc_short]),
-            1,
-            true,
         ),
-        (
-            "long hash",
-            encode_raw_list(&[enc_valid.clone(), enc_long]),
-            1,
-            true,
-        ),
-        (
-            "nested list",
-            encode_raw_list(&[enc_valid, enc_nested]),
-            1,
-            true,
-        ),
+        ("long hash", encode_raw_list(&[enc_valid.clone(), enc_long])),
+        ("nested list", encode_raw_list(&[enc_valid, enc_nested])),
     ];
 
-    for (name, payload, lookups_before, decode_err) in cases {
+    for (name, payload) in cases {
         let chain = LookupCountingChain::new(HashMap::new());
         let (res, err) = serve_get_blocks_raw(Arc::clone(&chain), payload).await;
         let err = err.unwrap_or_else(|| panic!("{name}: handle_msg accepted payload"));
-        if decode_err {
-            assert!(
-                err.to_string().contains(ErrCode::Decode.as_str()),
-                "{name}: error {err} does not report {}",
-                ErrCode::Decode.as_str()
-            );
-        }
+        assert!(
+            err.to_string().contains(ErrCode::Decode.as_str()),
+            "{name}: error {err} does not report {}",
+            ErrCode::Decode.as_str()
+        );
         assert!(!res.answered, "{name}: rejected request was answered");
-        assert_eq!(chain.lookups(), lookups_before, "{name}: lookup count");
+        assert_eq!(chain.lookups(), 0, "{name}: lookup count");
     }
 }
 
@@ -446,7 +433,7 @@ async fn request_blocks_splits_batches_larger_than_max_block_fetch() {
             while let Ok(mut msg) = app_reader.read_msg().await {
                 assert_eq!(msg.code, GET_BLOCKS_MSG);
                 let raw = msg.payload.read_all();
-                let req = decode_hash_list(&raw).expect("decode");
+                let req = decode_hash_list(&raw, usize::MAX).expect("decode");
                 frames.push(req);
             }
             frames
@@ -617,7 +604,7 @@ async fn serve_block_hashes_from_number(
             return (Vec::new(), false);
         };
         assert_eq!(msg.code, BLOCK_HASHES_MSG);
-        let hashes = decode_hash_list(&msg.read_all()).expect("decode reply");
+        let hashes = decode_hash_list(&msg.read_all(), usize::MAX).expect("decode reply");
         (hashes, true)
     });
 

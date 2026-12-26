@@ -345,26 +345,27 @@ impl Peer {
                 return Err(err_resp(ErrCode::Decode, format!("msg {msg}: {err}")));
             }
         };
-        if status.genesis_block != genesis {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::GenesisBlockMismatch,
-                format!("{} (!= {})", status.genesis_block, genesis),
-            ));
-        }
-        if u64::from(status.network_id) != self.network {
-            send_task.abort();
-            return Err(err_resp(
-                ErrCode::NetworkIdMismatch,
-                format!("{} (!= {})", status.network_id, self.network),
-            ));
-        }
-        if u64::from(status.protocol_version) != self.version {
-            send_task.abort();
-            return Err(err_resp(
+        let mismatch = if status.protocol_version != own.protocol_version {
+            Some((
                 ErrCode::ProtocolVersionMismatch,
-                format!("{} (!= {})", status.protocol_version, self.version),
-            ));
+                format!("{} (!= {})", status.protocol_version, own.protocol_version),
+            ))
+        } else if status.network_id != own.network_id {
+            Some((
+                ErrCode::NetworkIdMismatch,
+                format!("{} (!= {})", status.network_id, own.network_id),
+            ))
+        } else if own.genesis_block != Hash::ZERO && status.genesis_block != own.genesis_block {
+            Some((
+                ErrCode::GenesisBlockMismatch,
+                format!("{} (!= {})", status.genesis_block, own.genesis_block),
+            ))
+        } else {
+            None
+        };
+        if let Some((code, detail)) = mismatch {
+            send_task.abort();
+            return Err(err_resp(code, detail));
         }
 
         {

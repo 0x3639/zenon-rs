@@ -1,4 +1,4 @@
-//! Subprotocol manager, streaming RLP `GetBlocksMsg` gatherer, message
+//! Subprotocol manager, `GetBlocksMsg` gatherer, message
 //! dispatcher, peer admission/quarantine, and broadcast fan-out
 //! (`protocol/handler.go`).
 
@@ -6,124 +6,31 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use zenon_common::rlp::RlpError;
 use zenon_common::types::Hash;
 use zenon_nom::{encode_detailed_momentum, DetailedMomentum};
 
 use crate::downloader::MAX_BLOCK_FETCH;
 use crate::error::ProtocolError;
-use crate::protocol::{ErrCode, MAX_BLOCKS_REQUEST, SOFT_RESPONSE_LIMIT};
-use crate::request_budget::{err_resp, RequestBudget};
+use crate::protocol::{MAX_BLOCKS_REQUEST, SOFT_RESPONSE_LIMIT};
+use crate::request_budget::RequestBudget;
 
-/// Lazy streaming RLP reader over an outer RLP list of 32-byte [`Hash`] items.
-#[derive(Debug)]
-pub struct RlpListStream<'a> {
-    buf: &'a [u8],
-    list_remaining: usize,
-}
-
-impl<'a> RlpListStream<'a> {
-    /// Opens an RLP list from `payload`, enforcing `input_limit` (when non-zero)
-    /// just like `go-ethereum/rlp.NewStream(r, uint64(msg.Size))` followed by `Stream.List()`.
-    pub fn open(payload: &'a [u8], input_limit: usize) -> Result<Self, RlpError> {
-        let data = if input_limit > 0 {
-            &payload[..payload.len().min(input_limit)]
-        } else {
-            payload
-        };
-        if data.is_empty() {
-            return Err(RlpError::UnexpectedEof);
-        }
-        let b0 = data[0];
-        if b0 < 0xc0 {
-            return Err(RlpError::ExpectedList);
-        }
-        let (header_len, list_len_u64) = if b0 <= 0xf7 {
-            (1usize, (b0 - 0xc0) as u64)
-        } else {
-            let len_of_len = (b0 - 0xf7) as usize;
-            if data.len() < 1 + len_of_len {
-                return Err(RlpError::UnexpectedEof);
-            }
-            if data[1] == 0 {
-                return Err(RlpError::NonCanonicalLength);
-            }
-            let mut len = 0u64;
-            for &b in &data[1..1 + len_of_len] {
-                len = (len << 8) | (b as u64);
-            }
-            if len < 56 {
-                return Err(RlpError::NonCanonicalLength);
-            }
-            (1 + len_of_len, len)
-        };
-        if input_limit > 0 && list_len_u64 > (input_limit.saturating_sub(header_len)) as u64 {
-            return Err(RlpError::UnexpectedEof);
-        }
-        let list_remaining = usize::try_from(list_len_u64).map_err(|_| RlpError::UnexpectedEof)?;
-        Ok(Self {
-            buf: &data[header_len..],
-            list_remaining,
-        })
-    }
-
-    /// Decodes the next 32-byte [`Hash`] element from the list.
-    pub fn next_hash(&mut self) -> Result<Option<Hash>, RlpError> {
-        if self.list_remaining == 0 {
-            return Ok(None);
-        }
-        if self.buf.is_empty() {
-            return Err(RlpError::UnexpectedEof);
-        }
-        let b0 = self.buf[0];
-        if b0 >= 0xc0 {
-            return Err(RlpError::ExpectedString);
-        }
-        if b0 != 0xa0 {
-            return Err(RlpError::InvalidLength {
-                expected: 32,
-                got: usize::from(b0.saturating_sub(0x80)),
-            });
-        }
-        const ITEM_LEN: usize = 33;
-        if self.list_remaining < ITEM_LEN {
-            return Err(RlpError::InvalidLength {
-                expected: ITEM_LEN,
-                got: self.list_remaining,
-            });
-        }
-        if self.buf.len() < ITEM_LEN {
-            return Err(RlpError::UnexpectedEof);
-        }
-        let hash =
-            Hash::from_bytes(&self.buf[1..ITEM_LEN]).map_err(|_| RlpError::InvalidLength {
-                expected: 32,
-                got: 0,
-            })?;
-        self.buf = &self.buf[ITEM_LEN..];
-        self.list_remaining -= ITEM_LEN;
-        Ok(Some(hash))
-    }
-}
-
-/// Reads hashes lazily from a `GetBlocksMsg` list stream, deduplicates them,
-/// and collects blocks until the count or soft reply-size limit is reached
-/// (`gatherBlocksForReply`).
+/// Collects the blocks a `GetBlocksMsg` asks for, each hash once, until the count or the
+/// soft reply-size limit is reached. Also returns how many hashes were looked at.
 pub async fn gather_blocks_for_reply<F>(
-    stream: &mut RlpListStream<'_>,
+    hashes: &[Hash],
     get_block: F,
 ) -> (Vec<Arc<DetailedMomentum>>, usize, Option<ProtocolError>)
 where
     F: FnMut(Hash) -> Option<Arc<DetailedMomentum>>,
 {
     let (blocks, hash_count, _reply_size, err) =
-        gather_blocks_for_reply_budgeted(stream, get_block, None).await;
+        gather_blocks_for_reply_budgeted(hashes, get_block, None).await;
     (blocks, hash_count, err)
 }
 
 /// Like [`gather_blocks_for_reply`], charging the peer's request budget (`8x` miss penalty).
 pub async fn gather_blocks_for_reply_budgeted<F>(
-    stream: &mut RlpListStream<'_>,
+    hashes: &[Hash],
     mut get_block: F,
     budget: Option<&RequestBudget>,
 ) -> (
@@ -140,22 +47,7 @@ where
     let mut reply_size = 0usize;
     let mut seen: HashSet<Hash, RandomState> = HashSet::with_hasher(RandomState::new());
 
-    loop {
-        if hash_count >= MAX_BLOCKS_REQUEST {
-            break;
-        }
-        let hash = match stream.next_hash() {
-            Ok(Some(h)) => h,
-            Ok(None) => break,
-            Err(derr) => {
-                return (
-                    Vec::new(),
-                    hash_count,
-                    0,
-                    Some(err_resp(ErrCode::Decode, format!("getBlocks: {derr}"))),
-                );
-            }
-        };
+    for &hash in hashes.iter().take(MAX_BLOCKS_REQUEST) {
         hash_count += 1;
 
         if !seen.insert(hash) {
@@ -198,7 +90,6 @@ mod integrated {
     use tokio::task::JoinHandle;
     use zenon_common::cancel::CancellationToken;
     use zenon_common::logs::targets;
-    use zenon_common::rlp::{decode_header, RlpError};
     use zenon_common::sync::{lock_rank, Mutex};
     use zenon_common::types::HASH_SIZE;
     use zenon_common::{zdebug, zerror, zinfo};
@@ -224,31 +115,16 @@ mod integrated {
     use crate::protocol::{
         decode_hash_list, encode_hash_list, ErrCode, GetBlockHashesData,
         GetBlockHashesFromNumberData, BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG,
-        GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, NEW_BLOCK_HASHES_MSG,
-        NEW_BLOCK_MSG, PROTOCOL_LENGTHS, PROTOCOL_MAX_MSG_SIZE, PROTOCOL_VERSIONS, STATUS_MSG,
-        TX_MSG,
+        GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG, MAX_BLOCKS_REQUEST,
+        NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, PROTOCOL_LENGTHS, PROTOCOL_MAX_MSG_SIZE,
+        PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
     };
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
     use crate::readiness::ProducerProgress;
     use crate::request_budget::err_resp;
     use crate::sync::{SyncSession, TxSync, UNPRODUCTIVE_PEER_BACKOFF};
 
-    use super::{gather_blocks_for_reply_budgeted, RlpListStream};
-
-    /// Slices the exact first top-level RLP item (string or list) from `raw`,
-    /// ignoring any trailing bytes after it (matching Go's `rlp.Stream` / `msg.Decode`).
-    fn first_rlp_item(raw: &[u8]) -> Result<&[u8], RlpError> {
-        let mut cursor = raw;
-        let header = decode_header(&mut cursor)?;
-        let header_len = raw.len() - cursor.len();
-        let total_len = header_len
-            .checked_add(header.payload_len)
-            .ok_or(RlpError::UnexpectedEof)?;
-        if total_len > raw.len() {
-            return Err(RlpError::UnexpectedEof);
-        }
-        Ok(&raw[..total_len])
-    }
+    use super::gather_blocks_for_reply_budgeted;
 
     struct PeerTeardownGuard<'a> {
         pm: &'a ProtocolManager,
@@ -265,9 +141,9 @@ mod integrated {
             }
         }
 
-        async fn finish(mut self) {
+        async fn finish(mut self, reason: DiscReason) {
             self.disarmed = true;
-            self.pm.remove_peer(&self.peer.id);
+            self.pm.disconnect_peer(&self.peer.id, reason);
             self.peer.stop_broadcast().await;
         }
     }
@@ -369,17 +245,14 @@ mod integrated {
                             let pm_weak = Weak::clone(&pm_weak);
                             Box::pin(async move {
                                 let Some(pm) = pm_weak.upgrade() else {
-                                    return Err(P2pError::other(
-                                        ProtocolError::ShuttingDown.to_string(),
-                                    ));
+                                    return Err(P2pError::Disc(DiscReason::QUITTING));
                                 };
                                 let peer = pm.new_peer(version as u64, network_id, p, rw);
-                                pm.announce_peer(Arc::clone(&peer))
-                                    .await
-                                    .map_err(|e| P2pError::other(e.to_string()))?;
-                                pm.handle(peer)
-                                    .await
-                                    .map_err(|e| P2pError::other(e.to_string()))
+                                let result = match pm.announce_peer(Arc::clone(&peer)).await {
+                                    Ok(()) => pm.handle(peer).await,
+                                    Err(err) => Err(err),
+                                };
+                                result.map_err(|err| P2pError::Disc(err.disc_reason()))
                             })
                         }),
                     });
@@ -548,6 +421,10 @@ mod integrated {
         }
 
         pub fn remove_peer(&self, id: &str) {
+            self.disconnect_peer(id, DiscReason::USELESS_PEER);
+        }
+
+        fn disconnect_peer(&self, id: &str, reason: DiscReason) {
             let peer = {
                 let _guard = self.admission.lock();
                 self.unregister_locked(id)
@@ -555,8 +432,8 @@ mod integrated {
             let Some(peer) = peer else {
                 return;
             };
-            zdebug!(target: targets::PROTOCOL, peer_id = id, "removing peer");
-            peer.p2p.disconnect(DiscReason::USELESS_PEER);
+            zdebug!(target: targets::PROTOCOL, peer_id = id, reason = %reason, "removing peer");
+            peer.p2p.disconnect(reason);
         }
 
         fn unregister_locked(&self, id: &str) -> Option<Arc<Peer>> {
@@ -752,20 +629,19 @@ mod integrated {
             p.start_broadcast();
             self.sync_transactions(Arc::clone(&p)).await;
 
-            let result = loop {
+            let err = loop {
                 if let Err(err) = self.handle_msg(&p).await {
-                    zinfo!(
-                        target: targets::PROTOCOL,
-                        peer_id = %p.id,
-                        reason = %err,
-                        "message handling failed"
-                    );
-                    break Err(err);
+                    break err;
                 }
             };
-
-            teardown.finish().await;
-            result
+            zinfo!(
+                target: targets::PROTOCOL,
+                peer_id = %p.id,
+                reason = %err,
+                "message handling failed"
+            );
+            teardown.finish(err.disc_reason()).await;
+            Err(err)
         }
 
         pub async fn handle_msg(&self, p: &Arc<Peer>) -> Result<(), ProtocolError> {
@@ -860,10 +736,8 @@ mod integrated {
 
                 BLOCK_HASHES_MSG => {
                     let raw = msg.read_all();
-                    let hashes = match decode_hash_list(&raw) {
-                        Ok(h) => h,
-                        Err(_) => return Ok(()),
-                    };
+                    let hashes = decode_hash_list(&raw, MAX_HASH_FETCH)
+                        .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     if let Err(err) = self
                         .downloader
                         .deliver_hashes(&p.id, hashes, p.closed.clone())
@@ -876,12 +750,12 @@ mod integrated {
 
                 GET_BLOCKS_MSG => {
                     let raw = msg.read_all();
-                    let mut stream = RlpListStream::open(&raw, msg.size as usize)
-                        .map_err(|err| ProtocolError::msg(err.to_string()))?;
+                    let hashes = decode_hash_list(&raw, MAX_BLOCKS_REQUEST)
+                        .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     let budget = p.request_budget();
                     budget.admit_lookups(1.0).await?;
                     let (blocks, hash_count, reply_size, err) = gather_blocks_for_reply_budgeted(
-                        &mut stream,
+                        &hashes,
                         |h| self.chainman.get_block(h),
                         Some(&budget),
                     )
@@ -903,20 +777,8 @@ mod integrated {
 
                 BLOCKS_MSG => {
                     let raw = msg.read_all();
-                    let item = match first_rlp_item(&raw) {
-                        Ok(slice) => slice,
-                        Err(err) => {
-                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
-                            return Err(ProtocolError::from(err));
-                        }
-                    };
-                    let decoded = match decode_detailed_momentums(item) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to decode momentum");
-                            return Err(ProtocolError::msg(err.to_string()));
-                        }
-                    };
+                    let decoded = decode_detailed_momentums(&raw)
+                        .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     let blocks: Vec<Arc<DetailedMomentum>> = decoded
                         .into_iter()
                         .map(|mut dm| {
@@ -952,11 +814,8 @@ mod integrated {
 
                 NEW_BLOCK_HASHES_MSG => {
                     let raw = msg.read_all();
-                    let mut hashes = match decode_hash_list(&raw) {
-                        Ok(h) => h,
-                        Err(_) => return Ok(()),
-                    };
-                    hashes.truncate(MAX_HASH_FETCH);
+                    let hashes = decode_hash_list(&raw, MAX_HASH_FETCH)
+                        .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     for &hash in &hashes {
                         p.mark_block(hash);
                     }
@@ -979,9 +838,7 @@ mod integrated {
 
                 NEW_BLOCK_MSG => {
                     let raw = msg.read_all();
-                    let item = first_rlp_item(&raw)
-                        .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
-                    let mut detailed = decode_detailed_momentum(item)
+                    let mut detailed = decode_detailed_momentum(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
                     ensure_momentum_wire_cache(&mut detailed.momentum);
 
@@ -1005,9 +862,7 @@ mod integrated {
 
                 TX_MSG => {
                     let raw = msg.read_all();
-                    let item = first_rlp_item(&raw)
-                        .map_err(|err| err_resp(ErrCode::Decode, format!("msg {msg}: {err}")))?;
-                    let txs = decode_account_blocks(item)
+                    let txs = decode_account_blocks(&raw)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("msg {msg}: {err}")))?;
                     for tx in &txs {
                         p.mark_transaction(tx.hash);

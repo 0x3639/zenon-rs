@@ -20,6 +20,7 @@ use zenon_common::define_error;
 use zenon_common::rlp::RlpError;
 use zenon_common::types::HashHeight;
 use zenon_p2p::peer_error::P2pError;
+use zenon_p2p::{disc_reason_for_error, DiscReason};
 use zenon_store::StoreError;
 use zenon_vm::verifier::VerifierError;
 use zenon_vm::{AutoReceiveMismatchError, VmError, VmExecError};
@@ -210,6 +211,28 @@ impl ProtocolError {
         Self::UncommittedBody {
             momentum,
             cause: Box::new(cause),
+        }
+    }
+
+    /// The reason a peer is given when this error ends its session.
+    pub fn disc_reason(&self) -> DiscReason {
+        match self {
+            Self::Wire { code, .. } => match code {
+                ErrCode::ProtocolVersionMismatch => DiscReason::INCOMPATIBLE_VERSION,
+                ErrCode::SuspendedPeer | ErrCode::RequestBudgetExceeded => DiscReason::USELESS_PEER,
+                ErrCode::MsgTooLarge
+                | ErrCode::Decode
+                | ErrCode::InvalidMsgCode
+                | ErrCode::NetworkIdMismatch
+                | ErrCode::GenesisBlockMismatch
+                | ErrCode::NoStatusMsg
+                | ErrCode::ExtraStatusMsg => DiscReason::PROTOCOL_ERROR,
+            },
+            Self::PeerQuarantined => DiscReason::USELESS_PEER,
+            Self::AlreadyRegistered => DiscReason::ALREADY_CONNECTED,
+            Self::ShuttingDown => DiscReason::QUITTING,
+            Self::P2p(err) => disc_reason_for_error(err),
+            _ => DiscReason::SUBPROTOCOL_ERROR,
         }
     }
 

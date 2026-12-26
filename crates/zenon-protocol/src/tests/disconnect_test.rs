@@ -1,0 +1,321 @@
+//! What ends a peer's session and the reason it is told (go-zenon-v1
+//! `internal/protocol/manager.go` `HandlePeer` / `handleMessage`).
+
+use std::sync::Arc;
+
+use tokio::time::{timeout, Duration};
+use zenon_common::types::{Hash, ZERO_HASH};
+use zenon_nom::{
+    encode_account_blocks, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
+    DetailedMomentum, Momentum,
+};
+use zenon_p2p::{
+    disc_reason_for_error, msg_pipe, DiscReason, Msg, MsgPipeRw, MsgReader, MsgWriter,
+};
+
+use crate::downloader::MAX_HASH_FETCH;
+use crate::handler::ProtocolManager;
+use crate::interfaces::{ChainBridge, ChainManager};
+use crate::protocol::{
+    encode_hash_list, GetBlockHashesData, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
+    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG,
+    NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG,
+};
+use crate::tests::announce_test::{linked_chain, MemChain};
+use crate::tests::{StubChainBridge, StubP2pPeer};
+
+fn status() -> StatusData {
+    StatusData {
+        protocol_version: 61,
+        network_id: 1,
+        td: 0,
+        current_block: ZERO_HASH,
+        genesis_block: ZERO_HASH,
+    }
+}
+
+/// Ends with the reason the peer is told.
+type Session = tokio::task::JoinHandle<DiscReason>;
+
+/// Runs the subprotocol for node 1. As in the p2p layers, the first of a requested
+/// disconnect and the end of the subprotocol decides the reason, and the connection is
+/// closed then.
+fn run(pm: &ProtocolManager) -> (Arc<MsgPipeRw>, Session) {
+    let (app, net) = msg_pipe();
+    let run = Arc::clone(&pm.sub_protocols[0].run);
+    let (peer, mut requested) = StubP2pPeer::with_disconnect(1, None);
+    let session = tokio::spawn(async move {
+        let result = run(peer, Arc::clone(&net) as _).await;
+        net.close();
+        requested.try_recv().unwrap_or_else(|_| {
+            disc_reason_for_error(&result.expect_err("session ended without an error"))
+        })
+    });
+    (app, session)
+}
+
+/// Runs the subprotocol against a remote that sends `first` as its first message.
+async fn start(first: Msg) -> (Arc<ProtocolManager>, Arc<MsgPipeRw>, Session) {
+    start_on(Arc::new(StubChainBridge), first).await
+}
+
+async fn start_on(
+    chain: Arc<dyn ChainBridge>,
+    first: Msg,
+) -> (Arc<ProtocolManager>, Arc<MsgPipeRw>, Session) {
+    let pm = ProtocolManager::new(1, 1, chain);
+    let (app, session) = run(&pm);
+    let mut ours = app.read_msg().await.expect("status");
+    assert_eq!(ours.code, STATUS_MSG);
+    ours.read_all();
+    let _ = app.write_msg(first).await;
+    (pm, app, session)
+}
+
+async fn reason_of(session: Session) -> DiscReason {
+    timeout(Duration::from_secs(5), session)
+        .await
+        .expect("the session went on")
+        .unwrap()
+}
+
+/// The reason the session ends with after the messages, or `None` if it goes on.
+async fn after(msgs: Vec<Msg>) -> Option<DiscReason> {
+    let (pm, app, session) = start(Msg::from_bytes(STATUS_MSG, status().rlp_encode())).await;
+    let reader = tokio::spawn({
+        let app = Arc::clone(&app);
+        async move {
+            while let Ok(mut msg) = app.read_msg().await {
+                msg.read_all();
+            }
+        }
+    });
+    for msg in msgs {
+        let _ = app.write_msg(msg).await;
+    }
+    // An empty transaction list, taken only if the session went on.
+    let goes_on = app.write_msg(Msg::from_bytes(TX_MSG, vec![0xc0])).await;
+    let reason = if goes_on.is_ok() {
+        app.close();
+        let _ = timeout(Duration::from_secs(5), session).await;
+        None
+    } else {
+        Some(reason_of(session).await)
+    };
+    app.close();
+    let _ = reader.await;
+    pm.stop().await;
+    reason
+}
+
+fn momentum() -> DetailedMomentum {
+    let mut m = Momentum {
+        height: 5,
+        ..Default::default()
+    };
+    m.hash = m.compute_hash();
+    DetailedMomentum::new(m, Vec::new())
+}
+
+/// One well-formed message per code a peer may send after the handshake.
+fn well_formed() -> Vec<(u64, Vec<u8>)> {
+    let mut block = AccountBlock {
+        height: 1,
+        ..Default::default()
+    };
+    block.hash = block.compute_hash();
+    let hashes = encode_hash_list(&[Hash::new(b"a"), Hash::new(b"b")]);
+    let by_hash = GetBlockHashesData {
+        hash: Hash::new(b"a"),
+        amount: 1,
+    };
+    let by_number = GetBlockHashesFromNumberData {
+        number: 1,
+        amount: 1,
+    };
+    vec![
+        (NEW_BLOCK_HASHES_MSG, hashes.clone()),
+        (TX_MSG, encode_account_blocks(&[block]).unwrap()),
+        (GET_BLOCK_HASHES_MSG, by_hash.rlp_encode()),
+        (BLOCK_HASHES_MSG, hashes.clone()),
+        (GET_BLOCKS_MSG, hashes),
+        (
+            BLOCKS_MSG,
+            encode_detailed_momentums(&[momentum()]).unwrap(),
+        ),
+        (
+            NEW_BLOCK_MSG,
+            encode_detailed_momentum(&momentum()).unwrap(),
+        ),
+        (GET_BLOCK_HASHES_FROM_NUMBER_MSG, by_number.rlp_encode()),
+    ]
+}
+
+#[tokio::test]
+async fn malformed_messages_are_a_breach_of_protocol() {
+    for (code, good) in well_formed() {
+        assert_eq!(
+            after(vec![Msg::from_bytes(code, good.clone())]).await,
+            None,
+            "well-formed message {code}"
+        );
+
+        let mut trailing = good.clone();
+        trailing.push(0x00);
+        let mut cut = good.clone();
+        cut.pop();
+        for (what, raw) in [
+            ("trailing byte", trailing),
+            ("cut short", cut),
+            ("empty", Vec::new()),
+            ("a string", vec![0x81, 0xff]),
+            ("a list with a short string", vec![0xc2, 0x81, 0xff]),
+        ] {
+            assert_eq!(
+                after(vec![Msg::from_bytes(code, raw)]).await,
+                Some(DiscReason::PROTOCOL_ERROR),
+                "message {code}: {what}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unexpected_codes_are_a_breach_of_protocol() {
+    for code in [STATUS_MSG, 9, 15] {
+        let raw = status().rlp_encode();
+        assert_eq!(
+            after(vec![Msg::from_bytes(code, raw)]).await,
+            Some(DiscReason::PROTOCOL_ERROR),
+            "code {code}"
+        );
+    }
+}
+
+/// Hash lists are decoded up to the number of hashes used; what follows inside the
+/// list is not looked at.
+#[tokio::test]
+async fn hash_lists_are_decoded_up_to_the_limit() {
+    for (code, limit) in [
+        (NEW_BLOCK_HASHES_MSG, MAX_HASH_FETCH),
+        (BLOCK_HASHES_MSG, MAX_HASH_FETCH),
+        (GET_BLOCKS_MSG, 256),
+    ] {
+        let list = |hashes: usize| {
+            let mut body: Vec<u8> = Vec::new();
+            for i in 0..hashes as u32 {
+                body.push(0xa0);
+                body.extend_from_slice(&Hash::new(&i.to_be_bytes()).0);
+            }
+            body.push(0xc0); // not a hash
+            let mut raw = Vec::new();
+            zenon_common::rlp::encode_list_header(body.len(), &mut raw);
+            raw.extend_from_slice(&body);
+            Msg::from_bytes(code, raw)
+        };
+        assert_eq!(after(vec![list(limit)]).await, None, "message {code}");
+        assert_eq!(
+            after(vec![list(limit - 1)]).await,
+            Some(DiscReason::PROTOCOL_ERROR),
+            "message {code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handshake_mismatches_have_their_reason() {
+    let chain = MemChain::new(&linked_chain(1));
+    let genesis = ChainManager::status(&*chain).2;
+    let status = || StatusData {
+        genesis_block: genesis,
+        ..status()
+    };
+    let reply = |s: StatusData| Msg::from_bytes(STATUS_MSG, s.rlp_encode());
+    let mut trailing = status().rlp_encode();
+    trailing.push(0x00);
+    for (what, first, want) in [
+        (
+            "version",
+            reply(StatusData {
+                protocol_version: 60,
+                ..status()
+            }),
+            DiscReason::INCOMPATIBLE_VERSION,
+        ),
+        // The version is judged first.
+        (
+            "version and genesis",
+            reply(StatusData {
+                protocol_version: 60,
+                genesis_block: Hash::new(b"other"),
+                ..status()
+            }),
+            DiscReason::INCOMPATIBLE_VERSION,
+        ),
+        (
+            "network",
+            reply(StatusData {
+                network_id: 2,
+                ..status()
+            }),
+            DiscReason::PROTOCOL_ERROR,
+        ),
+        (
+            "genesis",
+            reply(StatusData {
+                genesis_block: Hash::new(b"other"),
+                ..status()
+            }),
+            DiscReason::PROTOCOL_ERROR,
+        ),
+        (
+            "no status",
+            Msg::from_bytes(TX_MSG, vec![0xc0]),
+            DiscReason::PROTOCOL_ERROR,
+        ),
+        (
+            "undecodable",
+            Msg::from_bytes(STATUS_MSG, vec![0xc0]),
+            DiscReason::PROTOCOL_ERROR,
+        ),
+        (
+            "trailing byte",
+            Msg::from_bytes(STATUS_MSG, trailing),
+            DiscReason::PROTOCOL_ERROR,
+        ),
+    ] {
+        let (pm, app, session) = start_on(chain.clone(), first).await;
+        assert_eq!(reason_of(session).await, want, "{what}");
+        app.close();
+        pm.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn refused_peers_are_told_why() {
+    let first = || Msg::from_bytes(STATUS_MSG, status().rlp_encode());
+    let (pm, app, session) = start(first()).await;
+    pm.start();
+    let id = zenon_p2p::Peer::id(&*StubP2pPeer::new(1)).to_string();
+    timeout(Duration::from_secs(5), async {
+        while pm.peers.peer(&id).is_none() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("not admitted");
+
+    // The same node again.
+    let (again, second) = run(&pm);
+    let mut ours = again.read_msg().await.unwrap();
+    ours.read_all();
+    let _ = again.write_msg(first()).await;
+    assert_eq!(reason_of(second).await, DiscReason::ALREADY_CONNECTED);
+
+    app.close();
+    let _ = session.await;
+    pm.quarantine.add(&id);
+    let (_refused, third) = run(&pm);
+    assert_eq!(reason_of(third).await, DiscReason::USELESS_PEER);
+    pm.stop().await;
+}

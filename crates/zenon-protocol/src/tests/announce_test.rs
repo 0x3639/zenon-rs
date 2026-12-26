@@ -216,7 +216,7 @@ impl RemotePeer {
                         let _ = app_r.write_msg(reply).await;
                     }
                     GET_BLOCKS_MSG => {
-                        let wanted = decode_hash_list(&raw).unwrap();
+                        let wanted = decode_hash_list(&raw, usize::MAX).unwrap();
                         let _ = asked_tx.send(wanted.clone());
                         let Some(chain) = &serves else { continue };
                         let blocks: Vec<Arc<DetailedMomentum>> = chain

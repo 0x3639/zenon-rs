@@ -2,6 +2,7 @@
 //! `protocol/*_test.go` suites).
 
 pub(crate) mod announce_test;
+mod disconnect_test;
 pub mod handler_broadcast_test;
 pub mod handler_budget_test;
 pub mod handler_getblocks_test;
