@@ -333,6 +333,11 @@ fn remove_token_pair_matches_go() {
     replay_cases(&["151_"]);
 }
 
+#[test]
+fn redeem_matches_go() {
+    replay_cases(&["154_", "155_"]);
+}
+
 /// Sites go-zenon-v1 deliberately leaves wrapping modulo 2^256, spork on or off.
 #[test]
 fn unhardened_sites_still_wrap() {
