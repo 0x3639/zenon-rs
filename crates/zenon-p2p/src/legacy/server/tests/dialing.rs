@@ -4,9 +4,6 @@ use super::*;
 use crate::discover::clock::TestClock;
 use crate::peer_error::encode_disc_reason;
 
-/// Long enough for something that must not happen to happen.
-const QUIET: Duration = Duration::from_millis(50);
-
 /// Records `nodes` as bonded in the identity store at `dir`.
 fn store_bonds(dir: &str, nodes: &[Node]) {
     let limits = NodeDbLimits::default();

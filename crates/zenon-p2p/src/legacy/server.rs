@@ -9,18 +9,19 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
-use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio::time::{interval, timeout, timeout_at, MissedTickBehavior};
 
 use zenon_common::crypto::keccak256;
 use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zinfo, zwarn};
 
+use super::admission::{Admission, Pending};
 use super::dial::{wanted_peers, will_recur, Dials, DIAL_INTERVAL, DIAL_TIMEOUT, MAX_ACTIVE_DIALS};
 use super::metrics::{MeteredStream, TrafficMeters};
 use super::nat::{self, Nat};
@@ -85,6 +86,7 @@ pub struct LegacyServerConfig {
     /// See [`wanted_peers`].
     pub min_peers: usize,
     pub max_peers: usize,
+    /// Bounds the handshakes of accepted connections. As many connections more wait for theirs.
     pub max_pending_peers: usize,
     pub discovery: bool,
     pub name: String,
@@ -96,7 +98,7 @@ pub struct LegacyServerConfig {
     pub nat: Option<Arc<dyn Nat>>,
     /// How often the server looks for peers.
     pub dial_interval: Duration,
-    /// Bounds both handshakes of a connection together.
+    /// Bounds both handshakes of a connection together, for an accepted one from the accept on.
     pub handshake_timeout: Duration,
     pub clock: Arc<dyn Clock>,
     pub new_peer_hook: Option<NewPeerHook>,
@@ -222,7 +224,7 @@ impl LegacyServer {
             self_node,
             listen_addr,
             state: Mutex::new(State::default()),
-            pending_slots: Arc::new(Semaphore::new(cfg.max_pending_peers)),
+            admission: Admission::new(cfg.max_pending_peers),
             dial_slots: Semaphore::new(MAX_ACTIVE_DIALS),
             tasks: TaskGroup::new(),
             meters: TrafficMeters::new(),
@@ -301,7 +303,7 @@ struct Running {
     self_node: Node,
     listen_addr: SocketAddr,
     state: Mutex<State>,
-    pending_slots: Arc<Semaphore>,
+    admission: Arc<Admission>,
     dial_slots: Semaphore,
     tasks: TaskGroup,
     meters: Arc<TrafficMeters>,
@@ -326,27 +328,45 @@ impl Running {
         self.tasks.wait().await;
     }
 
+    /// Never waits for a handshake, so that a connection which cannot have one is closed at once
+    /// instead of holding up those behind it.
     async fn accept_loop(self: Arc<Self>, mut listener: impl InboundListener) {
         loop {
-            let next = async {
-                let slot = Arc::clone(&self.pending_slots).acquire_owned().await;
-                (slot, listener.accept_conn().await)
-            };
-            let (slot, accepted) = tokio::select! {
+            let accepted = tokio::select! {
                 biased;
                 _ = self.tasks.closing.cancelled() => return,
-                next = next => next,
+                accepted = listener.accept_conn() => accepted,
             };
             let Ok((stream, addr)) = accepted else {
                 // Errors report on one connection or on a shortage that will pass.
                 tokio::task::yield_now().await;
                 continue;
             };
-            let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
-            let running = Arc::clone(&self);
-            self.tasks.spawn(async move {
-                running.run_conn(stream, addr, None, slot).await;
-            });
+            if let Some(pending) = self.admission.enter(addr.ip()) {
+                let deadline = Instant::now() + self.cfg.handshake_timeout;
+                let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+                let running = Arc::clone(&self);
+                self.tasks
+                    .spawn(async move { running.receive(stream, addr, deadline, pending).await });
+            }
+        }
+    }
+
+    /// Runs an accepted connection. Waiting for a slot counts as part of its handshakes.
+    async fn receive(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        addr: SocketAddr,
+        deadline: Instant,
+        mut pending: Pending,
+    ) {
+        let ready = tokio::select! {
+            biased;
+            _ = self.tasks.closing.cancelled() => return,
+            ready = timeout_at(deadline.into(), pending.slot()) => ready,
+        };
+        if ready.is_ok() {
+            self.run_conn(stream, addr, None, deadline, pending).await;
         }
     }
 
@@ -443,24 +463,25 @@ impl Running {
         let Some((_slot, stream)) = connected else {
             return false;
         };
-        self.run_conn(stream, addr, Some(node), ()).await
+        let deadline = Instant::now() + self.cfg.handshake_timeout;
+        self.run_conn(stream, addr, Some(node), deadline, ()).await
     }
 
-    /// Runs the handshakes and, if the peer is admitted, its session. `pending` is what the
-    /// connection holds until then. Returns whether the peer was admitted.
+    /// Runs the handshakes, which have to end by `deadline`, and, if the peer is admitted, its
+    /// session. `pending` is what the connection holds until then. Returns whether the peer was admitted.
     async fn run_conn(
         self: &Arc<Self>,
         stream: TcpStream,
         addr: SocketAddr,
         dest: Option<&Node>,
+        deadline: Instant,
         pending: impl Send,
     ) -> bool {
         let _ = stream.set_nodelay(true);
         let inbound = dest.is_none();
         let stream = MeteredStream::new(stream, Arc::clone(&self.meters), inbound);
         let (r, w) = tokio::io::split(stream);
-        let transport: Arc<dyn Transport> =
-            Rlpx::new_with_handshake_timeout(r, w, self.cfg.handshake_timeout);
+        let transport: Arc<dyn Transport> = Rlpx::with_handshake_deadline(r, w, deadline);
         let admission = async {
             let conn = self.shake_hands(&transport, dest, addr).await;
             match conn.and_then(|conn| self.admit(conn)) {
@@ -640,7 +661,7 @@ async fn bind_tcp_listener(laddr: &str) -> io::Result<TcpListener> {
 mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{Instant, SystemTime};
+    use std::time::SystemTime;
 
     use zenon_common::cancel::CancellationToken;
     use zenon_common::fs_lock::ScratchDir;
@@ -661,6 +682,8 @@ mod tests {
     mod dialing;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Long enough for something that must not happen to happen.
+    const QUIET: Duration = Duration::from_millis(50);
 
     fn config() -> LegacyServerConfig {
         LegacyServerConfig {

@@ -1,5 +1,6 @@
 //! Legacy devp2p/RLPx networking stack (`p2p/legacy/`).
 
+mod admission;
 pub mod dial;
 pub mod metrics;
 pub mod nat;

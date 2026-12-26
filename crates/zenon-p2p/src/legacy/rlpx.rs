@@ -753,15 +753,16 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     pub fn new(reader: R, writer: W) -> Arc<Self> {
-        Self::new_with_handshake_timeout(reader, writer, HANDSHAKE_TIMEOUT)
+        Self::with_handshake_deadline(reader, writer, Instant::now() + HANDSHAKE_TIMEOUT)
     }
 
-    pub(crate) fn new_with_handshake_timeout(reader: R, writer: W, timeout: Duration) -> Arc<Self> {
+    /// Both handshakes have to end by `deadline`.
+    pub(crate) fn with_handshake_deadline(reader: R, writer: W, deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             reader: Mutex::new(ReadState::Raw(reader)),
             writer: Mutex::new(WriteState::Raw(writer)),
             max_frame_size: SyncMutex::new(None),
-            handshake_deadline: Instant::now() + timeout,
+            handshake_deadline: deadline,
             closed: CancellationToken::new(),
         })
     }
@@ -1638,7 +1639,8 @@ mod tests {
         let (r2, w2) = tokio::io::split(c2);
 
         // Give the initiator a tight 140ms shared budget across BOTH handshakes.
-        let init_rlpx = Rlpx::new_with_handshake_timeout(r1, w1, Duration::from_millis(140));
+        let init_rlpx =
+            Rlpx::with_handshake_deadline(r1, w1, Instant::now() + Duration::from_millis(140));
         let resp_rlpx = Rlpx::new(r2, w2);
 
         let resp_key_c = resp_key.clone();
