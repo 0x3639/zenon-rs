@@ -65,6 +65,17 @@ pub(crate) struct RequestOp {
     pub pending_sub: Option<ClientSubEntry>,
 }
 
+/// What a method name stands for.
+enum Target<'a> {
+    /// Subscribes to a stream of `namespace`, whose streams take up to `max_args` arguments.
+    Subscribe {
+        namespace: &'a str,
+        max_args: usize,
+    },
+    Unsubscribe,
+    Method(Callback),
+}
+
 struct CallProc {
     ctx: RpcContext,
     notifiers: Vec<Arc<Notifier>>,
@@ -377,37 +388,48 @@ impl Handler {
         method: &str,
         params: Params,
     ) -> Result<RawJson, RpcCallError> {
+        let Some(target) = self.target(method) else {
+            return Err(RpcCallError::method_not_found(method));
+        };
+        if let Some(refusal) = &cp.refusal {
+            return Err(refusal.clone());
+        }
+        cp.ctx.check()?;
+        match target {
+            Target::Subscribe {
+                namespace,
+                max_args,
+            } => {
+                let (cb, args) = self.requested_subscription(namespace, max_args, &params)?;
+                self.handle_subscribe(cp, namespace, method, &cb, args)
+                    .await
+            }
+            Target::Unsubscribe => self.handle_unsubscribe(&params),
+            Target::Method(cb) => {
+                let outcome = cb.call_method(cp.ctx.clone(), method, params).await;
+                self.metrics.inc_request(outcome.is_ok());
+                outcome
+            }
+        }
+    }
+
+    fn target<'a>(&self, method: &'a str) -> Option<Target<'a>> {
         // The namespace that `method` subscribes to or unsubscribes from, if it has any streams.
         let streams = |suffix: &str| {
             let namespace = method.strip_suffix(suffix)?;
             let max_args = self.reg.max_subscription_args(namespace)?;
             Some((namespace, max_args))
         };
-        if let Some(refusal) = &cp.refusal {
-            let exists = streams(SUBSCRIBE_METHOD_SUFFIX).is_some()
-                || streams(UNSUBSCRIBE_METHOD_SUFFIX).is_some()
-                || self.reg.callback(method).is_some();
-            return Err(match exists {
-                true => refusal.clone(),
-                false => RpcCallError::method_not_found(method),
+        if let Some((namespace, max_args)) = streams(SUBSCRIBE_METHOD_SUFFIX) {
+            return Some(Target::Subscribe {
+                namespace,
+                max_args,
             });
         }
-        if let Some((namespace, max_args)) = streams(SUBSCRIBE_METHOD_SUFFIX) {
-            let (cb, args) = self.requested_subscription(namespace, max_args, &params)?;
-            return self
-                .handle_subscribe(cp, namespace, method, &cb, args)
-                .await;
-        }
         if streams(UNSUBSCRIBE_METHOD_SUFFIX).is_some() {
-            return self.handle_unsubscribe(&params);
+            return Some(Target::Unsubscribe);
         }
-        let Some(cb) = self.reg.callback(method) else {
-            return Err(RpcCallError::method_not_found(method));
-        };
-        cp.ctx.check()?;
-        let outcome = cb.call_method(cp.ctx.clone(), method, params).await;
-        self.metrics.inc_request(outcome.is_ok());
-        outcome
+        self.reg.callback(method).map(Target::Method)
     }
 
     /// Finds the subscription that a subscribe call names in argument 0, and its arguments.

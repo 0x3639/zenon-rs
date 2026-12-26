@@ -212,38 +212,94 @@ impl RpcService for HoldSvc {
     }
 }
 
+const HOLD_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"hold.call"}"#;
+
+/// A server with [`HoldSvc`], the calls that start on it, and what lets one go.
+#[allow(clippy::type_complexity)]
+fn hold_server() -> (
+    Arc<Server>,
+    mpsc::UnboundedReceiver<RpcContext>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let srv = Server::new();
+    let (started, calls) = mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let release_by = Arc::new(Mutex::new(released));
+    let service = HoldSvc {
+        started,
+        release: release_by,
+    };
+    srv.register_name("hold", &service).unwrap();
+    (srv, calls, release)
+}
+
+async fn send_hold_call(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{HOLD_CALL}",
+        HOLD_CALL.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    client
+}
+
+async fn wait_for_end(ctx: &RpcContext) {
+    tokio::time::timeout(Duration::from_secs(5), ctx.cancel.cancelled())
+        .await
+        .expect("the context of the call ends");
+}
+
+#[tokio::test]
+async fn test_a_half_closed_http_client_gets_the_result_of_its_call() {
+    let (srv, mut calls, release) = hold_server();
+    let (addr, server_task) = spawn_handler(RpcHttpHandler(srv)).await;
+    let mut client = send_hold_call(addr).await;
+    let ctx = calls.recv().await.unwrap();
+    client.shutdown().await.unwrap();
+    wait_for_end(&ctx).await;
+    ctx.check_reader().expect("the client still reads");
+    release.send(()).unwrap();
+    let (status, _, body) = read_raw_response(&mut client, Duration::from_secs(5)).await;
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"], json!("done"));
+    server_task.abort();
+}
+
+/// A server that is forced to stop drops the requests it still serves.
+#[tokio::test]
+async fn test_nobody_reads_the_reply_to_a_dropped_http_request() {
+    let (srv, mut calls, release) = hold_server();
+    let req = Request::builder()
+        .method(Method::POST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(HOLD_CALL))
+        .unwrap();
+    let served = tokio::spawn(async move { serve_http(&srv, req).await });
+    let ctx = calls.recv().await.unwrap();
+    ctx.check().expect("the call is served");
+    ctx.check_reader().expect("somebody waits for the reply");
+    served.abort();
+    assert!(served.await.unwrap_err().is_cancelled());
+    ctx.check().unwrap_err();
+    ctx.check_reader().unwrap_err();
+    release.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn test_http_call_keeps_its_slot_after_a_reset() {
     // go-zenon-v1 `serveHTTP` gives the slot back when the handler returns. A client that resets
     // its connection must not get another call past the limit while this one still runs.
-    let srv = Server::new();
+    let (srv, mut calls, release) = hold_server();
     srv.set_max_concurrent_http_requests(1);
-    let (started, mut calls) = mpsc::unbounded_channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let release_by = Arc::new(Mutex::new(released));
-    srv.register_name(
-        "hold",
-        &HoldSvc {
-            started,
-            release: release_by,
-        },
-    )
-    .unwrap();
     let (addr, server_task) = spawn_handler(RpcHttpHandler(Arc::clone(&srv))).await;
 
-    let call = r#"{"jsonrpc":"2.0","id":1,"method":"hold.call"}"#;
-    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!(
-        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{call}",
-        call.len()
-    );
-    client.write_all(request.as_bytes()).await.unwrap();
+    let client = send_hold_call(addr).await;
     let ctx = calls.recv().await.unwrap();
     client.set_zero_linger().unwrap();
     drop(client);
-    tokio::time::timeout(Duration::from_secs(5), ctx.cancel.cancelled())
-        .await
-        .expect("the reset ends the context of the call");
+    wait_for_end(&ctx).await;
+    ctx.check_reader().expect_err("nobody can read the reply");
 
     // What the server does about the reset, it does at once.
     tokio::time::sleep(Duration::from_millis(50)).await;

@@ -14,7 +14,7 @@ use crate::rpc::server::{RpcCallError, RpcContext};
 pub const MAX_OVERSIZED_MOMENTUMS: usize = 64;
 
 /// How long a waiting call sleeps before it looks at its own cancellation again.
-const WAIT_SLICE: Duration = Duration::from_millis(20);
+pub(crate) const WAIT_SLICE: Duration = Duration::from_millis(20);
 
 /// Outcome of one scan: the encoded item, or `None` for a momentum over the size limit.
 /// Unset when the scan was abandoned, so that a waiting call takes it over.

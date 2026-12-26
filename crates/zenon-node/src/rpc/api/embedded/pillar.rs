@@ -19,7 +19,7 @@ use zenon_common::math::{WireInt, I512};
 use zenon_chain::Chain;
 use zenon_common::bytes::string_to_wire_int;
 use zenon_common::params::ProtocolParams;
-use zenon_common::sync::Mutex;
+use zenon_common::sync::{Condvar, Mutex};
 use zenon_common::types::{Address, HashHeight, PILLAR_CONTRACT, ZNN_TOKEN_STANDARD};
 use zenon_consensus::{Consensus, ConsensusError, EpochStats};
 use zenon_nom::Momentum;
@@ -30,10 +30,13 @@ use crate::rpc::api::embedded::shared::{
     get_uncollected_reward, RewardHistoryList,
 };
 use crate::rpc::api::errors::check_page_size;
+use crate::rpc::api::oversized::WAIT_SLICE;
 use crate::rpc::api::utils::{
     get_range, ChainFrontier, FrontierContext, FrontierSource, ToWire, RPC_MAX_PAGE_SIZE,
 };
-use crate::rpc::server::{decode_arg, decode_params, RpcCallError, RpcService, ServiceBuilder};
+use crate::rpc::server::{
+    decode_arg, decode_params, RpcCallError, RpcContext, RpcService, ServiceBuilder,
+};
 use crate::zenon::Zenon;
 
 pub const PILLAR_ACTIVE: u8 = 1;
@@ -206,13 +209,51 @@ struct PillarRecords {
 /// What was computed at the frontier that was asked for last.
 #[derive(Default)]
 struct PerFrontier<T> {
-    last: Mutex<(HashHeight, Arc<Mutex<Option<T>>>)>,
+    last: Mutex<(HashHeight, Arc<Shared<T>>)>,
+}
+
+/// A value that one of those who ask for it computes for all.
+struct Shared<T> {
+    stage: Mutex<Stage<T>>,
+    settled: Condvar,
+}
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Self {
+            stage: Mutex::new(Stage::Unknown),
+            settled: Condvar::new(),
+        }
+    }
+}
+
+enum Stage<T> {
+    Unknown,
+    BeingComputed,
+    Known(T),
+}
+
+/// Wakes those who wait for a computation on every path out of it, a panic included. If it had no
+/// result, one of them computes.
+struct Landing<'a, T>(&'a Shared<T>);
+
+impl<T> Drop for Landing<'_, T> {
+    fn drop(&mut self) {
+        let mut stage = self.0.stage.lock();
+        if matches!(*stage, Stage::BeingComputed) {
+            *stage = Stage::Unknown;
+        }
+        drop(stage);
+        self.0.settled.notify_all();
+    }
 }
 
 impl<T: Clone> PerFrontier<T> {
-    /// Everybody who asks at one frontier shares one computation, and waits for it if need be.
+    /// Everybody who asks at one frontier shares one computation, and waits for it if need be. The
+    /// wait of `call` ends when nobody can read its reply anymore.
     fn get(
         &self,
+        call: &RpcContext,
         frontier: HashHeight,
         compute: impl FnOnce() -> Result<T, RpcCallError>,
     ) -> Result<T, RpcCallError> {
@@ -223,12 +264,22 @@ impl<T: Clone> PerFrontier<T> {
             }
             Arc::clone(&last.1)
         };
-        let mut shared = shared.lock();
-        if let Some(known) = &*shared {
-            return Ok(known.clone());
+        let mut stage = shared.stage.lock();
+        loop {
+            match &*stage {
+                Stage::Unknown => break,
+                Stage::BeingComputed => {}
+                Stage::Known(known) => return Ok(known.clone()),
+            }
+            call.check_reader()?;
+            shared.settled.wait_for(&mut stage, WAIT_SLICE);
         }
+        *stage = Stage::BeingComputed;
+        drop(stage);
+
+        let _landing = Landing(&shared);
         let computed = compute()?;
-        *shared = Some(computed.clone());
+        *shared.stage.lock() = Stage::Known(computed.clone());
         Ok(computed)
     }
 }
@@ -242,6 +293,8 @@ pub struct PillarApi {
     source: Arc<dyn FrontierSource>,
     rankings: Arc<PerFrontier<Ranking>>,
     records: Arc<PerFrontier<Arc<PillarRecords>>>,
+    /// The call being served.
+    call: RpcContext,
 }
 
 impl PillarApi {
@@ -257,7 +310,13 @@ impl PillarApi {
             source,
             rankings: Arc::default(),
             records: Arc::default(),
+            call: RpcContext::default(),
         }
+    }
+
+    pub fn with_context(mut self, call: RpcContext) -> Self {
+        self.call = call;
+        self
     }
 
     pub fn get_deposited_qsr(&self, address: Address) -> Result<String, RpcCallError> {
@@ -300,9 +359,9 @@ impl PillarApi {
     /// The ranking at the frontier, with what the pool is about to change.
     fn ranking(&self) -> Result<Ranking, RpcCallError> {
         match self.source.committed_context(PILLAR_CONTRACT)? {
-            Some((frontier, ctx)) => self
-                .rankings
-                .get(frontier.identifier(), || self.rank(&frontier, &ctx)),
+            Some((frontier, ctx)) => self.rankings.get(&self.call, frontier.identifier(), || {
+                self.rank(&frontier, &ctx)
+            }),
             None => {
                 let (frontier, ctx) = self.source.frontier_context(PILLAR_CONTRACT)?;
                 self.rank(&frontier, &ctx)
@@ -328,9 +387,9 @@ impl PillarApi {
     /// The records take longer than the rest and do not depend on the pool, so they are shared
     /// even where a ranking is not.
     fn rank(&self, frontier: &Momentum, ctx: &FrontierContext) -> Result<Ranking, RpcCallError> {
-        let records = self
-            .records
-            .get(frontier.identifier(), || self.read_records(frontier))?;
+        let records = self.records.get(&self.call, frontier.identifier(), || {
+            self.read_records(frontier)
+        })?;
 
         let mut pillars: Vec<PillarInfo> = Listing::pillars()
             .collect(&*ctx.storage())?
@@ -538,25 +597,26 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method("getAll", move |_ctx, params| {
+        builder.method("getAll", move |ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
+            let api = api.clone().with_context(ctx);
             api.get_all(page_index, page_size)
         });
 
         let api = self.clone();
-        builder.method("getByOwner", move |_ctx, params| {
+        builder.method("getByOwner", move |ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
-            api.get_by_owner(addr)
+            api.clone().with_context(ctx).get_by_owner(addr)
         });
 
         let api = self.clone();
-        builder.method("getByName", move |_ctx, params| {
+        builder.method("getByName", move |ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let name: String = decode_arg(&args, 0)?;
-            api.get_by_name(&name)
+            api.clone().with_context(ctx).get_by_name(&name)
         });
 
         let api = self.clone();
@@ -596,9 +656,11 @@ impl RpcService for PillarApi {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
     use std::time::SystemTime;
 
     use zenon_chain::CacheReader;
+    use zenon_common::cancel::CancellationToken;
     use zenon_common::math::U256;
     use zenon_common::types::Hash;
     use zenon_consensus::chain_ticker::ConsensusMomentumStore;
@@ -716,7 +778,7 @@ mod tests {
         };
         let get = || {
             asked.fetch_add(1, Ordering::AcqRel);
-            api.rankings.get(at.identifier(), rank).unwrap()
+            api.rankings.get(&api.call, at.identifier(), rank).unwrap()
         };
         let rankings: Vec<Ranking> = std::thread::scope(|scope| {
             let callers: Vec<_> = (0..CALLERS).map(|_| scope.spawn(get)).collect();
@@ -784,13 +846,81 @@ mod tests {
     #[test]
     fn a_failed_ranking_is_not_kept() {
         let cache = PerFrontier::<Ranking>::default();
-        let failed = cache.get(frontier(1), || Err(RpcCallError::default_code("no luck")));
+        let call = RpcContext::default();
+        let failed = cache.get(&call, frontier(1), || {
+            Err(RpcCallError::default_code("no luck"))
+        });
         assert_eq!(failed.unwrap_err().message(), "no luck");
-        let ranking = cache.get(frontier(1), || Ok(Arc::default())).unwrap();
-        let kept = cache.get(frontier(1), || panic!("is known")).unwrap();
-        assert!(Arc::ptr_eq(&kept, &ranking));
+        let ranking = cache.get(&call, frontier(1), || Ok(Arc::default()));
+        let ranking = ranking.unwrap();
+        let kept = cache.get(&call, frontier(1), || panic!("is known"));
+        assert!(Arc::ptr_eq(&kept.unwrap(), &ranking));
 
-        let next = cache.get(frontier(2), || Err(RpcCallError::default_code("no luck")));
+        let next = cache.get(&call, frontier(2), || {
+            Err(RpcCallError::default_code("no luck"))
+        });
         assert!(next.is_err(), "another frontier has another ranking");
+    }
+
+    /// As in go-zenon-v1 a call that has ended still waits as long as its client may read the
+    /// reply. Without such a client it would only keep a thread from others.
+    #[test]
+    fn a_call_waits_for_a_ranking_until_nobody_can_read_it() {
+        let cache = PerFrontier::<u32>::default();
+        let half_closed = RpcContext::default().with_reader(CancellationToken::new());
+        half_closed.cancel.cancel();
+        let reset = RpcContext::default().with_reader(CancellationToken::new());
+        let websocket = RpcContext::default();
+        let (all_wait, computed) = (Barrier::new(4), Barrier::new(2));
+        let wait = |call| {
+            all_wait.wait();
+            cache.get(call, frontier(1), || unreachable!("is being computed"))
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let got = cache.get(&RpcContext::default(), frontier(1), || {
+                    all_wait.wait();
+                    computed.wait();
+                    Ok(7)
+                });
+                assert_eq!(got, Ok(7));
+            });
+            let patient = s.spawn(|| wait(&half_closed));
+            let gone = [s.spawn(|| wait(&reset)), s.spawn(|| wait(&websocket))];
+            reset.reader_gone.as_ref().unwrap().cancel();
+            websocket.cancel.cancel();
+            for waiter in gone {
+                let ended = waiter.join().unwrap().unwrap_err();
+                assert_eq!(ended.message(), "context canceled");
+            }
+            assert!(!patient.is_finished());
+            computed.wait();
+            assert_eq!(patient.join().unwrap(), Ok(7));
+        });
+    }
+
+    #[test]
+    fn the_next_caller_computes_in_place_of_one_that_failed_or_panicked() {
+        for panics in [false, true] {
+            let cache = PerFrontier::<u32>::default();
+            let call = RpcContext::default();
+            let waiting = Barrier::new(2);
+            std::thread::scope(|s| {
+                let first = s.spawn(|| {
+                    cache.get(&call, frontier(1), || {
+                        waiting.wait();
+                        assert!(!panics, "on purpose");
+                        Err(RpcCallError::default_code("no luck"))
+                    })
+                });
+                waiting.wait();
+                assert_eq!(cache.get(&call, frontier(1), || Ok(7)), Ok(7));
+                assert_eq!(first.join().is_err(), panics);
+            });
+            assert_eq!(
+                cache.get(&call, frontier(1), || unreachable!("is known")),
+                Ok(7)
+            );
+        }
     }
 }

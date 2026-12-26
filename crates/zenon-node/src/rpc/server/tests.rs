@@ -880,3 +880,131 @@ async fn test_calls_wait_for_a_thread_and_hold_it_until_they_return() {
     drop(taken);
     assert_eq!(threads.calls.in_flight(), 0);
 }
+
+struct ReadAndWatch;
+
+impl RpcService for ReadAndWatch {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        builder.method("read", |_ctx, _params| Ok(()));
+        builder.subscription("news", 1, |_ctx, _args| {
+            unreachable!("nothing is subscribed to")
+        });
+    }
+}
+
+/// go-zenon-v1 `invokeHandler` looks at the context before any method it knows, those for
+/// subscriptions included.
+#[tokio::test]
+async fn test_every_known_method_fails_first_with_the_end_of_the_call() {
+    let srv = Server::new();
+    srv.register_name("t", &ReadAndWatch).unwrap();
+    let ended = RpcContext::default().with_reader(CancellationToken::new());
+    ended.cancel.cancel();
+    for (method, code, message) in [
+        ("t.read", -32000, "context canceled"),
+        ("t.subscribe", -32000, "context canceled"),
+        ("t.unsubscribe", -32000, "context canceled"),
+        (
+            "t.other",
+            -32601,
+            "the method t.other does not exist/is not available",
+        ),
+    ] {
+        let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[7,7,7]}}"#);
+        let reply = srv
+            .serve_single_request_bytes(ended.clone(), call.as_bytes())
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["error"], json!({"code": code, "message": message}));
+    }
+}
+
+/// Runs `method` of `service`.
+fn spawn_method(
+    service: &ServiceBuilder,
+    method: &str,
+    ctx: RpcContext,
+) -> tokio::task::JoinHandle<Result<RawJson, RpcCallError>> {
+    let callback = service.callbacks[method].clone();
+    tokio::spawn(async move { callback.call_method(ctx, "t", Params::default()).await })
+}
+
+/// A call can end between getting its place and the pool having a thread for it.
+#[test]
+fn test_a_call_that_has_ended_is_not_run() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let threads = CallThreads::default();
+        let mut service = ServiceBuilder::with_threads(threads.clone());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        service.method("read", move |_ctx, _params| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let other_work = tokio::task::spawn_blocking(move || released.recv().unwrap());
+        // It can still be told that it has ended.
+        let ended = RpcContext::default().with_reader(CancellationToken::new());
+        let waiting = spawn_method(&service, "read", ended.clone());
+        while threads.calls.in_flight() == 0 {
+            tokio::task::yield_now().await;
+        }
+        ended.cancel.cancel();
+        release.send(()).unwrap();
+        other_work.await.unwrap();
+        let err = waiting.await.unwrap().unwrap_err();
+        assert_eq!(err.message(), "context canceled");
+        assert_eq!(runs.load(Ordering::Acquire), 0);
+
+        let live = spawn_method(&service, "read", RpcContext::default());
+        assert_eq!(live.await.unwrap().unwrap().get(), "null");
+        assert_eq!(runs.load(Ordering::Acquire), 1);
+    });
+}
+
+/// Encodes to `"read"` and counts that.
+struct CountedReply(Arc<AtomicUsize>);
+
+impl serde::Serialize for CountedReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        serializer.serialize_str("read")
+    }
+}
+
+/// go-zenon-v1 does not look at the context again once a handler has its result: a client that has
+/// only closed its side of the connection gets it.
+#[tokio::test]
+async fn test_a_result_is_encoded_only_for_someone_who_can_read_it() {
+    let mut service = ServiceBuilder::new();
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&encoded);
+    service.method("read", move |ctx, _params| {
+        // Everything ends while the call runs.
+        ctx.cancel.cancel();
+        Ok(CountedReply(Arc::clone(&counted)))
+    });
+
+    let half_closed = RpcContext::default().with_reader(CancellationToken::new());
+    let reply = spawn_method(&service, "read", half_closed).await.unwrap();
+    assert_eq!(reply.unwrap().get(), "\"read\"");
+    assert_eq!(encoded.load(Ordering::Acquire), 1);
+
+    // A WebSocket that is closed, and a reset HTTP connection.
+    let gone = CancellationToken::new();
+    gone.cancel();
+    for ctx in [
+        RpcContext::default(),
+        RpcContext::default().with_reader(gone),
+    ] {
+        let reply = spawn_method(&service, "read", ctx).await.unwrap();
+        assert_eq!(reply.unwrap_err().message(), "context canceled");
+        assert_eq!(encoded.load(Ordering::Acquire), 1);
+    }
+}

@@ -539,7 +539,8 @@ async fn test_batch_stops_when_context_cancelled_and_keeps_what_it_ran() {
     .unwrap();
 
     let handler = Handler::new(
-        RpcContext::new(cancel),
+        // The client has only closed its side of the connection.
+        RpcContext::new(cancel).with_reader(CancellationToken::new()),
         ScriptedWriter::new(),
         random_id_generator(),
         reg,

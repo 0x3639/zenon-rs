@@ -11,7 +11,9 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::transport::client as http_client;
-use crate::rpc::transport::conn::{BodyError, ConnInfo, Handler, RequestHead};
+use crate::rpc::transport::conn::{
+    BodyError, ClientCancel, ClientGone, ConnInfo, Handler, RequestHead,
+};
 use crate::rpc::transport::gzip::gzip;
 use crate::rpc::transport::http::{
     header, Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
@@ -200,11 +202,15 @@ fn is_mime_token_byte(b: u8) -> bool {
     b.is_ascii_graphic() && !is_mime_special(char::from(b))
 }
 
-struct CancelOnDrop(CancellationToken);
+struct CancelOnDrop(RpcContext);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0
+            .reader_gone
+            .iter()
+            .for_each(CancellationToken::cancel);
+        self.0.cancel.cancel();
     }
 }
 
@@ -277,25 +283,23 @@ pub(crate) async fn serve_admitted_http(server: &Server, req: Request) -> Respon
         return Response::with_status(StatusCode::OK);
     }
 
-    let cancel = req
-        .extensions()
-        .get::<crate::rpc::transport::conn::ClientCancel>()
-        .map(|c| c.0.child_token())
-        .unwrap_or_default();
+    let cancel = req.extensions().get::<ClientCancel>();
+    let cancel = cancel.map(|c| c.0.child_token()).unwrap_or_default();
+    let gone = req.extensions().get::<ClientGone>();
+    let gone = gone.map(|c| c.0.child_token()).unwrap_or_default();
     let headers = req.headers();
     let value_of = |name| {
         let value = headers.get(name).and_then(|v| v.to_str().ok());
         value.map(ToOwned::to_owned)
     };
-    let mut ctx = RpcContext::new(cancel);
+    let mut ctx = RpcContext::new(cancel).with_reader(gone);
     ctx.scheme = Some(format!("{:?}", req.version()));
     ctx.local = value_of(header::HOST);
     ctx.user_agent = value_of(header::USER_AGENT);
     ctx.origin = value_of(header::ORIGIN);
 
-    // Cancel `ctx` immediately if the connection loop drops this request future because the
-    // client disconnected.
-    let _cancel_on_drop = CancelOnDrop(ctx.cancel.clone());
+    // A server that is forced to stop drops this future, and nobody gets the reply.
+    let _cancel_on_drop = CancelOnDrop(ctx.clone());
     match server.serve_single_request_bytes(ctx, body).await {
         Some(reply) => json_response(StatusCode::OK, reply, headers),
         None => Response::with_status(StatusCode::OK),

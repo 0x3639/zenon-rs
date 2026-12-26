@@ -104,6 +104,10 @@ pub enum BodyError {
 #[derive(Debug, Clone)]
 pub struct ClientCancel(pub CancellationToken);
 
+/// Request extension: cancelled once the client has reset its connection and can read no response.
+#[derive(Debug, Clone)]
+pub struct ClientGone(pub CancellationToken);
+
 /// Parsed request head passed to [`Handler::admit`] before the body is read.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestHead<'a> {
@@ -1323,8 +1327,10 @@ impl<I: Io + 'static> Conn<I> {
                 req.extensions_mut().insert(error);
             }
             let client_cancel = CancellationToken::new();
+            let client_gone = CancellationToken::new();
             req.extensions_mut()
                 .insert(ClientCancel(client_cancel.clone()));
+            req.extensions_mut().insert(ClientGone(client_gone.clone()));
 
             let fut = handler.call(req, info);
             tokio::pin!(fut);
@@ -1335,9 +1341,13 @@ impl<I: Io + 'static> Conn<I> {
                     // slot back. It still answers a client that has only closed its side, a
                     // batch with what has been called so far. The next read then ends the
                     // connection.
+                    let reset = matches!(end, ClientEnd::Reset);
+                    if reset {
+                        client_gone.cancel();
+                    }
                     client_cancel.cancel();
                     let resp = fut.await;
-                    if matches!(end, ClientEnd::Reset) {
+                    if reset {
                         return;
                     }
                     resp

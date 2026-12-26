@@ -27,6 +27,8 @@ use zenon_common::zerror;
 #[derive(Clone, Default)]
 pub struct RpcContext {
     pub cancel: CancellationToken,
+    /// Cancelled once nobody can read the reply. `None` if that is as soon as the call ends.
+    pub reader_gone: Option<CancellationToken>,
     pub notifier: Option<Arc<Notifier>>,
     pub remote_addr: Option<String>,
     pub scheme: Option<String>,
@@ -41,6 +43,13 @@ impl RpcContext {
             cancel,
             ..Self::default()
         }
+    }
+
+    /// The reply can be read until `gone`, even after the call has ended: go-zenon-v1 still answers
+    /// a client that has only closed its side of the connection, and one it serves when it stops.
+    pub fn with_reader(mut self, gone: CancellationToken) -> Self {
+        self.reader_gone = Some(gone);
+        self
     }
 
     pub fn with_notifier(mut self, notifier: Arc<Notifier>) -> Self {
@@ -61,6 +70,16 @@ impl RpcContext {
     /// between the steps of a scan, so that nobody's work is not carried on with.
     pub fn check(&self) -> Result<(), RpcCallError> {
         if self.is_cancelled() {
+            return Err(RpcCallError::context_canceled());
+        }
+        Ok(())
+    }
+
+    /// Fails once nobody can read the reply. For what go-zenon-v1 finishes although the call has
+    /// ended.
+    pub fn check_reader(&self) -> Result<(), RpcCallError> {
+        let gone = self.reader_gone.as_ref().unwrap_or(&self.cancel);
+        if gone.is_cancelled() {
             return Err(RpcCallError::context_canceled());
         }
         Ok(())
@@ -238,7 +257,8 @@ impl ServiceBuilder {
     /// `ledger.getDetailedMomentumsByHeight`) and the encoding of their results run on Tokio's
     /// blocking pool via `spawn_blocking`, so heavy calls never starve the async worker threads
     /// that serve timers, WebSocket pings, P2P, and trivial calls. They wait while
-    /// [`CallThreads`] has no thread for them. Panics are re-raised on the awaiting task and
+    /// [`CallThreads`] has no thread for them. A call that has ended by then is not run, and a
+    /// result that nobody can read is not encoded. Panics are re-raised on the awaiting task and
     /// caught by [`Callback::call_method`].
     pub fn method<F, R>(&mut self, name: impl Into<String>, f: F)
     where
@@ -279,7 +299,10 @@ impl ServiceBuilder {
                 let run = move || {
                     // Given back by the thread itself, even if nobody waits for the call anymore.
                     let _permit = permit;
-                    encode_result(f(ctx, params))
+                    ctx.check()?;
+                    let result = f(ctx.clone(), params)?;
+                    ctx.check_reader()?;
+                    encode_result(Ok(result))
                 };
                 match tokio::task::spawn_blocking(run).await {
                     Ok(res) => res,
