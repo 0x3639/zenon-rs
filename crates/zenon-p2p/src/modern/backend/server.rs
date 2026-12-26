@@ -588,6 +588,11 @@ pub struct ModernBackend {
 impl ModernBackend {
     pub fn new(mut cfg: ModernBackendConfig) -> Arc<Self> {
         cfg.bootstrap_peers = merge_by_peer(&cfg.bootstrap_peers);
+        // `parsePeerAddrList`, without a word.
+        if let Some(key) = &cfg.private_key {
+            let ourselves = peer_id_from_ecdsa(key);
+            cfg.bootstrap_peers.retain(|p| p.id != ourselves);
+        }
         Arc::new(Self {
             cfg,
             lock: AsyncMutex::new(()),
