@@ -30,6 +30,7 @@ in memory, and time and random numbers come from the driver, so equal flags give
 ./build.sh /path/to/go-zenon-v1        # any checkout that contains the pinned commit; only read
 ./run.sh try -mode boundary -sporks A2,B2,H2,P2
 ./batch.py                             # the standard set, about 12 minutes with 4 jobs
+./batch.py --known                     # the chains on which zenon-rs once differed
 ./mutate.py                            # changes the Go code in 20 places: 18 must be noticed, 2 change nothing here
 ```
 
@@ -60,7 +61,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-mode scenario` | scripted chain with one normal life cycle of every contract |
 | `-mode random -n 400 -seed S` | random calls to all contracts; `-focus bridge\|rewards\|govern` weights a few of them |
 | `-mode pow` | user blocks that pay with PoW, or with PoW and fused plasma, while the work price moves |
-| `-mode known -case C` | the smallest chain for a recorded difference, see below |
+| `-mode known -case C` | the smallest chain for a difference zenon-rs once had, see below |
 | `-pow P` | in random mode, P percent of the user blocks pay with PoW or with PoW and fused plasma |
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
@@ -91,14 +92,17 @@ verdicts do not show that the first check works. Six content checks were removed
 
 ### Known cases
 
-`-mode known -case <C>` reaches a recorded difference with the fewest calls. Such a run fails until
-zenon-rs has the fix. In the standard set `random-1009-rust` meets case `1.2a` by itself and fails until then.
+A case is a chain with the fewest calls that reach a difference once recorded between the two nodes.
+zenon-rs has the fixes, so the nodes have to agree on all of them; `edge` and `1.7` never differed.
+`./batch.py --known` runs them, together with the random seeds 1095 and 1148, which met case `1.2a` by
+themselves (as does `random-1009-rust` of the standard set).
 
 | Case | Subject | Sporks |
 | --- | --- | --- |
 | `1.1` | `RemoveTokenPair` with the zero token standard | with `D2` |
 | `1.2a`, `1.2b` | the token pair changes between `UnwrapToken` and `Redeem` | with `D2` |
 | `1.3` | bridge signature with trailing bytes, received after the spork | with `D80` |
+| `edge` | calls that the spork changes, received by the momentum that activates it | with `D80` |
 | `1.5` | the work price passes 2^63 | with `D2` |
 | `1.7` | genesis with an empty legacy pillar entry (both nodes refuse it) | any |
 | `1.8` | time challenge whose end does not fit into 64 bits (needs a delay near 2^64, which no network uses) | without `D` |

@@ -19,8 +19,8 @@ func (p *Profile) forCase(which string) {
 	}
 }
 
-// known drives the smallest chain that reaches a recorded difference; ../README.md lists them. Such a
-// run diverges until zenon-rs has the fix.
+// known drives the smallest chain that reaches a difference zenon-rs once had; ../README.md lists
+// them. The nodes have to agree on every one.
 func (w *World) known(which string) error {
 	switch which {
 	case "1.5":

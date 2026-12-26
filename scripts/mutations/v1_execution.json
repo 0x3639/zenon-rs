@@ -54,13 +54,22 @@
     "test": "boundary_chain_with_all_sporks_matches_go"
   },
   {
-    "name": "v1_execution_time_challenge",
+    "name": "v1_execution_time_challenge_before_spork",
     "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
-    "find": "            .saturating_add(delay)\n            >= momentum.height",
-    "replace": "            .saturating_add(delay)\n            .saturating_add(1)\n            >= momentum.height",
+    "find": "            start.wrapping_add(delay) >= momentum.height\n",
+    "replace": "            start.wrapping_add(delay) > momentum.height\n",
     "package": "zenon-node",
     "test_target": "v1_execution_chains",
     "test": "random_chain_without_dynamic_plasma_matches_go"
+  },
+  {
+    "name": "v1_execution_time_challenge_after_spork",
+    "file": "crates/zenon-vm/src/embedded/implementation/common.rs",
+    "find": "momentum.height <= start || momentum.height - start <= delay\n",
+    "replace": "momentum.height <= start || momentum.height - start < delay\n",
+    "package": "zenon-node",
+    "test_target": "v1_execution_chains",
+    "test": "random_chain_with_all_sporks_matches_go"
   },
   {
     "name": "v1_execution_sentinel_uptime",

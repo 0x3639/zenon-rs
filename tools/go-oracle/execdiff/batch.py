@@ -2,6 +2,7 @@
 """Runs many chains and reports every one that does not agree.
 
   batch.py                       the standard set: 493 chains, about 12 minutes with 4 jobs
+  batch.py --known               chains on which zenon-rs once differed: 20 chains, under a minute
   batch.py --match 'boundary'    only the runs whose name matches the regular expression
   batch.py --file runs.txt       the runs of a file, one "<name> <driver flags>" per line
   batch.py --list                print the runs instead of starting them
@@ -92,15 +93,32 @@ def standard():
     yield "forge-price-floor", f"{flags} -sporks {PRE},D50,R60,E70"
 
 
+def known():
+    """The smallest chain for every difference that was found, and the random chains that found one."""
+    after = "A2,B2,H2,P2,D2,R2,E2"
+    cases = [(case, after) for case in ("1.1", "1.2a", "1.2b", "1.5", "1.8")]
+    cases += [("1.8", PRE), ("1.3", f"{PRE},D80"), ("edge", f"{PRE},D80")]
+    for case, sporks in cases:
+        for producer in PRODUCERS:
+            name = f"known-{case}-{sporks}-{producer}"
+            yield name, f"-mode known -case {case} -producer {producer} -sporks {sporks}"
+    yield "known-1.7", f"-mode known -case 1.7 -sporks {after}"
+    flags = "-mode random -n 400 -producer rust"
+    yield "known-seed-1095", f"{flags} -seed 1095 -sporks A2,H2,P2,B2,D2,R2,E2"
+    yield "known-seed-1095-gossip", f"{flags} -seed 1095 -sporks A2,H2,P2,B2,D2,R2,E2 -gossip"
+    yield "known-seed-1148", f"{flags} -seed 1148 -sporks A2,H2,B2,L2,D2,E2"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--known", action="store_true")
     parser.add_argument("--match", default="")
     parser.add_argument("--file", type=Path)
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
-    runs = list(standard())
+    runs = list(known() if args.known else standard())
     if args.file:
         lines = args.file.read_text().splitlines()
         runs = [tuple(line.split(None, 1)) for line in lines if line.strip()]
