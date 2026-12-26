@@ -1757,6 +1757,40 @@
  "locked_derive_error": "wallet: keystore is zeroized or uninitialized",
  "locked_encrypt_error": "wallet: keystore is zeroized or uninitialized",
  "mnemonic": "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million",
+ "write_errors": [
+  {
+   "path": "dir",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "dir/",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "dir/../dir/.",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/dir: file exists"
+  },
+  {
+   "path": "file/x",
+   "error": "mkdir %DIR%/file: not a directory"
+  },
+  {
+   "path": "file/x/y",
+   "error": "mkdir %DIR%/file: not a directory"
+  },
+  {
+   "path": "read-only/x",
+   "error": "open %DIR%/read-only/.keyfile-%N%.tmp: permission denied"
+  },
+  {
+   "path": "read-only/x/y",
+   "error": "mkdir %DIR%/read-only/x: permission denied"
+  },
+  {
+   "path": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "error": "rename %DIR%/.keyfile-%N%.tmp %DIR%/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: file name too long"
+  }
+ ],
  "writes": [
   {
    "path": "a",

@@ -71,13 +71,17 @@ pub fn go_strings_to_lower(s: &str) -> String {
 /// The text of Go's `*fs.PathError`, e.g. `open /x: no such file or directory`.
 #[must_use]
 pub fn go_path_error(op: &str, path: &Path, err: &io::Error) -> String {
+    format!("{op} {}: {}", path.display(), go_error_reason(err))
+}
+
+/// Go's text for an error of the operating system, without the operation and the path.
+pub(crate) fn go_error_reason(err: &io::Error) -> String {
     let reason = err.to_string();
     // Rust appends the errno to the system message, and Go's own table is in lower case.
-    let reason = match (err.raw_os_error(), reason.rfind(" (os error ")) {
+    match (err.raw_os_error(), reason.rfind(" (os error ")) {
         (Some(_), Some(end)) => reason[..end].to_lowercase(),
         _ => reason,
-    };
-    format!("{op} {}: {reason}", path.display())
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ struct Fixture {
     locked_encrypt_error: String,
     find_address_error: String,
     writes: Vec<WriteCase>,
+    #[cfg(unix)]
+    write_errors: Vec<WriteErrorCase>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +35,13 @@ struct KeyFileCase {
 struct WriteCase {
     path: String,
     written: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct WriteErrorCase {
+    path: String,
+    error: String,
 }
 
 #[derive(Deserialize)]
@@ -126,4 +135,47 @@ fn keyfiles_are_written_like_go_v1() {
         kf.write("").unwrap_err().to_string(),
         "wallet: empty keyfile path"
     );
+}
+
+/// The error names the step and the files as Go does, and no temporary file is left behind.
+#[cfg(unix)]
+#[test]
+fn failed_keyfile_writes_report_what_go_v1_reports() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let dir = ScratchDir::new("zenon-wallet-go-v1").expect("tempdir");
+    let root = dir.path().to_string_lossy();
+    // As prepared by `tools/go-v1-wallet/main.go`.
+    fs::create_dir(dir.path().join("dir")).expect("mkdir");
+    fs::write(dir.path().join("file"), "").expect("write");
+    let read_only = dir.path().join("read-only");
+    fs::create_dir(&read_only).expect("mkdir");
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).expect("chmod");
+    // Permissions do not stop the superuser.
+    let superuser = fs::create_dir(read_only.join("probe")).is_ok();
+
+    let json = fixture.keyfiles[0].keyfile.to_string();
+    assert_eq!(fixture.write_errors.len(), 8);
+    for case in fixture.write_errors {
+        if superuser && case.path.starts_with("read-only") {
+            continue;
+        }
+        let mut kf = parse_key_file(json.as_bytes(), "before").expect("parse");
+        let err = kf.write(&format!("{root}/{}", case.path)).unwrap_err();
+        let mut text = err.to_string().replace(&*root, "%DIR%");
+        if let Some((start, rest)) = text.split_once(".keyfile-") {
+            let (number, end) = rest.split_once(".tmp").expect("temporary name");
+            number.parse::<u32>().expect("a number like Go's");
+            text = format!("{start}.keyfile-%N%.tmp{end}");
+        }
+        assert_eq!(text, case.error, "{}", case.path);
+        assert_eq!(kf.path, "before");
+    }
+    let mut left: Vec<_> = fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["dir", "file", "read-only"]);
 }

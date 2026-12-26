@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
@@ -59,6 +60,13 @@ type writeCase struct {
 	Path    string `json:"path"`
 	Written string `json:"written"`
 }
+
+type writeErrorCase struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+var tempName = regexp.MustCompile(`\.keyfile-\d+\.tmp`)
 
 func must(err error) {
 	if err != nil {
@@ -235,6 +243,21 @@ func main() {
 		writes = append(writes, writeCase{p, strings.ReplaceAll(string(raw), root, "%DIR%")})
 	}
 
+	// go_v1_parity.rs prepares the same directory.
+	root := filepath.Join(dir, "e")
+	must(os.MkdirAll(filepath.Join(root, "dir"), 0o700))
+	must(os.WriteFile(filepath.Join(root, "file"), nil, 0o600))
+	must(os.Mkdir(filepath.Join(root, "read-only"), 0o500))
+	var writeErrors []writeErrorCase
+	for _, p := range []string{
+		"dir", "dir/", "dir/../dir/.", "file/x", "file/x/y", "read-only/x", "read-only/x/y", strings.Repeat("n", 256),
+	} {
+		kf := valid
+		err := kf.Write(root + "/" + p)
+		message := tempName.ReplaceAllString(strings.ReplaceAll(err.Error(), root, "%DIR%"), ".keyfile-%N%.tmp")
+		writeErrors = append(writeErrors, writeErrorCase{p, message})
+	}
+
 	locked := wallet.KeyStore{}
 	_, deriveErr := locked.DeriveForIndexPath(0)
 	_, encryptErr := locked.Encrypt(password)
@@ -249,6 +272,7 @@ func main() {
 		"indexes":              indexes,
 		"clean_paths":          cleans,
 		"writes":               writes,
+		"write_errors":         writeErrors,
 		"locked_derive_error":  text(deriveErr),
 		"locked_encrypt_error": text(encryptErr),
 		"find_address_error":   text(findErr),

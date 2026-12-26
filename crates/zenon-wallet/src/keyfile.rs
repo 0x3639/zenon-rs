@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zenon_common::encoding::hex::{decode_hex, encode_hex, encode_hex_prefixed};
-use zenon_common::go_fs::{go_filepath_clean, go_mkdir_all_0700, go_read_file};
+use zenon_common::encoding::hex::{decode_hex, encode_hex_prefixed};
+use zenon_common::go_fs::{
+    go_filepath_clean, go_mkdir_all_0700, go_read_file, go_rename, path_error,
+};
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
@@ -319,11 +321,13 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Creates a new `0600` temporary `.keyfile-<rand>.tmp` file in `dir` without following symlinks.
+/// Creates a new `0600` file `.keyfile-<number>.tmp` in `dir` (Go `os.CreateTemp`).
 fn create_temp_key_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
-    for _ in 0..64 {
-        let suffix = encode_hex(&get_entropy_csprng(6));
-        let candidate = dir.join(format!(".keyfile-{suffix}.tmp"));
+    for _ in 0..10_000 {
+        let mut number = [0; 4];
+        number.copy_from_slice(&get_entropy_csprng(4));
+        let name = format!(".keyfile-{}.tmp", u32::from_le_bytes(number));
+        let candidate = dir.join(name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -342,12 +346,14 @@ fn create_temp_key_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
                 ));
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => return Err(path_error("open", &candidate, &err)),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary key file",
+    let exists = io::Error::new(io::ErrorKind::AlreadyExists, "file already exists");
+    Err(path_error(
+        "createtemp",
+        &dir.join(".keyfile-*.tmp"),
+        &exists,
     ))
 }
 
@@ -392,10 +398,12 @@ impl KeyFile {
         };
         let json_str = to_write.to_json_pretty()?;
         let (mut file, mut guard) = create_temp_key_file(dir)?;
-        file.write_all(json_str.as_bytes())?;
-        file.sync_all()?;
+        file.write_all(json_str.as_bytes())
+            .map_err(|err| path_error("write", &guard.path, &err))?;
+        file.sync_all()
+            .map_err(|err| path_error("sync", &guard.path, &err))?;
         drop(file);
-        fs::rename(&guard.path, &clean_path)?;
+        go_rename(&guard.path, Path::new(&clean_path))?;
         guard.active = false;
 
         if let Ok(dir) = File::open(dir) {

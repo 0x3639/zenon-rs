@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-use crate::go_fmt::go_path_error;
+use crate::go_fmt::{go_error_reason, go_path_error};
 
 /// Go `filepath.Clean` for paths separated by `/`: purely lexical, a symlink before `..` is not
 /// looked at.
@@ -62,7 +62,23 @@ pub fn go_mkdir_all_0700(path: &Path) -> io::Result<()> {
     }
 }
 
-fn path_error(op: &str, path: &Path, err: &io::Error) -> io::Error {
+/// Go `os.Rename`, for files: a directory is never replaced.
+pub fn go_rename(from: &Path, to: &Path) -> io::Result<()> {
+    let result = match fs::symlink_metadata(to) {
+        Ok(meta) if meta.is_dir() => {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "file exists"))
+        }
+        _ => fs::rename(from, to),
+    };
+    result.map_err(|err| {
+        let (from, to) = (from.display(), to.display());
+        let reason = go_error_reason(&err);
+        io::Error::new(err.kind(), format!("rename {from} {to}: {reason}"))
+    })
+}
+
+/// `err` with the text of Go's `*fs.PathError`.
+pub fn path_error(op: &str, path: &Path, err: &io::Error) -> io::Error {
     io::Error::new(err.kind(), go_path_error(op, path, err))
 }
 
