@@ -312,7 +312,7 @@ fn decode_node(raw: &[u8]) -> Option<Node> {
 }
 
 /// Addresses that many honest identities may share: a devnet host or a LAN.
-fn is_exempt_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_exempt_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback()

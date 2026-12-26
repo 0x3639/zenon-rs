@@ -176,6 +176,11 @@ impl LegacyPeer {
         })
     }
 
+    /// Whether the peer dialed us.
+    pub fn is_inbound(&self) -> bool {
+        self.rw.inbound
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_ping_rx_async(&self, rx: mpsc::Receiver<()>) {
         *self.ping_rx.lock().await = Some(rx);

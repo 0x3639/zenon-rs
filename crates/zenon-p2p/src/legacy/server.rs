@@ -21,7 +21,7 @@ use zenon_common::logs::targets;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zinfo, zwarn};
 
-use super::admission::{Admission, Pending};
+use super::admission::{max_inbound, Admission, Pending, MAX_INBOUND_PER_IP};
 use super::dial::{wanted_peers, will_recur, Dials, DIAL_INTERVAL, DIAL_TIMEOUT, MAX_ACTIVE_DIALS};
 use super::metrics::{MeteredStream, TrafficMeters};
 use super::nat::{self, Nat};
@@ -31,6 +31,7 @@ use crate::config::{
     generate_key, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_MAX_PEERS, DEFAULT_MIN_PEERS,
 };
 use crate::discover::clock::{Clock, SystemClock};
+use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
 use crate::discover::table::TaskGroup;
 use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
@@ -552,7 +553,9 @@ impl Running {
         if state.peers.contains_key(&conn.id) {
             return Err(P2pError::Disc(DiscReason::ALREADY_CONNECTED));
         }
-        if state.peers.len() >= self.cfg.max_peers {
+        let ip = conn.remote_addr.ip().filter(|_| conn.inbound);
+        let refused = ip.is_some_and(|ip| !self.accepts_from(&state, ip));
+        if refused || state.peers.len() >= self.cfg.max_peers {
             return Err(P2pError::Disc(DiscReason::TOO_MANY_PEERS));
         }
         conn.transport.raise_frame_limit();
@@ -561,6 +564,14 @@ impl Running {
         let peer = LegacyPeer::new(Arc::new(conn), &self.cfg.protocols);
         state.peers.insert(id, Arc::clone(&peer));
         Ok(peer)
+    }
+
+    /// Whether one more peer may have dialed us, from `ip`.
+    fn accepts_from(&self, state: &State, ip: IpAddr) -> bool {
+        let inbound = state.peers.values().filter(|p| p.is_inbound());
+        let ips: Vec<IpAddr> = inbound.filter_map(|p| p.remote_addr().ip()).collect();
+        ips.len() < max_inbound(self.cfg.min_peers, self.cfg.max_peers)
+            && (is_exempt_ip(ip) || ips.iter().filter(|&&i| i == ip).count() < MAX_INBOUND_PER_IP)
     }
 }
 
@@ -707,21 +718,30 @@ mod tests {
         }
     }
 
+    type Client = Arc<Rlpx<tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf>>;
+
     async fn dial_handshake(
         srv: &LegacyServer,
         srv_key: &SigningKey,
         cli_key: &SigningKey,
         caps: Vec<Cap>,
-    ) -> Result<Arc<Rlpx<tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf>>, P2pError>
-    {
+    ) -> Result<Client, P2pError> {
         let addr = srv.listen_addr().expect("server listening");
-        let stream = TcpStream::connect(addr).await?;
-        let dest = Node::new(privkey_id(srv_key), addr.ip(), addr.port(), addr.port());
-        let cli = new_rlpx_tcp(stream);
-        cli.do_enc_handshake(cli_key, Some(&dest)).await?;
-        let hs = make_proto_handshake(cli_key, BASE_PROTOCOL_VERSION, "probe", caps);
-        cli.do_proto_handshake(&hs).await?;
-        Ok(cli)
+        let node = Node::new(privkey_id(srv_key), addr.ip(), addr.port(), addr.port());
+        handshake_with(&node, cli_key, caps).await
+    }
+
+    /// Dials `node` as `id` and runs both handshakes.
+    async fn handshake_with(
+        node: &Node,
+        id: &SigningKey,
+        caps: Vec<Cap>,
+    ) -> Result<Client, P2pError> {
+        let client = new_rlpx_tcp(TcpStream::connect(node.tcp_addr()).await?);
+        client.do_enc_handshake(id, Some(node)).await?;
+        let hello = make_proto_handshake(id, BASE_PROTOCOL_VERSION, "probe", caps);
+        client.do_proto_handshake(&hello).await?;
+        Ok(client)
     }
 
     /// Port of Go `TestStartCleansUpAfterListenFailure` (`p2p/legacy/server_start_test.go`).

@@ -693,5 +693,5 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/discover/table/tests/lookup.rs` | 5 | D2: 3 rounds of 3 queries, seeds |
 | `src/legacy/dial.rs` | 3 | Wanted peers, back-off, the bound on remembered failures |
 | `src/legacy/server/tests/dialing.rs` | 8 | Seeds, stored nodes and back-off of the dial loop, outbound bound, prompt stop |
-| `src/legacy/admission.rs` | 2 | #108: what counts as one origin, its share of the slots |
-| `src/legacy/server/tests/admission.rs` | 7 | #108: idle and slow clients, the queue, stop; accept errors |
+| `src/legacy/admission.rs` | 3 | #108: what counts as one origin, its share of the slots; slots kept for outbound peers |
+| `src/legacy/server/tests/admission.rs` | 9 | #108: idle and slow clients, the queue, stop; accept errors; the bounds on inbound peers |

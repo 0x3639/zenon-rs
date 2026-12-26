@@ -1,5 +1,5 @@
-//! Bounds the handshakes of accepted connections, in all and per origin, so that a host which
-//! opens idle connections cannot keep every other one out (go-zenon-v1 #108).
+//! What accepted connections may take up, so that a few hosts cannot keep every other one out:
+//! handshakes under way, in all and per origin (go-zenon-v1 #108), and peers.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -12,6 +12,8 @@ use crate::discover::node::normalize_ip;
 
 /// Handshakes that one origin may have under way or queued.
 const MAX_PER_ORIGIN: usize = 2;
+/// Peers that may have dialed us from one address, unless it is one of the local network.
+pub(crate) const MAX_INBOUND_PER_IP: usize = 16;
 
 /// What connections count together: an IPv4 address or an IPv6 /64, which a single host usually
 /// has to itself. `None` for loopback, which is not bounded.
@@ -29,6 +31,12 @@ fn origin(ip: IpAddr) -> Option<IpAddr> {
 /// One origin gets no more than half the slots, except that one slot cannot be shared.
 fn per_origin(max_pending: usize) -> usize {
     MAX_PER_ORIGIN.min(max_pending / 2).max(1)
+}
+
+/// How many peers may have dialed us. The other slots are for those we dial ourselves.
+pub(crate) fn max_inbound(min_peers: usize, max_peers: usize) -> usize {
+    let reserved = min_peers.min(max_peers / 2);
+    (max_peers - reserved).max(1)
 }
 
 pub(crate) struct Admission {
@@ -124,6 +132,14 @@ mod tests {
     fn one_origin_never_gets_every_slot() {
         for (max_pending, want) in [(50, 2), (10, 2), (4, 2), (3, 1), (2, 1), (1, 1)] {
             assert_eq!(per_origin(max_pending), want, "{max_pending} slots");
+        }
+    }
+
+    /// The cases of Go `TestLegacyServerOutboundSlotReservationAndPerIPCap`.
+    #[test]
+    fn slots_are_reserved_for_outbound_peers() {
+        for (min, max, want) in [(8, 60, 52), (8, 1, 1), (8, 2, 1), (2, 4, 2), (40, 60, 30)] {
+            assert_eq!(max_inbound(min, max), want, "min {min}, max {max}");
         }
     }
 

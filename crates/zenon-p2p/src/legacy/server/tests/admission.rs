@@ -81,6 +81,25 @@ impl Door {
         (used(&gate.slots), used(&gate.places), by_origin)
     }
 
+    /// Connects as `id` and returns why the server turned the peer away, or the connection if it
+    /// did not.
+    async fn join(&self, id: &SigningKey) -> Result<Client, DiscReason> {
+        let before = self.srv.peer_count();
+        let client = handshake_with(&self.node(), id, vec![]).await.unwrap();
+        let mut first = Box::pin(client.read_msg());
+        let admitted = wait_until("peer admitted", || self.srv.peer_count() > before);
+        tokio::select! {
+            () = admitted => {}
+            first = &mut first => {
+                let mut msg = first.unwrap();
+                assert_eq!(msg.code, DISC_MSG);
+                return Err(decode_disc_reason(&msg.read_all()).unwrap());
+            }
+        }
+        drop(first);
+        Ok(client)
+    }
+
     /// Lets a new peer dial the server.
     async fn visitor(&self) -> Arc<LegacyServer> {
         let peer = started(config()).await;
@@ -362,4 +381,80 @@ async fn a_full_server_closes_connections_at_once() {
     let over = || door.pending() == (0, 0, origins(&[]));
     wait_until("shares given back", over).await;
     door.srv.stop_server().await;
+}
+
+/// Port of `TestLegacyServerOutboundSlotReservationAndPerIPCap`, parts 1 and 2.
+#[tokio::test]
+async fn inbound_peers_leave_room_for_outbound_ones() {
+    let cfg = LegacyServerConfig {
+        min_peers: 2,
+        max_peers: 4,
+        ..config()
+    };
+    let door = Door::open(cfg, |n| Ok(v4(n))).await;
+    let _first = door.join(&generate_key()).await.unwrap();
+    let _second = door.join(&generate_key()).await.unwrap();
+    let third = door.join(&generate_key()).await;
+    assert_eq!(third.err(), Some(DiscReason::TOO_MANY_PEERS));
+    let mut dialed = Vec::new();
+    for n in 3..=4 {
+        let node = started(config()).await;
+        door.srv.add_peer(node.self_node());
+        dialed.push(node);
+        wait_until("node dialed", || door.srv.peer_count() == n).await;
+    }
+    door.srv.stop_server().await;
+    for n in dialed {
+        n.stop_server().await;
+    }
+
+    let cfg = LegacyServerConfig {
+        max_peers: 1,
+        ..config()
+    };
+    let door = Door::open(cfg, |n| Ok(v4(n))).await;
+    let _only = door.join(&generate_key()).await.unwrap();
+    door.srv.stop_server().await;
+}
+
+/// The same, part 3.
+#[tokio::test]
+async fn inbound_peers_of_one_address_are_bounded() {
+    const MAX: usize = 16;
+    let door = |from: &'static str, other: &'static str| async move {
+        let from = move |n| if n == MAX + 1 { other } else { from };
+        Door::open(config(), move |n| Ok(from(n).parse().unwrap())).await
+    };
+    let public = async |ip, neighbour| {
+        let door = door(ip, neighbour).await;
+        let mut peers = Vec::new();
+        for _ in 0..MAX {
+            peers.push(door.join(&generate_key()).await.unwrap());
+        }
+        let refused = door.join(&generate_key()).await;
+        assert_eq!(refused.err(), Some(DiscReason::TOO_MANY_PEERS));
+        peers.push(door.join(&generate_key()).await.unwrap());
+        // A peer that leaves makes room for another one.
+        peers.remove(0).close(None).await;
+        wait_until("peer removed", || door.srv.peer_count() == MAX).await;
+        let _next = door.join(&generate_key()).await.unwrap();
+        door.srv.stop_server().await;
+    };
+    let private = async |ip| {
+        let door = door(ip, ip).await;
+        let mut peers = Vec::new();
+        for _ in 0..=MAX {
+            peers.push(door.join(&generate_key()).await.unwrap());
+        }
+        door.srv.stop_server().await;
+    };
+    tokio::join!(
+        public("203.0.113.66", "203.0.113.67"),
+        public("2001:db8::1", "2001:db8::2"),
+        private("127.0.0.1"),
+        private("192.168.1.20"),
+        private("169.254.10.10"),
+        private("fe80::5"),
+        private("fd12:3456:789a:1::5"),
+    );
 }
