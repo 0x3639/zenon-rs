@@ -6,32 +6,29 @@ import (
 	"math"
 	"math/big"
 
-	g "github.com/zenon-network/go-zenon/chain/genesis/mock"
-	"github.com/zenon-network/go-zenon/chain/nom"
-	"github.com/zenon-network/go-zenon/common"
-	"github.com/zenon-network/go-zenon/common/crypto"
-	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/dp"
-	"github.com/zenon-network/go-zenon/pow"
-	"github.com/zenon-network/go-zenon/vm"
-	"github.com/zenon-network/go-zenon/vm/constants"
-	"github.com/zenon-network/go-zenon/vm/embedded/definition"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
 )
 
 type PowDPVectors struct {
-	Meta                     VectorMeta                 `json:"meta"`
-	Constants                PowDPConstants             `json:"constants"`
-	PoWThresholds            []PoWThresholdVector       `json:"pow_thresholds"`
-	PoWNonceChecks           []PoWNonceCheckVector      `json:"pow_nonce_checks"`
-	DifficultyConversions    []DifficultyConvVector     `json:"difficulty_conversions"`
-	RequiredPlasmaToDiff     []PlasmaToDiffVector       `json:"required_plasma_to_difficulty"`
-	FusedAmountConversions   []FusedAmountConvVector    `json:"fused_amount_conversions"`
-	DynamicPriceSteps        []DynamicPriceStepVector   `json:"dynamic_price_steps"`
-	DynamicPriceTrajectory   []PriceTrajectoryPoint     `json:"dynamic_price_trajectory"`
-	ComputeBasePlasmaCases   []ComputeBasePlasmaVector  `json:"compute_base_plasma_cases"`
-	ValidPriceCases          []ValidPriceVector         `json:"valid_price_cases"`
-	HigherPriceCases         []HigherPriceVector        `json:"higher_price_cases"`
-	BlockBasePlasmaCases     []BlockBasePlasmaVector    `json:"block_base_plasma_cases"`
+	Meta                   VectorMeta                `json:"meta"`
+	Constants              PowDPConstants            `json:"constants"`
+	PoWThresholds          []PoWThresholdVector      `json:"pow_thresholds"`
+	PoWNonceChecks         []PoWNonceCheckVector     `json:"pow_nonce_checks"`
+	DifficultyConversions  []DifficultyConvVector    `json:"difficulty_conversions"`
+	RequiredPlasmaToDiff   []PlasmaToDiffVector      `json:"required_plasma_to_difficulty"`
+	FusedAmountConversions []FusedAmountConvVector   `json:"fused_amount_conversions"`
+	DynamicPriceSteps      []DynamicPriceStepVector  `json:"dynamic_price_steps"`
+	DynamicPriceTrajectory []PriceTrajectoryPoint    `json:"dynamic_price_trajectory"`
+	ComputeBasePlasmaCases []ComputeBasePlasmaVector `json:"compute_base_plasma_cases"`
+	ValidPriceCases        []ValidPriceVector        `json:"valid_price_cases"`
+	HigherPriceCases       []HigherPriceVector       `json:"higher_price_cases"`
+	BlockBasePlasmaCases   []BlockBasePlasmaVector   `json:"block_base_plasma_cases"`
 }
 
 type PowDPConstants struct {
@@ -65,13 +62,13 @@ type PowDPConstants struct {
 }
 
 type PoWThresholdVector struct {
-	Name                string `json:"name"`
-	Difficulty          uint64 `json:"difficulty"`
-	PostDPThresholdU64  uint64 `json:"post_dp_threshold_u64"`
-	PostDPTargetLEHex   string `json:"post_dp_target_le_hex"`
-	LegacyThresholdU64  uint64 `json:"legacy_threshold_u64"`
-	LegacyTargetLEHex   string `json:"legacy_target_le_hex"`
-	DivergesPreVsPost   bool   `json:"diverges_pre_vs_post"`
+	Name               string `json:"name"`
+	Difficulty         uint64 `json:"difficulty"`
+	PostDPThresholdU64 uint64 `json:"post_dp_threshold_u64"`
+	PostDPTargetLEHex  string `json:"post_dp_target_le_hex"`
+	LegacyThresholdU64 uint64 `json:"legacy_threshold_u64"`
+	LegacyTargetLEHex  string `json:"legacy_target_le_hex"`
+	DivergesPreVsPost  bool   `json:"diverges_pre_vs_post"`
 }
 
 type PoWNonceCheckVector struct {
@@ -120,14 +117,14 @@ type PlasmaVariablesJSON struct {
 }
 
 type DynamicPriceStepVector struct {
-	Name             string              `json:"name"`
-	Vars             PlasmaVariablesJSON `json:"vars"`
-	CurrentFusion    uint64              `json:"current_fusion_price"`
-	CurrentWork      uint64              `json:"current_work_price"`
-	UsedFusedPlasma  uint64              `json:"used_fused_base_plasma"`
-	UsedPowPlasma    uint64              `json:"used_pow_base_plasma"`
-	NextFusionPrice  uint64              `json:"next_fusion_price"`
-	NextWorkPrice    uint64              `json:"next_work_price"`
+	Name            string              `json:"name"`
+	Vars            PlasmaVariablesJSON `json:"vars"`
+	CurrentFusion   uint64              `json:"current_fusion_price"`
+	CurrentWork     uint64              `json:"current_work_price"`
+	UsedFusedPlasma uint64              `json:"used_fused_base_plasma"`
+	UsedPowPlasma   uint64              `json:"used_pow_base_plasma"`
+	NextFusionPrice uint64              `json:"next_fusion_price"`
+	NextWorkPrice   uint64              `json:"next_work_price"`
 }
 
 type PriceTrajectoryPoint struct {
@@ -179,48 +176,30 @@ type HigherPriceVector struct {
 }
 
 type BlockBasePlasmaVector struct {
-	Name             string  `json:"name"`
-	DPEnforced       bool    `json:"dp_enforced"`
-	BlockType        uint64  `json:"block_type"`
-	Address          string  `json:"address"`
-	ToAddress        string  `json:"to_address"`
-	DataLen          int     `json:"data_len"`
-	DataHexPrefix    string  `json:"data_hex_prefix"`
-	BasePlasma       uint64  `json:"base_plasma"`
-	Error            *string `json:"error,omitempty"`
+	Name          string  `json:"name"`
+	DPEnforced    bool    `json:"dp_enforced"`
+	BlockType     uint64  `json:"block_type"`
+	Address       string  `json:"address"`
+	ToAddress     string  `json:"to_address"`
+	DataLen       int     `json:"data_len"`
+	DataHexPrefix string  `json:"data_hex_prefix"`
+	BasePlasma    uint64  `json:"base_plasma"`
+	Error         *string `json:"error,omitempty"`
 }
 
-// computeLegacyThreshold mirrors pow.getTargetByDifficultyLegacy exactly for documentation & cross-check
-// against pow.CheckPoWNonceLegacy.
-func computeLegacyThreshold(difficulty uint64) uint64 {
-	if difficulty == 0 {
-		return 0
+// uint64LE is the little-endian target encoding CheckPoWNonce compares against.
+func uint64LE(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
+
+// difficultyForPlasma is the public answer of embedded.plasma.getRequiredPoWForAccountBlock
+// (rpc/api_plasma.go), which v1 computes inline instead of exporting a helper.
+func difficultyForPlasma(plasma uint64, isDP bool) (uint64, error) {
+	if plasma > pow.MaxPoWPlasmaForAccountBlock(isDP) {
+		return 0, pow.ErrForbiddenParam
 	}
-	x := new(big.Int).Exp(common.Big2, common.Big64, nil)
-	y := big.NewInt(0).Quo(x, big.NewInt(int64(difficulty)))
-	x.Sub(x, y)
-	return x.Uint64()
+	return plasma * pow.PoWDifficultyPerPlasma, nil
 }
 
-func makeDPMomentum(version, fusionPrice, workPrice uint64) *nom.Momentum {
-	return &nom.Momentum{
-		Version:         version,
-		NextFusionPrice: fusionPrice,
-		NextWorkPrice:   workPrice,
-	}
-}
-
-func defaultPlasmaVars() *definition.PlasmaVariables {
-	return &definition.PlasmaVariables{
-		MaxBasePlasmaInMomentum: definition.DefaultMaxBasePlasmaInMomentum,
-		FusedPlasmaTarget:       definition.DefaultFusedPlasmaTarget,
-		PowPlasmaTarget:         definition.DefaultPowPlasmaTarget,
-		MaxPriceChangePercent:   definition.DefaultMaxPriceChangePercent,
-		PriceChangeDenominator:  definition.DefaultPriceChangeDenominator,
-	}
-}
-
-func toPlasmaVarsJSON(v *definition.PlasmaVariables) PlasmaVariablesJSON {
+func toPlasmaVarsJSON(v pow.PlasmaVariables) PlasmaVariablesJSON {
 	return PlasmaVariablesJSON{
 		MaxBasePlasmaInMomentum: v.MaxBasePlasmaInMomentum,
 		FusedPlasmaTarget:       v.FusedPlasmaTarget,
@@ -231,37 +210,37 @@ func toPlasmaVarsJSON(v *definition.PlasmaVariables) PlasmaVariablesJSON {
 }
 
 func generatePowDP() *PowDPVectors {
-	defVars := defaultPlasmaVars()
+	defVars := pow.DefaultPlasmaVariables()
 	out := &PowDPVectors{
 		Meta: makeMeta("pow_dp"),
 		Constants: PowDPConstants{
-			AccountBlockBasePlasma:        constants.AccountBlockBasePlasma,
-			ABByteDataPlasma:              constants.ABByteDataPlasma,
-			EmbeddedSimplePlasma:          constants.EmbeddedSimplePlasma,
-			EmbeddedWResponse:             constants.EmbeddedWResponse,
-			EmbeddedWDoubleResponse:       constants.EmbeddedWDoubleResponse,
-			PlasmaPerFusionUnit:           constants.PlasmaPerFusionUnit,
-			CostPerFusionUnit:             constants.CostPerFusionUnit,
-			PoWDifficultyPerPlasma:        constants.PoWDifficultyPerPlasma,
-			MaxDataLength:                 constants.MaxDataLength,
-			PreDPMaxFusionUnits:           constants.MaxFusionUnitsPerAccount,
-			PreDPMaxFusionPlasma:          constants.MaxFusionPlasmaForAccount,
-			PreDPMaxFusedAmount:           constants.MaxFussedAmountForAccount,
-			PreDPMaxPoWPlasma:             constants.MaxPoWPlasmaForAccountBlock,
-			PreDPMaxDifficulty:            constants.MaxDifficultyForAccountBlock,
-			PostDPMaxFusionUnits:          dp.MaxFusionUnitsPerAccount,
-			PostDPMaxFusionPlasma:         dp.MaxFusionPlasmaForAccount,
-			PostDPMaxFusedAmount:          dp.MaxFusedAmountForAccount,
-			PostDPMaxPoWPlasma:            dp.MaxPoWPlasmaForAccountBlock,
-			PostDPMaxDifficulty:           dp.MaxDifficultyForAccountBlock,
-			MinResourcePrice:              dp.MinResourcePrice,
-			PriceScaleFactor:              dp.PriceScaleFactor,
-			DefaultMaxBasePlasmaInMom:     definition.DefaultMaxBasePlasmaInMomentum,
-			DefaultFusedPlasmaTarget:      definition.DefaultFusedPlasmaTarget,
-			DefaultPowPlasmaTarget:        definition.DefaultPowPlasmaTarget,
-			DefaultMaxPriceChangePercent:  definition.DefaultMaxPriceChangePercent,
-			DefaultPriceChangeDenominator: definition.DefaultPriceChangeDenominator,
-			DefaultMaxContractBlocks:      dp.MaxContractBlocks(defVars),
+			AccountBlockBasePlasma:        pow.AccountBlockBasePlasma,
+			ABByteDataPlasma:              pow.ABByteDataPlasma,
+			EmbeddedSimplePlasma:          pow.EmbeddedSimplePlasma,
+			EmbeddedWResponse:             pow.EmbeddedWResponsePlasma,
+			EmbeddedWDoubleResponse:       pow.EmbeddedWDoubleResponsePlasma,
+			PlasmaPerFusionUnit:           pow.PlasmaPerFusionUnit,
+			CostPerFusionUnit:             pow.CostPerFusionUnit,
+			PoWDifficultyPerPlasma:        pow.PoWDifficultyPerPlasma,
+			MaxDataLength:                 pow.MaxDataLength,
+			PreDPMaxFusionUnits:           pow.MaxFusionUnitsPerAccount(false),
+			PreDPMaxFusionPlasma:          pow.MaxFusionPlasmaForAccount(false),
+			PreDPMaxFusedAmount:           pow.MaxFusedAmountForAccount(false),
+			PreDPMaxPoWPlasma:             pow.MaxPoWPlasmaForAccountBlock(false),
+			PreDPMaxDifficulty:            pow.MaxDifficultyForAccountBlock(false),
+			PostDPMaxFusionUnits:          pow.MaxFusionUnitsPerAccount(true),
+			PostDPMaxFusionPlasma:         pow.MaxFusionPlasmaForAccount(true),
+			PostDPMaxFusedAmount:          pow.MaxFusedAmountForAccount(true),
+			PostDPMaxPoWPlasma:            pow.MaxPoWPlasmaForAccountBlock(true),
+			PostDPMaxDifficulty:           pow.MaxDifficultyForAccountBlock(true),
+			MinResourcePrice:              pow.MinResourcePrice,
+			PriceScaleFactor:              pow.PriceScaleFactor,
+			DefaultMaxBasePlasmaInMom:     pow.DefaultMaxBasePlasmaInMomentum,
+			DefaultFusedPlasmaTarget:      pow.DefaultFusedPlasmaTarget,
+			DefaultPowPlasmaTarget:        pow.DefaultPowPlasmaTarget,
+			DefaultMaxPriceChangePercent:  pow.DefaultMaxPriceChangePercent,
+			DefaultPriceChangeDenominator: pow.DefaultPriceChangeDenominator,
+			DefaultMaxContractBlocks:      pillar.ComputeBudgets(true, defVars, nil).MaxContractBlocks,
 		},
 	}
 
@@ -274,9 +253,9 @@ func generatePowDP() *PowDPVectors {
 		{"one", 1},
 		{"two", 2},
 		{"ten", 10},
-		{"one_plasma_1500", constants.PoWDifficultyPerPlasma},
-		{"base_block_21000_plasma", constants.AccountBlockBasePlasma * constants.PoWDifficultyPerPlasma},
-		{"pre_dp_max_difficulty", constants.MaxDifficultyForAccountBlock},
+		{"one_plasma_1500", pow.PoWDifficultyPerPlasma},
+		{"base_block_21000_plasma", pow.AccountBlockBasePlasma * pow.PoWDifficultyPerPlasma},
+		{"pre_dp_max_difficulty", pow.MaxDifficultyForAccountBlock(false)},
 		{"u32_boundary", 1 << 32},
 		{"max_int64", math.MaxInt64},
 		{"two_pow_63_pr346", 1 << 63},
@@ -286,20 +265,15 @@ func generatePowDP() *PowDPVectors {
 		{"max_uint64_pr346", math.MaxUint64},
 	}
 	for _, dc := range diffCases {
-		var postU64 uint64
-		if dc.d > 0 {
-			postU64 = pow.GetThresholdByDifficulty(new(big.Int).SetUint64(dc.d))
-		}
-		postLE := pow.Uint64ToByteArray(postU64)
-		legU64 := computeLegacyThreshold(dc.d)
-		legLE := pow.Uint64ToByteArray(legU64)
+		postU64 := pow.GetTargetByDifficulty(dc.d)
+		legU64 := pow.GetTargetByDifficultyLegacy(dc.d)
 		out.PoWThresholds = append(out.PoWThresholds, PoWThresholdVector{
 			Name:               dc.name,
 			Difficulty:         dc.d,
 			PostDPThresholdU64: postU64,
-			PostDPTargetLEHex:  toHex(postLE[:]),
+			PostDPTargetLEHex:  toHex(uint64LE(postU64)),
 			LegacyThresholdU64: legU64,
-			LegacyTargetLEHex:  toHex(legLE[:]),
+			LegacyTargetLEHex:  toHex(uint64LE(legU64)),
 			DivergesPreVsPost:  postU64 != legU64,
 		})
 	}
@@ -308,7 +282,7 @@ func generatePowDP() *PowDPVectors {
 	prevHash := types.NewHash([]byte("pow-prev-block"))
 	baseBlock := func(d uint64) *nom.AccountBlock {
 		return &nom.AccountBlock{
-			Address:      g.User6.Address,
+			Address:      User6.Address,
 			PreviousHash: prevHash,
 			Difficulty:   d,
 		}
@@ -326,11 +300,9 @@ func generatePowDP() *PowDPVectors {
 	recordNonceCase := func(name string, d uint64, nonce nom.Nonce) {
 		b := baseBlock(d)
 		b.Nonce = nonce
-		dh := pow.GetAccountBlockHash(b)
-		calc := make([]byte, 40)
-		copy(calc[:8], nonce.Data[:])
-		copy(calc[8:], dh.Bytes())
-		digest8 := crypto.Hash(calc)[:8]
+		dh := pow.GetDataHash(b.Address, b.PreviousHash)
+		digest := pow.GetPoWDigest(nonce, dh)
+		digest8 := digest[:8]
 		out.PoWNonceChecks = append(out.PoWNonceChecks, PoWNonceCheckVector{
 			Name:                name,
 			Address:             b.Address.String(),
@@ -373,18 +345,18 @@ func generatePowDP() *PowDPVectors {
 		{"zero", 0},
 		{"below_one_plasma_1499", 1499},
 		{"one_plasma_1500", 1500},
-		{"base_block_31500000", constants.AccountBlockBasePlasma * constants.PoWDifficultyPerPlasma},
-		{"pre_dp_cap", constants.MaxDifficultyForAccountBlock},
-		{"pre_dp_cap_plus_1500", constants.MaxDifficultyForAccountBlock + 1500},
-		{"post_dp_mid", 1_000_000 * constants.PoWDifficultyPerPlasma},
-		{"post_dp_cap", dp.MaxDifficultyForAccountBlock},
+		{"base_block_31500000", pow.AccountBlockBasePlasma * pow.PoWDifficultyPerPlasma},
+		{"pre_dp_cap", pow.MaxDifficultyForAccountBlock(false)},
+		{"pre_dp_cap_plus_1500", pow.MaxDifficultyForAccountBlock(false) + 1500},
+		{"post_dp_mid", 1_000_000 * pow.PoWDifficultyPerPlasma},
+		{"post_dp_cap", pow.MaxDifficultyForAccountBlock(true)},
 		{"max_uint64", math.MaxUint64},
 	} {
 		out.DifficultyConversions = append(out.DifficultyConversions, DifficultyConvVector{
 			Name:         dc.name,
 			Difficulty:   dc.d,
-			PreDPPlasma:  vm.DifficultyToPlasma(dc.d),
-			PostDPPlasma: dp.DifficultyToPlasma(dc.d),
+			PreDPPlasma:  pow.PoWPlasma(dc.d, false),
+			PostDPPlasma: pow.PoWPlasma(dc.d, true),
 		})
 	}
 
@@ -394,14 +366,14 @@ func generatePowDP() *PowDPVectors {
 	}{
 		{"zero", 0},
 		{"one", 1},
-		{"base_21000", constants.AccountBlockBasePlasma},
-		{"pre_dp_max_94500", constants.MaxPoWPlasmaForAccountBlock},
-		{"pre_dp_max_plus_1", constants.MaxPoWPlasmaForAccountBlock + 1},
-		{"post_dp_max", dp.MaxPoWPlasmaForAccountBlock},
-		{"post_dp_max_plus_1", dp.MaxPoWPlasmaForAccountBlock + 1},
+		{"base_21000", pow.AccountBlockBasePlasma},
+		{"pre_dp_max_94500", pow.MaxPoWPlasmaForAccountBlock(false)},
+		{"pre_dp_max_plus_1", pow.MaxPoWPlasmaForAccountBlock(false) + 1},
+		{"post_dp_max", pow.MaxPoWPlasmaForAccountBlock(true)},
+		{"post_dp_max_plus_1", pow.MaxPoWPlasmaForAccountBlock(true) + 1},
 	} {
-		dPre, errPre := vm.GetDifficultyForPlasma(pc.p)
-		dPost, errPost := dp.GetDifficultyForPlasma(pc.p)
+		dPre, errPre := difficultyForPlasma(pc.p, false)
+		dPost, errPost := difficultyForPlasma(pc.p, true)
 		out.RequiredPlasmaToDiff = append(out.RequiredPlasmaToDiff, PlasmaToDiffVector{
 			Name:           pc.name,
 			RequiredPlasma: pc.p,
@@ -412,45 +384,50 @@ func generatePowDP() *PowDPVectors {
 		})
 	}
 
+	oneQsr := int64(pow.CostPerFusionUnit)
 	overMaxU64 := new(big.Int).Add(new(big.Int).SetUint64(math.MaxUint64), big.NewInt(1))
 	for _, fc := range []struct {
 		name string
 		amt  *big.Int
 	}{
 		{"nil", nil},
-		{"negative_1_qsr", big.NewInt(-1 * constants.CostPerFusionUnit)},
+		{"negative_1_qsr", big.NewInt(-1 * oneQsr)},
 		{"zero", big.NewInt(0)},
-		{"half_qsr", big.NewInt(constants.CostPerFusionUnit / 2)},
-		{"1_qsr", big.NewInt(1 * constants.CostPerFusionUnit)},
-		{"10_qsr", big.NewInt(10 * constants.CostPerFusionUnit)},
-		{"4999_qsr", big.NewInt(4999 * constants.CostPerFusionUnit)},
-		{"5000_qsr_pre_dp_cap", big.NewInt(5000 * constants.CostPerFusionUnit)},
-		{"5001_qsr", big.NewInt(5001 * constants.CostPerFusionUnit)},
-		{"100000_qsr", big.NewInt(100000 * constants.CostPerFusionUnit)},
-		{"post_dp_cap", new(big.Int).Set(dp.MaxFusedAmountForAccountBig)},
+		{"half_qsr", big.NewInt(oneQsr / 2)},
+		{"1_qsr", big.NewInt(1 * oneQsr)},
+		{"10_qsr", big.NewInt(10 * oneQsr)},
+		{"4999_qsr", big.NewInt(4999 * oneQsr)},
+		{"5000_qsr_pre_dp_cap", big.NewInt(5000 * oneQsr)},
+		{"5001_qsr", big.NewInt(5001 * oneQsr)},
+		{"100000_qsr", big.NewInt(100000 * oneQsr)},
+		{"post_dp_cap", new(big.Int).SetUint64(pow.MaxFusedAmountForAccount(true))},
 		{"over_max_u64", overMaxU64},
 	} {
-		dec := "nil"
+		// A nil or negative amount has no Uint256 form; v1 holds zero in its place.
+		dec, amount := "nil", common.Uint256{}
 		if fc.amt != nil {
 			dec = fc.amt.String()
+			if fc.amt.Sign() > 0 {
+				amount = bigToU256(fc.amt)
+			}
 		}
 		out.FusedAmountConversions = append(out.FusedAmountConversions, FusedAmountConvVector{
 			Name:         fc.name,
 			AmountDec:    dec,
 			AmountIsNil:  fc.amt == nil,
-			PreDPPlasma:  vm.FussedAmountToPlasma(fc.amt),
-			PostDPPlasma: dp.FusedAmountToPlasma(fc.amt),
+			PreDPPlasma:  pow.FusionPlasmaForQsr(amount, false),
+			PostDPPlasma: pow.FusionPlasmaForQsr(amount, true),
 		})
 	}
 
 	// 4. Dynamic Plasma NextFusionPrice & NextWorkPrice across utilization levels
 	priceStepSpecs := []struct {
-		name       string
-		vars       *definition.PlasmaVariables
-		curFusion  uint64
-		curWork    uint64
-		usedFused  uint64
-		usedPow    uint64
+		name      string
+		vars      pow.PlasmaVariables
+		curFusion uint64
+		curWork   uint64
+		usedFused uint64
+		usedPow   uint64
 	}{
 		{"floor_zero_util", defVars, 1000, 1000, 0, 0},
 		{"floor_exact_target", defVars, 1000, 1000, defVars.FusedPlasmaTarget, defVars.PowPlasmaTarget},
@@ -466,7 +443,7 @@ func generatePowDP() *PowDPVectors {
 		{"huge_price_no_u64_overflow", defVars, 1 << 50, 1 << 50, defVars.MaxBasePlasmaInMomentum, 0},
 		{
 			"custom_vars_fast_step_50pct_denom_2",
-			&definition.PlasmaVariables{
+			pow.PlasmaVariables{
 				MaxBasePlasmaInMomentum: 2100000,
 				FusedPlasmaTarget:       525000,
 				PowPlasmaTarget:         525000,
@@ -477,7 +454,6 @@ func generatePowDP() *PowDPVectors {
 		},
 	}
 	for _, ps := range priceStepSpecs {
-		calc := dp.NewDynamicPlasma(makeDPMomentum(nom.DynamicPlasmaMomentumVersion, ps.curFusion, ps.curWork), ps.vars)
 		out.DynamicPriceSteps = append(out.DynamicPriceSteps, DynamicPriceStepVector{
 			Name:            ps.name,
 			Vars:            toPlasmaVarsJSON(ps.vars),
@@ -485,22 +461,21 @@ func generatePowDP() *PowDPVectors {
 			CurrentWork:     ps.curWork,
 			UsedFusedPlasma: ps.usedFused,
 			UsedPowPlasma:   ps.usedPow,
-			NextFusionPrice: calc.NextFusionPrice(ps.usedFused),
-			NextWorkPrice:   calc.NextWorkPrice(ps.usedPow),
+			NextFusionPrice: pow.NextResourcePrice(ps.curFusion, ps.usedFused, ps.vars.FusedPlasmaTarget, ps.vars),
+			NextWorkPrice:   pow.NextResourcePrice(ps.curWork, ps.usedPow, ps.vars.PowPlasmaTarget, ps.vars),
 		})
 	}
 
 	// 20-step trajectory: 10 full momentums (4x target fused, 2x target pow) then 10 empty momentums
-	curF, curW := dp.MinResourcePrice, dp.MinResourcePrice
+	curF, curW := pow.MinResourcePrice, pow.MinResourcePrice
 	for step := 1; step <= 20; step++ {
 		var uF, uW uint64
 		if step <= 10 {
 			uF = defVars.MaxBasePlasmaInMomentum
 			uW = defVars.PowPlasmaTarget * 2
 		}
-		calc := dp.NewDynamicPlasma(makeDPMomentum(nom.DynamicPlasmaMomentumVersion, curF, curW), defVars)
-		curF = calc.NextFusionPrice(uF)
-		curW = calc.NextWorkPrice(uW)
+		curF = pow.NextResourcePrice(curF, uF, defVars.FusedPlasmaTarget, defVars)
+		curW = pow.NextResourcePrice(curW, uW, defVars.PowPlasmaTarget, defVars)
 		out.DynamicPriceTrajectory = append(out.DynamicPriceTrajectory, PriceTrajectoryPoint{
 			Step:            step,
 			UsedFusedPlasma: uF,
@@ -512,9 +487,9 @@ func generatePowDP() *PowDPVectors {
 
 	// 5. ComputeBasePlasma attribution cases
 	for _, cb := range []struct {
-		name      string
-		fp, wp    uint64
-		embedded  bool
+		name            string
+		fp, wp          uint64
+		embedded        bool
 		base, fus, diff uint64
 	}{
 		{"embedded_sender_always_zero", 2500, 4000, true, 52500, 0, 0},
@@ -524,17 +499,11 @@ func generatePowDP() *PowDPVectors {
 		{"mixed_unequal_prices_rounding", 3000, 1500, false, 21001, 20000, 10000 * 1500},
 		{"mixed_small_fused_large_pow", 5000, 1000, false, 52500, 1000, 200000 * 1500},
 	} {
-		addr := g.User1.Address
+		addr := User1.Address
 		if cb.embedded {
 			addr = types.PlasmaContract
 		}
-		calc := dp.NewDynamicPlasma(makeDPMomentum(nom.DynamicPlasmaMomentumVersion, cb.fp, cb.wp), defVars)
-		bp := calc.ComputeBasePlasma(&nom.AccountBlock{
-			Address:     addr,
-			BasePlasma:  cb.base,
-			FusedPlasma: cb.fus,
-			Difficulty:  cb.diff,
-		})
+		baseFused, baseWork := pow.ComputeBasePlasma(types.IsEmbeddedAddress(addr), cb.fus, cb.diff, cb.base, cb.fp, cb.wp, true)
 		out.ComputeBasePlasmaCases = append(out.ComputeBasePlasmaCases, ComputeBasePlasmaVector{
 			Name:             cb.name,
 			FusionPrice:      cb.fp,
@@ -543,17 +512,17 @@ func generatePowDP() *PowDPVectors {
 			BasePlasma:       cb.base,
 			FusedPlasma:      cb.fus,
 			Difficulty:       cb.diff,
-			OutFusedBase:     bp.Fusion,
-			OutPowBase:       bp.Pow,
+			OutFusedBase:     baseFused,
+			OutPowBase:       baseWork,
 		})
 	}
 
 	// 6. ValidPrice cases (including v1 fallback, exact floor, floor-1, mixed, and u64-overflowing fusionPrice!)
 	for _, vp := range []struct {
-		name     string
-		ver      uint64
-		fp, wp   uint64
-		embedded bool
+		name            string
+		ver             uint64
+		fp, wp          uint64
+		embedded        bool
 		base, fus, diff uint64
 	}{
 		{"v1_context_ignores_elevated_prices_uses_floor_1000", 1, 99999, 99999, false, 21000, 21000, 0},
@@ -572,17 +541,13 @@ func generatePowDP() *PowDPVectors {
 		// Huge fusionPrice where 21000 * fusionPrice > MaxUint64 (big.Int arithmetic required!)
 		{"v2_huge_price_bigint_overflow_guard_invalid", 2, math.MaxUint64 / 100, 1000, false, 21000, 1_000_000_000, 0},
 	} {
-		addr := g.User1.Address
+		addr := User1.Address
 		if vp.embedded {
 			addr = types.PillarContract
 		}
-		calc := dp.NewDynamicPlasma(makeDPMomentum(vp.ver, vp.fp, vp.wp), defVars)
-		valid := calc.ValidPrice(&nom.AccountBlock{
-			Address:     addr,
-			BasePlasma:  vp.base,
-			FusedPlasma: vp.fus,
-			Difficulty:  vp.diff,
-		})
+		pF, pW := pow.ActivePrices(vp.ver, vp.fp, vp.wp)
+		// The verifier skips the price check for embedded senders.
+		valid := types.IsEmbeddedAddress(addr) || pow.ValidPrice(vp.fus, vp.diff, vp.base, pF, pW, true)
 		out.ValidPriceCases = append(out.ValidPriceCases, ValidPriceVector{
 			Name:             vp.name,
 			MomentumVersion:  vp.ver,
@@ -607,15 +572,15 @@ func generatePowDP() *PowDPVectors {
 		{"a_worse_than_b", 2000, 1000, HigherPriceBlockInput{21000, 42000, 0}, HigherPriceBlockInput{21000, 0, 22000 * 1500}},
 		{"mixed_prices_pow_beats_fused", 1000, 3000, HigherPriceBlockInput{21000, 0, 64000 * 1500}, HigherPriceBlockInput{21000, 21000, 0}},
 	} {
-		calc := dp.NewDynamicPlasma(makeDPMomentum(2, hp.fp, hp.wp), defVars)
-		err := calc.HigherPrice(
-			&nom.AccountBlock{BasePlasma: hp.a.BasePlasma, FusedPlasma: hp.a.FusedPlasma, Difficulty: hp.a.Difficulty},
-			&nom.AccountBlock{BasePlasma: hp.b.BasePlasma, FusedPlasma: hp.b.FusedPlasma, Difficulty: hp.b.Difficulty},
+		_, err := pow.HigherPrice(
+			hp.a.FusedPlasma, hp.a.Difficulty, hp.a.BasePlasma,
+			hp.b.FusedPlasma, hp.b.Difficulty, hp.b.BasePlasma,
+			hp.fp, hp.wp, true,
 		)
 		res := "higher"
-		if err == dp.ErrBlockPriceSame {
+		if err == pow.ErrBlockPriceSame {
 			res = "same"
-		} else if err == dp.ErrBlockPriceWorse {
+		} else if err == pow.ErrBlockPriceWorse {
 			res = "worse"
 		}
 		out.HigherPriceCases = append(out.HigherPriceCases, HigherPriceVector{
@@ -630,33 +595,33 @@ func generatePowDP() *PowDPVectors {
 	}
 
 	// 8. GetBasePlasmaForAccountBlock (pre-DP vs post-DP: user send/recv, embedded send with data surcharge post-DP!)
-	fuseData := definition.ABIPlasma.PackMethodPanic(definition.FuseMethodName, g.User1.Address)
-	sporkLongData := definition.ABISpork.PackMethodPanic(definition.SporkCreateMethodName, "spork-name-long", "a longer spork description exceeding one word boundary for base plasma check")
-	oversizeData := make([]byte, constants.MaxDataLength+1)
+	fuseData := must(plasma.ABI().PackMethod("Fuse", User1.Address))
+	sporkLongData := must(spork.ABI().PackMethod("CreateSpork", "spork-name-long", "a longer spork description exceeding one word boundary for base plasma check"))
+	oversizeData := make([]byte, pow.MaxDataLength+1)
 	copy(oversizeData[:4], fuseData[:4])
 
 	for _, dpEnforced := range []bool{false, true} {
-		ctx := &oracleTrailCtx{dpEnforced: dpEnforced}
-		tag := "pre_dp"
+		tag, mask := "pre_dp", uint8(0)
 		if dpEnforced {
+			mask = uint8(pow.SporkBitDynamicPlasma)
 			tag = "post_dp"
 		}
 		blocks := []struct {
 			name string
 			b    *nom.AccountBlock
 		}{
-			{"embedded_sender_zero", &nom.AccountBlock{BlockType: nom.BlockTypeContractSend, Address: types.PlasmaContract, ToAddress: g.User1.Address}},
-			{"user_receive", &nom.AccountBlock{BlockType: nom.BlockTypeUserReceive, Address: g.User1.Address}},
-			{"user_send_empty_data", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: g.User2.Address}},
-			{"user_send_100_bytes", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: g.User2.Address, Data: make([]byte, 100)}},
-			{"user_send_max_16kb", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: g.User2.Address, Data: make([]byte, constants.MaxDataLength)}},
-			{"user_send_over_16kb_error", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: g.User2.Address, Data: make([]byte, constants.MaxDataLength+1)}},
-			{"embedded_plasma_fuse_36_bytes", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: types.PlasmaContract, Data: fuseData}},
-			{"embedded_spork_create_long_args", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: types.SporkContract, Data: sporkLongData}},
-			{"embedded_oversize_data", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: g.User1.Address, ToAddress: types.PlasmaContract, Data: oversizeData}},
+			{"embedded_sender_zero", &nom.AccountBlock{BlockType: nom.BlockTypeContractSend, Address: types.PlasmaContract, ToAddress: User1.Address}},
+			{"user_receive", &nom.AccountBlock{BlockType: nom.BlockTypeUserReceive, Address: User1.Address}},
+			{"user_send_empty_data", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: User2.Address}},
+			{"user_send_100_bytes", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: User2.Address, Data: make([]byte, 100)}},
+			{"user_send_max_16kb", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: User2.Address, Data: make([]byte, pow.MaxDataLength)}},
+			{"user_send_over_16kb_error", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: User2.Address, Data: make([]byte, pow.MaxDataLength+1)}},
+			{"embedded_plasma_fuse_36_bytes", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: types.PlasmaContract, Data: fuseData}},
+			{"embedded_spork_create_long_args", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: types.SporkContract, Data: sporkLongData}},
+			{"embedded_oversize_data", &nom.AccountBlock{BlockType: nom.BlockTypeUserSend, Address: User1.Address, ToAddress: types.PlasmaContract, Data: oversizeData}},
 		}
 		for _, bc := range blocks {
-			bp, err := vm.GetBasePlasmaForAccountBlock(ctx, bc.b)
+			bp, err := pow.GetBasePlasmaForAccountBlock(bc.b, mask)
 			prefixLen := len(bc.b.Data)
 			if prefixLen > 16 {
 				prefixLen = 16

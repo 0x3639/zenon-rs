@@ -6,103 +6,87 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
-
-	"github.com/inconshreveable/log15"
-	"github.com/zenon-network/go-zenon/zenon/mock"
 )
+
+type generator struct {
+	filename string
+	run      func() any
+}
+
+// generators maps every vector file to the function that builds it. They share no mutable
+// state, so they run side by side.
+var generators = []generator{
+	{"crypto_types.json", func() any { return generateCryptoTypes() }},
+	{"patch_db.json", func() any { return generatePatchDB() }},
+	{"wallet.json", func() any { return generateWallet() }},
+	{"nom.json", func() any { return generateNom() }},
+	{"rlp.json", func() any { return generateRLP() }},
+	{"pow_dp.json", func() any { return generatePowDP() }},
+	{"consensus.json", func() any { return generateConsensus() }},
+	{"abi.json", func() any { return generateABI() }},
+	{"genesis.json", func() any { return generateGenesis() }},
+	{"chain.json", func() any { return generateChain() }},
+}
+
+// sequentialGenerators run after the others, one at a time, because they change process-wide state:
+// p2p replaces crypto/rand.Reader for a moment and a mock chain sets the spork ids.
+var sequentialGenerators = []generator{
+	{"p2p.json", func() any { return generateP2P() }},
+	{"vm_scenarios.json", func() any { return generateVMScenarios() }},
+	{"bend_plasma_rewards_traces.json", func() any { return generateBendPlasmaRewardsTraces() }},
+}
 
 func main() {
 	time.Local = time.UTC
-	for _, lg := range mock.AllLoggers {
-		lg.SetHandler(log15.LvlFilterHandler(log15.LvlError, log15.StderrHandler))
-	}
 
-	defaultOut := filepath.Join("..", "..", "testdata", "vectors")
-	outDir := flag.String("out", defaultOut, "output directory for generated golden JSON test vectors")
-	faultScenario := flag.String("fault-scenario", "", "internal: run a single Bend fault scenario and print JSON marker")
-	verifyFaults := flag.Bool("verify-faults", false, "run Bend plasma/rewards scenarios with all 8 go run -overlay faults and print table")
-	p2pHelper := flag.Bool("p2p-helper", false, "internal: run P2P oracle generator under -tags p2p_oracle_overlay and print JSON marker")
+	outDir := flag.String("out", "", "output directory for the generated JSON vectors (required)")
+	only := flag.String("only", "", "comma-separated vector file names to generate (default: all)")
+	fault := flag.String("fault-scenario", "", "run the Bend trace of this fault and print its result (for a build with the fault overlay)")
+	flag.StringVar(&bendDir, "bend-dir", "", "zenon-rs test/bend directory with the Bend models (for bend_plasma_rewards_traces.json)")
 	flag.Parse()
 
-	if *p2pHelper {
-		if p2pHelperRunner == nil {
-			fmt.Fprintf(os.Stderr, "-p2p-helper requires -tags p2p_oracle_overlay\n")
-			os.Exit(1)
-		}
-		res := p2pHelperRunner()
-		b, err := json.Marshal(res)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "marshal p2p result: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("%s%s\n", p2pResultMarker, string(b))
+	if *fault != "" {
+		fmt.Println(faultResultMarker + string(must(json.Marshal(runSingleBendFaultScenario(*fault)))))
 		return
 	}
-
-	if *faultScenario != "" {
-		res := runSingleBendFaultScenario(*faultScenario)
-		b, err := json.Marshal(res)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "marshal fault result: %v\n", err)
-			os.Exit(1)
+	if *outDir == "" {
+		fmt.Fprintln(os.Stderr, "go-oracle: -out is required")
+		os.Exit(2)
+	}
+	absOut := must(filepath.Abs(*outDir))
+	selected := map[string]bool{}
+	for _, name := range strings.Split(*only, ",") {
+		if name != "" {
+			selected[name] = true
 		}
-		fmt.Printf("%s%s\n", faultResultMarker, string(b))
-		return
-	}
-
-	if *verifyFaults {
-		traces := generateBendPlasmaRewardsTraces()
-		all := append(append([]BendTraceScenario{}, traces.PlasmaScenarios...), traces.RewardsScenarios...)
-		fmt.Printf("go-oracle: verified %d Bend scenarios (%d with real go run -overlay faults):\n", len(all), len(bendFaultSpecs))
-		for _, sc := range all {
-			if sc.FaultHook == "" {
-				fmt.Printf("  [clean] %s/%s: matched=%v\n    line:  %s\n", sc.Rule, sc.Name, sc.Matched, sc.NodeLine)
-				continue
-			}
-			fmt.Printf("  [fault] %s (%s/%s) via %s\n    fault: %s\n    model: %s\n",
-				sc.FaultHook, sc.Rule, sc.Name, sc.FaultOverlayTarget, sc.FaultedNodeLine, sc.ModelLine)
-			if len(sc.FaultedDirectChecks) > 0 {
-				fmt.Printf("    check: %v\n", sc.FaultedDirectChecks)
-			}
-		}
-		return
-	}
-
-	absOut, err := filepath.Abs(*outDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "resolve output dir: %v\n", err)
-		os.Exit(1)
-	}
-
-	generators := []struct {
-		filename string
-		run      func() interface{}
-	}{
-		{"crypto_types.json", func() interface{} { return generateCryptoTypes() }},
-		{"patch_db.json", func() interface{} { return generatePatchDB() }},
-		{"wallet.json", func() interface{} { return generateWallet() }},
-		{"nom.json", func() interface{} { return generateNom() }},
-		{"rlp.json", func() interface{} { return generateRLP() }},
-		{"p2p.json", func() interface{} { return generateP2P() }},
-		{"consensus.json", func() interface{} { return generateConsensus() }},
-		{"chain.json", func() interface{} { return generateChain() }},
-		{"abi.json", func() interface{} { return generateABI() }},
-		{"pow_dp.json", func() interface{} { return generatePowDP() }},
-		{"genesis.json", func() interface{} { return generateGenesis() }},
-		{"vm_scenarios.json", func() interface{} { return generateVMScenarios() }},
-		{"bend_plasma_rewards_traces.json", func() interface{} { return generateBendPlasmaRewardsTraces() }},
 	}
 
 	fmt.Printf("go-oracle: generating golden vectors for %s@%s into %s\n", upstreamRepo, upstreamCommit[:12], absOut)
-	for _, g := range generators {
+	generate := func(g generator) {
+		if len(selected) > 0 && !selected[g.filename] {
+			return
+		}
 		start := time.Now()
-		payload := g.run()
-		n, err := writeVectorJSON(absOut, g.filename, payload)
+		n, err := writeVectorJSON(absOut, g.filename, g.run())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR generating %s: %v\n", g.filename, err)
 			os.Exit(1)
 		}
-		fmt.Printf("  [ok] %-20s %8d bytes  (%s)\n", g.filename, n, time.Since(start).Round(time.Millisecond))
+		fmt.Printf("  [ok] %-32s %8d bytes  (%s)\n", g.filename, n, time.Since(start).Round(time.Millisecond))
+	}
+	var wg sync.WaitGroup
+	for _, g := range generators {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			generate(g)
+		}()
+	}
+	wg.Wait()
+	for _, g := range sequentialGenerators {
+		generate(g)
 	}
 }
