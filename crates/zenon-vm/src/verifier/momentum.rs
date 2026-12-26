@@ -691,7 +691,9 @@ pub fn momentum_static_with_preverified(
             SealError::SignatureMissing => VerifierError::MSignatureMissing,
             SealError::PublicKeyMissing => VerifierError::MPublicKeyMissing,
             SealError::SignatureInvalid => VerifierError::MSignatureInvalid,
-            SealError::ProducerInvalid { .. } => VerifierError::MProducerInvalid,
+            SealError::ProducerInvalid { .. } | SealError::NoProducerElected(_) => {
+                VerifierError::MProducerInvalid
+            }
             SealError::Consensus(e) => internal_error(e),
         });
     };

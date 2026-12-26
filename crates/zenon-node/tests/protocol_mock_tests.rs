@@ -4015,6 +4015,45 @@ fn test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_
     }
 }
 
+/// go-zenon-v1 `LegacyDposV1.VerifyMomentumProducer`: nobody is elected between two slots, so a
+/// momentum claiming such a time is invalid and counts against the peer that served it, also when
+/// the elected pillar signed it.
+#[tokio::test]
+async fn test_insert_chain_momentum_between_two_slots_is_held_against_the_peer() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let before = snapshot_chain(&z.chain());
+    let between_slots = |previous: &Momentum, height| {
+        let on_slot = unsigned_momentum(previous, height);
+        let producer = elected_key(&z, on_slot.timestamp_time());
+        let early = Momentum {
+            timestamp_unix: on_slot.timestamp_unix - 5,
+            ..on_slot
+        };
+        signed_by(early, &producer)
+    };
+
+    let extension = vec![between_slots(&momentum_at(&z.chain(), 6), 7)];
+    let head = between_slots(&momentum_at(&z.chain(), 5), 6);
+    let tail = attacker_momentum(&head, 7);
+    for batch in [extension, vec![head, tail]] {
+        let (counting, _v, bridge) = new_side_chain_bridge(&z);
+        let (_, err) = bridge.insert_chain(&detailed_of(&batch));
+        let err = err.expect("nobody is elected between two slots");
+        let rejected = side_chain_rejected(&err).unwrap_or_else(|| panic!("{err:?}"));
+        assert_eq!(rejected.momentum, batch[0].identifier());
+        assert!(
+            err.to_string()
+                .contains(&VerifierError::MProducerInvalid.to_string()),
+            "{err}"
+        );
+        expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+        assert_eq!(counting.rollbacks(), 0);
+        expect_chain_equals(&z.chain(), &before);
+    }
+    z.stop_panic();
+}
+
 /// go-zenon-v1 `verifyDetailedAccountBlockCommitments`: a ContractSend that no
 /// ContractReceive of the same momentum emits is refused before any block runs.
 #[tokio::test]
