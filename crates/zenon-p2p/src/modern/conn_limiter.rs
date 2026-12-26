@@ -107,6 +107,12 @@ impl ConnLimiter {
     pub(super) fn open_with(&self, ip: &str) -> usize {
         self.state.lock().networks.open_with(ip.parse().unwrap())
     }
+
+    /// Inbound connections that have not proved who they are.
+    #[cfg(test)]
+    pub(super) fn pending_inbound(&self) -> usize {
+        self.state.lock().pending_inbound
+    }
 }
 
 /// The place of one connection, given back on drop.

@@ -297,6 +297,10 @@ async fn handshakes_in_progress_are_capped_over_all_addresses() {
         let shake = noise::handshake_initiator(tcp, &ed(), None).await;
         secured.push(shake.unwrap());
     }
+    wait_until("the server knows them all", || {
+        server.shared.conn_limiter.pending_inbound() == 0
+    })
+    .await;
     let mut stallers = Vec::new();
     for _ in 0..32 {
         stallers.push(TcpStream::connect(server.listen_addr()).await.unwrap());
