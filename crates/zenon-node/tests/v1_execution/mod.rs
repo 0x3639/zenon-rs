@@ -207,6 +207,15 @@ impl Node {
         Ok(node)
     }
 
+    /// The refusal for `reason`, if the store works. Writing nothing to it reports whether it has
+    /// failed or ended; the node then takes nothing any more, whatever it is given.
+    pub fn refusal(&self, reason: impl Display) -> Failure {
+        match self.chain.momentum_pool().put_consensus_batch(&[]) {
+            Ok(()) => refused(reason),
+            Err(e) => broken(format!("{reason} ({e})")),
+        }
+    }
+
     /// Imports one momentum from its wire bytes at the Unix time `now`, as the sync path does: every
     /// signature, plasma amount, contract receive and `ChangesHash` in it is recomputed and
     /// compared.
@@ -223,7 +232,7 @@ impl Node {
             return Err(broken(reason));
         }
         if let Some(e) = error {
-            return Err(refused(e));
+            return Err(self.refusal(e));
         }
         let store = self
             .chain
@@ -241,13 +250,14 @@ impl Node {
     /// Validates a user block and adds it to the account pool, as for a block from a peer.
     pub fn submit(&self, wire: &[u8]) -> Result<(), Failure> {
         let mut block = decode_account_block(wire).map_err(|e| refused(format!("decode: {e}")))?;
-        let transaction = self.supervisor.apply_block(&mut block).map_err(refused)?;
+        let applied = self.supervisor.apply_block(&mut block);
+        let transaction = applied.map_err(|e| self.refusal(e))?;
         let insert = self.chain.acquire_insert("v1-execution submit");
         let added = self
             .chain
             .add_account_block_transaction(&insert, transaction);
         insert.unlock();
-        added.map_err(|e| refused(format!("pool: {e}")))
+        added.map_err(|e| self.refusal(format!("pool: {e}")))
     }
 
     /// Passes every entry of the frontier state to `line` as "hexkey hexvalue\n", in key order,

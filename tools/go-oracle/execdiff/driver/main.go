@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
@@ -152,6 +153,14 @@ func run() int {
 		return verdict(err, "")
 	}
 	must(os.MkdirAll(*dir, 0o755))
+	// Two runs would write the same dumps and share the scratch folder of the Rust node. The lock ends
+	// with the process.
+	folder, err := os.Open(*dir)
+	must(err)
+	if err := syscall.Flock(int(folder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return verdict(fmt.Errorf("another run uses %s: %w", *dir, err), "")
+	}
+	defer folder.Close()
 	// Later than the limit of the Rust node, so that a hanging Rust node is reported as such.
 	watch := newWatchdog(*timeout + time.Minute)
 	rust := rustCommand{bin: *bin, dir: *dir, limit: *timeout, watch: watch}

@@ -9,6 +9,7 @@ that make no sense, and the exit code and the last line it must give. mutate.py 
 changed contracts. The binaries are those of build.sh; EXECDIFF_BIN and EXECDIFF_RSNODE choose others.
 """
 import argparse
+import fcntl
 import os
 import re
 import subprocess
@@ -23,7 +24,8 @@ SHORT = "-mode random -n 12 -seed 3 -sporks A2,B2,H2,P2"
 NO_FAULT = "import 9999 die"
 AGREE, BROKEN, DIVERGED = (0, "^AGREE "), 2, 3
 
-# Name, flags of the run, fault ("missing": there is no node at all), exit code and last line.
+# Name, flags of the run, fault ("missing": there is no node at all, "locked": the folder of the run is
+# in use), exit code and last line.
 CASES = [
     ("control", SHORT, NO_FAULT, *AGREE),
     ("control-refusal", SHORT, "import 5 refuse", DIVERGED, "^DIVERGED rust refused momentum 6 "),
@@ -56,6 +58,7 @@ CASES = [
     ("garbage-on-import", SHORT, "import 5 garbage", BROKEN, "answer .* on momentum 6 "),
     ("hangs-on-import", f"{SHORT} -timeout 1s", "import 5 hang", BROKEN, "no answer within 1s .* on momentum 6 "),
     ("hangs-at-the-genesis", f"{SHORT} -timeout 1s", "init 1 hang", BROKEN, "no answer within 1s .* at the genesis"),
+    ("folder-in-use", SHORT, "locked", BROKEN, "another run uses "),
     # Flags that a run would ignore.
     ("unknown-mode", "-mode boundry", NO_FAULT, BROKEN, "unknown mode"),
     ("unknown-producer", f"{SHORT} -producer Rust", NO_FAULT, BROKEN, "unknown producer"),
@@ -71,9 +74,13 @@ def run(case):
     name, flags, fault, code, expected = case
     env = dict(os.environ, EXECDIFF_FAULT=fault, EXECDIFF_REAL_RSNODE=NODE)
     env["EXECDIFF_RSNODE"] = "/nonexistent/rsnode" if fault == "missing" else str(HERE / "fault_node.py")
-    done = subprocess.run(
-        [HERE / "run.sh", f"selftest-{name}", *flags.split()], env=env, capture_output=True, text=True
-    )
+    folder = WORK / "runs" / f"selftest-{name}"
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = os.open(folder, os.O_RDONLY)
+    if fault == "locked":
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    done = subprocess.run([HERE / "run.sh", folder.name, *flags.split()], env=env, capture_output=True, text=True)
+    os.close(lock)
     last = (done.stdout.strip().splitlines() or [done.stderr.strip()[-300:] or "no output"])[-1]
     return name, done.returncode == code and re.search(expected, last), f"exit {done.returncode}: {last}"
 

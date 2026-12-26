@@ -41,8 +41,9 @@ chain after N seconds of real time.
 ./mutate.py                            # changes the Go code in 21 places: 19 must be noticed, 2 change nothing here
 ```
 
-Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`). `JOBS` limits the build. Go fetches
-its toolchain and modules as usual; with `GOPROXY=off` they have to be in the module cache.
+Everything is written to `target/execdiff` (or `$EXECDIFF_WORK`), a run to `runs/<name>` there. Two runs
+with one name cannot run at the same time: the second ends with exit code 2. `JOBS` limits the build. Go
+fetches its toolchain and modules as usual; with `GOPROXY=off` they have to be in the module cache.
 
 `EXECDIFF_RSNODE=<binary>` runs the same chains with another build of `rsnode`, for example one of
 another branch.

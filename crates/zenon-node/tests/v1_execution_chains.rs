@@ -191,6 +191,24 @@ fn a_dropped_node_leaves_nothing_behind() {
     assert!(!dir.exists(), "{} is still there", dir.display());
 }
 
+/// A node whose store has ended accepts nothing any more, but that is no verdict on a momentum or block.
+#[test]
+fn a_node_without_a_store_refuses_nothing() {
+    let chain = Chain::load("boundary_all_sporks");
+    let node = chain.start();
+    let user_send = chain.momentums().find_map(|(_, detailed)| {
+        let mut blocks = detailed.account_blocks.into_iter();
+        blocks.find(|b| b.block_type == BLOCK_TYPE_USER_SEND)
+    });
+    let block = encode_account_block(&user_send.expect("a user send")).expect("wire bytes");
+    let (wire, first) = chain.momentums().next().expect("a momentum");
+    node.chain.momentum_pool().stop().expect("stop the store");
+    let verdicts = [node.import(wire, slot(&first)), node.submit(&block)];
+    for verdict in verdicts {
+        assert!(matches!(verdict, Err(Failure::Broken(_))), "{verdict:?}");
+    }
+}
+
 /// Signs a changed momentum again, so that only its content can be the reason to refuse it.
 fn reseal(detailed: &mut DetailedMomentum) {
     let producer = (0..4)

@@ -202,7 +202,7 @@ impl Node {
             .core
             .consensus
             .get_momentum_producer(start_time)
-            .map_err(|e| Refused(e.to_string()))?;
+            .map_err(|e| self.core.refusal(e))?;
         let pillar = self
             .pillars
             .iter()
@@ -228,7 +228,8 @@ impl Node {
 
         let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
         let Some(detailed) = self.broadcaster.produced.lock().unwrap().take() else {
-            return Err(Refused(format!("nothing produced; errors {errors:?}")));
+            let reason = format!("nothing produced; errors {errors:?}");
+            return Err(self.core.refusal(reason));
         };
         let wire = encode_detailed_momentum(&detailed).map_err(|e| Refused(e.to_string()))?;
         let reasons: Vec<Value> = std::mem::take(&mut *self.reasons.lock().unwrap())
