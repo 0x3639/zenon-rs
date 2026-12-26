@@ -52,7 +52,7 @@ def broken(request, answer):
         answer["reasons"] = [["00" * 32]]
     elif fault == "miscount":
         answer["n"] += 1
-    elif fault != "late-clock":
+    elif fault not in CHANGED_REQUESTS:
         change_dump(request["path"])
     return json.dumps(answer)
 
@@ -74,6 +74,11 @@ def change_dump(path):
         dump.writelines(lines)
 
 
+# Faults with which the node behind gets another request.
+CHANGED_REQUESTS = {
+    "late-clock": lambda request: {"t": request["t"] + 1000},
+    "slot-before": lambda request: {"t": request["t"] - 10},
+}
 wanted = int(nth)
 for line in sys.stdin:
     request = json.loads(line)
@@ -81,8 +86,8 @@ for line in sys.stdin:
         break
     wanted -= request["op"] == op
     hit = request["op"] == op and wanted == 0
-    if hit and fault == "late-clock":
-        request["t"] += 1000
+    if hit and fault in CHANGED_REQUESTS:
+        request.update(CHANGED_REQUESTS[fault](request))
     answer = forward(request)
     if op == f"refused-{request['op']}" and answer.get("refused"):
         wanted -= 1

@@ -45,6 +45,7 @@ CASES = [
     ("other-genesis", SHORT, "init 1 other-genesis", DIVERGED, "^DIVERGED go starts from the genesis, rust says another genesis hash: 0{64} "),
     ("dead-on-import", SHORT, "import 5 die", BROKEN, "exit status 9.* on momentum 6 "),
     ("dead-on-produce", f"{SHORT} -producer rust", "produce 5 die", BROKEN, "exit status 9.* while it made momentum 6 "),
+    ("no-momentum-made", f"{SHORT} -producer rust", "produce 5 slot-before", DIVERGED, "^DIVERGED producer rust failed at height 6 .*: the producer made no momentum and reported no error "),
     ("dead-on-gossip", f"{SHORT} -gossip", "submit 7 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
     ("dead-on-refused-block", f"{SHORT} -gossip", "refused-submit 1 die", BROKEN, r"exit status 9.* on user block \w{64} \("),
     ("dead-on-forgery", f"{SHORT} -forge 100 -forge-kinds ^no-seal$", "import 1 die", BROKEN, r"exit status 9.* on a forged momentum 2 \(no-seal\)"),

@@ -228,12 +228,16 @@ impl Node {
 
         let errors = std::mem::take(&mut *self.broadcaster.errors.lock().unwrap());
         // An error means that its own momentum or one of its own blocks did not get into its chain or
-        // pool. Without a momentum it has refused to make one.
-        let produced = self.broadcaster.produced.lock().unwrap().take();
-        let (Some(detailed), true) = (produced, errors.is_empty()) else {
+        // pool.
+        if !errors.is_empty() {
             let reason = format!("errors while producing: {errors:?}");
             return Err(self.core.refusal(reason));
-        };
+        }
+        let produced = self.broadcaster.produced.lock().unwrap().take();
+        let detailed = produced.ok_or_else(|| {
+            self.core
+                .refusal("the producer made no momentum and reported no error")
+        })?;
         let wire = encode_detailed_momentum(&detailed).map_err(|e| Refused(e.to_string()))?;
         let reasons: Vec<Value> = std::mem::take(&mut *self.reasons.lock().unwrap())
             .into_iter()
