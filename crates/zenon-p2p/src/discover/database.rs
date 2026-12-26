@@ -370,7 +370,7 @@ impl State {
     }
 
     /// Indexes persisted entries, trimming a store written without bounds (or larger ones).
-    fn load(&mut self, stored: BTreeMap<NodeId, Entry>) {
+    fn load(&mut self, stored: StoredEntries) {
         let mut trimmed = 0;
         for (id, mut entry) in stored {
             self.seq += 1;
@@ -594,15 +594,20 @@ fn decode_pairs(bytes: &[u8]) -> Result<Vec<Pair<'_>>, StoreError> {
     Ok(pairs)
 }
 
-/// Groups snapshot pairs by identity. Records of another schema version are dropped.
-fn decode_entries(bytes: &[u8]) -> Result<BTreeMap<NodeId, Entry>, StoreError> {
+type StoredEntries = BTreeMap<NodeId, Entry>;
+
+/// Groups snapshot pairs by identity, and reports whether the file has to be rewritten: records
+/// of another schema version are dropped, and a missing version is added (Go `ensureVersion`).
+fn decode_entries(bytes: &[u8]) -> Result<(StoredEntries, bool), StoreError> {
     let pairs = decode_pairs(bytes)?;
-    let mut entries: BTreeMap<NodeId, Entry> = BTreeMap::new();
+    let mut entries = StoredEntries::new();
+    let mut outdated = true;
     for (key, value) in pairs {
         if key == NODE_DB_VERSION_KEY {
             if decode_signed_varint(value) != Some(NODE_DB_VERSION) {
-                return Ok(BTreeMap::new());
+                return Ok((StoredEntries::new(), true));
             }
+            outdated = false;
             continue;
         }
         let (id, field) = split_key(key);
@@ -613,7 +618,7 @@ fn decode_entries(bytes: &[u8]) -> Result<BTreeMap<NodeId, Entry>, StoreError> {
                 .apply_field(id, &field, value);
         }
     }
-    Ok(entries)
+    Ok((entries, outdated))
 }
 
 /// The snapshot file of a persistent store. The directory lock is held until close.
@@ -645,9 +650,9 @@ impl NodeDb {
         let mut state = State::new(limits, protected);
         let mut snapshot = None;
         if !path.is_empty() {
-            let (stored, file) = open_snapshot(Path::new(path))?;
-            state.dirty = stored.is_none();
-            state.load(stored.unwrap_or_default());
+            let (stored, outdated, file) = open_snapshot(Path::new(path))?;
+            state.dirty = outdated;
+            state.load(stored);
             snapshot = Some(file);
         }
         let db = Self {
@@ -1026,11 +1031,10 @@ fn dir_has_unexpected_files(path: &Path, snap_name: &str) -> bool {
     false
 }
 
-type StoredEntries = BTreeMap<NodeId, Entry>;
-
-/// Locks the directory `path` and reads its snapshot, `None` if there is none yet. A corrupt
-/// store is moved aside and replaced by an empty one.
-fn open_snapshot(path: &Path) -> Result<(Option<StoredEntries>, Snapshot), P2pError> {
+/// Locks the directory `path` and reads its snapshot, and reports whether that has to be written:
+/// there is none yet, or it is outdated. A corrupt store is moved aside and replaced by an empty
+/// one.
+fn open_snapshot(path: &Path) -> Result<(StoredEntries, bool, Snapshot), P2pError> {
     let mut recovered = false;
 
     for _attempt in 0..2 {
@@ -1058,7 +1062,7 @@ fn open_snapshot(path: &Path) -> Result<(Option<StoredEntries>, Snapshot), P2pEr
             .map_err(|e| P2pError::other(format!("node database locked or unavailable: {e}")))?;
         let snap_path = path.join(NODEDB_SNAP_FILE);
 
-        let load_res: Result<Option<StoredEntries>, StoreError> =
+        let load_res: Result<(StoredEntries, bool), StoreError> =
             match AtomicSnapFile::load(&snap_path) {
                 Ok((ver, payload)) => {
                     if ver != NODEDB_SNAP_VERSION {
@@ -1066,7 +1070,7 @@ fn open_snapshot(path: &Path) -> Result<(Option<StoredEntries>, Snapshot), P2pEr
                             "unsupported nodedb snapshot version {ver}"
                         )))
                     } else {
-                        decode_entries(&payload).map(Some)
+                        decode_entries(&payload)
                     }
                 }
                 Err(StoreError::NotFound) => {
@@ -1075,17 +1079,17 @@ fn open_snapshot(path: &Path) -> Result<(Option<StoredEntries>, Snapshot), P2pEr
                             "legacy or corrupt non-snapshot files present in nodedb dir".into(),
                         ))
                     } else {
-                        Ok(None)
+                        Ok((StoredEntries::new(), true))
                     }
                 }
                 Err(e) => Err(e),
             };
 
         match load_res {
-            Ok(stored) => {
+            Ok((stored, outdated)) => {
                 let lock = Mutex::new(Some(lock));
                 let path = snap_path;
-                return Ok((stored, Snapshot { path, lock }));
+                return Ok((stored, outdated, Snapshot { path, lock }));
             }
             Err(err) if !recovered && is_store_corruption(&err) => {
                 recovered = true;
@@ -1281,8 +1285,8 @@ mod tests {
         for set in st.by_host.values() {
             assert!(set.len() <= st.limits.max_nodes_per_ip);
         }
-        let read = decode_entries(&st.encode()).unwrap();
-        assert!(read.keys().eq(st.entries.keys()));
+        let (read, outdated) = decode_entries(&st.encode()).unwrap();
+        assert!(read.keys().eq(st.entries.keys()) && !outdated);
     }
 
     /// Writes a snapshot of raw key/value pairs.
@@ -2032,20 +2036,35 @@ mod tests {
         db.check();
     }
 
-    /// Port of the reset half of Go `TestNodeDBVersionMismatchResetIsAtomic`.
+    /// Port of the reset half of Go `TestNodeDBVersionMismatchResetIsAtomic`: the file is
+    /// rewritten at once. A store without a version keeps its records and gets one
+    /// (Go `ensureVersion`).
     #[test]
     fn another_schema_version_drops_every_record() {
         let scratch = ScratchDir::new("p2p_nodedb_ver").unwrap();
         let clock = TestClock::new();
         let now = unix_secs(clock.wall());
         let id = random_id();
-        for (version, kept) in [(3, 0), (5, 0), (NODE_DB_VERSION, 1)] {
-            let mut pairs = legacy_record(id, v4(203, 0, 113, 9), now);
-            pairs.push(version_pair(version));
+        let record = legacy_record(id, v4(203, 0, 113, 9), now);
+        let current = version_pair(NODE_DB_VERSION);
+        for (version, kept) in [
+            (Some(version_pair(3)), 0),
+            (Some(version_pair(5)), 0),
+            (Some((NODE_DB_VERSION_KEY.to_vec(), vec![0x80])), 0),
+            (Some(current.clone()), 1),
+            (None, 1),
+        ] {
+            let mut pairs = record.clone();
+            pairs.extend(version.clone());
             write_snapshot(scratch.path(), &pairs);
             for _ in 0..2 {
                 let db = open_at(scratch.path(), &clock, NodeDbLimits::default());
-                assert_eq!(db.len(), kept, "version {version}");
+                assert_eq!(db.len(), kept, "version {version:?}");
+                let (_, file) =
+                    AtomicSnapFile::load(&scratch.path().join(NODEDB_SNAP_FILE)).unwrap();
+                let mut stored = decode_pairs(&file).unwrap();
+                assert_eq!(stored.pop(), Some((&current.0[..], &current.1[..])));
+                assert_eq!(stored.is_empty(), kept == 0, "version {version:?}");
             }
         }
     }
@@ -2146,7 +2165,7 @@ mod tests {
         let now = clock.wall();
         let on_disk = || {
             let (_, payload) = AtomicSnapFile::load(&dir.join(NODEDB_SNAP_FILE)).unwrap();
-            decode_entries(&payload).unwrap()
+            decode_entries(&payload).unwrap().0
         };
         db.commit_bond(&node, true, Some(now), now).unwrap();
         assert!(on_disk().is_empty());
