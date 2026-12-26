@@ -5,6 +5,9 @@ pub mod database;
 pub mod node;
 mod relay;
 pub mod table;
+#[cfg(test)]
+mod testing;
+mod throttle;
 pub mod udp;
 
 pub use database::NodeDb;
@@ -13,4 +16,4 @@ pub use node::{
     privkey_id, pubkey_id, recover_node_id, sign_hash, Node, NodeId,
 };
 pub use table::Table;
-pub use udp::{listen_udp, DiscoverError, UdpTransport, VERSION};
+pub use udp::{listen_udp, DiscoverError, VERSION};

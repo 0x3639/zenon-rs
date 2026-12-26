@@ -1188,6 +1188,24 @@ mod tests {
         }
     }
 
+    impl NodeDb {
+        /// Records a bond that proves only the IP, as builds without `:bondport` did
+        /// (Go `RecordBond`).
+        pub(crate) fn ip_bond(&self, id: NodeId, ip: IpAddr, udp: u16) {
+            let now = unix_secs(self.clock.wall());
+            let mut st = self.state.lock();
+            st.last_generation += 1;
+            let generation = st.last_generation;
+            st.write(id, true, |e| {
+                e.node = Some(Node::new(id, ip, udp, udp));
+                (e.last_ping, e.last_pong, e.find_fails) = (now, now, 0);
+                (e.bond_ip, e.bond_port) = (Some(ip), 0);
+                e.generation = generation;
+            })
+            .unwrap();
+        }
+    }
+
     impl TestDb {
         fn new(max_nodes: usize, per_ip: usize) -> Self {
             Self::protecting(max_nodes, per_ip, &[])
@@ -1219,22 +1237,6 @@ mod tests {
             let node = Node::new(id, ip, 1, 1);
             self.update_node_if_unbonded(&node, Duration::ZERO)
                 .map(|stored| assert!(stored))
-        }
-
-        /// Records a bond that proves only the IP, as builds without `:bondport` did
-        /// (Go `RecordBond`).
-        fn ip_bond(&self, id: NodeId, ip: IpAddr, udp: u16) {
-            let now = unix_secs(self.now());
-            let mut st = self.state.lock();
-            st.last_generation += 1;
-            let generation = st.last_generation;
-            st.write(id, true, |e| {
-                e.node = Some(Node::new(id, ip, udp, udp));
-                (e.last_ping, e.last_pong, e.find_fails) = (now, now, 0);
-                (e.bond_ip, e.bond_port) = (Some(ip), 0);
-                e.generation = generation;
-            })
-            .unwrap();
         }
 
         fn has(&self, id: NodeId) -> bool {
