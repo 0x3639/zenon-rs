@@ -827,6 +827,16 @@ where
         res
     }
 
+    /// How long closing may take. Until the peer is admitted, not longer than the handshakes.
+    fn close_deadline(&self) -> Instant {
+        let deadline = Instant::now() + DISC_WRITE_TIMEOUT;
+        let limit = self.max_frame_size.lock();
+        match limit.as_ref().map(|limit| limit.load(Ordering::Acquire)) {
+            Some(MAX_FRAME_SIZE) => deadline,
+            _ => deadline.min(self.handshake_deadline),
+        }
+    }
+
     /// Sends the reason, if there is one, and ends the outgoing half.
     async fn say_goodbye(state: &mut WriteState<W>, reason: Option<DiscReason>) {
         match (state, reason) {
@@ -1038,7 +1048,7 @@ where
             // A write in progress may be stuck. It is not waited for: `closed` ends it.
             if let Ok(mut wg) = self.writer.try_lock() {
                 let goodbye = Self::say_goodbye(&mut wg, reason);
-                let _ = tokio::time::timeout(DISC_WRITE_TIMEOUT, goodbye).await;
+                let _ = tokio::time::timeout_at(self.close_deadline().into(), goodbye).await;
                 *wg = WriteState::Closed;
             }
             self.closed.cancel();
@@ -1176,6 +1186,17 @@ mod tests {
         }
     }
 
+    fn frame_secrets() -> Secrets {
+        Secrets {
+            remote_id: NodeId::ZERO,
+            aes: keccak256(&[]),
+            mac: keccak256(&[]),
+            egress_mac: Sha3_256::new(),
+            ingress_mac: Sha3_256::new(),
+            token: [0u8; 32],
+        }
+    }
+
     fn new_frame_pair(
         raised: bool,
     ) -> (
@@ -1184,15 +1205,7 @@ mod tests {
         CountingWire,
     ) {
         let wire = CountingWire::default();
-        let s = Secrets {
-            remote_id: NodeId::ZERO,
-            aes: keccak256(&[]),
-            mac: keccak256(&[]),
-            egress_mac: Sha3_256::new(),
-            ingress_mac: Sha3_256::new(),
-            token: [0u8; 32],
-        };
-        let (r, w, limit) = split_rlpx_frame_rw(wire.clone(), wire.clone(), s);
+        let (r, w, limit) = split_rlpx_frame_rw(wire.clone(), wire.clone(), frame_secrets());
         if raised {
             limit.store(MAX_FRAME_SIZE, Ordering::Release);
         }
@@ -1767,6 +1780,33 @@ mod tests {
             "proto handshake appears to have reset the deadline: elapsed={elapsed:?}"
         );
         resp_task.abort();
+    }
+
+    /// Go `frameDeadline`: until the peer is admitted, also the reason for turning it away has to be
+    /// out by the deadline of the handshakes.
+    #[tokio::test]
+    async fn closing_does_not_pass_the_handshake_deadline() {
+        for admitted in [false, true] {
+            // The other side does not read, and there is no room for a frame.
+            let (stream, _other) = tokio::io::duplex(16);
+            let (r, w) = tokio::io::split(stream);
+            let (_, writer, limit) = split_rlpx_frame_rw(tokio::io::empty(), w, frame_secrets());
+            let transport = Rlpx {
+                reader: Mutex::new(ReadState::Raw(r)),
+                writer: Mutex::new(WriteState::Framed(Box::new(writer))),
+                max_frame_size: SyncMutex::new(Some(limit)),
+                handshake_deadline: Instant::now(),
+                closed: CancellationToken::new(),
+            };
+            if admitted {
+                transport.raise_frame_limit();
+            }
+            let start = Instant::now();
+            let reason = P2pError::Disc(DiscReason::TOO_MANY_PEERS);
+            transport.close(Some(reason)).await;
+            let waited = start.elapsed() >= DISC_WRITE_TIMEOUT;
+            assert_eq!(waited, admitted, "{:?}", start.elapsed());
+        }
     }
 
     #[tokio::test]
