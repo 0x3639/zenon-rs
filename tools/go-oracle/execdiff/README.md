@@ -25,8 +25,10 @@ exit code 2, and so does one whose `-live` spork never comes into force.
 It does not prove that both nodes refuse for the same reason. The reasons of forged momentums are
 counted per pair in `stats.json` (`forged`) and those of reverted calls in `reasons`.
 
-Not covered: networking and sync, RPC, reorganisations, the wallet, and mainnet history. The state is
-in memory, and time and random numbers come from the driver, so equal flags give an equal chain.
+Not covered: networking and sync, batches of several momentums (every import is a single one), RPC,
+reorganisations, the wallet, and mainnet history. The state is in memory, and time and random numbers
+come from the driver, so equal flags give an equal chain. The exception is `-secs N`, which ends a random
+chain after N seconds of real time.
 
 ## Build and run
 
