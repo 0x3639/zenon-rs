@@ -72,8 +72,9 @@ async fn a_lookup_finds_more_peers() {
     })
     .await;
     wait_until("both dialed", || srv.peer_count() == 2).await;
+    // The side that was dialed admits the peer on its own, so maybe a little later.
     for peer in [&seed, &third] {
-        assert_eq!(peer.peer_count(), 1);
+        wait_until("dialer admitted", || peer.peer_count() == 1).await;
     }
     for srv in [srv, seed, third] {
         srv.stop_server().await;
