@@ -40,10 +40,7 @@ use super::peer::{
     ModernProtoHandshake, DISC_WRITE_TIMEOUT, LIBP2P_BASE_PROTOCOL_VERSION, LIBP2P_DISC_MSG,
     LIBP2P_HANDSHAKE_MAX_SIZE, LIBP2P_HANDSHAKE_MSG,
 };
-use super::peerdb::{
-    observed_origin, subnet_key, PeerDb, PEER_DB_CLEANUP_CYCLE, PEER_DB_MAX_FAIL_COUNT,
-    RELAYED_ORIGIN,
-};
+use super::peerdb::{observed_origin, subnet_key, PeerDb, PEER_DB_MAX_FAIL_COUNT, RELAYED_ORIGIN};
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
 use crate::config::{DEFAULT_MAX_PEERS, DEFAULT_MIN_CONNECTED_PEERS, DEFAULT_NODE_NAME};
 use crate::discover::table::TaskCounter;
@@ -934,17 +931,6 @@ impl ModernBackend {
             });
         }
 
-        // Periodic PeerDb expiry loop.
-        if self.peerdb.load().is_some() {
-            let srv = Arc::clone(self);
-            let cancel = ctx_cancel.clone();
-            let guard = loop_wg.guard();
-            tokio::spawn(async move {
-                let _g = guard;
-                srv.peerdb_cleanup_loop(cancel).await;
-            });
-        }
-
         zinfo!(target: targets::P2P, peer_id = %transport.local_peer_id, addrs = ?transport.listen_addrs(), "Listening (libp2p protocol on P2P-A)");
         Ok(())
     }
@@ -1707,21 +1693,6 @@ impl ModernBackend {
             };
             flag.store(false, std::sync::atomic::Ordering::Release);
         });
-    }
-
-    async fn peerdb_cleanup_loop(self: Arc<Self>, cancel: CancellationToken) {
-        let mut ticker = tokio::time::interval(PEER_DB_CLEANUP_CYCLE);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    if let Some(pdb) = self.peerdb.load().as_ref().clone() {
-                        pdb.expire();
-                    }
-                }
-            }
-        }
     }
 
     /// Runs an adopted peer until its session ends, then takes it out of the table (the tail of
