@@ -213,20 +213,27 @@ fn gen_marshal_with_nulls(g: &mut Gen<'_>, max_depth: usize) -> AccountBlockMars
     })
 }
 
+/// The same tree with every amount above 256 bits cut to its first 32 bytes.
+fn with_amounts_cut_to_256_bits(block: &AccountBlock) -> AccountBlock {
+    let descendants: Vec<_> = block
+        .descendant_blocks
+        .iter()
+        .map(with_amounts_cut_to_256_bits)
+        .collect();
+    AccountBlock {
+        amount: match &block.amount {
+            WireInt::Oversized { mag_be, .. } => WireInt::from_be_unsigned(&mag_be[..32]),
+            amount => amount.clone(),
+        },
+        descendant_blocks: descendants.into(),
+        ..block.clone()
+    }
+}
+
 fn all_amounts_within_json_limit(root: &AccountBlock) -> bool {
-    all_amounts(root, |amount| {
-        amount.to_dec_string().len() <= MAX_AMOUNT_DIGITS
-    })
-}
-
-fn all_amounts_within_256_bits(root: &AccountBlock) -> bool {
-    all_amounts(root, |amount| !matches!(amount, WireInt::Oversized { .. }))
-}
-
-fn all_amounts(root: &AccountBlock, accept: impl Fn(&WireInt) -> bool) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if !accept(&node.amount) {
+        if node.amount.to_dec_string().len() > MAX_AMOUNT_DIGITS {
             return false;
         }
         for child in &node.descendant_blocks {
@@ -274,19 +281,26 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
 
             // 2. AccountBlock Protobuf (tag 16 skipped, direct == to_proto, exact encoded_len),
             //    RLP (exact rlp_encoded_len, negative rejection), and JSON (iterative == serde).
-            let ab = gen_account_block(g, 2, false);
+            //    An amount above 256 bits has no wire form, as in go-zenon-v1.
+            let wide = gen_account_block(g, 2, false);
+            let ab = with_amounts_cut_to_256_bits(&wide);
+            if wide != ab {
+                let dm = DetailedMomentum::new(Momentum::default(), vec![wide.copy()]);
+                for err in [
+                    wide.serialize().err(),
+                    wide.encode_rlp().err(),
+                    wide.try_rlp_length().err(),
+                    dm.encode_rlp().err(),
+                ] {
+                    prop_assert_eq!(err, Some(NomError::AmountBytesTooLong));
+                }
+            }
             let pb_bytes = ab.serialize().unwrap();
             prop_assert_eq!(pb_bytes.len(), ab.proto_encoded_len());
             let pb = ab.to_proto();
             prop_assert_eq!(pb.encoded_len(), ab.proto_encoded_len());
             prop_assert_eq!(pb.encode_to_vec(), pb_bytes);
-            // go-zenon-v1 decodes no amount wider than 32 bytes.
-            let decodable = all_amounts_within_256_bits(&ab);
-            if decodable {
-                prop_assert_eq!(AccountBlock::deserialize(&pb_bytes).unwrap(), ab);
-            } else {
-                prop_assert!(AccountBlock::deserialize(&pb_bytes).is_err());
-            }
+            prop_assert_eq!(AccountBlock::deserialize(&pb_bytes).unwrap(), ab);
 
             // Walk top-level protobuf tags: tag 16 MUST NEVER appear; tag 17 appears iff difficulty != 0.
             let mut cursor = pb_bytes.as_slice();
@@ -308,23 +322,19 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
             let rlp_bytes = ab.encode_rlp().unwrap();
             prop_assert_eq!(rlp_bytes.len(), ab.rlp_encoded_len());
             prop_assert_eq!(ab.try_rlp_length().unwrap(), rlp_bytes.len());
-            if decodable {
-                prop_assert_eq!(AccountBlock::decode_rlp(&rlp_bytes).unwrap(), ab);
-            } else {
-                prop_assert!(AccountBlock::decode_rlp(&rlp_bytes).is_err());
-            }
+            prop_assert_eq!(AccountBlock::decode_rlp(&rlp_bytes).unwrap(), ab);
 
-            let json_iter = ab.marshal_json().map_err(|e| e.to_string())?;
-            let json_serde = serde_json::to_vec(&ab).map_err(|e| e.to_string())?;
+            let json_iter = wide.marshal_json().map_err(|e| e.to_string())?;
+            let json_serde = serde_json::to_vec(&wide).map_err(|e| e.to_string())?;
             prop_assert_eq!(json_iter, json_serde);
-            if all_amounts_within_json_limit(&ab) {
+            if all_amounts_within_json_limit(&wide) {
                 prop_assert_eq!(
                     AccountBlock::unmarshal_json(&json_iter).map_err(|e| e.to_string())?,
-                    ab
+                    wide
                 );
                 prop_assert_eq!(
                     serde_json::from_slice::<AccountBlock>(&json_iter).map_err(|e| e.to_string())?,
-                    ab
+                    wide
                 );
             } else {
                 // U256::MAX (78 digits) and Oversized >= 2^256 MUST fail JSON decode with AmountTooLong (#240).
@@ -343,9 +353,10 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
                 prop_assert!(serde_json::from_slice::<AccountBlock>(&json_iter).is_err());
             }
 
-            // go-zenon-v1 has no negative amount: neither RLP nor JSON lets one through.
+            // go-zenon-v1 has no negative amount: no encoder writes one and JSON refuses it.
             let mut neg_ab = ab.copy();
             neg_ab.amount = WireInt::from_i64(-1 - (g.u32() as i64));
+            prop_assert_eq!(neg_ab.serialize().unwrap_err(), NomError::NegativeAmount);
             prop_assert_eq!(neg_ab.encode_rlp().unwrap_err(), NomError::NegativeAmount);
             prop_assert_eq!(
                 neg_ab.try_rlp_length().unwrap_err(),
@@ -380,18 +391,15 @@ fn prop_wire_codecs_iterative_10k_tag16_fixed32_nested_rlp_and_leu64_keys() {
                 m
             );
 
-            let dm_json_ok = all_amounts_within_json_limit(&ab);
-            let dm = DetailedMomentum::new(m, vec![ab]);
+            let dm = DetailedMomentum::new(m.clone(), vec![ab]);
             let dm_rlp = dm.encode_rlp().map_err(|e| e.to_string())?;
             prop_assert_eq!(dm_rlp.len(), dm.rlp_encoded_len());
-            if decodable {
-                prop_assert_eq!(
-                    DetailedMomentum::decode_rlp(&dm_rlp).map_err(|e| e.to_string())?,
-                    dm
-                );
-            } else {
-                prop_assert!(DetailedMomentum::decode_rlp(&dm_rlp).is_err());
-            }
+            prop_assert_eq!(
+                DetailedMomentum::decode_rlp(&dm_rlp).map_err(|e| e.to_string())?,
+                dm
+            );
+            let dm_json_ok = all_amounts_within_json_limit(&wide);
+            let dm = DetailedMomentum::new(m, vec![wide]);
             let dm_json = dm.marshal_json().map_err(|e| e.to_string())?;
             if dm_json_ok {
                 prop_assert_eq!(
@@ -932,7 +940,7 @@ fn prop_defensively_copy_cached_blocks_1217f4() {
     check_prop("bug672_defensive_copy_deep_independence", |g| {
         let orig = gen_account_block(g, 2, true);
         let orig_hash = orig.compute_hash();
-        let orig_pb = orig.serialize().unwrap();
+        let orig_pb = orig.to_proto().encode_to_vec();
         let orig_json = orig.marshal_json().unwrap();
 
         let mut c1 = orig.copy();
@@ -959,7 +967,7 @@ fn prop_defensively_copy_cached_blocks_1217f4() {
 
         // Original MUST remain 100% untouched.
         prop_assert_eq!(orig.compute_hash(), orig_hash);
-        prop_assert_eq!(orig.serialize().unwrap(), orig_pb);
+        prop_assert_eq!(orig.to_proto().encode_to_vec(), orig_pb);
         prop_assert_eq!(orig.marshal_json().unwrap(), orig_json);
         Ok(())
     });

@@ -715,7 +715,23 @@ impl AccountBlock {
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>, NomError> {
+        let mut stack = vec![self];
+        while let Some(block) = stack.pop() {
+            block.check_amount()?;
+            stack.extend(block.descendant_blocks.iter());
+        }
         Ok(encode_account_block_proto_direct(self))
+    }
+
+    /// go-zenon-v1 keeps an amount in 256 unsigned bits: any other value has no wire form.
+    pub(crate) fn check_amount(&self) -> Result<(), NomError> {
+        if self.amount.is_negative() {
+            return Err(NomError::NegativeAmount);
+        }
+        if matches!(self.amount, WireInt::Oversized { .. }) {
+            return Err(NomError::AmountBytesTooLong);
+        }
+        Ok(())
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self, NomError> {

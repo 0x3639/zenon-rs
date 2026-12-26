@@ -212,9 +212,7 @@ struct BlockRlpPlan<'a> {
 
 #[inline]
 fn check_rlp_node(node: &AccountBlock, depth: usize, max_depth: usize) -> Result<(), NomError> {
-    if node.amount.is_negative() {
-        return Err(NomError::NegativeAmount);
-    }
+    node.check_amount()?;
     if !node.descendant_blocks.is_empty() && depth + 1 > max_depth {
         return Err(NomError::DescendantDepthExceeded { max: max_depth });
     }

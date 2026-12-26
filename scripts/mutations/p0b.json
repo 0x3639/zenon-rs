@@ -73,8 +73,8 @@
   },
   {
     "name": "nom_account_block_rlp_allows_negative_amount",
-    "file": "crates/zenon-nom/src/rlp.rs",
-    "find": "if node.amount.is_negative() {",
+    "file": "crates/zenon-nom/src/account_block.rs",
+    "find": "if self.amount.is_negative() {",
     "replace": "if false {",
     "package": "zenon-nom",
     "test_target": "prop_tests",

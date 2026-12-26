@@ -1257,16 +1257,80 @@ fn test_protobuf_and_rlp_malformed_bytes_never_panic() {
     assert!(decode_detailed_momentum(&three_elem).is_err());
 
     // AccountBlock with amount = 2^256 (33 bytes) is refused by both decoders, as in go-zenon-v1.
-    let wide_amt = AccountBlock {
+    let mut wide_amt = AccountBlock {
         version: 1,
-        amount: WireInt::from_i512(I512::from_uint(U512_P256)),
+        amount: WireInt::from_be_unsigned(&[0xff; 32]),
         ..Default::default()
     };
+    let mut widest = vec![0xa0];
+    widest.extend_from_slice(&[0xff; 32]);
+    let mut wide = vec![0xa1, 0x01];
+    wide.extend_from_slice(&[0; 32]);
+    let valid_rlp = encode_account_block(&wide_amt).unwrap();
+    let mut payload = rlp::decode_list_payload(&mut valid_rlp.as_slice())
+        .unwrap()
+        .to_vec();
+    let at = payload.windows(33).position(|w| w == widest).unwrap();
+    payload.splice(at..at + 33, wide);
+    let mut wide_rlp = Vec::new();
+    rlp::encode_list_header(payload.len(), &mut wide_rlp);
+    wide_rlp.extend_from_slice(&payload);
+    assert_eq!(decode_account_block(&valid_rlp), Ok(wide_amt.clone()));
+    assert!(decode_account_block(&wide_rlp).is_err());
+
+    wide_amt.amount = WireInt::from_i512(I512::from_uint(U512_P256));
     assert_eq!(
-        deserialize_account_block(&wide_amt.serialize().unwrap()),
+        deserialize_account_block(&wide_amt.to_proto().encode_to_vec()),
         Err(NomError::AmountBytesTooLong)
     );
-    assert!(decode_account_block(&encode_account_block(&wide_amt).unwrap()).is_err());
+}
+
+/// go-zenon-v1 holds an amount in a `uint256.Int`, so it has no bytes for any other value, and its
+/// decoders refuse them. Writing such a block would lose the sign or leave bytes nobody can read.
+#[test]
+fn encoding_refuses_an_amount_outside_256_bits() {
+    let with_amount = |amount: WireInt| AccountBlock {
+        version: 1,
+        amount,
+        ..Default::default()
+    };
+    let results = |block: &AccountBlock| {
+        let blocks = std::slice::from_ref(block);
+        let detailed = DetailedMomentum::new(Momentum::default(), blocks.to_vec());
+        [
+            ("protobuf", block.serialize().err()),
+            ("rlp", encode_account_block(block).err()),
+            ("rlp length", block.try_rlp_length().err()),
+            ("rlp list", zenon_nom::encode_account_blocks(blocks).err()),
+            ("detailed", encode_detailed_momentum(&detailed).err()),
+        ]
+    };
+
+    let mut two_pow_256 = [0; 33];
+    two_pow_256[0] = 1;
+    for (amount, want) in [
+        (WireInt::from_be_unsigned(&[0xff; 32]), None),
+        (
+            WireInt::from_be_unsigned(&two_pow_256),
+            Some(NomError::AmountBytesTooLong),
+        ),
+        (WireInt::from_i64(-1), Some(NomError::NegativeAmount)),
+        (
+            WireInt::from_be_signed_mag(true, &two_pow_256),
+            Some(NomError::NegativeAmount),
+        ),
+    ] {
+        let leaf = with_amount(amount.clone());
+        let parent = AccountBlock {
+            descendant_blocks: vec![AccountBlock::default(), leaf.clone()].into(),
+            ..with_amount(WireInt::ZERO)
+        };
+        for block in [leaf, parent] {
+            for (form, got) in results(&block) {
+                assert_eq!(got, want, "{form} of {}", amount.to_dec_string());
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
