@@ -16,8 +16,8 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
-    any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_recv_text, WsApp,
+    any, body_handler, handle_call, http_post, no_args, read_raw_response, spawn_handler,
+    ws_connect, ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
@@ -30,6 +30,7 @@ use tokio::sync::Notify;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::{AdmissionLimiter, ConnAdmission};
 use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE,
@@ -873,7 +874,7 @@ async fn test_handler_close_cancels_calls_before_waiting() {
         false,
     );
     let call = br#"{"jsonrpc":"2.0","id":1,"method":"t.block","params":[]}"#;
-    h.handle_payload(call.to_vec(), call_slot().await).await;
+    handle_call(&h, call).await;
     svc.entered.notified().await;
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -2082,28 +2083,24 @@ async fn test_drain_read_returns_permit() {
         false,
     );
 
-    let call_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS_PER_CONN));
-    let permit = call_slots.clone().acquire_owned().await.unwrap();
-    assert_eq!(
-        call_slots.available_permits(),
-        MAX_CONCURRENT_CALLS_PER_CONN - 1
-    );
+    let server = AdmissionLimiter::new(MAX_CONCURRENT_CALLS_PER_CONN);
+    let admission = ConnAdmission::new(server.clone());
+    let (reply_slot, slots) = (admission.reply().await, admission.call().await.unwrap());
 
     let call = br#"{"jsonrpc":"2.0","id":1,"method":"bp.block","params":[]}"#;
-    handler.handle_payload(call.to_vec(), permit).await;
+    handler
+        .handle_payload(call.to_vec(), reply_slot, slots)
+        .await;
     svc.entered.notified().await;
-    assert_eq!(
-        call_slots.available_permits(),
-        MAX_CONCURRENT_CALLS_PER_CONN - 1
-    );
+    assert_eq!((admission.calls_in_flight(), server.in_flight()), (1, 1));
 
     // Closing/draining the handler cancels the call and returns the permit to the pool.
     handler
         .close(RpcCallError::Transport("EOF".to_owned()), None)
         .await;
     assert_eq!(
-        call_slots.available_permits(),
-        MAX_CONCURRENT_CALLS_PER_CONN,
+        (admission.calls_in_flight(), server.in_flight()),
+        (0, 0),
         "draining handler must return acquired call-slot permit"
     );
 }

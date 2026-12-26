@@ -7,11 +7,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
-use tokio::sync::{mpsc, OwnedSemaphorePermit};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::{
+    AdmissionLimiter, AdmissionPermit, CallSlots, DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
+};
 use crate::rpc::server::envelope::{encode_error, encode_reply, refused_id, Request};
 use crate::rpc::server::errors::RpcCallError;
 use crate::rpc::server::json::{
@@ -35,8 +38,10 @@ use zenon_common::{zdebug, zwarn};
 pub const MAX_CONCURRENT_CALLS_PER_CONN: usize = 64;
 
 /// What one connection, or one HTTP request, may use.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ConnLimits {
+    /// Calls of all connections together.
+    pub calls: AdmissionLimiter,
     pub subscriptions: usize,
     /// Size of the reply to a batch above which the rest of it is refused.
     pub batch_response_bytes: usize,
@@ -45,6 +50,7 @@ pub(crate) struct ConnLimits {
 impl Default for ConnLimits {
     fn default() -> Self {
         Self {
+            calls: AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_WS_REQUESTS),
             subscriptions: DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
             batch_response_bytes: MAX_BATCH_RESPONSE_BYTES,
         }
@@ -62,6 +68,8 @@ pub(crate) struct RequestOp {
 struct CallProc {
     ctx: RpcContext,
     notifiers: Vec<Arc<Notifier>>,
+    /// What every call that would run fails with instead.
+    refusal: Option<RpcCallError>,
 }
 
 /// Handles JSON-RPC messages for a single connection (or single HTTP request).
@@ -222,20 +230,44 @@ impl Handler {
         let _ = op_guard.resp_tx.send(Ok(msg.clone()));
     }
 
-    /// Answers `value`, one JSON value, on a tracked background task that holds `slot` meanwhile.
-    pub async fn handle_payload(self: &Arc<Self>, value: Vec<u8>, slot: OwnedSemaphorePermit) {
+    /// Answers `value`, one JSON value, on a tracked background task. It holds `slots` while the
+    /// calls run, and `reply_slot` until the client has taken the reply.
+    pub async fn handle_payload(
+        self: &Arc<Self>,
+        value: Vec<u8>,
+        reply_slot: AdmissionPermit,
+        slots: CallSlots,
+    ) {
         let h = Arc::clone(self);
-        let mut tasks = self.call_tasks.lock().await;
-        tasks.spawn(async move {
-            let _slot = slot;
+        self.call_tasks.lock().await.spawn(async move {
             let mut cp = h.call_proc();
-            if let Some(reply) = h.answer(&mut cp, &value).await {
-                let _ = h.conn.write_json(cp.ctx.cancel.clone(), None, reply).await;
-            }
-            for n in cp.notifiers {
-                n.activate();
-            }
+            let reply = h.answer(&mut cp, &value).await;
+            // However slowly the client reads, others need these.
+            drop((value, slots));
+            h.write_reply(cp, reply, reply_slot).await;
         });
+    }
+
+    /// Answers `value`, one JSON value, for which there were no slots: as if every call in it that
+    /// would have run had failed (go-zenon-v1 `Dispatcher.rejectPayload`).
+    pub async fn refuse_payload(self: &Arc<Self>, value: Vec<u8>, reply_slot: AdmissionPermit) {
+        let mut cp = self.call_proc();
+        cp.refusal = Some(RpcCallError::too_many_calls());
+        let reply = self.answer(&mut cp, &value).await;
+        let h = Arc::clone(self);
+        self.call_tasks
+            .lock()
+            .await
+            .spawn(async move { h.write_reply(cp, reply, reply_slot).await });
+    }
+
+    async fn write_reply(&self, cp: CallProc, reply: Option<Vec<u8>>, _slot: AdmissionPermit) {
+        if let Some(reply) = reply {
+            let _ = self.conn.write_json(cp.ctx.cancel, None, reply).await;
+        }
+        for n in cp.notifiers {
+            n.activate();
+        }
     }
 
     /// Answers `value`, one JSON value, and returns the reply. `None` if it gets none.
@@ -249,6 +281,7 @@ impl Handler {
         CallProc {
             ctx,
             notifiers: Vec::new(),
+            refusal: None,
         }
     }
 
@@ -350,6 +383,15 @@ impl Handler {
             let max_args = self.reg.max_subscription_args(namespace)?;
             Some((namespace, max_args))
         };
+        if let Some(refusal) = &cp.refusal {
+            let exists = streams(SUBSCRIBE_METHOD_SUFFIX).is_some()
+                || streams(UNSUBSCRIBE_METHOD_SUFFIX).is_some()
+                || self.reg.callback(method).is_some();
+            return Err(match exists {
+                true => refusal.clone(),
+                false => RpcCallError::method_not_found(method),
+            });
+        }
         if let Some((namespace, max_args)) = streams(SUBSCRIBE_METHOD_SUFFIX) {
             let (cb, args) = self.requested_subscription(namespace, max_args, &params)?;
             return self

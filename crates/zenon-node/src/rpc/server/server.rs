@@ -11,6 +11,7 @@ use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::{
     AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
 };
 use crate::rpc::server::client::Client;
 use crate::rpc::server::envelope::{encode_error, first_value, is_blank};
@@ -114,6 +115,27 @@ impl Server {
         self.http_requests.lock().limit()
     }
 
+    /// Sets how many calls run at once on all WebSocket connections together. Values `< 1` restore
+    /// `DEFAULT_MAX_CONCURRENT_WS_REQUESTS`.
+    pub fn set_max_concurrent_ws_requests(&self, n: usize) {
+        let effective = if n < 1 {
+            DEFAULT_MAX_CONCURRENT_WS_REQUESTS
+        } else {
+            n
+        };
+        self.limits.lock().calls = AdmissionLimiter::new(effective);
+    }
+
+    /// Reports how many calls may run at once on all WebSocket connections together.
+    pub fn max_concurrent_ws_requests(&self) -> usize {
+        self.limits.lock().calls.limit()
+    }
+
+    /// Reports how many calls are running on WebSocket connections.
+    pub fn ws_requests_in_flight(&self) -> usize {
+        self.limits.lock().calls.in_flight()
+    }
+
     /// Reports how many HTTP admission slots are currently in flight.
     pub fn http_requests_in_flight(&self) -> usize {
         self.http_requests.lock().in_flight()
@@ -172,7 +194,7 @@ impl Server {
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            *self.limits.lock(),
+            self.limits.lock().clone(),
         );
         closed.cancelled().await;
         client.close().await;
@@ -230,7 +252,7 @@ impl Server {
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            *self.limits.lock(),
+            self.limits.lock().clone(),
             false,
         );
 

@@ -10,6 +10,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::rpc::server::admission::{AdmissionLimiter, ConnAdmission};
+use crate::rpc::server::handler::Handler as RpcHandler;
 use crate::rpc::server::websocket::answer_websocket_request;
 use crate::rpc::server::ws_origin::WsOriginValidator;
 use crate::rpc::server::Server;
@@ -194,10 +196,11 @@ pub(crate) async fn ws_recv_text(ws: &mut WebSocket) -> String {
     }
 }
 
-/// The only slot of a fresh semaphore, for a call handed to a handler directly.
-pub(crate) async fn call_slot() -> tokio::sync::OwnedSemaphorePermit {
-    Arc::new(tokio::sync::Semaphore::new(1))
-        .acquire_owned()
-        .await
-        .unwrap()
+/// Has `handler` answer `call`, for which there are slots.
+pub(crate) async fn handle_call(handler: &Arc<RpcHandler>, call: &[u8]) {
+    let admission = ConnAdmission::new(AdmissionLimiter::new(1));
+    let (reply_slot, slots) = (admission.reply().await, admission.call().await.unwrap());
+    handler
+        .handle_payload(call.to_vec(), reply_slot, slots)
+        .await;
 }

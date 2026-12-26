@@ -1,6 +1,7 @@
 //! When a WebSocket connection is given up, and what the client still hears: the deadlines of
 //! go-zenon-v1 (`internal/rpc/ws.go`) on a paused clock.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,10 @@ impl Peer {
     fn connect(room: usize) -> Self {
         let server = Server::new();
         server.register_name("text", &Texts).unwrap();
+        Self::connect_to(server, room)
+    }
+
+    fn connect_to(server: Arc<Server>, room: usize) -> Self {
         let (io, ours) = duplex(room);
         let upgraded = Upgraded {
             io: Box::new(ours),
@@ -224,4 +229,29 @@ async fn a_parse_error_behind_a_reply_that_is_not_taken_waits_for_its_turn() {
     let bye = Some((CLOSE, 1000u16.to_be_bytes().to_vec(), 5));
     assert_eq!(peer.frame().await, bye);
     assert_eq!(peer.frame().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_that_are_not_taken_do_not_keep_others_from_calling() {
+    let server = Server::new();
+    server.register_name("text", &Texts).unwrap();
+    server.set_max_concurrent_ws_requests(1);
+    let mut slow = Peer::connect_to(Arc::clone(&server), 1 << 12);
+    let mut other = Peer::connect_to(Arc::clone(&server), 1 << 16);
+    for id in 0..300 {
+        slow.call(id, "long").await;
+    }
+    slow.at(5).await;
+    // Room for 256 replies. The call after those has not been looked at.
+    let ran = |server: &Server| server.metrics().requests.load(Ordering::Relaxed);
+    assert_eq!((ran(&server), server.ws_requests_in_flight()), (256, 0));
+    other.call(1, "short").await;
+    assert_eq!(other.frame().await, Some((TEXT, reply(1, "ok"), 5)));
+
+    // All are answered, in their order, as soon as the client reads.
+    for id in 0..300 {
+        let (_, long, seconds) = slow.frame().await.unwrap();
+        assert_eq!((long, seconds), (reply(id, &"x".repeat(10_000)), 5));
+    }
+    assert_eq!(ran(&server), 301);
 }

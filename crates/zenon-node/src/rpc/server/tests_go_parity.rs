@@ -15,8 +15,8 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
-    any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_recv_text, WsApp,
+    any, body_handler, handle_call, http_post, no_args, read_raw_response, spawn_handler,
+    ws_connect, ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
@@ -2997,8 +2997,7 @@ async fn test_failed_subscribe_reply_closes_the_connection() {
         true,
     );
     let subscribe = br#"{"jsonrpc":"2.0","id":1,"method":"s.subscribe","params":["buf"]}"#;
-    h.handle_payload(subscribe.to_vec(), call_slot().await)
-        .await;
+    handle_call(&h, subscribe).await;
     h.close(RpcCallError::Transport("done".to_owned()), None)
         .await;
     assert!(w.closed().is_cancelled());

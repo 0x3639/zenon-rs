@@ -37,7 +37,10 @@ mod tests_phase6;
 #[cfg(test)]
 mod tests_ws;
 
-pub use admission::{AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS};
+pub use admission::{
+    AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
+    DEFAULT_MAX_CONCURRENT_WS_REQUESTS,
+};
 pub use client::{
     BatchElem, Client, ReconnectFn, DEFAULT_DIAL_TIMEOUT, ERR_CLIENT_QUIT, ERR_DEAD, ERR_NO_RESULT,
     ERR_RECONNECTED, SUBSCRIBE_TIMEOUT,

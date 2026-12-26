@@ -10,9 +10,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use zenon_common::encoding::hex::encode_hex;
 use zenon_node::node::{HttpServer, WsConfig};
-use zenon_node::rpc::server::{HttpTimeouts, WsOriginValidator};
+use zenon_node::rpc::server::{Api, HttpTimeouts, RpcService, ServiceBuilder, WsOriginValidator};
 use zenon_node::rpc::transport::http::{header, HeaderMap};
 
 use super::http::{mask_date, unix_now};
@@ -44,6 +45,8 @@ struct WsServerCases {
     max_per_conn: usize,
     #[serde(default)]
     max_global: usize,
+    #[serde(default)]
+    max_calls: usize,
     chain: Scenario,
     committed: usize,
     cases: Vec<WsCase>,
@@ -72,6 +75,10 @@ struct Step {
     conn: usize,
     #[serde(default)]
     send: Vec<Frame>,
+    #[serde(default)]
+    started: usize,
+    #[serde(default)]
+    released: usize,
     #[serde(default)]
     commit: bool,
     #[serde(default)]
@@ -279,8 +286,41 @@ impl Client {
     }
 }
 
+/// `test.block`, whose calls run until they are let go.
+struct BlockApi {
+    started: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl BlockApi {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        })
+    }
+}
+
+impl RpcService for BlockApi {
+    fn register(&self, builder: &mut ServiceBuilder) {
+        let (started, release) = (Arc::clone(&self.started), Arc::clone(&self.release));
+        builder.method_async("block", move |ctx, _params| {
+            let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+            async move {
+                started.add_permits(1);
+                tokio::select! {
+                    permit = release.acquire() => permit.expect("open").forget(),
+                    () = ctx.cancel.cancelled() => ctx.check()?,
+                }
+                Ok("done")
+            }
+        });
+    }
+}
+
 struct Replay {
     node: Arc<VectorNode>,
+    blocks: Arc<BlockApi>,
     server: Arc<HttpServer>,
     addr: SocketAddr,
     chain: Scenario,
@@ -336,6 +376,12 @@ impl Replay {
                 .write_all(&sent)
                 .await
                 .map_err(|e| format!("step {n}: write: {e}"))?;
+            let started = self.blocks.started.acquire_many(step.started as u32);
+            match tokio::time::timeout(PATIENCE, started).await {
+                Ok(started) => started.expect("open").forget(),
+                Err(_) => return Err(format!("step {n}: a call does not start")),
+            }
+            self.blocks.release.add_permits(step.released);
             if step.commit {
                 self.commit_next();
             }
@@ -377,15 +423,25 @@ async fn assert_server(name: &str) {
     let config = WsConfig {
         origins: cases.origins,
         max_subscriptions_per_conn: cases.max_per_conn,
+        max_concurrent_requests: cases.max_calls,
         ..WsConfig::default()
     };
-    server
-        .enable_ws(&node.apis(), config)
-        .expect("enable WebSocket");
+    let (mut apis, blocks) = (node.apis(), BlockApi::new());
+    if cases.max_calls > 0 {
+        let service = Arc::clone(&blocks) as Arc<dyn RpcService>;
+        apis.push(Api {
+            namespace: "test".to_owned(),
+            version: "1.0".to_owned(),
+            service,
+            public: true,
+        });
+    }
+    server.enable_ws(&apis, config).expect("enable WebSocket");
     server.start().await.expect("start");
     let mut replay = Replay {
         addr: server.listen_addr().parse().expect("listen address"),
         node,
+        blocks,
         server,
         chain: cases.chain,
         committed: cases.committed,
@@ -441,6 +497,8 @@ server_tests! {
     frames_and_calls => "frames",
     subscription_limits => "limits",
     subscription_events => "events",
+    one_call_too_many_on_a_server => "overload",
+    one_call_too_many_on_a_connection => "busy",
 }
 
 #[test]

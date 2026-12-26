@@ -49,8 +49,12 @@ type vecWSFrame struct {
 // next momentum, or stops, and then these frames come back. Subscription ids are random, so they
 // are written <sub1>, <sub2> and so on, in both directions.
 type vecWSStep struct {
-	Conn    int          `json:"conn,omitempty"`
-	Send    []vecWSFrame `json:"send,omitempty"`
+	Conn int          `json:"conn,omitempty"`
+	Send []vecWSFrame `json:"send,omitempty"`
+	// Started more calls of test.block run now, and Released of all that run end.
+	Started  int `json:"started,omitempty"`
+	Released int `json:"released,omitempty"`
+
 	Commit  bool         `json:"commit,omitempty"`
 	Stop    bool         `json:"stop,omitempty"`
 	Receive []vecWSFrame `json:"receive,omitempty"`
@@ -85,6 +89,9 @@ type vecWSServer struct {
 	// MaxPerConn and MaxGlobal bound the subscriptions, by default 64 and 4096.
 	MaxPerConn int `json:"max_per_conn,omitempty"`
 	MaxGlobal  int `json:"max_global,omitempty"`
+	// MaxCalls bounds the calls that run at once on all connections together, by default 256. If
+	// it is given, there is also a method test.block, whose calls run until they are let go.
+	MaxCalls int `json:"max_calls,omitempty"`
 	// Chain is committed up to and with momentum Committed before the first connection.
 	Chain     *vecScenario `json:"chain"`
 	Committed int          `json:"committed"`
@@ -117,6 +124,10 @@ const (
 )
 
 func text(s string) vecWSFrame { return vecWSFrame{Op: 1, Text: s} }
+
+func vecModulesCall(id int) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"rpc.modules"}`, id)
+}
 
 func rawFrame(b ...byte) vecWSFrame { return vecWSFrame{Raw: vecHex(b)} }
 
@@ -174,6 +185,8 @@ type vecWS struct {
 	c     *vecWSCase
 	conns []*vecWSConn
 	subs  []string
+	// What the calls of test.block say when they begin, and wait for to end.
+	started, release chan struct{}
 }
 
 func vecGone(err error) bool { return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) }
@@ -348,6 +361,37 @@ func (w *vecWS) wait(s vecWSStep, want int) {
 
 func (w *vecWS) step(want int, frames ...vecWSFrame) { w.t.Helper(); w.on(0, want, frames...) }
 
+// block sends calls of test.block, which are notifications if they have no id, and waits until they run.
+func (w *vecWS) block(conn int, ids ...string) {
+	w.t.Helper()
+	s := vecWSStep{Conn: conn, Started: len(ids)}
+	var frames []vecWSFrame
+	for _, id := range ids {
+		if id != "" {
+			id = `"id":` + id + `,`
+		}
+		frames = append(frames, text(`{"jsonrpc":"2.0",`+id+`"method":"test.block"}`))
+	}
+	w.send(&s, frames)
+	for range ids {
+		select {
+		case <-w.started:
+		case <-time.After(20 * time.Second):
+			w.t.Fatalf("%s: a call does not start", w.c.Name)
+		}
+	}
+	w.wait(s, 0)
+}
+
+// letGo ends n calls of test.block and records the next want frames on a connection.
+func (w *vecWS) letGo(conn, n, want int) {
+	w.t.Helper()
+	for range n {
+		w.release <- struct{}{}
+	}
+	w.wait(vecWSStep{Conn: conn, Released: n}, want)
+}
+
 func (w *vecWS) call(conn int, method, params string) {
 	w.t.Helper()
 	id := len(w.c.Steps) + 1
@@ -420,10 +464,24 @@ func vecWSServe(t *testing.T, e *vecEnv, out *vecWSServer, cases func(*vecWS)) *
 	cfg.WSOrigins = out.Origins
 	cfg.MaxSubscriptionsPerConn = out.MaxPerConn
 	cfg.MaxSubscriptions = out.MaxGlobal
+	cfg.MaxConcurrentWSRequests = out.MaxCalls
 	srv := rpc.NewServer(cfg, e.backend)
+	w := &vecWS{t: t, e: e, srv: srv, out: out, started: make(chan struct{}), release: make(chan struct{})}
+	if out.MaxCalls > 0 {
+		srv.Dispatcher().RegisterModule("test")
+		srv.Dispatcher().RegisterMethod("test.block", func(ctx context.Context, _ json.RawMessage) (any, error) {
+			w.started <- struct{}{}
+			select {
+			case <-w.release:
+				return "done", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	}
 	vecOK(t, srv.Start(context.Background()))
 	defer func() { vecOK(t, srv.Stop()) }()
-	cases(&vecWS{t: t, e: e, srv: srv, out: out})
+	cases(w)
 	return out
 }
 
@@ -444,6 +502,8 @@ func TestWriteRPCWSVectors(t *testing.T) {
 		"frames":   vecWSServe(t, nil, &vecWSServer{Origins: []string{}}, vecWSFrames),
 		"limits":   vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxPerConn: 2, MaxGlobal: 3}, vecWSLimits),
 		"events":   vecWSEvents(t),
+		"overload": vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: 1}, vecWSOverload),
+		"busy":     vecWSServe(t, nil, &vecWSServer{Origins: []string{}, MaxCalls: rpc.DefaultMaxConcurrentWSRequests}, vecWSBusy),
 	}}
 	file.Origins, file.OriginRules = vecWSOrigins()
 	var buf bytes.Buffer
@@ -707,6 +767,80 @@ func vecWSLimits(w *vecWS) {
 		w.subscribe(0, `["momentums"]`)
 		w.call(1, "ledger.unsubscribe", `["<sub3>"]`)
 		w.step(1, text(`[{"id":1,"method":"ledger.subscribe","params":["momentums"]},{"id":2,"method":"ledger.subscribe","params":["momentums"]}]`))
+	})
+}
+
+// vecWSOverload has what is answered while the only call that may run does. Each of these waits
+// first, so they all come at once.
+func vecWSOverload(w *vecWS) {
+	call := func(id, method, params string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"%s","params":%s}`, id, method, params)
+	}
+	refused := [][]string{
+		{vecModulesCall(1), vecModulesCall(2)},
+		{call(`"a"`, "ledger.getAccountBlockByHash", `[1,2,3]`)},
+		{call(`null`, "ledger.getFrontierMomentum", `{}`)},
+		{call(`1`, "test.nothing", `[]`)},
+		{call(`1`, "ledger.subscribe", `["momentums"]`)},
+		{call(`1`, "ledger.subscribe", `["`+strings.Repeat("x", 300)+`"]`)},
+		{call(`1`, "ledger.unsubscribe", `[]`)},
+		{call(`{}`, "test.block", `[]`)},
+		{`{"id":1}`},
+		{`1`},
+		{`[]`},
+		{`[` + strings.Repeat(vecModules+`,`, 1000) + vecModules + `]`},
+		{`[` + strings.Join([]string{
+			vecModules, `{"method":"rpc.modules"}`, call(`2`, "a.b", `[]`), `{"method":"a.b"}`, `7`, `{"id":3}`, `{"id":4,"result":1}`,
+			call(`[]`, "rpc.modules", `[]`), call(`5`, "ledger.subscribe", `["momentums"]`), call(`null`, "ledger.unsubscribe", `["0x1"]`),
+		}, `,`) + `]`},
+		{`{"method":"rpc.modules"}`, vecModules},
+		{`[{"method":"rpc.modules"},{"method":"test.block"}]`, vecModules},
+		{`{"id":4,"result":1}`, vecModules},
+	}
+	silent := 3
+	w.talk(vecWSCase{Name: "one call too many", Conns: 1 + len(refused)}, func() {
+		w.block(0, `"held"`)
+		for i, payloads := range refused {
+			var frames []vecWSFrame
+			for _, p := range payloads {
+				frames = append(frames, text(p))
+			}
+			w.on(1+i, 0, frames...)
+		}
+		for i, payloads := range refused {
+			n := len(payloads)
+			if i >= len(refused)-silent {
+				n--
+			}
+			w.on(1+i, n)
+		}
+		w.letGo(0, 1, 1)
+		w.block(1, `"next"`)
+		w.letGo(1, 1, 1)
+	})
+	w.talk(vecWSCase{Name: "a waiting call gets the place that is given back", Conns: 2}, func() {
+		w.block(0, `1`)
+		w.on(1, 0, text(vecModulesCall(2)))
+		w.letGo(1, 1, 1)
+		w.on(0, 1)
+	})
+	w.talk(vecWSCase{Name: "a client that leaves gives its place back", Conns: 2}, func() {
+		w.block(0, `1`)
+		w.lastOn(0, vecWSFrame{Op: 8, Hex: "03e8"})
+		w.on(1, 1, text(vecModulesCall(2)))
+	})
+}
+
+// vecWSBusy has a connection with as many calls as one may have.
+func vecWSBusy(w *vecWS) {
+	w.talk(vecWSCase{Name: "one call too many on a connection", Conns: 2}, func() {
+		w.block(0, make([]string, rpc.MaxWSCallsPerConn)...)
+		w.on(0, 1, text(vecModulesCall(1)))
+		w.on(0, 1, text(`[`+vecModules+`,{"method":"test.block"}]`))
+		w.on(1, 1, text(vecModulesCall(2)))
+		w.letGo(0, 1, 0)
+		w.on(0, 1, text(vecModulesCall(3)))
+		w.letGo(0, rpc.MaxWSCallsPerConn-1, 0)
 	})
 }
 

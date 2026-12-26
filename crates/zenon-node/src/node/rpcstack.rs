@@ -63,6 +63,9 @@ pub struct WsConfig {
     pub origins: Vec<String>,
     pub modules: Vec<String>,
     pub max_subscriptions_per_conn: usize,
+    /// Bounds the calls that run at once on all connections together; `0` selects the server
+    /// default.
+    pub max_concurrent_requests: usize,
     /// Bounds concurrent WebSocket connections per remote IP. `0` disables the per-IP cap.
     pub max_connections_per_ip: usize,
     /// Bounds TCP connections on a WebSocket-only listener. `0` selects
@@ -596,6 +599,7 @@ impl HttpServer {
 
         let srv = Server::new();
         srv.set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
+        srv.set_max_concurrent_ws_requests(config.max_concurrent_requests);
         register_apis_from_whitelist(apis, &config.modules, &srv)?;
 
         let handler = WsRpcHandler::new(srv, &config.origins, config.max_connections_per_ip);

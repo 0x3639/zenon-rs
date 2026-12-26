@@ -14,7 +14,7 @@ use crate::rpc::server::decode::echo;
 pub const DEFAULT_ERROR_CODE: i32 = -32000;
 /// Error code for batch elements skipped after exceeding `MAX_BATCH_RESPONSE_BYTES`.
 pub const BATCH_RESPONSE_TOO_LARGE_CODE: i32 = -32003;
-/// EIP-1474 "limit exceeded" code returned when HTTP admission slots are saturated.
+/// EIP-1474 "limit exceeded" code of what is refused because too much is being worked on.
 pub const SERVER_OVERLOADED_CODE: i32 = -32005;
 /// JSON-RPC parse error code.
 pub const PARSE_ERROR_CODE: i32 = -32700;
@@ -174,6 +174,14 @@ impl RpcCallError {
 
     pub fn server_overloaded() -> Self {
         Self::new(SERVER_OVERLOADED_CODE, "too many concurrent requests")
+    }
+
+    /// Refuses a call on a WebSocket (`wsOverloadMsg`).
+    pub fn too_many_calls() -> Self {
+        Self::new(
+            SERVER_OVERLOADED_CODE,
+            "too many concurrent websocket calls",
+        )
     }
 
     pub fn method_not_found(method: &str) -> Self {

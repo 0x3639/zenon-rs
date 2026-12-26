@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::admission::ConnAdmission;
 use crate::rpc::server::envelope::{encode_error, first_value};
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::handler::{ConnLimits, Handler, RequestOp, MAX_CONCURRENT_CALLS_PER_CONN};
+use crate::rpc::server::handler::{ConnLimits, Handler, RequestOp};
 use crate::rpc::server::http::{check_batch_response, HttpTransport, ERR_MISSING_BATCH_RESPONSE};
 use crate::rpc::server::json::{
     encode_batch, JsonRpcMessage, MAX_BATCH_REQUESTS, SUBSCRIBE_METHOD_SUFFIX,
@@ -186,7 +187,7 @@ impl Client {
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            limits,
+            limits.clone(),
             &closing,
         );
         Arc::new(Self {
@@ -221,7 +222,7 @@ impl Client {
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            limits,
+            limits.clone(),
             &closing,
         );
         Ok(Arc::new(Self {
@@ -248,6 +249,7 @@ impl Client {
         client_closing: &CancellationToken,
     ) -> Arc<CodecSession> {
         let session_closing = client_closing.child_token();
+        let admission = ConnAdmission::new(limits.calls.clone());
         let base_ctx = RpcContext {
             cancel: session_closing.child_token(),
             remote_addr: Some(codec.remote_addr()),
@@ -264,7 +266,6 @@ impl Client {
         );
 
         let state = Arc::new(Mutex::new(SessionState::default()));
-        let call_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_CONN));
         let read_codec = Arc::clone(&codec);
         let read_handler = Arc::clone(&handler);
         let read_state = Arc::clone(&state);
@@ -275,7 +276,7 @@ impl Client {
                 read_codec,
                 read_handler,
                 read_state,
-                call_slots,
+                admission,
                 read_closing,
             )
             .await;
@@ -305,7 +306,7 @@ impl Client {
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            limits,
+            limits.clone(),
             &closing,
         );
 
@@ -328,7 +329,7 @@ impl Client {
         codec: Arc<dyn ServerCodec>,
         handler: Arc<Handler>,
         state: Arc<Mutex<SessionState>>,
-        call_slots: Arc<Semaphore>,
+        admission: ConnAdmission,
         closing: CancellationToken,
     ) {
         let close_err = loop {
@@ -357,15 +358,18 @@ impl Client {
                     break RpcCallError::Transport(err.reason);
                 }
             }
-            let permit = tokio::select! {
-                _ = closing.cancelled() => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
-                p = call_slots.clone().acquire_owned() => match p {
-                    Ok(permit) => permit,
-                    Err(_) => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
+            let slots = async { (admission.reply().await, admission.call().await) };
+            let (reply_slot, slots) = tokio::select! {
+                () = closing.cancelled() => {
+                    break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned());
                 }
+                slots = slots => slots,
             };
             handler.reap_completed_tasks().await;
-            handler.handle_payload(payload, permit).await;
+            match slots {
+                Some(slots) => handler.handle_payload(payload, reply_slot, slots).await,
+                None => handler.refuse_payload(payload, reply_slot).await,
+            }
         };
         codec.close();
 
@@ -814,7 +818,7 @@ impl Client {
                         Arc::clone(idgen),
                         Arc::clone(&self.services),
                         Arc::clone(metrics),
-                        *limits,
+                        limits.clone(),
                         closing,
                     );
                     let old_sess = std::mem::replace(&mut *guard, Arc::clone(&new_sess));
