@@ -665,7 +665,8 @@ impl RpcService for PillarApi {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
-    use std::time::SystemTime;
+    use std::thread::ScopedJoinHandle;
+    use std::time::{Duration, Instant, SystemTime};
 
     use zenon_chain::CacheReader;
     use zenon_common::cancel::CancellationToken;
@@ -870,6 +871,19 @@ mod tests {
         assert!(next.is_err(), "another frontier has another ranking");
     }
 
+    /// Whether `calls` return within a time that is ample. The tests go on if they do not, so a call
+    /// that waits for ever fails them and does not hold them up.
+    fn all_return<T>(calls: &[ScopedJoinHandle<'_, T>]) -> bool {
+        let start = Instant::now();
+        while !calls.iter().all(ScopedJoinHandle::is_finished) {
+            if start.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     /// As in go-zenon-v1 a call that has ended still waits as long as its client may read the
     /// reply. Without such a client it would only keep a thread from others.
     #[test]
@@ -897,12 +911,14 @@ mod tests {
             let gone = [s.spawn(|| wait(&reset)), s.spawn(|| wait(&websocket))];
             reset.reader_gone.as_ref().unwrap().cancel();
             websocket.cancel.cancel();
+            let gone_return = all_return(&gone);
+            let patient_waits = !patient.is_finished();
+            computed.wait();
+            assert!(gone_return && patient_waits);
             for waiter in gone {
                 let ended = waiter.join().unwrap().unwrap_err();
                 assert_eq!(ended.message(), "context canceled");
             }
-            assert!(!patient.is_finished());
-            computed.wait();
             assert_eq!(patient.join().unwrap(), Ok(7));
         });
     }
@@ -922,7 +938,12 @@ mod tests {
                     })
                 });
                 waiting.wait();
-                assert_eq!(cache.get(&call, frontier(1), || Ok(7)), Ok(7));
+                let next = [s.spawn(|| cache.get(&call, frontier(1), || Ok(7)))];
+                if !all_return(&next) {
+                    call.cancel.cancel();
+                }
+                let [next] = next;
+                assert_eq!(next.join().unwrap(), Ok(7));
                 assert_eq!(first.join().is_err(), panics);
             });
             assert_eq!(
