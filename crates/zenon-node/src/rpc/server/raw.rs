@@ -550,9 +550,44 @@ pub(crate) fn go_compact(json: &str) -> String {
     out
 }
 
+/// Counts the bytes [`go_compact`] would make of the serializer output written to it.
+///
+/// Each write must hold whole characters, which `serde_json` guarantees.
+pub(crate) struct GoLenCounter(pub(crate) usize);
+
+impl std::io::Write for GoLenCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        const ESCAPED: usize = "\\u003c".len();
+        let ascii = buf.iter().filter(|b| matches!(b, b'<' | b'>' | b'&'));
+        let separators = buf
+            .windows(3)
+            .filter(|w| matches!(w, [0xE2, 0x80, 0xA8 | 0xA9]));
+        self.0 += buf.len() + ascii.count() * (ESCAPED - 1) + separators.count() * (ESCAPED - 3);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_len_counter_matches_the_compacted_text() {
+        let value = serde_json::json!({
+            "html": "<b>&amp;</b>",
+            "separators": "a\u{2028}b\u{2029}c",
+            "plain": ["é", "\u{2030}", "\"\\\n\u{1}", 1, null, true],
+        });
+        let text = serde_json::to_string(&value).unwrap();
+        let mut counter = GoLenCounter(0);
+        serde_json::to_writer(&mut counter, &value).unwrap();
+        assert_eq!(counter.0, go_compact(&text).len());
+        assert_ne!(counter.0, text.len());
+    }
 
     #[test]
     fn scan_accepts_go_valid_values() {

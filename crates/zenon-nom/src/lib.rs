@@ -27,8 +27,8 @@ pub use content::{
 };
 pub use error::{DescendantError, NomError};
 pub use momentum::{
-    de_proto_momentum, deserialize_momentum, DetailedMomentum, Momentum, MomentumTransaction,
-    DYNAMIC_PLASMA_MOMENTUM_VERSION,
+    de_proto_momentum, deserialize_momentum, deserialize_momentum_header, DetailedMomentum,
+    Momentum, MomentumHeader, MomentumTransaction, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
 pub use proto::{AccountBlockProto, MomentumProto};
 pub use rlp::{

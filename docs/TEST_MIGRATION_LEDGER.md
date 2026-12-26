@@ -676,3 +676,22 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 `BEND_MODE=native cargo test --locked --workspace --all-targets`: `2,044` passed, `0` failed, `0` ignored in `59` test binaries (Wave B2 `+4`: `zenon-chain` `181` / `3`, `zenon-store` `95` / `5`, `zenon-node` `544` / `8`; plus Iter 2/3 B1/B2/N1/R1/R2 `+5` in `zenon-p2p` `185` / `3`), plus `1` doctest (`cargo test --locked --workspace --doc`).
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
+
+## 14. go-zenon-v1 RPC Parity (`fix/rpc-byte-parity`)
+
+The reference for these changes is go-zenon-v1 `dev` `5bc3368`, not go-zenon.
+
+### 14.1 Changed Assertions
+
+| Test (file) | Pinned before | Pins now | Reason |
+|---|---|---|---|
+| `test_detailed_momentums_by_height_*`, `test_get_detailed_momentums_by_height_continues_across_budget` (`crates/zenon-node/src/rpc/api/tests.rs`, row 94) | byte budget counted from `[]` (2 bytes); momentums read as a range of one | byte budget counted from the 64-byte response envelope; momentums read by height | go-zenon-v1 `detailedMomentumEnvelopeOverhead` decides where a list is cut off with `more:true` |
+
+### 14.2 Net-New Tests
+
+| Test | Crate / file | What it binds |
+|---|---|---|
+| `test_deserialize_momentum_header_skips_content_but_checks_its_framing` | `zenon-nom` `tests/nom_unit_tests.rs` | Port of `TestDeserializeMomentumHeaderProto` |
+| `test_detailed_momentum_enrichment_reads_each_momentum_and_token_once`, `test_detailed_momentum_scan_stops_reading_when_the_call_ends`, `test_ledger_reads_do_not_occupy_async_workers` | `zenon-node` `src/rpc/api/tests.rs` | Enriching N blocks costs O(N) reads, ends with its call, and runs outside the async workers |
+| `api::oversized::tests::*` (4) | `zenon-node` `src/rpc/api/oversized.rs` | Single flight and LRU of oversized momentums (`TestPhase7_P740`, `P749`) |
+| `raw::tests::go_len_counter_matches_the_compacted_text` | `zenon-node` `src/rpc/server/raw.rs` | The byte budget counts Go's HTML escapes |

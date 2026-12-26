@@ -17,11 +17,14 @@ use zenon_chain::{Chain, ChainError};
 use zenon_common::math::WireInt;
 use zenon_common::storage::MemKv;
 use zenon_common::sync::Mutex;
-use zenon_common::types::{AccountHeader, Address, Hash, ZenonTokenStandard, ZNN_TOKEN_STANDARD};
+use zenon_common::types::{
+    AccountHeader, Address, Hash, HashHeight, ZenonTokenStandard, ZNN_TOKEN_STANDARD,
+};
 use zenon_genesis::mock as g;
 use zenon_nom::{
     AccountBlock as NomAccountBlock, DetailedMomentum as NomDetailedMomentum,
-    Momentum as NomMomentum, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, MAX_AMOUNT_DIGITS,
+    Momentum as NomMomentum, MomentumHeader, BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND,
+    MAX_AMOUNT_DIGITS,
 };
 use zenon_p2p::RemoteAddr;
 
@@ -32,13 +35,15 @@ use crate::rpc::api::ledger::{
     LedgerApi, ReceivedLookup, UNRECEIVED_MAX_PAGE_SIZE, UNRECEIVED_MAX_SCAN, UNRECEIVED_QUERY_SIZE,
 };
 use crate::rpc::api::ledger_types::{
-    detailed_momentums_by_height_with, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
+    detailed_momentums_by_height, ledger_account_blocks_to_rpc, ledger_momentum_to_rpc,
     AccountBlock, AccountBlockList, BalanceInfo, DetailedMomentum, DetailedMomentumList,
-    LedgerReads, MomentumList,
+    LedgerReads, MomentumList, DETAILED_MOMENTUMS_ENVELOPE_BYTES,
 };
+use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
 use crate::rpc::api::utils::FrontierStore;
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
+use crate::rpc::server::{Args, RpcContext, ServiceRegistry};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, MockZenon, MockZenonImpl,
     SKIP_VM_CHANGES,
@@ -507,10 +512,20 @@ struct CountingReads {
 }
 
 impl LedgerReads for CountingReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        LedgerReads::get_frontier_identifier(&self.inner)
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        LedgerReads::get_momentum_header_by_height(&self.inner, height)
+    }
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_frontier_momentum(&self.inner)
     }
     fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        self.counts.lock().momentums += 1;
         LedgerReads::get_momentum_by_height(&self.inner, height)
     }
     fn get_momentums_by_height(
@@ -519,12 +534,8 @@ impl LedgerReads for CountingReads {
         higher: bool,
         count: u64,
     ) -> Result<Vec<NomMomentum>, ChainError> {
-        if count > 1 {
-            self.counts.lock().bulk += 1;
-        }
-        let list = LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)?;
-        self.counts.lock().momentums += list.len();
-        Ok(list)
+        self.counts.lock().bulk += 1;
+        LedgerReads::get_momentums_by_height(&self.inner, height, higher, count)
     }
     fn get_account_block(
         &self,
@@ -576,7 +587,14 @@ fn counted_detailed_momentums(
     count: u64,
     budget: usize,
 ) -> Result<DetailedMomentumList, crate::rpc::server::RpcCallError> {
-    detailed_momentums_by_height_with(chain, &counting_reads(chain, counts), height, count, budget)
+    detailed_momentums_by_height(
+        &RpcContext::default(),
+        &counting_reads(chain, counts),
+        &OversizedMomentums::default(),
+        height,
+        count,
+        budget,
+    )
 }
 
 fn new_budget_fixture() -> (
@@ -636,7 +654,9 @@ fn unbudgeted_reference(
     let mut sizes = Vec::with_capacity(headers.list.len());
     for m in headers.list {
         let detailed = store.prefetch_momentum(&m.inner).unwrap();
-        let blocks = ledger_account_blocks_to_rpc(chain, &detailed.account_blocks).unwrap();
+        let blocks =
+            ledger_account_blocks_to_rpc(&RpcContext::default(), &store, &detailed.account_blocks)
+                .unwrap();
         let dm = DetailedMomentum {
             account_blocks: blocks,
             momentum: ledger_momentum_to_rpc(detailed.momentum),
@@ -655,7 +675,7 @@ fn unbudgeted_reference(
 }
 
 fn encoded_list_size(sizes: &[usize], k: usize) -> usize {
-    let mut size = 2;
+    let mut size = DETAILED_MOMENTUMS_ENVELOPE_BYTES;
     for (i, &s) in sizes.iter().take(k).enumerate() {
         size += s;
         if i > 0 {
@@ -773,7 +793,8 @@ fn test_detailed_momentums_by_height_oversized_first_momentum_is_an_error() {
     })
     .unwrap()
     .len();
-    let budget = 2 + shell + serde_json::to_vec(&receives[0]).unwrap().len();
+    let budget =
+        DETAILED_MOMENTUMS_ENVELOPE_BYTES + shell + serde_json::to_vec(&receives[0]).unwrap().len();
     *counts.lock() = BudgetCounts::default();
     let err = counted_detailed_momentums(&chain, &counts, RECEIVE_MOMENTUM_HEIGHT, 1, budget)
         .unwrap_err();
@@ -844,6 +865,296 @@ fn test_get_detailed_momentums_by_height_continues_across_budget() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Enrichment cost of wide momentums (go-zenon-v1 `accountBlockFormatCache`)
+// ---------------------------------------------------------------------------
+
+const WIDE_MOMENTUM_HEIGHT: u64 = 7;
+const WIDE_MOMENTUM_BLOCKS: u64 = 1_000;
+const WIDE_PAIRED_HEIGHTS: u64 = 4;
+
+#[derive(Default)]
+struct WideCounts {
+    /// Momentums decoded together with every `AccountHeader` of their content.
+    full_momentums: usize,
+    /// Momentums decoded without their content.
+    headers: usize,
+    token_infos: usize,
+    blocks: usize,
+}
+
+/// One momentum confirming [`WIDE_MOMENTUM_BLOCKS`] sends, each received in one of the
+/// [`WIDE_PAIRED_HEIGHTS`] momentums below it; counts what enriching them reads.
+struct WideReads {
+    inner: FrontierStore,
+    momentum: NomMomentum,
+    blocks: Vec<NomAccountBlock>,
+    counts: Mutex<WideCounts>,
+    /// Ends a call as soon as that many blocks have been read.
+    end_call: Option<(usize, RpcContext)>,
+}
+
+impl WideReads {
+    fn new(inner: FrontierStore) -> Self {
+        let mut blocks = Vec::new();
+        for i in 1..=WIDE_MOMENTUM_BLOCKS {
+            blocks.push(NomAccountBlock {
+                block_type: BLOCK_TYPE_USER_SEND,
+                hash: Hash::new(&i.to_be_bytes()),
+                height: i,
+                address: g::USER1.address,
+                to_address: g::USER2.address,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from_u64(i),
+                ..Default::default()
+            });
+        }
+        let momentum = NomMomentum {
+            height: WIDE_MOMENTUM_HEIGHT,
+            hash: Hash::new(b"wide"),
+            timestamp_unix: 1_000_000_070,
+            content: blocks.iter().map(NomAccountBlock::header).collect(),
+            ..Default::default()
+        };
+        Self {
+            inner,
+            momentum,
+            blocks,
+            counts: Mutex::new(WideCounts::default()),
+            end_call: None,
+        }
+    }
+
+    fn count_block(&self) {
+        let mut counts = self.counts.lock();
+        counts.blocks += 1;
+        if let Some((after, ctx)) = &self.end_call {
+            if counts.blocks == *after {
+                ctx.cancel.cancel();
+            }
+        }
+    }
+
+    fn at(&self, height: u64) -> NomMomentum {
+        NomMomentum {
+            height,
+            hash: Hash::new(&height.to_be_bytes()),
+            timestamp_unix: 1_000_000_000 + 10 * height,
+            content: self.momentum.content.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl LedgerReads for WideReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        Ok(self.at(WIDE_MOMENTUM_HEIGHT + 1).identifier())
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        self.counts.lock().headers += 1;
+        let m = self.at(height);
+        Ok(Some(MomentumHeader {
+            hash: m.hash,
+            previous_hash: m.previous_hash,
+            height: m.height,
+            timestamp_unix: m.timestamp_unix,
+        }))
+    }
+    fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
+        self.counts.lock().full_momentums += 1;
+        Ok(Some(self.at(WIDE_MOMENTUM_HEIGHT + 1)))
+    }
+    fn get_momentum_by_height(&self, height: u64) -> Result<Option<NomMomentum>, ChainError> {
+        assert_eq!(height, WIDE_MOMENTUM_HEIGHT);
+        self.counts.lock().full_momentums += 1;
+        Ok(Some(self.momentum.clone()))
+    }
+    fn get_momentums_by_height(
+        &self,
+        _: u64,
+        _: bool,
+        _: u64,
+    ) -> Result<Vec<NomMomentum>, ChainError> {
+        unreachable!("momentums are read one at a time")
+    }
+    fn get_account_block(
+        &self,
+        header: AccountHeader,
+    ) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.counts.lock().blocks += 1;
+        Ok(self
+            .blocks
+            .get(header.hash_height.height as usize - 1)
+            .cloned())
+    }
+    fn get_account_block_by_hash(&self, _: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        Ok(None)
+    }
+    fn get_block_which_receives(&self, hash: Hash) -> Result<Option<NomAccountBlock>, ChainError> {
+        self.count_block();
+        Ok(Some(NomAccountBlock {
+            block_type: BLOCK_TYPE_USER_RECEIVE,
+            hash: Hash::new(hash.as_bytes()),
+            from_block_hash: hash,
+            address: g::USER2.address,
+            ..Default::default()
+        }))
+    }
+    fn get_block_confirmation_height(&self, hash: Hash) -> Result<u64, ChainError> {
+        Ok(1 + u64::from(hash.as_bytes()[0]) % WIDE_PAIRED_HEIGHTS)
+    }
+    fn get_token_info_by_ts(&self, ts: ZenonTokenStandard) -> Result<TokenInfo, ChainError> {
+        self.counts.lock().token_infos += 1;
+        LedgerReads::get_token_info_by_ts(&self.inner, ts)
+    }
+    fn prefetch_momentum(&self, _: &NomMomentum) -> Result<NomDetailedMomentum, ChainError> {
+        unreachable!("blocks are read one at a time")
+    }
+    fn for_each_unreceived(
+        &self,
+        _: Address,
+        _: &mut dyn FnMut(Hash) -> Result<bool, ChainError>,
+    ) -> Result<(), ChainError> {
+        unreachable!("no mailbox scan")
+    }
+}
+
+/// Enriching the N blocks of a momentum must not decode an N-header momentum per block: that is
+/// O(N^2) for one small unauthenticated request.
+#[test]
+fn test_detailed_momentum_enrichment_reads_each_momentum_and_token_once() {
+    let mock = new_mock_zenon();
+    let chain = mock.chain();
+    let reads = WideReads::new(chain.get_frontier_momentum_store().expect("frontier store"));
+    let got = detailed_momentums_by_height(
+        &RpcContext::default(),
+        &reads,
+        &OversizedMomentums::default(),
+        WIDE_MOMENTUM_HEIGHT,
+        1,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(got.list.len(), 1);
+    assert_eq!(
+        got.list[0].account_blocks.len(),
+        WIDE_MOMENTUM_BLOCKS as usize
+    );
+    let counts = reads.counts.lock();
+    assert_eq!(counts.blocks, 2 * WIDE_MOMENTUM_BLOCKS as usize);
+    assert_eq!(counts.full_momentums, 1);
+    assert_eq!(counts.headers, WIDE_PAIRED_HEIGHTS as usize);
+    assert_eq!(counts.token_infos, 1);
+    drop(counts);
+    mock.stop_panic();
+}
+
+/// A call that has ended must not go on reading the rest of the momentum.
+#[test]
+fn test_detailed_momentum_scan_stops_reading_when_the_call_ends() {
+    let mock = new_mock_zenon();
+    let ctx = RpcContext::default();
+    let mut reads = WideReads::new(
+        mock.chain()
+            .get_frontier_momentum_store()
+            .expect("frontier store"),
+    );
+    reads.end_call = Some((10, ctx.clone()));
+    let scan = |oversized| {
+        detailed_momentums_by_height(&ctx, &reads, oversized, WIDE_MOMENTUM_HEIGHT, 1, usize::MAX)
+    };
+    let oversized = OversizedMomentums::default();
+    assert_eq!(scan(&oversized).unwrap_err().message(), "context canceled");
+    // Each block is read together with its paired block.
+    assert_eq!(reads.counts.lock().blocks, 10);
+    assert_eq!(scan(&oversized).unwrap_err().message(), "context canceled");
+    assert_eq!(reads.counts.lock().blocks, 10);
+
+    let list = ledger_account_blocks_to_rpc(&ctx, &reads, &reads.blocks).map(|list| list.len());
+    assert_eq!(list.unwrap_err().message(), "context canceled");
+    assert_eq!(reads.counts.lock().blocks, 10);
+    mock.stop_panic();
+}
+
+/// Methods whose cost depends on the ledger run on the blocking pool. With that pool occupied
+/// they wait, while the async workers (P2P, WebSocket pings, cheap calls) go on.
+#[test]
+fn test_ledger_reads_do_not_occupy_async_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock = new_mock_zenon();
+    let z: Arc<dyn Zenon> = mock.clone();
+    let registry = ServiceRegistry::new();
+    registry
+        .register_name("ledger", &LedgerApi::new(z))
+        .unwrap();
+    let address = serde_json::json!(g::USER1.address);
+    let calls = [
+        ("getDetailedMomentumsByHeight", vec![1.into(), 1.into()]),
+        ("getMomentumsByHeight", vec![1.into(), 1.into()]),
+        ("getMomentumsByPage", vec![0.into(), 1.into()]),
+        (
+            "getAccountBlocksByHeight",
+            vec![address.clone(), 1.into(), 1.into()],
+        ),
+        (
+            "getAccountBlocksByPage",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        (
+            "getUnreceivedBlocksByAddress",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        (
+            "getUnconfirmedBlocksByAddress",
+            vec![address.clone(), 0.into(), 1.into()],
+        ),
+        ("getFrontierAccountBlock", vec![address.clone()]),
+        ("getAccountBlockByHash", vec![serde_json::json!(Hash::ZERO)]),
+        ("getAccountInfoByAddress", vec![address]),
+    ];
+    runtime.block_on(async {
+        let call = |method: &str, args| {
+            let callback = registry
+                .callback(&format!("ledger.{method}"))
+                .unwrap_or_else(|| panic!("{method} is not registered"));
+            let method = method.to_owned();
+            async move {
+                callback
+                    .call_method(RpcContext::default(), &method, Args::from_values(args))
+                    .await
+            }
+        };
+        let (release, occupied) = std::sync::mpsc::channel::<()>();
+        let occupant = tokio::task::spawn_blocking(move || occupied.recv());
+        let mut running = Vec::new();
+        for (method, args) in calls {
+            running.push((method, tokio::spawn(call(method, args))));
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        for (method, task) in &running {
+            assert!(!task.is_finished(), "{method} ran on an async worker");
+        }
+        call("string", vec![]).await.unwrap();
+        release.send(()).unwrap();
+        occupant.await.unwrap().unwrap();
+        for (method, task) in running {
+            task.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+        }
+    });
+    mock.stop_panic();
+}
+
+// ---------------------------------------------------------------------------
 // 5. ledger_unreceived_test.go (6 tests)
 // ---------------------------------------------------------------------------
 
@@ -876,6 +1187,15 @@ struct UnreceivedReads {
 }
 
 impl LedgerReads for UnreceivedReads {
+    fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        LedgerReads::get_frontier_identifier(&self.inner)
+    }
+    fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        LedgerReads::get_momentum_header_by_height(&self.inner, height)
+    }
     fn get_frontier_momentum(&self) -> Result<Option<NomMomentum>, ChainError> {
         LedgerReads::get_frontier_momentum(&self.inner)
     }

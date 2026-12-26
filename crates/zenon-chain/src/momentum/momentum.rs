@@ -1,8 +1,10 @@
 //! Momentum lookups, height ranges, and `PrefetchMomentum` (`chain/momentum/momentum.go`).
 
 use zenon_common::storage::KvRead;
-use zenon_common::types::Hash;
-use zenon_nom::{deserialize_momentum, DetailedMomentum, Momentum};
+use zenon_common::types::{Hash, HashHeight};
+use zenon_nom::{
+    deserialize_momentum, deserialize_momentum_header, DetailedMomentum, Momentum, MomentumHeader,
+};
 
 use crate::error::ChainError;
 use crate::store::{read_entry_by_hash, read_entry_by_height, read_frontier_identifier};
@@ -51,6 +53,24 @@ impl<S: KvRead> MomentumStore<S> {
     /// Returns the momentum at `height`, or `Ok(None)` if absent.
     pub fn get_momentum_by_height(&self, height: u64) -> Result<Option<Momentum>, ChainError> {
         parse_momentum(read_entry_by_height(&self.kv, height))
+    }
+
+    /// Identifier of the frontier momentum ([`HashHeight::ZERO`] if empty), without decoding
+    /// that momentum.
+    pub fn get_frontier_identifier(&self) -> Result<HashHeight, ChainError> {
+        read_frontier_identifier(&self.kv)
+    }
+
+    /// [`Self::get_momentum_by_height`] without the content: for callers that need the identity
+    /// of many momentums, whose content may list thousands of blocks each.
+    pub fn get_momentum_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<MomentumHeader>, ChainError> {
+        let Some(data) = read_entry_by_height(&self.kv, height)? else {
+            return Ok(None);
+        };
+        Ok(Some(deserialize_momentum_header(&data)?))
     }
 
     /// Returns up to `count` momentums around `height` with exact Go `uint64` wraparound parity.

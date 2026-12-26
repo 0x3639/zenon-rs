@@ -607,7 +607,21 @@ impl MomentumProto {
         Self::decode_iterative(data, MAX_DESCENDANT_DEPTH)
     }
 
-    pub fn decode_iterative(mut data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+    pub fn decode_iterative(data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        Self::decode_fields(data, max_depth, true)
+    }
+
+    /// Decodes every field except `content` (left empty). The length framing of each content
+    /// entry is still checked; the entries themselves are not looked at.
+    pub(crate) fn decode_without_content(data: &[u8], max_depth: usize) -> Result<Self, NomError> {
+        Self::decode_fields(data, max_depth, false)
+    }
+
+    fn decode_fields(
+        mut data: &[u8],
+        max_depth: usize,
+        with_content: bool,
+    ) -> Result<Self, NomError> {
         if max_depth == 0 {
             return Err(NomError::ProtobufRecursionDepth(
                 "exceeded maximum recursion depth".into(),
@@ -625,8 +639,11 @@ impl MomentumProto {
                 (5, WireType::Varint) => pb.height = read_u64(&mut data)?,
                 (6, WireType::Varint) => pb.timestamp = read_u64(&mut data)?,
                 (7, WireType::Bytes) => pb.data = read_vec(&mut data)?,
-                (8, WireType::Bytes) => {
+                (8, WireType::Bytes) if with_content => {
                     merge_account_header_field(&mut pb.content, &mut data, budget)?;
+                }
+                (8, WireType::Bytes) => {
+                    decode_bytes(&mut data).map_err(map_proto_err)?;
                 }
                 (9, WireType::Bytes) => merge_hash_field(&mut pb.changes_hash, &mut data, budget)?,
                 (10, WireType::Bytes) => pb.public_key = read_vec(&mut data)?,

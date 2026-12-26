@@ -54,6 +54,15 @@ impl RpcContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
+
+    /// Fails once the call has ended (client gone or server stopping). Handlers check it
+    /// between the steps of a scan, so that nobody's work is not carried on with.
+    pub fn check(&self) -> Result<(), RpcCallError> {
+        if self.is_cancelled() {
+            return Err(RpcCallError::default_code("context canceled"));
+        }
+        Ok(())
+    }
 }
 
 /// Positional call arguments, each kept verbatim (Go decodes every element lazily into
@@ -245,9 +254,9 @@ impl ServiceBuilder {
     }
 
     /// Registers a synchronous, non-blocking RPC method that runs directly on the serving task
-    /// (no `spawn_blocking` hop). Use it only for handlers that never block: the lock-free
-    /// read-only `ledger.*`, `embedded.*` and `stats.*` methods over `FrontierView` snapshots
-    /// and O(1) indexes.
+    /// (no `spawn_blocking` hop). Use it only for handlers of small constant cost: while one runs,
+    /// its worker thread serves nothing else. A handler whose cost grows with the chain or with
+    /// its arguments belongs in [`Self::method`].
     pub fn method_inline<F>(&mut self, name: impl Into<String>, f: F)
     where
         F: Fn(RpcContext, Args) -> Result<Value, RpcCallError> + Send + Sync + 'static,

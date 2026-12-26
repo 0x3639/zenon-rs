@@ -982,7 +982,8 @@ async fn test_phase6_l3_genesis_paired_account_block_data_is_null() {
         hash: Hash::new(b"genesis-receive-block"),
         ..Default::default()
     };
-    let rpc_ab = crate::rpc::api::ledger_account_block_to_rpc(&mock.chain(), &genesis_ab).unwrap();
+    let store = mock.chain().get_frontier_momentum_store().unwrap();
+    let rpc_ab = crate::rpc::api::BlockFormatter::new(&store).format(&genesis_ab);
     let val = serde_json::to_value(&rpc_ab).unwrap();
     // Top-level genesis block has empty non-nil data -> ""
     assert_eq!(val["data"], json!(""));

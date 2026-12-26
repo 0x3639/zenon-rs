@@ -58,6 +58,7 @@ pub use json::{
     UNSUBSCRIBE_METHOD_SUFFIX, VSN,
 };
 pub use metrics::RpcMetrics;
+pub(crate) use raw::GoLenCounter;
 pub use raw::RawJson;
 pub use server::{Server, METADATA_API};
 pub use service::{
