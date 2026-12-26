@@ -155,10 +155,20 @@ impl TaskGroup {
     }
 }
 
+/// The IP in our own record, given the one of our socket.
+pub(crate) fn own_ip(bound: IpAddr) -> IpAddr {
+    match bound {
+        ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ip => ip,
+    }
+}
+
 /// What a [`Table`] runs on.
 pub(crate) struct Config {
     pub(crate) priv_key: SigningKey,
     pub(crate) conn: Arc<dyn UdpConn>,
+    /// Where we accept peers. 0 stands for the UDP port.
+    pub(crate) tcp_port: u16,
     pub(crate) natm: Option<Arc<dyn Nat>>,
     pub(crate) node_db_path: String,
     pub(crate) node_db_limits: NodeDbLimits,
@@ -178,6 +188,7 @@ impl Config {
         Self {
             priv_key,
             conn,
+            tcp_port: 0,
             natm,
             node_db_path: node_db_path.to_owned(),
             node_db_limits: NodeDbLimits::default(),
@@ -251,9 +262,9 @@ impl Table {
             }
         }
 
-        let self_ip = match addr.ip() {
-            ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ip => ip,
+        let tcp_port = match cfg.tcp_port {
+            0 => addr.port(),
+            port => port,
         };
         let table = Arc::new(Self {
             buckets: Mutex::new((0..N_BUCKETS).map(|_| Bucket::default()).collect()),
@@ -266,8 +277,8 @@ impl Table {
             db: Arc::new(db),
             clock: cfg.clock,
             udp: UdpTransport::new(cfg.conn, cfg.priv_key),
-            self_node: Node::new(self_id, self_ip, addr.port(), addr.port()),
-            endpoint: make_endpoint(addr, addr.port()),
+            self_node: Node::new(self_id, own_ip(addr.ip()), addr.port(), tcp_port),
+            endpoint: make_endpoint(addr, tcp_port),
             tasks,
             nat_task: AsyncMutex::new(nat_task),
         });

@@ -33,6 +33,7 @@ use crate::config::{
 use crate::discover::clock::{Clock, SystemClock};
 use crate::discover::database::is_exempt_ip;
 use crate::discover::node::normalize_ip;
+use crate::discover::table::own_ip;
 use crate::discover::table::TaskGroup;
 use crate::discover::udp::{is_ipv6_unavailable, parse_wildcard_port};
 use crate::discover::{listen_udp, privkey_id, Node, NodeId, Table, BUCKET_SIZE};
@@ -189,35 +190,25 @@ impl LegacyServer {
         zinfo!(target: targets::P2P, "Starting legacy devp2p Server");
 
         let cfg = &self.cfg;
-        let table = if cfg.discovery {
-            let (addr, natm, db) = (&cfg.listen_addr, cfg.nat.clone(), &cfg.node_database);
-            Some(listen_udp(key.clone(), addr, natm, db, &cfg.bootstrap_nodes).await?)
-        } else {
-            None
-        };
-        let bound = bind_tcp_listener(&cfg.listen_addr).await;
-        let bound = bound.and_then(|l| Ok((l.local_addr()?, l)));
-        let (listen_addr, listener) = match bound {
-            Ok(bound) => bound,
-            Err(err) => {
-                if let Some(table) = table {
-                    table.close().await;
-                }
-                return Err(P2pError::Io(err));
-            }
+        let listener = bind_tcp_listener(&cfg.listen_addr).await?;
+        let listen_addr = listener.local_addr()?;
+        let port = listen_addr.port();
+        let table = match cfg.discovery {
+            true => Some(self.discover(&key, port).await?),
+            false => None,
         };
 
         let id = privkey_id(&key);
         let self_node = match &table {
             Some(table) => table.self_node().clone(),
-            None => Node::new(id, listen_addr.ip(), 0, listen_addr.port()),
+            None => Node::new(id, own_ip(listen_addr.ip()), port, port),
         };
         let running = Arc::new(Running {
             hello: ProtoHandshake {
                 version: BASE_PROTOCOL_VERSION,
                 name: cfg.name.clone(),
                 caps: cfg.protocols.iter().map(Protocol::cap).collect(),
-                listen_port: 0,
+                listen_port: port.into(),
                 id,
             },
             key,
@@ -237,7 +228,7 @@ impl LegacyServer {
             .tasks
             .spawn(Arc::clone(&running).accept_loop(listener));
         if let Some(natm) = cfg.nat.clone().filter(|_| !listen_addr.ip().is_loopback()) {
-            let (closing, port) = (running.tasks.closing.clone(), listen_addr.port());
+            let closing = running.tasks.closing.clone();
             let mapping =
                 async move { nat::map(natm, closing, "tcp", port, port, "ethereum p2p").await };
             running.tasks.spawn(mapping);
@@ -249,6 +240,22 @@ impl LegacyServer {
             running.tasks.spawn(Arc::clone(&running).maintain_peers());
         }
         Ok(())
+    }
+
+    /// Starts discovery on the UDP port with the number of our TCP port. If that is taken, another
+    /// one will do, unless the configuration names the port.
+    async fn discover(&self, key: &SigningKey, tcp_port: u16) -> Result<Arc<Table>, P2pError> {
+        let cfg = &self.cfg;
+        let (host, port) = cfg.listen_addr.rsplit_once(':').unwrap_or_default();
+        let listen = async |udp_port: u16| {
+            let (addr, natm) = (format!("{host}:{udp_port}"), cfg.nat.clone());
+            let (db, seeds) = (&cfg.node_database, &cfg.bootstrap_nodes);
+            listen_udp(key.clone(), &addr, tcp_port, natm, db, seeds).await
+        };
+        match listen(tcp_port).await {
+            Err(_) if port == "0" => listen(0).await,
+            table => table,
+        }
     }
 
     /// Disconnects every peer and returns when all tasks have ended, which concurrent calls wait
@@ -691,6 +698,7 @@ mod tests {
 
     mod admission;
     mod dialing;
+    mod listening;
     mod reasons;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1091,13 +1099,14 @@ mod tests {
             Cap::new("znn", 61),
         ];
 
+        assert!(
+            self_node
+                .to_string()
+                .ends_with(&format!("@127.0.0.1:{port}")),
+            "unexpected Self() enode: {self_node}"
+        );
         let mut clients = Vec::new();
-        if self_node.ip.is_ipv6() {
-            assert_eq!(self_node.ip, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-            assert!(
-                self_node.to_string().contains(&format!("@[::]:{port}")),
-                "unexpected Self() enode: {self_node}"
-            );
+        if srv.listen_addr().unwrap().is_ipv6() {
             let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
             clients.push(connect_and_handshake(v6_addr, srv_key.clone(), unsorted.clone()).await);
         }

@@ -574,10 +574,12 @@ pub(crate) async fn bind_udp_socket(laddr: &str) -> io::Result<UdpSocket> {
 }
 
 /// Starts listening for UDP v4 discovery packets on `laddr` and returns the routing [`Table`]
-/// (`discover.ListenUDP`). `seeds` are where lookups start and never leave the identity store.
+/// (`discover.ListenUDP`). `tcp_port` is where we accept peers, 0 if that is the UDP port. `seeds`
+/// are where lookups start and never leave the identity store.
 pub async fn listen_udp(
     priv_key: SigningKey,
     laddr: &str,
+    tcp_port: u16,
     natm: Option<Arc<dyn Nat>>,
     node_db_path: &str,
     seeds: &[Node],
@@ -590,6 +592,7 @@ pub async fn listen_udp(
         closed: CancellationToken::new(),
     });
     let tab = Table::start(Config {
+        tcp_port,
         seeds: seeds.to_vec(),
         ..Config::new(priv_key, conn, natm, node_db_path)
     })

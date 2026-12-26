@@ -1,0 +1,115 @@
+//! The sockets of a server and what it says about them. Test names in the comments are those of
+//! go-zenon-v1 `internal/p2p/legacy`.
+
+use super::*;
+
+fn discovering() -> LegacyServerConfig {
+    LegacyServerConfig {
+        discovery: true,
+        ..config()
+    }
+}
+
+/// UDP and TCP are bound one after the other, so the port is that of the socket meant.
+#[tokio::test]
+async fn others_are_told_the_tcp_port() {
+    let key = generate_key();
+    let srv = started(LegacyServerConfig {
+        private_key: Some(key.clone()),
+        ..discovering()
+    })
+    .await;
+    let port = srv.listen_addr().unwrap().port();
+    let node = srv.self_node();
+    assert_eq!((node.ip, node.tcp), (Ipv4Addr::LOCALHOST.into(), port));
+
+    // In the hello.
+    let id = generate_key();
+    let client = new_rlpx_tcp(TcpStream::connect(node.tcp_addr()).await.unwrap());
+    client.do_enc_handshake(&id, Some(&node)).await.unwrap();
+    let hello = make_proto_handshake(&id, BASE_PROTOCOL_VERSION, "probe", vec![]);
+    let hello = client.do_proto_handshake(&hello).await.unwrap();
+    assert_eq!(hello.listen_port, u64::from(port));
+
+    // In a PING, over what the record said.
+    let probe = listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[]);
+    let probe = probe.await.unwrap();
+    let outdated = Node::new(node.id, node.ip, node.udp, 1);
+    probe.bond(&outdated).await.unwrap();
+    let known = || probe.closest(&node.sha, 1).pop().map(|n| n.tcp);
+    wait_until("port learned", || known() == Some(port)).await;
+    probe.close().await;
+    srv.stop_server().await;
+}
+
+/// Port of `TestLegacyServerMaintainPeersLoopSeedCooldownAndDiscoveryLookup`, part B: a server that
+/// knows one seed finds another node through it.
+#[tokio::test]
+async fn a_lookup_finds_more_peers() {
+    // These two do not look for peers themselves.
+    let idle = || LegacyServerConfig {
+        dial_interval: Duration::from_secs(3600),
+        ..discovering()
+    };
+    let (seed, third) = (started(idle()).await, started(idle()).await);
+    let table = third.running().unwrap().table.clone().unwrap();
+    table.bond(&seed.self_node()).await.unwrap();
+    let of_seed = seed.running().unwrap().table.clone().unwrap();
+    let all = [0; 32];
+    wait_until("third node known", || !of_seed.closest(&all, 1).is_empty()).await;
+
+    let srv = started(LegacyServerConfig {
+        min_peers: 2,
+        bootstrap_nodes: vec![seed.self_node()],
+        dial_interval: Duration::from_millis(40),
+        ..discovering()
+    })
+    .await;
+    wait_until("both dialed", || srv.peer_count() == 2).await;
+    for peer in [&seed, &third] {
+        assert_eq!(peer.peer_count(), 1);
+    }
+    for srv in [srv, seed, third] {
+        srv.stop_server().await;
+    }
+}
+
+/// Port of `TestLegacyServerWildcardBindWithDiscovery`.
+#[tokio::test]
+async fn a_wildcard_address_with_discovery() {
+    for listen_addr in ["0.0.0.0:0", "[::]:0", ":0"] {
+        let srv = started(LegacyServerConfig {
+            listen_addr: listen_addr.into(),
+            ..discovering()
+        })
+        .await;
+        let (node, bound) = (srv.self_node(), srv.listen_addr().unwrap());
+        assert_eq!(node.ip, Ipv4Addr::LOCALHOST, "{listen_addr}");
+        assert_eq!(node.tcp, bound.port(), "{listen_addr}");
+        assert_ne!(node.udp, 0, "{listen_addr}");
+        srv.stop_server().await;
+    }
+}
+
+/// Any UDP port will do if any TCP port does, and otherwise none but that of the TCP port.
+#[tokio::test]
+async fn the_udp_port_is_taken() {
+    let taken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = taken.local_addr().unwrap();
+    let srv = |listen_addr: String| {
+        LegacyServer::new(LegacyServerConfig {
+            listen_addr,
+            ..discovering()
+        })
+    };
+    let (any, key) = (srv("127.0.0.1:0".into()), generate_key());
+    let table = any.discover(&key, addr.port()).await.unwrap();
+    let node = table.self_node();
+    assert_eq!(node.tcp, addr.port());
+    assert!(node.udp != 0 && node.udp != node.tcp, "{node}");
+    table.close().await;
+
+    assert!(srv(addr.to_string()).start_server().await.is_err());
+    // Nor does the failed start keep the TCP port.
+    TcpListener::bind(addr).await.unwrap();
+}

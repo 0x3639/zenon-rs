@@ -1356,10 +1356,10 @@ async fn bonded_in_return(tab: &Table, peer: &Table) {
 /// Bonds both ways over real loopback sockets, on the system clock.
 #[tokio::test]
 async fn live_loopback_tables_bond_both_ways() {
-    let a = listen_udp(generate_key(), "127.0.0.1:0", None, "", &[])
+    let a = listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[])
         .await
         .unwrap();
-    let b = listen_udp(generate_key(), "127.0.0.1:0", None, "", &[])
+    let b = listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[])
         .await
         .unwrap();
     let bonded = a.bond(b.self_node()).await.unwrap();
@@ -1372,7 +1372,7 @@ async fn live_loopback_tables_bond_both_ways() {
 /// Regression test (#113.1): fewer than 16 neighbors, received before the timeout, are a result.
 #[tokio::test]
 async fn live_loopback_lookup_returns_partial_neighbors() {
-    let start = || listen_udp(generate_key(), "127.0.0.1:0", None, "", &[]);
+    let start = || listen_udp(generate_key(), "127.0.0.1:0", 0, None, "", &[]);
     let (a, b, c) = (
         start().await.unwrap(),
         start().await.unwrap(),
@@ -1393,7 +1393,7 @@ async fn live_loopback_lookup_returns_partial_neighbors() {
 
 #[tokio::test]
 async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
-    let tab = listen_udp(generate_key(), "0.0.0.0:0", None, "", &[])
+    let tab = listen_udp(generate_key(), "0.0.0.0:0", 0, None, "", &[])
         .await
         .unwrap();
     let us = tab.self_node().clone();
@@ -1404,7 +1404,7 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
         clients.push(("[::1]:0", ip("::1")));
     }
     for (listen, target) in clients {
-        let client = listen_udp(generate_key(), listen, None, "", &[])
+        let client = listen_udp(generate_key(), listen, 0, None, "", &[])
             .await
             .unwrap();
         let target = Node::new(us.id, target, us.udp, us.tcp);
@@ -1413,7 +1413,7 @@ async fn wildcard_udp_listener_dual_stack_ipv4_and_ipv6() {
     }
 
     // ":0" empty-host wildcard also binds cleanly.
-    let colon = listen_udp(generate_key(), ":0", None, "", &[])
+    let colon = listen_udp(generate_key(), ":0", 0, None, "", &[])
         .await
         .unwrap();
     assert_ne!(colon.self_node().udp, 0);
