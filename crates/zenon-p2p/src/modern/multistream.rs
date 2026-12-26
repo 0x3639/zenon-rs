@@ -299,6 +299,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LazyStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_propose(cx, &[]))?;
         Pin::new(&mut self.io).poll_flush(cx)
     }
 
@@ -371,6 +372,19 @@ mod tests {
         );
         let over = read_uvarint(&mut &[0x81, 0x08][..], 1024).await;
         assert!(matches!(over, Err(MultistreamError::MessageTooLong(1025))));
+    }
+
+    /// Flushing sends a proposal that nothing was written after (go-multistream
+    /// `lazyClientConn.Flush`).
+    #[tokio::test]
+    async fn a_flush_sends_the_proposal() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut stream = LazyStream::proposing(a, "/znn/eth/1");
+        stream.flush().await.unwrap();
+        let mut got = [0; 128];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), b.read(&mut got));
+        let n = read.await.expect("nothing was sent").unwrap();
+        assert_eq!(got[..n], encode_opening("/znn/eth/1"));
     }
 
     #[tokio::test]
