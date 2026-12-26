@@ -169,6 +169,16 @@ impl StreamInner {
     }
 }
 
+fn go_away_frame(code: u32) -> YamuxFrame {
+    YamuxFrame {
+        frame_type: TYPE_GO_AWAY,
+        flags: 0,
+        stream_id: 0,
+        length: code,
+        payload: Vec::new(),
+    }
+}
+
 struct SessionShared {
     streams: Mutex<HashMap<u32, Arc<Mutex<StreamInner>>, RandomState>>,
     pings: Mutex<HashMap<u32, oneshot::Sender<()>, RandomState>>,
@@ -202,6 +212,17 @@ impl SessionShared {
         self.data_tx.try_send(frame)
     }
 
+    /// Non-blocking enqueue behind the data already queued (go-yamux sends every frame through
+    /// one FIFO), so a final message written just before a reset or close is not overtaken. Falls
+    /// back to the control queue when the data queue is full: a stalled session still ends.
+    fn send_after_data(&self, frame: YamuxFrame) -> bool {
+        match self.try_send_data(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(frame)) => self.send_ctrl(frame),
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
     fn wake_data_waiters(&self) {
         let waiters: Vec<Waker> = std::mem::take(&mut *self.data_waiters.lock());
         for w in waiters {
@@ -215,16 +236,7 @@ impl SessionShared {
         if self.go_away_queued.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let ok = self
-            .ctrl_tx
-            .try_send(YamuxFrame {
-                frame_type: TYPE_GO_AWAY,
-                flags: 0,
-                stream_id: 0,
-                length: code,
-                payload: Vec::new(),
-            })
-            .is_ok();
+        let ok = self.send_after_data(go_away_frame(code));
         if !ok {
             self.go_away_queued.store(false, Ordering::Release);
         }
@@ -495,19 +507,11 @@ impl YamuxSession {
         // open, so the remote learns we are going away before the teardown).
         if !self.writer_task.is_finished()
             && !self.shared.go_away_queued.swap(true, Ordering::AcqRel)
+            && !self.shared.send_after_data(go_away_frame(0))
             && self
                 .shared
                 .ctrl_tx
-                .send_timeout(
-                    YamuxFrame {
-                        frame_type: TYPE_GO_AWAY,
-                        flags: 0,
-                        stream_id: 0,
-                        length: 0,
-                        payload: Vec::new(),
-                    },
-                    Duration::from_millis(25),
-                )
+                .send_timeout(go_away_frame(0), Duration::from_millis(25))
                 .await
                 .is_err()
         {
@@ -825,14 +829,15 @@ impl YamuxStream {
         self.stream_id
     }
 
-    /// Immediately resets this substream (`RST`).
+    /// Resets this substream: local reads and writes fail at once; the `RST` is sent after the data
+    /// this session already queued.
     pub fn reset(&self) {
         let should_remove = {
             let mut inner = self.inner.lock();
             if !inner.reset {
                 inner.reset = true;
                 inner.wake_all();
-                let _ = self.shared.send_ctrl(YamuxFrame {
+                let _ = self.shared.send_after_data(YamuxFrame {
                     frame_type: TYPE_WINDOW_UPDATE,
                     flags: FLAG_RST,
                     stream_id: self.stream_id,
@@ -1065,6 +1070,49 @@ impl AsyncWrite for YamuxStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RST` and the closing `GoAway` follow the data already queued, as in go-yamux (one FIFO):
+    /// a `Disc` frame written right before `Stream.Reset()` / `Conn.Close()` still reaches the
+    /// remote.
+    #[tokio::test]
+    async fn yamux_rst_and_closing_go_away_do_not_overtake_queued_data() {
+        for close_session in [false, true] {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (ar, aw) = tokio::io::split(a);
+            let (br, bw) = tokio::io::split(b);
+            let client = YamuxSession::new(ar, aw, YamuxRole::Client);
+            let server = YamuxSession::new(br, bw, YamuxRole::Server);
+            let mut local = client.open_stream().await.unwrap();
+            let mut remote = server.accept_stream().await.expect("remote stream");
+
+            // No await point between the write and the reset / close, so the writer task sees both
+            // frames queued at once.
+            local.write_all(b"disc").await.unwrap();
+            if close_session {
+                client.begin_close();
+            } else {
+                local.reset();
+            }
+
+            let mut got = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(2), remote.read_exact(&mut got))
+                .await
+                .expect("read stalled")
+                .unwrap_or_else(|e| panic!("close_session={close_session}: data lost: {e}"));
+            assert_eq!(&got, b"disc");
+            let end = tokio::time::timeout(Duration::from_secs(2), remote.read(&mut got))
+                .await
+                .expect("the remote stream must end");
+            if !close_session {
+                assert_eq!(
+                    end.expect_err("a reset is not a clean EOF").kind(),
+                    io::ErrorKind::ConnectionReset
+                );
+            }
+            client.close().await;
+            server.close().await;
+        }
+    }
 
     #[tokio::test]
     async fn yamux_transfers_over_256kib_both_directions_without_deadlock() {
