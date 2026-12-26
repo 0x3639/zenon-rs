@@ -1064,7 +1064,8 @@ fn piped_from(
 ) -> (Arc<ModernPeerSession>, tokio::io::DuplexStream) {
     let (io, raw) = tokio::io::duplex(size);
     let (r, w) = tokio::io::split(io);
-    let yamux = YamuxSession::start(r, w, YamuxRole::Server, write_timeout);
+    let keep_alive = Duration::from_secs(30);
+    let yamux = YamuxSession::start(r, w, YamuxRole::Server, write_timeout, keep_alive);
     let remote = (id.peer_id(), id.public_key());
     let addr = server.listen_addr();
     let session = ModernPeerSession::new(remote, addr, addr, true, Arc::new(yamux));
@@ -1138,11 +1139,13 @@ async fn a_bad_kademlia_request_resets_the_stream() {
     }
 }
 
-/// The next frame the remote gets: type, flags, stream id and length.
+/// The next frame the remote gets, apart from pings: type, flags, stream id and length.
 async fn next_header<R: tokio::io::AsyncRead + Unpin>(raw: &mut R) -> (u8, u8, u32, u32) {
-    let mut h = [0u8; 12];
-    let read = tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut h));
-    read.await.expect("no frame").unwrap();
+    let mut h = [0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    while h[1] == 2 {
+        let read = tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut h));
+        read.await.expect("no frame").unwrap();
+    }
     let length = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
     if h[1] == 0 {
         raw.read_exact(&mut vec![0; length as usize]).await.unwrap();

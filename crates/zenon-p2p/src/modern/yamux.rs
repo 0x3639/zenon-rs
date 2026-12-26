@@ -24,6 +24,7 @@
 //!   control queue has no room for that `RST` either the session ends.
 //! - A remote that takes no frame for `CONNECTION_WRITE_TIMEOUT` ends the session, so whatever waits
 //!   for the queues ends with it.
+//! - A remote that says nothing for `KEEP_ALIVE_PERIOD` and then does not answer a ping is gone too.
 //! - Peer-keyed stream map uses explicit `std::collections::hash_map::RandomState` (C6).
 
 #![forbid(unsafe_code)]
@@ -34,7 +35,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ const MAX_ACTIVE_STREAMS: usize = 256;
 /// `Config.ConnectionWriteTimeout`).
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often the remote is pinged, and how long it may say nothing before it has to answer one
+/// (go-yamux `Config.MeasureRTTInterval` and `Config.KeepAliveInterval`).
+const KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(30);
+
 /// Bounded capacity for high-priority control frames (prevents ping-flood OOM).
 const CTRL_QUEUE_CAP: usize = 256;
 
@@ -99,6 +104,8 @@ pub enum YamuxError {
     Closed,
     GoAway(u32),
     TooManyStreams,
+    /// A ping was not answered in time.
+    Timeout,
     Protocol(String),
     Io(io::Error),
 }
@@ -109,6 +116,7 @@ impl fmt::Display for YamuxError {
             Self::Closed => f.write_str("yamux session closed"),
             Self::GoAway(code) => write!(f, "yamux remote sent GoAway({code})"),
             Self::TooManyStreams => f.write_str("yamux max concurrent streams exceeded"),
+            Self::Timeout => f.write_str("yamux ping timeout"),
             Self::Protocol(msg) => write!(f, "yamux protocol error: {msg}"),
             Self::Io(e) => write!(f, "yamux io error: {e}"),
         }
@@ -181,6 +189,9 @@ impl StreamInner {
     }
 }
 
+/// A ping for the writer to send, which says when it does.
+type PingRequest = (u32, oneshot::Sender<()>);
+
 fn go_away_frame(code: u32) -> YamuxFrame {
     YamuxFrame {
         frame_type: TYPE_GO_AWAY,
@@ -202,6 +213,10 @@ struct SessionShared {
     /// Live streams by id, those with an even id and those with an odd one apart ([`side`]).
     streams: Mutex<[StreamMap; 2]>,
     pings: Mutex<HashMap<u32, oneshot::Sender<()>, RandomState>>,
+    ping_tx: mpsc::Sender<PingRequest>,
+    started: Instant,
+    /// When the last frame arrived, in microseconds since `started`.
+    heard_at: AtomicU64,
     data_waiters: Mutex<Vec<Waker>>,
     /// Coalesced `WindowUpdate` grants that did not fit in `ctrl_tx` (`stream_id -> delta`).
     pending_grants: Mutex<HashMap<u32, u32, RandomState>>,
@@ -362,6 +377,45 @@ impl SessionShared {
         self.ended.notify_one();
     }
 
+    /// Pings the remote and waits for the answer. Neither may take longer than `limit`, but the
+    /// answer has that time from when the ping is on its way (go-yamux `Session.Ping`).
+    async fn ping(&self, opaque: u32, limit: Duration) -> Result<Duration, YamuxError> {
+        let (sent_tx, sent) = oneshot::channel();
+        let (answer_tx, answer) = oneshot::channel();
+        self.pings.lock().insert(opaque, answer_tx);
+        let ping = async {
+            let hand_over = async {
+                self.ping_tx.send((opaque, sent_tx)).await.ok()?;
+                sent.await.ok()
+            };
+            let handed_over = tokio::time::timeout(limit, hand_over).await;
+            handed_over
+                .map_err(|_| YamuxError::Timeout)?
+                .ok_or(YamuxError::Closed)?;
+            let sent_at = Instant::now();
+            let answered = tokio::time::timeout(limit, answer).await;
+            answered
+                .map_err(|_| YamuxError::Timeout)?
+                .map_err(|_| YamuxError::Closed)?;
+            Ok(sent_at.elapsed())
+        };
+        let outcome = ping.await;
+        self.pings.lock().remove(&opaque);
+        outcome
+    }
+
+    /// Returns once nothing has arrived for `period`.
+    async fn silent_for(&self, period: Duration) {
+        loop {
+            let heard_at = Duration::from_micros(self.heard_at.load(Ordering::Relaxed));
+            let until = self.started + heard_at + period;
+            if until <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(until.into()).await;
+        }
+    }
+
     fn mark_all_closed(&self) {
         self.closed.store(true, Ordering::Release);
         let stream_arcs: Vec<Arc<Mutex<StreamInner>>> = {
@@ -411,7 +465,8 @@ impl YamuxSession {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start(reader, writer, role, CONNECTION_WRITE_TIMEOUT)
+        let limit = CONNECTION_WRITE_TIMEOUT;
+        Self::start(reader, writer, role, limit, KEEP_ALIVE_PERIOD)
     }
 
     pub(super) fn start<R, W>(
@@ -419,6 +474,7 @@ impl YamuxSession {
         writer: W,
         role: YamuxRole,
         write_timeout: Duration,
+        keep_alive: Duration,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -426,6 +482,7 @@ impl YamuxSession {
     {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
+        let (ping_tx, ping_rx) = mpsc::channel(1);
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAP);
 
         let first_id = match role {
@@ -436,6 +493,9 @@ impl YamuxSession {
         let shared = Arc::new(SessionShared {
             streams: Mutex::with_rank(Default::default(), lock_rank::L5),
             pings: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
+            ping_tx,
+            started: Instant::now(),
+            heard_at: AtomicU64::new(0),
             data_waiters: Mutex::with_rank(Vec::new(), lock_rank::L6),
             pending_grants: Mutex::with_rank(
                 HashMap::with_hasher(RandomState::new()),
@@ -455,7 +515,7 @@ impl YamuxSession {
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
             let shared = Arc::clone(&writer_shared);
-            run_writer(writer, ctrl_rx, data_rx, shared, write_timeout).await;
+            run_writer(writer, ping_rx, ctrl_rx, data_rx, shared, write_timeout).await;
             writer_shared.end();
             writer_shared.mark_all_closed();
         });
@@ -465,6 +525,10 @@ impl YamuxSession {
             tokio::select! {
                 () = run_reader(reader, Arc::clone(&reader_shared), incoming_tx, role) => {}
                 () = reader_shared.ended.notified() => {}
+                () = run_pings(&reader_shared, keep_alive, write_timeout) => {
+                    // go-yamux says no `GoAway` here.
+                    reader_shared.go_away_queued.store(true, Ordering::Release);
+                }
             }
             reader_shared.mark_all_closed();
         });
@@ -562,21 +626,7 @@ impl YamuxSession {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(YamuxError::Closed);
         }
-        let (tx, rx) = oneshot::channel();
-        self.shared.pings.lock().insert(opaque, tx);
-        let started = Instant::now();
-        if !self.shared.send_ctrl(YamuxFrame {
-            frame_type: TYPE_PING,
-            flags: FLAG_SYN,
-            stream_id: 0,
-            length: opaque,
-            payload: Vec::new(),
-        }) {
-            self.shared.pings.lock().remove(&opaque);
-            return Err(YamuxError::Closed);
-        }
-        rx.await.map_err(|_| YamuxError::Closed)?;
-        Ok(started.elapsed())
+        self.shared.ping(opaque, CONNECTION_WRITE_TIMEOUT).await
     }
 
     /// Synchronously starts closing the session: marks it closed (new streams fail, every live
@@ -637,8 +687,38 @@ async fn written(limit: Duration, write: impl Future<Output = io::Result<()>>) -
     matches!(tokio::time::timeout(limit, write).await, Ok(Ok(())))
 }
 
+/// Pings the remote at the start and in every `period`, which go-yamux does to measure the round
+/// trip, and once nothing has arrived for `period`. Returns if a ping is not answered within
+/// `limit` and that silence has lasted: the remote is gone (go-yamux `startMeasureRTT`,
+/// `startKeepalive`).
+async fn run_pings(shared: &SessionShared, period: Duration, limit: Duration) {
+    let mut rounds = tokio::time::interval(period);
+    rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    for id in (0..=u32::MAX).cycle() {
+        // On a quick connection both are due at almost the same time; one ping is enough.
+        tokio::select! {
+            biased;
+            _ = rounds.tick() => {}
+            () = shared.silent_for(period) => {}
+        }
+        let mut silent = false;
+        let ping = shared.ping(id, limit);
+        tokio::pin!(ping);
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut ping => break outcome,
+                () = shared.silent_for(period), if !silent => silent = true,
+            }
+        };
+        if silent && outcome.is_err() {
+            break;
+        }
+    }
+}
+
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
+    mut ping_rx: mpsc::Receiver<PingRequest>,
     mut ctrl_rx: mpsc::Receiver<YamuxFrame>,
     mut data_rx: mpsc::Receiver<YamuxFrame>,
     shared: Arc<SessionShared>,
@@ -665,6 +745,17 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         let (frame, from_data) = tokio::select! {
             biased;
             () = shared.grant_notify.notified() => continue,
+            Some((opaque, sent)) = ping_rx.recv() => {
+                let _ = sent.send(());
+                let ping = YamuxFrame {
+                    frame_type: TYPE_PING,
+                    flags: FLAG_SYN,
+                    stream_id: 0,
+                    length: opaque,
+                    payload: Vec::new(),
+                };
+                (ping, false)
+            }
             ctrl = ctrl_rx.recv() => match ctrl {
                 Some(f) => (f, false),
                 None => break,
@@ -715,6 +806,8 @@ async fn run_reader<R: AsyncRead + Unpin>(
         if reader.read_exact(&mut hdr).await.is_err() {
             break;
         }
+        let heard_at = shared.started.elapsed().as_micros() as u64;
+        shared.heard_at.store(heard_at, Ordering::Relaxed);
         let version = hdr[0];
         if version != YAMUX_VERSION {
             let _ = shared.queue_go_away(1);
@@ -739,10 +832,8 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     }) {
                         break;
                     }
-                } else if flags & FLAG_ACK != 0 {
-                    if let Some(tx) = shared.pings.lock().remove(&length) {
-                        let _ = tx.send(());
-                    }
+                } else if let Some(answered) = shared.pings.lock().remove(&length) {
+                    let _ = answered.send(());
                 }
             }
             TYPE_GO_AWAY => {
@@ -1219,13 +1310,16 @@ mod tests {
         io.write_all(data).await.unwrap();
     }
 
-    /// Reads one frame: `(type, flags, stream id, payload)`.
+    /// Reads one frame, but none of the pings a session sends by itself: `(type, flags, stream id,
+    /// payload)`.
     async fn raw_read<R: AsyncRead + Unpin>(io: &mut R) -> (u8, u16, u32, Vec<u8>) {
-        let mut h = [0u8; 12];
-        tokio::time::timeout(Duration::from_secs(2), io.read_exact(&mut h))
-            .await
-            .expect("no frame")
-            .unwrap();
+        let mut h = [0, TYPE_PING, 0, FLAG_SYN as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        while h[1..4] == [TYPE_PING, 0, FLAG_SYN as u8] {
+            tokio::time::timeout(Duration::from_secs(2), io.read_exact(&mut h))
+                .await
+                .expect("no frame")
+                .unwrap();
+        }
         let mut data = Vec::new();
         if h[1] == TYPE_DATA {
             data.resize(u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as usize, 0);
@@ -1460,7 +1554,7 @@ mod tests {
         let (io, _raw) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(io);
         let limit = Duration::from_millis(200);
-        let session = YamuxSession::start(r, w, YamuxRole::Client, limit);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit, KEEP_ALIVE_PERIOD);
         let mut stream = session.open_stream().await.unwrap();
         let cut = tokio::time::timeout(Duration::from_secs(5), async {
             while stream.write_all(&[0; 64]).await.is_ok() {}
@@ -1471,13 +1565,101 @@ mod tests {
         session.close().await;
     }
 
+    /// Reads the next ping the session sends by itself, within `limit`.
+    async fn next_ping<R: AsyncRead + Unpin>(io: &mut R, limit: Duration) -> u32 {
+        let mut h = [0u8; 12];
+        let read = tokio::time::timeout(limit, io.read_exact(&mut h)).await;
+        read.expect("no ping").unwrap();
+        assert_eq!(h[..8], [0, TYPE_PING, 0, FLAG_SYN as u8, 0, 0, 0, 0]);
+        u32::from_be_bytes([h[8], h[9], h[10], h[11]])
+    }
+
+    /// go-yamux pings when the session starts and every 30 s after that. A remote that answers, and
+    /// says nothing else, keeps its session.
+    #[tokio::test]
+    async fn yamux_pings_the_remote() {
+        assert_eq!(KEEP_ALIVE_PERIOD, Duration::from_secs(30));
+        assert_eq!(CONNECTION_WRITE_TIMEOUT, Duration::from_secs(10));
+        let (io, mut raw) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(io);
+        let period = Duration::from_millis(300);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, period, period);
+        let started = Instant::now();
+        for i in 0..5 {
+            assert_eq!(next_ping(&mut raw, period * 3).await, i);
+            let at = started.elapsed();
+            assert!(at + period / 6 > period * i, "ping {i} after {at:?}");
+            let mut pong = go_away_frame(i);
+            (pong.frame_type, pong.flags) = (TYPE_PING, FLAG_ACK);
+            raw.write_all(&pong.encode_header()).await.unwrap();
+        }
+        assert!(!session.is_closed());
+        session.close().await;
+    }
+
+    /// A remote that answers no ping keeps its session as long as it says anything at all. Once it
+    /// is silent for the period and does not answer the ping after that, the session ends, and
+    /// without a `GoAway`.
+    #[tokio::test]
+    async fn yamux_a_remote_that_is_gone_ends_the_session() {
+        let (io, mut raw) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(io);
+        let (limit, period) = (Duration::from_millis(200), Duration::from_millis(600));
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit, period);
+        let started = Instant::now();
+        while started.elapsed() < (period + limit) * 2 {
+            raw_frame(&mut raw, TYPE_WINDOW_UPDATE, 0, 2, &[]).await;
+            tokio::time::sleep(period / 6).await;
+            assert!(!session.is_closed(), "after {:?}", started.elapsed());
+        }
+        let silent = Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(5), session.accept_stream()).await;
+        assert!(end.expect("the session goes on").is_none());
+        let after = silent.elapsed();
+        assert!(after + period / 6 > period, "ended after {after:?}");
+        session.close().await;
+        let mut said = Vec::new();
+        raw.read_to_end(&mut said).await.unwrap();
+        let kinds: Vec<u8> = said.chunks(12).map(|h| h[1]).collect();
+        assert!(kinds.len() > 1 && kinds.iter().all(|k| *k == TYPE_PING));
+    }
+
+    /// The time for the answer starts when the ping is on its way, not while the frame before it
+    /// is still being written.
+    #[tokio::test]
+    async fn yamux_a_ping_waits_for_the_frame_before_it() {
+        let (io, mut raw) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(io);
+        let limit = Duration::from_millis(600);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit, KEEP_ALIVE_PERIOD);
+        assert_eq!(next_ping(&mut raw, limit).await, 0);
+        let mut stream = session.open_stream().await.unwrap();
+        stream.write_all(&[7; 256]).await.unwrap();
+        tokio::time::sleep(limit / 6).await;
+        let (answered, ()) = tokio::join!(session.shared.ping(9, limit), async {
+            tokio::time::sleep(limit * 2 / 3).await;
+            assert_eq!(raw_read(&mut raw).await.1, FLAG_SYN);
+            assert_eq!(raw_read(&mut raw).await.3, [7; 256]);
+            assert_eq!(next_ping(&mut raw, limit).await, 9);
+            tokio::time::sleep(limit * 2 / 3).await;
+            let mut pong = go_away_frame(9);
+            (pong.frame_type, pong.flags) = (TYPE_PING, FLAG_ACK);
+            raw.write_all(&pong.encode_header()).await.unwrap();
+        });
+        answered.expect("within the limit");
+        let unanswered = session.shared.ping(10, limit).await;
+        assert!(matches!(unanswered, Err(YamuxError::Timeout)));
+        assert!(session.shared.pings.lock().keys().all(|id| *id < 9));
+        session.close().await;
+    }
+
     /// A slow remote is not cut off: the time counts for one frame, not for all of them.
     #[tokio::test]
     async fn yamux_a_slow_remote_keeps_its_session() {
         let (io, mut raw) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(io);
         let limit = Duration::from_secs(1);
-        let session = YamuxSession::start(r, w, YamuxRole::Client, limit);
+        let session = YamuxSession::start(r, w, YamuxRole::Client, limit, KEEP_ALIVE_PERIOD);
         let mut stream = session.open_stream().await.unwrap();
         let started = Instant::now();
         let read = async {
