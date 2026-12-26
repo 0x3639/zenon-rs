@@ -403,7 +403,7 @@ impl Notifier {
             ..JsonRpcMessage::default()
         };
         self.conn
-            .write_json(CancellationToken::new(), None, msg.encode())
+            .write_json(CancellationToken::new(), None, msg.encode().into_bytes())
             .await
     }
 }

@@ -35,10 +35,8 @@ use zenon_common::sync::Mutex;
 
 use crate::rpc::server::admission::DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS;
 use crate::rpc::server::client::{BatchElem, Client};
-use crate::rpc::server::errors::{
-    RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE, SERVER_OVERLOADED_CODE,
-};
-use crate::rpc::server::handler::{Handler, MAX_CONCURRENT_CALLS_PER_CONN};
+use crate::rpc::server::errors::{RpcCallError, INVALID_REQUEST_CODE, SERVER_OVERLOADED_CODE};
+use crate::rpc::server::handler::{ConnLimits, Handler, MAX_CONCURRENT_CALLS_PER_CONN};
 use crate::rpc::server::http::{overloaded_http_response, serve_http, MAX_HTTP_ERROR_BODY_SIZE};
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{
@@ -194,7 +192,7 @@ impl JsonWriter for ScriptedWriter {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        value: String,
+        value: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if self.fail_writes.load(Ordering::Acquire) {
@@ -202,7 +200,7 @@ impl JsonWriter for ScriptedWriter {
                 self.abort(err.clone());
                 return Err(err);
             }
-            let parsed = serde_json::from_str(&value).unwrap_or(Value::String(value));
+            let parsed = serde_json::from_slice(&value).unwrap();
             self.written.lock().push(parsed);
             Ok(())
         })
@@ -487,39 +485,34 @@ async fn test_batch_request_limit_and_client_refuses_oversized_batch() {
 async fn test_batch_response_limit_counts_errors_and_invalid_elements() {
     let reg = Arc::new(ServiceRegistry::new());
     reg.register_name("test", &BlockingService::new()).unwrap();
-    let writer = ScriptedWriter::new();
+    // The first answer, an error, uses up the whole budget.
+    let first = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method test.doesNotExist does not exist/is not available"}}"#;
     let handler = Handler::new(
         RpcContext::new(CancellationToken::new()),
-        writer,
+        ScriptedWriter::new(),
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: first.len() + "[]".len(),
+            ..ConnLimits::default()
+        },
         false,
     );
-    handler.set_max_batch_response_bytes_for_test(20);
 
-    // 1st call returns an error response > 20 bytes; 2nd is an invalid element; 3rd is a normal call.
-    let raw = br#"[
+    // The 2nd element is invalid and crosses the budget; the 3rd is a normal call.
+    let batch = br#"[
         {"jsonrpc":"2.0","id":1,"method":"test.doesNotExist","params":[]},
         {"jsonrpc":"2.0","id":2,"method":123},
         {"jsonrpc":"2.0","id":3,"method":"test.echo","params":["hi"]}
     ]"#;
-    let (msgs, is_b) = parse_message(raw).unwrap();
-    assert!(is_b);
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let resp_val: Value = serde_json::from_str(&resp).unwrap();
-    let arr = resp_val.as_array().unwrap();
-    assert_eq!(arr.len(), 3);
-    assert_eq!(arr[0]["error"]["code"], json!(-32601));
-    // Go parity (`TestBudgetFallbackAnswersInvalidElements`): invalid elements with valid id
-    // receive -32600 while valid calls receive -32003.
-    assert_eq!(arr[1]["id"], json!(2));
-    assert_eq!(arr[1]["error"]["code"], json!(INVALID_REQUEST_CODE));
-    assert_eq!(arr[2]["id"], json!(3));
+    let resp = handler.answer_payload(batch).await.unwrap();
+    // go-zenon-v1 gives every element past the budget the same error, invalid ones included.
     assert_eq!(
-        arr[2]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        String::from_utf8(resp).unwrap(),
+        format!(
+            r#"[{first},{{"jsonrpc":"2.0","id":2,"error":{{"code":-32003,"message":"response too large"}}}},{{"jsonrpc":"2.0","id":3,"error":{{"code":-32003,"message":"response too large"}}}}]"#
+        )
     );
 }
 
@@ -563,19 +556,16 @@ async fn test_batch_stops_when_context_cancelled_and_keeps_what_it_ran() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"t.step","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"t.step","params":[]},
             {"jsonrpc":"2.0","id":3,"method":"t.step","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let resp_val: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let resp_val: Value = serde_json::from_slice(&resp).unwrap();
     let arr = resp_val.as_array().unwrap();
     // Only the first call ran; remaining calls were skipped cleanly without budget errors.
     assert_eq!(calls_run.load(Ordering::Acquire), 1);

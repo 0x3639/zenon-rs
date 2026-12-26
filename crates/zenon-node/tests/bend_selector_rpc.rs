@@ -3,20 +3,22 @@
 //! `zenon-node` JSON-RPC 2.0 batch handling:
 //!
 //! - the batch item cap (`MAX_BATCH_REQUESTS = 1000`): a batch of more than 1000 elements is
-//!   answered with one `-32600` "batch too large" error and nothing executes; exactly 1000
-//!   elements execute;
-//! - the response budget (`MAX_BATCH_RESPONSE_BYTES = 25_000_000`): answers are accounted by
-//!   payload size; reaching the budget exactly keeps executing; the answer that first crosses it
-//!   (strictly `>`) is still delivered, every later call is answered `-32003` WITHOUT being
-//!   executed, later notifications are neither executed nor answered, and later invalid
-//!   elements are still answered `-32600`;
-//! - the empty batch (`-32600` "empty batch").
+//!   answered with one `-32600` "batch exceeds maximum of 1000 calls" error and nothing
+//!   executes; exactly 1000 elements execute;
+//! - the response budget (`MAX_BATCH_RESPONSE_BYTES = 25_000_000`): the length of the reply
+//!   counts, brackets and commas included; reaching the budget exactly keeps executing; the
+//!   answer that would first cross it (strictly `>`) is replaced by `-32003`, every later element
+//!   is answered `-32003` WITHOUT being executed, and later notifications are neither executed
+//!   nor answered;
+//! - the empty batch (`-32600` "empty batch request").
+//!
+//! The rules are those of go-zenon-v1 (`internal/rpc/batch.go`).
 //!
 //! Both server-side batch paths run against the real [`Server`] with the real constants (no test
 //! seam lowers the budget): the HTTP path (`Server::serve_single_request_bytes`, the body
 //! handler behind `serve_http`) and the persistent-connection path (`Server::serve_codec` over a
 //! [`StreamCodec`], the codec behind WebSocket and IPC). A registered `bend.blob` method returns
-//! a result of exactly the requested payload size and counts every execution, so the trace
+//! a result of exactly the requested size and counts every execution, so the trace
 //! compares answers AND executed calls. Bend runs natively or in the pinned Docker image
 //! (`BEND_MODE=auto|native|docker`); a missing Bend makes the tests fail, never skip.
 
@@ -36,9 +38,9 @@ use tokio::sync::mpsc;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::rand::WyRand;
 use zenon_node::rpc::server::{
-    decode_arg, decode_params, error_message, CodecOption, RpcCallError, RpcContext, RpcService,
-    Server, ServiceBuilder, StreamCodec, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE,
-    MAX_BATCH_REQUESTS, MAX_BATCH_RESPONSE_BYTES,
+    decode_arg, decode_params, CodecOption, RpcContext, RpcService, Server, ServiceBuilder,
+    StreamCodec, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE, MAX_BATCH_REQUESTS,
+    MAX_BATCH_RESPONSE_BYTES,
 };
 
 const SELECTOR_RPC_BEND_HEADER: &str = "\
@@ -257,21 +259,41 @@ fn assert_traces_match(suite: &str, queries: &[Q]) {
 /// One batch element, mirroring `selector_rpc.bend`'s `RpcItem`.
 #[derive(Clone, Copy, Debug)]
 enum Item {
-    /// A `bend.blob` call whose answer has exactly `size` payload bytes.
+    /// A `bend.blob` call whose result has exactly `size` bytes.
     Call { id: u64, size: u64 },
     /// A `bend.blob` notification (executed, never answered).
     Notif,
     /// A message with a valid id but no method (answered `-32600` with its id).
     InvalidId { id: u64 },
     /// An element with neither a valid id nor a call shape (answered `-32600`, id `null`);
-    /// `shape` picks one of three such encodings.
+    /// `shape` picks one of three such encodings. Shape 1, an object without an id, must not
+    /// follow the crossing of the budget: go-zenon-v1 then skips it like a notification, which
+    /// the model leaves out (see `RInvalid` in `selector_rpc.bend`).
     Invalid { shape: u8 },
 }
 
-/// Payload size of the `-32600` "invalid request" answer (identical for `null` and real ids:
-/// the id is not part of the payload).
-fn invalid_payload() -> u64 {
-    error_message(&RpcCallError::invalid_request("invalid request")).payload_size() as u64
+/// The length of the answer to a `bend.blob` call.
+fn ok_len(id: u64, size: u64) -> u64 {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":}}"#).len() as u64 + size
+}
+
+/// The length of the `-32600` answer to an invalid element.
+fn invalid_len(item: &Item) -> u64 {
+    let (id, message) = match *item {
+        Item::InvalidId { id } => (id.to_string(), "missing method"),
+        Item::Invalid { shape } => {
+            let message = match shape % 3 {
+                0 => "invalid request id",
+                1 => "missing method",
+                _ => "invalid batch element",
+            };
+            ("null".to_string(), message)
+        }
+        _ => panic!("{item:?} is valid"),
+    };
+    let answer =
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32600,"message":"{message}"}}}}"#);
+    answer.len() as u64
 }
 
 fn item_json(item: &Item) -> String {
@@ -291,10 +313,10 @@ fn item_json(item: &Item) -> String {
 
 fn item_bend(item: &Item) -> String {
     match *item {
-        Item::Call { id, size } => format!("M.RCall{{{id}n, {size}n}}"),
+        Item::Call { id, size } => format!("M.RCall{{{id}n, {}n}}", ok_len(id, size)),
         Item::Notif => "M.RNotif{}".to_string(),
-        Item::InvalidId { id } => format!("M.RInvalidId{{{id}n, {}n}}", invalid_payload()),
-        Item::Invalid { .. } => format!("M.RInvalid{{{}n}}", invalid_payload()),
+        Item::InvalidId { id } => format!("M.RInvalidId{{{id}n, {}n}}", invalid_len(item)),
+        Item::Invalid { .. } => format!("M.RInvalid{{{}n}}", invalid_len(item)),
     }
 }
 
@@ -323,7 +345,7 @@ struct BlobService {
 }
 
 fn blob(n: u64) -> Value {
-    assert!(n >= 1, "a call answer has at least one payload byte");
+    assert!(n >= 1, "a result has at least one byte");
     if n == 1 {
         Value::from(7)
     } else {
@@ -449,8 +471,8 @@ fn rpc_line(reply: Option<String>, executed: usize) -> String {
             assert_eq!(v["id"], Value::Null, "whole-batch rejection id");
             assert_eq!(v["error"]["code"], Value::from(INVALID_REQUEST_CODE));
             match v["error"]["message"].as_str() {
-                Some("batch too large") => "rpc reject_too_large".to_string(),
-                Some("empty batch") => "rpc reject_empty".to_string(),
+                Some("batch exceeds maximum of 1000 calls") => "rpc reject_too_large".to_string(),
+                Some("empty batch request") => "rpc reject_empty".to_string(),
                 other => panic!("unexpected single-object reply {other:?}: {reply}"),
             }
         }
@@ -513,7 +535,15 @@ fn call(id: u64, size: u64) -> Item {
     Item::Call { id, size }
 }
 
+/// A call whose whole answer is `len` bytes long.
+fn call_of_len(id: u64, len: u64) -> Item {
+    call(id, len - ok_len(id, 0))
+}
+
 const MAX: u64 = MAX_BATCH_RESPONSE_BYTES as u64;
+
+/// The longest answer that fits the budget alone: what the brackets leave of it.
+const MAX_ANSWER: u64 = MAX - 2;
 
 // =============================================================================
 // R1: Batch Item Cap (1000 vs 1001) & Empty Batch
@@ -576,35 +606,40 @@ async fn bend_selector_rpc_r1_batch_item_cap_and_empty_batch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bend_selector_rpc_r2_response_budget_boundary_and_post_overflow() {
-    assert_eq!(MAX, 25_000_000, "go-zenon maxBatchResponseBytes");
+    assert_eq!(MAX, 25_000_000, "go-zenon-v1 MaxBatchResponseBytes");
     assert_eq!(BATCH_RESPONSE_TOO_LARGE_CODE, -32003);
     assert_eq!(INVALID_REQUEST_CODE, -32600);
     let mut h = Harness::start().await;
     let mut qs = Vec::new();
     let half = MAX / 2;
-    let inv = invalid_payload();
 
-    // Exactly at the budget: every element executes and is answered.
-    let line = run(
-        &mut h,
-        &mut qs,
-        &[call(1, half), Item::Notif, call(2, MAX - half), Item::Notif],
-    )
-    .await;
-    assert_eq!(line, "rpc answers ok:1,ok:2 exec 4");
-
-    // One byte over: the crossing answer is delivered; later calls get -32003 unexecuted,
-    // later notifications vanish, later invalid elements still get -32600.
+    // Exactly at the budget, with one comma: every element executes and is answered.
     let line = run(
         &mut h,
         &mut qs,
         &[
-            call(1, half),
-            call(2, MAX - half + 1),
+            call_of_len(1, half),
+            Item::Notif,
+            call_of_len(2, MAX_ANSWER - half - 1),
+            Item::Notif,
+        ],
+    )
+    .await;
+    assert_eq!(line, "rpc answers ok:1,ok:2 exec 4");
+
+    // One byte over: the crossing call executed, but its answer and those to all later
+    // elements are -32003; later calls and notifications do not execute.
+    let line = run(
+        &mut h,
+        &mut qs,
+        &[
+            call_of_len(1, half),
+            call_of_len(2, MAX_ANSWER - half),
             call(3, 5),
             Item::Notif,
             Item::InvalidId { id: 4 },
             Item::Invalid { shape: 2 },
+            Item::Invalid { shape: 0 },
             call(5, 1),
             Item::Notif,
         ],
@@ -612,33 +647,17 @@ async fn bend_selector_rpc_r2_response_budget_boundary_and_post_overflow() {
     .await;
     assert_eq!(
         line,
-        "rpc answers ok:1,ok:2,err:3:-32003,err:4:-32600,err:null:-32600,err:5:-32003 exec 2"
+        "rpc answers ok:1,err:2:-32003,err:3:-32003,err:4:-32003,err:null:-32003,\
+         err:null:-32003,err:5:-32003 exec 2"
     );
 
     // The very first answer crosses the budget.
     let line = run(
         &mut h,
         &mut qs,
-        &[call(1, MAX + 1), Item::Notif, call(2, 1), call(3, 1)],
-    )
-    .await;
-    assert_eq!(line, "rpc answers ok:1,err:2:-32003,err:3:-32003 exec 1");
-
-    // A single answer of exactly the budget, then one more byte.
-    run(
-        &mut h,
-        &mut qs,
-        &[call(1, MAX), Item::Notif, call(2, 1), call(3, 1)],
-    )
-    .await;
-
-    // Invalid-element answers count toward the budget: reaching it exactly keeps going ...
-    let line = run(
-        &mut h,
-        &mut qs,
         &[
-            call(1, MAX - inv),
-            Item::Invalid { shape: 1 },
+            call_of_len(1, MAX_ANSWER + 1),
+            Item::Notif,
             call(2, 1),
             call(3, 1),
         ],
@@ -646,15 +665,48 @@ async fn bend_selector_rpc_r2_response_budget_boundary_and_post_overflow() {
     .await;
     assert_eq!(
         line,
-        "rpc answers ok:1,err:null:-32600,ok:2,err:3:-32003 exec 2"
+        "rpc answers err:1:-32003,err:2:-32003,err:3:-32003 exec 1"
     );
-    // ... and an invalid element can be the crossing answer.
+
+    // A single answer that uses up the budget: the next answer crosses it.
     let line = run(
         &mut h,
         &mut qs,
         &[
-            call(1, MAX - inv + 1),
-            Item::InvalidId { id: 2 },
+            call_of_len(1, MAX_ANSWER),
+            Item::Notif,
+            call(2, 1),
+            call(3, 1),
+        ],
+    )
+    .await;
+    assert_eq!(line, "rpc answers ok:1,err:2:-32003,err:3:-32003 exec 3");
+
+    // Answers to invalid elements count toward the budget: reaching it exactly keeps going ...
+    let invalid = Item::Invalid { shape: 1 };
+    let line = run(
+        &mut h,
+        &mut qs,
+        &[
+            call_of_len(1, MAX_ANSWER - 1 - invalid_len(&invalid)),
+            invalid,
+            call(2, 1),
+            call(3, 1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        line,
+        "rpc answers ok:1,err:null:-32600,err:2:-32003,err:3:-32003 exec 2"
+    );
+    // ... and an invalid element can be the crossing one.
+    let invalid = Item::InvalidId { id: 2 };
+    let line = run(
+        &mut h,
+        &mut qs,
+        &[
+            call_of_len(1, MAX_ANSWER - invalid_len(&invalid)),
+            invalid,
             call(3, 1),
             Item::Notif,
             Item::InvalidId { id: 4 },
@@ -663,16 +715,30 @@ async fn bend_selector_rpc_r2_response_budget_boundary_and_post_overflow() {
     .await;
     assert_eq!(
         line,
-        "rpc answers ok:1,err:2:-32600,err:3:-32003,err:4:-32600 exec 1"
+        "rpc answers ok:1,err:2:-32003,err:3:-32003,err:4:-32003 exec 1"
     );
 
     // Notifications never count toward the budget.
-    let mut notif_heavy = vec![call(1, MAX)];
+    let mut notif_heavy = vec![call_of_len(1, MAX_ANSWER)];
     notif_heavy.extend(std::iter::repeat_n(Item::Notif, 50));
+    let line = run(&mut h, &mut qs, &notif_heavy).await;
+    assert_eq!(line, "rpc answers ok:1 exec 51");
     notif_heavy.push(call(2, 1));
     notif_heavy.extend(std::iter::repeat_n(Item::Notif, 3));
     let line = run(&mut h, &mut qs, &notif_heavy).await;
-    assert_eq!(line, "rpc answers ok:1,ok:2 exec 52");
+    assert_eq!(line, "rpc answers ok:1,err:2:-32003 exec 52");
+
+    // The case the model leaves out: past the budget, an object without an id is skipped.
+    let body = batch_body(&[
+        call_of_len(1, MAX_ANSWER + 1),
+        Item::Invalid { shape: 1 },
+        call(2, 1),
+    ]);
+    let (reply, executed) = h.http(&body).await;
+    assert_eq!(
+        rpc_line(reply, executed),
+        "rpc answers err:1:-32003,err:2:-32003 exec 1"
+    );
 
     assert_traces_match("r2", &qs);
 }
@@ -693,6 +759,10 @@ fn random_item(rng: &mut WyRand, id: u64, big: bool) -> Item {
         }
         5..=6 => Item::Notif,
         7 => Item::InvalidId { id },
+        // An object without an id only where the budget is out of reach (see `Item::Invalid`).
+        _ if big => Item::Invalid {
+            shape: 2 * rng.next_usize(2) as u8,
+        },
         _ => Item::Invalid {
             shape: rng.next_usize(3) as u8,
         },

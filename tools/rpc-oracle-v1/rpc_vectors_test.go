@@ -52,14 +52,17 @@ type vecPoolBlock struct {
 }
 
 // vecCase is one request. Request and Response hold the raw bytes as text; bytes that are not
-// valid UTF-8 are carried as hex instead.
+// valid UTF-8 are carried as hex instead. BatchResponseBudget is the server's MaxBatchResponseBytes
+// where it is not the default.
 type vecCase struct {
-	Request        string `json:"request,omitempty"`
-	RequestHex     string `json:"request_hex,omitempty"`
-	Response       string `json:"response,omitempty"`
-	ResponseLen    int    `json:"response_len,omitempty"`
-	ResponseSHA256 string `json:"response_sha256,omitempty"`
-	NoReply        bool   `json:"no_reply,omitempty"`
+	Request             string `json:"request,omitempty"`
+	RequestHex          string `json:"request_hex,omitempty"`
+	BatchResponseBudget int    `json:"batch_response_budget,omitempty"`
+	Response            string `json:"response,omitempty"`
+	ResponseHex         string `json:"response_hex,omitempty"`
+	ResponseLen         int    `json:"response_len,omitempty"`
+	ResponseSHA256      string `json:"response_sha256,omitempty"`
+	NoReply             bool   `json:"no_reply,omitempty"`
 }
 
 type vecScenario struct {
@@ -312,7 +315,13 @@ func (e *vecEnv) dispatcher() *rpc.Dispatcher {
 
 func (e *vecEnv) raw(req []byte) {
 	e.t.Helper()
-	resp, ok := e.dispatcher().HandlePayload(context.Background(), req)
+	e.rawTo(e.dispatcher(), req)
+}
+
+// rawTo records what d answers to the payload req.
+func (e *vecEnv) rawTo(d *rpc.Dispatcher, req []byte) {
+	e.t.Helper()
+	resp, ok := d.HandlePayload(context.Background(), req)
 	c := vecCase{NoReply: !ok}
 	if utf8.Valid(req) {
 		c.Request = string(req)
@@ -320,14 +329,14 @@ func (e *vecEnv) raw(req []byte) {
 		c.RequestHex = vecHex(req)
 	}
 	if ok {
-		if !utf8.Valid(resp) {
-			e.t.Fatalf("response to %q is not UTF-8", req)
-		}
-		if len(resp) > vecMaxInlineResponse {
+		switch {
+		case len(resp) > vecMaxInlineResponse:
 			sum := sha256.Sum256(resp)
 			c.ResponseLen, c.ResponseSHA256 = len(resp), vecHex(sum[:])
-		} else {
+		case utf8.Valid(resp):
 			c.Response = string(resp)
+		default:
+			c.ResponseHex = vecHex(resp)
 		}
 	}
 	e.out.Cases = append(e.out.Cases, c)

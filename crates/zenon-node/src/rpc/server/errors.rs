@@ -169,7 +169,7 @@ impl RpcCallError {
     }
 
     pub fn batch_response_too_large() -> Self {
-        Self::new(BATCH_RESPONSE_TOO_LARGE_CODE, "batch response too large")
+        Self::new(BATCH_RESPONSE_TOO_LARGE_CODE, "response too large")
     }
 
     pub fn server_overloaded() -> Self {
@@ -205,10 +205,6 @@ impl RpcCallError {
 
     pub fn invalid_request(message: impl Into<String>) -> Self {
         Self::new(INVALID_REQUEST_CODE, message)
-    }
-
-    pub fn invalid_message(message: impl Into<String>) -> Self {
-        Self::new(PARSE_ERROR_CODE, message)
     }
 
     pub fn invalid_params(message: impl Into<String>) -> Self {

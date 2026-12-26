@@ -179,7 +179,7 @@ Common flags:
 
 ## JSON-RPC & WebSocket API
 
-`znnd` exposes the full `go-zenon` JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Go's batch limits are kept: a batch of more than `1,000` requests gets a single `-32600` `batch too large` error, and once a batch response passes `25,000,000` bytes the remaining calls get `-32003` `batch response too large`:
+`znnd` exposes the full `go-zenon` JSON-RPC 2.0 API over HTTP (`35997`) and WebSocket (`35998`), served by an in-tree pure-Tokio HTTP/1.1 + RFC 6455 WebSocket transport (`crates/zenon-node/src/rpc/transport/`). Batch limits are those of go-zenon-v1: a batch of more than `1,000` requests gets a single `-32600` `batch exceeds maximum of 1000 calls` error, and the call whose answer would take a batch response past `25,000,000` bytes and all later ones get `-32003` `response too large`:
 
 ```sh
 curl -s http://127.0.0.1:35997 \

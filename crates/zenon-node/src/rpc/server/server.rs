@@ -3,7 +3,7 @@
 //! 1:1 port of Go `rpc/server/server.go`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use zenon_common::sync::Mutex;
@@ -12,17 +12,16 @@ use crate::rpc::server::admission::{
     AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
 };
 use crate::rpc::server::client::Client;
+use crate::rpc::server::envelope::{encode_error, first_value, is_blank};
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::handler::Handler;
-use crate::rpc::server::json::{error_message, parse_message};
+use crate::rpc::server::handler::{ConnLimits, Handler};
 use crate::rpc::server::metrics::RpcMetrics;
+use crate::rpc::server::raw::NULL;
 use crate::rpc::server::service::{
     decode_params, RpcContext, RpcService, ServiceBuilder, ServiceRegistry,
 };
-use crate::rpc::server::subscription::{
-    random_id_generator, IdGenerator, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
-};
-use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
+use crate::rpc::server::subscription::{random_id_generator, IdGenerator};
+use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
 use zenon_common::zdebug;
 
 /// Namespace exposing built-in server metadata methods (`rpc.modules`).
@@ -33,7 +32,7 @@ pub struct Server {
     services: Arc<ServiceRegistry>,
     idgen: IdGenerator,
     running: AtomicBool,
-    max_subscriptions_per_conn: AtomicUsize,
+    limits: Mutex<ConnLimits>,
     http_requests: Mutex<AdmissionLimiter>,
     metrics: Arc<RpcMetrics>,
 
@@ -54,7 +53,7 @@ impl Server {
             services: Arc::clone(&services),
             idgen: random_id_generator(),
             running: AtomicBool::new(true),
-            max_subscriptions_per_conn: AtomicUsize::new(DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN),
+            limits: Mutex::new(ConnLimits::default()),
             http_requests: Mutex::new(AdmissionLimiter::new(DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS)),
             metrics: Arc::new(RpcMetrics::new()),
             mu: Mutex::new(()),
@@ -72,17 +71,27 @@ impl Server {
     /// Values `< 1` restore `DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN`.
     pub fn set_max_subscriptions_per_conn(&self, n: usize) {
         let effective = if n < 1 {
-            DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN
+            ConnLimits::default().subscriptions
         } else {
             n
         };
-        self.max_subscriptions_per_conn
-            .store(effective, Ordering::Release);
+        self.limits.lock().subscriptions = effective;
     }
 
     /// Reports the subscription budget given to each connection.
     pub fn max_subscriptions_per_conn(&self) -> usize {
-        self.max_subscriptions_per_conn.load(Ordering::Acquire)
+        self.limits.lock().subscriptions
+    }
+
+    /// Sets the size of the reply to a batch above which the rest of the batch is refused.
+    /// Values `< 1` restore `MAX_BATCH_RESPONSE_BYTES`.
+    pub fn set_max_batch_response_bytes(&self, n: usize) {
+        let effective = if n < 1 {
+            ConnLimits::default().batch_response_bytes
+        } else {
+            n
+        };
+        self.limits.lock().batch_response_bytes = effective;
     }
 
     /// Sets the server-wide concurrent HTTP JSON-RPC request limit.
@@ -159,7 +168,7 @@ impl Server {
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            self.max_subscriptions_per_conn(),
+            *self.limits.lock(),
         );
         closed.cancelled().await;
         client.close().await;
@@ -191,7 +200,7 @@ impl Server {
     /// Subscriptions are disabled in this mode.
     ///
     /// Returns `Some(json_bytes)` for replies, or `None` when the server is stopped,
-    /// the body is empty (EOF), or the request consisted solely of notifications.
+    /// the body is empty, or the request consisted solely of notifications and replies.
     pub async fn serve_single_request_bytes(
         &self,
         ctx: RpcContext,
@@ -200,30 +209,12 @@ impl Server {
         if !self.running.load(Ordering::Acquire) {
             return None;
         }
-        let trimmed = body
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            .map(|i| &body[i..])
-            .unwrap_or(&[]);
-        if trimmed.is_empty() {
+        if is_blank(body) {
             return None;
         }
-
-        let (reqs, is_batch) = match parse_message(trimmed) {
-            Ok(parsed) => parsed,
-            Err(CodecReadError::BatchTooLarge) => {
-                let err = error_message(&RpcCallError::invalid_request("batch too large"));
-                let mut out = err.encode().into_bytes();
-                out.push(b'\n');
-                return Some(out);
-            }
-            Err(CodecReadError::Eof) => return None,
-            Err(_) => {
-                let err = error_message(&RpcCallError::invalid_message("parse error"));
-                let mut out = err.encode().into_bytes();
-                out.push(b'\n');
-                return Some(out);
-            }
+        let value = match first_value(body) {
+            Ok(value) => &body[value],
+            Err(err) => return Some(line(encode_error(NULL, &err.error()))),
         };
 
         let dummy_writer: Arc<dyn JsonWriter> = Arc::new(SingleRequestWriter {
@@ -236,26 +227,17 @@ impl Server {
             Arc::clone(&self.idgen),
             Arc::clone(&self.services),
             Arc::clone(&self.metrics),
-            self.max_subscriptions_per_conn(),
+            *self.limits.lock(),
             false,
         );
 
-        let reply_json = if is_batch {
-            handler.handle_batch_sync(reqs).await
-        } else {
-            let msg = reqs.into_iter().next()?;
-            handler.handle_msg_sync(msg).await.map(|m| m.encode())
-        };
+        let reply = handler.answer_payload(value).await;
 
         handler
             .close(RpcCallError::Transport("EOF".to_owned()), None)
             .await;
 
-        reply_json.map(|s| {
-            let mut out = s.into_bytes();
-            out.push(b'\n');
-            out
-        })
+        reply.map(line)
     }
 
     /// Stops admitting new codecs and closes every codec registered prior to the snapshot.
@@ -279,6 +261,12 @@ impl Server {
             codec.close();
         }
     }
+}
+
+/// Ends an HTTP reply with a newline.
+fn line(mut reply: Vec<u8>) -> Vec<u8> {
+    reply.push(b'\n');
+    reply
 }
 
 /// Built-in `rpc` metadata service exposing `rpc.modules`.
@@ -308,7 +296,7 @@ impl JsonWriter for SingleRequestWriter {
         &self,
         _cancel: zenon_common::cancel::CancellationToken,
         _timeout: Option<std::time::Duration>,
-        _encoded: String,
+        _encoded: Vec<u8>,
     ) -> crate::BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async { Ok(()) })
     }

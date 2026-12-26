@@ -152,9 +152,17 @@ pub(crate) async fn ws_connect(url: &str) -> WebSocket {
 pub(crate) async fn ws_recv_text(ws: &mut WebSocket) -> String {
     loop {
         match ws.recv().await {
-            Some(Ok(Message::Text(t))) => return t,
+            Some(Ok(Message::Text(t))) => return String::from_utf8(t).unwrap(),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             other => panic!("expected websocket text message, got {other:?}"),
         }
     }
+}
+
+/// The only slot of a fresh semaphore, for a call handed to a handler directly.
+pub(crate) async fn call_slot() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap()
 }

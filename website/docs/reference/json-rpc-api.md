@@ -65,8 +65,8 @@ Default RPC limits (configurable in `config.json` under `"RPC"`):
 
 In addition to configurable `"RPC"` fields, the JSON-RPC codec enforces fixed built-in caps matching `go-zenon` (not overridable via `config.json`):
 
-- **Max batch requests per call (`MAX_BATCH_REQUESTS`):** `1,000` (PR `#89`). A larger batch gets a single `-32600` `batch too large` error.
-- **Max batch response size (`MAX_BATCH_RESPONSE_BYTES`):** `25,000,000` bytes. Once a batch response passes this budget, each remaining call in the batch gets `-32003` `batch response too large`.
+- **Max batch requests per call (`MAX_BATCH_REQUESTS`):** `1,000` (PR `#89`). A larger batch gets a single `-32600` `batch exceeds maximum of 1000 calls` error.
+- **Max batch response size (`MAX_BATCH_RESPONSE_BYTES`):** `25,000,000` bytes. The call whose answer would take the response past this budget and each later call in the batch get `-32003` `response too large`; the later ones do not run.
 - **Max HTTP request body (`MAX_REQUEST_CONTENT_LENGTH`):** `5 MiB`.
 - **Max WebSocket message (`WS_MESSAGE_SIZE_LIMIT`):** `15 MiB`, counted across fragments (close code `1009` when exceeded).
 

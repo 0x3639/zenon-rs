@@ -774,8 +774,7 @@ async fn test_http_and_websocket_end_to_end() {
 #[tokio::test]
 async fn test_batch_response_size_limit_exceeded() {
     use crate::rpc::server::errors::BATCH_RESPONSE_TOO_LARGE_CODE;
-    use crate::rpc::server::handler::Handler;
-    use crate::rpc::server::json::JsonRpcMessage;
+    use crate::rpc::server::handler::{ConnLimits, Handler};
     use crate::rpc::server::metrics::RpcMetrics;
     use crate::rpc::server::service::{RpcContext, ServiceRegistry};
     use crate::rpc::server::subscription::random_id_generator;
@@ -789,7 +788,7 @@ async fn test_batch_response_size_limit_exceeded() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _msg: String,
+            _msg: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -809,42 +808,34 @@ async fn test_batch_response_size_limit_exceeded() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            // Exactly the first answer and the brackets: the second call crosses the budget.
+            batch_response_bytes: 64,
+            ..ConnLimits::default()
+        },
         false,
     );
-    // Tiny budget so the first echo response exceeds it and remaining calls fail with -32003
-    handler.set_max_batch_response_bytes_for_test(16);
 
-    let make_call = |id: &str, payload: &str| JsonRpcMessage {
-        version: "2.0".to_owned(),
-        id: Some(RawJson::from_string(id.to_owned()).unwrap()),
-        method: "test.echo".to_owned(),
-        params: Some(RawJson::from_string(format!("[\"{payload}\"]")).unwrap()),
-        error: None,
-        result: None,
-    };
-
-    let msgs = vec![
-        make_call("1", "0123456789abcdef0123456789"),
-        make_call("2", "second"),
-        make_call("3", "third"),
-    ];
+    let batch = br#"[
+        {"jsonrpc":"2.0","id":1,"method":"test.echo","params":["0123456789abcdef0123456789"]},
+        {"jsonrpc":"2.0","id":2,"method":"test.echo","params":["second"]},
+        {"jsonrpc":"2.0","id":3,"method":"test.echo","params":["third"]}
+    ]"#;
     let resp = handler
-        .handle_batch_sync(msgs)
+        .answer_payload(batch)
         .await
         .expect("batch must produce responses");
-    let resp_val: Value = serde_json::from_str(&resp).expect("valid batch response json");
+    let resp_val: Value = serde_json::from_slice(&resp).expect("valid batch response json");
     let arr = resp_val.as_array().expect("batch response array");
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["result"], json!("0123456789abcdef0123456789"));
-    assert_eq!(
-        arr[1]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
-    );
-    assert_eq!(
-        arr[2]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
-    );
+    for (i, answer) in arr.iter().enumerate().skip(1) {
+        assert_eq!(answer["id"], json!(i + 1));
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        );
+    }
 }
 
 /// Inline calls never suspend, so the batch loop yields between items: a task woken by the
@@ -852,7 +843,7 @@ async fn test_batch_response_size_limit_exceeded() {
 /// large inline batch cannot starve unrelated tasks on its worker.
 #[tokio::test(flavor = "current_thread")]
 async fn test_batch_yields_to_other_tasks_between_inline_items() {
-    use crate::rpc::server::handler::Handler;
+    use crate::rpc::server::handler::{ConnLimits, Handler};
     use crate::rpc::server::metrics::RpcMetrics;
     use crate::rpc::server::service::{RpcContext, ServiceRegistry};
     use crate::rpc::server::subscription::random_id_generator;
@@ -865,7 +856,7 @@ async fn test_batch_yields_to_other_tasks_between_inline_items() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _msg: String,
+            _msg: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -903,22 +894,18 @@ async fn test_batch_yields_to_other_tasks_between_inline_items() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
-    let call = |id: u32, method: &str| JsonRpcMessage {
-        version: "2.0".to_owned(),
-        id: Some(RawJson::from_string(id.to_string()).unwrap()),
-        method: format!("starve.{method}"),
-        params: Some(RawJson::from_string("[]".to_owned()).unwrap()),
-        error: None,
-        result: None,
-    };
+    let batch = br#"[
+        {"jsonrpc":"2.0","id":1,"method":"starve.spawn","params":[]},
+        {"jsonrpc":"2.0","id":2,"method":"starve.seen","params":[]}
+    ]"#;
     let resp = handler
-        .handle_batch_sync(vec![call(1, "spawn"), call(2, "seen")])
+        .answer_payload(batch)
         .await
         .expect("batch responses");
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     assert_eq!(arr[0]["result"], json!(false));
     assert_eq!(
         arr[1]["result"],

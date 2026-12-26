@@ -14,7 +14,7 @@ use crate::rpc::server::decode::{
     address, bytes, hash, string, token_standard, unsigned, value_end, DecodeError, FirstTypeError,
     Members,
 };
-use crate::rpc::server::raw::{match_field, scan_string, scan_value, skip_ws, unquote};
+use crate::rpc::server::raw::{match_field, scan_string, scan_value, skip_ws, unquote, ScanError};
 use crate::rpc::server::RpcCallError;
 
 /// Blocks accepted in one parameter, the root included (`maxIncomingAccountBlocks`).
@@ -68,10 +68,9 @@ pub(crate) fn parse_block_param(raw: &[u8]) -> Result<AccountBlock, RpcCallError
         return Err(null_block());
     }
     let end = scan_value(raw, start).map_err(|err| {
-        invalid(if err == "exceeded max depth" {
-            "maximum JSON nesting depth exceeded"
-        } else {
-            "invalid JSON syntax"
+        invalid(match err {
+            ScanError::Depth => "maximum JSON nesting depth exceeded",
+            _ => "invalid JSON syntax",
         })
     })?;
     if skip_ws(raw, end) != raw.len() {

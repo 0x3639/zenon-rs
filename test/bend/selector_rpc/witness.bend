@@ -167,15 +167,15 @@ def w_selector_drops_contract_count_cap() -> Bool:
 def w_selector_drops_base_plasma_cap() -> Bool:
   Nat.is_le(M.Plasma.fold(M.Sel.filter(cfg0(), [ub(1n, 11n, 1n, 200n, True{}, 1n, 1n, True{})]), 0n), 100n)
 
-# 9. rpc-response-cap-uses-ge (Law 15: payload 4 + 6 + 0 == cap 10 exactly)
+# 9. rpc-response-cap-uses-ge (Law 15: answers of 4 + 6 + 0 bytes, one more byte each == cap 13 exactly)
 def w_rpc_response_cap_uses_ge() -> Bool:
-  exec_all_ok(M.Rpc.exec([M.RCall{1n, 4n}, M.RCall{2n, 6n}, M.RCall{3n, 0n}], 0n, 10n), [1n, 2n, 3n])
+  exec_all_ok(M.Rpc.exec([M.RCall{1n, 4n}, M.RCall{2n, 6n}, M.RCall{3n, 0n}], 0n, 13n), [1n, 2n, 3n])
 
 # 10. rpc-omits-batch-item-cap (Law 13 at 1000 and 1001 elements)
 def w_rpc_omits_batch_item_cap() -> Bool:
   Bool.and(
-    is_reply_n(M.Rpc.serve(M.RpcCfg{M.Rpc.max_batch_items(), 10n}, calls(1000n)), 1000n),
-    is_reject_too_large(M.Rpc.serve(M.RpcCfg{M.Rpc.max_batch_items(), 10n}, calls(1001n)))
+    is_reply_n(M.Rpc.serve(M.RpcCfg{M.Rpc.max_batch_items(), 1001n}, calls(1000n)), 1000n),
+    is_reject_too_large(M.Rpc.serve(M.RpcCfg{M.Rpc.max_batch_items(), 1001n}, calls(1001n)))
   )
 
 def main() -> IO(Unit):

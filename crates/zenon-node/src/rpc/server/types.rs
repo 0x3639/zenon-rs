@@ -11,7 +11,6 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::types::Hash;
 
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::json::JsonRpcMessage;
 use crate::rpc::server::service::RpcService;
 
 /// Describes the set of methods offered over the RPC interface.
@@ -34,12 +33,12 @@ pub struct CodecOption(pub u32);
 pub const OPTION_METHOD_INVOCATION: CodecOption = CodecOption(1 << 0);
 pub const OPTION_SUBSCRIPTIONS: CodecOption = CodecOption(1 << 1);
 
-/// Error returned by `ServerCodec::read_batch`.
+/// Error returned by `ServerCodec::read_message` and `parse_message`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodecReadError {
     /// Clean end-of-stream (`io.EOF`).
     Eof,
-    /// Batch exceeded `MAX_BATCH_REQUESTS` (`errBatchTooLarge`); stream remains usable.
+    /// Batch exceeded `MAX_BATCH_REQUESTS` (`errBatchTooLarge`).
     BatchTooLarge,
     /// JSON syntax error; server sends `-32700` parse error before closing connection.
     Syntax(String),
@@ -62,14 +61,13 @@ impl std::error::Error for CodecReadError {}
 
 /// Write-side interface for a JSON-RPC connection. Implementations MUST be thread-safe.
 pub trait JsonWriter: Send + Sync + 'static {
-    /// Writes one pre-encoded JSON document (a message or a batch array, produced by
-    /// [`JsonRpcMessage::encode`] / [`encode_batch`](crate::rpc::server::json::encode_batch))
-    /// verbatim, with an optional timeout/cancellation.
+    /// Writes one pre-encoded JSON document (a message or a batch array) verbatim, with an
+    /// optional timeout/cancellation. Strings in it need not be valid UTF-8.
     fn write_json(
         &self,
         cancel: CancellationToken,
         timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>>;
 
     /// Returns a cancellation token that is cancelled when the connection closes.
@@ -84,8 +82,8 @@ pub trait JsonWriter: Send + Sync + 'static {
 
 /// Bidirectional JSON-RPC transport codec used by `Server` and `Client`.
 pub trait ServerCodec: JsonWriter {
-    /// Reads the next message or batch from the underlying transport.
-    fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>>;
+    /// Reads the next payload from the underlying transport, as it was sent.
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>>;
 
     /// Closes the codec and underlying transport. Idempotent.
     fn close(&self);

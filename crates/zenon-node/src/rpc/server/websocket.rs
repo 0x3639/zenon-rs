@@ -15,7 +15,7 @@ use zenon_common::sync::Mutex as SyncMutex;
 use zenon_common::zwarn;
 
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::json::{parse_message, JsonRpcMessage, DEFAULT_WRITE_TIMEOUT};
+use crate::rpc::server::json::DEFAULT_WRITE_TIMEOUT;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
 use crate::rpc::transport::http::{header, HeaderMap, Request, Response, StatusCode};
@@ -342,7 +342,7 @@ impl JsonWriter for WebsocketCodec {
         &self,
         cancel: CancellationToken,
         timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if let Some(err) = self.failed() {
@@ -388,7 +388,7 @@ impl JsonWriter for WebsocketCodec {
 }
 
 impl ServerCodec for WebsocketCodec {
-    fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
         Box::pin(async move {
             loop {
                 let next_msg = tokio::select! {
@@ -406,8 +406,7 @@ impl ServerCodec for WebsocketCodec {
                         }
                         return Err(CodecReadError::Io(e.to_string()));
                     }
-                    Some(Ok(Message::Text(txt))) => return parse_message(txt.as_bytes()),
-                    Some(Ok(Message::Binary(bin))) => return parse_message(&bin),
+                    Some(Ok(Message::Text(data) | Message::Binary(data))) => return Ok(data),
                     Some(Ok(Message::Ping(payload))) => {
                         let pong_res = tokio::select! {
                             () = self.close_token.cancelled() => return Err(CodecReadError::Eof),

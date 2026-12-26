@@ -14,19 +14,20 @@ use tokio::task::JoinHandle;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
+use crate::rpc::server::envelope::{encode_error, first_value};
 use crate::rpc::server::errors::RpcCallError;
-use crate::rpc::server::handler::{Handler, RequestOp, MAX_CONCURRENT_CALLS_PER_CONN};
+use crate::rpc::server::handler::{ConnLimits, Handler, RequestOp, MAX_CONCURRENT_CALLS_PER_CONN};
 use crate::rpc::server::http::{check_batch_response, HttpTransport, ERR_MISSING_BATCH_RESPONSE};
 use crate::rpc::server::json::{
-    encode_batch, error_message, JsonRpcMessage, MAX_BATCH_REQUESTS, NOTIFICATION_METHOD_SUFFIX,
-    SUBSCRIBE_METHOD_SUFFIX, UNSUBSCRIBE_METHOD_SUFFIX, VSN,
+    encode_batch, JsonRpcMessage, MAX_BATCH_REQUESTS, SUBSCRIBE_METHOD_SUFFIX,
+    UNSUBSCRIBE_METHOD_SUFFIX, VSN,
 };
 use crate::rpc::server::metrics::RpcMetrics;
-use crate::rpc::server::raw::RawJson;
+use crate::rpc::server::raw::{RawJson, NULL};
 use crate::rpc::server::service::{RpcContext, RpcService, ServiceRegistry};
 use crate::rpc::server::subscription::{
     random_id_generator, ClientSubscription, IdGenerator, PreparedClientSub, UnsubscribeFn,
-    DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN, ERR_NOTIFICATIONS_UNSUPPORTED,
+    ERR_NOTIFICATIONS_UNSUPPORTED,
 };
 use crate::rpc::server::types::{CodecReadError, ServerCodec};
 use crate::rpc::server::websocket::WebsocketCodec;
@@ -102,7 +103,7 @@ enum ClientTransport {
         reconnect: Option<ReconnectFn>,
         idgen: IdGenerator,
         metrics: Arc<RpcMetrics>,
-        max_server_subs: usize,
+        limits: ConnLimits,
         closing: CancellationToken,
     },
 }
@@ -166,7 +167,7 @@ impl Client {
             random_id_generator(),
             Arc::new(ServiceRegistry::new()),
             Arc::new(RpcMetrics::new()),
-            DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
+            ConnLimits::default(),
         )
     }
 
@@ -178,14 +179,14 @@ impl Client {
         let services = Arc::new(ServiceRegistry::new());
         let idgen = random_id_generator();
         let metrics = Arc::new(RpcMetrics::new());
-        let max_server_subs = DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN;
+        let limits = ConnLimits::default();
         let closing = CancellationToken::new();
         let session = Self::spawn_session(
             codec,
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            max_server_subs,
+            limits,
             &closing,
         );
         Arc::new(Self {
@@ -197,7 +198,7 @@ impl Client {
                 reconnect: Some(reconnect),
                 idgen,
                 metrics,
-                max_server_subs,
+                limits,
                 closing,
             },
         })
@@ -213,14 +214,14 @@ impl Client {
         let services = Arc::new(ServiceRegistry::new());
         let idgen = random_id_generator();
         let metrics = Arc::new(RpcMetrics::new());
-        let max_server_subs = DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN;
+        let limits = ConnLimits::default();
         let closing = CancellationToken::new();
         let session = Self::spawn_session(
             initial_codec,
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            max_server_subs,
+            limits,
             &closing,
         );
         Ok(Arc::new(Self {
@@ -232,7 +233,7 @@ impl Client {
                 reconnect: Some(reconnect),
                 idgen,
                 metrics,
-                max_server_subs,
+                limits,
                 closing,
             },
         }))
@@ -243,7 +244,7 @@ impl Client {
         idgen: IdGenerator,
         services: Arc<ServiceRegistry>,
         metrics: Arc<RpcMetrics>,
-        max_server_subs: usize,
+        limits: ConnLimits,
         client_closing: &CancellationToken,
     ) -> Arc<CodecSession> {
         let session_closing = client_closing.child_token();
@@ -258,7 +259,7 @@ impl Client {
             idgen,
             services,
             metrics,
-            max_server_subs,
+            limits,
             true,
         );
 
@@ -296,7 +297,7 @@ impl Client {
         idgen: IdGenerator,
         services: Arc<ServiceRegistry>,
         metrics: Arc<RpcMetrics>,
-        max_server_subs: usize,
+        limits: ConnLimits,
     ) -> Arc<Self> {
         let closing = CancellationToken::new();
         let session = Self::spawn_session(
@@ -304,7 +305,7 @@ impl Client {
             Arc::clone(&idgen),
             Arc::clone(&services),
             Arc::clone(&metrics),
-            max_server_subs,
+            limits,
             &closing,
         );
 
@@ -317,7 +318,7 @@ impl Client {
                 reconnect: None,
                 idgen,
                 metrics,
-                max_server_subs,
+                limits,
                 closing,
             },
         })
@@ -331,59 +332,41 @@ impl Client {
         closing: CancellationToken,
     ) {
         let close_err = loop {
-            match codec.read_batch().await {
-                Ok((msgs, batch)) => {
-                    if batch && msgs.is_empty() {
-                        let err = error_message(&RpcCallError::invalid_request("empty batch"));
-                        let _ = codec
-                            .write_json(CancellationToken::new(), None, err.encode())
-                            .await;
-                        continue;
+            let mut payload = match codec.read_message().await {
+                Ok(payload) => payload,
+                Err(CodecReadError::Syntax(reason)) => {
+                    let err = RpcCallError::parse_error(reason.clone());
+                    refuse(&*codec, &err).await;
+                    break RpcCallError::Transport(reason);
+                }
+                Err(err) => break RpcCallError::Transport(err.to_string()),
+            };
+            if handler.take_replies(&payload) {
+                continue;
+            }
+            // Something cut off ends the connection without a word, anything else that is not
+            // JSON after an error.
+            match first_value(&payload) {
+                Ok(value) => {
+                    payload.truncate(value.end);
+                    payload.drain(..value.start);
+                }
+                Err(err) => {
+                    if !err.truncated {
+                        refuse(&*codec, &err.error()).await;
                     }
-                    let needs_slot = if batch {
-                        msgs.iter().any(msg_needs_call_slot)
-                    } else {
-                        msgs.first().is_some_and(msg_needs_call_slot)
-                    };
-                    let permit = if needs_slot {
-                        tokio::select! {
-                            _ = closing.cancelled() => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
-                            p = call_slots.clone().acquire_owned() => match p {
-                                Ok(permit) => Some(permit),
-                                Err(_) => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    handler.reap_completed_tasks().await;
-                    if batch {
-                        handler.handle_batch(msgs, permit).await;
-                    } else if let Some(msg) = msgs.into_iter().next() {
-                        handler.handle_msg(msg, permit).await;
-                    }
-                }
-                Err(CodecReadError::BatchTooLarge) => {
-                    let err = error_message(&RpcCallError::invalid_request("batch too large"));
-                    let _ = codec
-                        .write_json(CancellationToken::new(), None, err.encode())
-                        .await;
-                }
-                Err(CodecReadError::Syntax(s)) => {
-                    let err = error_message(&RpcCallError::parse_error(s.clone()));
-                    let _ = codec
-                        .write_json(CancellationToken::new(), None, err.encode())
-                        .await;
-                    break RpcCallError::Transport(s);
-                }
-                Err(CodecReadError::Eof) => {
-                    break RpcCallError::Transport("EOF".to_owned());
-                }
-                Err(CodecReadError::Io(s)) => {
-                    break RpcCallError::Transport(s);
+                    break RpcCallError::Transport(err.reason);
                 }
             }
+            let permit = tokio::select! {
+                _ = closing.cancelled() => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
+                p = call_slots.clone().acquire_owned() => match p {
+                    Ok(permit) => permit,
+                    Err(_) => break RpcCallError::Transport(ERR_CLIENT_QUIT.to_owned()),
+                }
+            };
+            handler.reap_completed_tasks().await;
+            handler.handle_payload(payload, permit).await;
         };
 
         // Go `client.go:656-659`: atomically mark `read_exited = true` and fail all
@@ -713,7 +696,7 @@ impl Client {
             reconnect,
             idgen,
             metrics,
-            max_server_subs,
+            limits,
             closing,
         } = &self.transport
         else {
@@ -752,7 +735,7 @@ impl Client {
             Err(RpcCallError::Transport(ERR_DEAD.to_owned()))
         } else {
             sess.codec
-                .write_json(cancel.clone(), write_timeout, payload.clone())
+                .write_json(cancel.clone(), write_timeout, payload.clone().into_bytes())
                 .await
         };
 
@@ -832,7 +815,7 @@ impl Client {
                         Arc::clone(idgen),
                         Arc::clone(&self.services),
                         Arc::clone(metrics),
-                        *max_server_subs,
+                        *limits,
                         closing,
                     );
                     let old_sess = std::mem::replace(&mut *guard, Arc::clone(&new_sess));
@@ -867,7 +850,7 @@ impl Client {
                 }
                 let retry_res = new_sess
                     .codec
-                    .write_json(cancel.clone(), retry_timeout, payload)
+                    .write_json(cancel.clone(), retry_timeout, payload.into_bytes())
                     .await;
                 match retry_res {
                     Ok(()) => {
@@ -1001,14 +984,10 @@ async fn wait_resp(
     }
 }
 
-/// Reports whether a message requires a per-connection call slot.
-/// Responses and `<ns>.subscription` notifications bypass the semaphore.
-pub(crate) fn msg_needs_call_slot(msg: &JsonRpcMessage) -> bool {
-    if msg.is_response() {
-        return false;
-    }
-    if msg.is_notification() && msg.method.ends_with(NOTIFICATION_METHOD_SUFFIX) {
-        return false;
-    }
-    true
+/// Answers a payload that cannot be read.
+async fn refuse(codec: &dyn ServerCodec, err: &RpcCallError) {
+    let reply = encode_error(NULL, err);
+    let _ = codec
+        .write_json(CancellationToken::new(), None, reply)
+        .await;
 }

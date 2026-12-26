@@ -241,7 +241,9 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
     let ws_url = format!("ws://{addr}/ws");
     let mut ws_stream = ws_connect(&ws_url).await;
     ws_stream
-        .send(crate::rpc::transport::ws::Message::Text(step_batch_body(5)))
+        .send(crate::rpc::transport::ws::Message::Text(
+            step_batch_body(5).into_bytes(),
+        ))
         .await
         .unwrap();
 

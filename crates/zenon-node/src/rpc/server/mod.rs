@@ -5,6 +5,7 @@
 pub mod admission;
 pub mod client;
 pub mod decode;
+pub(crate) mod envelope;
 pub mod errors;
 pub mod handler;
 pub mod http;

@@ -60,7 +60,8 @@ pub struct CloseFrame {
 /// One WebSocket message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    Text(String),
+    /// Not checked when written: go-zenon-v1 repeats an id even if it is not UTF-8.
+    Text(Vec<u8>),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
@@ -318,13 +319,16 @@ impl WsReader {
 }
 
 fn finish_data(op: u8, data: Vec<u8>) -> Result<Message, WsError> {
-    if op == OP_TEXT {
-        String::from_utf8(data)
-            .map(Message::Text)
-            .map_err(|_| WsError::protocol(CLOSE_INVALID_PAYLOAD, "invalid UTF-8 in text frame"))
-    } else {
-        Ok(Message::Binary(data))
+    if op != OP_TEXT {
+        return Ok(Message::Binary(data));
     }
+    if std::str::from_utf8(&data).is_err() {
+        return Err(WsError::protocol(
+            CLOSE_INVALID_PAYLOAD,
+            "invalid UTF-8 in text frame",
+        ));
+    }
+    Ok(Message::Text(data))
 }
 
 fn valid_close_code(code: u16) -> bool {
@@ -388,7 +392,7 @@ impl WsWriter {
     /// Writes one message as a single frame (`Close(None)` sends an empty close payload).
     pub async fn send(&mut self, msg: Message) -> Result<(), WsError> {
         let (opcode, payload) = match msg {
-            Message::Text(t) => (OP_TEXT, t.into_bytes()),
+            Message::Text(t) => (OP_TEXT, t),
             Message::Binary(b) => (OP_BINARY, b),
             Message::Ping(p) => (OP_PING, p),
             Message::Pong(p) => (OP_PONG, p),

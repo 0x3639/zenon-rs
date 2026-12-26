@@ -16,7 +16,7 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
-    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
     ws_connect_with, ws_handler, ws_recv_text,
 };
 use crate::rpc::transport::conn::Router;
@@ -36,10 +36,10 @@ use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, SERVER_OVERLOADED_CODE,
 };
-use crate::rpc::server::handler::Handler;
+use crate::rpc::server::handler::{ConnLimits, Handler};
 use crate::rpc::server::http::serve_http;
 use crate::rpc::server::inproc::dial_in_proc;
-use crate::rpc::server::json::{parse_message, read_next_json_value, StreamCodec};
+use crate::rpc::server::json::{encode_batch, parse_message, read_next_json_value, StreamCodec};
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{
@@ -78,7 +78,7 @@ impl JsonWriter for RecordingWriter {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if self.fail_writes.load(Ordering::Acquire) {
@@ -86,7 +86,9 @@ impl JsonWriter for RecordingWriter {
                 self.abort(err.clone());
                 return Err(err);
             }
-            self.written.lock().push(encoded);
+            self.written
+                .lock()
+                .push(String::from_utf8(encoded).unwrap());
             Ok(())
         })
     }
@@ -248,20 +250,17 @@ async fn test_stopped_batch_keeps_what_it_ran() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         true,
     );
 
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"batch.subscribe","params":["events"]},
             {"jsonrpc":"2.0","id":2,"method":"batch.step","params":[]},
             {"jsonrpc":"2.0","id":3,"method":"batch.step","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     let arr = arr.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(calls_run.load(Ordering::Acquire), 1);
@@ -301,26 +300,27 @@ async fn test_stopped_batch_gets_no_budget_errors() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: 16,
+            ..ConnLimits::default()
+        },
         false,
     );
-    handler.set_max_batch_response_bytes_for_test(16);
 
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"batch.big","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"batch.small","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let resp = handler.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&resp).unwrap();
+        ]"#;
+    let resp = handler.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&resp).unwrap();
     let arr = arr.as_array().unwrap();
-    // Because ctx cancelled during call 1, call 2 gets NO -32003 budget error!
+    // Call 1 ran and is itself over budget. The context ended meanwhile, so call 2 is not
+    // answered at all, not even with a budget error.
     assert_eq!(arr.len(), 1);
-    assert_ne!(
-        arr[0].get("error").and_then(|e| e.get("code")),
-        Some(&json!(BATCH_RESPONSE_TOO_LARGE_CODE))
+    assert_eq!(arr[0]["id"], json!(1));
+    assert_eq!(
+        arr[0]["error"]["code"],
+        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
     );
 }
 
@@ -1003,15 +1003,11 @@ async fn test_call_keeps_reply_that_arrived_before_read_loop_exit() {
         .await
         .expect("write started");
     let req_v: Value = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-    let (reply, _) = parse_message(
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
-            req_v["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    codec.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
+        req_v["id"]
+    );
+    codec.reply_tx.send(reply.into_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Now read_loop exits with "peer gone" BEFORE write completes!
@@ -1046,11 +1042,8 @@ async fn test_subscribe_keeps_reply_that_arrived_before_read_loop_exit() {
         .await
         .expect("subscribe write started");
     let req_v: Value = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-    let (reply, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"0x1"}}"#, req_v["id"]).as_bytes(),
-    )
-    .unwrap();
-    codec.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"0x1"}}"#, req_v["id"]);
+    codec.reply_tx.send(reply.into_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     codec.inject_eof.notify_one();
@@ -1089,15 +1082,11 @@ async fn test_batch_keeps_replies_delivered_before_read_loop_exit() {
             .await
             .expect("batch write started");
         let reqs: Vec<Value> = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-        let (replies, _) = parse_message(
-            format!(
-                r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
-                reqs[0]["id"], reqs[1]["id"]
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        codec.reply_tx.send((replies, true)).unwrap();
+        let replies = format!(
+            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
+            reqs[0]["id"], reqs[1]["id"]
+        );
+        codec.reply_tx.send(replies.into_bytes()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         codec.inject_eof.notify_one();
         tokio::time::timeout(Duration::from_secs(2), codec.closed.cancelled())
@@ -1129,15 +1118,11 @@ async fn test_batch_keeps_replies_delivered_before_read_loop_exit() {
             .await
             .expect("batch write started");
         let reqs: Vec<Value> = serde_json::from_str(&codec.written_msgs.lock()[0]).unwrap();
-        let (replies, _) = parse_message(
-            format!(
-                r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}}]"#,
-                reqs[0]["id"]
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        codec.reply_tx.send((replies, true)).unwrap();
+        let replies = format!(
+            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}}]"#,
+            reqs[0]["id"]
+        );
+        codec.reply_tx.send(replies.into_bytes()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         codec.inject_eof.notify_one();
         tokio::time::timeout(Duration::from_secs(2), codec.closed.cancelled())
@@ -1171,7 +1156,7 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 self.write_started.notify_one();
@@ -1187,15 +1172,9 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for StressRaceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.write_started.notified().await;
                 self.read_returning.notify_one();
@@ -1239,7 +1218,7 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken pipe".to_owned())) })
         }
@@ -1251,15 +1230,9 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for FailWriteRaceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async {
                 Err(crate::rpc::server::CodecReadError::Io(
                     "peer gone".to_owned(),
@@ -1272,10 +1245,8 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
     }
 
     struct EchoPongCodec {
-        reply_tx: tokio::sync::mpsc::UnboundedSender<crate::rpc::server::JsonRpcMessage>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<crate::rpc::server::JsonRpcMessage>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl EchoPongCodec {
@@ -1293,15 +1264,12 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
-                let v: Value = serde_json::from_str(&encoded).unwrap();
-                let (msgs, _) = parse_message(
-                    format!(r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#, v["id"]).as_bytes(),
-                )
-                .unwrap();
-                let _ = self.reply_tx.send(msgs.into_iter().next().unwrap());
+                let v: Value = serde_json::from_slice(&encoded).unwrap();
+                let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#, v["id"]);
+                let _ = self.reply_tx.send(reply.into_bytes());
                 Ok(())
             })
         }
@@ -1313,21 +1281,15 @@ async fn test_b2_multithread_read_loop_exit_during_write_stress() {
         }
     }
     impl ServerCodec for EchoPongCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
                     _ = self.closed.cancelled() => Err(crate::rpc::server::CodecReadError::Eof),
                     m = rx.recv() => match m {
-                        Some(msg) => Ok((vec![msg], false)),
+                        Some(msg) => Ok(msg),
                         None => Err(crate::rpc::server::CodecReadError::Eof),
                     }
                 }
@@ -1458,11 +1420,8 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
     struct FailOnceCodec {
         fail_write: bool,
         written: Mutex<Vec<String>>,
-        reply_tx:
-            tokio::sync::mpsc::UnboundedSender<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl FailOnceCodec {
@@ -1482,21 +1441,21 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 if self.fail_write {
                     return Err(RpcCallError::Transport("broken pipe".to_owned()));
                 }
-                self.written.lock().push(encoded.clone());
-                if let Ok((msgs, is_b)) = parse_message(encoded.as_bytes()) {
-                    if is_b {
-                        let replies: Vec<_> = msgs
-                            .into_iter()
-                            .map(|m| m.response(&json!("batched-ok")))
-                            .collect();
-                        let _ = self.reply_tx.send((replies, true));
-                    }
+                self.written
+                    .lock()
+                    .push(String::from_utf8(encoded.clone()).unwrap());
+                if let Ok((msgs, true)) = parse_message(&encoded) {
+                    let replies: Vec<_> = msgs
+                        .into_iter()
+                        .map(|m| m.response(&json!("batched-ok")))
+                        .collect();
+                    let _ = self.reply_tx.send(encode_batch(&replies).into_bytes());
                 }
                 Ok(())
             })
@@ -1509,15 +1468,9 @@ async fn test_reconnect_batch_and_notify_retry_after_write_failure() {
         }
     }
     impl ServerCodec for FailOnceCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
@@ -1596,7 +1549,7 @@ async fn test_close_during_reconnect_closes_new_codec_and_returns_client_quit() 
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             let fail = self.fail_write;
             Box::pin(async move {
@@ -1615,15 +1568,9 @@ async fn test_close_during_reconnect_closes_new_codec_and_returns_client_quit() 
         }
     }
     impl ServerCodec for TrackedCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.closed.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1700,7 +1647,7 @@ async fn test_reconnect_dial_respects_caller_timeout() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken".to_owned())) })
         }
@@ -1712,15 +1659,9 @@ async fn test_reconnect_dial_respects_caller_timeout() {
         }
     }
     impl ServerCodec for FailWriteOnly {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.0.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1768,7 +1709,7 @@ async fn test_non_reconnectable_client_returns_connection_lost_on_write_failure(
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Err(RpcCallError::Transport("broken pipe".to_owned())) })
         }
@@ -1780,15 +1721,9 @@ async fn test_non_reconnectable_client_returns_connection_lost_on_write_failure(
         }
     }
     impl ServerCodec for FailWriteCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 self.0.cancelled().await;
                 Err(crate::rpc::server::CodecReadError::Eof)
@@ -1813,10 +1748,8 @@ struct RaceCodec {
     release_write: Notify,
     inject_eof: Notify,
     read_exited_notify: Notify,
-    reply_tx: tokio::sync::mpsc::UnboundedSender<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-    reply_rx: tokio::sync::Mutex<
-        tokio::sync::mpsc::UnboundedReceiver<(Vec<crate::rpc::server::JsonRpcMessage>, bool)>,
-    >,
+    reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     written_msgs: Mutex<Vec<String>>,
     closed: CancellationToken,
 }
@@ -1843,10 +1776,12 @@ impl JsonWriter for RaceCodec {
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        encoded: String,
+        encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
-            self.written_msgs.lock().push(encoded);
+            self.written_msgs
+                .lock()
+                .push(String::from_utf8(encoded).unwrap());
             self.writing.notify_one();
             self.release_write.notified().await;
             match self.write_result.lock().clone() {
@@ -1864,12 +1799,7 @@ impl JsonWriter for RaceCodec {
 }
 
 impl ServerCodec for RaceCodec {
-    fn read_batch(
-        &self,
-    ) -> BoxFuture<
-        '_,
-        Result<(Vec<crate::rpc::server::JsonRpcMessage>, bool), crate::rpc::server::CodecReadError>,
-    > {
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
         Box::pin(async move {
             let mut rx = self.reply_rx.lock().await;
             tokio::select! {
@@ -1934,15 +1864,11 @@ async fn test_reconnect_call_succeeds_when_old_read_loop_exits_during_failed_wri
     let req_v: Value = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
 
-    let (reply, _) = parse_message(
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
-            req_v["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":"pong"}}"#,
+        req_v["id"]
+    );
+    second.reply_tx.send(reply.into_bytes()).unwrap();
 
     let res = tokio::time::timeout(Duration::from_secs(2), call_task)
         .await
@@ -1996,15 +1922,11 @@ async fn test_reconnect_batch_succeeds_when_old_read_loop_exits_during_failed_wr
     let reqs: Vec<Value> = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
 
-    let (replies, _) = parse_message(
-        format!(
-            r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
-            reqs[0]["id"], reqs[1]["id"]
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((replies, true)).unwrap();
+    let replies = format!(
+        r#"[{{"jsonrpc":"2.0","id":{},"result":"r1"}},{{"jsonrpc":"2.0","id":{},"result":"r2"}}]"#,
+        reqs[0]["id"], reqs[1]["id"]
+    );
+    second.reply_tx.send(replies.into_bytes()).unwrap();
 
     let elems = tokio::time::timeout(Duration::from_secs(2), batch_task)
         .await
@@ -2154,11 +2076,8 @@ async fn test_other_pending_op_receives_client_reconnected_on_session_swap() {
     let raw = second.written_msgs.lock()[0].clone();
     let req_v: Value = serde_json::from_str(&raw).unwrap();
     second.release_write.notify_one();
-    let (reply, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"ok"}}"#, req_v["id"]).as_bytes(),
-    )
-    .unwrap();
-    second.reply_tx.send((reply, false)).unwrap();
+    let reply = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"ok"}}"#, req_v["id"]);
+    second.reply_tx.send(reply.into_bytes()).unwrap();
     assert_eq!(op2.await.unwrap().unwrap(), "ok");
     client.close().await;
 }
@@ -2173,10 +2092,8 @@ async fn test_reconnect_retries_in_flight_request() {
         writing: Notify,
         release_write: Notify,
         written_id: Mutex<Option<String>>,
-        reply_tx: tokio::sync::mpsc::UnboundedSender<crate::rpc::server::JsonRpcMessage>,
-        reply_rx: tokio::sync::Mutex<
-            tokio::sync::mpsc::UnboundedReceiver<crate::rpc::server::JsonRpcMessage>,
-        >,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
         closed: CancellationToken,
     }
     impl ScriptedReconnectCodec {
@@ -2198,10 +2115,10 @@ async fn test_reconnect_retries_in_flight_request() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
-                if let Ok(v) = serde_json::from_str::<Value>(&encoded) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&encoded) {
                     *self.written_id.lock() = Some(v["id"].to_string());
                 }
                 self.writing.notify_one();
@@ -2221,21 +2138,15 @@ async fn test_reconnect_retries_in_flight_request() {
         }
     }
     impl ServerCodec for ScriptedReconnectCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             Box::pin(async move {
                 let mut rx = self.reply_rx.lock().await;
                 tokio::select! {
                     _ = self.closed.cancelled() => Err(crate::rpc::server::CodecReadError::Eof),
                     msg = rx.recv() => match msg {
-                        Some(m) => Ok((vec![m], false)),
+                        Some(m) => Ok(m),
                         None => Err(crate::rpc::server::CodecReadError::Eof),
                     }
                 }
@@ -2294,14 +2205,8 @@ async fn test_reconnect_retries_in_flight_request() {
     second.release_write.notify_one();
 
     // Inject `"pong"` reply on the 2nd codec -> the SAME `call_task` returns Ok("pong")!
-    let (reply_msgs, _) = parse_message(
-        format!(r#"{{"jsonrpc":"2.0","id":{retried_id},"result":"pong"}}"#).as_bytes(),
-    )
-    .unwrap();
-    second
-        .reply_tx
-        .send(reply_msgs.into_iter().next().unwrap())
-        .unwrap();
+    let reply_msgs = format!(r#"{{"jsonrpc":"2.0","id":{retried_id},"result":"pong"}}"#);
+    second.reply_tx.send(reply_msgs.into_bytes()).unwrap();
 
     let res = tokio::time::timeout(Duration::from_secs(2), call_task)
         .await
@@ -2327,7 +2232,7 @@ async fn test_notify_during_read_loop_exit_does_not_panic() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _encoded: String,
+            _encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             let writing = Arc::clone(&self.writing);
             let release = Arc::clone(&self.release_write);
@@ -2345,15 +2250,9 @@ async fn test_notify_during_read_loop_exit_does_not_panic() {
         }
     }
     impl ServerCodec for GatedNotifyCodec {
-        fn read_batch(
+        fn read_message(
             &self,
-        ) -> BoxFuture<
-            '_,
-            Result<
-                (Vec<crate::rpc::server::JsonRpcMessage>, bool),
-                crate::rpc::server::CodecReadError,
-            >,
-        > {
+        ) -> BoxFuture<'_, Result<Vec<u8>, crate::rpc::server::CodecReadError>> {
             let inject = Arc::clone(&self.inject_eof);
             Box::pin(async move {
                 inject.notified().await;
@@ -2947,14 +2846,14 @@ async fn test_notify_does_not_block_behind_flush() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 if self.gate_first.swap(false, Ordering::AcqRel) {
                     self.reached.notify_one();
                     self.release.notified().await;
                 }
-                let v: Value = serde_json::from_str(&encoded).unwrap();
+                let v: Value = serde_json::from_slice(&encoded).unwrap();
                 self.written.lock().push(v);
                 Ok(())
             })
@@ -3047,13 +2946,12 @@ async fn test_activation_flush_failure_through_handler() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         true,
     );
-    let (msgs, _) =
-        parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"s.subscribe","params":["buf"]}"#)
-            .unwrap();
-    h.handle_msg(msgs.into_iter().next().unwrap(), None).await;
+    let subscribe = br#"{"jsonrpc":"2.0","id":1,"method":"s.subscribe","params":["buf"]}"#;
+    h.handle_payload(subscribe.to_vec(), call_slot().await)
+        .await;
     h.close(RpcCallError::Transport("done".to_owned()), None)
         .await;
     assert!(w.closed().is_cancelled());

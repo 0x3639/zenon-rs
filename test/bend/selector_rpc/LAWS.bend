@@ -105,7 +105,7 @@ def ExecOut.answers(+o: M.ExecOut) -> +List<M.RpcAns>:
     case M.ExecOut{a, _}:
       a
 
-# Σ payloadSize over the whole batch, starting from `acc`.
+# Σ of what the answers add to the reply over the whole batch, starting from `acc`.
 def Pay.fold(+xs: +List<M.RpcItem>, +acc: Nat) -> Nat:
   match xs:
     case Nil{}:
@@ -113,7 +113,7 @@ def Pay.fold(+xs: +List<M.RpcItem>, +acc: Nat) -> Nat:
     case Con{it, t}:
       Pay.fold(t, Nat.add(acc, M.Rpc.payload(it)))
 
-# The answers of an unbounded run: every element handled by handleCallMsg.
+# The answers of an unbounded run.
 def Rpc.all_answers(+xs: +List<M.RpcItem>) -> +List<M.RpcAns>:
   match xs:
     case Nil{}:
@@ -127,6 +127,18 @@ def Rpc.all_executes(+xs: +List<M.RpcItem>) -> Nat:
       0n
     case Con{it, t}:
       Nat.add(M.Rpc.executes(it), Rpc.all_executes(t))
+
+# True iff every answer is the -32003 error.
+def Ans.all_too_large(+xs: +List<M.RpcAns>) -> Bool:
+  match xs:
+    case Nil{}:
+      True{}
+    case Con{M.AErr{_, M.CodeResponseTooLarge{}}, t}:
+      Ans.all_too_large(t)
+    case Con{M.ANull{M.CodeResponseTooLarge{}}, t}:
+      Ans.all_too_large(t)
+    case Con{_, _}:
+      False{}
 
 # =============================================================================
 # S1 Laws (1-2): Ordering
@@ -328,9 +340,9 @@ law selector_any_skip_poisons_only_its_address:
 # S4 Laws (13-16): JSON-RPC Batch Item Cap & 25 MB Response Budget
 # =============================================================================
 
-# Law 13: A batch of more than maxBatchRequests (1000) elements is rejected whole
-# (one -32600 "batch too large" answer, nothing executed), whatever the response
-# budget; a batch of at most 1000 elements is never rejected for its size.
+# Law 13: A batch of more than MaxBatchCalls (1000) elements is rejected whole
+# (one -32600 "batch exceeds maximum of 1000 calls" answer, nothing executed), whatever the
+# response budget; a batch of at most 1000 elements is never rejected for its size.
 law rpc_batch_over_1000_items_rejected_whole:
   for +xs: +List<M.RpcItem>
   for +mb: Nat
@@ -344,7 +356,7 @@ law rpc_batch_answers_every_non_notification_once:
   for +max: Nat
   {M.Ans.len(ExecOut.answers(M.Rpc.exec(xs, bytes, max))) == M.Rpc.count_answerable(xs) : Nat}
 
-# Law 15: A batch whose accumulated payload stays within the response budget
+# Law 15: A batch whose reply stays within the response budget
 # (including exactly AT the cap) executes and answers every element as if
 # there were no budget: the cap trips only on bytes strictly above it.
 law rpc_batch_within_response_cap_executes_every_element:
@@ -354,14 +366,14 @@ law rpc_batch_within_response_cap_executes_every_element:
   for +within: {Nat.is_le(Pay.fold(xs, bytes), max) == True{} : Bool}
   {M.Rpc.exec(xs, bytes, max) == M.ExecOut{Rpc.all_answers(xs), Rpc.all_executes(xs)} : M.ExecOut}
 
-# Law 16: The call whose answer pushes the accumulated payload strictly over the
-# budget is still answered; every later call is answered -32003 WITHOUT being
-# executed (later notifications get nothing, invalid elements -32600).
+# Law 16: The call whose answer would push the reply strictly over the budget has
+# been executed, but its answer is replaced by -32003; every later element is
+# answered -32003 as well WITHOUT being executed (later notifications get nothing).
 law rpc_batch_over_response_cap_answers_rest_32003_unexecuted:
   for +id: Nat
   for +size: Nat
   for +bytes: Nat
   for +max: Nat
   for +rest: +List<M.RpcItem>
-  for +over: {Nat.is_gt(Nat.add(bytes, size), max) == True{} : Bool}
-  {M.Rpc.exec(Con{M.RCall{id, size}, rest}, bytes, max) == M.ExecOut{Con{M.AOk{id}, M.Rpc.reject_rest(rest)}, 1n} : M.ExecOut}
+  for +over: {Nat.is_gt(Nat.add(bytes, M.Rpc.payload(M.RCall{id, size})), max) == True{} : Bool}
+  {(M.Rpc.exec(Con{M.RCall{id, size}, rest}, bytes, max), Ans.all_too_large(M.Rpc.reject_rest(rest))) == (M.ExecOut{Con{M.AErr{id, M.CodeResponseTooLarge{}}, M.Rpc.reject_rest(rest)}, 1n}, True{}) : M.ExecOut & Bool}

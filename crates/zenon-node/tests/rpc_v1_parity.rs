@@ -23,8 +23,9 @@ use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ConsensusImpl};
 use zenon_node::rpc::server::RpcContext;
-use zenon_node::rpc::{get_apis, Server};
-use zenon_node::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
+use zenon_node::rpc::subscribe::SubscribeServer;
+use zenon_node::rpc::{get_public_apis, Server};
+use zenon_node::zenon::{BoxFuture, SubscribeHook, Zenon, ZenonConfig, ZenonError};
 use zenon_nom::{
     deserialize_account_block, deserialize_momentum, AccountBlockTransaction, DetailedMomentum,
     Momentum, MomentumTransaction,
@@ -74,8 +75,13 @@ struct Case {
     request: String,
     #[serde(default)]
     request_hex: String,
+    /// The default if zero.
+    #[serde(default)]
+    batch_response_budget: usize,
     #[serde(default)]
     response: String,
+    #[serde(default)]
+    response_hex: String,
     #[serde(default)]
     response_len: usize,
     #[serde(default)]
@@ -113,23 +119,28 @@ impl Case {
                 )
             });
         }
-        // The build version and commit are this binary's own.
-        let want = self
-            .response
-            .replace("v1.0.0-test", metadata::VERSION)
-            .replace("deadbeef", metadata::commit_hash());
-        if want.as_bytes() == got {
+        let want = if self.response_hex.is_empty() {
+            // The build version and commit are this binary's own.
+            let text = self
+                .response
+                .replace("v1.0.0-test", metadata::VERSION)
+                .replace("deadbeef", metadata::commit_hash());
+            text.into_bytes()
+        } else {
+            unhex(&self.response_hex)
+        };
+        if want == got {
             return None;
         }
         let at = want
-            .bytes()
-            .zip(got.iter().copied())
+            .iter()
+            .zip(got.iter())
             .take_while(|(a, b)| a == b)
             .count();
         let from = at.saturating_sub(60);
         Some(format!(
             "differs at byte {at}\n    want …{}\n    got  …{}",
-            clip_bytes(&want.as_bytes()[from..]),
+            clip_bytes(&want[from..]),
             clip_bytes(&got[from.min(got.len())..])
         ))
     }
@@ -276,6 +287,7 @@ struct VectorNode {
     chain: Arc<Chain>,
     consensus: Arc<ConsensusImpl>,
     supervisor: Arc<Supervisor>,
+    subscriptions: Arc<SubscribeServer>,
     _dir: ScratchDir,
 }
 
@@ -335,10 +347,14 @@ impl VectorNode {
             Some(Arc::clone(&consensus) as Arc<dyn Consensus>),
             Arc::clone(chain.params()),
         ));
+        let subscriptions = SubscribeServer::new(Arc::clone(&chain));
+        subscriptions.init().expect("subscriptions init");
+        subscriptions.start().expect("subscriptions start");
         Arc::new(Self {
             chain,
             consensus,
             supervisor,
+            subscriptions,
             _dir: dir,
         })
     }
@@ -347,7 +363,7 @@ impl VectorNode {
         let z: Arc<dyn Zenon> = Arc::clone(self) as Arc<dyn Zenon>;
         let server = Server::new();
         let p2p: Arc<dyn P2pServer> = Arc::new(VectorP2p);
-        for api in get_apis(&z, Some(p2p), &["ledger", "embedded", "stats"]) {
+        for api in get_public_apis(&z, Some(p2p)) {
             server
                 .register_name(&api.namespace, &*api.service)
                 .expect("register namespace");
@@ -393,6 +409,9 @@ impl Zenon for VectorNode {
     fn params(&self) -> Arc<ProtocolParams> {
         Arc::clone(self.chain.params())
     }
+    fn subscribe_server(&self) -> Option<Arc<dyn SubscribeHook>> {
+        Some(Arc::clone(&self.subscriptions) as Arc<dyn SubscribeHook>)
+    }
 }
 
 /// Sends every request of `scenario` and fails listing all differing responses.
@@ -409,6 +428,7 @@ async fn assert_scenario(file: &str, name: &str) {
     let mut failures = Vec::new();
     for case in &scenario.cases {
         let request = case.request_bytes();
+        server.set_max_batch_response_bytes(case.batch_response_budget);
         let reply = server
             .serve_single_request_bytes(RpcContext::new(CancellationToken::new()), &request)
             .await;
@@ -456,6 +476,9 @@ scenario_tests! { "rpc_v1_results.json":
     results_of_publishing_after_sporks => "publish_after_sporks",
     refusals_of_parameters => "params",
     results_around_the_limits => "ranges",
+    replies_to_every_kind_of_envelope => "envelope",
+    replies_to_batches => "batch",
+    replies_to_batches_cut_at_the_response_budget => "batch_response_budget",
 }
 
 /// Port of Go `TestOversizedParamsArrayParityAcrossAllMethods`: whatever a method accepts, an

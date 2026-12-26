@@ -172,9 +172,9 @@
   },
   {
     "name": "node_rpc_batch_item_cap_1000",
-    "file": "crates/zenon-node/src/rpc/server/json.rs",
-    "find": "array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;",
-    "replace": "array_elements(value, MAX_BATCH_REQUESTS + 1).map_err(|()| CodecReadError::BatchTooLarge)?;",
+    "file": "crates/zenon-node/src/rpc/server/handler.rs",
+    "find": "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS) else {",
+    "replace": "let Ok(elements) = array_elements(batch, MAX_BATCH_REQUESTS + 1) else {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r1_batch_item_cap_and_empty_batch"
@@ -182,8 +182,8 @@
   {
     "name": "node_rpc_response_cap_strict_gt",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "            if response_bytes > self.max_batch_response_bytes.load(Ordering::Relaxed) {",
-    "replace": "            if response_bytes >= self.max_batch_response_bytes.load(Ordering::Relaxed) {",
+    "find": "                    if size <= self.limits.batch_response_bytes {",
+    "replace": "                    if size < self.limits.batch_response_bytes {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
@@ -191,17 +191,17 @@
   {
     "name": "node_rpc_post_overflow_calls_unexecuted",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "                        answers.push(error_message(&invalid_err));\n                    }\n                }\n                break;",
-    "replace": "                        answers.push(error_message(&invalid_err));\n                    }\n                }",
+    "find": "                    over_budget = true;\n                    encode_error(id, &too_large)",
+    "replace": "                    encode_error(id, &too_large)",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"
   },
   {
-    "name": "node_rpc_post_overflow_invalid_keeps_32600",
+    "name": "node_rpc_post_overflow_invalid_gets_32003",
     "file": "crates/zenon-node/src/rpc/server/handler.rs",
-    "find": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&invalid_err));",
-    "replace": "                    } else if rest.has_valid_id() {\n                        answers.push(rest.error_response(&budget_err));",
+    "find": "            let answer = if over_budget {",
+    "replace": "            let answer = if over_budget && element[0] == b'{' {",
     "package": "zenon-node",
     "test_target": "bend_selector_rpc",
     "test": "bend_selector_rpc_r2_response_budget_boundary_and_post_overflow"

@@ -18,6 +18,9 @@ use zenon_common::go_json::JsonCursor;
 /// Maximum open-delimiter nesting depth accepted by Go's `encoding/json` scanner.
 pub const MAX_NESTING_DEPTH: usize = 10_000;
 
+/// The JSON literal `null`.
+pub(crate) const NULL: &[u8] = b"null";
+
 /// A syntactically valid JSON value stored verbatim (Go `json.RawMessage`).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RawJson(Arc<str>);
@@ -28,12 +31,10 @@ impl RawJson {
     pub fn from_string(json: String) -> Result<Self, String> {
         let bytes = json.as_bytes();
         let start = skip_ws(bytes, 0);
-        let end = scan_value(bytes, start)?;
-        if skip_ws(bytes, end) != bytes.len() {
-            return Err(format!(
-                "invalid character '{}' after top-level value",
-                char::from(bytes[skip_ws(bytes, end)])
-            ));
+        let end = scan_value(bytes, start).map_err(|err| err.to_string())?;
+        let after = skip_ws(bytes, end);
+        if after != bytes.len() {
+            return Err(unexpected(bytes, after, "after top-level value").to_string());
         }
         if start == 0 && end == bytes.len() {
             Ok(Self(Arc::from(json)))
@@ -45,6 +46,17 @@ impl RawJson {
     /// Wraps a slice already validated by [`scan_value`].
     pub(crate) fn from_validated(json: &str) -> Self {
         Self(Arc::from(json))
+    }
+
+    /// Copies a slice already validated by [`scan_value`]. Each byte that is not UTF-8 becomes
+    /// U+FFFD, which is what Go makes of it when it decodes the string around it.
+    pub(crate) fn from_bytes(json: &[u8]) -> Self {
+        let mut text = String::with_capacity(json.len());
+        for chunk in json.utf8_chunks() {
+            text.push_str(chunk.valid());
+            text.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+        }
+        Self(Arc::from(text))
     }
 
     /// JSON `null`.
@@ -116,30 +128,66 @@ pub(crate) fn skip_ws(b: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn describe(b: &[u8], pos: usize, context: &str) -> String {
+/// Why a text is not a JSON value. The texts are those of Go's `encoding/json`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ScanError {
+    /// The text ends within the value.
+    Eof,
+    /// More than [`MAX_NESTING_DEPTH`] open delimiters.
+    Depth,
+    Syntax(String),
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Eof => "unexpected end of JSON input",
+            Self::Depth => "exceeded max depth",
+            Self::Syntax(text) => text,
+        })
+    }
+}
+
+/// The character with this code in single quotes (`quoteChar`).
+fn quote_char(c: u8) -> String {
+    let quoted = match c {
+        b'\'' => "\\'".to_owned(),
+        b'\\' => "\\\\".to_owned(),
+        0x07 => "\\a".to_owned(),
+        0x08 => "\\b".to_owned(),
+        b'\t' => "\\t".to_owned(),
+        b'\n' => "\\n".to_owned(),
+        0x0b => "\\v".to_owned(),
+        0x0c => "\\f".to_owned(),
+        b'\r' => "\\r".to_owned(),
+        0x00..=0x1f | 0x7f => format!("\\x{c:02x}"),
+        0x80..=0xa0 | 0xad => format!("\\u{c:04x}"),
+        _ => char::from(c).to_string(),
+    };
+    format!("'{quoted}'")
+}
+
+fn unexpected(b: &[u8], pos: usize, context: &str) -> ScanError {
     match b.get(pos) {
-        None => "unexpected end of JSON input".to_owned(),
-        Some(&c) if c.is_ascii_graphic() || c == b' ' => {
-            format!("invalid character '{}' {context}", char::from(c))
-        }
-        Some(&c) => format!("invalid character {c:#04x} {context}"),
+        None => ScanError::Eof,
+        Some(&c) => ScanError::Syntax(format!("invalid character {} {context}", quote_char(c))),
     }
 }
 
 /// Scans a JSON string starting at the opening quote `b[pos] == b'"'` and returns the
 /// index just past the closing quote.
-pub(crate) fn scan_string(b: &[u8], mut pos: usize) -> Result<usize, String> {
+pub(crate) fn scan_string(b: &[u8], mut pos: usize) -> Result<usize, ScanError> {
     debug_assert_eq!(b.get(pos), Some(&b'"'));
     pos += 1;
     loop {
         let Some(&c) = b.get(pos) else {
-            return Err("unexpected end of JSON input".to_owned());
+            return Err(ScanError::Eof);
         };
         match c {
             b'"' => return Ok(pos + 1),
             b'\\' => {
                 let Some(&e) = b.get(pos + 1) else {
-                    return Err("unexpected end of JSON input".to_owned());
+                    return Err(ScanError::Eof);
                 };
                 match e {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => pos += 2,
@@ -148,7 +196,7 @@ pub(crate) fn scan_string(b: &[u8], mut pos: usize) -> Result<usize, String> {
                             match b.get(pos + 2 + i) {
                                 Some(h) if h.is_ascii_hexdigit() => {}
                                 _ => {
-                                    return Err(describe(
+                                    return Err(unexpected(
                                         b,
                                         pos + 2 + i,
                                         "in \\u hexadecimal character escape",
@@ -158,16 +206,16 @@ pub(crate) fn scan_string(b: &[u8], mut pos: usize) -> Result<usize, String> {
                         }
                         pos += 6;
                     }
-                    _ => return Err(describe(b, pos + 1, "in string escape code")),
+                    _ => return Err(unexpected(b, pos + 1, "in string escape code")),
                 }
             }
-            c if c < 0x20 => return Err(describe(b, pos, "in string literal")),
+            c if c < 0x20 => return Err(unexpected(b, pos, "in string literal")),
             _ => pos += 1,
         }
     }
 }
 
-fn scan_number(b: &[u8], mut pos: usize) -> Result<usize, String> {
+fn scan_number(b: &[u8], mut pos: usize) -> Result<usize, ScanError> {
     if b.get(pos) == Some(&b'-') {
         pos += 1;
     }
@@ -178,12 +226,12 @@ fn scan_number(b: &[u8], mut pos: usize) -> Result<usize, String> {
                 pos += 1;
             }
         }
-        _ => return Err(describe(b, pos, "in numeric literal")),
+        _ => return Err(unexpected(b, pos, "in numeric literal")),
     }
     if b.get(pos) == Some(&b'.') {
         pos += 1;
         if !b.get(pos).is_some_and(u8::is_ascii_digit) {
-            return Err(describe(b, pos, "after decimal point in numeric literal"));
+            return Err(unexpected(b, pos, "after decimal point in numeric literal"));
         }
         while b.get(pos).is_some_and(u8::is_ascii_digit) {
             pos += 1;
@@ -195,7 +243,7 @@ fn scan_number(b: &[u8], mut pos: usize) -> Result<usize, String> {
             pos += 1;
         }
         if !b.get(pos).is_some_and(u8::is_ascii_digit) {
-            return Err(describe(b, pos, "in exponent of numeric literal"));
+            return Err(unexpected(b, pos, "in exponent of numeric literal"));
         }
         while b.get(pos).is_some_and(u8::is_ascii_digit) {
             pos += 1;
@@ -204,10 +252,15 @@ fn scan_number(b: &[u8], mut pos: usize) -> Result<usize, String> {
     Ok(pos)
 }
 
-fn scan_literal(b: &[u8], pos: usize, lit: &[u8]) -> Result<usize, String> {
+fn scan_literal(b: &[u8], pos: usize, lit: &[u8]) -> Result<usize, ScanError> {
     for (i, &want) in lit.iter().enumerate() {
         if b.get(pos + i) != Some(&want) {
-            return Err(describe(b, pos + i, "in literal"));
+            let context = format!(
+                "in literal {} (expecting {})",
+                String::from_utf8_lossy(lit),
+                quote_char(want)
+            );
+            return Err(unexpected(b, pos + i, &context));
         }
     }
     Ok(pos + lit.len())
@@ -233,7 +286,7 @@ enum State {
 /// Validates exactly one JSON value starting at `start` (which must point at the first
 /// non-whitespace byte) and returns the index just past it. Iterative (O(1) call stack)
 /// with Go's 10,000-delimiter nesting ceiling.
-pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
+pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, ScanError> {
     let mut stack: Vec<Container> = Vec::new();
     let mut state = State::Value;
     let mut pos = start;
@@ -248,7 +301,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                     match b.get(pos) {
                         Some(b'{') => {
                             if stack.len() >= MAX_NESTING_DEPTH {
-                                return Err("exceeded max depth".to_owned());
+                                return Err(ScanError::Depth);
                             }
                             stack.push(Container::Object);
                             state = State::ObjectKeyOrEnd;
@@ -257,7 +310,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                         }
                         Some(b'[') => {
                             if stack.len() >= MAX_NESTING_DEPTH {
-                                return Err("exceeded max depth".to_owned());
+                                return Err(ScanError::Depth);
                             }
                             stack.push(Container::Array);
                             state = State::ArrayValueOrEnd;
@@ -269,7 +322,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                         Some(b't') => pos = scan_literal(b, pos, b"true")?,
                         Some(b'f') => pos = scan_literal(b, pos, b"false")?,
                         Some(b'n') => pos = scan_literal(b, pos, b"null")?,
-                        _ => return Err(describe(b, pos, "looking for beginning of value")),
+                        _ => return Err(unexpected(b, pos, "looking for beginning of value")),
                     }
                 }
             }
@@ -284,7 +337,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                     continue;
                 }
                 _ => {
-                    return Err(describe(
+                    return Err(unexpected(
                         b,
                         pos,
                         "looking for beginning of object key string",
@@ -293,7 +346,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
             },
             State::Colon => {
                 if b.get(pos) != Some(&b':') {
-                    return Err(describe(b, pos, "after object key"));
+                    return Err(unexpected(b, pos, "after object key"));
                 }
                 pos += 1;
                 state = State::Value;
@@ -309,7 +362,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                     stack.pop();
                     pos += 1;
                 }
-                _ => return Err(describe(b, pos, "after object key:value pair")),
+                _ => return Err(unexpected(b, pos, "after object key:value pair")),
             },
             State::ArrayCommaOrEnd => match b.get(pos) {
                 Some(b',') => {
@@ -321,7 +374,7 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
                     stack.pop();
                     pos += 1;
                 }
-                _ => return Err(describe(b, pos, "after array element")),
+                _ => return Err(unexpected(b, pos, "after array element")),
             },
         }
         // A complete value (scalar or closed container) ended at `pos`.
@@ -333,16 +386,35 @@ pub(crate) fn scan_value(b: &[u8], start: usize) -> Result<usize, String> {
     }
 }
 
-/// Validates `body` and returns the first JSON value it contains (Go `json.Decoder.Decode`
-/// semantics: trailing bytes after the first value are ignored). Returns `Ok(None)` when
-/// `body` holds only whitespace (EOF).
-pub(crate) fn first_json_value(body: &[u8]) -> Result<Option<&[u8]>, String> {
-    let start = skip_ws(body, 0);
-    if start == body.len() {
-        return Ok(None);
+/// Whether more than [`MAX_NESTING_DEPTH`] delimiters are open at once before the first value of
+/// `b` ends, going by the brackets alone: go-zenon-v1 finds the end of an object or an array that
+/// way before it looks at the syntax.
+pub(crate) fn exceeds_max_depth(b: &[u8]) -> bool {
+    if !matches!(b.first(), Some(b'{' | b'[')) {
+        return false;
     }
-    let end = scan_value(body, start)?;
-    Ok(Some(&body[start..end]))
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &c in b {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 || depth > MAX_NESTING_DEPTH {
+            break;
+        }
+    }
+    depth > MAX_NESTING_DEPTH
 }
 
 /// The elements of a validated JSON array, as byte ranges. Each is scanned when it is asked for.
@@ -461,49 +533,42 @@ pub(crate) fn match_field<'a>(key: &str, fields: &[&'a str]) -> Option<&'a str> 
     fields.iter().find(|f| go_fold_eq(key, f)).copied()
 }
 
-/// Rewrites validated JSON exactly as Go's `json.Marshal` emits embedded
-/// `json.RawMessage` values: insignificant whitespace removed, and `<`, `>`, `&`,
-/// U+2028, U+2029 inside strings escaped as `\u003c`, `\u003e`, `\u0026`, `\u2028`,
-/// `\u2029`.
-pub(crate) fn go_compact(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
+/// Appends validated JSON as Go's `json.Marshal` writes a `json.RawMessage`: without insignificant
+/// white space, and with `<`, `>`, `&`, U+2028 and U+2029, which only strings can hold, escaped.
+/// Bytes that are not UTF-8 stay as they are.
+pub(crate) fn compact_into(out: &mut Vec<u8>, json: &[u8]) {
     let mut in_string = false;
-    let mut chars = json.chars();
-    while let Some(c) = chars.next() {
-        if in_string {
-            match c {
-                '\\' => {
-                    out.push('\\');
-                    if let Some(n) = chars.next() {
-                        out.push(n);
-                    }
-                }
-                '"' => {
-                    out.push('"');
-                    in_string = false;
-                }
-                '<' => out.push_str("\\u003c"),
-                '>' => out.push_str("\\u003e"),
-                '&' => out.push_str("\\u0026"),
-                '\u{2028}' => out.push_str("\\u2028"),
-                '\u{2029}' => out.push_str("\\u2029"),
-                _ => out.push(c),
+    let mut start = 0;
+    let mut pos = 0;
+    while let Some(&c) = json.get(pos) {
+        let (skipped, written) = match c {
+            b'"' => {
+                in_string = !in_string;
+                (0, "")
             }
-        } else {
-            match c {
-                ' ' | '\t' | '\n' | '\r' => {}
-                '"' => {
-                    out.push('"');
-                    in_string = true;
-                }
-                _ => out.push(c),
+            b'\\' => {
+                pos += 1;
+                (0, "")
             }
+            b' ' | b'\t' | b'\n' | b'\r' if !in_string => (1, ""),
+            b'<' => (1, "\\u003c"),
+            b'>' => (1, "\\u003e"),
+            b'&' => (1, "\\u0026"),
+            0xE2 if json[pos..].starts_with("\u{2028}".as_bytes()) => (3, "\\u2028"),
+            0xE2 if json[pos..].starts_with("\u{2029}".as_bytes()) => (3, "\\u2029"),
+            _ => (0, ""),
+        };
+        if skipped > 0 {
+            out.extend_from_slice(&json[start..pos]);
+            out.extend_from_slice(written.as_bytes());
+            start = pos + skipped;
         }
+        pos += skipped.max(1);
     }
-    out
+    out.extend_from_slice(&json[start..]);
 }
 
-/// Counts the bytes [`go_compact`] would make of the serializer output written to it.
+/// Counts the bytes [`compact_into`] would make of the serializer output written to it.
 ///
 /// Each write must hold whole characters, which `serde_json` guarantees.
 pub(crate) struct GoLenCounter(pub(crate) usize);
@@ -527,6 +592,12 @@ impl std::io::Write for GoLenCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn go_compact(json: impl AsRef<[u8]>) -> Vec<u8> {
+        let mut out = Vec::new();
+        compact_into(&mut out, json.as_ref());
+        out
+    }
 
     #[test]
     fn go_len_counter_matches_the_compacted_text() {
@@ -593,7 +664,7 @@ mod tests {
         );
         assert_eq!(
             scan_value(deep.as_bytes(), 0).unwrap_err(),
-            "exceeded max depth"
+            ScanError::Depth
         );
     }
 
@@ -617,8 +688,10 @@ mod tests {
     fn compact_escapes_html_like_go() {
         assert_eq!(
             go_compact("{ \"a\" : \"<b>&\u{2028}\" , \"c\":[1, 2] }"),
-            r#"{"a":"\u003cb\u003e\u0026\u2028","c":[1,2]}"#
+            br#"{"a":"\u003cb\u003e\u0026\u2028","c":[1,2]}"#
         );
-        assert_eq!(go_compact(r#""\"<""#), r#""\"\u003c""#);
+        assert_eq!(go_compact(r#""\"<""#), br#""\"\u003c""#);
+        assert_eq!(go_compact("\"\\\\\" "), b"\"\\\\\"");
+        assert_eq!(go_compact(b"\"\xff\xe2\x80\" "), b"\"\xff\xe2\x80\"");
     }
 }

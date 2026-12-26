@@ -333,7 +333,7 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
     .map_err(|_| "dial timeout".to_owned())?
     .map_err(|e| e.to_string())?;
 
-    ws.send(WsMessage::Text(PING_REQ.to_owned()))
+    ws.send(WsMessage::Text(PING_REQ.into()))
         .await
         .map_err(|e| e.to_string())?;
     let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
@@ -342,7 +342,7 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
         .ok_or_else(|| "eof".to_owned())?
         .map_err(|e| e.to_string())?;
     match reply {
-        WsMessage::Text(t) => assert_pong(t.as_bytes()),
+        WsMessage::Text(t) => assert_pong(&t),
         other => return Err(format!("unexpected ws frame: {other:?}")),
     }
     let _ = ws.send(WsMessage::Close(None)).await;
@@ -351,13 +351,13 @@ async fn dial_ws_and_ping(addr: &str, origin: Option<&str>) -> Result<(), String
 
 async fn dial_ws_keep_open(addr: &str) -> Result<WebSocket, WsError> {
     let mut ws = ws_connect_with(&format!("ws://{addr}"), &[]).await?;
-    ws.send(WsMessage::Text(PING_REQ.to_owned())).await?;
+    ws.send(WsMessage::Text(PING_REQ.into())).await?;
     let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv())
         .await
         .expect("ws read timeout")
         .expect("ws eof")?;
     if let WsMessage::Text(t) = reply {
-        assert_pong(t.as_bytes());
+        assert_pong(&t);
     }
     Ok(ws)
 }
@@ -3285,7 +3285,7 @@ async fn test_p7_ws_server_enforces_15_mib_message_limit_with_1009() {
         .await
         .expect("a message at the limit must be answered");
     match reply {
-        Some(Ok(WsMessage::Text(t))) => assert_pong(t.as_bytes()),
+        Some(Ok(WsMessage::Text(t))) => assert_pong(&t),
         other => panic!("expected the pong reply, got {other:?}"),
     }
 

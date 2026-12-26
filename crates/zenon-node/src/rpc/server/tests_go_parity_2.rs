@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
-    any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
+    any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
     ws_connect_with, ws_handler, ws_recv_text,
 };
 use crate::rpc::transport::conn::Router;
@@ -36,14 +36,14 @@ use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{
     RpcCallError, BATCH_RESPONSE_TOO_LARGE_CODE, INVALID_REQUEST_CODE,
 };
-use crate::rpc::server::handler::{Handler, MAX_CONCURRENT_CALLS_PER_CONN};
+use crate::rpc::server::handler::{ConnLimits, Handler, MAX_CONCURRENT_CALLS_PER_CONN};
 use crate::rpc::server::http::{
     check_batch_response, serve_http, ERR_INVALID_BATCH_RESPONSE, ERR_MISSING_BATCH_RESPONSE,
     MAX_HTTP_ERROR_BODY_SIZE,
 };
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{
-    parse_message, read_next_json_value, JsonRpcMessage, StreamCodec, MAX_BATCH_REQUESTS,
+    parse_message, read_next_json_value, StreamCodec, MAX_BATCH_REQUESTS,
 };
 use crate::rpc::server::metrics::RpcMetrics;
 use crate::rpc::server::raw::RawJson;
@@ -147,12 +147,17 @@ impl DummyWriter {
     }
 }
 
+/// A call that keeps its slot until [`BasicSvc::release`].
+fn blocking_call(id: usize) -> Vec<u8> {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"bp.block"}}"#).into_bytes()
+}
+
 impl JsonWriter for DummyWriter {
     fn write_json(
         &self,
         _cancel: CancellationToken,
         _timeout: Option<Duration>,
-        _encoded: String,
+        _encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if self.fail.load(Ordering::Acquire) {
@@ -199,7 +204,7 @@ async fn test_batch_request_limit_http() {
     assert!(v["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("batch too large"));
+        .contains("batch exceeds maximum of 1000 calls"));
 }
 
 #[tokio::test]
@@ -226,10 +231,9 @@ async fn test_batch_request_limit_websocket() {
     let elems: Vec<String> = (0..=MAX_BATCH_REQUESTS)
         .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"t.ok","params":[]}}"#))
         .collect();
-    ws.send(crate::rpc::transport::ws::Message::Text(format!(
-        "[{}]",
-        elems.join(",")
-    )))
+    ws.send(crate::rpc::transport::ws::Message::Text(
+        format!("[{}]", elems.join(",")).into_bytes(),
+    ))
     .await
     .unwrap();
     let reply = ws_recv_text(&mut ws).await;
@@ -258,19 +262,20 @@ async fn test_batch_response_size_limit() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            // The first answer fits exactly.
+            batch_response_bytes: 64,
+            ..ConnLimits::default()
+        },
         false,
     );
-    h.set_max_batch_response_bytes_for_test(24);
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"t.echo","params":["0123456789abcdef0123456789"]},
             {"jsonrpc":"2.0","id":2,"method":"t.echo","params":["x"]}
-        ]"#,
-    )
-    .unwrap();
-    let out = h.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&out).unwrap();
+        ]"#;
+    let out = h.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(arr[0]["result"], json!("0123456789abcdef0123456789"));
     assert_eq!(
         arr[1]["error"]["code"],
         json!(BATCH_RESPONSE_TOO_LARGE_CODE)
@@ -281,28 +286,30 @@ async fn test_batch_response_size_limit() {
 async fn test_batch_response_size_limit_counts_errors() {
     let reg = Arc::new(ServiceRegistry::new());
     reg.register_name("t", &BasicSvc::new()).unwrap();
+    // The first answer, an error, uses up the whole budget.
+    let first = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method t.nope does not exist/is not available"}}"#;
     let h = Handler::new(
         RpcContext::new(CancellationToken::new()),
         DummyWriter::new(),
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: first.len() + "[]".len(),
+            ..ConnLimits::default()
+        },
         false,
     );
-    h.set_max_batch_response_bytes_for_test(16);
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"t.nope","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"t.ok","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let out = h.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&out).unwrap();
+        ]"#;
+    let out = h.answer_payload(batch).await.unwrap();
     assert_eq!(
-        arr[1]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        String::from_utf8(out).unwrap(),
+        format!(
+            r#"[{first},{{"jsonrpc":"2.0","id":2,"error":{{"code":-32003,"message":"response too large"}}}}]"#
+        )
     );
 }
 
@@ -328,25 +335,29 @@ async fn test_budget_fallback_answers_invalid_elements() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits {
+            batch_response_bytes: 16,
+            ..ConnLimits::default()
+        },
         false,
     );
-    h.set_max_batch_response_bytes_for_test(16);
-    let (msgs, _) = parse_message(
-        br#"[
+    let batch = br#"[
             {"jsonrpc":"2.0","id":1,"method":"t.nope","params":[]},
             {"jsonrpc":"2.0","id":2,"method":999},
             {"jsonrpc":"2.0","id":3,"method":"t.ok","params":[]}
-        ]"#,
-    )
-    .unwrap();
-    let out = h.handle_batch_sync(msgs).await.unwrap();
-    let arr: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(arr[1]["error"]["code"], json!(INVALID_REQUEST_CODE));
-    assert_eq!(
-        arr[2]["error"]["code"],
-        json!(BATCH_RESPONSE_TOO_LARGE_CODE)
-    );
+        ]"#;
+    let out = h.answer_payload(batch).await.unwrap();
+    let arr: Value = serde_json::from_slice(&out).unwrap();
+    // The first answer is over budget itself. Every later element gets the same error, the
+    // invalid one with its own id.
+    for (i, answer) in arr.as_array().unwrap().iter().enumerate() {
+        assert_eq!(answer["id"], json!(i + 1));
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BATCH_RESPONSE_TOO_LARGE_CODE)
+        );
+    }
+    assert_eq!(arr.as_array().unwrap().len(), 3);
 }
 
 // ===========================================================================
@@ -415,7 +426,7 @@ async fn test_terminal_write_error_tears_down_codec() {
         .write_json(
             CancellationToken::new(),
             None,
-            r#"{"jsonrpc":"2.0","method":"x"}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"x"}"#.into(),
         )
         .await
         .unwrap_err();
@@ -436,7 +447,7 @@ async fn test_terminal_write_error_tears_down_codec() {
         .write_json(
             CancellationToken::new(),
             None,
-            r#"{"jsonrpc":"2.0","method":"y"}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"y"}"#.into(),
         )
         .await
         .unwrap_err();
@@ -493,7 +504,7 @@ async fn test_marshal_error_does_not_tear_down_codec() {
         .write_json(
             CancellationToken::new(),
             None,
-            r#"{"jsonrpc":"2.0","method":"ok"}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"ok"}"#.into(),
         )
         .await
         .unwrap();
@@ -547,7 +558,11 @@ async fn test_concurrent_writes_during_abort() {
         let c = Arc::clone(&codec);
         tasks.push(tokio::spawn(async move {
             let _ = c
-                .write_json(CancellationToken::new(), None, format!(r#"{{"n":{i}}}"#))
+                .write_json(
+                    CancellationToken::new(),
+                    None,
+                    format!(r#"{{"n":{i}}}"#).into_bytes(),
+                )
                 .await;
         }));
     }
@@ -936,12 +951,11 @@ async fn test_handler_close_cancels_calls_before_waiting() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
-    let (msgs, _) =
-        parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"t.block","params":[]}"#).unwrap();
-    h.handle_msg(msgs.into_iter().next().unwrap(), None).await;
+    let call = br#"{"jsonrpc":"2.0","id":1,"method":"t.block","params":[]}"#;
+    h.handle_payload(call.to_vec(), call_slot().await).await;
     svc.entered.notified().await;
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -1207,7 +1221,7 @@ async fn test_reverse_call_during_teardown_does_not_deadlock() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            _encoded: String,
+            _encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
                 self.writing.notify_one();
@@ -1223,18 +1237,10 @@ async fn test_reverse_call_during_teardown_does_not_deadlock() {
         }
     }
     impl ServerCodec for GatedReverseCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 if !self.first_msg_sent.swap(true, Ordering::AcqRel) {
-                    return Ok((
-                        vec![JsonRpcMessage {
-                            version: "2.0".to_owned(),
-                            id: Some(RawJson::from_string("1".to_owned()).unwrap()),
-                            method: "test.ask".to_owned(),
-                            ..JsonRpcMessage::default()
-                        }],
-                        false,
-                    ));
+                    return Ok(br#"{"jsonrpc":"2.0","id":1,"method":"test.ask"}"#.to_vec());
                 }
                 self.inject_eof.notified().await;
                 Err(CodecReadError::Io("peer gone".to_owned()))
@@ -1320,7 +1326,7 @@ async fn test_reverse_call_during_teardown_does_not_deadlock() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
     );
     *client_slot.lock() = Some(Arc::clone(&client));
 
@@ -1487,7 +1493,7 @@ async fn test_stop_may_be_reentered_from_codec_close() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -1499,7 +1505,7 @@ async fn test_stop_may_be_reentered_from_codec_close() {
         }
     }
     impl ServerCodec for ReentrantCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 self.closed.cancelled().await;
                 Err(CodecReadError::Eof)
@@ -1540,7 +1546,7 @@ async fn test_second_stop_returns_before_first_has_closed_codecs() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -1552,7 +1558,7 @@ async fn test_second_stop_returns_before_first_has_closed_codecs() {
         }
     }
     impl ServerCodec for GatedCloseCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 self.closed.cancelled().await;
                 Err(CodecReadError::Eof)
@@ -1805,14 +1811,12 @@ async fn test_unsubscribe_blocked_at_capacity() {
 
 #[tokio::test]
 async fn test_responses_bypass_admission() {
-    // 1:1 port of Go `TestResponsesBypassAdmission` (backpressure_test.go:240):
-    // uses a counting ServerCodec that feeds 64 blocking calls followed by 2 raw response
-    // messages; verifies read_loop actively consumes & dispatches BOTH responses (re-entering
-    // read_batch for read #67) while all 64 call slots remain held. Mutating `msg_needs_call_slot`
-    // to return true for responses blocks read_loop at read #65 and fails this test immediately.
+    // Port of Go `TestResponsesBypassAdmission` (backpressure_test.go:240): 64 blocking calls hold
+    // every slot while two calls in the other direction wait for their replies. The replies need
+    // no slot: `read_loop` hands both over and goes on to read #67.
     struct ResponseBypassCodec {
         reads: AtomicUsize,
-        all_responses_consumed: Notify,
+        asked: tokio::sync::Semaphore,
         closed: CancellationToken,
     }
     impl JsonWriter for ResponseBypassCodec {
@@ -1820,9 +1824,14 @@ async fn test_responses_bypass_admission() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                if String::from_utf8(encoded).unwrap().contains("peer.ask") {
+                    self.asked.add_permits(1);
+                }
+                Ok(())
+            })
         }
         fn closed(&self) -> CancellationToken {
             self.closed.clone()
@@ -1832,32 +1841,19 @@ async fn test_responses_bypass_admission() {
         }
     }
     impl ServerCodec for ResponseBypassCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
                 if n <= MAX_CONCURRENT_CALLS_PER_CONN {
-                    return Ok((
-                        vec![JsonRpcMessage {
-                            version: "2.0".to_owned(),
-                            id: Some(RawJson::from_string(n.to_string()).unwrap()),
-                            method: "bp.block".to_owned(),
-                            ..JsonRpcMessage::default()
-                        }],
-                        false,
-                    ));
+                    return Ok(blocking_call(n));
                 }
-                if n <= MAX_CONCURRENT_CALLS_PER_CONN + 2 {
-                    return Ok((
-                        vec![JsonRpcMessage {
-                            version: "2.0".to_owned(),
-                            id: Some(RawJson::from_string((999 + n).to_string()).unwrap()),
-                            result: Some(RawJson::from_string(r#""ok""#.to_owned()).unwrap()),
-                            ..JsonRpcMessage::default()
-                        }],
-                        false,
-                    ));
+                let reply = n - MAX_CONCURRENT_CALLS_PER_CONN;
+                if reply <= 2 {
+                    self.asked.acquire().await.unwrap().forget();
+                    return Ok(
+                        format!(r#"{{"jsonrpc":"2.0","id":{reply},"result":"ok"}}"#).into_bytes()
+                    );
                 }
-                self.all_responses_consumed.notify_one();
                 self.closed.cancelled().await;
                 Err(CodecReadError::Eof)
             })
@@ -1872,7 +1868,7 @@ async fn test_responses_bypass_admission() {
     reg.register_name("bp", &svc).unwrap();
     let codec = Arc::new(ResponseBypassCodec {
         reads: AtomicUsize::new(0),
-        all_responses_consumed: Notify::new(),
+        asked: tokio::sync::Semaphore::new(0),
         closed: CancellationToken::new(),
     });
     let client = Client::init_server_side(
@@ -1880,27 +1876,23 @@ async fn test_responses_bypass_admission() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
     );
 
     svc.wait_active(MAX_CONCURRENT_CALLS_PER_CONN).await;
-
-    // Both responses (#65 and #66) must bypass slot acquisition and let read_loop reach read #67
-    // while ALL 64 call slots are still occupied!
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        codec.all_responses_consumed.notified(),
-    )
-    .await
-    .expect("both responses must bypass admission and be consumed while saturated");
+    for _ in 0..2 {
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call::<String>("peer.ask", vec![]),
+        )
+        .await
+        .expect("a reply must be delivered while every call slot is taken");
+        assert_eq!(answer.unwrap(), "ok");
+    }
     assert_eq!(
         svc.active.load(Ordering::Acquire),
         MAX_CONCURRENT_CALLS_PER_CONN,
         "all 64 call slots must still be held when both responses bypassed admission"
-    );
-    assert_eq!(
-        codec.reads.load(Ordering::Acquire),
-        MAX_CONCURRENT_CALLS_PER_CONN + 3
     );
 
     svc.release.notify_waiters();
@@ -2087,9 +2079,8 @@ async fn test_close_during_admission() {
 
 #[tokio::test]
 async fn test_empty_batch_backpressure() {
-    // 1:1 port of Go `TestEmptyBatchBackpressure` (backpressure_test.go:504):
-    // saturates all 64 call slots, then sends `[]`; the empty batch is answered
-    // synchronously without acquiring a call slot while all 64 slots stay held.
+    // go-zenon-v1 `serveConn` (ws.go) takes a call slot for every payload it answers, so `[]`
+    // waits like any call while all 64 slots are held.
     let srv = Server::new();
     let svc = BasicSvc::new();
     srv.register_name("bp", &svc).unwrap();
@@ -2105,8 +2096,7 @@ async fn test_empty_batch_backpressure() {
     });
 
     for i in 1..=MAX_CONCURRENT_CALLS_PER_CONN {
-        let req = format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"bp.block","params":[]}}"#);
-        cw.write_all(req.as_bytes()).await.unwrap();
+        cw.write_all(&blocking_call(i)).await.unwrap();
         cw.write_all(b"\n").await.unwrap();
     }
     cw.flush().await.unwrap();
@@ -2114,18 +2104,29 @@ async fn test_empty_batch_backpressure() {
 
     cw.write_all(b"[]\n").await.unwrap();
     cw.flush().await.unwrap();
-    let raw = tokio::time::timeout(Duration::from_secs(2), read_next_json_value(&mut cr))
+    tokio::time::timeout(Duration::from_millis(100), read_next_json_value(&mut cr))
         .await
-        .expect("empty batch must be answered immediately without a call slot")
-        .unwrap();
-    let v: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(v["error"]["code"], json!(INVALID_REQUEST_CODE));
+        .expect_err("an empty batch must wait for a call slot");
     assert_eq!(
         svc.active.load(Ordering::Acquire),
         MAX_CONCURRENT_CALLS_PER_CONN
     );
 
     svc.release.notify_waiters();
+    let mut refused = 0;
+    for _ in 0..=MAX_CONCURRENT_CALLS_PER_CONN {
+        let raw = tokio::time::timeout(Duration::from_secs(2), read_next_json_value(&mut cr))
+            .await
+            .expect("every payload is answered once slots are free")
+            .unwrap();
+        if raw
+            == br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"empty batch request"}}"#
+        {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 1);
+
     drop(cw);
     drop(cr);
     srv.stop();
@@ -2134,14 +2135,12 @@ async fn test_empty_batch_backpressure() {
 
 #[tokio::test]
 async fn test_empty_batch_blocks_second_read() {
-    // 1:1 port of Go `TestEmptyBatchBlocksSecondRead` (backpressure_test.go:553):
-    // registers the blocking service, saturates all 64 `MAX_CONCURRENT_CALLS_PER_CONN` slots,
-    // sends `[]` while blocking the synchronous reply write, and asserts `read_batch` is NOT
-    // re-entered until the blocked reply write is released.
+    // Port of Go `TestEmptyBatchBlocksSecondRead` (backpressure_test.go:553) to the rule of
+    // go-zenon-v1: with all 64 slots held, the first `[]` is not answered and `read_message` is
+    // not re-entered for the second one until a slot is free.
     struct SaturatedEmptyBatchCodec {
         reads: AtomicUsize,
-        empty_write_started: Notify,
-        release_empty_write: Notify,
+        refused: tokio::sync::Semaphore,
         closed: CancellationToken,
     }
     impl JsonWriter for SaturatedEmptyBatchCodec {
@@ -2149,12 +2148,11 @@ async fn test_empty_batch_blocks_second_read() {
             &self,
             _cancel: CancellationToken,
             _timeout: Option<Duration>,
-            encoded: String,
+            encoded: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async move {
-                if encoded.contains("empty batch") {
-                    self.empty_write_started.notify_one();
-                    self.release_empty_write.notified().await;
+                if String::from_utf8(encoded).unwrap().contains("empty batch") {
+                    self.refused.add_permits(1);
                 }
                 Ok(())
             })
@@ -2167,22 +2165,14 @@ async fn test_empty_batch_blocks_second_read() {
         }
     }
     impl ServerCodec for SaturatedEmptyBatchCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
                 if n <= MAX_CONCURRENT_CALLS_PER_CONN {
-                    return Ok((
-                        vec![JsonRpcMessage {
-                            version: "2.0".to_owned(),
-                            id: Some(RawJson::from_string(n.to_string()).unwrap()),
-                            method: "bp.block".to_owned(),
-                            ..JsonRpcMessage::default()
-                        }],
-                        false,
-                    ));
+                    return Ok(blocking_call(n));
                 }
                 if n <= MAX_CONCURRENT_CALLS_PER_CONN + 2 {
-                    return Ok((Vec::new(), true));
+                    return Ok(b"[]".to_vec());
                 }
                 self.closed.cancelled().await;
                 Err(CodecReadError::Eof)
@@ -2190,7 +2180,6 @@ async fn test_empty_batch_blocks_second_read() {
         }
         fn close(&self) {
             self.closed.cancel();
-            self.release_empty_write.notify_waiters();
         }
     }
 
@@ -2199,40 +2188,30 @@ async fn test_empty_batch_blocks_second_read() {
     srv.register_name("bp", &svc).unwrap();
     let codec = Arc::new(SaturatedEmptyBatchCodec {
         reads: AtomicUsize::new(0),
-        empty_write_started: Notify::new(),
-        release_empty_write: Notify::new(),
+        refused: tokio::sync::Semaphore::new(0),
         closed: CancellationToken::new(),
     });
     let s = Arc::clone(&srv);
     let c = Arc::clone(&codec);
     let serve_task = tokio::spawn(async move { s.serve_codec(c, CodecOption(0)).await });
 
-    // Wait until all 64 slots are saturated AND the first `[]` (read #65) blocks in write_json.
     svc.wait_active(MAX_CONCURRENT_CALLS_PER_CONN).await;
-    tokio::time::timeout(Duration::from_secs(2), codec.empty_write_started.notified())
-        .await
-        .expect("first empty batch entered synchronous write_json while saturated");
-
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(codec.refused.available_permits(), 0);
     assert_eq!(
         codec.reads.load(Ordering::Acquire),
         MAX_CONCURRENT_CALLS_PER_CONN + 1,
-        "read_batch must not be re-entered for second [] while first [] write_json is blocked"
-    );
-
-    // Releasing the first write lets read_loop advance to the second `[]` (read #66).
-    codec.release_empty_write.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), codec.empty_write_started.notified())
-        .await
-        .expect("second empty batch read after first write completed");
-    assert_eq!(
-        codec.reads.load(Ordering::Acquire),
-        MAX_CONCURRENT_CALLS_PER_CONN + 2
+        "read_message must not be re-entered for the second [] while the first waits for a slot"
     );
 
     svc.release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), codec.refused.acquire_many(2))
+        .await
+        .expect("both empty batches are answered once slots are free")
+        .unwrap()
+        .forget();
+
     srv.stop();
-    codec.release_empty_write.notify_waiters();
     serve_task.await.unwrap();
 }
 
@@ -2251,7 +2230,7 @@ async fn test_drain_read_returns_permit() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
         false,
     );
 
@@ -2262,11 +2241,8 @@ async fn test_drain_read_returns_permit() {
         MAX_CONCURRENT_CALLS_PER_CONN - 1
     );
 
-    let (msgs, _) =
-        parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"bp.block","params":[]}"#).unwrap();
-    handler
-        .handle_msg(msgs.into_iter().next().unwrap(), Some(permit))
-        .await;
+    let call = br#"{"jsonrpc":"2.0","id":1,"method":"bp.block","params":[]}"#;
+    handler.handle_payload(call.to_vec(), permit).await;
     svc.entered.notified().await;
     assert_eq!(
         call_slots.available_permits(),
@@ -2299,7 +2275,7 @@ async fn test_close_during_admission_client_direct() {
             &self,
             _: CancellationToken,
             _: Option<Duration>,
-            _: String,
+            _: Vec<u8>,
         ) -> BoxFuture<'_, Result<(), RpcCallError>> {
             Box::pin(async { Ok(()) })
         }
@@ -2311,19 +2287,11 @@ async fn test_close_during_admission_client_direct() {
         }
     }
     impl ServerCodec for AdmissionCodec {
-        fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+        fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
             Box::pin(async move {
                 let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
                 if n <= MAX_CONCURRENT_CALLS_PER_CONN + 2 {
-                    Ok((
-                        vec![JsonRpcMessage {
-                            version: "2.0".to_owned(),
-                            id: Some(RawJson::from_string(n.to_string()).unwrap()),
-                            method: "bp.block".to_owned(),
-                            ..JsonRpcMessage::default()
-                        }],
-                        false,
-                    ))
+                    Ok(blocking_call(n))
                 } else {
                     self.closed.cancelled().await;
                     Err(CodecReadError::Eof)
@@ -2347,7 +2315,7 @@ async fn test_close_during_admission_client_direct() {
         random_id_generator(),
         reg,
         Arc::new(RpcMetrics::new()),
-        4,
+        ConnLimits::default(),
     );
 
     svc.wait_active(MAX_CONCURRENT_CALLS_PER_CONN).await;

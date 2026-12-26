@@ -15,9 +15,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex as SyncMutex;
 
+use crate::rpc::server::envelope::first_value;
 use crate::rpc::server::errors::{JsonError, RpcCallError};
 use crate::rpc::server::raw::{
-    array_elements, first_json_value, go_compact, match_field, object_members, unquote, RawJson,
+    array_elements, compact_into, match_field, object_members, unquote, RawJson,
 };
 use crate::rpc::server::types::{CodecReadError, JsonWriter, ServerCodec};
 
@@ -33,7 +34,7 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of calls allowed in a single JSON-RPC batch.
 pub const MAX_BATCH_REQUESTS: usize = 1000;
 
-/// Maximum accumulated response payload bytes for a single JSON-RPC batch.
+/// Default for the size of a batch's reply above which the rest of the batch is refused.
 pub const MAX_BATCH_RESPONSE_BYTES: usize = 25 * 1000 * 1000;
 
 /// Creates a `RawValue` representing JSON `null`.
@@ -123,17 +124,6 @@ impl JsonRpcMessage {
         self.id.as_ref().map(RawJson::get).unwrap_or("")
     }
 
-    /// Byte size of the result or error payload used for `MAX_BATCH_RESPONSE_BYTES` accounting.
-    pub fn payload_size(&self) -> usize {
-        let mut size = self.result.as_ref().map(|r| r.get().len()).unwrap_or(0);
-        if let Some(err) = &self.error {
-            if let Ok(enc) = serde_json::to_vec(err) {
-                size += enc.len();
-            }
-        }
-        size
-    }
-
     pub fn error_response(&self, err: &RpcCallError) -> Self {
         let mut resp = error_message(err);
         resp.id = self.id.clone();
@@ -194,7 +184,9 @@ impl JsonRpcMessage {
             field(&mut out, "result", result.get());
         }
         out.push('}');
-        go_compact(&out)
+        let mut encoded = Vec::with_capacity(out.len());
+        compact_into(&mut encoded, out.as_bytes());
+        String::from_utf8(encoded).expect("escaping leaves UTF-8 intact")
     }
 }
 
@@ -331,35 +323,20 @@ fn decode_json_error_into(raw: &str, err: &mut JsonError) {
 
 /// Parses raw JSON bytes as either a single JSON-RPC message or a batch.
 ///
-/// Validation is iterative (Go's 10,000-level nesting ceiling, no recursion limit), the
-/// first JSON value is used and trailing bytes are ignored (Go `json.Decoder` semantics),
-/// and `MAX_BATCH_REQUESTS` is enforced before elements past the limit are decoded.
-/// Non-object elements (e.g. `null`, primitives) decode to `JsonRpcMessage::default()`.
+/// The first JSON value is used and trailing bytes are ignored, and `MAX_BATCH_REQUESTS` is
+/// enforced before elements past the limit are decoded. Non-object elements (e.g. `null`,
+/// primitives) decode to `JsonRpcMessage::default()`.
 pub fn parse_message(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), CodecReadError> {
-    let text = String::from_utf8_lossy(raw);
-    let value = match first_json_value(text.as_bytes()) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(CodecReadError::Syntax(
-                "unexpected end of JSON input".to_owned(),
-            ))
-        }
-        Err(e) => return Err(CodecReadError::Syntax(e)),
-    };
-    // `value` is a sub-slice of `text` on char boundaries (JSON structural bytes are ASCII).
-    let start = value.as_ptr() as usize - text.as_ptr() as usize;
-    let value_str = &text[start..start + value.len()];
-
-    if !is_batch(value) {
-        return Ok((vec![decode_message(value_str)], false));
+    let value = first_value(raw).map_err(|err| CodecReadError::Syntax(err.reason))?;
+    let value = RawJson::from_bytes(&raw[value]);
+    let value = value.get();
+    if !is_batch(value.as_bytes()) {
+        return Ok((vec![decode_message(value)], false));
     }
-    let ranges =
-        array_elements(value, MAX_BATCH_REQUESTS).map_err(|()| CodecReadError::BatchTooLarge)?;
-    let msgs = ranges
-        .into_iter()
-        .map(|(s, e)| decode_message(&value_str[s..e]))
-        .collect();
-    Ok((msgs, true))
+    let elements = array_elements(value.as_bytes(), MAX_BATCH_REQUESTS)
+        .map_err(|()| CodecReadError::BatchTooLarge)?;
+    let decode = |(start, end)| decode_message(&value[start..end]);
+    Ok((elements.into_iter().map(decode).collect(), true))
 }
 
 /// Maximum byte length of a single JSON value read by `StreamCodec` (32 MiB, matching WS limit).
@@ -558,15 +535,14 @@ where
         &self,
         cancel: CancellationToken,
         timeout: Option<Duration>,
-        encoded: String,
+        mut encoded: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), RpcCallError>> {
         Box::pin(async move {
             if let Some(err) = self.failed() {
                 return Err(err);
             }
             // Newline-terminated like Go's stream encoder.
-            let mut bytes = encoded.into_bytes();
-            bytes.push(b'\n');
+            encoded.push(b'\n');
 
             let dur = timeout.unwrap_or(self.write_timeout);
             let write_res = tokio::select! {
@@ -580,7 +556,7 @@ where
                             "connection closed",
                         ));
                     };
-                    w.write_all(&bytes).await?;
+                    w.write_all(&encoded).await?;
                     w.flush().await
                 }) => match res {
                     Ok(Ok(())) => Ok(()),
@@ -620,16 +596,15 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    fn read_batch(&self) -> BoxFuture<'_, Result<(Vec<JsonRpcMessage>, bool), CodecReadError>> {
+    fn read_message(&self) -> BoxFuture<'_, Result<Vec<u8>, CodecReadError>> {
         Box::pin(async move {
-            let raw = tokio::select! {
-                _ = self.close_token.cancelled() => return Err(CodecReadError::Eof),
+            tokio::select! {
+                _ = self.close_token.cancelled() => Err(CodecReadError::Eof),
                 res = async {
                     let mut r = self.reader.lock().await;
                     read_next_json_value(&mut r).await
-                } => res?,
-            };
-            parse_message(&raw)
+                } => res,
+            }
         })
     }
 
