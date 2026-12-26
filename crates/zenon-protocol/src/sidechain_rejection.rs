@@ -140,7 +140,8 @@ pub fn rememberable(detailed: &DetailedMomentum, cause: &ProtocolError) -> bool 
 ///    When `detailed.momentum.content.0.is_empty()`, `MChangesHashInvalid` IS committed and poisons
 ///    `rejected_candidates`!
 /// 4. V1 momentum (`version == 1`) carrying non-zero `NextFusionPrice` / `NextWorkPrice`
-///    (excluded from V1 `Momentum.compute_hash()`).
+///    (excluded from V1 `Momentum.compute_hash()`). The verifier reports them as data that must
+///    be zero.
 /// 5. Account-blocks over the content byte bound: their size includes fields no hash covers.
 /// 6. Any other content or recency verdict on account-blocks that are not what the momentum
 ///    lists (`wrapIfBodyTampered`).
@@ -170,6 +171,7 @@ pub fn is_uncommitted_body_error(detailed: &DetailedMomentum, err: &ProtocolErro
         VerifierError::MFusionPriceMismatch { .. } | VerifierError::MWorkPriceMismatch { .. } => {
             is_v1 || body_tampered(detailed)
         }
+        VerifierError::MDataMustBeZero => is_v1 && detailed.momentum.data.is_empty(),
         VerifierError::MContentTooBig => content_oversized(detailed) || body_tampered(detailed),
         VerifierError::MStaleAcknowledgement { .. } => body_tampered(detailed),
         _ => false,

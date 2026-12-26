@@ -70,6 +70,20 @@ struct EmbeddedReceiveBoundKey {
     momentum_height: u64,
 }
 
+impl EmbeddedReceiveBoundKey {
+    /// The key of `block` in the momentum at `momentum_height` that extends `frontier`.
+    fn new(frontier: HashHeight, momentum_height: u64, block: &AccountBlock) -> Self {
+        Self {
+            frontier,
+            address: block.address,
+            previous: block.previous(),
+            ack: block.momentum_acknowledged,
+            from_block_hash: block.from_block_hash,
+            momentum_height,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EmbeddedReceivePatchKey {
     bound: EmbeddedReceiveBoundKey,
@@ -88,6 +102,27 @@ struct EmbeddedReceiveBoundEntry {
     soft_changes_hash: Hash,
     soft_hash: Hash,
     soft_retry_after: Option<Instant>,
+}
+
+impl EmbeddedReceiveBoundEntry {
+    /// Until when `block` must wait, if executing it again is still cooling down. `cached` tells
+    /// whether its patch is at hand, which spares the execution.
+    fn wait_until(
+        &self,
+        block: &AccountBlock,
+        now: Instant,
+        cached: impl FnOnce() -> bool,
+    ) -> Option<Instant> {
+        if !self.has_deterministic
+            && self.has_soft_mismatch
+            && (block.changes_hash != self.soft_changes_hash || block.hash != self.soft_hash)
+        {
+            if let Some(until) = self.soft_retry_after.filter(|until| now < *until) {
+                return Some(until);
+            }
+        }
+        self.retry_after.filter(|until| now < *until && !cached())
+    }
 }
 
 struct EmbeddedReceiveCacheInner {
@@ -346,17 +381,6 @@ impl ChainBridgeImpl {
         if momentums.is_empty() {
             return (0, false, Some(ProtocolError::msg("no momentums to insert")));
         }
-        for (index, detailed) in momentums.iter().enumerate() {
-            if let Err(err) = validate_prefetched_blocks(detailed) {
-                zerror!(
-                    target: targets::PROTOCOL,
-                    reason = %err,
-                    index = index,
-                    "malformed prefetched account-blocks"
-                );
-                return (index, false, Some(err));
-            }
-        }
 
         // Every candidate must extend the one before it.
         let batch = momentums;
@@ -536,8 +560,14 @@ impl ChainBridgeImpl {
                 return (start, Some(err));
             }
 
+            // A branch that has to wait costs neither a signature check nor a rollback.
+            if let Some((index, err)) = self.first_cooling_down(momentums) {
+                return (index + start, Some(err));
+            }
+
             // Pre-rollback consensus checks:
-            // 1. Every candidate must be internally consistent.
+            // 1. Every candidate must be internally consistent, up to the first one the branch
+            //    replaces ours without. Past that a failure only ends the import.
             for (index, detailed) in momentums.iter().enumerate() {
                 let pv = pv_slice.and_then(|s| s.get(index));
                 if let Err(err) =
@@ -549,6 +579,9 @@ impl ChainBridgeImpl {
                         momentum_identifier = ?detailed.momentum.identifier(),
                         "side-chain momentum failed static verification"
                     );
+                    if index > 0 && momentums[index - 1].momentum.height > our_frontier.height {
+                        break;
+                    }
                     return (
                         index + start,
                         Some(self.reject_if_validation(
@@ -559,20 +592,14 @@ impl ChainBridgeImpl {
                 }
             }
             // 2. Head state-dependent checks against the store at target.
-            if let Err(err) = self.verifier.momentum(&without_plasma(&momentums[0])) {
+            if let Err(err) = self.verify_momentum(&momentums[0]) {
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     momentum_identifier = ?head.identifier(),
                     "side-chain head failed verification"
                 );
-                return (
-                    start,
-                    Some(self.reject_if_validation(
-                        &momentums[0],
-                        validation_failure(ProtocolError::from(err)),
-                    )),
-                );
+                return (start, Some(self.reject_if_validation(&momentums[0], err)));
             }
             // 3. Head producer check against the election at target.
             match self
@@ -777,86 +804,17 @@ impl ChainBridgeImpl {
                     Some(ProtocolError::msg("frontier momentum store missing")),
                 );
             };
-            let max_content = match verifier::max_momentum_content_with_params(
-                &frontier_store,
-                self.supervisor.params(),
-            ) {
-                Ok(max) => max,
-                Err(err) => return (index, index, Some(ProtocolError::from(err))),
-            };
-            if (supplied.account_blocks.len() as u64) > max_content {
-                zinfo!(
-                    target: targets::PROTOCOL,
-                    num_blocks = supplied.account_blocks.len(),
-                    max = max_content,
-                    momentum_identifier = ?supplied.momentum.identifier(),
-                    "refusing momentum with too many account-blocks"
-                );
-                return (
-                    index,
-                    index,
-                    Some(validation_failure(ProtocolError::from(
-                        VerifierError::MContentTooBig,
-                    ))),
-                );
-            }
-
             let mut candidate = supplied.momentum.clone();
             candidate.ensure_cache();
-            if let Err(err) = verifier::momentum_static_with_preverified(Some(&candidate), pv) {
+            if let Err(err) = self.check_before_execution(supplied, &candidate, &frontier_store, pv)
+            {
                 zinfo!(
                     target: targets::PROTOCOL,
                     reason = %err,
                     momentum_identifier = ?candidate.identifier(),
-                    "momentum failed static verification"
+                    "momentum refused before execution"
                 );
-                return (
-                    index,
-                    index,
-                    Some(validation_failure(ProtocolError::from(err))),
-                );
-            }
-            if let Err(err) = verifier::momentum_timestamp_at(
-                &candidate,
-                &frontier_store,
-                self.supervisor.params().clock.now(),
-            ) {
-                return (
-                    index,
-                    index,
-                    Some(validation_failure(ProtocolError::from(err))),
-                );
-            }
-            match self.consensus.verify_momentum_producer(&candidate) {
-                Err(err) => {
-                    zinfo!(
-                        target: targets::PROTOCOL,
-                        reason = %err,
-                        momentum_identifier = ?candidate.identifier(),
-                        "momentum producer check failed"
-                    );
-                    return (
-                        index,
-                        index,
-                        Some(ProtocolError::from(verifier::internal_error(err))),
-                    );
-                }
-                Ok(false) => {
-                    zinfo!(
-                        target: targets::PROTOCOL,
-                        momentum_identifier = ?candidate.identifier(),
-                        producer = %candidate.producer(),
-                        "momentum not signed by the elected producer"
-                    );
-                    return (
-                        index,
-                        index,
-                        Some(validation_failure(ProtocolError::from(
-                            VerifierError::MProducerInvalid,
-                        ))),
-                    );
-                }
-                Ok(true) => {}
+                return (index, index, Some(self.header_first(supplied, err)));
             }
 
             let mut detailed = DetailedMomentum {
@@ -906,10 +864,134 @@ impl ChainBridgeImpl {
                         );
                     }
                 }
-                return (index, index, Some(err));
+                return (index, index, Some(self.header_first(supplied, err)));
             }
         }
         (0, momentums.len(), None)
+    }
+
+    /// Checks of the next momentum that need none of its account-blocks executed.
+    fn check_before_execution(
+        &self,
+        supplied: &DetailedMomentum,
+        candidate: &Momentum,
+        frontier_store: &MomentumStore<Arc<PinnedStagedView>>,
+        preverified: Option<&PreverifiedMomentum>,
+    ) -> Result<(), ProtocolError> {
+        let verdict = |err| validation_failure(ProtocolError::from(err));
+        let params = self.supervisor.params();
+        let max_content = verifier::max_momentum_content_with_params(frontier_store, params)?;
+        if supplied.momentum.content.len() as u64 > max_content {
+            return Err(verdict(VerifierError::MContentTooBig));
+        }
+        validate_prefetched_blocks(supplied)?;
+        verifier::momentum_static_with_preverified(Some(candidate), preverified)
+            .map_err(verdict)?;
+        verifier::momentum_timestamp_at(candidate, frontier_store, params.clock.now())
+            .map_err(verdict)?;
+        match self.consensus.verify_momentum_producer(candidate) {
+            Err(err) => Err(ProtocolError::from(verifier::internal_error(err))),
+            Ok(false) => Err(verdict(VerifierError::MProducerInvalid)),
+            Ok(true) => Ok(()),
+        }
+    }
+
+    /// Checks the header of `supplied`, then the account-blocks served with it, against the
+    /// momentum it extends (go-zenon-v1 `VerifyMomentum`).
+    fn verify_momentum(&self, supplied: &DetailedMomentum) -> Result<(), ProtocolError> {
+        let Err(body) = validate_prefetched_blocks(supplied) else {
+            return self
+                .verifier
+                .momentum(&without_plasma(supplied))
+                .map_err(|err| validation_failure(ProtocolError::from(err)));
+        };
+        let header = DetailedMomentum {
+            momentum: supplied.momentum.clone(),
+            account_blocks: Vec::new(),
+        };
+        match self.verifier.momentum(&header) {
+            Err(err) if err.is_validation_error() || err.is_internal() => {
+                Err(validation_failure(ProtocolError::from(err)))
+            }
+            // The rest only says that the blocks are missing.
+            _ => Err(body),
+        }
+    }
+
+    /// The failure go-zenon-v1 reports for the next momentum when an import stopped with `err`.
+    ///
+    /// It verifies a momentum in full before it executes a block or looks at the signature. Here
+    /// the cheap checks come first and the verifier last, so that a good momentum is verified
+    /// once, which leaves the order to be settled for a bad one.
+    fn header_first(&self, supplied: &DetailedMomentum, err: ProtocolError) -> ProtocolError {
+        if err.is_canonical_state_uncertain() || err.is_unimplemented_spork() {
+            return err;
+        }
+        match self.verify_momentum(supplied) {
+            Err(first)
+                if first.is_validation_tagged()
+                    || first.is_uncommitted_body()
+                    || first
+                        .verifier_error()
+                        .is_some_and(VerifierError::is_internal) =>
+            {
+                first
+            }
+            _ => err,
+        }
+    }
+
+    fn receive_patch_key(
+        &self,
+        bound: EmbeddedReceiveBoundKey,
+        block: &AccountBlock,
+    ) -> EmbeddedReceivePatchKey {
+        let previous = self.chain.get_patch(block.address, block.previous());
+        EmbeddedReceivePatchKey {
+            bound,
+            prev_patch_hash: previous.map_or(Hash::ZERO, |patch| patch.hash()),
+            changes_hash: block.changes_hash,
+            hash: block.hash,
+        }
+    }
+
+    /// The first momentum of a branch with an embedded receive that is cooling down, and why it
+    /// has to wait.
+    fn first_cooling_down(
+        &self,
+        momentums: &[Arc<DetailedMomentum>],
+    ) -> Option<(usize, ProtocolError)> {
+        momentums.iter().enumerate().find_map(|(index, detailed)| {
+            let momentum = &detailed.momentum;
+            let mut receives = detailed
+                .account_blocks
+                .iter()
+                .filter(|block| block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE);
+            receives.find_map(|block| {
+                let bound =
+                    EmbeddedReceiveBoundKey::new(momentum.previous(), momentum.height, block);
+                let entry = self.embedded_receives.get_bound(&bound)?;
+                let differs = block.changes_hash != entry.changes_hash || block.hash != entry.hash;
+                if entry.has_deterministic && differs {
+                    // Known to be wrong, so there is nothing to wait for.
+                    return None;
+                }
+                let cached = || {
+                    let previous = block.previous();
+                    // The patch before it only exists once the momentum is being imported.
+                    let follows =
+                        |b: &AccountBlock| b.address == block.address && b.identifier() == previous;
+                    detailed.account_blocks.iter().any(follows)
+                        || self
+                            .embedded_receives
+                            .get_patch(&self.receive_patch_key(bound, block))
+                            .is_some()
+                };
+                let until =
+                    entry.wait_until(block, self.embedded_receives.current_time(), cached)?;
+                Some((index, deferred_receive(block, until)))
+            })
+        })
     }
 
     /// Applies the momentum's blocks to the pool, then validates and commits
@@ -1023,30 +1105,12 @@ impl ChainBridgeImpl {
             let mut patch_key: Option<EmbeddedReceivePatchKey> = None;
 
             if use_cache {
-                let prev_patch_hash = self
-                    .chain
-                    .get_patch(block.address, block.previous())
-                    .map(|p| p.hash())
-                    .unwrap_or(Hash::ZERO);
-                let bk = EmbeddedReceiveBoundKey {
-                    frontier: frontier_before,
-                    address: block.address,
-                    previous: block.previous(),
-                    ack: block.momentum_acknowledged,
-                    from_block_hash: block.from_block_hash,
-                    momentum_height,
-                };
-                let pk = EmbeddedReceivePatchKey {
-                    bound: bk,
-                    prev_patch_hash,
-                    changes_hash: block.changes_hash,
-                    hash: block.hash,
-                };
+                let bk = EmbeddedReceiveBoundKey::new(frontier_before, momentum_height, block);
+                let pk = self.receive_patch_key(bk, block);
                 bound_key = Some(bk);
                 patch_key = Some(pk);
 
                 if let Some(entry) = self.embedded_receives.get_bound(&bk) {
-                    let now = self.embedded_receives.current_time();
                     if entry.has_deterministic {
                         if block.changes_hash != entry.changes_hash {
                             let err = ProtocolError::wrap(
@@ -1077,32 +1141,14 @@ impl ChainBridgeImpl {
                             );
                             return Err(account_block_failure(momentum_id, block.block_type, err));
                         }
-                    } else if entry.has_soft_mismatch {
-                        if let Some(soft_retry_after) = entry.soft_retry_after {
-                            if now < soft_retry_after
-                                && (block.changes_hash != entry.soft_changes_hash
-                                    || block.hash != entry.soft_hash)
-                            {
-                                let cause = ProtocolError::msg(format!(
-                                    "deferring repeated historical reconstruction for failed embedded receive {} until {:?}",
-                                    fmt_account_header(block.header()),
-                                    soft_retry_after
-                                ));
-                                zinfo!(
-                                    target: targets::PROTOCOL,
-                                    account_block_header = ?block.header(),
-                                    retry_after = ?soft_retry_after,
-                                    "deferring repeated historical reconstruction for failed embedded receive"
-                                );
-                                return Err(ProtocolError::import_deferred(
-                                    soft_retry_after,
-                                    Some(cause),
-                                ));
-                            }
-                        }
                     }
 
-                    if let Some(dump) = self.embedded_receives.get_patch(&pk) {
+                    let dump = self.embedded_receives.get_patch(&pk);
+                    let now = self.embedded_receives.current_time();
+                    if let Some(until) = entry.wait_until(block, now, || dump.is_some()) {
+                        return Err(deferred_receive(block, until));
+                    }
+                    if let Some(dump) = dump {
                         if let Err(err) = self
                             .supervisor
                             .verify_block_in_momentum(block, momentum_height)
@@ -1124,21 +1170,6 @@ impl ChainBridgeImpl {
                                 block: block.clone(),
                                 changes: Some(patch),
                             });
-                        }
-                    } else if let Some(retry_after) = entry.retry_after {
-                        if now < retry_after {
-                            let cause = ProtocolError::msg(format!(
-                                "deferring repeated historical reconstruction for embedded receive {} until {:?}",
-                                fmt_account_header(block.header()),
-                                retry_after
-                            ));
-                            zinfo!(
-                                target: targets::PROTOCOL,
-                                account_block_header = ?block.header(),
-                                retry_after = ?retry_after,
-                                "deferring repeated historical reconstruction for embedded receive"
-                            );
-                            return Err(ProtocolError::import_deferred(retry_after, Some(cause)));
                         }
                     }
                 }
@@ -1567,6 +1598,22 @@ pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<
         }
     }
     Ok(())
+}
+
+/// The error for an embedded receive that may not be executed again before `until`.
+fn deferred_receive(block: &AccountBlock, until: Instant) -> ProtocolError {
+    zinfo!(
+        target: targets::PROTOCOL,
+        account_block_header = ?block.header(),
+        retry_after = ?until,
+        "deferring repeated historical reconstruction for embedded receive"
+    );
+    let cause = ProtocolError::msg(format!(
+        "deferring repeated historical reconstruction for embedded receive {} until {:?}",
+        fmt_account_header(block.header()),
+        until
+    ));
+    ProtocolError::import_deferred(until, Some(cause))
 }
 
 fn copy_account_blocks(blocks: &[AccountBlock]) -> Vec<AccountBlock> {
