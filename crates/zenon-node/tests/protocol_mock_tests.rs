@@ -3662,6 +3662,83 @@ fn test_insert_chain_extension_refuses_unsigned_or_non_producer_before_applying_
     }
 }
 
+/// go-zenon-v1 `verifyDetailedAccountBlockCommitments`: a ContractSend that no
+/// ContractReceive of the same momentum emits is refused before any block runs.
+#[tokio::test]
+async fn test_insert_chain_refuses_stray_contract_send_before_applying_blocks() {
+    let z = new_mock_zenon();
+    z.insert_momentums_to(6);
+    let frontier = momentum_at(&z.chain(), 6);
+    let before = snapshot_chain(&z.chain());
+
+    // A block that would run (and enter the pool) if execution came first.
+    let gen_sup = new_supervisor_with_params(Some(z.chain()), Some(z.consensus()), z.params());
+    let mut template = AccountBlock {
+        block_type: BLOCK_TYPE_USER_SEND,
+        address: g::USER1.address,
+        to_address: g::USER2.address,
+        token_standard: ZNN_TOKEN_STANDARD,
+        amount: WireInt::from(7_i64),
+        ..AccountBlock::default()
+    };
+    let user_send = gen_sup
+        .generate_from_template(&mut template, Some(&*kp_signer(&g::USER1)))
+        .unwrap()
+        .block;
+
+    for address in [STAKE_CONTRACT, g::USER3.address] {
+        let mut stray = AccountBlock {
+            version: 1,
+            chain_identifier: frontier.chain_identifier,
+            block_type: BLOCK_TYPE_CONTRACT_SEND,
+            address,
+            to_address: g::USER2.address,
+            height: 1,
+            token_standard: ZNN_TOKEN_STANDARD,
+            ..AccountBlock::default()
+        };
+        stray.hash = stray.compute_hash();
+
+        let mut m = unsigned_momentum(&frontier, frontier.height + 1);
+        m.content = MomentumContent::new(&[user_send.clone(), stray.clone()]);
+        let by_id = HashMap::from([
+            (user_send.identifier(), user_send.clone()),
+            (stray.identifier(), stray),
+        ]);
+        let account_blocks = m
+            .content
+            .0
+            .iter()
+            .map(|h| by_id[&h.identifier()].clone())
+            .collect();
+        let producer = elected_key(&z, m.timestamp_time());
+        let m = signed_by(m, &producer);
+
+        let (guarded, _v, bridge) = new_side_chain_bridge(&z);
+        let candidate = Arc::new(DetailedMomentum {
+            momentum: m,
+            account_blocks,
+        });
+        // The verdict is not remembered, so a second delivery gets the same one.
+        for _ in 0..2 {
+            let (idx, err) = bridge.insert_chain(&[Arc::clone(&candidate)]);
+            let err = err.expect("stray contract send must be refused");
+            assert_eq!(idx, 0);
+            let rejected = uncommitted_body(&err).unwrap_or_else(|| panic!("{err:?}"));
+            assert_eq!(rejected.momentum, candidate.momentum.identifier());
+            assert!(
+                err.to_string()
+                    .contains(&VerifierError::AbTypeInvalidExternal.to_string()),
+                "{err:?}"
+            );
+            assert!(guarded.force_added().is_empty());
+            expect_quarantined_by(Arc::clone(&bridge) as Arc<dyn ChainBridge>, &err, true).await;
+            expect_chain_equals(&z.chain(), &before);
+        }
+    }
+    z.stop_panic();
+}
+
 #[test]
 fn test_insert_chain_extension_with_nil_cached_timestamp_imports_cleanly() {
     let z = new_mock_zenon();

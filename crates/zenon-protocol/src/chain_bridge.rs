@@ -938,60 +938,17 @@ impl ChainBridgeImpl {
             .supervisor
             .params()
             .community_spork_address_renewal_start_height;
-        let contract_receive_rules = detailed.momentum.height >= renewal_start;
-        let mut historical_descendants: HashSet<AccountHeader, RandomState> =
-            HashSet::with_hasher(RandomState::new());
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-            if !contract_receive_rules
-                && block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE
-                && !block.descendant_blocks.is_empty()
-            {
-                for d in &block.descendant_blocks.0 {
-                    if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
-                        historical_descendants.insert(d.header());
-                    }
-                }
-            }
-        }
-        for (idx, block) in detailed.account_blocks.iter().enumerate() {
-            if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
-                continue;
-            }
-            if block.hash.is_zero() {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashMissing,
-                )));
-            }
-            if !contract_receive_rules && historical_descendants.contains(&block.header()) {
-                continue;
-            }
-            let hash_ok = preverified
-                .and_then(|pv| pv.block_flags_for(idx))
-                .and_then(|f| f.hash_result())
-                .unwrap_or_else(|| block.compute_hash() == block.hash);
-            if !hash_ok {
-                return Err(validation_failure(ProtocolError::from(
-                    VerifierError::AbHashInvalid,
-                )));
-            }
-        }
+        verify_account_block_commitments(
+            &detailed.account_blocks,
+            detailed.momentum.height >= renewal_start,
+            preverified,
+        )
+        .map_err(|err| {
+            ProtocolError::uncommitted_body(
+                detailed.momentum.identifier(),
+                validation_failure(ProtocolError::from(err)),
+            )
+        })?;
 
         let mut reconstructed_far_keys: Vec<EmbeddedReceiveBoundKey> = Vec::new();
         let res = self.insert_momentum_body(
@@ -1575,6 +1532,61 @@ pub(crate) fn validate_prefetched_blocks(detailed: &DetailedMomentum) -> Result<
                     fmt_account_header(*header)
                 )),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks what the served account blocks commit to before any of them is
+/// executed (go-zenon-v1 `verifyDetailedAccountBlockCommitments`): each block is
+/// what its hash names, and each `ContractSend` is emitted by a
+/// `ContractReceive` of the same embedded contract in `blocks`, once.
+pub(crate) fn verify_account_block_commitments(
+    blocks: &[AccountBlock],
+    contract_receive_rules: bool,
+    preverified: Option<&PreverifiedMomentum>,
+) -> Result<(), VerifierError> {
+    let hash_ok = |idx: usize, block: &AccountBlock| {
+        preverified
+            .and_then(|pv| pv.block_flags_for(idx))
+            .and_then(|f| f.hash_result())
+            .unwrap_or_else(|| block.compute_hash() == block.hash)
+    };
+
+    let mut descendants: HashSet<AccountHeader, RandomState> =
+        HashSet::with_hasher(RandomState::new());
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type == BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        if !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if block.block_type == BLOCK_TYPE_CONTRACT_RECEIVE {
+            for d in &block.descendant_blocks.0 {
+                if d.block_type == BLOCK_TYPE_CONTRACT_SEND && d.address == block.address {
+                    descendants.insert(d.header());
+                }
+            }
+        }
+    }
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.block_type != BLOCK_TYPE_CONTRACT_SEND {
+            continue;
+        }
+        if block.hash.is_zero() {
+            return Err(VerifierError::AbHashMissing);
+        }
+        let emitted = is_embedded_address(block.address) && descendants.remove(&block.header());
+        // Below the rule height an emitted send may differ from what its hash names.
+        if (!emitted || contract_receive_rules) && !hash_ok(idx, block) {
+            return Err(VerifierError::AbHashInvalid);
+        }
+        if !emitted {
+            return Err(VerifierError::AbTypeInvalidExternal);
         }
     }
     Ok(())
