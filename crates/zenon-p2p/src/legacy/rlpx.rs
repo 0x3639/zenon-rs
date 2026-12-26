@@ -305,8 +305,8 @@ impl EncHandshake {
     fn decode_auth_resp(&mut self, auth_resp: &[u8], prv: &SigningKey) -> Result<(), P2pError> {
         let msg = decrypt(prv, auth_resp)
             .map_err(|e| P2pError::other(format!("could not decrypt auth response ({e})")))?;
-        if msg.len() < AUTH_RESP_LEN {
-            return Err(P2pError::other("short auth response"));
+        if msg.len() != AUTH_RESP_LEN {
+            return Err(P2pError::other("wrong auth response length"));
         }
         self.resp_nonce
             .copy_from_slice(&msg[PUB_LEN..PUB_LEN + SHA_LEN]);
@@ -372,8 +372,8 @@ pub(crate) fn decode_auth_msg(
 
     let msg = decrypt(prv, auth)
         .map_err(|e| P2pError::other(format!("could not decrypt auth message ({e})")))?;
-    if msg.len() < AUTH_MSG_LEN {
-        return Err(P2pError::other("short auth message"));
+    if msg.len() != AUTH_MSG_LEN {
+        return Err(P2pError::other("wrong auth message length"));
     }
 
     let mut init_nonce = [0u8; 32];
@@ -394,6 +394,11 @@ pub(crate) fn decode_auth_msg(
     let recovered = secp256k1_recover_pubkey(&signed_msg, &msg[..SIG_LEN])
         .map_err(|e| P2pError::other(format!("auth sig recovery failed: {e}")))?;
     let remote_random_pub = import_public_key(&recovered)?;
+    // Any signature recovers some key. That it is the initiator's, only its hash tells.
+    let key_hash = &msg[SIG_LEN..SIG_LEN + SHA_LEN];
+    if !ct_eq(&keccak256(&[&recovered[1..]]), key_hash) {
+        return Err(P2pError::other("initiator ephemeral key hash mismatch"));
+    }
 
     Ok(EncHandshake {
         initiator: false,
@@ -512,15 +517,10 @@ fn update_mac(mac: &mut Sha3_256, block: &Aes256, seed: &[u8]) -> [u8; 16] {
     out
 }
 
-fn ct_eq_16(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != 16 || b.len() != 16 {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+/// Compares in a time that depends on the lengths only.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let diff = a.iter().zip(b).fold(0, |diff, (a, b)| diff | (a ^ b));
+    a.len() == b.len() && diff == 0
 }
 
 #[inline]
@@ -659,7 +659,7 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
 
         // Verify header MAC BEFORE checking frame size.
         let should_mac = update_mac(&mut self.ingress_mac, &self.mac_cipher, &headbuf[..16]);
-        if !ct_eq_16(&should_mac, &headbuf[16..32]) {
+        if !ct_eq(&should_mac, &headbuf[16..32]) {
             return Err(P2pError::other("bad header MAC"));
         }
 
@@ -683,7 +683,7 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
         let mut fmac_wire = [0u8; 16];
         self.reader.read_exact(&mut fmac_wire).await?;
         let should_fmac = update_mac(&mut self.ingress_mac, &self.mac_cipher, &fmacseed[..]);
-        if !ct_eq_16(&should_fmac, &fmac_wire) {
+        if !ct_eq(&should_fmac, &fmac_wire) {
             return Err(P2pError::other("bad frame MAC"));
         }
 
@@ -1600,6 +1600,57 @@ mod tests {
             "err={err}"
         );
         resp_task.await.unwrap();
+    }
+
+    /// Which fields of the two handshake messages the receiving side checks. The expectations are
+    /// the answers of Go `DoEncHandshakeServer` and `DoEncHandshakeClient`.
+    #[test]
+    fn handshake_messages_are_checked_field_by_field() {
+        type Edit = fn(&mut Vec<u8>);
+        let (key, dialer_key) = (generate_key(), generate_key());
+        let altered = |sealed: &[u8], to: &SigningKey, edit: Edit| {
+            let mut plain = decrypt(to, sealed).unwrap();
+            edit(&mut plain);
+            ecies_encrypt(to.verifying_key(), &plain, &[], &[]).unwrap()
+        };
+        let mut dialer = EncHandshake::new_initiator(privkey_id(&key)).unwrap();
+        let auth = dialer.auth_msg(&dialer_key, None).unwrap();
+        let answer = decode_auth_msg(&key, None, &auth).unwrap();
+        let resp = answer.auth_resp(None).unwrap();
+
+        let auth_edits: [(&str, Edit, bool); 12] = [
+            ("untouched", |_| {}, true),
+            ("signature, r", |m| m[5] ^= 1, false),
+            ("signature, s", |m| m[40] ^= 1, false),
+            ("signature, v", |m| m[64] ^= 1, false),
+            ("signature, v out of range", |m| m[64] = 4, false),
+            ("key hash, first byte", |m| m[65] ^= 1, false),
+            ("key hash, last byte", |m| m[96] ^= 1, false),
+            ("static key", |m| m[160] ^= 1, false),
+            ("nonce", |m| m[161] ^= 1, false),
+            ("token flag", |m| m[193] ^= 1, true),
+            ("a byte less", |m| m.truncate(193), false),
+            ("a byte more", |m| m.push(0), false),
+        ];
+        let got = auth_edits.map(|(name, edit, _)| {
+            let auth = altered(&auth, &key, edit);
+            (name, decode_auth_msg(&key, None, &auth).is_ok())
+        });
+        assert_eq!(got, auth_edits.map(|(name, _, valid)| (name, valid)));
+
+        let resp_edits: [(&str, Edit, bool); 6] = [
+            ("untouched", |_| {}, true),
+            ("ephemeral key", |m| m[63] ^= 1, false),
+            ("nonce", |m| m[64] ^= 1, true),
+            ("token flag", |m| m[96] ^= 1, true),
+            ("a byte less", |m| m.truncate(96), false),
+            ("a byte more", |m| m.push(0), false),
+        ];
+        let got = resp_edits.map(|(name, edit, _)| {
+            let resp = altered(&resp, &dialer_key, edit);
+            (name, dialer.decode_auth_resp(&resp, &dialer_key).is_ok())
+        });
+        assert_eq!(got, resp_edits.map(|(name, _, valid)| (name, valid)));
     }
 
     #[tokio::test]
