@@ -268,7 +268,7 @@ func (w *vecWriter) request() string {
 	w.id++
 	method := w.or("POST", "GET", "GET", "HEAD", "PUT", "OPTIONS", "CONNECT", "PRI", "post", "", "PO\tST", "P\xd6ST", "\r\nPOST")
 	target := w.or("/", "/skip", "/skip", "/skip", "*", "*", "/a?b=c", "http://other:1/x", "//", "x", "", "/%zz", "/\xfc", "/a b", "h:1")
-	version := w.or("HTTP/1.1", "HTTP/1.0", "HTTP/1.0", "HTTP/1.0", "HTTP/2.0", "HTTP/1.2", "HTTP/1.10", "http/1.1", "", "HTTP/1.1 ", "HTTP/0.9")
+	version := w.or("HTTP/1.1", "HTTP/1.0", "HTTP/1.0", "HTTP/1.0", "HTTP/2.0", "HTTP/1.2", "HTTP/1.10", "http/1.1", "", "HTTP/1.1 ", "HTTP/0.9", "HTTP/0.0", "HTTP/0.0")
 	if w.chance(w.oddity / 2) {
 		method, target = "OPTIONS", "*"
 	}
@@ -464,6 +464,18 @@ func vecFramingPicked() []*vecFraming {
 	add("Trailer: Content-Length without chunks", strings.Replace(next, "Host:", "Trailer: Content-Length\r\nHost:", 1)+next)
 	add("Trailer: Content-Length and a coding that is not known",
 		strings.NewReplacer("Host:", "Trailer: Content-Length\r\nHost:", "chunked", "gzip").Replace(head)+next)
+	// Go reads the body of a request without a version as that of HTTP/1.1, before it refuses it.
+	for _, version := range []string{"HTTP/0.0", "HTTP/0.1", "HTTP/0.9", "HTTP/1.0", "HTTP/2.0"} {
+		old := func(request string) string { return strings.Replace(request, "HTTP/1.1", version, 1) + next }
+		add(version, old(next))
+		add(version+" without a host", old("GET / HTTP/1.1\r\n\r\n"))
+		add(version+" in chunks", old(head+data+"0\r\n\r\n"))
+		add(version+" with a coding that is not known", old("GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"))
+		add(version+" with two codings", old("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"))
+		add(version+" with a wrong length", old("GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n"))
+		add(version+" with a refused trailer", old("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTrailer: Content-Length\r\n\r\n0\r\n\r\n"))
+		add(version+" with a refused trailer without chunks", old("POST / HTTP/1.1\r\nTrailer: Content-Length\r\n\r\n"))
+	}
 	add("an HTTP/2 preface", "PRI * HTTP/2.0\r\n\r\n"+next)
 	add("an HTTP/2 preface with headers", "PRI * HTTP/2.0\r\nHost: localhost\r\n\r\n"+next)
 	add("the rest of an HTTP/2 preface", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")

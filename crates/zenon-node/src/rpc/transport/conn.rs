@@ -494,8 +494,8 @@ fn check_head(head: &Head) -> Result<(), ReadErr> {
 }
 
 /// Go `transferReader.parseTransferEncoding` (`net/http/transfer.go`): `Transfer-Encoding` is
-/// removed from the request headers and ignored on HTTP/1.0 (Go issue 12785); on HTTP/1.1 at
-/// most ONE `Transfer-Encoding` field is accepted and its value must be exactly `chunked`
+/// removed from the request headers and ignored on HTTP/1.0 (Go issue 12785); on HTTP/1.1, and on
+/// HTTP/0.0, which Go reads as 1.1 here, at most ONE field is accepted and it must say `chunked`
 /// (ASCII case-insensitive). Anything else — two fields (even `chunked` twice), a coding list
 /// such as `gzip, chunked`, or a lone non-`chunked` coding — is Go's `unsupportedTEError`,
 /// answered with `501 Not Implemented`.
@@ -513,7 +513,7 @@ fn take_transfer_encoding(head: &mut Head) -> Result<bool, ReadErr> {
         .get(header::TRANSFER_ENCODING)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"));
     head.headers.remove(header::TRANSFER_ENCODING);
-    if head.version != Version::HTTP_11 {
+    if head.version != Version::HTTP_11 && head.proto != (0, 0) {
         return Ok(false);
     }
     if fields != 1 || !chunked {
