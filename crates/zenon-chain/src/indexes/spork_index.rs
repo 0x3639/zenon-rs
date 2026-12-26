@@ -283,7 +283,7 @@ impl SporkIndex {
             else {
                 continue;
             };
-            let spork = try_parse_spork_info(&val)?;
+            let spork = parse_spork_record(&key_id, &val)?;
             let cache_active_height = if spork.activated {
                 find_cache_active_height(view, &key_id, frontier_height)?
             } else {
@@ -439,7 +439,7 @@ fn parse_spork_patch(patch: &Patch) -> Result<Vec<(Hash, Option<Spork>)>, ChainE
     for (key, val) in patch.iter() {
         if let Some(key_id) = parse_spork_storage_key(key) {
             let spork = match val {
-                Some(bytes) if !bytes.is_empty() => Some(try_parse_spork_info(bytes)?),
+                Some(bytes) if !bytes.is_empty() => Some(parse_spork_record(&key_id, bytes)?),
                 _ => None,
             };
             parsed.push((key_id, spork));
@@ -498,6 +498,18 @@ fn check_entries_implemented<'a>(
         }
     }
     (just_now, unimplemented)
+}
+
+/// Decodes the spork stored under `key_id`, which has to be its own id.
+fn parse_spork_record(key_id: &Hash, data: &[u8]) -> Result<Spork, ChainError> {
+    let spork = try_parse_spork_info(data)?;
+    if spork.id != *key_id {
+        return Err(ChainError::Other(format!(
+            "chain: invalid spork record encoding: key id {key_id} != payload id {}",
+            spork.id
+        )));
+    }
+    Ok(spork)
 }
 
 fn try_parse_spork_info(data: &[u8]) -> Result<Spork, ChainError> {
@@ -616,6 +628,39 @@ mod tests {
         assert!(!idx.is_spork_active(&htlc, 94));
         assert!(idx.is_spork_active(&htlc, 95));
         assert!(idx.is_spork_active(&htlc, 100));
+    }
+
+    #[test]
+    fn spork_stored_under_another_id_is_refused() {
+        let (key, id) = (HTLC_SPORK.spork_id, DYNAMIC_PLASMA_SPORK.spork_id);
+        let refused =
+            format!("chain: invalid spork record encoding: key id {key} != payload id {id}");
+        let mut patch = Patch::new();
+        patch.put(&spork_nom_key(key), &make_spork(id, true, 0).data());
+
+        let idx = SporkIndex::default();
+        idx.apply_patch(1, &Patch::new()).unwrap();
+        assert_eq!(idx.apply_patch(2, &patch).unwrap_err().to_string(), refused);
+        assert_eq!(idx.frontier_height(), 1);
+        assert!(idx.enforced_spork_ids_at(2).is_empty());
+
+        let mut ts = TestStore::open();
+        ts.store
+            .stage_momentum(MomentumCommitInput {
+                identifier: HashHeight::new(Hash::new(b"m1"), 1),
+                momentum_proto: vec![],
+                nom_patch: patch,
+                chain_cache_patch: Patch::new(),
+                consensus_ops: vec![],
+                meta_ops: vec![],
+            })
+            .unwrap();
+        ts.store.drain().unwrap();
+        let view = ts.store.frontier_view();
+        assert_eq!(
+            idx.bootstrap_from_view(&view, 1).unwrap_err().to_string(),
+            refused
+        );
     }
 
     #[test]
