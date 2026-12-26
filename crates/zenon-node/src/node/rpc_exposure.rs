@@ -30,7 +30,8 @@ pub struct ListenerExposure {
 }
 
 /// Computes exposure warnings across a slice of live [`ListenerExposure`] snapshots
-/// (`node.rpcExposureWarnings`).
+/// (`node.rpcExposureWarnings`). The HTTP server trims its CORS origins and virtual hosts, the
+/// WebSocket server does not trim its origins.
 pub fn compute_rpc_exposure_warnings(exposures: &[ListenerExposure]) -> Vec<RpcExposureWarning> {
     let mut warnings = Vec::new();
     for e in exposures {
@@ -46,14 +47,14 @@ pub fn compute_rpc_exposure_warnings(exposures: &[ListenerExposure]) -> Vec<RpcE
                     val: addr.to_string(),
                 });
             }
-            if has_wildcard(&e.cors) {
+            if e.cors.iter().any(|entry| entry.trim() == "*") {
                 warnings.push(RpcExposureWarning {
                     msg: "HTTP-RPC accepts any browser origin",
                     key: "cors",
                     val: "*".to_string(),
                 });
             }
-            if has_wildcard(&e.vhosts) {
+            if e.vhosts.iter().any(|entry| entry.trim() == "*") {
                 warnings.push(RpcExposureWarning {
                     msg: "HTTP-RPC answers any Host header, so a page that rebinds a DNS name to this address is same-origin with it",
                     key: "vhosts",
@@ -69,7 +70,7 @@ pub fn compute_rpc_exposure_warnings(exposures: &[ListenerExposure]) -> Vec<RpcE
                     val: addr.to_string(),
                 });
             }
-            if has_wildcard(&e.origins) {
+            if e.origins.iter().any(|entry| entry == "*") {
                 warnings.push(RpcExposureWarning {
                     msg: "WS-RPC accepts any browser origin",
                     key: "origins",
@@ -81,7 +82,28 @@ pub fn compute_rpc_exposure_warnings(exposures: &[ListenerExposure]) -> Vec<RpcE
     warnings
 }
 
-/// Returns `true` if `list` contains the exact wildcard `"*"`.
-pub fn has_wildcard(list: &[String]) -> bool {
-    list.iter().any(|item| item == "*")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wildcard_is_warned_about_where_it_counts() {
+        let star = |entry: &str| vec!["localhost".to_owned(), entry.to_owned()];
+        let keys = |entry: &str| -> Vec<&'static str> {
+            let listener = ListenerExposure {
+                addr: Some(([127, 0, 0, 1], 1).into()),
+                http_on: true,
+                ws_on: true,
+                cors: star(entry),
+                vhosts: star(entry),
+                origins: star(entry),
+            };
+            let warnings = compute_rpc_exposure_warnings(&[listener]);
+            warnings.into_iter().map(|warning| warning.key).collect()
+        };
+        assert_eq!(keys("*"), ["cors", "vhosts", "origins"]);
+        // The HTTP server trims its entries, the WebSocket server takes them as they are.
+        assert_eq!(keys(" *\t"), ["cors", "vhosts"]);
+        assert!(keys("*.example").is_empty());
+    }
 }
