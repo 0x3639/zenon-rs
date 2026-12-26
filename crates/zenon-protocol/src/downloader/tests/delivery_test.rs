@@ -6,21 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use super::*;
 use crate::clock::SteppedClock;
 use crate::downloader::delivery::match_reply;
-use crate::downloader::{
-    BlockRequest, CachedBlock, HeaderSlot, Session, Window, BLOCK_CACHE_LIMIT, BLOCK_SOFT_TTL,
-};
+use crate::downloader::{BlockRequest, HeaderSlot, Session, Window, BLOCK_SOFT_TTL};
 
 /// A session of `peers[0]` with every hash of `chain` queued. No task runs it.
-struct Fixture {
-    sim: Sim,
-    clock: Arc<SteppedClock>,
-    chain: Vec<Detailed>,
+pub(super) struct Fixture {
+    pub(super) sim: Sim,
+    pub(super) clock: Arc<SteppedClock>,
+    pub(super) chain: Vec<Detailed>,
     peers: Vec<&'static str>,
     next_request: AtomicU64,
 }
 
 impl Fixture {
-    fn new(queued: usize, peers: &[&'static str]) -> Self {
+    pub(super) fn new(queued: usize, peers: &[&'static str]) -> Self {
         let clock = SteppedClock::new();
         let now = clock.now_fn();
         Self::with_now(queued, peers, clock, now)
@@ -78,7 +76,7 @@ impl Fixture {
     }
 
     /// Records a request to `id` for the momentums at `indexes`, as the session does.
-    fn dispatch(&self, id: &str, indexes: &[usize]) -> u64 {
+    pub(super) fn dispatch(&self, id: &str, indexes: &[usize]) -> u64 {
         let request = self.next_request.fetch_add(1, Ordering::SeqCst);
         let hashes: Vec<Hash> = indexes.iter().map(|&i| self.hash(i)).collect();
         self.window(|window| {
@@ -99,23 +97,23 @@ impl Fixture {
         request
     }
 
-    fn window<R>(&self, read: impl FnOnce(&mut Window) -> R) -> R {
+    pub(super) fn window<R>(&self, read: impl FnOnce(&mut Window) -> R) -> R {
         let mut state = self.sim.downloader.state.lock();
         read(&mut state.session.as_mut().expect("session").window)
     }
 
-    fn hash(&self, index: usize) -> Hash {
+    pub(super) fn hash(&self, index: usize) -> Hash {
         self.chain[index].momentum.hash
     }
 
-    fn pick(&self, indexes: &[usize]) -> Vec<Detailed> {
+    pub(super) fn pick(&self, indexes: &[usize]) -> Vec<Detailed> {
         indexes
             .iter()
             .map(|&i| Arc::clone(&self.chain[i]))
             .collect()
     }
 
-    fn deliver(&self, id: &str, blocks: &[Detailed]) -> usize {
+    pub(super) fn deliver(&self, id: &str, blocks: &[Detailed]) -> usize {
         self.sim.downloader.deliver_blocks(id, blocks).0
     }
 
@@ -150,7 +148,7 @@ impl Fixture {
 
     #[track_caller]
     fn expect_not_cached(&self, index: usize, what: &str) {
-        let cached = self.window(|window| window.cache.contains_key(&self.hash(index)));
+        let cached = self.window(|window| window.cache.contains(&self.hash(index)));
         assert!(!cached, "{what}: momentum {index} is cached");
     }
 
@@ -587,6 +585,7 @@ async fn forger_is_out_before_it_is_disconnected() {
                 let window = &state.session.as_ref().expect("session").window;
                 let from_helper = window
                     .cache
+                    .blocks()
                     .values()
                     .filter(|cached| &*cached.deliverer == "helper")
                     .count();
@@ -682,44 +681,4 @@ async fn genesis_is_never_requested_nor_blamed() {
     for id in &f.peers {
         f.sim.expect_untouched(id, "genesis in a reply");
     }
-}
-
-/// A full cache gives up its highest momentums for a lower one, and refuses one above all it
-/// holds. The next momentum to import always fits. What was evicted stays queued.
-#[tokio::test]
-async fn full_cache_evicts_the_highest_first() {
-    let mut window = Window::default();
-    let dm = &chain_of(1, 0)[0];
-    let hash_at = |height: u64| fake_hash(2, height);
-    // Heights 10, 12, 14, ...
-    let heights: Vec<u64> = (0..BLOCK_CACHE_LIMIT as u64).map(|i| 10 + 2 * i).collect();
-    for &height in &heights {
-        assert!(window.queue_hash(hash_at(height), height));
-        window.cache.insert(
-            hash_at(height),
-            CachedBlock {
-                dm: Arc::clone(dm),
-                deliverer: Arc::from("peer"),
-            },
-        );
-    }
-    let highest = heights[heights.len() - 1];
-
-    assert!(!window.reserve_cache(highest + 1, false));
-    assert_eq!(window.cache.len(), BLOCK_CACHE_LIMIT, "nothing evicted");
-
-    assert!(window.reserve_cache(11, false));
-    assert_eq!(window.cache.len(), BLOCK_CACHE_LIMIT - 1);
-    assert!(!window.cache.contains_key(&hash_at(highest)));
-    assert!(window.queued.contains_key(&hash_at(highest)));
-    assert!(window.cache.contains_key(&hash_at(highest - 2)));
-
-    window.cache.insert(
-        hash_at(11),
-        CachedBlock {
-            dm: Arc::clone(dm),
-            deliverer: Arc::from("peer"),
-        },
-    );
-    assert!(window.reserve_cache(highest + 1, true), "head of the line");
 }

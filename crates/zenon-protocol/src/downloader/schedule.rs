@@ -5,8 +5,9 @@ use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use zenon_common::types::Hash;
 
+use super::cache::CachedBlock;
 use super::{
-    BlockRequest, CachedBlock, Downloader, State, SyncPeer, Window, BLOCK_CACHE_LIMIT,
+    BlockRequest, Downloader, State, SyncPeer, Window, BLOCK_CACHE_LIMIT, BLOCK_CACHE_MAX_BYTES,
     BLOCK_HARD_TTL, BLOCK_SOFT_TTL, BLOCK_THROTTLE_THRESHOLD, HEAD_OF_LINE_PRIORITY_SLOTS,
     MAX_BLOCK_FETCH, MAX_PEER_MAX_INFLIGHT,
 };
@@ -65,42 +66,6 @@ impl Window {
         self.requests.get(id).map_or(0, Vec::len)
     }
 
-    /// Makes room for a momentum queued at `height` by evicting cached ones above it, highest
-    /// first. When that is not enough nothing is evicted and it reports false, except for the
-    /// next momentum to import, which is always admitted. Evicted hashes stay queued.
-    pub(super) fn reserve_cache(&mut self, height: u64, head_of_line: bool) -> bool {
-        if self.cache.len() < BLOCK_CACHE_LIMIT {
-            return true;
-        }
-        let mut above: Vec<(u64, Hash)> = self
-            .cache
-            .keys()
-            .filter_map(|h| self.queued.get(h).map(|&at| (at, *h)))
-            .filter(|&(at, _)| at > height)
-            .collect();
-        if !head_of_line && self.cache.len() - above.len() >= BLOCK_CACHE_LIMIT {
-            return false;
-        }
-        above.sort_unstable_by_key(|&(at, _)| std::cmp::Reverse(at));
-        for (_, hash) in above {
-            if self.cache.len() < BLOCK_CACHE_LIMIT {
-                break;
-            }
-            self.cache.remove(&hash);
-        }
-        true
-    }
-
-    /// The number of consecutive cached momentums at the front of the queue, `limit` at most,
-    /// and the height of the last.
-    pub(super) fn ready_prefix(&self, limit: usize) -> (usize, u64) {
-        self.order
-            .iter()
-            .take(limit)
-            .take_while(|(_, hash)| self.cache.contains_key(hash))
-            .fold((0, 0), |(count, _), (&height, _)| (count + 1, height))
-    }
-
     /// Takes up to `limit` consecutive cached momentums from the front of the queue and marks
     /// them as importing.
     pub(super) fn take_ready(&mut self, limit: usize) -> Vec<CachedBlock> {
@@ -109,7 +74,7 @@ impl Window {
             let Some((_, &hash)) = self.order.first_key_value() else {
                 break;
             };
-            let Some(CachedBlock { dm, deliverer }) = self.cache.remove(&hash) else {
+            let Some(cached) = self.cache.remove(&hash) else {
                 break;
             };
             self.order.pop_first();
@@ -118,7 +83,7 @@ impl Window {
             self.hedge.remove(&hash);
             self.retry_on_origin.remove(&hash);
             self.importing.insert(hash);
-            ready.push(CachedBlock { dm, deliverer });
+            ready.push(cached);
         }
         ready
     }
@@ -141,7 +106,7 @@ impl Downloader {
                 } else if age >= BLOCK_SOFT_TTL && !request.hedged {
                     request.hedged = true;
                     for hash in &request.hashes {
-                        if !window.cache.contains_key(hash) {
+                        if !window.cache.contains(hash) {
                             window.hedge.insert(*hash, Arc::clone(id));
                         }
                     }
@@ -228,8 +193,9 @@ impl Downloader {
     ///
     /// The first [`HEAD_OF_LINE_PRIORITY_SLOTS`] positions are never throttled. Positions behind
     /// them are asked for only while the cache is below [`BLOCK_THROTTLE_THRESHOLD`] and has
-    /// room for everything in flight. An origin that has not proved it can serve its own list
-    /// is asked for its first momentums before anybody else is asked for anything.
+    /// room for everything in flight. A momentum that did not fit is asked for again once it
+    /// can. An origin that has not proved it can serve its own list is asked for its first
+    /// momentums before anybody else is asked for anything.
     pub(super) fn schedule_block_fetches(
         &self,
         state: &mut State,
@@ -258,6 +224,7 @@ impl Downloader {
             .take(scan_limit)
             .map(|(&height, &hash)| (height, hash))
             .collect();
+        let no_room = session.window.cache.without_room(&line);
 
         let mut pos = 0;
         while pos < scan_limit {
@@ -269,7 +236,10 @@ impl Downloader {
             let busy = window.cache.len() + window.pending.len();
             let (chunk_cap, scan_end) = if head_of_line {
                 (MAX_BLOCK_FETCH, scan_limit.min(HEAD_OF_LINE_PRIORITY_SLOTS))
-            } else if window.cache.len() >= BLOCK_THROTTLE_THRESHOLD || busy >= BLOCK_CACHE_LIMIT {
+            } else if window.cache.len() >= BLOCK_THROTTLE_THRESHOLD
+                || busy >= BLOCK_CACHE_LIMIT
+                || window.cache.bytes() >= BLOCK_CACHE_MAX_BYTES
+            {
                 break;
             } else {
                 (MAX_BLOCK_FETCH.min(BLOCK_CACHE_LIMIT - busy), scan_limit)
@@ -283,7 +253,7 @@ impl Downloader {
             while pos < scan_end && chunk.len() < chunk_cap {
                 let (height, hash) = line[pos];
                 pos += 1;
-                if window.cache.contains_key(&hash) {
+                if window.cache.contains(&hash) || no_room.contains(&hash) {
                     continue;
                 }
                 let slow = window.hedge.get(&hash);

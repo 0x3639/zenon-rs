@@ -752,6 +752,7 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         Arc::new(PanicTxBridge),
         clock.now_fn(),
         rec.handler,
+        None,
     );
     let (app, net) = zenon_p2p::msg_pipe();
     let p = Arc::new(Peer::new(1, 1, StubP2pPeer::new(9), net));

@@ -83,6 +83,7 @@ where
 }
 
 mod integrated {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Weak};
 
@@ -189,6 +190,7 @@ mod integrated {
                 bridge,
                 tokio_now(),
                 process_exit_fatal_handler(),
+                None,
             )
         }
 
@@ -204,15 +206,19 @@ mod integrated {
                 bridge,
                 now,
                 process_exit_fatal_handler(),
+                None,
             )
         }
 
+        /// `spill_dir` is where a sync puts what it can't keep in memory. It must belong to this
+        /// node alone. `None` stands for the temporary files of the system.
         pub fn new_with_clock_and_fatal(
             min_peers: usize,
             network_id: u64,
             bridge: Arc<dyn ChainBridge>,
             now: NowFn,
             fatal: FatalHandler,
+            spill_dir: Option<PathBuf>,
         ) -> Arc<Self> {
             let txpool: Arc<dyn TxPool> = Arc::clone(&bridge) as Arc<dyn TxPool>;
             let chainman: Arc<dyn ChainManager> = bridge as Arc<dyn ChainManager>;
@@ -270,6 +276,7 @@ mod integrated {
                         },
                     }),
                     quarantine: Arc::clone(&quarantine),
+                    spill_dir: spill_dir.filter(|dir| !dir.as_os_str().is_empty()),
                     min_peers,
                     drop_peer: Arc::new(move |id| {
                         if let Some(pm) = w_drop.upgrade() {
@@ -439,6 +446,7 @@ mod integrated {
                 return;
             }
             if let Some(txsync_rx) = loops.txsync_rx.take() {
+                self.downloader.remove_stale_files();
                 loops.handles.push(tokio::spawn(Arc::clone(self).syncer()));
                 loops
                     .handles

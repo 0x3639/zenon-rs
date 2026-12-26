@@ -10,24 +10,32 @@
 //! (`Peer.head_td`, `PeerQuarantine`, the clock). Chain reads, imports, requests and disconnects
 //! run without it.
 
+mod cache;
 mod delivery;
 mod schedule;
 mod session;
+mod stage;
 #[cfg(test)]
 mod tests;
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 use zenon_common::cancel::CancellationToken;
+use zenon_common::logs::targets;
 use zenon_common::sync::{lock_rank, Mutex};
 use zenon_common::types::Hash;
+use zenon_common::zwarn;
 use zenon_nom::DetailedMomentum;
 use zenon_p2p::BoxFuture;
 
+use self::cache::BlockCache;
+pub use self::cache::BLOCK_CACHE_MAX_BYTES;
+pub use self::stage::STAGE_MAX_BYTES;
 use crate::attribution::BatchAttribution;
 use crate::clock::{FatalHandler, NowFn};
 use crate::error::ProtocolError;
@@ -44,7 +52,7 @@ pub const HEADER_WINDOW_PIPELINES: usize = 4;
 pub const MAX_QUEUED_HASHES: usize = 262_144;
 /// How far ahead of the import cursor hashes are asked for.
 pub const HEADER_LOOKAHEAD_CAP: usize = 8_192;
-/// Most momentums cached ahead of the importer.
+/// Most momentums cached ahead of the importer. They take [`BLOCK_CACHE_MAX_BYTES`] at most.
 pub const BLOCK_CACHE_LIMIT: usize = 4_096;
 /// Cached momentums above which only the head of the line is fetched.
 pub const BLOCK_THROTTLE_THRESHOLD: usize = 2_048;
@@ -117,6 +125,9 @@ pub struct DownloaderConfig {
     pub import: ImportFn,
     /// Peers a session never uses.
     pub quarantine: Arc<PeerQuarantine>,
+    /// Where the start of a long fork goes when it does not fit in memory, or `None` for the
+    /// temporary files of the system. The directory must belong to this node alone.
+    pub spill_dir: Option<PathBuf>,
     /// Peers needed before the node counts as connected.
     pub min_peers: usize,
     /// Disconnects a peer a failure belongs to.
@@ -175,12 +186,6 @@ struct BlockRequest {
     hedged: bool,
 }
 
-struct CachedBlock {
-    dm: Arc<DetailedMomentum>,
-    /// Who delivered it, in reply to a request for its hash.
-    deliverer: Arc<str>,
-}
-
 /// What a session has queued, asked for and cached.
 #[derive(Default)]
 struct Window {
@@ -201,7 +206,7 @@ struct Window {
     hedge: HashMap<Hash, Arc<str>>,
     /// Hashes a helper did not have.
     retry_on_origin: HashSet<Hash>,
-    cache: HashMap<Hash, CachedBlock>,
+    cache: BlockCache,
 }
 
 struct Session {
@@ -283,6 +288,21 @@ impl Downloader {
 
     fn now(&self) -> Instant {
         (self.config.now)()
+    }
+
+    /// Deletes what a crashed process left in the spill directory (`Downloader.Start`).
+    pub fn remove_stale_files(&self) {
+        let Some(dir) = &self.config.spill_dir else {
+            return;
+        };
+        if let Err(err) = stage::remove_stale_files(dir) {
+            zwarn!(
+                target: targets::PROTOCOL,
+                dir = %dir.display(),
+                reason = %err,
+                "can't remove old files of the downloader"
+            );
+        }
     }
 
     /// Ends the running session and lets no other start.

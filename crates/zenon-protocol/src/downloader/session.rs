@@ -12,18 +12,17 @@ use zenon_common::zdebug;
 use zenon_nom::DetailedMomentum;
 use zenon_p2p::BoxFuture;
 
+use super::cache::CachedBlock;
 use super::schedule::BlockJob;
+use super::stage::{Stage, MAX_STAGED};
 use super::{
-    CachedBlock, Downloader, HeaderSlot, ImportFailure, ImportOutcome, Session, State, SyncPeer,
-    Window, HASH_TTL, HEADER_LOOKAHEAD_CAP, HEADER_WINDOW_PIPELINES, IMPORT_PIPELINE_DEPTH,
+    Downloader, HeaderSlot, ImportFailure, ImportOutcome, Session, State, SyncPeer, Window,
+    HASH_TTL, HEADER_LOOKAHEAD_CAP, HEADER_WINDOW_PIPELINES, IMPORT_PIPELINE_DEPTH,
     MAX_BLOCK_PROCESS, MAX_HASH_FETCH, MAX_QUEUED_HASHES, SESSION_TICK, STALL_TIMEOUT,
 };
 use crate::attribution::BatchAttribution;
 use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
 use crate::error::ProtocolError;
-
-/// Most momentums of a fork that wait for the ones that make it longer than the local branch.
-const MAX_HELD_FORK: usize = MAX_SIDE_CHAIN_ROLLBACK_DEPTH as usize + 1;
 
 /// Momentums handed to the importer.
 struct Batch {
@@ -114,6 +113,13 @@ struct HashJob {
     count: usize,
 }
 
+/// Momentums from the front of the queue.
+struct Ready {
+    blocks: Vec<CachedBlock>,
+    /// More of the origin's chain is still to come.
+    more_expected: bool,
+}
+
 /// The part of a session only its own task uses.
 struct Run {
     downloader: Arc<Downloader>,
@@ -122,6 +128,8 @@ struct Run {
     importer: Importer,
     /// Batches with the importer.
     in_flight: usize,
+    /// The start of a fork, taken from the cache but not handed over yet.
+    stage: Stage,
     /// The session went back once to look for a fork.
     rewound: bool,
 }
@@ -183,6 +191,7 @@ impl Downloader {
             target,
             importer: Importer::start(self),
             in_flight: 0,
+            stage: Stage::new(self.config.spill_dir.as_deref()),
             rewound: false,
         };
         let result = run.drive().await;
@@ -213,11 +222,14 @@ impl Run {
             // All planned at once, so what arrives while the requests are sent waits for the next
             // turn, which first looks who delivered it.
             let windows = self.plan_hashes(now)?;
-            let (requests, batch) = self.plan_blocks(now, height)?;
+            let (requests, ready) = self.plan_blocks(now)?;
             self.request_hashes(windows).await?;
             self.request_blocks(requests).await?;
-            if self.submit(batch) {
-                continue;
+            if let Some(ready) = ready {
+                // The cache has room again, or the importer has work. Either way ask for more.
+                if self.hand_over(ready, height).await? {
+                    continue;
+                }
             }
             tokio::select! {
                 () = downloader.quit.cancelled() => {}
@@ -308,13 +320,9 @@ impl Run {
         Ok(jobs)
     }
 
-    /// Plans the next block requests, and takes the momentums at the front of the queue that can
-    /// go to the importer.
-    fn plan_blocks(
-        &self,
-        now: Instant,
-        height: u64,
-    ) -> Result<(Vec<BlockJob>, Vec<CachedBlock>), ProtocolError> {
+    /// Plans the next block requests, and takes the momentums at the front of the queue when the
+    /// importer can have them.
+    fn plan_blocks(&self, now: Instant) -> Result<(Vec<BlockJob>, Option<Ready>), ProtocolError> {
         let mut state = self.downloader.state.lock();
         let Some(session) = state.session.as_mut() else {
             return Err(ProtocolError::SyncCancelled);
@@ -330,32 +338,66 @@ impl Run {
         let jobs = self
             .downloader
             .schedule_block_fetches(&mut state, &self.origin, now);
-        Ok((jobs, self.take_batch(&mut state, height)))
+        Ok((jobs, self.take_ready(&mut state)))
     }
 
-    /// Takes the momentums the importer can have now.
-    ///
-    /// Momentums that all end at or below `height`, the local head, can only be the start of a
-    /// fork, and one that is not longer than the local branch is refused. They wait for the rest
-    /// unless nothing more is coming or the fork is too long to be taken over anyway.
-    fn take_batch(&self, state: &mut State, height: u64) -> Vec<CachedBlock> {
-        let Some(session) = state.session.as_mut() else {
-            return Vec::new();
-        };
+    fn take_ready(&self, state: &mut State) -> Option<Ready> {
+        let session = state.session.as_mut()?;
         // Only this task sends, so a free slot stays free until the batch is sent.
         if self.importer.batches.capacity() == 0 || (!session.origin_verified && self.in_flight > 0)
         {
-            return Vec::new();
+            return None;
         }
-        let (ready, end) = session.window.ready_prefix(MAX_BLOCK_PROCESS);
-        let more_expected = session.window.order.len() > ready
-            || !session.window.headers.is_empty()
+        let window = &mut session.window;
+        let blocks = window.take_ready(MAX_BLOCK_PROCESS - self.stage.len());
+        let more_expected = !window.order.is_empty()
+            || !window.headers.is_empty()
             || session.next_header <= self.target;
-        if ready == 0 || (end <= height && ready <= MAX_HELD_FORK && more_expected) {
-            return Vec::new();
+        Some(Ready {
+            blocks,
+            more_expected,
+        })
+    }
+
+    /// Hands `ready` to the importer, or holds it back. Reports whether there was anything.
+    ///
+    /// Momentums that end at or below `height`, the local head, can only be the start of a fork,
+    /// and one that is not longer than the local branch is refused. They are staged until the
+    /// rest arrives, unless nothing more is coming or the fork is too long to be taken anyway.
+    async fn hand_over(&mut self, ready: Ready, height: u64) -> Result<bool, ProtocolError> {
+        let Ready {
+            blocks,
+            more_expected,
+        } = ready;
+        let below_head = blocks.last().is_some_and(|last| last.height <= height);
+        if below_head && more_expected && self.stage.len() + blocks.len() <= MAX_STAGED {
+            self.with_stage(move |stage| stage.add(blocks)).await?;
+            return Ok(true);
         }
-        session.window.active_imports += 1;
-        session.window.take_ready(ready)
+        if self.stage.len() == 0 || (blocks.is_empty() && more_expected) {
+            return Ok(self.submit(blocks));
+        }
+        let mut batch = self.with_stage(Stage::take).await?;
+        batch.extend(blocks);
+        Ok(self.submit(batch))
+    }
+
+    /// Runs `work` on the stage, on a blocking thread: it may move megabytes to or from a file.
+    async fn with_stage<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut Stage) -> Result<T, ProtocolError> + Send + 'static,
+    ) -> Result<T, ProtocolError> {
+        let empty = Stage::new(self.downloader.config.spill_dir.as_deref());
+        let mut stage = std::mem::replace(&mut self.stage, empty);
+        let done = tokio::task::spawn_blocking(move || {
+            let result = work(&mut stage);
+            (stage, result)
+        });
+        let (stage, result) = done
+            .await
+            .map_err(|err| ProtocolError::msg(format!("downloader stage: {err}")))?;
+        self.stage = stage;
+        result
     }
 
     /// Asks the origin for hash windows.
@@ -425,7 +467,7 @@ impl Run {
         }
         let (momentums, deliverers) = ready
             .into_iter()
-            .map(|CachedBlock { dm, deliverer }| (dm, deliverer))
+            .map(|block| (block.dm, block.deliverer))
             .unzip();
         let batch = Batch {
             attribution: BatchAttribution {
@@ -434,12 +476,23 @@ impl Run {
             },
             momentums,
         };
-        if self.importer.batches.try_send(batch).is_ok() {
-            self.in_flight += 1;
-            return true;
+        // Counted first: the result may be there before this task goes on.
+        self.count_import(1);
+        if self.importer.batches.try_send(batch).is_err() {
+            // The importer is gone after a failure whose result is waiting.
+            self.count_import(-1);
+            return false;
         }
-        // The importer is gone after a failure whose result is waiting.
-        false
+        self.in_flight += 1;
+        true
+    }
+
+    fn count_import(&self, change: isize) {
+        let mut state = self.downloader.state.lock();
+        if let Some(session) = state.session.as_mut() {
+            let imports = &mut session.window.active_imports;
+            *imports = imports.saturating_add_signed(change);
+        }
     }
 
     /// Takes the result of an import, and ends the session or goes on.
@@ -500,6 +553,7 @@ impl Run {
         let fresh = Importer::start(&self.downloader);
         std::mem::replace(&mut self.importer, fresh).stop().await;
         self.in_flight = 0;
+        self.stage.clear();
         let now = self.downloader.now();
         let mut state = self.downloader.state.lock();
         state.reset_window();

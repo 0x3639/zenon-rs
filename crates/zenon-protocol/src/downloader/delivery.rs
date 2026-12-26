@@ -10,9 +10,10 @@ use zenon_common::zwarn;
 use zenon_nom::DetailedMomentum;
 use zenon_vm::verifier::VerifierError;
 
+use super::cache::{momentum_bytes, CachedBlock};
 use super::{
-    BlockRequest, CachedBlock, Downloader, State, Window, BLOCK_SOFT_TTL, MAX_BLOCK_FETCH,
-    MAX_HASH_FETCH, MAX_PEER_MAX_INFLIGHT, MAX_QUEUED_HASHES,
+    BlockRequest, Downloader, State, Window, BLOCK_SOFT_TTL, MAX_BLOCK_FETCH, MAX_HASH_FETCH,
+    MAX_PEER_MAX_INFLIGHT, MAX_QUEUED_HASHES,
 };
 use crate::error::ProtocolError;
 
@@ -106,7 +107,7 @@ impl State {
         if let Some(request) = only.and_then(|request| window.take_request(id, request)) {
             for hash in &request.hashes {
                 window.release_pending(hash, request.id);
-                if !from_origin && !window.cache.contains_key(hash) {
+                if !from_origin && !window.cache.contains(hash) {
                     window.retry_on_origin.insert(*hash);
                 }
             }
@@ -280,7 +281,7 @@ impl Downloader {
                 window.release_pending(hash, request.id);
             }
             window.reclaim_requests(id);
-            window.cache.retain(|_, cached| &*cached.deliverer != id);
+            window.cache.drop_from(id);
             if &*session.origin == id {
                 session.origin_rejected = true;
             }
@@ -306,12 +307,16 @@ impl Downloader {
                 continue;
             };
             let head_of_line = window.order.first_key_value().map(|(_, h)| *h) == Some(hash);
-            if !window.cache.contains_key(&hash) {
-                if !window.reserve_cache(height, head_of_line) {
+            if !window.cache.contains(&hash) {
+                let block = CachedBlock {
+                    bytes: momentum_bytes(&dm),
+                    dm,
+                    deliverer: Arc::clone(&deliverer),
+                    height,
+                };
+                if !window.cache.admit(hash, block, head_of_line) {
                     continue;
                 }
-                let deliverer = Arc::clone(&deliverer);
-                window.cache.insert(hash, CachedBlock { dm, deliverer });
                 added += 1;
             }
             window.hedge.remove(&hash);

@@ -203,7 +203,7 @@ async fn held_fork_does_not_block_production() {
     wait_for("the start of the fork", || {
         let state = downloader.state.lock();
         let session = state.session.as_ref();
-        session.is_some_and(|session| session.window.cache.contains_key(&held))
+        session.is_some_and(|session| session.window.importing.contains(&held))
     })
     .await;
     tokio::time::sleep(SECOND).await;
@@ -233,6 +233,7 @@ fn held_import(clock: &Arc<SteppedClock>) -> (SimOptions, Arc<AtomicBool>, Arc<A
                 import_into(chain, attribution, batch)
             })
         },
+        ..Default::default()
     };
     (options, importing, held)
 }

@@ -627,8 +627,14 @@ impl RestoreFixture {
 }
 
 async fn expect_quarantined_by(bridge: Arc<dyn ChainBridge>, err: &ProtoError, want: bool) {
-    let pm =
-        ProtocolManager::new_with_clock_and_fatal(1, 1, bridge, tokio_now(), panic_fatal_handler());
+    let pm = ProtocolManager::new_with_clock_and_fatal(
+        1,
+        1,
+        bridge,
+        tokio_now(),
+        panic_fatal_handler(),
+        None,
+    );
     pm.report_import_failure("serving-peer", err);
     assert_eq!(
         pm.quarantined("serving-peer"),
@@ -3113,6 +3119,7 @@ impl DownloadHarness {
                 ImportOutcome { imported, failure }
             }),
             quarantine,
+            spill_dir: None,
             min_peers: 0,
             drop_peer: Arc::new(move |id| d_drop.lock().push(id.to_string())),
             reject_peer: Arc::new(move |id, _| d_reject.lock().push(id.to_string())),

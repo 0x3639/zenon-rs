@@ -1,13 +1,17 @@
 //! Downloader suites (go-zenon-v1 `internal/protocol/{downloader_attribution,
-//! downloader_attribution_internal,downloader_local_failure,fetcher_sync_starvation,local_failure,
-//! phase6_regression,protocol,readiness_a3}_test.go`).
+//! downloader_attribution_internal,downloader_cache,downloader_cache_bytes,downloader_local_failure,
+//! downloader_reorg_stage,fetcher_sync_starvation,local_failure,phase6_regression,protocol,
+//! readiness_a3,reorg_stage}_test.go`).
 
+mod cache_test;
 mod delivery_test;
 mod fork_test;
 mod readiness_test;
 mod session_test;
+mod stage_test;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -17,6 +21,7 @@ use zenon_common::types::{Address, Hash};
 use zenon_nom::{AccountBlock, DetailedMomentum, Momentum, MomentumContent};
 use zenon_p2p::BoxFuture;
 
+use super::cache::momentum_bytes;
 use super::{Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer};
 use crate::attribution::BatchAttribution;
 use crate::chain_bridge::MAX_SIDE_CHAIN_ROLLBACK_DEPTH;
@@ -94,6 +99,18 @@ fn forged_body(dm: &DetailedMomentum) -> Detailed {
         ..Default::default()
     };
     Arc::new(DetailedMomentum::new(dm.momentum.clone(), vec![other]))
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `dm` under a signature that makes it take `bytes` of memory. No hash covers a signature, so it
+/// stays what its hash names.
+fn sized(dm: &DetailedMomentum, bytes: u64) -> Detailed {
+    let mut dm = dm.clone();
+    dm.momentum.signature = Vec::new();
+    dm.momentum.signature = vec![0; (bytes - momentum_bytes(&dm)) as usize];
+    assert_eq!(momentum_bytes(&dm), bytes);
+    Arc::new(dm)
 }
 
 /// The local chain. It takes what the real one takes: momentums that extend it, and a fork that
@@ -350,6 +367,7 @@ struct Sim {
 /// What differs from the usual [`Sim`].
 struct SimOptions {
     min_peers: usize,
+    spill_dir: Option<PathBuf>,
     now: NowFn,
     import: ImportHook,
 }
@@ -358,6 +376,7 @@ impl Default for SimOptions {
     fn default() -> Self {
         Self {
             min_peers: 0,
+            spill_dir: None,
             now: tokio_now(),
             import: Arc::new(import_into),
         }
@@ -372,6 +391,7 @@ impl Sim {
     fn with(local: &[Detailed], options: SimOptions) -> Self {
         let SimOptions {
             min_peers,
+            spill_dir,
             now,
             import,
         } = options;
@@ -397,6 +417,7 @@ impl Sim {
                 Arc::new(move |attribution, batch| import(&chain, attribution, batch))
             },
             quarantine: Arc::clone(&quarantine),
+            spill_dir,
             min_peers,
             drop_peer: {
                 let dropped = Arc::clone(&dropped);
