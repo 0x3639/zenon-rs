@@ -2631,8 +2631,9 @@ fn producer_keyfile_opens_from_any_path() {
     let elsewhere = scratch_dir();
     let ks = KeyStore::from_entropy(vec![7; 32]).unwrap();
     let mut keyfile = ks.encrypt("secret").unwrap();
-    keyfile.path = elsewhere.path().join("key~").to_string_lossy().into_owned();
-    keyfile.write().unwrap();
+    keyfile
+        .write(elsewhere.path().join("key~").to_str().unwrap())
+        .unwrap();
     let outside = keyfile.path.clone();
 
     let mut cfg = default_node_config();

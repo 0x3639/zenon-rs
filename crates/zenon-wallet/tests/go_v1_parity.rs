@@ -5,8 +5,9 @@ use std::fs;
 
 use serde::Deserialize;
 use zenon_common::fs_lock::ScratchDir;
+use zenon_common::go_fs::go_filepath_clean;
 use zenon_common::types::Address;
-use zenon_wallet::{read_key_file, KeyStore};
+use zenon_wallet::{parse_key_file, read_key_file, KeyStore};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -16,6 +17,7 @@ struct Fixture {
     locked_derive_error: String,
     locked_encrypt_error: String,
     find_address_error: String,
+    writes: Vec<WriteCase>,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +27,12 @@ struct KeyFileCase {
     keyfile: serde_json::Value,
     base_address: String,
     error: String,
+}
+
+#[derive(Deserialize)]
+struct WriteCase {
+    path: String,
+    written: String,
 }
 
 #[derive(Deserialize)]
@@ -88,4 +96,34 @@ fn key_stores_derive_like_go_v1() {
     assert_eq!(err.to_string(), fixture.locked_derive_error);
     let err = ks.encrypt("devnet").unwrap_err();
     assert_eq!(err.to_string(), fixture.locked_encrypt_error);
+}
+
+#[test]
+fn keyfiles_are_written_like_go_v1() {
+    let fixture = fixture();
+    let dir = ScratchDir::new("zenon-wallet-go-v1").expect("tempdir");
+    let root = dir.path().to_string_lossy();
+    let json = fixture.keyfiles[0].keyfile.to_string();
+    let mut kf = parse_key_file(json.as_bytes(), "elsewhere").expect("parse");
+    assert_eq!(fixture.writes.len(), 5);
+    for case in fixture.writes {
+        let path = format!("{root}/{}", case.path);
+        kf.write(&path).expect("write");
+        assert_eq!(kf.path, go_filepath_clean(&path));
+        assert_eq!(
+            fs::read_to_string(&kf.path).expect("read"),
+            case.written.replace("%DIR%", &root),
+            "{}",
+            case.path
+        );
+    }
+    let last = kf.path.clone();
+    fs::remove_file(&last).expect("remove");
+    kf.write("").expect("write to its own path");
+    assert!(fs::exists(last).expect("stat"));
+    kf.path.clear();
+    assert_eq!(
+        kf.write("").unwrap_err().to_string(),
+        "wallet: empty keyfile path"
+    );
 }

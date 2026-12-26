@@ -196,5 +196,14 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_key_file_decrypt_refuses_malformed_lengths_before_argon2"
+  },
+  {
+    "name": "wallet_write_keeps_the_path_uncleaned",
+    "file": "crates/zenon-wallet/src/keyfile.rs",
+    "find": "let clean_path = go_filepath_clean(path);",
+    "replace": "let clean_path = path.to_string();",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_key_file_write_cleans_the_path_lexically"
   }
 ]

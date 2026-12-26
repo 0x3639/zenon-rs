@@ -731,7 +731,7 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wall
 
 ### 14.4 Keyfile Checks (rows `#214`, `#215`)
 
-`tests/go_v1_parity.rs` (new, `2` tests) opens `77` keyfiles and derives keys like the real `go-zenon-v1` package (`tools/go-v1-wallet/run.sh`, `tests/fixtures/go_v1_wallet.json`). Every pair of two problems in one file shows which one is reported.
+`tests/go_v1_parity.rs` (new, `3` tests) opens `77` keyfiles, derives keys and writes keyfiles like the real `go-zenon-v1` package (`tools/go-v1-wallet/run.sh`, `tests/fixtures/go_v1_wallet.json`). Every pair of two problems in one file shows which one is reported.
 
 | Test | Verdict | Reason and replacement |
 |---|---|---|
@@ -744,3 +744,13 @@ New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wall
 | `test_find_address`, `test_zeroed_key_store_cannot_derive`, `test_encrypt_refuses_a_key_store_without_entropy` | Changed | `go-zenon-v1` errors |
 
 `scripts/mutations/p0b.json` has two new `wallet_decrypt_*` mutations.
+
+`KeyFile::write` follows `go-zenon-v1` too: it cleans the path, creates missing directories and does not report a directory that cannot be synced.
+
+| Test | Verdict | Reason and replacement |
+|---|---|---|
+| `src/tests.rs` `test_key_file_write_resolves_the_directory_like_the_rename` | Replaced by `test_key_file_write_cleans_the_path_lexically` | `filepath.Clean` drops `link/..` without looking at the link |
+| `test_key_file_write_reports_an_unsynced_directory` | Replaced by `test_key_file_write_ignores_an_unsynced_directory` | `go-zenon-v1` ignores that error |
+| `test_dir_sync_unsupported`, `test_key_file_dir` | `OBSOLETE (helpers removed)` | Behaviour covered by the two tests above and `go_v1_parity::keyfiles_are_written_like_go_v1` |
+
+`scripts/mutations/p0b.json` has a new `wallet_write_keeps_the_path_uncleaned` mutation.

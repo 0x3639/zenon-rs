@@ -1,7 +1,7 @@
 //! On-disk password-protected [`KeyFile`] JSON format, atomic 0600 writing, and decryption.
 //!
-//! 1:1 port of Go `wallet/keyfile.go` (including PR #258 atomic temp-file write + dir sync and
-//! Review #83 `hexutil.Bytes` & Go `encoding/json` case-folding / HTML escaping parity).
+//! Port of go-zenon-v1 `internal/wallet/keyfile.go` with Go's `encoding/json` case folding and HTML
+//! escaping.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::encoding::hex::{decode_hex, encode_hex, encode_hex_prefixed};
-use zenon_common::go_fs::{go_filepath_clean, go_read_file};
+use zenon_common::go_fs::{go_filepath_clean, go_mkdir_all_0700, go_read_file};
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
@@ -320,11 +320,10 @@ impl Drop for TempFileGuard {
 }
 
 /// Creates a new `0600` temporary `.keyfile-<rand>.tmp` file in `dir` without following symlinks.
-fn create_temp_key_file(dir: &str) -> io::Result<(File, TempFileGuard)> {
-    let dir_path = Path::new(dir);
+fn create_temp_key_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
     for _ in 0..64 {
         let suffix = encode_hex(&get_entropy_csprng(6));
-        let candidate = dir_path.join(format!(".keyfile-{suffix}.tmp"));
+        let candidate = dir.join(format!(".keyfile-{suffix}.tmp"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -369,34 +368,40 @@ impl KeyFile {
         ))
     }
 
-    /// Atomically writes the key file as 4-space-indented JSON to `self.path` with mode `0600`.
+    /// Atomically writes the key file with mode `0600` to `path`, or to `self.path` if `path` is
+    /// empty, and creates missing directories (go-zenon-v1 `KeyFile.Write`).
     ///
-    /// Mirrors Go `KeyFile.Write` (PR #258):
-    /// 1. Creates a temporary `.keyfile-<rand>.tmp` file (mode `0600`) in `key_file_dir(&self.path)`
-    ///    without lexically cleaning `..` across symlinks.
-    /// 2. Writes JSON, calls `sync_all()`, closes the handle, and atomically renames over
-    ///    `self.path` (replacing any symlink or broadly-readable existing file).
-    /// 3. Syncs the parent directory on Unix; if directory sync fails with a real error
-    ///    (anything other than `EINVAL`/`ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`), returns
-    ///    [`WalletError::KeyFileNotDurable`] wrapping the underlying `io::Error`.
-    pub fn write(&self) -> Result<(), WalletError> {
-        let json_str = self.to_json_pretty()?;
-        let dir = key_file_dir(&self.path);
+    /// The cleaned path becomes `self.path`. An existing file or symlink there is replaced. As in
+    /// Go, a directory that cannot be synced after the rename is not an error.
+    pub fn write(&mut self, path: &str) -> Result<(), WalletError> {
+        let path = if path.is_empty() { &self.path } else { path };
+        if path.is_empty() {
+            return Err(WalletError::EmptyKeyFilePath);
+        }
+        let clean_path = go_filepath_clean(path);
+        let dir = match Path::new(&clean_path).parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            Some(_) => Path::new("."),
+            None => Path::new(&clean_path),
+        };
+        go_mkdir_all_0700(dir)?;
 
-        let (mut file, mut guard) = create_temp_key_file(&dir)?;
+        let to_write = Self {
+            path: clean_path.clone(),
+            ..self.clone()
+        };
+        let json_str = to_write.to_json_pretty()?;
+        let (mut file, mut guard) = create_temp_key_file(dir)?;
         file.write_all(json_str.as_bytes())?;
         file.sync_all()?;
         drop(file);
-
-        fs::rename(&guard.path, &self.path)?;
+        fs::rename(&guard.path, &clean_path)?;
         guard.active = false;
 
-        if let Err(err) = sync_dir(&dir) {
-            return Err(WalletError::KeyFileNotDurable {
-                path: PathBuf::from(&self.path),
-                source: err,
-            });
+        if let Ok(dir) = File::open(dir) {
+            let _ = dir.sync_all();
         }
+        self.path = clean_path;
         Ok(())
     }
 
@@ -450,77 +455,4 @@ impl KeyFile {
 
         Ok(ks)
     }
-}
-
-/// Returns the directory `path` lives in exactly as `path` spells it (without lexical cleaning),
-/// matching Go `keyFileDir` in `wallet/keyfile.go`.
-#[cfg(not(windows))]
-pub(crate) fn key_file_dir(path: &str) -> String {
-    match path.rfind('/') {
-        Some(idx) => path[..=idx].to_string(),
-        None => ".".to_string(),
-    }
-}
-
-/// Windows equivalent of Go `keyFileDir` (handling drive-relative paths like `C:wallet` -> `C:.`).
-#[cfg(windows)]
-pub(crate) fn key_file_dir(path: &str) -> String {
-    let vol_len = windows_volume_name_len(path);
-    let rest = &path[vol_len..];
-    match rest.rfind(['/', '\\']) {
-        Some(idx) => path[..vol_len + idx + 1].to_string(),
-        None => format!("{}.", &path[..vol_len]),
-    }
-}
-
-#[cfg(windows)]
-fn windows_volume_name_len(path: &str) -> usize {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return 2;
-    }
-    if bytes.len() >= 5 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
-        let rest = &path[2..];
-        if let Some(host_end) = rest.find(['\\', '/']) {
-            if host_end > 0 {
-                let after_host = &rest[host_end + 1..];
-                if let Some(share_end) = after_host.find(['\\', '/']) {
-                    if share_end > 0 {
-                        return 2 + host_end + 1 + share_end;
-                    }
-                } else if !after_host.is_empty() {
-                    return path.len();
-                }
-            }
-        }
-    }
-    0
-}
-
-/// Syncs `dir` so a rename into it survives a crash, matching Go `syncDir`.
-#[cfg(not(windows))]
-fn sync_dir(dir: &str) -> io::Result<()> {
-    let d = File::open(dir)?;
-    let res = d.sync_all();
-    drop(d);
-    match res {
-        Ok(()) => Ok(()),
-        Err(err) if dir_sync_unsupported(&err) => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(windows)]
-fn sync_dir(_dir: &str) -> io::Result<()> {
-    Ok(())
-}
-
-/// Reports whether an error from syncing a directory means the filesystem cannot sync
-/// directories at all (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`), matching Go
-/// `dirSyncUnsupported`.
-pub(crate) fn dir_sync_unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    )
 }

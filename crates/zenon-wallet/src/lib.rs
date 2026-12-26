@@ -26,7 +26,7 @@ pub use derivation::{
     derive_for_path, derive_with_index, format_account_path, is_valid_path, parse_account_path,
     FIRST_HARDENED_INDEX, ZENON_ACCOUNT_PATH_FORMAT,
 };
-pub use errors::{WalletError, ERR_KEY_FILE_NOT_DURABLE_MSG};
+pub use errors::WalletError;
 pub use keyfile::{
     parse_key_file, read_key_file, Argon2Params, CryptoParams, KeyFile, AES_MODE, ARGON_NAME,
     CRYPTO_STORE_VERSION,

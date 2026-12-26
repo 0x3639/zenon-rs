@@ -288,8 +288,8 @@ fn write_producer_keyfile(wallet_dir: &Path, ks: &KeyStore) -> Result<(Address, 
     let mut kf = ks
         .encrypt(KEYFILE_PASSWORD)
         .map_err(|e| anyhow!("encrypt keyfile: {e}"))?;
-    kf.path = full_path.to_string_lossy().into_owned();
-    kf.write().map_err(|e| anyhow!("write keyfile: {e}"))?;
+    kf.write(&full_path.to_string_lossy())
+        .map_err(|e| anyhow!("write keyfile: {e}"))?;
     Ok((addr, file_name))
 }
 

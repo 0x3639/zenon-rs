@@ -438,8 +438,9 @@ fn oracle_deterministic_keyfile_roundtrip_parity() {
         // Live random encrypt -> atomic write -> read_key_file -> decrypt roundtrip.
         let mut live_kf = ks.encrypt(&spec.password).expect("live encrypt");
         let live_path = dir.path().join(format!("kf-live-{i}.json"));
-        live_kf.path = live_path.to_string_lossy().into_owned();
-        live_kf.write().expect("live write");
+        live_kf
+            .write(&live_path.to_string_lossy())
+            .expect("live write");
         let read_live = read_key_file(&live_path).expect("read live");
         let dec_live = read_live.decrypt(&spec.password).expect("decrypt live");
         assert_eq!(dec_live.entropy, ks.entropy);

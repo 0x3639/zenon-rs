@@ -2,12 +2,6 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
-
-/// Sentinel message prefix for [`WalletError::KeyFileNotDurable`], matching Go
-/// `wallet.ErrKeyFileNotDurable`.
-pub const ERR_KEY_FILE_NOT_DURABLE_MSG: &str =
-    "key file written, but its directory could not be synced: the rename may not survive a crash";
 
 /// Errors returned by wallet key derivation, keystore, keyfile, and manager operations.
 ///
@@ -28,9 +22,6 @@ pub enum WalletError {
     KeyFileInvalidCipherData,
     /// The address in the keyfile is not the one of the key it holds.
     KeyFileAddressMismatch,
-    /// Returned by `KeyFile::write` when the file is already renamed into place at `path`
-    /// but syncing its parent directory failed.
-    KeyFileNotDurable { path: PathBuf, source: io::Error },
     /// Returned by `KeyStore::find_address` when the address is not produced within the search bound.
     AddressNotFound,
     /// The keyfile does not decrypt: wrong password or damaged data.
@@ -83,13 +74,6 @@ impl fmt::Display for WalletError {
             Self::KeyFileAddressMismatch => {
                 f.write_str("wallet: decrypted baseAddress does not match keyfile baseAddress")
             }
-            Self::KeyFileNotDurable { path, source } => {
-                write!(
-                    f,
-                    "{ERR_KEY_FILE_NOT_DURABLE_MSG}: {}: {source}",
-                    path.display()
-                )
-            }
             Self::AddressNotFound => {
                 f.write_str("wallet: address not found within search index limit")
             }
@@ -120,7 +104,6 @@ impl fmt::Display for WalletError {
 impl std::error::Error for WalletError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::KeyFileNotDurable { source, .. } => Some(source),
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
             _ => None,

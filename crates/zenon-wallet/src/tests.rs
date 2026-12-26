@@ -8,9 +8,7 @@
 //! Includes additional edge-case tests for BIP-39, SLIP-0010, and zeroization.
 
 use std::collections::HashSet;
-use std::error::Error;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -36,7 +34,7 @@ use crate::derivation::{
     FIRST_HARDENED_INDEX,
 };
 use crate::errors::WalletError;
-use crate::keyfile::{dir_sync_unsupported, key_file_dir, parse_key_file, read_key_file, KeyFile};
+use crate::keyfile::{parse_key_file, read_key_file, KeyFile};
 use crate::keypair::KeyPair;
 use crate::keystore::{
     entropy_from_mnemonic, is_mnemonic_valid, new_entropy, new_mnemonic, seed_from_mnemonic,
@@ -113,22 +111,6 @@ fn require_only_entry(dir: &Path, name: &str) {
         entries,
         name
     );
-}
-
-#[cfg(unix)]
-fn is_root_user() -> bool {
-    // Probe whether mode 0o500 actually prevents writing in a fresh temp dir (matches Go tests
-    // without requiring libc/unsafe).
-    let probe_dir = scratch_dir();
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o500));
-    let can_write = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(probe_dir.path().join("probe"))
-        .is_ok();
-    let _ = fs::set_permissions(probe_dir.path(), fs::Permissions::from_mode(0o700));
-    can_write
 }
 
 // ============================================================================
@@ -338,7 +320,7 @@ fn test_key_file_write_creates_a_private_file() {
     let dir = scratch_dir();
     let path = dir.path().join("wallet");
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
@@ -355,7 +337,7 @@ fn test_key_file_write_tightens_an_existing_file() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
@@ -375,7 +357,7 @@ fn test_key_file_write_replaces_a_symlink() {
     symlink(&target, &path).expect("create symlink");
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write");
 
     let got = fs::read_to_string(&target).expect("read target");
@@ -391,142 +373,46 @@ fn test_key_file_write_long_name() {
     let path = dir.path().join(&name);
 
     encrypted_key_file(&test_key_store(), &path.to_string_lossy())
-        .write()
+        .write("")
         .expect("write 250-byte filename");
     require_private_key_file(&path);
     require_only_entry(dir.path(), &name);
 }
 
+/// `filepath.Clean` drops `link/..` without looking at the link, so the file is not written where
+/// the operating system would resolve the path to.
 #[cfg(unix)]
 #[test]
-fn test_key_file_write_resolves_the_directory_like_the_rename() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
-    if is_root_user() {
-        return;
-    }
-
+fn test_key_file_write_cleans_the_path_lexically() {
     let a = scratch_dir();
     let b = scratch_dir();
     fs::create_dir(b.path().join("child")).expect("mkdir child");
-    symlink(b.path().join("child"), a.path().join("link")).expect("symlink");
-    fs::set_permissions(a.path(), fs::Permissions::from_mode(0o500)).expect("chmod a 0500");
+    std::os::unix::fs::symlink(b.path().join("child"), a.path().join("link")).expect("symlink");
 
-    let path = format!("{}/link/../wallet", a.path().display());
-    let write_res = encrypted_key_file(&test_key_store(), &path).write();
-
-    // Restore permissions before asserting so tempdir cleanup always succeeds.
-    let _ = fs::set_permissions(a.path(), fs::Permissions::from_mode(0o700));
-    write_res.expect("write through symlink/../");
-
-    require_private_key_file(&b.path().join("wallet"));
-    for d in [a.path(), b.path()] {
-        for entry in fs::read_dir(d).expect("read_dir") {
-            let name = entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            assert!(
-                !name.starts_with('.'),
-                "{} still holds temp file {name}",
-                d.display()
-            );
-        }
-    }
+    let mut kf = encrypted_key_file(&test_key_store(), "");
+    kf.write(&format!("{}/link/../wallet", a.path().display()))
+        .expect("write");
+    let path = a.path().join("wallet");
+    assert_eq!(kf.path, path.to_str().expect("path"));
+    require_private_key_file(&path);
+    require_only_entry(b.path(), "child");
 }
 
+/// go-zenon-v1 does not report that the directory could not be synced after the rename.
 #[cfg(unix)]
 #[test]
-fn test_key_file_write_reports_an_unsynced_directory() {
+fn test_key_file_write_ignores_an_unsynced_directory() {
     use std::os::unix::fs::PermissionsExt;
-
-    if is_root_user() {
-        return;
-    }
 
     let dir = scratch_dir();
     let path = dir.path().join("wallet");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).expect("chmod 0300");
-
-    let res = encrypted_key_file(&test_key_store(), &path.to_string_lossy()).write();
+    let res = encrypted_key_file(&test_key_store(), &path.to_string_lossy()).write("");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 
-    let err = res.expect_err("expected KeyFileNotDurable when dir cannot be opened for sync");
-    match &err {
-        WalletError::KeyFileNotDurable { source, .. } => {
-            assert_eq!(
-                source.kind(),
-                io::ErrorKind::PermissionDenied,
-                "underlying error must be PermissionDenied, got {source:?}"
-            );
-        }
-        other => panic!("expected KeyFileNotDurable, got {other:?}"),
-    }
-    assert!(
-        err.source()
-            .and_then(|s| s.downcast_ref::<io::Error>())
-            .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        "std::error::Error::source must wrap PermissionDenied"
-    );
-
+    res.expect("write");
     require_private_key_file(&path);
     require_only_entry(dir.path(), "wallet");
-}
-
-#[test]
-fn test_dir_sync_unsupported() {
-    assert!(dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::InvalidInput
-    )));
-    assert!(dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::Unsupported
-    )));
-    assert!(!dir_sync_unsupported(&io::Error::from(
-        io::ErrorKind::PermissionDenied
-    )));
-    assert!(!dir_sync_unsupported(&io::Error::other("EIO")));
-
-    // Verify real OS errno codes on macOS / Linux map cleanly.
-    #[cfg(target_os = "macos")]
-    {
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(22))); // EINVAL
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(45))); // ENOTSUP / EOPNOTSUPP
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(78))); // ENOSYS
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(5))); // EIO
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(13))); // EACCES
-    }
-    #[cfg(target_os = "linux")]
-    {
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(22))); // EINVAL
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(95))); // ENOTSUP / EOPNOTSUPP
-        assert!(dir_sync_unsupported(&io::Error::from_raw_os_error(38))); // ENOSYS
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(5))); // EIO
-        assert!(!dir_sync_unsupported(&io::Error::from_raw_os_error(13))); // EACCES
-    }
-}
-
-#[test]
-fn test_key_file_dir() {
-    #[cfg(not(windows))]
-    let cases = [
-        ("wallet", "."),
-        ("dir/wallet", "dir/"),
-        ("/abs/dir/wallet", "/abs/dir/"),
-        ("A/link/../wallet", "A/link/../"),
-    ];
-    #[cfg(windows)]
-    let cases = [
-        ("wallet", "."),
-        (r"dir\wallet", r"dir\"),
-        (r"C:wallet", r"C:."),
-        (r"C:\wallet", r"C:\"),
-        (r"C:\dir\wallet", r"C:\dir\"),
-        (r"\\server\share\wallet", r"\\server\share\"),
-    ];
-    for (path, want) in cases {
-        assert_eq!(key_file_dir(path), want, "key_file_dir({path:?})");
-    }
 }
 
 #[test]
@@ -567,7 +453,9 @@ fn test_manager_lifecycle() {
     let (_, key) = ks.derive_for_index_path(3).expect("index 3");
     let wallet_path = dir.path().join("validator.json");
     let wallet_str = wallet_path.to_str().expect("path");
-    encrypted_key_file(&ks, wallet_str).write().expect("write");
+    encrypted_key_file(&ks, wallet_str)
+        .write("")
+        .expect("write");
 
     let mut mgr = Manager::new(dir.path().to_str().expect("path"));
     let opened = mgr.open("validator.json", TEST_PASSWORD).expect("open");
@@ -645,9 +533,9 @@ fn test_manager_opens_what_the_path_holds() {
     for serialized in [sentinel.to_str().expect("path"), "some/relative/path", ""] {
         raw["Path"] = Value::String(serialized.into());
         fs::write(&real, raw.to_string()).expect("write");
-        let read = read_key_file(&real).expect("read");
+        let mut read = read_key_file(&real).expect("read");
         assert_eq!(read.path, real.to_str().expect("path"));
-        read.write().expect("write back");
+        read.write("").expect("write back");
         mgr.open("real", TEST_PASSWORD).expect("open");
     }
     raw.as_object_mut().expect("object").remove("Path");
@@ -656,7 +544,7 @@ fn test_manager_opens_what_the_path_holds() {
     assert_eq!(fs::read(&sentinel).expect("read"), b"sentinel");
 
     encrypted_key_file(&other_key_store(), real.to_str().expect("path"))
-        .write()
+        .write("")
         .expect("replace");
     let kept = mgr.get("real").expect("still open").base_address;
     assert_eq!(kept, test_key_store().base_address);
@@ -673,7 +561,7 @@ fn test_manager_opens_what_the_path_holds() {
     let mut edited = kf;
     edited.base_address = other_key_store().base_address;
     edited.path = dir.path().join("edited").to_string_lossy().into_owned();
-    edited.write().expect("write edited");
+    edited.write("").expect("write edited");
     assert!(matches!(
         mgr.open("edited", TEST_PASSWORD),
         Err(WalletError::KeyFileAddressMismatch)
@@ -816,7 +704,7 @@ fn test_argon2id_kat_and_short_or_missing_salt_keyfile() {
             .expect("encrypt with short salt");
         let path = dir.path().join(format!("short-salt-{idx}.json"));
         kf.path = path.to_string_lossy().into_owned();
-        kf.write().expect("write short-salt keyfile");
+        kf.write("").expect("write short-salt keyfile");
 
         let read_back = read_key_file(&path).expect("read short-salt keyfile");
         assert_eq!(read_back.crypto.argon2_params.salt, salt);
@@ -1422,7 +1310,7 @@ fn prop_keyfile_atomic_write_and_open_pr258() {
             .encrypt(&password)
             .map_err(|e| format!("KeyStore::encrypt failed: {e}"))?;
         kf.path = real_str.clone();
-        kf.write()
+        kf.write("")
             .map_err(|e| format!("KeyFile::write failed: {e}"))?;
 
         // Atomic 0600 regular file with zero leftover temp files.
