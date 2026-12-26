@@ -1,0 +1,353 @@
+//! What a momentum reorg does to [`AccountPool`] (go-zenon-v1 `internal/chain`:
+//! `account_pool_reorg_fence_test.go`, `account_pool_dp_test.go`, `recency_prune_rearm_test.go`).
+
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use zenon_common::params::ProtocolParams;
+use zenon_common::types::{HashHeight, PLASMA_CONTRACT, TOKEN_CONTRACT};
+use zenon_nom::{AccountBlock, BLOCK_TYPE_USER_RECEIVE};
+
+use super::liveness_tests::{contract_receive, send, user, Fixture};
+use super::*;
+
+const REORG: &str = "chain: account-block admission overlapped an in-flight momentum reorg; retry";
+
+/// `block` acknowledging `momentum` instead.
+fn acknowledging(mut block: AccountBlock, momentum: HashHeight) -> AccountBlock {
+    block.momentum_acknowledged = momentum;
+    block.hash = block.compute_hash();
+    block
+}
+
+fn user_receive(from: &AccountBlock, to: Address, acknowledged: HashHeight) -> AccountBlock {
+    let mut block = send(to, None, 21_000, 0);
+    block.block_type = BLOCK_TYPE_USER_RECEIVE;
+    block.from_block_hash = from.hash;
+    acknowledging(block, acknowledged)
+}
+
+fn wait_for_waiters(pool: &AccountPool, n: usize) {
+    while pool.admissions_waiting_on_reorg() != n {
+        thread::yield_now();
+    }
+}
+
+// Port of TestAccountPoolReorgFenceRefusesAdmissionsAndRestoresAtomically and the failed reorg
+// of TestAccountPoolReorgWindowTTLAndUserBlockCountInvariants.
+#[test]
+fn failed_reorg_admits_nothing_and_leaves_the_pool_as_it_was() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(100, 1000, 10);
+    let f = Fixture::new(params, 0);
+    f.commit_empty_to(5);
+    let (alice, bob) = (user(1), user(2));
+    let a1 = send(alice, None, 21_000, 1);
+    let a2 = send(alice, Some(&a1), 21_000, 2);
+    let contract = contract_receive(PLASMA_CONTRACT, None, 3);
+    for block in [&a1, &a2, &contract] {
+        f.add(block).unwrap();
+    }
+    let b1 = send(bob, None, 21_000, 4);
+    let frontier = f.frontier();
+    let ticket = f.pool.await_admission_ticket(AdmissionWaitPolicy::NO_WAIT);
+    let ticket = ticket.unwrap();
+
+    f.pool.begin_reorg_window();
+    assert!(f.pool.reorg_window_open());
+    assert_eq!(f.add(&b1), Err(REORG.into()));
+    assert_eq!(f.add_with_ticket(&b1, ticket), Err(REORG.into()));
+    assert!(f.pool.validate_admission_ticket(ticket).is_err());
+    assert!(f
+        .pool
+        .await_admission_ticket(AdmissionWaitPolicy::NO_WAIT)
+        .is_err());
+    f.roll_back_to(3);
+    // The side chain confirms a1 and, before it fails, runs past the time a1 may wait.
+    f.force_add(&b1).unwrap();
+    f.commit(&[&a1, &b1]);
+    f.commit_empty_to(20);
+    f.roll_back_to(3);
+    f.commit_empty_to(5);
+    f.pool.end_reorg_window();
+
+    assert_eq!(f.frontier(), frontier);
+    assert!(!f.pool.reorg_window_open());
+    assert_eq!(f.pending(alice), vec![a1.identifier(), a2.identifier()]);
+    assert_eq!(f.pending(PLASMA_CONTRACT), vec![contract.identifier()]);
+    assert_eq!(f.pending(bob), vec![]);
+    assert_eq!(f.pool.uncommitted_count(), 3);
+    assert_eq!(f.pool.pooled_address_count(), 2);
+
+    // b1 was checked before the reorg, so it has to be checked again.
+    assert_eq!(f.add_with_ticket(&b1, ticket), Err(REORG.into()));
+    f.add(&b1).unwrap();
+
+    // a1 still expires ten momentums after it entered the pool.
+    f.commit_empty_to(14);
+    assert_eq!(f.pending(alice).len(), 2);
+    f.commit_empty_to(15);
+    assert_eq!(f.pending(alice), vec![]);
+}
+
+// Port of TestAccountPoolReorgFenceFullSnapshotRestorePreservesEvictionOrder.
+#[test]
+fn failed_reorg_keeps_the_eviction_order() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(3, 100, 0);
+    let f = Fixture::new(params, 0);
+    f.commit_empty_to(3);
+    let accounts = [user(30), user(10), user(20)];
+    let blocks = accounts.map(|address| send(address, None, 21_000, 1));
+    for block in &blocks {
+        f.add(block).unwrap();
+    }
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    f.commit(&blocks.iter().collect::<Vec<_>>());
+    f.roll_back_to(2);
+    f.commit(&[]);
+    f.pool.end_reorg_window();
+
+    for (n, oldest) in accounts.into_iter().enumerate() {
+        assert_eq!(f.pending(oldest).len(), 1);
+        f.add(&send(user(40 + n as u16), None, 21_000, 9)).unwrap();
+        assert_eq!(f.pending(oldest), vec![]);
+        assert_eq!(f.pool.pooled_address_count(), 3);
+    }
+}
+
+// Port of TestRollbackPrunePreservesConfirmedPrefixTTLProgress.
+#[test]
+fn block_behind_a_confirmed_one_waits_from_that_confirmation_on() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(100, 1000, 5);
+    let f = Fixture::new(params, 4);
+    f.commit_empty_to(10);
+    let alice = user(1);
+    let a = acknowledging(send(alice, None, 21_000, 1), f.frontier());
+    let b = acknowledging(send(alice, Some(&a), 21_000, 2), f.frontier());
+    f.add(&a).unwrap();
+    f.add(&b).unwrap();
+    f.commit(&[]);
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(10);
+    f.commit_priced(&[], 1100, 1000);
+    f.commit(&[&a]);
+    f.commit_empty_to(14);
+    f.pool.end_reorg_window();
+    assert_eq!(f.pending(alice), vec![b.identifier()]);
+
+    // Confirmed at 12, not at the frontier 14 and not admitted at 10.
+    f.commit_empty_to(16);
+    assert_eq!(f.pending(alice), vec![b.identifier()]);
+    f.commit_empty_to(17);
+    assert_eq!(f.pending(alice), vec![]);
+}
+
+/// The new chain may be so much longer that a block has waited too long by the end.
+#[test]
+fn reorg_expires_blocks_by_the_height_it_reached() {
+    let params = ProtocolParams::default().with_uncommitted_pool_limits(100, 1000, 10);
+    let f = Fixture::new(params, 0);
+    f.commit_empty_to(5);
+    f.add(&send(user(1), None, 21_000, 1)).unwrap();
+    for (reached, left) in [(14, 1), (15, 0)] {
+        f.pool.begin_reorg_window();
+        f.roll_back_to(4);
+        f.commit_priced(&[], 1000 + reached, 1000);
+        f.commit_empty_to(reached);
+        f.pool.end_reorg_window();
+        assert_eq!(f.pool.uncommitted_count(), left);
+    }
+}
+
+/// What a finished reorg removes: the first block that is invalid on the new chain, and
+/// everything of the account above it.
+#[test]
+fn reorg_cuts_an_account_at_its_first_invalid_block() {
+    for dynamic_plasma_from in [0, 1_000] {
+        let f = Fixture::new(ProtocolParams::default(), dynamic_plasma_from);
+        f.commit_empty_to(3);
+        let fork = f.frontier();
+        let (early, late) = (
+            send(user(50), None, 21_000, 1),
+            send(user(51), None, 21_000, 1),
+        );
+        f.commit(&[&early, &late]);
+        let ours = f.frontier();
+
+        let keeps_first = user(1);
+        let k1 = acknowledging(send(keeps_first, None, 21_000, 1), fork);
+        let k2 = acknowledging(send(keeps_first, Some(&k1), 21_000, 2), ours);
+        let k3 = acknowledging(send(keeps_first, Some(&k2), 21_000, 3), ours);
+        let loses_all = acknowledging(send(user(2), None, 21_000, 1), ours);
+        let send_is_gone = user_receive(&late, user(3), fork);
+        // The momentum it acknowledges is the one before the one that confirms the send.
+        let sent_too_late = user_receive(&early, user(4), fork);
+        let contract_receive_of_early = |contract, tag| {
+            let mut block = contract_receive(contract, None, tag);
+            block.from_block_hash = early.hash;
+            block.hash = block.compute_hash();
+            block
+        };
+        let already_received = contract_receive_of_early(TOKEN_CONTRACT, 7);
+        let not_received = contract_receive_of_early(PLASMA_CONTRACT, 8);
+        for block in [
+            &k1,
+            &k2,
+            &k3,
+            &loses_all,
+            &send_is_gone,
+            &sent_too_late,
+            &already_received,
+            &not_received,
+        ] {
+            f.force_add(block).unwrap();
+        }
+
+        f.pool.begin_reorg_window();
+        f.roll_back_to(fork.height);
+        f.commit_priced(&[&early], 1100, 1000);
+        f.mark_received(TOKEN_CONTRACT, early.hash);
+        f.commit(&[]);
+        f.pool.end_reorg_window();
+
+        assert_eq!(f.pending(keeps_first), vec![k1.identifier()]);
+        assert_eq!(f.pending(PLASMA_CONTRACT), vec![not_received.identifier()]);
+        assert_eq!(f.pool.pooled_address_count(), 2);
+        assert_eq!(f.pool.uncommitted_count(), 2);
+    }
+}
+
+/// An account whose confirmed chain was replaced has nothing left to build on.
+#[test]
+fn reorg_drops_blocks_that_link_to_a_replaced_one() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.commit_empty_to(2);
+    let alice = user(1);
+    let (ours, theirs) = (send(alice, None, 21_000, 1), send(alice, None, 21_000, 2));
+    f.commit(&[&ours]);
+    let on_ours = send(alice, Some(&ours), 21_000, 3);
+    f.add(&on_ours).unwrap();
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    f.commit_priced(&[&theirs], 1100, 1000);
+    f.pool.end_reorg_window();
+
+    assert_eq!(f.pending(alice), vec![]);
+    f.add(&send(alice, Some(&theirs), 30_000, 4)).unwrap();
+}
+
+// Port of TestRollbackToZeroEvictsPendingBlocks.
+#[test]
+fn chain_without_momentums_leaves_nothing_pending() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    f.add(&send(user(1), None, 21_000, 1)).unwrap();
+    f.add(&contract_receive(PLASMA_CONTRACT, None, 2)).unwrap();
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(0);
+    f.pool.end_reorg_window();
+    assert_eq!(f.pool.uncommitted_count(), 0);
+}
+
+/// Blocks that can't be checked at the end of a reorg stay, and are checked at the next
+/// momentum.
+#[test]
+fn unreadable_chain_defers_the_cut_to_the_next_momentum() {
+    let f = Fixture::new(ProtocolParams::default(), 1_000);
+    f.commit_empty_to(3);
+    let gone = acknowledging(send(user(1), None, 21_000, 1), f.frontier());
+    let stays = send(user(2), None, 21_000, 2);
+    f.add(&gone).unwrap();
+    f.add(&stays).unwrap();
+
+    f.pool.begin_reorg_window();
+    f.roll_back_to(2);
+    f.set_readable(false);
+    f.pool.end_reorg_window();
+    assert_eq!(f.pending(user(1)), vec![gone.identifier()]);
+
+    f.set_readable(true);
+    f.commit_priced(&[], 1100, 1000);
+    assert_eq!(f.pending(user(1)), vec![]);
+    assert_eq!(f.pending(user(2)), vec![stays.identifier()]);
+}
+
+// Port of TestAccountPoolReorgFenceAwaitParksUntilWindowEnds.
+#[test]
+fn waiting_admissions_continue_when_the_reorg_ends() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        park_slots: None,
+    };
+    f.pool.begin_reorg_window();
+    thread::scope(|scope| {
+        let waiting: Vec<_> = (0..3)
+            .map(|_| scope.spawn(|| f.pool.await_admission_ticket(policy)))
+            .collect();
+        wait_for_waiters(&f.pool, 3);
+        f.pool.end_reorg_window();
+        for ticket in waiting {
+            let ticket = ticket.join().unwrap().unwrap();
+            f.pool.validate_admission_ticket(ticket).unwrap();
+        }
+    });
+    assert_eq!(f.pool.admissions_waiting_on_reorg(), 0);
+}
+
+// Port of TestAccountPoolReorgFenceFailWindowPoisonsAndWakesParkedWaiters.
+#[test]
+fn reorg_that_fails_for_good_ends_all_admission() {
+    let halted = "chain: account-block admissions halted after an unrecoverable momentum reorg \
+                  failure: first";
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let ticket = f
+        .pool
+        .await_admission_ticket(AdmissionWaitPolicy::NO_WAIT)
+        .unwrap();
+    let policy = AdmissionWaitPolicy {
+        max_wait: Duration::from_secs(60),
+        park_slots: None,
+    };
+    f.pool.begin_reorg_window();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| f.pool.await_admission_ticket(policy));
+        wait_for_waiters(&f.pool, 1);
+        f.pool.halt_admissions("first");
+        assert_eq!(waiting.join().unwrap().unwrap_err().to_string(), halted);
+    });
+
+    f.pool.halt_admissions("second");
+    f.pool.end_reorg_window();
+    f.pool.begin_reorg_window();
+    assert!(!f.pool.reorg_window_open());
+    f.pool.end_reorg_window();
+    let block = send(user(1), None, 21_000, 1);
+    assert_eq!(f.add(&block), Err(halted.into()));
+    assert_eq!(f.force_add(&block), Err(halted.into()));
+    assert_eq!(f.add_with_ticket(&block, ticket), Err(halted.into()));
+    assert_eq!(f.pool.admission_halted_error().unwrap().to_string(), halted);
+}
+
+// Port of TestAccountPoolReorgFenceAwaitNeverBlocksOnPoolLock.
+#[test]
+fn tickets_are_issued_while_the_pool_is_busy() {
+    let f = Fixture::new(ProtocolParams::default(), 0);
+    let state = f.pool.ap_mu.lock();
+    let (done, finished) = mpsc::channel();
+    let pool = Arc::clone(&f.pool);
+    let asking = thread::spawn(move || {
+        let ticket = pool.await_admission_ticket(AdmissionWaitPolicy::NO_WAIT);
+        pool.validate_admission_ticket(ticket.unwrap()).unwrap();
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a ticket needs the pool lock");
+    drop(state);
+    asking.join().unwrap();
+}

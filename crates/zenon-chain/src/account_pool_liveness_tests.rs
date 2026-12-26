@@ -1,7 +1,8 @@
 //! Admission, capacity and expiry rules of [`AccountPool`] (go-zenon-v1 `internal/chain`:
 //! `account_pool_dp_test.go`, `pools_test.go`), driven by real momentum commits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use zenon_abi::definition::Spork;
@@ -32,8 +33,23 @@ struct LedgerStable {
     params: Arc<ProtocolParams>,
     /// Height from which the Dynamic Plasma spork is enforced.
     dynamic_plasma_from: u64,
-    momentums: Mutex<Vec<Momentum>>,
+    momentums: Mutex<Vec<DetailedMomentum>>,
     accounts: Mutex<HashMap<Address, Arc<MemKv>>>,
+    /// Sends that a contract received.
+    received: Mutex<HashSet<(Address, Hash)>>,
+    /// Whether the committed chain can be read at all.
+    readable: AtomicBool,
+}
+
+impl LedgerStable {
+    fn confirm(&self, block: &AccountBlock) {
+        let mut accounts = self.accounts.lock();
+        let mut kv = accounts
+            .get(&block.address)
+            .map_or_else(MemKv::new, |kv| kv.as_ref().clone());
+        write_frontier_entry(&mut kv, block.identifier(), &block.serialize().unwrap()).unwrap();
+        accounts.insert(block.address, Arc::new(kv));
+    }
 }
 
 impl Stable for LedgerStable {
@@ -45,10 +61,24 @@ impl Stable for LedgerStable {
     }
 
     fn get_frontier_momentum_store(&self) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        if !self.readable.load(Ordering::SeqCst) {
+            return None;
+        }
         let mut store = MomentumStore::with_params(None, MemKv::new(), Arc::clone(&self.params));
         for m in self.momentums.lock().iter() {
             store
-                .set_frontier(m.identifier(), &m.serialize().unwrap())
+                .set_frontier(m.momentum.identifier(), &m.momentum.serialize().unwrap())
+                .unwrap();
+            for block in &m.account_blocks {
+                store
+                    .set_block_confirmation_height(block.hash, m.momentum.height)
+                    .unwrap();
+            }
+        }
+        for &(address, hash) in self.received.lock().iter() {
+            store
+                .account_store_mut(address)
+                .mark_as_received(hash)
                 .unwrap();
         }
         let spork = Spork {
@@ -70,21 +100,23 @@ impl Stable for LedgerStable {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     stable: Arc<LedgerStable>,
-    pool: Arc<AccountPool>,
+    pub(super) pool: Arc<AccountPool>,
 }
 
 impl Fixture {
     /// A pool over a chain of one genesis momentum, with Dynamic Plasma enforced from
     /// `dynamic_plasma_from`.
-    fn new(params: ProtocolParams, dynamic_plasma_from: u64) -> Self {
+    pub(super) fn new(params: ProtocolParams, dynamic_plasma_from: u64) -> Self {
         let params = Arc::new(params);
         let stable = Arc::new(LedgerStable {
             params: Arc::clone(&params),
             dynamic_plasma_from,
             momentums: Mutex::new(Vec::new()),
             accounts: Mutex::new(HashMap::new()),
+            received: Mutex::new(HashSet::new()),
+            readable: AtomicBool::new(true),
         });
         let pool = new_account_pool_with_params(Arc::clone(&stable) as Arc<dyn Stable>, params);
         let f = Self { stable, pool };
@@ -96,17 +128,50 @@ impl Fixture {
         self.stable.momentums.lock().len() as u64
     }
 
-    /// Commits the next momentum at the floor price (1000, 1000).
-    fn commit(&self, blocks: &[&AccountBlock]) {
+    pub(super) fn frontier(&self) -> HashHeight {
+        let momentums = self.stable.momentums.lock();
+        momentums.last().unwrap().momentum.identifier()
+    }
+
+    pub(super) fn set_readable(&self, readable: bool) {
+        self.stable.readable.store(readable, Ordering::SeqCst);
+    }
+
+    pub(super) fn mark_received(&self, contract: Address, send: Hash) {
+        self.stable.received.lock().insert((contract, send));
+    }
+
+    /// Removes the momentums above `height`.
+    pub(super) fn roll_back_to(&self, height: u64) {
+        while self.height() > height {
+            let removed = self.stable.momentums.lock().pop().unwrap();
+            self.stable.accounts.lock().clear();
+            for momentum in self.stable.momentums.lock().iter() {
+                for block in &momentum.account_blocks {
+                    self.stable.confirm(block);
+                }
+            }
+            self.pool.delete_momentum(&removed);
+        }
+    }
+
+    /// Commits the next momentum at the floor price (1000, 1000). A momentum's hash depends on
+    /// its prices here, but not on its blocks.
+    pub(super) fn commit(&self, blocks: &[&AccountBlock]) {
         self.commit_priced(blocks, 1000, 1000);
     }
 
-    fn commit_priced(&self, blocks: &[&AccountBlock], fusion_price: u64, work_price: u64) {
+    pub(super) fn commit_priced(
+        &self,
+        blocks: &[&AccountBlock],
+        fusion_price: u64,
+        work_price: u64,
+    ) {
         let (height, previous_hash) = {
             let momentums = self.stable.momentums.lock();
             (
                 momentums.len() as u64 + 1,
-                momentums.last().map_or(Hash::ZERO, |m| m.hash),
+                momentums.last().map_or(Hash::ZERO, |m| m.momentum.hash),
             )
         };
         let mut momentum = Momentum {
@@ -124,31 +189,22 @@ impl Fixture {
             ..Default::default()
         };
         momentum.hash = momentum.compute_hash();
-        {
-            let mut accounts = self.stable.accounts.lock();
-            for block in blocks {
-                let mut kv = accounts
-                    .get(&block.address)
-                    .map_or_else(MemKv::new, |kv| kv.as_ref().clone());
-                write_frontier_entry(&mut kv, block.identifier(), &block.serialize().unwrap())
-                    .unwrap();
-                accounts.insert(block.address, Arc::new(kv));
-            }
+        for block in blocks {
+            self.stable.confirm(block);
         }
-        self.stable.momentums.lock().push(momentum.clone());
-        self.pool.insert_momentum(&DetailedMomentum::new(
-            momentum,
-            blocks.iter().map(|b| (*b).copy()).collect(),
-        ));
+        let detailed =
+            DetailedMomentum::new(momentum, blocks.iter().map(|b| (*b).copy()).collect());
+        self.stable.momentums.lock().push(detailed.clone());
+        self.pool.insert_momentum(&detailed);
     }
 
-    fn commit_empty_to(&self, height: u64) {
+    pub(super) fn commit_empty_to(&self, height: u64) {
         while self.height() < height {
             self.commit(&[]);
         }
     }
 
-    fn add(&self, block: &AccountBlock) -> Result<(), String> {
+    pub(super) fn add(&self, block: &AccountBlock) -> Result<(), String> {
         self.add_with(block, PriceGrace::Strict)
     }
 
@@ -159,14 +215,30 @@ impl Fixture {
             .map_err(|err| err.to_string())
     }
 
-    fn force_add(&self, block: &AccountBlock) -> Result<(), String> {
+    pub(super) fn add_with_ticket(
+        &self,
+        block: &AccountBlock,
+        ticket: AdmissionTicket,
+    ) -> Result<(), String> {
+        let guard = InsertGuard::standalone("test");
+        self.pool
+            .add_account_block_transaction_with_ticket(
+                &guard,
+                ticket,
+                tx(block),
+                PriceGrace::Strict,
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    pub(super) fn force_add(&self, block: &AccountBlock) -> Result<(), String> {
         let guard = InsertGuard::standalone("test");
         self.pool
             .force_add_account_block_transaction(&guard, tx(block))
             .map_err(|err| err.to_string())
     }
 
-    fn pending(&self, address: Address) -> Vec<HashHeight> {
+    pub(super) fn pending(&self, address: Address) -> Vec<HashHeight> {
         self.pool
             .get_uncommitted_account_blocks_by_address(address)
             .iter()
@@ -179,14 +251,14 @@ fn tx(block: &AccountBlock) -> AccountBlockTransaction {
     AccountBlockTransaction::new(block.copy(), Patch::new())
 }
 
-fn user(n: u16) -> Address {
+pub(super) fn user(n: u16) -> Address {
     let mut a = [0u8; 20];
     a[1] = 0x77;
     a[18..].copy_from_slice(&n.to_be_bytes());
     Address(a)
 }
 
-fn hash_of(n: u64) -> Hash {
+pub(super) fn hash_of(n: u64) -> Hash {
     let mut h = [0u8; 32];
     h[..8].copy_from_slice(&n.to_be_bytes());
     Hash(h)
@@ -197,7 +269,12 @@ fn after(previous: Option<&AccountBlock>) -> (u64, Hash) {
 }
 
 /// A user send of 21,000 base plasma paying `fused` plasma; `tag` tells equal sends apart.
-fn send(address: Address, previous: Option<&AccountBlock>, fused: u64, tag: u64) -> AccountBlock {
+pub(super) fn send(
+    address: Address,
+    previous: Option<&AccountBlock>,
+    fused: u64,
+    tag: u64,
+) -> AccountBlock {
     priced_send(address, previous, fused, 0, tag)
 }
 
@@ -228,7 +305,11 @@ fn priced_send(
 }
 
 /// An embedded-contract receive that changed state (`changes_hash != 0`).
-fn contract_receive(address: Address, previous: Option<&AccountBlock>, tag: u64) -> AccountBlock {
+pub(super) fn contract_receive(
+    address: Address,
+    previous: Option<&AccountBlock>,
+    tag: u64,
+) -> AccountBlock {
     let (height, previous_hash) = after(previous);
     let mut block = AccountBlock {
         version: 1,

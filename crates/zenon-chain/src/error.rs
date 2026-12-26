@@ -94,6 +94,14 @@ pub enum ChainError {
     /// (`chain.ErrUncommittedPoolFull`).
     UncommittedPoolFull,
 
+    /// A momentum reorg overlapped the block's admission. The block was not inserted and may be
+    /// submitted again (`chain.ErrAccountPoolReorgInProgress`).
+    AdmissionReorgInProgress,
+
+    /// No block is admitted any more, because a reorg left the chain in an unknown state; names
+    /// that failure (`chain.ErrAccountPoolAdmissionHalted`).
+    AdmissionHalted(String),
+
     /// Reports a request for a height with no unconfirmed block cached in an account manager
     /// (`chain.ErrBlockHeightNotFound`).
     BlockHeightNotFound,
@@ -184,6 +192,13 @@ impl fmt::Display for ChainError {
             Self::UncommittedPoolFull => {
                 f.write_str("chain: account uncommitted pool limit reached")
             }
+            Self::AdmissionReorgInProgress => f.write_str(
+                "chain: account-block admission overlapped an in-flight momentum reorg; retry",
+            ),
+            Self::AdmissionHalted(cause) => write!(
+                f,
+                "chain: account-block admissions halted after an unrecoverable momentum reorg failure: {cause}"
+            ),
             Self::BlockHeightNotFound => {
                 f.write_str("block height does not exist in account manager")
             }

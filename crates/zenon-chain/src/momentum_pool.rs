@@ -1812,6 +1812,30 @@ mod tests {
         assert_eq!(pool.timestamp_index().len(), 2);
     }
 
+    /// Whatever is pending can only be judged on a chain that is in a known state.
+    #[test]
+    fn only_a_rollback_that_stops_half_way_ends_block_admission() {
+        let dir = TempDir::new("halted_admission");
+        let store = VersionedStore::open_mem(&dir.0, test_store_cfg()).unwrap();
+        let chain = crate::chain::new_chain(store, "mem", false, None);
+        commit_chain(&chain.momentum_pool(), 3);
+        let guard = chain.acquire_insert("test");
+
+        let err = chain.rollback_to(&guard, test_hash_height(9)).unwrap_err();
+        assert!(!err.is_canonical_state_uncertain(), "got {err}");
+        assert!(chain.account_pool().admission_halted_error().is_none());
+
+        chain.momentum_pool().store.lock().finality().advance(2);
+        let err = chain.rollback_to(&guard, test_hash_height(1)).unwrap_err();
+        assert!(err.is_canonical_state_uncertain(), "got {err}");
+        guard.unlock();
+        let halted = chain.account_pool().admission_halted_error();
+        assert!(
+            halted.is_some_and(|halted| halted.to_string().ends_with(&err.to_string())),
+            "the cause is reported"
+        );
+    }
+
     #[test]
     fn indexes_track_exact_hash_height_across_sibling_reorg_and_reject_aba() {
         let (_dir, pool) = open_pool("aba_sibling_reorg");

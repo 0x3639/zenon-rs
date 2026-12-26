@@ -420,7 +420,10 @@ fn replacement_and_duplicate_accepted_at_cap() {
         ap.add_account_block_transaction_locked(
             &mut state,
             pool_tx(&block500),
-            Admission::Checked(PriceGrace::Strict),
+            Admission::Checked {
+                grace: PriceGrace::Strict,
+                ticket: None,
+            },
         ),
         Err(ChainError::BlockAlreadyInPool)
     ));
@@ -440,7 +443,10 @@ fn replacement_and_duplicate_accepted_at_cap() {
     ap.add_account_block_transaction_locked(
         &mut state,
         pool_tx(&replacement),
-        Admission::Checked(PriceGrace::Strict),
+        Admission::Checked {
+            grace: PriceGrace::Strict,
+            ticket: None,
+        },
     )
     .unwrap();
 

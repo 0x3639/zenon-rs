@@ -1,17 +1,45 @@
-//! `ledger.publishRawTransaction` against go-zenon-v1 `internal/rpc/api_ledger.go`.
+//! `ledger.publishRawTransaction` against go-zenon-v1 `internal/rpc/api_ledger.go`, including
+//! `internal/rpc/publish_reorg_fence_test.go`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread::{self, ScopedJoinHandle};
+use std::time::Duration;
 
-use zenon_common::math::WireInt;
-use zenon_common::types::ZNN_TOKEN_STANDARD;
+use zenon_abi::abi::AbiValue;
+use zenon_abi::constants::TOKEN_ISSUE_AMOUNT;
+use zenon_abi::definition::{
+    ABI_SPORK, ABI_TOKEN, ISSUE_METHOD_NAME, SPORK_ACTIVATE_METHOD_NAME, SPORK_CREATE_METHOD_NAME,
+};
+use zenon_chain::test_hooks::ChainTestHooks;
+use zenon_chain::Chain;
+use zenon_common::math::{WireInt, I512};
+use zenon_common::params::{ProtocolParams, SporkKind};
+use zenon_common::types::{
+    HashHeight, ZenonTokenStandard, PLASMA_CONTRACT, SPORK_CONTRACT, TOKEN_CONTRACT,
+    ZNN_TOKEN_STANDARD,
+};
+use zenon_consensus::Consensus;
 use zenon_genesis::mock as g;
-use zenon_nom::{AccountBlock as NomAccountBlock, BLOCK_TYPE_USER_SEND};
-use zenon_vm::SignFunc;
+use zenon_nom::{
+    AccountBlock as NomAccountBlock, MomentumTransaction, BLOCK_TYPE_CONTRACT_SEND,
+    BLOCK_TYPE_USER_SEND,
+};
+use zenon_pillar::Manager as PillarManager;
+use zenon_protocol::{Broadcaster, ProtocolManager};
+use zenon_vm::verifier::Verifier;
+use zenon_vm::{SignFunc, Supervisor};
 
 use crate::rpc::api::ledger::LedgerApi;
 use crate::rpc::api::ledger_types::AccountBlock;
-use crate::zenon::mock::{new_mock_zenon, MockEvent, MockZenonImpl};
-use crate::zenon::Zenon;
+use crate::zenon::mock::{
+    new_mock_zenon, new_mock_zenon_with_params, MockZenon, MockZenonImpl, SKIP_VM_CHANGES,
+};
+use crate::zenon::{Zenon, ZenonConfig, ZenonError};
+use crate::BoxFuture;
+
+const REORG_IN_PROGRESS: &str =
+    "-32000 chain: account-block admission overlapped an in-flight momentum reorg; retry";
 
 /// A signed ZNN send that extends `from`'s chain, as a wallet would submit it.
 fn signed_send(z: &MockZenonImpl, from: &g::MockKeyPair, amount: u64) -> NomAccountBlock {
@@ -23,30 +51,153 @@ fn signed_send(z: &MockZenonImpl, from: &g::MockKeyPair, amount: u64) -> NomAcco
         amount: WireInt::from_u64(amount),
         ..Default::default()
     };
-    let from = from.clone();
+    let key = from.clone();
     let sign: Box<SignFunc> =
-        Box::new(move |data| Ok((from.sign(data).to_vec(), from.address, from.public.to_vec())));
+        Box::new(move |data| Ok((key.sign(data).to_vec(), key.address, key.public.to_vec())));
     z.supervisor()
         .generate_from_template(&mut template, Some(&*sign))
         .unwrap()
         .block
 }
 
-fn publish(z: &Arc<MockZenonImpl>, block: &NomAccountBlock) -> Result<(), String> {
+/// `block` with `change` made to it, signed again.
+fn altered(
+    block: &NomAccountBlock,
+    from: &g::MockKeyPair,
+    change: impl FnOnce(&mut NomAccountBlock),
+) -> NomAccountBlock {
+    let mut block = block.copy();
+    change(&mut block);
+    block.hash = block.compute_hash();
+    block.signature = from.sign(block.hash.bytes()).to_vec();
+    block
+}
+
+fn ledger(z: &Arc<MockZenonImpl>) -> LedgerApi {
+    LedgerApi::new(Arc::clone(z) as Arc<dyn Zenon>)
+}
+
+fn publish(ledger: &LedgerApi, block: &NomAccountBlock) -> Result<(), String> {
     let block = AccountBlock {
         block: block.copy(),
         ..Default::default()
     };
-    LedgerApi::new(Arc::clone(z) as Arc<dyn Zenon>)
+    ledger
         .publish_raw_transaction(Some(block))
         .map_err(|err| format!("{} {err}", err.code()))
 }
 
-fn inserted(z: &MockZenonImpl) -> usize {
-    z.events()
+fn pending(chain: &Chain, block: &NomAccountBlock) -> usize {
+    chain
+        .get_uncommitted_account_blocks_by_address(block.address)
         .iter()
-        .filter(|event| matches!(event, MockEvent::AccountBlockInserted { .. }))
+        .filter(|pending| pending.hash == block.hash)
         .count()
+}
+
+fn frontier(chain: &Chain) -> HashHeight {
+    chain
+        .get_frontier_momentum_store()
+        .unwrap()
+        .identifier()
+        .unwrap()
+}
+
+/// Runs `during` in a reorg that has removed everything above `target` and then fails, so that
+/// the same momentums come back.
+fn failed_reorg<T>(chain: &Chain, target: HashHeight, during: impl FnOnce() -> T) -> T {
+    let insert = chain.acquire_insert("failed reorg");
+    let removed = chain.capture_branch_above(&insert, target).unwrap();
+    chain.rollback_to(&insert, target).unwrap();
+    let res = during();
+    for momentum in removed {
+        chain
+            .add_momentum_transaction(
+                &insert,
+                MomentumTransaction::new(momentum.detailed.momentum, momentum.changes),
+            )
+            .unwrap();
+    }
+    insert.unlock();
+    res
+}
+
+/// Waits until `n` publishes wait for the running reorg, `publish` among them.
+fn wait_until_parked<T>(chain: &Chain, n: usize, publish: &ScopedJoinHandle<'_, T>) {
+    while chain.account_pool().admissions_waiting_on_reorg() < n {
+        assert!(!publish.is_finished(), "answered in the middle of a reorg");
+        thread::yield_now();
+    }
+}
+
+/// A node that counts how often its protocol manager was asked for.
+struct CountsRelays {
+    node: Arc<MockZenonImpl>,
+    relays: AtomicUsize,
+}
+
+impl Zenon for CountsRelays {
+    fn protocol(&self) -> Option<Arc<ProtocolManager>> {
+        self.relays.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    fn init(&self) -> Result<(), ZenonError> {
+        self.node.init()
+    }
+    fn start(&self) -> Result<(), ZenonError> {
+        self.node.start()
+    }
+    fn stop(&self) -> BoxFuture<'_, Result<(), ZenonError>> {
+        self.node.stop()
+    }
+    fn chain(&self) -> Arc<Chain> {
+        self.node.chain()
+    }
+    fn consensus(&self) -> Arc<dyn Consensus> {
+        self.node.consensus()
+    }
+    fn verifier(&self) -> Option<Arc<dyn Verifier>> {
+        self.node.verifier()
+    }
+    fn producer(&self) -> Option<Arc<dyn PillarManager>> {
+        self.node.producer()
+    }
+    fn config(&self) -> Option<&ZenonConfig> {
+        self.node.config()
+    }
+    fn broadcaster(&self) -> Arc<dyn Broadcaster> {
+        self.node.broadcaster()
+    }
+    fn supervisor(&self) -> Arc<Supervisor> {
+        self.node.supervisor()
+    }
+    fn params(&self) -> Arc<ProtocolParams> {
+        self.node.params()
+    }
+}
+
+/// Peers get a published block once, and a refused one never.
+#[test]
+fn only_a_block_that_entered_the_pool_is_relayed() {
+    let node = new_mock_zenon();
+    let z = Arc::new(CountsRelays {
+        node: Arc::clone(&node),
+        relays: AtomicUsize::new(0),
+    });
+    let ledger = LedgerApi::new(Arc::clone(&z) as Arc<dyn Zenon>);
+    let block = signed_send(&node, &g::USER1, 100);
+    let refused = altered(&block, &g::USER1, |block| {
+        block.amount = WireInt::from(-1_i64);
+    });
+
+    publish(&ledger, &refused).unwrap_err();
+    assert_eq!(z.relays.load(Ordering::SeqCst), 0);
+    for _ in 0..2 {
+        publish(&ledger, &block).unwrap();
+        assert_eq!(z.relays.load(Ordering::SeqCst), 1);
+    }
+    node.stop_panic();
 }
 
 /// A client that submits a block again is told that all is well.
@@ -54,12 +205,298 @@ fn inserted(z: &MockZenonImpl) -> usize {
 fn block_already_in_the_pool_is_accepted_without_inserting_it_again() {
     let z = new_mock_zenon();
     let block = signed_send(&z, &g::USER1, 100);
-    publish(&z, &block).unwrap();
-    assert_eq!(inserted(&z), 1);
-    publish(&z, &block).unwrap();
-    assert_eq!(inserted(&z), 1);
-    let pending = z
-        .chain()
-        .get_uncommitted_account_blocks_by_address(block.address);
-    assert_eq!(pending.len(), 1);
+    for _ in 0..2 {
+        publish(&ledger(&z), &block).unwrap();
+        assert_eq!(pending(&z.chain(), &block), 1);
+    }
+    assert_eq!(z.chain().get_all_uncommitted_account_blocks().len(), 1);
+    z.stop_panic();
+}
+
+#[test]
+fn refusals_come_in_the_order_and_words_of_go_zenon_v1() {
+    let z = new_mock_zenon();
+    let good = signed_send(&z, &g::USER1, 100);
+    let refused = |change: &dyn Fn(&mut NomAccountBlock)| {
+        publish(&ledger(&z), &altered(&good, &g::USER1, change)).unwrap_err()
+    };
+    let unknown = ZenonTokenStandard([9; 10]);
+
+    let everything_wrong = |block: &mut NomAccountBlock| {
+        block.block_type = BLOCK_TYPE_CONTRACT_SEND;
+        block.token_standard = unknown;
+        block.address = PLASMA_CONTRACT;
+        block.chain_identifier = 7;
+    };
+    assert_eq!(
+        refused(&everything_wrong),
+        "-32000 the block has a different network Id (7) from the node (100)"
+    );
+    assert_eq!(
+        refused(&|block| {
+            everything_wrong(block);
+            block.chain_identifier = good.chain_identifier;
+        }),
+        "-32000 cannot publish a block for an embedded contract address"
+    );
+    assert_eq!(
+        refused(&|block| {
+            block.block_type = BLOCK_TYPE_CONTRACT_SEND;
+            block.token_standard = unknown;
+        }),
+        "-32000 data non existent"
+    );
+    assert_eq!(
+        refused(&|block| {
+            block.block_type = BLOCK_TYPE_CONTRACT_SEND;
+            block.amount = WireInt::from(-1_i64);
+        }),
+        "-32000 can't apply BlockTypeContractSend"
+    );
+    assert_eq!(
+        refused(&|block| {
+            block.amount = WireInt::from(-1_i64);
+            block.chain_identifier = 0;
+        }),
+        "-32000 momentum chain-identifier is missing"
+    );
+    assert_eq!(
+        refused(&|block| {
+            block.amount = WireInt::from(-1_i64);
+            block.descendant_blocks = vec![good.copy()].into();
+        }),
+        "-32000 account-block amount can't be negative"
+    );
+    assert_eq!(
+        refused(&|block| block.momentum_acknowledged.hash = good.hash),
+        "-32000 account-block momentum-acknowledged points to missing momentum"
+    );
+    let err = ledger(&z).publish_raw_transaction(None).unwrap_err();
+    assert_eq!(err.to_string(), "account block must not be null");
+    assert_eq!(err.code(), -32000);
+    z.stop_panic();
+}
+
+/// The spork whose enforcement the acknowledged momentum predates is named.
+#[test]
+fn stale_acknowledgement_names_the_spork() {
+    let create = |z: &MockZenonImpl| {
+        z.insert_send_block(
+            NomAccountBlock {
+                address: g::SPORK.address,
+                to_address: SPORK_CONTRACT,
+                data: ABI_SPORK
+                    .pack_method(
+                        SPORK_CREATE_METHOD_NAME,
+                        &[
+                            AbiValue::String("dynamic-plasma".into()),
+                            AbiValue::String("Enable Dynamic Plasma".into()),
+                        ],
+                    )
+                    .unwrap(),
+                ..Default::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap()
+        .hash
+    };
+    let probe = new_mock_zenon();
+    let id = create(&probe);
+    probe.stop_panic();
+
+    let z = new_mock_zenon_with_params(
+        ProtocolParams::alphanet().with_spork_override(SporkKind::DynamicPlasma, id),
+    );
+    assert_eq!(create(&z), id);
+    z.insert_new_momentum();
+    let before = signed_send(&z, &g::USER1, 100);
+    z.insert_send_block(
+        NomAccountBlock {
+            address: g::SPORK.address,
+            to_address: SPORK_CONTRACT,
+            data: ABI_SPORK
+                .pack_method(SPORK_ACTIVATE_METHOD_NAME, &[AbiValue::Hash(id)])
+                .unwrap(),
+            ..Default::default()
+        },
+        None,
+        SKIP_VM_CHANGES,
+    );
+    z.insert_momentums_to(20);
+    assert_eq!(z.chain().spork_index().enforced_spork_ids_at(20), vec![id]);
+
+    assert_eq!(
+        publish(&ledger(&z), &before).unwrap_err(),
+        format!(
+            "-32000 account-block momentum-acknowledged predates a spork enforced at the frontier \
+             momentum (spork {id})"
+        )
+    );
+    z.stop_panic();
+}
+
+/// `TestPublishRawTransactionReorgFenceRetriesStateDependentChecks`: a token whose issuance is
+/// rolled back for the moment is not reported as unknown.
+#[test]
+fn publish_during_a_reorg_is_judged_on_the_chain_after_it() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let fork = frontier(&chain);
+    let issue = z
+        .insert_send_block(
+            NomAccountBlock {
+                address: g::USER1.address,
+                to_address: TOKEN_CONTRACT,
+                token_standard: ZNN_TOKEN_STANDARD,
+                amount: WireInt::from_u256(TOKEN_ISSUE_AMOUNT),
+                data: ABI_TOKEN
+                    .pack_method(
+                        ISSUE_METHOD_NAME,
+                        &[
+                            AbiValue::String("Fence".into()),
+                            AbiValue::String("FNC".into()),
+                            AbiValue::String("fence.test".into()),
+                            AbiValue::BigInt(I512::from(100_i64)),
+                            AbiValue::BigInt(I512::from(1000_i64)),
+                            AbiValue::Uint8(1),
+                            AbiValue::Bool(true),
+                            AbiValue::Bool(true),
+                            AbiValue::Bool(false),
+                        ],
+                    )
+                    .unwrap(),
+                ..Default::default()
+            },
+            None,
+            SKIP_VM_CHANGES,
+        )
+        .unwrap();
+    z.insert_momentums_to(6);
+    let block = altered(&signed_send(&z, &g::USER3, 0), &g::USER3, |block| {
+        block.token_standard = ZenonTokenStandard::new(&[issue.hash.bytes()]);
+    });
+
+    let ledger = ledger(&z);
+    thread::scope(|scope| {
+        let published = failed_reorg(&chain, fork, || {
+            let published = scope.spawn(|| publish(&ledger, &block));
+            wait_until_parked(&chain, 1, &published);
+            published
+        });
+        assert_eq!(published.join().unwrap(), Ok(()));
+    });
+    assert_eq!(pending(&chain, &block), 1);
+    z.stop_panic();
+}
+
+/// `TestPublishRawTransactionSubmitTxJoinsEnclosingTicket`: a reorg that begins between the
+/// checks of a publish and its insertion makes it start over.
+#[test]
+fn publish_overtaken_by_a_reorg_starts_over() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let hooks = ChainTestHooks::new();
+    chain.set_test_hooks(Arc::clone(&hooks));
+    z.insert_momentums_to(3);
+    let fork = frontier(&chain);
+    z.insert_new_momentum();
+    let block = signed_send(&z, &g::USER1, 5);
+    hooks.reset_counts();
+
+    let ledger = ledger(&z);
+    thread::scope(|scope| {
+        let insert = chain.acquire_insert("reorg");
+        let published = scope.spawn(|| publish(&ledger, &block));
+        while hooks.admissions_blocked() == 0 {
+            assert!(!published.is_finished(), "inserted without the insert lock");
+            thread::yield_now();
+        }
+        assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+
+        let removed = chain.capture_branch_above(&insert, fork).unwrap();
+        chain.rollback_to(&insert, fork).unwrap();
+        wait_until_parked(&chain, 1, &published);
+        for momentum in removed {
+            chain
+                .add_momentum_transaction(
+                    &insert,
+                    MomentumTransaction::new(momentum.detailed.momentum, momentum.changes),
+                )
+                .unwrap();
+        }
+        insert.unlock();
+        assert_eq!(published.join().unwrap(), Ok(()));
+    });
+    assert_eq!(pending(&chain, &block), 1);
+    z.stop_panic();
+}
+
+/// `TestPublishRawTransactionReorgFenceBoundedWaitAndParkSlots`, the slots.
+#[test]
+fn only_so_many_publishes_wait_for_a_reorg() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let blocks = [&g::USER1, &g::USER3, &g::USER4].map(|from| signed_send(&z, from, 1));
+
+    let ledger = ledger(&z).with_publish_limits(Duration::from_secs(60), 2);
+    let ledger = &ledger;
+    thread::scope(|scope| {
+        let parked = failed_reorg(&chain, frontier(&chain), || {
+            let parked =
+                [&blocks[0], &blocks[1]].map(|block| scope.spawn(|| publish(ledger, block)));
+            wait_until_parked(&chain, 2, &parked[0]);
+            assert_eq!(
+                publish(ledger, &blocks[2]),
+                Err(REORG_IN_PROGRESS.to_owned())
+            );
+            assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 2);
+            parked
+        });
+        for published in parked {
+            assert_eq!(published.join().unwrap(), Ok(()));
+        }
+    });
+    assert_eq!(publish(ledger, &blocks[2]), Ok(()));
+    assert_eq!(chain.get_all_uncommitted_account_blocks().len(), 3);
+    z.stop_panic();
+}
+
+/// `TestPublishRawTransactionReorgFenceBoundedWaitAndParkSlots`, the time.
+#[test]
+fn publish_gives_up_on_a_reorg_that_does_not_end() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    z.insert_momentums_to(3);
+    let block = signed_send(&z, &g::USER1, 1);
+    let ledger = ledger(&z).with_publish_limits(Duration::from_millis(50), 1);
+
+    failed_reorg(&chain, frontier(&chain), || {
+        // Twice, as the slot has to be given back too.
+        for _ in 0..2 {
+            assert_eq!(publish(&ledger, &block), Err(REORG_IN_PROGRESS.to_owned()));
+        }
+        assert_eq!(chain.account_pool().admissions_waiting_on_reorg(), 0);
+    });
+    assert_eq!(publish(&ledger, &block), Ok(()));
+    z.stop_panic();
+}
+
+#[test]
+fn publish_is_refused_once_a_reorg_failed_for_good() {
+    let z = new_mock_zenon();
+    let chain = z.chain();
+    let block = signed_send(&z, &g::USER1, 1);
+    let insert = chain.acquire_insert("reorg");
+    chain.halt_admissions(&insert, &"lost the old branch");
+    insert.unlock();
+    assert_eq!(
+        publish(&ledger(&z), &block).unwrap_err(),
+        "-32000 chain: account-block admissions halted after an unrecoverable momentum reorg \
+         failure: lost the old branch"
+    );
+    z.stop_panic();
 }

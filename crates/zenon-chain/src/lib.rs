@@ -7,6 +7,7 @@
 pub mod account;
 pub mod account_pool;
 pub mod acknowledgement_recency;
+pub mod admission_fence;
 pub mod cache;
 pub mod chain;
 pub mod chain_cache;
@@ -26,6 +27,10 @@ pub use account_pool::{
     UncommittedSnapshot,
 };
 pub use acknowledgement_recency::AcknowledgementRequirement;
+pub use admission_fence::{
+    AdmissionAttempt, AdmissionTicket, AdmissionWaitPolicy, ParkSlots,
+    MAX_ADMISSION_REORG_ATTEMPTS, MAX_ADMISSION_REORG_WAIT,
+};
 pub use chain::{new_chain, new_chain_with_params, Chain, ChainImpl, SPORK_ADDRESS_METADATA_KEY};
 pub use chain_cache::{new_chain_cache, ChainCache};
 pub use error::{is_acknowledgement_rejection, ChainError, JoinedErrors};
