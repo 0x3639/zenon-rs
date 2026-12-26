@@ -1,5 +1,6 @@
 //! Legacy devp2p Kademlia UDPv4 discovery (`p2p/discover/`).
 
+pub mod clock;
 pub mod database;
 pub mod node;
 mod relay;

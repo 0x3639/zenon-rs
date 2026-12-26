@@ -6,6 +6,7 @@
 //! - `close()` cancels the transport, closes the UDP socket, and awaits NAT port-mapping
 //!   unmapping before returning.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, OnceLock, Weak};
@@ -15,6 +16,7 @@ use k256::ecdsa::SigningKey;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+use tokio::time::{interval_at, Instant};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
 use zenon_common::logs::targets;
@@ -22,6 +24,7 @@ use zenon_common::rlp::{self, RlpError};
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::{zdebug, zinfo};
 
+use super::database::{NodeDb, NODE_DB_NODE_EXPIRATION};
 use super::node::{
     ip_from_bytes, ip_to_bytes, normalize_ip, privkey_id, recover_node_id, sign_hash, Node, NodeId,
 };
@@ -38,6 +41,10 @@ pub const RESP_TIMEOUT: Duration = Duration::from_millis(500);
 pub const SEND_TIMEOUT: Duration = Duration::from_millis(500);
 pub const EXPIRATION: Duration = Duration::from_secs(20);
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// How often stale identities are expired.
+const EXPIRE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often changes to the identity store are persisted.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const PING_PACKET: u8 = 1;
 pub const PONG_PACKET: u8 = 2;
@@ -65,6 +72,9 @@ zenon_common::define_error! {
         UnknownNode => "unknown node",
         Timeout => "RPC timeout",
         Closed => "socket closed",
+        NodeDbFull => "legacy nodedb: at capacity with no evictable entry",
+        NodeDbClosed => "legacy nodedb: closed",
+        InvalidBondEndpoint => "legacy nodedb: invalid bond endpoint",
     }
 }
 
@@ -651,6 +661,14 @@ pub(crate) async fn new_udp(
         udp_loop.refresh_loop().await;
     });
 
+    let udp_store = Arc::clone(&udp);
+    let db = Arc::clone(&tab.db);
+    let g_store = udp.loop_tasks.guard();
+    tokio::spawn(async move {
+        let _g = g_store;
+        udp_store.store_loop(db).await;
+    });
+
     let udp_read = Arc::clone(&udp);
     let g_read = udp.loop_tasks.guard();
     tokio::spawn(async move {
@@ -731,6 +749,25 @@ impl UdpTransport {
                             tab.refresh(false).await;
                         });
                     }
+                }
+            }
+        }
+    }
+
+    /// Expires stale identities and persists changes to the identity store.
+    async fn store_loop(self: Arc<Self>, db: Arc<NodeDb>) {
+        let start = Instant::now();
+        let mut expire = interval_at(start + EXPIRE_INTERVAL, EXPIRE_INTERVAL);
+        let mut flush = interval_at(start + FLUSH_INTERVAL, FLUSH_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = self.closing.cancelled() => return,
+                _ = expire.tick() => {
+                    db.expire_nodes(NODE_DB_NODE_EXPIRATION, &HashSet::new());
+                }
+                _ = flush.tick() => {
+                    let db = Arc::clone(&db);
+                    let _ = tokio::task::spawn_blocking(move || db.flush()).await;
                 }
             }
         }
@@ -972,7 +1009,7 @@ impl Transport for UdpTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
     use std::fmt;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -984,10 +1021,7 @@ mod tests {
 
     use super::*;
     use crate::config::generate_key;
-    use crate::discover::database::{
-        make_key, NODE_DB_DISCOVER_PING, NODE_DB_DISCOVER_PONG, NODE_DB_DISCOVER_ROOT,
-        NODE_DB_VERSION_KEY,
-    };
+    use crate::discover::database::MAX_NODES_PER_IP;
     use crate::discover::node::must_hex_id;
     use crate::discover::table::{MAX_BONDING_PING_PONGS, MAX_INBOUND_BONDS};
 
@@ -1699,7 +1733,10 @@ mod tests {
         // Our own empty table is answered with one empty NEIGHBORS, not with silence.
         h.u.tab
             .db
-            .update_node(&Node::new(h.peer.id(), h.peer.addr.ip(), 30303, 30303))
+            .update_node_if_unbonded(
+                &Node::new(h.peer.id(), h.peer.addr.ip(), 30303, 30303),
+                NODE_DB_NODE_EXPIRATION,
+            )
             .unwrap();
         h.inject(
             h.peer.addr,
@@ -2042,19 +2079,8 @@ mod tests {
         let counts = recorder.pings.lock().clone();
         for id in [NodeId::ZERO, off_curve_id, non_canon[0], non_canon[1]] {
             assert_eq!(counts.get(&id).copied().unwrap_or(0), 0);
-            for field in [
-                NODE_DB_DISCOVER_ROOT,
-                NODE_DB_DISCOVER_PING,
-                NODE_DB_DISCOVER_PONG,
-            ] {
-                assert!(!tab.db.has_raw_key(&make_key(id, field)).unwrap());
-            }
         }
-        assert!(!tab
-            .db
-            .has_raw_key(NODE_DB_DISCOVER_PING.as_bytes())
-            .unwrap());
-        assert!(!tab.db.has_raw_key(NODE_DB_VERSION_KEY).unwrap());
+        assert_eq!(tab.db.len(), 1);
         assert_eq!(counts.get(&valid_id).copied().unwrap_or(0), 1);
         assert!(tab.db.node(valid_id).is_some());
 
@@ -2171,6 +2197,28 @@ mod tests {
             assert_eq!(u.conn.count(peer.addr, PING_PACKET), 0);
             u.close_and_join().await;
         }
+    }
+
+    /// go-zenon-v1 `TestNodeDBPerIPCapStopsSingleIPChurn` over the wire: a public host that keeps
+    /// bonding fresh identities only recycles its own places in the identity store.
+    #[tokio::test]
+    async fn one_public_ip_cannot_fill_the_identity_store() {
+        let u = TestUdp::new(false).await;
+        let mut senders = Vec::new();
+        for i in 0..20 {
+            let mut s = Sender::new(40000 + i);
+            s.addr.set_ip(ip("203.0.113.7"));
+            u.respond(&s);
+            let ping = s.ping_pkt(u.conn.local);
+            s.deliver(&u.udp, PING_PACKET, &ping).await.unwrap();
+            u.wait_for(Duration::from_secs(5), "bond", || u.bonded(&s))
+                .await;
+            senders.push(s);
+        }
+        let stored = senders.iter().filter(|s| u.bonded(s)).count();
+        assert_eq!(stored, MAX_NODES_PER_IP);
+        assert!(u.bonded(senders.last().unwrap()));
+        u.close_and_join().await;
     }
 
     struct GatedNat {

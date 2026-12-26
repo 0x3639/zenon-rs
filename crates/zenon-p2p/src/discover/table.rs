@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use tokio::sync::{Notify, Semaphore};
 use zenon_common::cancel::CancellationToken;
@@ -21,9 +21,10 @@ use zenon_common::rand::WyRand;
 use zenon_common::sync::{Mutex, RwLock};
 use zenon_common::zwarn;
 
-use super::database::NodeDb;
+use super::clock::SystemClock;
+use super::database::{NodeDb, NodeDbLimits, NODE_DB_NODE_EXPIRATION};
 use super::node::{distcmp, logdist, Node, NodeId};
-use super::udp::{DiscoverError, VERSION};
+use super::udp::DiscoverError;
 use crate::message::BoxFuture;
 use crate::peer_error::P2pError;
 
@@ -35,7 +36,6 @@ pub const N_BUCKETS: usize = HASH_BITS + 1;
 pub const MAX_BONDING_PING_PONGS: usize = 16;
 /// Bounds bonding processes started for unsolicited inbound pings.
 pub const MAX_INBOUND_BONDS: usize = 64;
-pub const MAX_FINDNODE_FAILURES: usize = 5;
 
 /// Lightweight async wait-group tracker for spawned discovery tasks.
 #[derive(Default)]
@@ -216,13 +216,11 @@ impl Table {
         our_addr: SocketAddr,
         node_db_path: &str,
     ) -> Arc<Self> {
-        let db = match NodeDb::open(node_db_path, VERSION as i64, our_id) {
-            Ok(db) => db,
-            Err(err) => {
-                zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
-                NodeDb::open("", VERSION as i64, our_id).expect("in-memory nodeDB must open")
-            }
-        };
+        let open = |path| NodeDb::open(path, Arc::new(SystemClock), NodeDbLimits::default(), &[]);
+        let db = open(node_db_path).unwrap_or_else(|err| {
+            zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
+            open("").expect("in-memory nodeDB must open")
+        });
         let mut buckets = Vec::with_capacity(N_BUCKETS);
         for _ in 0..N_BUCKETS {
             buckets.push(Bucket::default());
@@ -239,7 +237,7 @@ impl Table {
             }),
             bondslots: Arc::new(Semaphore::new(MAX_BONDING_PING_PONGS)),
             closing: CancellationToken::new(),
-            db,
+            db: Arc::new(db),
             net: RwLock::new(transport),
             self_node: Node::new(our_id, our_addr.ip(), our_addr.port(), our_addr.port()),
             tasks: TaskCounter::new(),
@@ -357,9 +355,12 @@ impl Table {
                             let (found, err) =
                                 net.findnode(node.id, node.udp_addr(), target_id).await;
                             if err.is_some() {
-                                let fails = tab.db.find_fails(node.id) + 1;
-                                let _ = tab.db.update_find_fails(node.id, fails);
-                                if fails >= MAX_FINDNODE_FAILURES {
+                                if let Some((bonded, generation)) =
+                                    tab.db.bonded_node(node.id, NODE_DB_NODE_EXPIRATION)
+                                {
+                                    tab.db.record_find_fail(&bonded, generation);
+                                }
+                                if tab.db.node(node.id).is_none() {
                                     tab.del(&node);
                                 }
                             }
@@ -403,7 +404,7 @@ impl Table {
             }
 
             if seed || force_seed {
-                let seeds = this.db.query_seeds(32);
+                let seeds = this.db.query_seeds(32, NODE_DB_NODE_EXPIRATION);
                 let mut nodes = {
                     let st = this.state.lock();
                     st.nursery.clone()
@@ -499,7 +500,6 @@ impl Table {
         if let Some(ref n) = node {
             let bucket_idx = logdist(&self.self_node.sha, &n.sha);
             self.pingreplace(n, bucket_idx).await;
-            let _ = self.db.update_find_fails(id, 0);
         }
         (node, result)
     }
@@ -544,19 +544,20 @@ impl Table {
             }
         };
 
-        if let Err(err) = self.ping(id, addr).await {
-            w.finish(None, Some(err));
-            return;
-        }
+        let n = Node::new(id, addr.ip(), addr.port(), tcp_port);
+        let bonded = match self.ping(&n, pinged).await {
+            Ok(bonded) => bonded,
+            Err(err) => {
+                w.finish(None, Some(err));
+                return;
+            }
+        };
 
         if !pinged {
             let net = self.net.read().clone();
             let _ = net.waitping(id).await;
         }
-
-        let n = Node::new(id, addr.ip(), addr.port(), tcp_port);
-        let _ = self.db.update_node(&n);
-        w.finish(Some(n), None);
+        w.finish(Some(bonded), None);
     }
 
     /// Inserts or promotes `new_node` into bucket `bucket_idx`, pinging the least-recently-active
@@ -576,44 +577,33 @@ impl Table {
             Arc::clone(&st.buckets[bucket_idx].entries[BUCKET_SIZE - 1])
         };
 
-        let ping_res = self.ping(oldest.id, oldest.udp_addr()).await;
+        let ping_res = self.ping(&oldest, false).await;
 
-        let should_restore = {
-            let mut st = self.state.lock();
-            st.buckets[bucket_idx].replacing = false;
-            if ping_res.is_ok() {
-                if !st.buckets[bucket_idx].bump(Arc::clone(&new)) {
-                    st.insert_front(Arc::clone(&new), bucket_idx);
-                }
-                true
-            } else {
-                if !st.buckets[bucket_idx].bump(Arc::clone(&new))
-                    && !st.insert_front(Arc::clone(&new), bucket_idx)
-                    && st.buckets[bucket_idx].entries.len() == BUCKET_SIZE
-                    && Arc::ptr_eq(&st.buckets[bucket_idx].entries[BUCKET_SIZE - 1], &oldest)
-                {
-                    st.buckets[bucket_idx].entries.pop();
-                    st.buckets[bucket_idx].entries.insert(0, Arc::clone(&new));
-                    if let Some(ref hook) = st.node_added_hook {
-                        hook(&new);
-                    }
-                }
-                false
+        let mut st = self.state.lock();
+        st.buckets[bucket_idx].replacing = false;
+        if !st.buckets[bucket_idx].bump(Arc::clone(&new))
+            && !st.insert_front(Arc::clone(&new), bucket_idx)
+            && ping_res.is_err()
+            && Arc::ptr_eq(&st.buckets[bucket_idx].entries[BUCKET_SIZE - 1], &oldest)
+        {
+            st.buckets[bucket_idx].entries.pop();
+            st.buckets[bucket_idx].entries.insert(0, Arc::clone(&new));
+            if let Some(ref hook) = st.node_added_hook {
+                hook(&new);
             }
-        };
-
-        if should_restore {
-            let _ = self.db.update_node(&oldest);
         }
     }
 
-    pub(crate) async fn ping(&self, id: NodeId, addr: SocketAddr) -> Result<(), P2pError> {
-        let _ = self.db.update_last_ping(id, std::time::SystemTime::now());
+    /// Pings `node` and records the bond its PONG completes. A bond the store cannot record
+    /// fails the ping.
+    pub(crate) async fn ping(&self, node: &Node, tcp_confirmed: bool) -> Result<Node, P2pError> {
+        let sent = SystemTime::now();
+        self.db.update_last_ping(node.id, sent);
         let net = self.net.read().clone();
-        net.ping(id, addr).await?;
-        let _ = self.db.update_last_pong(id, std::time::SystemTime::now());
-        self.db.mark_bonded();
-        Ok(())
+        net.ping(node.id, node.udp_addr()).await?;
+        let pong = SystemTime::now();
+        let (bonded, _) = self.db.commit_bond(node, tcp_confirmed, Some(sent), pong)?;
+        Ok(bonded)
     }
 
     pub(crate) fn del(&self, node: &Node) {
@@ -659,13 +649,12 @@ impl NodesByDistance {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::config::generate_key;
-    use crate::discover::database::NODE_DB_NODE_EXPIRATION;
     use crate::discover::node::privkey_id;
 
     fn test_node_id() -> NodeId {
@@ -740,6 +729,11 @@ mod tests {
             .collect()
     }
 
+    fn store(tab: &Table, node: &Node) {
+        let stored = tab.db.update_node_if_unbonded(node, Duration::ZERO);
+        assert!(stored.unwrap());
+    }
+
     fn bondable_newcomer(tab: &Table) -> (Node, usize, Arc<Node>) {
         let newcomer = Node::new(
             test_node_id(),
@@ -747,7 +741,7 @@ mod tests {
             30303,
             30303,
         );
-        tab.db.update_node(&newcomer).unwrap();
+        store(tab, &newcomer);
         let bidx = logdist(&tab.self_node.sha, &newcomer.sha);
         let oldest = {
             let mut st = tab.state.lock();
@@ -780,12 +774,9 @@ mod tests {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
                 "",
             );
-            tab.db.mark_bonded();
-
             let (newcomer, bidx, oldest) = bondable_newcomer(&tab);
             let stale = SystemTime::now() - 2 * NODE_DB_NODE_EXPIRATION;
-            tab.db.update_node(&oldest).unwrap();
-            tab.db.update_last_pong(oldest.id, stale).unwrap();
+            tab.db.commit_bond(&oldest, true, None, stale).unwrap();
 
             let tab_task = Arc::clone(&tab);
             let nc_clone = newcomer.clone();
@@ -799,8 +790,9 @@ mod tests {
                 .unwrap();
             assert_eq!(pinged_id, oldest.id);
 
-            tab.db.expire_nodes().unwrap();
-            assert!(!tab.db.has_entries(oldest.id));
+            tab.db
+                .expire_nodes(NODE_DB_NODE_EXPIRATION, &HashSet::new());
+            assert!(tab.db.node(oldest.id).is_none());
 
             let outcome = if answered {
                 Ok(())
@@ -818,10 +810,10 @@ mod tests {
                     &tab.state.lock().buckets[bidx].entries[BUCKET_SIZE - 1],
                     &oldest
                 ));
-                assert!(tab.db.node(oldest.id).is_some());
-                assert!(tab.db.last_pong(oldest.id) > stale);
+                let bond = tab.db.bonded_node(oldest.id, NODE_DB_NODE_EXPIRATION);
+                assert_eq!(bond.unwrap().0, *oldest);
             } else {
-                assert!(!tab.db.has_entries(oldest.id));
+                assert!(tab.db.node(oldest.id).is_none());
                 assert_eq!(tab.state.lock().buckets[bidx].entries[0].id, newcomer.id);
             }
             tab.close().await;
@@ -974,7 +966,7 @@ mod tests {
                 30303,
             );
             if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
+                store(&tab, &n);
                 break n;
             }
         };
@@ -1035,7 +1027,7 @@ mod tests {
                 30303,
             );
             if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
+                store(&tab, &n);
                 break n;
             }
         };
@@ -1073,7 +1065,7 @@ mod tests {
                 30303,
             );
             if logdist(&tab.self_node.sha, &n.sha) == bidx {
-                tab.db.update_node(&n).unwrap();
+                store(&tab, &n);
                 break n;
             }
         };
