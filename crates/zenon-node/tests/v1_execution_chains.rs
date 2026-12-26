@@ -241,6 +241,7 @@ fn a_node_with_a_damaged_history_refuses_nothing() {
 }
 
 /// An error that the verifier calls internal can be a verdict: no pillar is elected between two slots.
+/// go-zenon-v1 refuses this momentum as well, but with "momentum producer is invalid".
 #[test]
 fn a_momentum_without_a_producer_is_refused() {
     let chain = Chain::load("boundary_all_sporks");
