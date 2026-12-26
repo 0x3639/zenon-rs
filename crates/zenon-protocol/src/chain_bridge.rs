@@ -1481,12 +1481,6 @@ impl ChainManager for ChainBridgeImpl {
     fn drain_storage(&self) -> Result<(), ProtocolError> {
         self.chain.drain_storage().map_err(ProtocolError::from)
     }
-
-    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), ProtocolError> {
-        self.verifier
-            .momentum(detailed)
-            .map_err(ProtocolError::from)
-    }
 }
 
 /// Reports a batch refused for its shape (`refuseBatch`).

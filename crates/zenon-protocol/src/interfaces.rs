@@ -106,7 +106,6 @@ pub trait ChainManager: Send + Sync {
     fn drain_storage(&self) -> Result<(), Error> {
         Ok(())
     }
-    fn verify_momentum(&self, detailed: &DetailedMomentum) -> Result<(), Error>;
 }
 
 /// Adapts the chain for the protocol layer (`protocol.ChainBridge`).

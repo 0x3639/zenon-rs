@@ -1,6 +1,7 @@
 //! Protocol manager integration test suites (1:1 port of Go's non-mock
 //! `protocol/*_test.go` suites).
 
+pub(crate) mod announce_test;
 pub mod handler_broadcast_test;
 pub mod handler_budget_test;
 pub mod handler_getblocks_test;
@@ -77,9 +78,6 @@ impl ChainManager for StubChainBridge {
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -245,9 +243,6 @@ impl ChainManager for ReadinessBridge {
             None
         };
         (0, moved, err)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
     fn drain_storage(&self) -> Result<(), Error> {
         self.drain_calls.fetch_add(1, Ordering::SeqCst);

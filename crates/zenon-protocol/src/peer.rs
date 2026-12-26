@@ -111,15 +111,21 @@ impl Peer {
         self.head_td.read().0
     }
 
-    pub fn set_head(&self, hash: Hash) {
-        self.head_td.write().0 = hash;
+    /// Records a momentum the peer is known to have as its advertised head, unless
+    /// it advertised a higher one (`SetHead`).
+    pub fn advance_head(&self, hash: Hash, height: u64) {
+        let mut head = self.head_td.write();
+        if height >= head.1 {
+            *head = (hash, height);
+        }
     }
 
     pub fn td(&self) -> u64 {
         self.head_td.read().1
     }
 
-    pub fn set_td(&self, td: u64) {
+    #[cfg(test)]
+    pub(crate) fn set_td(&self, td: u64) {
         self.head_td.write().1 = td;
     }
 

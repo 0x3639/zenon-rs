@@ -172,9 +172,6 @@ impl ChainManager for HasBlockBridge {
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
     }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
-    }
 }
 
 fn new_broadcast_test_manager() -> Arc<ProtocolManager> {

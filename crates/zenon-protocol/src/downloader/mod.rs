@@ -356,6 +356,12 @@ impl Downloader {
         self.processing()
     }
 
+    /// The hashes of `blocks` the running session has queued, cached or handed to
+    /// its importer. It imports those itself, so no other importer may take them.
+    pub fn claimed(&self, blocks: &[Arc<DetailedMomentum>]) -> HashSet<Hash> {
+        self.inner.queue.claimed(blocks)
+    }
+
     pub fn has(&self, hash: Hash) -> bool {
         self.inner.queue.has(hash)
     }
@@ -552,6 +558,7 @@ impl Drop for ProcessGuard<'_> {
             imp.queue.clear();
             imp.done = 0;
         }
+        self.0.queue.finish_import();
         self.0.processing.store(0, Ordering::SeqCst);
     }
 }
@@ -1000,12 +1007,16 @@ impl DownloaderInner {
                                 break Err(err);
                             }
                             Err(ProtocolError::NoFetchesPending) => {
-                                peer.demote();
-                                peer.set_idle(self.config.block_soft_ttl, self.config.block_hard_ttl);
+                                // Late, if a request to the peer expired. Otherwise
+                                // the session asked it for nothing and the reply
+                                // says nothing about it.
+                                if peer.is_active() {
+                                    peer.demote();
+                                    peer.set_idle(self.config.block_soft_ttl, self.config.block_hard_ttl);
+                                }
                                 zdebug!(target: targets::PROTOCOL, peer = %peer, "out of bound delivery");
                             }
                             Err(ProtocolError::StaleDelivery) => {
-                                peer.demote();
                                 zdebug!(target: targets::PROTOCOL, peer = %peer, "stale delivery");
                             }
                             Err(err) => {

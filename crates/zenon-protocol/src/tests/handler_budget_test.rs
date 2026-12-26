@@ -18,7 +18,7 @@ use zenon_p2p::{msg_pipe, send_raw, BoxFuture, MsgReadWriter, MsgReader};
 use crate::clock::SteppedClock;
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
 use crate::error::Error;
-use crate::fetcher::HASH_LIMIT;
+use crate::fetcher::MAX_ANNOUNCES_PER_PEER;
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
@@ -134,9 +134,6 @@ impl ChainManager for BudgetTestChain {
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -899,7 +896,7 @@ fn assert_reversed_walk_hashes(got: &[Hash], amount: usize) {
 }
 
 async fn mixed_flat_out_traffic(with_large_reply: bool) -> Vec<Duration> {
-    let (mut known, known_hashes) = known_blocks(HASH_LIMIT);
+    let (mut known, known_hashes) = known_blocks(MAX_ANNOUNCES_PER_PEER);
     let big = make_large_momentum(Hash::new(b"big"), SOFT_RESPONSE_LIMIT);
     let big_hash = big.momentum.hash;
     known.insert(big_hash, Arc::clone(&big));
@@ -912,7 +909,7 @@ async fn mixed_flat_out_traffic(with_large_reply: bool) -> Vec<Duration> {
         .iter()
         .map(|h| Arc::clone(&known[h]))
         .collect();
-    let want_f2: Vec<Arc<DetailedMomentum>> = known_hashes[MAX_BLOCK_FETCH..HASH_LIMIT]
+    let want_f2: Vec<Arc<DetailedMomentum>> = known_hashes[MAX_BLOCK_FETCH..MAX_ANNOUNCES_PER_PEER]
         .iter()
         .map(|h| Arc::clone(&known[h]))
         .collect();
@@ -949,7 +946,7 @@ async fn mixed_flat_out_traffic(with_large_reply: bool) -> Vec<Duration> {
             .unwrap();
         assert_blocks_equal(&decode_blocks_reply(&r), &want_dl);
 
-        // Fetcher batch of HASH_LIMIT split into two MAX_BLOCK_FETCH messages.
+        // Fetcher batch of MAX_ANNOUNCES_PER_PEER split into two MAX_BLOCK_FETCH messages.
         let r = h
             .serve_request(GET_BLOCKS_MSG, known_hashes[..MAX_BLOCK_FETCH].to_vec())
             .await
@@ -958,7 +955,7 @@ async fn mixed_flat_out_traffic(with_large_reply: bool) -> Vec<Duration> {
         let r = h
             .serve_request(
                 GET_BLOCKS_MSG,
-                known_hashes[MAX_BLOCK_FETCH..HASH_LIMIT].to_vec(),
+                known_hashes[MAX_BLOCK_FETCH..MAX_ANNOUNCES_PER_PEER].to_vec(),
             )
             .await
             .unwrap();
@@ -1259,7 +1256,7 @@ async fn test_sleep_unless_closed() {
 fn request_budget_defaults_cover_honest_requesters() {
     let block_request = 1.0 + MAX_BLOCK_FETCH as f64;
     let hash_request = 2.0 + MAX_HASH_FETCH as f64;
-    let fetcher_batch = 1.0 + HASH_LIMIT as f64;
+    let fetcher_batch = 1.0 + MAX_ANNOUNCES_PER_PEER as f64;
     let costliest_block_request = 1.0 + MAX_BLOCKS_REQUEST as f64 * REQUEST_MISS_COST;
 
     assert!(wait_for(hash_request, REQUEST_LOOKUP_RATE) <= Duration::from_millis(500));

@@ -18,8 +18,9 @@ use zenon_store::{Patch, StoreConfig, VersionedStore};
 use zenon_vm::verifier::VerifierError;
 
 use crate::broadcaster::new_broadcaster_with_fatal;
-use crate::clock::SteppedClock;
+use crate::clock::{tokio_now, SteppedClock};
 use crate::error::{Error, ProtocolError};
+use crate::fetcher::{Fetcher, FetcherConfig};
 use crate::handler::ProtocolManager;
 use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
@@ -426,17 +427,16 @@ impl ChainManager for RelayStub {
         );
         (0, Some(rejected))
     }
-    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
-        (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
+    fn insert_chain_moved(&self, chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
+        let (index, err) = self.insert_chain(chain);
+        (index, false, err)
     }
 }
 
-/// `TestFetcherVerdictDoesNotQuarantineRelayer`.
+/// A peer that delivers an invalid momentum is quarantined and disconnected
+/// whether it answered the sync session or gossiped it (go-zenon-v1 `ImportBlock`).
 #[tokio::test]
-async fn fetcher_verdict_does_not_quarantine_relayer() {
+async fn fetcher_verdict_quarantines_the_deliverer() {
     let clock = SteppedClock::new();
     let mut parent = Momentum {
         height: 1,
@@ -465,6 +465,8 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
     );
     let relayer = new_stub_peer(1);
     pm.peers.register(Arc::clone(&relayer)).unwrap();
+    let bystander = new_stub_peer(2);
+    pm.peers.register(Arc::clone(&bystander)).unwrap();
 
     pm.fetcher.start();
     pm.fetcher
@@ -472,7 +474,6 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
             &relayer.id,
             Arc::new(DetailedMomentum::new(block, Vec::new())),
         )
-        .await
         .unwrap();
 
     timeout(Duration::from_secs(10), async {
@@ -484,8 +485,10 @@ async fn fetcher_verdict_does_not_quarantine_relayer() {
     .expect("fetcher did not import momentum within 10s");
 
     pm.fetcher.stop().await;
-    assert!(!pm.quarantined(&relayer.id));
-    assert!(pm.peers.peer(&relayer.id).is_some());
+    assert!(pm.quarantined(&relayer.id));
+    assert!(pm.peers.peer(&relayer.id).is_none());
+    assert!(!pm.quarantined(&bystander.id));
+    assert!(pm.peers.peer(&bystander.id).is_some());
     pm.stop().await;
 }
 
@@ -662,7 +665,6 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
         ..Default::default()
     };
     parent.hash = parent.compute_hash();
-    let parent_dm = Arc::new(DetailedMomentum::new(parent.clone(), Vec::new()));
 
     let mut child = Momentum {
         height: 2,
@@ -672,21 +674,21 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
     };
     child.hash = child.compute_hash();
 
-    let p_get = Arc::clone(&parent_dm);
-    let fetcher = crate::fetcher::Fetcher::new_with_fatal(
-        Arc::new(move |h| (h == p_get.momentum.hash).then(|| Arc::clone(&p_get))),
-        Arc::new(|_| Ok(())),
-        Arc::new(|_, _| {}),
-        Arc::new(|| 1),
-        Arc::new(|_| panic!("boom-fetcher-insert")),
-        Arc::new(|_| {}),
-        None,
-        rec.handler,
-    );
+    let head = (parent.hash, parent.height);
+    let fetcher = Fetcher::new(FetcherConfig {
+        is_synced: Arc::new(|| true),
+        current_head: Arc::new(move || head),
+        has_momentum: Arc::new(|_| false),
+        request_blocks: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        import_block: Arc::new(|_| panic!("boom-fetcher-insert")),
+        import_failed: Arc::new(|_, _| {}),
+        on_imported: Arc::new(|_| {}),
+        fatal: rec.handler,
+        now: tokio_now(),
+    });
     fetcher.start();
     fetcher
         .enqueue("peer-1", Arc::new(DetailedMomentum::new(child, Vec::new())))
-        .await
         .expect("enqueue");
 
     timeout(Duration::from_secs(5), async {
@@ -861,9 +863,6 @@ async fn tx_msg_add_account_blocks_panic_invokes_fatal_handler() {
         ) -> (usize, bool, Option<Error>) {
             (0, false, None)
         }
-        fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-            Ok(())
-        }
     }
 
     let rec = make_fatal_recorder();
@@ -966,19 +965,17 @@ async fn trailing_rlp_bytes_ignored_on_blocks_new_block_and_tx_msgs() {
         fn status(&self) -> (u64, Hash, Hash) {
             (0, Hash::ZERO, Hash::ZERO)
         }
-        fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
-            self.inserted_dm_flag.store(true, Ordering::SeqCst);
-            self.inserted_dm.notify_waiters();
-            (0, None)
+        fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+            let (index, _, err) = self.insert_chain_moved(chain);
+            (index, err)
         }
         fn insert_chain_moved(
             &self,
             _chain: &[Arc<DetailedMomentum>],
         ) -> (usize, bool, Option<Error>) {
+            self.inserted_dm_flag.store(true, Ordering::SeqCst);
+            self.inserted_dm.notify_waiters();
             (0, false, None)
-        }
-        fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-            Ok(())
         }
     }
 

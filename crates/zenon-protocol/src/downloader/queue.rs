@@ -4,7 +4,7 @@
 //! All hash and peer maps use `std::collections::hash_map::RandomState` (C6).
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::time::{Duration, Instant};
@@ -37,6 +37,8 @@ pub(crate) struct QueueState {
     pub(crate) hash_counter: i64,
     pub(crate) pend_pool: HashMap<String, FetchRequest, RandomState>,
     pub(crate) block_pool: HashMap<Hash, u64, RandomState>,
+    /// Taken for import and not done with yet. Survives a reset: the import runs on.
+    pub(crate) importing: HashSet<Hash, RandomState>,
     pub(crate) block_cache: Vec<Option<Block>>,
     pub(crate) block_offset: u64,
     pub(crate) session: Option<Arc<Session>>,
@@ -58,6 +60,7 @@ impl Queue {
                     hash_counter: 0,
                     pend_pool: HashMap::with_hasher(RandomState::new()),
                     block_pool: HashMap::with_hasher(RandomState::new()),
+                    importing: HashSet::with_hasher(RandomState::new()),
                     block_cache: vec![None; block_cache_limit],
                     block_offset: 0,
                     session: None,
@@ -146,6 +149,26 @@ impl Queue {
         q.hash_pool.contains_key(&hash) || q.block_pool.contains_key(&hash)
     }
 
+    /// The hashes of `blocks` that belong to the session: queued, cached or being
+    /// imported, whoever sent this copy (`claimLocked`).
+    pub(crate) fn claimed(&self, blocks: &[Arc<DetailedMomentum>]) -> HashSet<Hash> {
+        let q = self.state.read();
+        blocks
+            .iter()
+            .map(|dm| dm.momentum.hash)
+            .filter(|h| {
+                q.hash_pool.contains_key(h)
+                    || q.block_pool.contains_key(h)
+                    || q.importing.contains(h)
+            })
+            .collect()
+    }
+
+    /// Ends the import of the blocks [`Queue::take_blocks`] returned last.
+    pub(crate) fn finish_import(&self) {
+        self.state.write().importing.clear();
+    }
+
     pub(crate) fn insert(&self, hashes: &[Hash], fifo: bool) -> Vec<Hash> {
         let mut q = self.state.write();
 
@@ -191,8 +214,11 @@ impl Queue {
         None
     }
 
+    /// Takes the blocks at the head of the cache for import. The ones taken before
+    /// are done with.
     pub(crate) fn take_blocks(&self) -> Vec<Block> {
         let mut q = self.state.write();
+        q.importing.clear();
 
         let mut blocks = Vec::new();
         let mut taken = 0usize;
@@ -200,7 +226,9 @@ impl Queue {
             let Some(block) = q.block_cache[taken].take() else {
                 break;
             };
-            q.block_pool.remove(&block.raw_block.momentum.hash);
+            let hash = block.raw_block.momentum.hash;
+            q.block_pool.remove(&hash);
+            q.importing.insert(hash);
             blocks.push(block);
             taken += 1;
         }
@@ -303,6 +331,18 @@ impl Queue {
     ) -> Result<(), ProtocolError> {
         let mut q = self.state.write();
 
+        let Some(pending) = q.pend_pool.get(id) else {
+            return Err(ProtocolError::NoFetchesPending);
+        };
+        // A reply naming nothing this request asked for answers another one, e.g.
+        // the fetcher's: the request stays open.
+        if !blocks.is_empty()
+            && !blocks
+                .iter()
+                .any(|dm| pending.hashes.contains_key(&dm.momentum.hash))
+        {
+            return Err(ProtocolError::StaleDelivery);
+        }
         let Some(mut request) = q.pend_pool.remove(id) else {
             return Err(ProtocolError::NoFetchesPending);
         };
@@ -314,7 +354,6 @@ impl Queue {
             }
         }
 
-        let total_blocks = blocks.len();
         let mut errs: Vec<String> = Vec::new();
         for detailed in blocks {
             let hash = detailed.momentum.hash;
@@ -346,9 +385,6 @@ impl Queue {
             q.hash_queue.push(hash, index as f32);
         }
         if !errs.is_empty() {
-            if errs.len() == total_blocks {
-                return Err(ProtocolError::StaleDelivery);
-            }
             return Err(ProtocolError::msg(format!("multiple failures: {:?}", errs)));
         }
         Ok(())

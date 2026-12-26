@@ -1,4 +1,5 @@
-//! Port of all 23 tests in `protocol/unproductive_peer_test.go`.
+//! Unproductive sync peers, sync requests and gossip while syncing. From
+//! `protocol/unproductive_peer_test.go`; gossip admission follows go-zenon-v1.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -20,7 +21,7 @@ use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::{Peer, PeerSet};
 use crate::protocol::{NEW_BLOCK_MSG, PROTOCOL_VERSIONS};
-use crate::sync::{ChildAdmission, CHILD_ADMISSION_CAP, UNPRODUCTIVE_PEER_BACKOFF};
+use crate::sync::UNPRODUCTIVE_PEER_BACKOFF;
 use crate::tests::{add_peer, new_readiness_manager, new_stub_peer, StubP2pPeer};
 
 fn unknown_hash() -> Hash {
@@ -265,17 +266,15 @@ impl ChainManager for GossipBridge {
     fn status(&self) -> (u64, Hash, Hash) {
         (0, Hash::ZERO, Hash::ZERO)
     }
-    fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+    fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
+        let (index, _, err) = self.insert_chain_moved(chain);
+        (index, err)
+    }
+    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         self.imports.fetch_add(1, Ordering::SeqCst);
         self.inserted_flag.store(true, Ordering::SeqCst);
         self.inserted.notify_waiters();
-        (0, None)
-    }
-    fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -616,9 +615,6 @@ impl ChainManager for GrowingBridge {
             }
         }
     }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
-    }
 }
 
 /// `TestSyncerRecoversGapUnderIdentityChurn`.
@@ -726,9 +722,6 @@ impl ChainManager for BlockingInsertBridge {
             let _ = rx.recv();
         }
         (0, false, self.err.clone())
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -995,9 +988,9 @@ async fn equal_height_tie_goes_to_waiting_peer() {
     pm.stop().await;
 }
 
-/// `TestChildAdmittedOncePerPeerWhileSyncing`.
+/// While the node syncs, gossip is imported only on top of the head.
 #[tokio::test]
-async fn child_admitted_once_per_peer_while_syncing() {
+async fn children_of_the_head_are_imported_while_syncing() {
     let clock = SteppedClock::new();
     let mut parent = Momentum {
         height: 10,
@@ -1015,9 +1008,9 @@ async fn child_admitted_once_per_peer_while_syncing() {
     add_peer(&pm, 9, 1_000_000);
     pm.fetcher.start();
 
-    let gossip = |from: &Arc<Peer>, app: &Arc<zenon_p2p::MsgPipeRw>, stamp: u64| {
+    let gossip = |from: &Arc<Peer>, app: &Arc<zenon_p2p::MsgPipeRw>, height: u64, stamp: u64| {
         let mut block = Momentum {
-            height: 11,
+            height,
             previous_hash: parent.hash,
             timestamp_unix: stamp,
             ..Default::default()
@@ -1051,18 +1044,21 @@ async fn child_admitted_once_per_peer_while_syncing() {
     a.set_td(10);
     pm.peers.register(Arc::clone(&a)).unwrap();
 
-    gossip(&a, &app_a, 1_700_000_010).await;
+    gossip(&a, &app_a, 11, 1_700_000_010).await;
     wait_imports(1).await;
-    gossip(&a, &app_a, 1_700_000_011).await;
-    wait_imports(1).await;
+    // Only a child still queued counts, so the head's next one is taken.
+    gossip(&a, &app_a, 11, 1_700_000_011).await;
+    wait_imports(2).await;
+    gossip(&a, &app_a, 12, 1_700_000_013).await;
+    wait_imports(2).await;
 
     let (app_b, net_b) = msg_pipe();
     let b = Arc::new(Peer::new(1, 1, StubP2pPeer::new(2), net_b));
     b.set_td(10);
     pm.peers.register(Arc::clone(&b)).unwrap();
 
-    gossip(&b, &app_b, 1_700_000_012).await;
-    wait_imports(2).await;
+    gossip(&b, &app_b, 11, 1_700_000_012).await;
+    wait_imports(3).await;
 
     app_a.close();
     app_b.close();
@@ -1119,76 +1115,6 @@ async fn import_failure_after_complete_session_keeps_origin() {
     assert!(!pm.unproductive.active(&p.id));
     assert!(pm.prefer_waiting.load(Ordering::SeqCst));
     assert!(pm.peers.peer(&p.id).is_some());
-    pm.stop().await;
-}
-
-/// `TestChildAdmissionByNodeAndParent`.
-#[tokio::test]
-async fn child_admission_by_node_and_parent() {
-    let clock = SteppedClock::new();
-    let mut parent = Momentum {
-        height: 10,
-        timestamp_unix: 1_700_000_000,
-        ..Default::default()
-    };
-    parent.hash = parent.compute_hash();
-    let bridge = GossipBridge::new(parent.clone());
-    let pm = ProtocolManager::new_with_clock(
-        1,
-        1,
-        Arc::clone(&bridge) as Arc<dyn ChainBridge>,
-        clock.now_fn(),
-    );
-    add_peer(&pm, 9, 1_000_000);
-    pm.fetcher.start();
-
-    let (app1, net1) = msg_pipe();
-    let relay = Arc::new(Peer::new(1, 1, StubP2pPeer::new(1), net1));
-    relay.set_td(12);
-    pm.peers.register(Arc::clone(&relay)).unwrap();
-
-    let mut b1 = Momentum {
-        height: 11,
-        previous_hash: parent.hash,
-        timestamp_unix: 1_700_000_010,
-        ..Default::default()
-    };
-    b1.hash = b1.compute_hash();
-    let t1 = send_new_block(Arc::clone(&app1), DetailedMomentum::new(b1, Vec::new()));
-    pm.handle_msg(&relay).await.unwrap();
-    t1.await.unwrap();
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while bridge.imports.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(bridge.imports.load(Ordering::SeqCst), 1);
-
-    // Same node on a new connection.
-    pm.peers.unregister(&relay.id).unwrap();
-    let (app2, net2) = msg_pipe();
-    let again = Arc::new(Peer::new(1, 1, StubP2pPeer::new(1), net2));
-    again.set_td(10);
-    pm.peers.register(Arc::clone(&again)).unwrap();
-
-    let mut b2 = Momentum {
-        height: 11,
-        previous_hash: parent.hash,
-        timestamp_unix: 1_700_000_011,
-        ..Default::default()
-    };
-    b2.hash = b2.compute_hash();
-    let t2 = send_new_block(Arc::clone(&app2), DetailedMomentum::new(b2, Vec::new()));
-    pm.handle_msg(&again).await.unwrap();
-    t2.await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(bridge.imports.load(Ordering::SeqCst), 1);
-
-    app1.close();
-    app2.close();
-    pm.fetcher.stop().await;
     pm.stop().await;
 }
 
@@ -1251,48 +1177,4 @@ fn mark_turn_stamps_served_connection_only() {
     ps.mark_turn(&served);
     let got = ps.least_recently_served_where(|_| true).unwrap();
     assert!(Arc::ptr_eq(&got, &again));
-}
-
-/// `TestChildAdmissionStaleHeadAndCap`.
-#[test]
-fn child_admission_stale_head_and_cap() {
-    let c = ChildAdmission::new();
-    let mk = |b: u8| {
-        let mut raw = [0u8; 32];
-        raw[0] = b;
-        Hash::from_bytes(&raw).unwrap()
-    };
-    let (h10, h11, j11, h12) = (mk(10), mk(11), mk(0x11), mk(12));
-
-    let cur = std::cell::RefCell::new(Momentum {
-        height: 11,
-        hash: h11,
-        ..Default::default()
-    });
-    let head = || cur.borrow().clone();
-
-    assert!(c.admit("a", h11, head));
-    assert!(!c.admit("b", h10, head));
-
-    // Head replaced at same height.
-    *cur.borrow_mut() = Momentum {
-        height: 11,
-        hash: j11,
-        ..Default::default()
-    };
-    assert!(c.admit("a", j11, head));
-    assert!(!c.admit("b", h11, head));
-    assert!(!c.admit("a", j11, head));
-
-    for i in 0..CHILD_ADMISSION_CAP {
-        c.admit(&format!("n{i}"), j11, head);
-    }
-    assert!(!c.admit("late", j11, head));
-
-    *cur.borrow_mut() = Momentum {
-        height: 12,
-        hash: h12,
-        ..Default::default()
-    };
-    assert!(c.admit("late", h12, head));
 }

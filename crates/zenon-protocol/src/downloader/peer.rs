@@ -106,6 +106,11 @@ impl Peer {
         Ok(())
     }
 
+    /// Whether a request to the peer was not answered yet.
+    pub(crate) fn is_active(&self) -> bool {
+        self.idle.load(Ordering::SeqCst) != 0
+    }
+
     fn since_started(&self) -> Option<Duration> {
         self.started.lock().map(|s| s.elapsed())
     }

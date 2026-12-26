@@ -1,16 +1,13 @@
-//! Periodic synchronisation loop, transaction sync loop, session judging, and
-//! gossip child admission (`protocol/sync.go`).
+//! Periodic synchronisation loop, transaction sync loop and session judging
+//! (`protocol/sync.go`).
 //!
 //! All peer-keyed maps and sets use `std::collections::hash_map::RandomState` (C6).
 
-use std::collections::hash_map::RandomState;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::time::Duration;
 use zenon_common::sync::{lock_rank, Mutex};
-use zenon_common::types::Hash;
-use zenon_nom::{AccountBlock, Momentum};
+use zenon_nom::AccountBlock;
 
 use crate::peer::Peer;
 
@@ -25,10 +22,6 @@ pub const UNPRODUCTIVE_PEER_BACKOFF: Duration = Duration::from_secs(60);
 /// How often the sync worker checks whether the blocks a finished session
 /// fetched have been imported (`importDrainPoll`).
 pub const IMPORT_DRAIN_POLL: Duration = Duration::from_millis(10);
-
-/// Bound on the nodes [`ChildAdmission`] remembers for one head
-/// (`childAdmissionCap`).
-pub const CHILD_ADMISSION_CAP: usize = 1024;
 
 /// Pending initial transaction sync for a newly connected peer (`txsync`).
 pub(crate) struct TxSync {
@@ -97,62 +90,6 @@ impl SyncSession {
     pub fn drops(&self) -> (bool, bool) {
         let inner = self.inner.lock();
         (inner.origin_dropped, inner.other_dropped)
-    }
-}
-
-struct ChildAdmissionInner {
-    parent: Hash,
-    nodes: Option<HashSet<String, RandomState>>,
-}
-
-/// Remembers which nodes have had a child of the local head handed to the
-/// fetcher while the node was not in sync (`childAdmission`). Leaf `L6` lock.
-pub struct ChildAdmission {
-    inner: Mutex<ChildAdmissionInner>,
-}
-
-impl Default for ChildAdmission {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ChildAdmission {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::with_rank(
-                ChildAdmissionInner {
-                    parent: Hash::ZERO,
-                    nodes: None,
-                },
-                lock_rank::L6,
-            ),
-        }
-    }
-
-    /// Reports whether node `id` may hand over a child of `parent`, and records
-    /// it if so (`admit`). `head` reads the current local head.
-    pub fn admit<F>(&self, id: &str, parent: Hash, head: F) -> bool
-    where
-        F: FnOnce() -> Momentum,
-    {
-        let mut inner = self.inner.lock();
-        if head().hash != parent {
-            return false;
-        }
-        if inner.nodes.is_none() || inner.parent != parent {
-            inner.parent = parent;
-            inner.nodes = Some(HashSet::with_hasher(RandomState::new()));
-        }
-        let nodes = inner.nodes.as_mut().expect("initialized above");
-        if nodes.contains(id) {
-            return false;
-        }
-        if nodes.len() >= CHILD_ADMISSION_CAP {
-            return false;
-        }
-        nodes.insert(id.to_string());
-        true
     }
 }
 

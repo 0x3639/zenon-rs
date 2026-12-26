@@ -200,7 +200,7 @@ mod integrated {
     use zenon_common::logs::targets;
     use zenon_common::rlp::{decode_header, RlpError};
     use zenon_common::sync::{lock_rank, Mutex};
-    use zenon_common::types::{Hash, HASH_SIZE};
+    use zenon_common::types::HASH_SIZE;
     use zenon_common::{zdebug, zerror, zinfo};
     use zenon_nom::{
         decode_account_blocks, decode_detailed_momentum, decode_detailed_momentums,
@@ -216,7 +216,7 @@ mod integrated {
         RelativeHashFetcherFn, MAX_HASH_FETCH,
     };
     use crate::error::ProtocolError;
-    use crate::fetcher::{BlockRequesterFn, Fetcher};
+    use crate::fetcher::{Fetcher, FetcherConfig};
     use crate::interfaces::{ChainBridge, ChainManager, SyncInfo, SyncState, TxPool};
     use crate::peer::{ensure_momentum_wire_cache, Peer, PeerSet};
     use crate::peer_broadcast::{BroadcastMsg, EnqueueResult};
@@ -231,7 +231,7 @@ mod integrated {
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
     use crate::readiness::ProducerProgress;
     use crate::request_budget::err_resp;
-    use crate::sync::{ChildAdmission, SyncSession, TxSync, UNPRODUCTIVE_PEER_BACKOFF};
+    use crate::sync::{SyncSession, TxSync, UNPRODUCTIVE_PEER_BACKOFF};
 
     use super::{gather_blocks_for_reply_budgeted, RlpListStream};
 
@@ -300,7 +300,6 @@ mod integrated {
         pub(crate) unproductive: Arc<PeerQuarantine>,
         pub(crate) prefer_waiting: AtomicBool,
         pub(crate) session: SyncSession,
-        pub(crate) gossip_children: ChildAdmission,
         pub(crate) admission: Mutex<()>,
         pub(crate) progress: Arc<ProducerProgress>,
         pub sub_protocols: Vec<Protocol>,
@@ -415,31 +414,51 @@ mod integrated {
                     Arc::clone(&fatal),
                 );
 
-                let f_get = Arc::clone(&chainman);
-                let f_verify = Arc::clone(&chainman);
-                let f_height = Arc::clone(&chainman);
-                let f_insert = Arc::clone(&chainman);
+                let f_head = Arc::clone(&chainman);
+                let f_has = Arc::clone(&chainman);
+                let w_synced = Weak::clone(weak);
+                let w_request = Weak::clone(weak);
+                let w_import = Weak::clone(weak);
+                let w_failed = Weak::clone(weak);
                 let w_bcast = Weak::clone(weak);
-                let w_rm = Weak::clone(weak);
 
-                let fetcher = Arc::new(Fetcher::new_with_fatal(
-                    Arc::new(move |h| f_get.get_block(h)),
-                    Arc::new(move |d| f_verify.verify_momentum(d)),
-                    Arc::new(move |d, propagate| {
+                let fetcher = Arc::new(Fetcher::new(FetcherConfig {
+                    is_synced: Arc::new(move || {
+                        w_synced
+                            .upgrade()
+                            .is_some_and(|pm| pm.sync_info().state == SyncState::SyncDone)
+                    }),
+                    current_head: Arc::new(move || {
+                        let head = f_head.current_block();
+                        (head.hash, head.height)
+                    }),
+                    has_momentum: Arc::new(move |h| f_has.has_block(h)),
+                    request_blocks: Arc::new(move |id, hashes| {
+                        let peer = w_request.upgrade().and_then(|pm| pm.peers.peer(id));
+                        Box::pin(async move {
+                            match peer {
+                                Some(p) => p.request_blocks(&hashes).await,
+                                None => Err(ProtocolError::NotRegistered),
+                            }
+                        })
+                    }),
+                    import_block: Arc::new(move |d| match w_import.upgrade() {
+                        Some(pm) => pm.import_gossiped(d),
+                        None => Err(ProtocolError::ShuttingDown),
+                    }),
+                    import_failed: Arc::new(move |id, err| {
+                        if let Some(pm) = w_failed.upgrade() {
+                            pm.reject_peer(id, err);
+                        }
+                    }),
+                    on_imported: Arc::new(move |d| {
                         if let Some(pm) = w_bcast.upgrade() {
-                            pm.broadcast_momentum(d, propagate);
+                            pm.broadcast_momentum(d, true);
                         }
                     }),
-                    Arc::new(move || f_height.current_block().height),
-                    Arc::new(move |momentums| f_insert.insert_chain(momentums)),
-                    Arc::new(move |id| {
-                        if let Some(pm) = w_rm.upgrade() {
-                            pm.remove_peer(id);
-                        }
-                    }),
-                    None,
-                    Arc::clone(&fatal),
-                ));
+                    fatal: Arc::clone(&fatal),
+                    now: Arc::clone(&now),
+                }));
 
                 Self {
                     min_peers,
@@ -460,7 +479,6 @@ mod integrated {
                     )),
                     prefer_waiting: AtomicBool::new(false),
                     session: SyncSession::new(),
-                    gossip_children: ChildAdmission::new(),
                     admission: Mutex::with_rank((), lock_rank::L4),
                     progress: Arc::new(ProducerProgress::new(now)),
                     sub_protocols,
@@ -547,6 +565,7 @@ mod integrated {
             if let Err(err) = self.peers.unregister(id) {
                 zerror!(target: targets::PROTOCOL, peer_id = id, reason = %err, "peer removal failed");
             }
+            self.fetcher.unregister_peer(id);
             Some(peer)
         }
 
@@ -906,14 +925,26 @@ mod integrated {
                         })
                         .collect();
 
-                    let remaining = self.fetcher.filter(&p.id, blocks).await;
-                    if !remaining.is_empty() {
-                        if let Err(err) = self
-                            .downloader
-                            .deliver_blocks(&p.id, remaining, p.closed.clone())
-                            .await
-                        {
-                            zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver blocks");
+                    // The session is offered every reply first and keeps the
+                    // momentums it has queued, whoever sent them. Offered to the
+                    // fetcher first, the sync origin's replies could be taken by a
+                    // peer that merely announced their hashes. What neither asked
+                    // `p` for is dropped here.
+                    let claimed = self.downloader.claimed(&blocks);
+                    if let Err(err) = self
+                        .downloader
+                        .deliver_blocks(&p.id, blocks.clone(), p.closed.clone())
+                        .await
+                    {
+                        zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver blocks");
+                    }
+                    let (requested, _) = self.fetcher.filter(&p.id, blocks, &claimed);
+                    for detailed in requested {
+                        let (hash, height) = (detailed.momentum.hash, detailed.momentum.height);
+                        p.mark_block(hash);
+                        p.advance_head(hash, height);
+                        if let Err(refusal) = self.fetcher.enqueue_requested(&p.id, detailed) {
+                            zdebug!(target: targets::PROTOCOL, peer_id = %p.id, momentum = height, reason = ?refusal, "fetched momentum not queued");
                         }
                     }
                     Ok(())
@@ -921,28 +952,27 @@ mod integrated {
 
                 NEW_BLOCK_HASHES_MSG => {
                     let raw = msg.read_all();
-                    let hashes = match decode_hash_list(&raw) {
+                    let mut hashes = match decode_hash_list(&raw) {
                         Ok(h) => h,
                         Err(_) => return Ok(()),
                     };
+                    hashes.truncate(MAX_HASH_FETCH);
                     for &hash in &hashes {
                         p.mark_block(hash);
-                        p.set_head(hash);
                     }
-                    let unknown: Vec<Hash> = hashes
-                        .into_iter()
-                        .filter(|h| !self.chainman.has_block(*h))
-                        .collect();
-                    for hash in unknown {
-                        let p_req = Arc::clone(p);
-                        let requester: BlockRequesterFn = Arc::new(move |req_hashes| {
-                            let p = Arc::clone(&p_req);
-                            Box::pin(async move { p.request_blocks(&req_hashes).await })
-                        });
-                        let _ = self
-                            .fetcher
-                            .notify(&p.id, hash, tokio::time::Instant::now(), requester)
-                            .await;
+                    let fetcher = Arc::clone(&self.fetcher);
+                    let id = p.id.clone();
+                    if let Err(join_err) = self
+                        .tx_tracker
+                        .spawn_blocking(move || fetcher.notify(&id, &hashes))
+                        .await
+                    {
+                        if join_err.is_panic() {
+                            (self.fatal)(
+                                "protocol announcement task panicked",
+                                &ProtocolError::msg(format!("notify panicked: {join_err}")),
+                            );
+                        }
                     }
                     Ok(())
                 }
@@ -960,21 +990,12 @@ mod integrated {
                     let prev_hash = detailed.momentum.previous_hash;
 
                     p.mark_block(hash);
-                    p.set_head(hash);
+                    p.advance_head(hash, height);
 
                     let head = self.chainman.current_block();
                     let child = height == head.height.saturating_add(1) && prev_hash == head.hash;
-                    let mut enqueue = self.sync_info().state == SyncState::SyncDone;
-                    if !enqueue && child && !self.downloader.processing() {
-                        enqueue = self
-                            .gossip_children
-                            .admit(&p.id, head.hash, || self.chainman.current_block());
-                    }
-                    if enqueue {
-                        let _ = self.fetcher.enqueue(&p.id, Arc::new(detailed)).await;
-                    }
-                    if height > p.td() {
-                        p.set_td(height);
+                    if let Err(refusal) = self.fetcher.enqueue(&p.id, Arc::new(detailed)) {
+                        zdebug!(target: targets::PROTOCOL, peer_id = %p.id, momentum = height, reason = ?refusal, "gossiped momentum not queued");
                     }
                     if !child && height > head.height {
                         self.request_sync();

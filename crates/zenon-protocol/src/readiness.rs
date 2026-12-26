@@ -87,6 +87,7 @@ mod integrated {
     use zenon_nom::DetailedMomentum;
 
     use crate::downloader::Downloader;
+    use crate::error::ProtocolError;
     use crate::handler::ProtocolManager;
     use crate::interfaces::{InsertChainResult, SyncState};
 
@@ -134,6 +135,16 @@ mod integrated {
                 self.progress.mark_failure();
             }
             (index, err)
+        }
+
+        /// Imports one momentum the fetcher was handed.
+        pub(crate) fn import_gossiped(
+            &self,
+            detailed: &Arc<DetailedMomentum>,
+        ) -> Result<(), ProtocolError> {
+            let preverified = self.preverify_batch_sync(std::slice::from_ref(detailed));
+            let (_, _, err) = self.chainman.insert_preverified_chain(&preverified);
+            err.map_or(Ok(()), Err)
         }
 
         /// Reports whether a pillar on this node may produce for the current

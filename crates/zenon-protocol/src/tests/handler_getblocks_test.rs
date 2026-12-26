@@ -76,9 +76,6 @@ impl ChainManager for LookupCountingChain {
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
     }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
-    }
 }
 
 pub fn known_blocks(n: usize) -> (HashMap<Hash, Arc<DetailedMomentum>>, Vec<Hash>) {
@@ -595,9 +592,6 @@ impl ChainManager for BoundRecordingChain {
     }
     fn insert_chain_moved(&self, _chain: &[Arc<DetailedMomentum>]) -> (usize, bool, Option<Error>) {
         (0, false, None)
-    }
-    fn verify_momentum(&self, _detailed: &DetailedMomentum) -> Result<(), Error> {
-        Ok(())
     }
 }
 
