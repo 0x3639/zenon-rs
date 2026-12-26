@@ -230,6 +230,57 @@ fn test_account_block_unmarshal_json_null_descendant_is_an_error() {
     );
 }
 
+/// A null or a list, from a format that reports null as `None`; serde_json reports a unit.
+#[derive(Clone)]
+enum NoneOrList {
+    None,
+    List(Vec<NoneOrList>),
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for NoneOrList {
+    type Deserializer = Self;
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for NoneOrList {
+    type Error = serde::de::value::Error;
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self {
+            Self::None => visitor.visit_none(),
+            Self::List(list) => {
+                visitor.visit_seq(serde::de::value::SeqDeserializer::new(list.into_iter()))
+            }
+        }
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn null_descendants_reported_as_none_are_read_as_null() {
+    let read = |descendants: NoneOrList| {
+        let fields = std::iter::once(("descendantBlocks", descendants));
+        <AccountBlockMarshal as serde::Deserialize>::deserialize(
+            serde::de::value::MapDeserializer::new(fields),
+        )
+    };
+    let block = read(NoneOrList::None).expect("no descendants");
+    assert_eq!(block.descendant_blocks.len(), 0);
+
+    let err = read(NoneOrList::List(vec![NoneOrList::None])).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        NomError::NullDescendant { index: 0 }.to_string()
+    );
+}
+
 #[test]
 fn test_account_block_unmarshal_json_descendants_round_trip() {
     let block =

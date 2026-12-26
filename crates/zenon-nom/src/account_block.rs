@@ -1509,6 +1509,9 @@ impl<'de> Visitor<'de> for DescendantElem {
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Err(E::custom(NomError::NullDescendant { index: self.0 }))
     }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
         let block =
             BlockAtDepth(self.1).deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
@@ -1534,6 +1537,9 @@ impl<'de> Visitor<'de> for DescendantList {
     }
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(DescendantBlockMarshals::default())
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut list = DescendantBlockMarshals::default();
