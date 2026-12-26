@@ -50,6 +50,7 @@ That is why this directory has no `go.mod`.
 | `pow_dp.json` | `gen_pow_dp.go` | PoW targets and nonces before and after DynamicPlasma, plasma conversions, resource prices, price comparison |
 | `genesis.json` | `gen_genesis.go`, `mock_genesis.go` | Mainnet genesis (`9e204601…b8eeb0`) and the mock genesis with its config and all 18 account blocks |
 | `vm_scenarios.json` | `gen_vm_scenarios.go`, `mock_chain.go` | 16 scenarios on a full mock chain: every block, momentum, balance, stored entry and error of transfers, refunds and all embedded contracts, before and after the sporks that change them |
+| `vm_hardening.json` | `gen_vm_hardening.go`, `gen_vm_calls.go` | The contract rules DynamicPlasmaSpork switches on, before and after it. `chains`: bridge calls on whole chains that cross the spork, as a list of steps to replay. `calls`: calls on contract states that no chain reaches, each with the writes that produce the state |
 | `bend_plasma_rewards_traces.json` | `gen_bend_traces.go`, `fault_overlay.go` | The traces of the Bend `plasma` and `rewards` models next to those of the node, and 8 faults built into the node with `go build -overlay` that each trace must show |
 
 `mock_genesis.go` and `mock_chain.go` hold the test network the scenarios run on: genesis accounts, keys, a clock and the steps a pillar takes per slot.

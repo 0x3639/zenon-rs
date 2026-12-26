@@ -338,9 +338,38 @@ func (z *mockChain) contractError(receive *nom.AccountBlock) error {
 	ms, release, err := z.momentums.GetMomentumStoreAt(parent)
 	mustNoErr(err)
 	defer release()
-	ctx := supervisor.NewAccountVmContext(supervisor.AccountVmContextConfig{
+	// The momentum may confirm earlier receives of the same contract.
+	state := ms.GetAccountStore(receive.Address)
+	for {
+		next := z.nextReceive(receive.Address, must(state.Identifier()).Height)
+		ctx := z.receiveContext(ms, state, next)
+		defer ctx.Release()
+		rollbackCause := z.replayReceive(ctx, next)
+		if next.Hash == receive.Hash {
+			return rollbackCause
+		}
+		state = ctx.GetAccountStore()
+		mustNoErr(state.SetFrontier(next))
+	}
+}
+
+// nextReceive returns the first confirmed receive of contract above height.
+func (z *mockChain) nextReceive(contract types.Address, height uint64) *nom.AccountBlock {
+	return withFrontierStore(z, func(ms *chain.MomentumStore) *nom.AccountBlock {
+		for {
+			height++
+			block := must(ms.GetAccountStore(contract).ByHeight(height))
+			if block.BlockType == nom.BlockTypeContractReceive {
+				return block
+			}
+		}
+	})
+}
+
+func (z *mockChain) receiveContext(ms *chain.MomentumStore, state *chain.AccountStore, receive *nom.AccountBlock) *supervisor.AccountVmContext {
+	return supervisor.NewAccountVmContext(supervisor.AccountVmContextConfig{
 		Address:          receive.Address,
-		BaseAccountStore: ms.GetAccountStore(receive.Address),
+		BaseAccountStore: state,
 		MomentumStore:    ms,
 		SporkHeight:      receive.MomentumAcknowledged.Height,
 		Params:           z.params,
@@ -348,7 +377,9 @@ func (z *mockChain) contractError(receive *nom.AccountBlock) error {
 		ChainCache:       z.chainCache,
 		StoreLoader:      z.momentums.GetMomentumStoreAt,
 	})
-	defer ctx.Release()
+}
+
+func (z *mockChain) replayReceive(ctx *supervisor.AccountVmContext, receive *nom.AccountBlock) error {
 	tx, rollbackCause, err := z.supervisor.VM().GenerateEmbeddedReceive(ctx, receive.FromBlockHash, receive.MomentumAcknowledged)
 	mustNoErr(err)
 	if tx.Block.Hash != receive.Hash {

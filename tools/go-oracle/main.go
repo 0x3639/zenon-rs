@@ -36,6 +36,7 @@ var generators = []generator{
 var sequentialGenerators = []generator{
 	{"p2p.json", func() any { return generateP2P() }},
 	{"vm_scenarios.json", func() any { return generateVMScenarios() }},
+	{"vm_hardening.json", func() any { return generateVMHardening() }},
 	{"bend_plasma_rewards_traces.json", func() any { return generateBendPlasmaRewardsTraces() }},
 }
 
