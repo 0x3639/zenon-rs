@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Regenerates go_v1_config_paths.json, go_v1_startup_paths.json and go_v1_network_keys.json by running
-# these programs inside an exported copy of go-zenon-v1 (its internal packages cannot be imported from
-# another module).
+# Regenerates the fixtures go_v1_config_paths.json, go_v1_config_overlay.json,
+# go_v1_default_data_paths.json, go_v1_startup_paths.json, go_v1_startup_settings.json and
+# go_v1_network_keys.json by running these programs inside an exported copy of go-zenon-v1 (its
+# internal packages cannot be imported from another module).
 #
 # Usage: GO_ZENON_V1_DIR=/path/to/go-zenon-v1 tools/go-v1-config/run.sh
 set -euo pipefail
@@ -15,17 +16,24 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/go-v1-config.XXXXXX")"
 trap 'rm -rf "${TMP}"' EXIT
 git -C "${GO_ZENON_V1_DIR}" archive "${COMMIT}" | tar -x -C "${TMP}"
 mkdir "${TMP}/cmd/gen-config-v1"
-cp "${HERE}/main.go" "${TMP}/cmd/gen-config-v1/"
-cp "${HERE}/startup_paths_test.go" "${TMP}/cmd/znnd/"
+cp "${HERE}/main.go" "${HERE}/overlay.go" "${TMP}/cmd/gen-config-v1/"
+cp "${HERE}/startup_paths_test.go" "${HERE}/startup_settings_test.go" "${TMP}/cmd/znnd/"
+cp "${HERE}/default_data_path_test.go" "${TMP}/internal/node/"
 
 cd "${TMP}"
 # go-zenon-v1 releases are built with Go 1.26.
 export GO_ZENON_V1_COMMIT="${COMMIT}" GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=mod
 go build -o "${TMP}/gen-config-v1" ./cmd/gen-config-v1
-"${TMP}/gen-config-v1" > "${TMP}/config_paths.json"
-"${TMP}/gen-config-v1" keys > "${TMP}/network_keys.json"
-STARTUP_PATHS_OUT="${TMP}/startup_paths.json" go test -count=1 -run '^TestWriteStartupPaths$' ./cmd/znnd > /dev/null
-cp "${TMP}/config_paths.json" "${CRATES}/zenon-node/tests/fixtures/go_v1_config_paths.json"
-mkdir -p "${CRATES}/zenon-app/tests/fixtures" "${CRATES}/zenon-p2p/tests/fixtures"
-cp "${TMP}/network_keys.json" "${CRATES}/zenon-p2p/tests/fixtures/go_v1_network_keys.json"
-cp "${TMP}/startup_paths.json" "${CRATES}/zenon-app/tests/fixtures/go_v1_startup_paths.json"
+mkdir "${TMP}/node" "${TMP}/app" "${TMP}/p2p"
+"${TMP}/gen-config-v1" > "${TMP}/node/go_v1_config_paths.json"
+"${TMP}/gen-config-v1" overlay > "${TMP}/node/go_v1_config_overlay.json"
+"${TMP}/gen-config-v1" keys > "${TMP}/p2p/go_v1_network_keys.json"
+export DEFAULT_DATA_PATHS_OUT="${TMP}/node/go_v1_default_data_paths.json"
+go test -count=1 -run '^TestWriteDefaultDataPaths$' ./internal/node > /dev/null
+export STARTUP_PATHS_OUT="${TMP}/app/go_v1_startup_paths.json"
+export STARTUP_SETTINGS_OUT="${TMP}/app/go_v1_startup_settings.json"
+go test -count=1 -run '^TestWriteStartup(Paths|Settings)$' ./cmd/znnd > /dev/null
+for crate in node app p2p; do
+  mkdir -p "${CRATES}/zenon-${crate}/tests/fixtures"
+  cp "${TMP}/${crate}"/*.json "${CRATES}/zenon-${crate}/tests/fixtures/"
+done
