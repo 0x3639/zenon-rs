@@ -6,12 +6,16 @@
 //! compares the raw response bytes. Nothing is parsed before comparing: key order, escaping,
 //! number formatting, error codes and messages are all part of the contract.
 
+#[path = "rpc_v1_parity/http.rs"]
+mod http;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zenon_chain::{Chain, ChainError, Genesis};
@@ -24,7 +28,7 @@ use zenon_common::types::{Address, Hash};
 use zenon_consensus::{Consensus, ConsensusImpl};
 use zenon_node::rpc::server::RpcContext;
 use zenon_node::rpc::subscribe::SubscribeServer;
-use zenon_node::rpc::{get_public_apis, Server};
+use zenon_node::rpc::{get_public_apis, Api, Server};
 use zenon_node::zenon::{BoxFuture, SubscribeHook, Zenon, ZenonConfig, ZenonError};
 use zenon_nom::{
     deserialize_account_block, deserialize_momentum, AccountBlockTransaction, DetailedMomentum,
@@ -163,7 +167,7 @@ fn unhex(s: &str) -> Vec<u8> {
     decode_hex(s).expect("vector hex")
 }
 
-fn load(name: &str) -> VectorFile {
+fn load<T: DeserializeOwned>(name: &str) -> T {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata/vectors")
         .join(name);
@@ -359,11 +363,15 @@ impl VectorNode {
         })
     }
 
-    fn serve(self: &Arc<Self>) -> Arc<Server> {
+    fn apis(self: &Arc<Self>) -> Vec<Api> {
         let z: Arc<dyn Zenon> = Arc::clone(self) as Arc<dyn Zenon>;
-        let server = Server::new();
         let p2p: Arc<dyn P2pServer> = Arc::new(VectorP2p);
-        for api in get_public_apis(&z, Some(p2p)) {
+        get_public_apis(&z, Some(p2p))
+    }
+
+    fn serve(self: &Arc<Self>) -> Arc<Server> {
+        let server = Server::new();
+        for api in self.apis() {
             server
                 .register_name(&api.namespace, &*api.service)
                 .expect("register namespace");
@@ -416,7 +424,7 @@ impl Zenon for VectorNode {
 
 /// Sends every request of `scenario` and fails listing all differing responses.
 async fn assert_scenario(file: &str, name: &str) {
-    let vectors = load(file);
+    let vectors: VectorFile = load(file);
     let scenario = vectors
         .scenarios
         .get(name)
@@ -458,7 +466,7 @@ macro_rules! scenario_tests {
 
         #[test]
         fn every_recorded_scenario_is_replayed() {
-            let recorded: Vec<String> = load($file).scenarios.into_keys().collect();
+            let recorded: Vec<String> = load::<VectorFile>($file).scenarios.into_keys().collect();
             let mut replayed = vec![$($scenario.to_owned()),+];
             replayed.sort();
             assert_eq!(recorded, replayed);
@@ -485,7 +493,7 @@ scenario_tests! { "rpc_v1_results.json":
 /// array of a hundred thousand arguments is refused with the same bytes as one of six.
 #[tokio::test]
 async fn every_method_refuses_a_long_array_like_a_short_one() {
-    let vectors = load("rpc_v1_results.json");
+    let vectors: VectorFile = load("rpc_v1_results.json");
     let scenario = &vectors.scenarios["params"];
     let mut methods = std::collections::BTreeSet::new();
     for case in &scenario.cases {

@@ -173,10 +173,7 @@ impl RpcCallError {
     }
 
     pub fn server_overloaded() -> Self {
-        Self::new(
-            SERVER_OVERLOADED_CODE,
-            "server overloaded: too many concurrent requests, retry later",
-        )
+        Self::new(SERVER_OVERLOADED_CODE, "too many concurrent requests")
     }
 
     pub fn method_not_found(method: &str) -> Self {

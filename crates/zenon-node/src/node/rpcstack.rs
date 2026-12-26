@@ -1,5 +1,5 @@
-//! HTTP and WebSocket JSON-RPC server stack, outermost admission control, gzip compression,
-//! CORS/VHost policies, TCP connection caps, and per-IP WebSocket limiting (`node/rpcstack.go`).
+//! HTTP and WebSocket JSON-RPC server stack: virtual hosts, paths, CORS and admission as
+//! go-zenon-v1's `HTTPServer` has them, TCP connection caps, and per-IP WebSocket limiting.
 //!
 //! Runs on the crate's pure-`tokio` HTTP/1.1 + RFC 6455 transport (`crate::rpc::transport`).
 
@@ -20,19 +20,20 @@ use crate::node::config::join_host_port;
 use crate::node::defaults::{DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS};
 use crate::node::errors::NodeError;
 use crate::node::rpc_exposure::ListenerExposure;
+use crate::rpc::server::http::{
+    admit_http, content_length, first_value, http_error, serve_admitted_http,
+};
 use crate::rpc::server::{
-    is_websocket_request, overloaded_http_response, serve_admitted_http, Api, CodecOption,
-    HttpAdmittedMarker, HttpTimeouts, Server, WebsocketCodec, WsOriginValidator,
-    DEFAULT_HTTP_TIMEOUTS, MAX_REQUEST_CONTENT_LENGTH, METADATA_API, WS_MESSAGE_SIZE_LIMIT,
+    is_websocket_request, Api, CodecOption, HttpTimeouts, Server, WebsocketCodec,
+    WsOriginValidator, DEFAULT_HTTP_TIMEOUTS, MAX_REQUEST_CONTENT_LENGTH, METADATA_API,
+    WS_MESSAGE_SIZE_LIMIT,
 };
 use crate::rpc::transport::conn::{
     serve_connection, ConnConfig, ConnInfo, ConnTracker, Handler, RequestHead,
     DEFAULT_MAX_HEADER_BYTES,
 };
-use crate::rpc::transport::gzip::gzip;
 use crate::rpc::transport::http::{
-    body_allowed_for_status, header, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response,
-    ResponseGuard, StatusCode, Uri, Version,
+    header, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard, StatusCode, Uri,
 };
 use crate::rpc::transport::ws::WebSocketUpgrade;
 
@@ -89,280 +90,104 @@ pub fn effective_max_ws_connections(n: i64) -> usize {
     effective_max_connections(n, DEFAULT_MAX_WS_CONNECTIONS as usize)
 }
 
-/// Exact `rs/cors` v1.8.2 origin matching policy (`newCorsHandler` in `node/rpcstack.go`).
+/// Which origins may read a reply (go-zenon-v1 `HTTPServer.applyCORS`).
 #[derive(Clone, Debug)]
 pub struct CorsPolicy {
-    enabled: bool,
-    allow_all: bool,
-    exact_origins: HashSet<String>,
-    wildcard_origins: Vec<(String, String)>,
+    allowed_origins: Vec<String>,
 }
 
 impl CorsPolicy {
     pub fn new(allowed_origins: &[String]) -> Self {
-        if allowed_origins.is_empty() {
-            return Self {
-                enabled: false,
-                allow_all: false,
-                exact_origins: HashSet::new(),
-                wildcard_origins: Vec::new(),
-            };
-        }
-        let mut allow_all = false;
-        let mut exact_origins = HashSet::new();
-        let mut wildcard_origins = Vec::new();
-        for origin in allowed_origins {
-            let lower = origin.to_ascii_lowercase();
-            if lower == "*" {
-                allow_all = true;
-                exact_origins.clear();
-                wildcard_origins.clear();
-                break;
-            } else if let Some(idx) = lower.find('*') {
-                wildcard_origins.push((lower[..idx].to_owned(), lower[idx + 1..].to_owned()));
-            } else {
-                exact_origins.insert(lower);
-            }
-        }
         Self {
-            enabled: true,
-            allow_all,
-            exact_origins,
-            wildcard_origins,
+            allowed_origins: trimmed(allowed_origins),
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if self.allow_all {
-            return true;
-        }
-        let lower = origin.to_ascii_lowercase();
-        if self.exact_origins.contains(&lower) {
-            return true;
-        }
-        self.wildcard_origins.iter().any(|(prefix, suffix)| {
-            lower.len() >= prefix.len() + suffix.len()
-                && lower.starts_with(prefix.as_str())
-                && lower.ends_with(suffix.as_str())
-        })
-    }
-
-    fn is_method_allowed(method: &str) -> bool {
-        method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("GET")
-    }
-
-    /// Handles a CORS preflight request (`OPTIONS` with `Access-Control-Request-Method`)
-    /// when CORS is enabled, returning `Some(Response)` if handled.
-    pub fn handle_preflight(&self, req: &Request) -> Option<Response> {
-        self.handle_preflight_parts(req.method(), req.headers())
-    }
-
-    /// [`CorsPolicy::handle_preflight`] over a request method and headers.
-    pub fn handle_preflight_parts(&self, method: &Method, headers: &HeaderMap) -> Option<Response> {
-        if !self.enabled {
-            return None;
-        }
-        if *method != Method::OPTIONS {
-            return None;
-        }
-        let req_method = headers
-            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
-            .and_then(|v| v.to_str().ok())?;
-
-        let mut resp = Response::with_status(StatusCode::NO_CONTENT);
-        let h = resp.headers_mut();
-        h.append(header::VARY, "Origin");
-        h.append(header::VARY, "Access-Control-Request-Method");
-        h.append(header::VARY, "Access-Control-Request-Headers");
-
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !origin.is_empty()
-                && self.is_origin_allowed(origin)
-                && Self::is_method_allowed(req_method)
-            {
-                let allow_origin = if self.allow_all { "*" } else { origin };
-                if let Ok(val) = HeaderValue::try_from_str(allow_origin) {
-                    h.append(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-                }
-                if let Ok(val) = HeaderValue::try_from_str(&req_method.to_ascii_uppercase()) {
-                    h.append(header::ACCESS_CONTROL_ALLOW_METHODS, val);
-                }
-                if let Some(req_hdrs) = headers
-                    .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    if !req_hdrs.is_empty() {
-                        if let Ok(val) = HeaderValue::try_from_str(req_hdrs) {
-                            h.append(header::ACCESS_CONTROL_ALLOW_HEADERS, val);
-                        }
-                    }
-                }
-                h.append(header::ACCESS_CONTROL_MAX_AGE, "600");
-            }
-        }
-        Some(resp)
-    }
-
-    /// Applies actual-request CORS response headers to `resp`.
-    pub fn apply_actual_headers(&self, req_headers: &HeaderMap, resp: &mut Response) {
-        if !self.enabled {
+    /// Adds the headers that the first configured origin matching the request asks for. `*` is
+    /// answered as such, so its reply does not vary by origin.
+    pub fn apply(&self, req_headers: &HeaderMap, resp: &mut Response) {
+        let origin = first_value(req_headers, header::ORIGIN);
+        let origin = origin.trim();
+        if origin.is_empty() {
             return;
         }
-        resp.headers_mut()
-            .append(header::VARY, HeaderValue::from_static("Origin"));
-        let Some(origin) = req_headers
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        else {
+        let matching = |allowed: &&String| *allowed == "*" || equal_fold(allowed, origin);
+        let Some(allowed) = self.allowed_origins.iter().find(matching) else {
             return;
         };
-        if origin.is_empty() || !self.is_origin_allowed(origin) {
-            return;
+        let headers = resp.headers_mut();
+        if allowed == "*" {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        } else {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            // Before what the reply already varies by.
+            let vary = headers.remove(header::VARY);
+            headers.insert(header::VARY, "Origin");
+            if let Some(vary) = vary {
+                headers.append(header::VARY, vary);
+            }
         }
-        let allow_origin = if self.allow_all { "*" } else { origin };
-        if let Ok(val) = HeaderValue::try_from_str(allow_origin) {
-            resp.headers_mut()
-                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-        }
-    }
-
-    /// Serves an admission-refused request through the same CORS policy (`node/rpcstack.go:392`).
-    pub fn serve_overloaded(&self, req: &Request) -> Response {
-        self.serve_overloaded_parts(req.method(), req.headers())
-    }
-
-    /// [`CorsPolicy::serve_overloaded`] over a request method and headers.
-    pub fn serve_overloaded_parts(&self, method: &Method, headers: &HeaderMap) -> Response {
-        if let Some(preflight) = self.handle_preflight_parts(method, headers) {
-            return preflight;
-        }
-        let mut resp = overloaded_http_response();
-        self.apply_actual_headers(headers, &mut resp);
-        resp
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS");
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Content-Type, Accept, Origin",
+        );
     }
 }
 
-/// Virtual-host `Host` header validator preventing DNS rebinding (`virtualHostHandler`).
+/// Virtual-host `Host` header validator preventing DNS rebinding (go-zenon-v1
+/// `HTTPServer.isAllowedVhost`).
 #[derive(Clone, Debug)]
 pub struct VHostPolicy {
-    vhosts: HashSet<String>,
+    vhosts: Vec<String>,
 }
 
 impl VHostPolicy {
     pub fn new(vhosts: &[String]) -> Self {
-        let set = vhosts.iter().map(|h| h.to_ascii_lowercase()).collect();
-        Self { vhosts: set }
+        Self {
+            vhosts: trimmed(vhosts),
+        }
     }
 
-    /// Validates the request host (`r.Host`: the absolute-form request-URI authority when
-    /// present, else the `Host` header), returning `Err(403)` if disallowed
-    /// (`virtualHostHandler.ServeHTTP`).
-    pub fn check(&self, req: &Request) -> Result<(), Box<Response>> {
-        let request_host = go_request_host(req.uri(), req.headers());
-        if request_host.is_empty() {
-            // A browser always sets the Host header, so an empty one is served.
-            return Ok(());
+    /// Whether a request for `host`, with or without a port, is served. A browser always sends
+    /// a host, and cannot be made to send another site's address as a literal IP.
+    pub fn allows(&self, host: &str) -> bool {
+        if host.is_empty() {
+            return true;
         }
-        // `net.SplitHostPort` failing (no port, too many colons, bare `[::1]`) keeps the raw
-        // value, which is then neither an IP literal nor a listed virtual host.
-        let host = match go_split_host_port(&request_host) {
-            Some((host, _)) => host,
-            None => request_host.as_str(),
-        };
-        if host.parse::<IpAddr>().is_ok() {
-            return Ok(());
-        }
-        if self.vhosts.contains("*") || self.vhosts.contains(&host.to_ascii_lowercase()) {
-            return Ok(());
-        }
-        Err(Box::new(
-            Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .body("invalid host specified\n")
-                .expect("valid 403 response"),
-        ))
+        let host = go_split_host_port(host).map_or(host, |(host, _)| host);
+        let host = host.trim_matches(['[', ']']);
+        host.parse::<IpAddr>().is_ok()
+            || self
+                .vhosts
+                .iter()
+                .any(|allowed| allowed == "*" || equal_fold(allowed, host))
     }
+}
+
+fn trimmed(list: &[String]) -> Vec<String> {
+    list.iter().map(|entry| entry.trim().to_owned()).collect()
+}
+
+/// Go `strings.EqualFold`.
+fn equal_fold(a: &str, b: &str) -> bool {
+    // By way of upper case, as some letters have two lower-case forms.
+    fn fold(c: char) -> char {
+        let mut upper = c.to_uppercase();
+        let upper = upper.next().filter(|_| upper.len() == 0).unwrap_or(c);
+        let mut lower = upper.to_lowercase();
+        lower.next().filter(|_| lower.len() == 0).unwrap_or(upper)
+    }
+    a.chars().map(fold).eq(b.chars().map(fold))
 }
 
 /// Go `http.Request.Host`: the absolute-form request-URI authority when present (Go
 /// `readRequest` sets `req.Host = req.URL.Host` and drops the `Host` header), else the `Host`
 /// header value.
 fn go_request_host(uri: &Uri, headers: &HeaderMap) -> String {
-    if let Some(authority) = uri.authority() {
-        return authority.to_owned();
-    }
-    headers
-        .get(header::HOST)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        .unwrap_or_default()
-}
-
-/// Byte set accepted in a `Host` header (`httpguts.ValidHostHeader` / `validHostByte`).
-fn valid_host_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'$'
-                | b'%'
-                | b'&'
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b'-'
-                | b'.'
-                | b':'
-                | b';'
-                | b'='
-                | b'['
-                | b'\''
-                | b']'
-                | b'_'
-                | b'~'
-        )
-}
-
-/// Go `net/http` server request-level `Host` validation performed before any handler runs
-/// (`server.go` `readRequest`): an HTTP/1.1 request needs exactly one `Host` header whose value
-/// passes `httpguts.ValidHostHeader` — also when its target is absolute-form (Go checks the
-/// header, not `URL.Host`). Violations are answered with `400 Bad Request` and the
-/// connection is closed, exactly like Go's `badRequestError`.
-pub(crate) fn go_server_host_precheck(
-    method: &Method,
-    version: Version,
-    headers: &HeaderMap,
-) -> Result<(), Box<Response>> {
-    let hosts: Vec<&HeaderValue> = headers.get_all(header::HOST).iter().collect();
-    let msg = if hosts.len() > 1 {
-        Some("too many Host headers")
-    } else if hosts.len() == 1 && !hosts[0].as_bytes().iter().copied().all(valid_host_byte) {
-        Some("malformed Host header")
-    } else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {
-        // Go requires the `Host` header on every HTTP/1.1 request, absolute-form included.
-        Some("missing required Host header")
-    } else {
-        None
-    };
-    match msg {
-        None => Ok(()),
-        Some(msg) => Err(Box::new(
-            Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .header(header::CONNECTION, "close")
-                .body(format!("400 Bad Request: {msg}"))
-                .expect("valid 400 response"),
-        )),
+    match uri.authority() {
+        Some(authority) => authority.to_owned(),
+        None => first_value(headers, header::HOST),
     }
 }
 
@@ -409,7 +234,7 @@ const ZERO_HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     idle_timeout: Duration::ZERO,
 };
 
-/// Installed HTTP JSON-RPC handler bundle (outermost admission + gzip + vhost + cors + rpc).
+/// Installed HTTP JSON-RPC handler: host, path and origin rules in front of the RPC server.
 #[derive(Clone)]
 pub struct HttpRpcHandler {
     pub(crate) server: Arc<Server>,
@@ -434,11 +259,6 @@ impl HttpRpcHandler {
         &self.server
     }
 
-    /// The CORS policy applied to this handler's responses.
-    pub fn cors(&self) -> &CorsPolicy {
-        &self.cors
-    }
-
     #[cfg(test)]
     pub(crate) fn with_on_done<F: Fn() + Send + Sync + 'static>(&self, f: F) -> Self {
         let mut cloned = self.clone();
@@ -446,35 +266,46 @@ impl HttpRpcHandler {
         cloned
     }
 
-    /// Takes an admission slot or answers with the CORS-aware `503`/`-32005` refusal
-    /// (admission is outermost, `node/rpcstack.go:384-395`).
-    pub(crate) fn admit_parts(
+    /// Takes a slot for a request that needs its body read, or answers it from its head (the
+    /// steps of go-zenon-v1's `HTTPServer.serveHTTP` before it reads the body, in its order).
+    fn admit(
         &self,
         method: &Method,
+        uri: &Uri,
         headers: &HeaderMap,
+        content_length: i64,
     ) -> Result<ResponseGuard, Response> {
-        match self.server.try_acquire_http_slot() {
-            Some(permit) => Ok(Box::new(permit)),
-            None => Err(self.cors.serve_overloaded_parts(method, headers)),
+        if !self.vhost.allows(&go_request_host(uri, headers)) {
+            return Err(http_error(StatusCode::FORBIDDEN, "invalid host specified"));
+        }
+        if !matches!(uri.path(), "/" | "") {
+            return Err(http_error(StatusCode::NOT_FOUND, "404 page not found"));
+        }
+        match admit_http(&self.server, method, headers, content_length) {
+            Ok(permit) => Ok(Box::new(permit)),
+            Err(mut answer) => {
+                self.cors.apply(headers, &mut answer);
+                Err(answer)
+            }
         }
     }
 
-    /// Serves one HTTP JSON-RPC request through the full stack:
-    /// `Admission (outermost) -> Gzip -> VHost -> CORS -> RPC`. The admission slot is attached
-    /// to the returned response, so it stays held until the (possibly gzipped) response has
-    /// been written by the connection or the response is dropped.
+    /// Serves one request that did not come through the connection loop. Its slot stays taken
+    /// until the response has been written or dropped.
     pub async fn serve(&self, req: Request) -> Response {
-        let permit = match self.admit_parts(req.method(), req.headers()) {
-            Ok(permit) => permit,
-            Err(refusal) => return refusal,
-        };
-        let mut resp = self.serve_admitted(req).await;
-        resp.attach_guard(permit);
-        resp
+        let length = content_length(&req);
+        match self.admit(req.method(), req.uri(), req.headers(), length) {
+            Ok(permit) => {
+                let mut resp = self.serve_admitted(req).await;
+                resp.attach_guard(permit);
+                resp
+            }
+            Err(answer) => answer,
+        }
     }
 
     /// Serves a request whose admission slot the caller already holds.
-    pub(crate) async fn serve_admitted(&self, mut req: Request) -> Response {
+    async fn serve_admitted(&self, req: Request) -> Response {
         #[cfg(test)]
         struct DoneGuard(Option<Arc<dyn Fn() + Send + Sync>>);
         #[cfg(test)]
@@ -488,46 +319,9 @@ impl HttpRpcHandler {
         #[cfg(test)]
         let _done_guard = DoneGuard(self.on_done.clone());
 
-        let method_is_head = *req.method() == Method::HEAD;
-        let wants_gzip = req
-            .headers()
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("gzip"));
-        let req_headers = req.headers().clone();
-
-        let mut resp = match self.vhost.check(&req) {
-            Err(forbidden) => *forbidden,
-            Ok(()) => {
-                if let Some(preflight) = self.cors.handle_preflight(&req) {
-                    preflight
-                } else {
-                    req.extensions_mut()
-                        .insert(HttpAdmittedMarker::for_server(&self.server));
-                    let mut inner = serve_admitted_http(&self.server, req).await;
-                    self.cors.apply_actual_headers(&req_headers, &mut inner);
-                    inner
-                }
-            }
-        };
-
-        // RFC 9110 §15.3.5 / Go `net/http` `bodyAllowedForStatus`: never attach a gzipped body
-        // (nor `Content-Encoding: gzip`) to 1xx / 204 / 304 or HEAD responses.
-        if method_is_head || !body_allowed_for_status(resp.status()) {
-            resp.headers_mut().remove(header::CONTENT_ENCODING);
-            if !body_allowed_for_status(resp.status()) {
-                resp.set_body(Vec::new());
-            }
-            return resp;
-        }
-
-        if wants_gzip {
-            let compressed = gzip(resp.body().as_bytes());
-            resp.headers_mut().remove(header::CONTENT_LENGTH);
-            resp.headers_mut()
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            resp.set_body(compressed);
-        }
+        let headers = req.headers().clone();
+        let mut resp = serve_admitted_http(&self.server, req).await;
+        self.cors.apply(&headers, &mut resp);
         resp
     }
 }
@@ -1029,13 +823,11 @@ impl HttpServer {
                 return Route::EmptyOk;
             }
         }
-        if let Some(rpc) = self.http_handler.read().clone() {
-            let http_prefix = self.state.lock().http_config.prefix.clone();
-            if check_path(path, &http_prefix) {
-                return Route::Http(rpc);
-            }
+        match (self.http_handler.read().clone(), self.ws_allowed()) {
+            (Some(rpc), _) => Route::Http(rpc),
+            (None, true) => Route::NotFound,
+            (None, false) => Route::ShuttingDown,
         }
-        Route::NotFound
     }
 
     /// Stops the HTTP/WebSocket server, closing active WebSocket connections immediately,
@@ -1103,7 +895,12 @@ enum Route {
     Http(HttpRpcHandler),
     Ws(WsRpcHandler),
     EmptyOk,
+    ShuttingDown,
     NotFound,
+}
+
+fn shutting_down() -> Response {
+    http_error(StatusCode::SERVICE_UNAVAILABLE, "server shutting down")
 }
 
 fn is_websocket_head(method: &Method, headers: &HeaderMap) -> bool {
@@ -1125,13 +922,14 @@ impl Handler for ServerRouter {
         head: &RequestHead<'_>,
         _info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
-        // Go `net/http` rejects malformed/duplicate/missing Host headers before any handler.
-        go_server_host_precheck(head.method, head.version, head.headers).map_err(|bad| *bad)?;
         let Some(server) = self.server.upgrade() else {
-            return Ok(None);
+            return Err(shutting_down());
         };
         match server.route_kind((head.method, head.headers), head.uri.path()) {
-            Route::Http(rpc) => rpc.admit_parts(head.method, head.headers).map(Some),
+            Route::Http(rpc) => rpc
+                .admit(head.method, head.uri, head.headers, head.content_length)
+                .map(Some),
+            Route::ShuttingDown => Err(shutting_down()),
             _ => Ok(None),
         }
     }
@@ -1140,7 +938,7 @@ impl Handler for ServerRouter {
         let server = self.server.upgrade();
         Box::pin(async move {
             let Some(server) = server else {
-                return Response::with_status(StatusCode::SERVICE_UNAVAILABLE);
+                return shutting_down();
             };
             let route = server.route_kind((req.method(), req.headers()), req.uri().path());
             match route {
@@ -1149,6 +947,7 @@ impl Handler for ServerRouter {
                     ws.serve(req, info.remote_addr.to_string()).await
                 }
                 Route::Ws(_) | Route::EmptyOk => Response::with_status(StatusCode::OK),
+                Route::ShuttingDown => shutting_down(),
                 Route::NotFound => Response::with_status(StatusCode::NOT_FOUND),
             }
         })

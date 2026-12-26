@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::net::Ipv6Addr;
 use std::pin::Pin;
 
 use crate::rpc::transport::Upgraded;
@@ -151,6 +152,7 @@ impl StatusCode {
     pub const REQUEST_TIMEOUT: StatusCode = StatusCode(408);
     pub const PAYLOAD_TOO_LARGE: StatusCode = StatusCode(413);
     pub const UNSUPPORTED_MEDIA_TYPE: StatusCode = StatusCode(415);
+    pub const EXPECTATION_FAILED: StatusCode = StatusCode(417);
     pub const UPGRADE_REQUIRED: StatusCode = StatusCode(426);
     pub const TOO_MANY_REQUESTS: StatusCode = StatusCode(429);
     pub const REQUEST_HEADER_FIELDS_TOO_LARGE: StatusCode = StatusCode(431);
@@ -487,100 +489,101 @@ pub fn canonical_header_name(name: &str) -> String {
     out
 }
 
-/// HTTP request target.
+/// Formats a Unix time as the `Date` header does (Go `http.TimeFormat`):
+/// `Thu, 01 Jan 1970 00:00:00 GMT`.
+#[must_use]
+pub fn http_date(unix: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (days, second) = (unix / 86_400, unix % 86_400);
+    // The calendar repeats every 400 years. Counting years from March puts the leap day last.
+    let shifted = days + 719_468;
+    let (era, day) = (shifted / 146_097, shifted % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * day + 2) / 153;
+    let month = (march_month + 2) % 12;
+    let year = era * 400 + year + u64::from(month < 2);
+    format!(
+        "{}, {:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        DAYS[(days % 7) as usize],
+        day - (153 * march_month + 2) / 5 + 1,
+        MONTHS[month as usize],
+        second / 3_600,
+        second / 60 % 60,
+        second % 60,
+    )
+}
+
+/// HTTP request target, taken apart as Go `url.ParseRequestURI` does.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Uri {
     raw: String,
+    host: String,
+    path: String,
+    query: Option<String>,
 }
 
 impl Uri {
-    /// Wraps a raw request target (`/path?query`, `http://host/path`, `host:port` or `*`).
-    ///
-    /// For an absolute-form target the authority is validated like Go `url.ParseRequestURI`
-    /// (request URIs carry no fragment, so `#` is NOT a delimiter there): a `#` inside the
-    /// authority is an invalid host byte, and userinfo (`user:pass@`) must consist of Go
-    /// `validUserinfo` bytes. Both are `400 Bad Request` in Go `net/http`.
+    /// Parses a raw request target: `/path?query`, `http://host/path`, `host:port` or `*`.
+    /// Whatever Go refuses here is a `400 Bad Request` in its `net/http`.
     pub fn from_target(raw: &str) -> Result<Self, HttpError> {
         if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(HttpError("invalid request target".to_owned()));
         }
-        let uri = Self {
+        let mut uri = Self {
             raw: raw.to_owned(),
+            ..Self::default()
         };
-        if let Some(full) = uri.raw_authority() {
-            if full.contains('#') {
-                return Err(HttpError("invalid character in host name".to_owned()));
-            }
-            if let Some((userinfo, _)) = full.rsplit_once('@') {
-                if !userinfo.bytes().all(is_userinfo_byte) {
-                    return Err(HttpError("invalid userinfo".to_owned()));
-                }
-            }
+        if raw == "*" {
+            uri.path = "*".to_owned();
+            return Ok(uri);
         }
+        let (scheme, rest) = split_scheme(raw)?;
+        let (mut path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
+        uri.query = query.map(str::to_owned);
+        if !path.starts_with('/') {
+            // After a scheme this is opaque (`localhost:80`): neither a host nor a path.
+            return match scheme.is_empty() {
+                true => Err(HttpError("invalid URI for request".to_owned())),
+                false => Ok(uri),
+            };
+        }
+        // Without a scheme a leading `//` belongs to the path.
+        if let Some(rest) = path.strip_prefix("//").filter(|_| !scheme.is_empty()) {
+            let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            path = tail;
+            uri.host = parse_authority(&scheme.to_ascii_lowercase(), authority)?;
+        }
+        uri.path = unescape(path, UrlPart::Other)?;
         Ok(uri)
     }
 
-    /// The raw absolute-form authority including any userinfo (between `scheme://` and the
-    /// first `/` or `?`).
-    fn raw_authority(&self) -> Option<&str> {
-        let rest = &self.raw[self.authority_start()?..];
-        let end = rest.find(['/', '?']).unwrap_or(rest.len());
-        Some(&rest[..end])
-    }
-
-    /// Byte offset just past `scheme://` when the target is absolute-form, else `None`.
-    ///
-    /// Only a target that opens with an RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" /
-    /// "." )`) immediately followed by `://` is absolute-form (Go `url.ParseRequestURI`:
-    /// `getScheme` stops at the first byte outside that set). An origin-form target (`/...`)
-    /// never is, even when its query contains `://` (`/?u=http://a/b`), because `/` is not a
-    /// scheme byte; neither is a target with `?` or `#` before its first `://`.
-    fn authority_start(&self) -> Option<usize> {
-        let idx = self.raw.find("://")?;
-        is_uri_scheme(&self.raw.as_bytes()[..idx]).then_some(idx + 3)
-    }
-
-    fn after_authority(&self) -> &str {
-        match self.authority_start() {
-            Some(start) => {
-                let rest = &self.raw[start..];
-                match rest.find(['/', '?']) {
-                    Some(p) => &rest[p..],
-                    None => "",
-                }
-            }
-            None => &self.raw,
-        }
-    }
-
-    /// The absolute-form host (`host:port` of `http://user@host:port/path`), if any: userinfo is
-    /// stripped at the last `@` exactly like Go `url.parseAuthority`, so a virtual-host check sees
-    /// the host Go's `Request.Host` would (`http://localhost:8545@evil.example/` -> `evil.example`).
+    /// Go `URL.Host`: the `host:port` of `http://user@host:port/path`, if any.
     #[must_use]
     pub fn authority(&self) -> Option<&str> {
-        let full = self.raw_authority()?;
-        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);
-        (!host.is_empty()).then_some(host)
+        (!self.host.is_empty()).then_some(self.host.as_str())
     }
 
-    /// Path component (`/` for an absolute-form target without a path).
+    /// Unescaped path; `/` for a target without one.
     #[must_use]
     pub fn path(&self) -> &str {
-        let rest = self.after_authority();
-        let path = rest.split(['?', '#']).next().unwrap_or("");
-        if path.is_empty() && self.authority_start().is_some() {
+        if self.path.is_empty() {
             "/"
         } else {
-            path
+            &self.path
         }
     }
 
     /// Raw query string after `?`, if present.
     #[must_use]
     pub fn query(&self) -> Option<&str> {
-        let rest = self.after_authority();
-        let (_, q) = rest.split_once('?')?;
-        Some(q.split('#').next().unwrap_or(""))
+        self.query.as_deref()
     }
 
     #[must_use]
@@ -601,43 +604,124 @@ impl fmt::Display for Uri {
     }
 }
 
+/// Go `url.getScheme`: splits `scheme:rest`. A target whose first `:` comes after a byte that no
+/// scheme can hold, as in `/?u=http://a/b`, has none.
+fn split_scheme(raw: &str) -> Result<(&str, &str), HttpError> {
+    for (i, b) in raw.bytes().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' => {}
+            b'0'..=b'9' | b'+' | b'-' | b'.' if i > 0 => {}
+            b':' if i == 0 => return Err(HttpError("missing protocol scheme".to_owned())),
+            b':' => return Ok((&raw[..i], &raw[i + 1..])),
+            _ => break,
+        }
+    }
+    Ok(("", raw))
+}
+
+/// Go `url.parseAuthority`: checks `user:pass@host:port` and returns its host with the port. The
+/// host starts after the LAST `@`, so `localhost:80@evil.example` names `evil.example`.
+fn parse_authority(scheme: &str, authority: &str) -> Result<String, HttpError> {
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let host = parse_host(scheme, host)?;
+    if !userinfo.bytes().all(is_userinfo_byte) {
+        return Err(HttpError("invalid userinfo".to_owned()));
+    }
+    unescape(userinfo, UrlPart::Other)?;
+    Ok(host)
+}
+
+/// Go `url.parseHost`.
+fn parse_host(scheme: &str, host: &str) -> Result<String, HttpError> {
+    let invalid = || HttpError("invalid host".to_owned());
+    match host.rfind('[') {
+        None => {
+            let port = match scheme {
+                "http" | "https" => host.find(':'),
+                _ => host.rfind(':'),
+            };
+            if !valid_optional_port(&host[port.unwrap_or(host.len())..]) {
+                return Err(invalid());
+            }
+            unescape(host, UrlPart::Host)
+        }
+        Some(0) => {
+            let end = host.rfind(']').ok_or_else(invalid)?;
+            let (name, port) = (&host[1..end], &host[end + 1..]);
+            if !valid_optional_port(port) {
+                return Err(invalid());
+            }
+            // `%25` starts a zone, in which any byte valid in a host may be escaped.
+            let (address, zone) = name.split_at(name.find("%25").unwrap_or(name.len()));
+            let address = unescape(address, UrlPart::Host)?;
+            address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+            if zone == "%25" {
+                return Err(invalid());
+            }
+            let zone = unescape(zone, UrlPart::Zone)?;
+            Ok(format!("[{address}{zone}]{port}"))
+        }
+        Some(_) => Err(invalid()),
+    }
+}
+
+/// Go `url.validOptionalPort`: empty, or `:` and any number of digits.
+fn valid_optional_port(port: &str) -> bool {
+    port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The part of a URL that [`unescape`] reads, as far as the rules differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    Host,
+    Zone,
+    Other,
+}
+
+/// Go `url.unescape`: decodes `%XX`. In a host only bytes that cannot stand for themselves may be
+/// escaped, in the zone of an IPv6 address only those that can.
+fn unescape(s: &str, part: UrlPart) -> Result<String, HttpError> {
+    let invalid = || HttpError(format!("invalid character in {s:?}"));
+    let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
+    let raw = s.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let mut byte = raw[i];
+        let valid = if byte == b'%' {
+            let high = hex(raw.get(i + 1)).ok_or_else(invalid)?;
+            let low = hex(raw.get(i + 2)).ok_or_else(invalid)?;
+            byte = (high << 4 | low) as u8;
+            i += 2;
+            match part {
+                UrlPart::Host => byte >= 0x80 || byte == b'%',
+                UrlPart::Zone => byte == b'%' || byte == b' ' || is_host_byte(byte),
+                UrlPart::Other => true,
+            }
+        } else {
+            part == UrlPart::Other || byte >= 0x80 || is_host_byte(byte)
+        };
+        if !valid {
+            return Err(invalid());
+        }
+        out.push(byte);
+        i += 1;
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// ASCII bytes that may stand unescaped in the host of a URL (Go `shouldEscape`, `encodeHost`).
+fn is_host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&b)
+}
+
 /// Go `url.validUserinfo` byte set (RFC 3986 userinfo plus `@`, since the host is split at the
 /// LAST `@`).
 fn is_userinfo_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'.'
-                | b'_'
-                | b':'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b'%'
-                | b'@'
-        )
-}
-
-/// RFC 3986 `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
-fn is_uri_scheme(s: &[u8]) -> bool {
-    match s.split_first() {
-        Some((first, rest)) => {
-            first.is_ascii_alphabetic()
-                && rest
-                    .iter()
-                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        }
-        None => false,
-    }
+    b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b)
 }
 
 /// Fully buffered message body.
@@ -872,6 +956,7 @@ impl RequestBuilder {
             self.method,
             self.uri.unwrap_or(Uri {
                 raw: "/".to_owned(),
+                ..Uri::default()
             }),
             self.version,
             self.headers,
@@ -890,7 +975,6 @@ pub type ResponseGuard = Box<dyn Any + Send>;
 /// live until the response is written (or dropped).
 pub struct Response {
     status: StatusCode,
-    version: Version,
     headers: HeaderMap,
     body: Body,
     on_upgrade: Option<OnUpgrade>,
@@ -922,7 +1006,6 @@ impl Response {
     pub fn new(body: impl Into<Body>) -> Self {
         Self {
             status: StatusCode::OK,
-            version: Version::HTTP_11,
             headers: HeaderMap::new(),
             body: body.into(),
             on_upgrade: None,
@@ -945,11 +1028,6 @@ impl Response {
 
     pub fn set_status(&mut self, status: StatusCode) {
         self.status = status;
-    }
-
-    #[must_use]
-    pub fn version(&self) -> Version {
-        self.version
     }
 
     #[must_use]
@@ -988,10 +1066,6 @@ impl Response {
     pub fn attach_guard(&mut self, guard: ResponseGuard) {
         self.guards.push(guard);
     }
-
-    pub(crate) fn set_version(&mut self, version: Version) {
-        self.version = version;
-    }
 }
 
 /// Builder for [`Response`].
@@ -1016,7 +1090,6 @@ impl ResponseBuilder {
     pub fn body(self, body: impl Into<Body>) -> Result<Response, HttpError> {
         Ok(Response {
             status: self.status,
-            version: Version::HTTP_11,
             headers: self.headers,
             body: body.into(),
             on_upgrade: None,
@@ -1043,6 +1116,8 @@ mod tests {
         assert_eq!(u.path(), "/a/b");
         assert_eq!(u.query(), Some("x=1"));
         assert_eq!(u.authority(), None);
+        assert_eq!(Uri::from_target("/%2e%2F").unwrap().path(), "/./");
+        assert!(Uri::from_target("/%2").is_err());
 
         let abs = Uri::from_target("http://evil.example:8545/rpc?q").unwrap();
         assert_eq!(abs.authority(), Some("evil.example:8545"));
@@ -1063,16 +1138,21 @@ mod tests {
             ("/?x=://127.0.0.1/", "/", Some("x=://127.0.0.1/")),
             ("/?u=http://a/b", "/", Some("u=http://a/b")),
             ("/a/http://evil/b", "/a/http://evil/b", None),
-            ("x?y://evil/", "x", Some("y://evil/")),
-            ("x#y://evil/", "x", None),
-            ("1http://evil/", "1http://evil/", None),
-            ("://evil/", "://evil/", None),
-            ("ht_tp://evil/", "ht_tp://evil/", None),
         ] {
             let u = Uri::from_target(target).unwrap();
             assert_eq!(u.authority(), None, "{target}");
             assert_eq!(u.path(), path, "{target}");
             assert_eq!(u.query(), query, "{target}");
+        }
+        // Neither a path nor a URL.
+        for target in [
+            "x?y://evil/",
+            "x#y://evil/",
+            "1http://evil/",
+            "://evil/",
+            "ht_tp://evil/",
+        ] {
+            assert!(Uri::from_target(target).is_err(), "{target}");
         }
         for (target, authority, path) in [
             ("HTTP://Evil.Example/", "Evil.Example", "/"),

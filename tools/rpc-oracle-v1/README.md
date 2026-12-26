@@ -27,5 +27,9 @@ valid UTF-8.
 the block that go-zenon-v1's parser makes of them, as protobuf, or its error.
 `rpc_vectors_block_param_test.go` belongs to package `rpc` to reach that parser.
 
+`rpc_v1_http.json` has whole HTTP connections: the bytes sent, the bytes that come back with the
+`Date` value masked, and whether the connection is kept. A gzip reply is stored by its head and
+uncompressed body. The same file lists how Go writes dates and takes request targets apart.
+
 The values that depend on the build (`version` and `commit` in `stats.processInfo`) are the test
 binary's; the Rust test substitutes its own.

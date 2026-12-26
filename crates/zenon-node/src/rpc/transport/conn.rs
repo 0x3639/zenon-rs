@@ -1,4 +1,4 @@
-//! HTTP/1.1 server connection loop.
+//! HTTP/1.1 server connection loop, byte for byte as Go `net/http` serves go-zenon-v1's RPC.
 //!
 //! One task per accepted connection reads a request head (`<= max_header_bytes + 4096`,
 //! Go `DefaultMaxHeaderBytes` semantics), buffers a `Content-Length` or chunked body up to
@@ -8,12 +8,15 @@
 //! graceful shutdown (finish the current response, then close; idle connections close at once)
 //! and forced shutdown are supported. A `101` response carrying an upgrade callback hands the
 //! raw connection to that callback (WebSocket).
+//!
+//! Requests that cannot be read, response framing and header order, and when a connection is
+//! kept are part of what a client sees; `testdata/vectors/rpc_v1_http.json` pins them.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -22,8 +25,9 @@ use tokio::time::Instant;
 use zenon_common::cancel::CancellationToken;
 
 use super::http::{
-    body_allowed_for_status, canonical_header_name, header, is_token_byte, Body, BoxFuture,
-    HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard, StatusCode, Uri, Version,
+    body_allowed_for_status, canonical_header_name, header, http_date, is_token_byte, Body,
+    BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard, StatusCode, Uri,
+    Version,
 };
 use super::{Io, Upgraded};
 
@@ -31,22 +35,32 @@ use super::{Io, Upgraded};
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 1 << 20;
 /// Default buffered request-body cap (the JSON-RPC 5 MiB request limit).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
-/// Body of the `501` answer to an unsupported `Transfer-Encoding` (Go `server.go`).
-const UNSUPPORTED_TE_BODY: &str = "Unsupported transfer encoding";
+/// A longer response is sent chunked (Go `bufferBeforeChunkingSize`).
+const MAX_UNCHUNKED_BYTES: usize = 2048;
+/// How much of an unwanted request body is read to keep the connection (Go
+/// `maxPostHandlerReadBytes`).
+const MAX_UNREAD_BYTES: usize = 256 << 10;
+/// The same for `OPTIONS *` (Go `globalOptionsHandler`).
+const MAX_OPTIONS_BYTES: usize = 4 << 10;
+/// Longest chunk-size line, and longest trailer of a chunked body (Go reads both through a
+/// buffer of this size).
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+/// How much more than its data a chunked body may hold (Go `chunkedReader.excess`).
+const MAX_CHUNK_EXCESS: u64 = 16 << 10;
 
 /// Per-connection limits and timeouts (`Duration::ZERO` disables a timeout).
 #[derive(Debug, Clone, Copy)]
 pub struct ConnConfig {
     /// Bound on reading one whole request (head and body).
     pub read_timeout: Duration,
-    /// Bound on writing one response.
+    /// Bound on handling one request and writing its response, from the end of its head.
     pub write_timeout: Duration,
     /// Bound on waiting for the next request on a keep-alive connection (falls back to
     /// `read_timeout` when zero).
     pub idle_timeout: Duration,
     pub max_header_bytes: usize,
     /// Bodies larger than this are not buffered: the handler sees an empty body plus a
-    /// [`BodyOverflow`] extension and the connection closes after the response.
+    /// [`BodyError::TooLarge`] extension.
     pub max_body_bytes: usize,
 }
 
@@ -69,10 +83,14 @@ pub struct ConnInfo {
     pub local_addr: SocketAddr,
 }
 
-/// Request extension: the declared or chunked body exceeded [`ConnConfig::max_body_bytes`]
-/// and was not read.
+/// Request extension: why the handler sees an empty body where the client sent one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BodyOverflow;
+pub enum BodyError {
+    /// It exceeds [`ConnConfig::max_body_bytes`].
+    TooLarge,
+    /// It ended early, broke the chunked coding or did not arrive in time.
+    Unreadable,
+}
 
 /// Request extension: cancelled as soon as the client's read half reaches EOF (`FIN` — either
 /// plain close or half-close) or resets (`RST`), matching Go `net/http`'s request context.
@@ -86,13 +104,15 @@ pub struct RequestHead<'a> {
     pub uri: &'a Uri,
     pub version: Version,
     pub headers: &'a HeaderMap,
+    /// Go `Request.ContentLength`: `-1` for a chunked body, `0` for none.
+    pub content_length: i64,
 }
 
 /// Request handler.
 pub trait Handler: Send + Sync + 'static {
     /// Admission hook run after the head is parsed and BEFORE the body is read. `Err(resp)`
-    /// answers with `resp` without reading the body and closes the connection; `Ok(guard)`
-    /// proceeds, keeping `guard` alive until the response has been written.
+    /// answers with `resp` and drops the body; `Ok(guard)` proceeds, keeping `guard` alive until
+    /// the response has been written.
     fn admit(
         &self,
         _head: &RequestHead<'_>,
@@ -287,28 +307,79 @@ pub async fn serve_connection<I: Io + 'static>(
     }
 }
 
+/// Why a request could not be read. A client that is still there is told as Go does it.
 enum ReadErr {
     Eof,
     Io,
     Timeout,
     TooLarge,
-    Bad(&'static str),
+    /// `400 Bad Request` without a reason.
+    Bad,
+    /// `400 Bad Request` with the reason Go names.
+    BadHead(&'static str),
     Version,
-    NotImplemented,
+    TransferEncoding,
 }
 
 struct Head {
     method: Method,
     target: Uri,
+    /// Major and minor version as sent.
+    proto: (u8, u8),
+    /// How the version is served: everything above 1.0 as 1.1.
     version: Version,
     headers: HeaderMap,
 }
 
+impl Head {
+    /// The HTTP/2 connection preface `PRI * HTTP/2.0`, which Go passes to the handler.
+    fn is_h2_preface(&self) -> bool {
+        self.proto == (2, 0) && self.method.as_str() == "PRI" && self.target.as_str() == "*"
+    }
+}
+
+/// The request body that follows a head.
+#[derive(Clone, Copy)]
 enum BodyPlan {
     None,
-    Length(usize),
+    Length(u64),
     Chunked,
-    Overflow,
+}
+
+impl BodyPlan {
+    fn content_length(self) -> i64 {
+        match self {
+            Self::None => 0,
+            Self::Length(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            Self::Chunked => -1,
+        }
+    }
+
+    /// How much of this body is read if nobody wants it. Go gives up on a declared 256 KiB, but
+    /// not on as much in chunks.
+    fn max_unread(self) -> usize {
+        MAX_UNREAD_BYTES - usize::from(!matches!(self, Self::Chunked))
+    }
+}
+
+/// Where the reader of a chunked body stands.
+#[derive(Default)]
+struct Chunks {
+    /// Data bytes left in the current chunk.
+    left: u64,
+    /// The current chunk has ended, so its CRLF comes next.
+    at_end: bool,
+    excess: u64,
+    done: bool,
+}
+
+/// What is left of a request body on the connection.
+enum Unread {
+    None,
+    Length(u64),
+    Chunked(Chunks),
+    /// Too broken to find its end, or not worth looking for it.
+    Lost,
 }
 
 struct Conn<I> {
@@ -351,77 +422,117 @@ fn find_head_end(buf: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + 1)
 }
 
-fn parse_version(proto: &str) -> Result<Version, ReadErr> {
-    match proto {
-        "HTTP/1.1" => Ok(Version::HTTP_11),
-        "HTTP/1.0" => Ok(Version::HTTP_10),
-        _ => {
-            let digits = proto
-                .strip_prefix("HTTP/")
-                .and_then(|v| v.split_once('.'))
-                .filter(|(a, b)| {
-                    a.len() == 1
-                        && b.len() == 1
-                        && a.bytes().all(|c| c.is_ascii_digit())
-                        && b.bytes().all(|c| c.is_ascii_digit())
-                });
-            match digits {
-                Some(_) => Err(ReadErr::Version),
-                None => Err(ReadErr::Bad("malformed HTTP version")),
-            }
-        }
+/// Go `http.ParseHTTPVersion`: `HTTP/` and one digit on either side of a dot.
+fn parse_version(proto: &str) -> Result<(u8, u8), ReadErr> {
+    match proto.strip_prefix("HTTP/").map(str::as_bytes) {
+        Some([major @ b'0'..=b'9', b'.', minor @ b'0'..=b'9']) => Ok((major - b'0', minor - b'0')),
+        _ => Err(ReadErr::Bad),
     }
 }
 
-fn parse_head(raw: &[u8]) -> Result<Head, ReadErr> {
-    let mut lines = raw
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-    let request_line = lines.next().ok_or(ReadErr::Bad("malformed request line"))?;
-    let request_line =
-        std::str::from_utf8(request_line).map_err(|_| ReadErr::Bad("malformed request line"))?;
-    let (method, rest) = request_line
-        .split_once(' ')
-        .ok_or(ReadErr::Bad("malformed HTTP request"))?;
-    let (target, proto) = rest
-        .split_once(' ')
-        .ok_or(ReadErr::Bad("malformed HTTP request"))?;
-    let method =
-        Method::from_bytes(method.as_bytes()).map_err(|_| ReadErr::Bad("invalid method"))?;
-    let version = parse_version(proto)?;
-    let target = Uri::from_target(target).map_err(|_| ReadErr::Bad("invalid request target"))?;
-
-    let mut headers = HeaderMap::new();
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if line[0] == b' ' || line[0] == b'\t' {
-            return Err(ReadErr::Bad("malformed MIME header line"));
-        }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(ReadErr::Bad("malformed MIME header line"))?;
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_token_byte(b)) {
-            return Err(ReadErr::Bad("invalid header name"));
-        }
-        let value = trim_ows(&line[colon + 1..]);
-        if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-            return Err(ReadErr::Bad("invalid header value"));
-        }
-        let name = std::str::from_utf8(name).map_err(|_| ReadErr::Bad("invalid header name"))?;
-        let value =
-            HeaderValue::try_from_bytes(value).map_err(|_| ReadErr::Bad("invalid header value"))?;
-        headers.append(name, value);
-    }
+/// Parses `METHOD target HTTP/x.y`.
+fn parse_request_line(line: &[u8]) -> Result<Head, ReadErr> {
+    let line = String::from_utf8_lossy(line);
+    let (method, rest) = line.split_once(' ').ok_or(ReadErr::Bad)?;
+    let (target, proto) = rest.split_once(' ').ok_or(ReadErr::Bad)?;
+    let method = Method::from_bytes(method.as_bytes()).map_err(|_| ReadErr::Bad)?;
+    let proto = parse_version(proto)?;
+    let target = if method == Method::CONNECT && !target.starts_with('/') {
+        // Only a host and port.
+        Uri::from_target(&format!("http://{target}"))
+    } else {
+        Uri::from_target(target)
+    };
     Ok(Head {
         method,
-        target,
-        version,
-        headers,
+        target: target.map_err(|_| ReadErr::Bad)?,
+        proto,
+        version: if proto > (1, 0) {
+            Version::HTTP_11
+        } else {
+            Version::HTTP_10
+        },
+        headers: HeaderMap::new(),
     })
+}
+
+/// Cuts the line end off a line.
+fn trim_line(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Go `textproto.Reader.ReadMIMEHeader` over the lines between a request line, or the last chunk,
+/// and the empty line. A line that starts with white space continues the one before.
+fn parse_headers(raw: &[u8]) -> Result<HeaderMap, ReadErr> {
+    let mut headers = HeaderMap::new();
+    let mut lines = raw
+        .split_inclusive(|&b| b == b'\n')
+        .map(trim_line)
+        .peekable();
+    while let Some(line) = lines.next().filter(|line| !line.is_empty()) {
+        if line[0] == b' ' || line[0] == b'\t' {
+            // Only the first line gets here.
+            return Err(ReadErr::Bad);
+        }
+        let mut line = trim_ows(line).to_vec();
+        while let Some(more) = lines.next_if(|next| matches!(next.first(), Some(b' ' | b'\t'))) {
+            line.push(b' ');
+            line.extend_from_slice(trim_ows(more));
+        }
+        let colon = line.iter().position(|&b| b == b':').ok_or(ReadErr::Bad)?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        let blanks = value.iter().take_while(|b| matches!(b, b' ' | b'\t'));
+        let value = &value[blanks.count()..];
+        // A space in a name is refused later, with a reason.
+        if name.is_empty() || !name.iter().all(|&b| is_token_byte(b) || b == b' ') {
+            return Err(ReadErr::Bad);
+        }
+        if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(ReadErr::Bad);
+        }
+        let value = HeaderValue::try_from_bytes(value).map_err(|_| ReadErr::Bad)?;
+        headers.append(&String::from_utf8_lossy(name), value);
+    }
+    Ok(headers)
+}
+
+fn parse_head(raw: &[u8]) -> Result<Head, ReadErr> {
+    let line_end = raw.iter().position(|&b| b == b'\n');
+    let (line, headers) = raw.split_at(line_end.map_or(raw.len(), |i| i + 1));
+    let mut head = parse_request_line(trim_line(line))?;
+    head.headers = parse_headers(headers)?;
+    if head.headers.get_all(header::HOST).iter().count() > 1 {
+        return Err(ReadErr::Bad);
+    }
+    Ok(head)
+}
+
+/// Byte set accepted in a `Host` header (`httpguts.ValidHostHeader`).
+fn is_host_header_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b)
+}
+
+/// What Go `conn.readRequest` refuses once it has parsed the head and found the body. The `Host`
+/// header is required and checked even where an absolute request target replaces it.
+fn check_head(head: &Head) -> Result<(), ReadErr> {
+    if head.proto.0 != 1 && !head.is_h2_preface() {
+        return Err(ReadErr::Version);
+    }
+    let needs_host = head.version == Version::HTTP_11
+        && head.method != Method::CONNECT
+        && !(head.is_h2_preface() && head.headers.is_empty());
+    match head.headers.get(header::HOST) {
+        None if needs_host => return Err(ReadErr::BadHead("missing required Host header")),
+        Some(host) if !host.as_bytes().iter().copied().all(is_host_header_byte) => {
+            return Err(ReadErr::BadHead("malformed Host header"));
+        }
+        _ => {}
+    }
+    if head.headers.iter().any(|(name, _)| name.contains(' ')) {
+        return Err(ReadErr::BadHead("invalid header name"));
+    }
+    Ok(())
 }
 
 fn trim_ows(mut v: &[u8]) -> &[u8] {
@@ -458,7 +569,7 @@ fn take_transfer_encoding(head: &mut Head) -> Result<bool, ReadErr> {
         return Ok(false);
     }
     if fields != 1 || !chunked {
-        return Err(ReadErr::NotImplemented);
+        return Err(ReadErr::TransferEncoding);
     }
     Ok(true)
 }
@@ -468,25 +579,26 @@ fn take_transfer_encoding(head: &mut Head) -> Result<bool, ReadErr> {
 /// `59` and `059` conflict even though they parse equal) — `400` otherwise, even alongside
 /// `Transfer-Encoding: chunked`; a chunked request then drops `Content-Length` and is read
 /// chunked.
-fn body_plan(head: &mut Head, max_body: usize) -> Result<BodyPlan, ReadErr> {
+fn body_plan(head: &mut Head) -> Result<BodyPlan, ReadErr> {
     let chunked = take_transfer_encoding(head)?;
     let mut declared: Option<u64> = None;
     let mut first_raw: Option<String> = None;
     for v in head.headers.get_all(header::CONTENT_LENGTH).iter() {
         let s = v
             .to_str()
-            .map_err(|_| ReadErr::Bad("bad Content-Length"))?
+            .map_err(|_| ReadErr::Bad)?
             .trim_matches([' ', '\t']);
         match &first_raw {
-            Some(first) if first != s => return Err(ReadErr::Bad("bad Content-Length")),
+            Some(first) if first != s => return Err(ReadErr::Bad),
             Some(_) => {}
             None => first_raw = Some(s.to_owned()),
         }
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ReadErr::Bad("bad Content-Length"));
+            return Err(ReadErr::Bad);
         }
-        let n: u64 = s.parse().map_err(|_| ReadErr::Bad("bad Content-Length"))?;
-        declared = Some(n);
+        // Go parses a 63-bit number.
+        let n: i64 = s.parse().map_err(|_| ReadErr::Bad)?;
+        declared = Some(n.unsigned_abs());
     }
     if chunked {
         head.headers.remove(header::CONTENT_LENGTH);
@@ -494,8 +606,7 @@ fn body_plan(head: &mut Head, max_body: usize) -> Result<BodyPlan, ReadErr> {
     }
     Ok(match declared {
         None | Some(0) => BodyPlan::None,
-        Some(n) if n > max_body as u64 => BodyPlan::Overflow,
-        Some(n) => BodyPlan::Length(n as usize),
+        Some(n) => BodyPlan::Length(n),
     })
 }
 
@@ -510,69 +621,131 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, ReadErr> {
     }
     let size = line.split(|&b| b == b';').next().unwrap_or(&[]);
     if size.is_empty() || size.len() > 16 || !size.iter().all(u8::is_ascii_hexdigit) {
-        return Err(ReadErr::Bad("invalid chunk size"));
+        return Err(ReadErr::Bad);
     }
-    let size = std::str::from_utf8(size).map_err(|_| ReadErr::Bad("invalid chunk size"))?;
-    u64::from_str_radix(size, 16).map_err(|_| ReadErr::Bad("invalid chunk size"))
+    let size = std::str::from_utf8(size).map_err(|_| ReadErr::Bad)?;
+    u64::from_str_radix(size, 16).map_err(|_| ReadErr::Bad)
 }
 
-fn wants_close(version: Version, headers: &HeaderMap) -> bool {
-    match version {
-        Version::Http10 => !headers.has_token(header::CONNECTION, "keep-alive"),
-        Version::Http11 => headers.has_token(header::CONNECTION, "close"),
-    }
-}
-
-/// Serializes `resp` as an HTTP/1.x response (head, plus body unless `head_only`).
-pub(crate) fn encode_response(
-    resp: &Response,
+/// What a request asks for the connection it came on.
+struct Persistence {
     version: Version,
     head_only: bool,
+    /// The connection ends with this request whatever happens.
     close: bool,
-) -> Vec<u8> {
-    let status = resp.status();
-    let body = resp.body().as_bytes();
-    let mut out = Vec::with_capacity(128 + body.len());
-    out.extend_from_slice(version.as_str().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(status.as_u16().to_string().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(
-        status
-            .canonical_reason()
-            .unwrap_or("status code")
-            .as_bytes(),
-    );
+    /// An HTTP/1.0 client that asked to keep the connection.
+    keep_http10: bool,
+}
+
+impl Persistence {
+    fn of(head: &Head) -> Self {
+        let asked = |token| head.headers.has_token(header::CONNECTION, token);
+        let http10 = head.version == Version::HTTP_10;
+        Self {
+            version: head.version,
+            head_only: head.method == Method::HEAD,
+            close: head.method == Method::CONNECT
+                || head.is_h2_preface()
+                || (!http10 && asked("close")),
+            keep_http10: http10 && asked("keep-alive"),
+        }
+    }
+
+    /// Whether the connection has to end with `resp`. HTTP/1.0 knows no chunked responses, so
+    /// only the end of the connection ends a long one.
+    fn must_close(&self, resp: &Response) -> bool {
+        let framed = self.head_only
+            || resp.body().len() <= MAX_UNCHUNKED_BYTES
+            || !body_allowed_for_status(resp.status());
+        self.close
+            || resp.headers().has_token(header::CONNECTION, "close")
+            || (self.version == Version::HTTP_10 && !(self.keep_http10 && framed))
+    }
+}
+
+fn push_header(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
     out.extend_from_slice(b"\r\n");
+}
+
+fn status_line(out: &mut Vec<u8>, version: Version, status: StatusCode) {
+    let code = status.as_u16();
+    let reason = match status.canonical_reason() {
+        Some(reason) => reason.to_owned(),
+        None => format!("status code {code}"),
+    };
+    out.extend_from_slice(format!("{} {code} {reason}\r\n", version.as_str()).as_bytes());
+}
+
+/// Serializes a response that hands the connection over. Its handler decides on every header.
+fn encode_switch(resp: &Response) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    status_line(&mut out, Version::HTTP_11, resp.status());
     for (name, value) in resp.headers().iter() {
-        out.extend_from_slice(canonical_header_name(name).as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    let allowed = body_allowed_for_status(status);
-    if allowed && !resp.headers().contains_key(header::CONTENT_LENGTH) {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    }
-    if close && !resp.headers().has_token(header::CONNECTION, "close") {
-        out.extend_from_slice(b"Connection: close\r\n");
+        push_header(&mut out, &canonical_header_name(name), value.as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    if allowed && !head_only {
-        out.extend_from_slice(body);
-    }
     out
 }
 
-fn plain_error(status: StatusCode, msg: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{} {}",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or(""),
-        status.as_u16(),
-        msg
-    )
-    .into_bytes()
+/// Serializes `resp` as Go `chunkWriter` does: the handler's headers sorted by name, then `Date`,
+/// `Content-Length`, `Connection` and `Transfer-Encoding`, and a long body in chunks.
+fn encode_response(resp: &Response, persistence: &Persistence, close: bool) -> Vec<u8> {
+    let http11 = persistence.version == Version::HTTP_11;
+    let status = resp.status();
+    let body = resp.body().as_bytes();
+    let mut out = Vec::with_capacity(512 + body.len());
+    status_line(&mut out, persistence.version, status);
+    let mut headers: Vec<_> = resp
+        .headers()
+        .iter()
+        .map(|(name, value)| (canonical_header_name(name), value))
+        .collect();
+    headers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (name, value) in headers {
+        push_header(&mut out, &name, value.as_bytes());
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let date = http_date(now.map_or(0, |now| now.as_secs()));
+    push_header(&mut out, "Date", date.as_bytes());
+    let allowed = body_allowed_for_status(status);
+    // An empty answer to HEAD does not say what GET would have sent.
+    let sized = resp.headers().contains_key(header::CONTENT_LENGTH)
+        || (body.len() <= MAX_UNCHUNKED_BYTES && !(persistence.head_only && body.is_empty()));
+    if allowed && sized && !resp.headers().contains_key(header::CONTENT_LENGTH) {
+        push_header(
+            &mut out,
+            "Content-Length",
+            body.len().to_string().as_bytes(),
+        );
+    }
+    if close && http11 && !resp.headers().has_token(header::CONNECTION, "close") {
+        push_header(&mut out, "Connection", b"close");
+    } else if !close && !http11 {
+        push_header(&mut out, "Connection", b"keep-alive");
+    }
+    let with_body = allowed && !persistence.head_only;
+    let chunked = with_body && !sized && http11;
+    if chunked {
+        push_header(&mut out, "Transfer-Encoding", b"chunked");
+    }
+    out.extend_from_slice(b"\r\n");
+    if chunked {
+        // go-zenon-v1 writes the line end of a JSON reply separately.
+        let (reply, line_end) = body.split_at(body.len() - usize::from(body.ends_with(b"\n")));
+        for chunk in [reply, line_end].into_iter().filter(|c| !c.is_empty()) {
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+    } else if with_body {
+        out.extend_from_slice(body);
+    }
+    out
 }
 
 /// How the client side of a connection ended while a request was in flight.
@@ -591,10 +764,21 @@ impl<I: Io + 'static> Conn<I> {
         Ok(n)
     }
 
+    /// Reads and parses a request head. A broken request line is refused without waiting for the
+    /// headers.
     async fn read_head(&mut self) -> Result<Head, ReadErr> {
         let limit = self.cfg.max_header_bytes.saturating_add(4096);
         let mut scan_from = 0;
+        let mut line_checked = false;
         loop {
+            if !line_checked {
+                let unseen = &self.buf[scan_from.min(self.buf.len())..];
+                if unseen.contains(&b'\n') {
+                    let line = self.buf.split_inclusive(|&b| b == b'\n').next();
+                    parse_request_line(trim_line(line.unwrap_or_default()))?;
+                    line_checked = true;
+                }
+            }
             if let Some(end) = find_head_end(&self.buf, scan_from) {
                 if end > limit {
                     return Err(ReadErr::TooLarge);
@@ -608,92 +792,141 @@ impl<I: Io + 'static> Conn<I> {
             scan_from = self.buf.len().saturating_sub(3);
             match self.fill().await {
                 Ok(0) if self.buf.is_empty() => return Err(ReadErr::Eof),
-                Ok(0) => return Err(ReadErr::Bad("unexpected EOF")),
+                Ok(0) => return Err(ReadErr::Bad),
                 Ok(_) => {}
                 Err(_) => return Err(ReadErr::Io),
+            }
+        }
+    }
+
+    /// Moves `n` bytes of the body to `out`, fewer if the client stops sending before.
+    async fn read_body(&mut self, n: usize, out: &mut Vec<u8>) -> Result<(), ReadErr> {
+        let mut left = n;
+        loop {
+            let taken = left.min(self.buf.len());
+            out.extend(self.buf.drain(..taken));
+            left -= taken;
+            if left == 0 || self.fill().await.map_err(|_| ReadErr::Io)? == 0 {
+                return Ok(());
             }
         }
     }
 
     async fn read_exact_body(&mut self, n: usize) -> Result<Vec<u8>, ReadErr> {
-        while self.buf.len() < n {
-            match self.fill().await {
-                Ok(0) => return Err(ReadErr::Bad("unexpected EOF")),
-                Ok(_) => {}
-                Err(_) => return Err(ReadErr::Io),
-            }
-        }
-        Ok(self.buf.drain(..n).collect())
-    }
-
-    async fn read_line(&mut self, max: usize) -> Result<Vec<u8>, ReadErr> {
-        loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                return Ok(line);
-            }
-            if self.buf.len() > max {
-                return Err(ReadErr::Bad("chunk line too long"));
-            }
-            match self.fill().await {
-                Ok(0) => return Err(ReadErr::Bad("unexpected EOF")),
-                Ok(_) => {}
-                Err(_) => return Err(ReadErr::Io),
-            }
+        let mut out = Vec::new();
+        self.read_body(n, &mut out).await?;
+        match out.len() == n {
+            true => Ok(out),
+            false => Err(ReadErr::Bad),
         }
     }
 
     /// Reads one chunk-size line, which (Go `readChunkLine`) must end in CRLF with no other CR.
-    async fn read_chunk_line(&mut self, max: usize) -> Result<Vec<u8>, ReadErr> {
+    async fn read_chunk_line(&mut self) -> Result<Vec<u8>, ReadErr> {
+        let mut scan_from = 0;
         loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let unseen = &self.buf[scan_from..];
+            if let Some(pos) = unseen.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=scan_from + pos).collect();
                 line.pop();
-                if line.pop() != Some(b'\r') {
-                    return Err(ReadErr::Bad("chunked line ends with bare LF"));
+                if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+                    return Err(ReadErr::Bad);
                 }
-                if line.contains(&b'\r') {
-                    return Err(ReadErr::Bad("invalid CR in chunked line"));
+                if line.len() + 2 > MAX_CHUNK_LINE_BYTES {
+                    return Err(ReadErr::Bad);
                 }
                 return Ok(line);
             }
-            if self.buf.len() > max {
-                return Err(ReadErr::Bad("chunk line too long"));
+            scan_from = self.buf.len();
+            if scan_from >= MAX_CHUNK_LINE_BYTES {
+                return Err(ReadErr::Bad);
             }
             match self.fill().await {
-                Ok(0) => return Err(ReadErr::Bad("unexpected EOF")),
+                Ok(0) => return Err(ReadErr::Bad),
                 Ok(_) => {}
                 Err(_) => return Err(ReadErr::Io),
             }
         }
     }
 
-    /// Decodes a chunked body; returns `Ok(None)` when it exceeds `max`.
-    async fn read_chunked(&mut self, max: usize) -> Result<Option<Vec<u8>>, ReadErr> {
-        let mut body = Vec::new();
-        loop {
-            let line = self.read_chunk_line(4096).await?;
-            let size = parse_chunk_size(&line)?;
-            if size == 0 {
-                // Trailers until an empty line.
-                loop {
-                    if self.read_line(8192).await?.is_empty() {
-                        return Ok(Some(body));
-                    }
+    /// Reads and drops the trailer of a chunked body. Go wants all of it within its buffer.
+    async fn read_trailer(&mut self) -> Result<(), ReadErr> {
+        let end = loop {
+            if self.buf.starts_with(b"\r\n") {
+                break 2;
+            }
+            let head = &self.buf[..self.buf.len().min(MAX_CHUNK_LINE_BYTES)];
+            if let Some(at) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            if self.buf.len() >= MAX_CHUNK_LINE_BYTES {
+                return Err(ReadErr::Bad);
+            }
+            match self.fill().await {
+                Ok(0) => return Err(ReadErr::Bad),
+                Ok(_) => {}
+                Err(_) => return Err(ReadErr::Io),
+            }
+        };
+        let trailer: Vec<u8> = self.buf.drain(..end).collect();
+        parse_headers(&trailer).map(|_| ())
+    }
+
+    /// Moves data bytes of a chunked body to `out` until it holds `limit` of them or the body
+    /// ends.
+    async fn read_chunks(
+        &mut self,
+        at: &mut Chunks,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ReadErr> {
+        while out.len() < limit && !at.done {
+            if at.at_end {
+                if self.read_exact_body(2).await? != b"\r\n" {
+                    return Err(ReadErr::Bad);
                 }
+                at.at_end = false;
             }
-            if (body.len() as u64).saturating_add(size) > max as u64 {
-                return Ok(None);
+            if at.left == 0 {
+                let line = self.read_chunk_line().await?;
+                at.left = parse_chunk_size(&line)?;
+                // Each chunk may cost 16 bytes and twice its data; more adds up.
+                let allowance = at.left.saturating_mul(2).saturating_add(16);
+                at.excess = (at.excess + line.len() as u64 + 2).saturating_sub(allowance);
+                if at.excess > MAX_CHUNK_EXCESS {
+                    return Err(ReadErr::Bad);
+                }
+                if at.left == 0 {
+                    self.read_trailer().await?;
+                    at.done = true;
+                }
+                continue;
             }
-            let data = self.read_exact_body(size as usize).await?;
-            body.extend_from_slice(&data);
-            if self.read_exact_body(2).await? != b"\r\n" {
-                return Err(ReadErr::Bad("malformed chunked encoding"));
+            let room = (limit - out.len()) as u64;
+            let data = self.read_exact_body(at.left.min(room) as usize).await?;
+            out.extend_from_slice(&data);
+            at.left -= data.len() as u64;
+            at.at_end = at.left == 0;
+        }
+        Ok(())
+    }
+
+    /// Reads the rest of a request body that nobody wants, up to `limit` bytes, and reports
+    /// whether the next request can be found after it.
+    async fn discard(&mut self, unread: Unread, limit: usize) -> bool {
+        let mut sink = Vec::new();
+        match unread {
+            Unread::None => true,
+            Unread::Length(n) if n > limit as u64 => false,
+            Unread::Length(n) => {
+                self.read_body(n as usize, &mut sink).await.is_ok() && sink.len() as u64 == n
             }
+            Unread::Chunked(mut at) => {
+                // Only the end of the body shows that it fits.
+                let read = self.read_chunks(&mut at, limit + 1, &mut sink).await;
+                read.is_ok() && at.done && sink.len() <= limit
+            }
+            Unread::Lost => false,
         }
     }
 
@@ -714,8 +947,7 @@ impl<I: Io + 'static> Conn<I> {
         }
     }
 
-    async fn write_all_timed(&mut self, bytes: &[u8]) -> bool {
-        let deadline = deadline_after(self.cfg.write_timeout);
+    async fn write_all_by(&mut self, bytes: &[u8], deadline: Option<Instant>) -> bool {
         let io = &mut self.io;
         matches!(
             until(deadline, async {
@@ -745,157 +977,217 @@ impl<I: Io + 'static> Conn<I> {
         .await;
     }
 
-    async fn reply_error(&mut self, status: StatusCode, msg: &str) {
-        let bytes = plain_error(status, msg);
-        if self.write_all_timed(&bytes).await {
+    /// Tells the client why its request cannot be read (Go `conn.serve`) and ends the connection.
+    async fn refuse(&mut self, err: ReadErr) {
+        let (status, body) = match err {
+            // Go does not answer a client that is gone or too slow.
+            ReadErr::Eof | ReadErr::Io | ReadErr::Timeout => return,
+            ReadErr::TooLarge => (None, "431 Request Header Fields Too Large".to_owned()),
+            ReadErr::Bad => (None, "400 Bad Request".to_owned()),
+            ReadErr::BadHead(why) => (None, format!("400 Bad Request: {why}")),
+            ReadErr::Version => {
+                let body = "505 HTTP Version Not Supported: unsupported protocol version";
+                (None, body.to_owned())
+            }
+            ReadErr::TransferEncoding => (
+                Some("501 Not Implemented"),
+                "Unsupported transfer encoding".to_owned(),
+            ),
+        };
+        let status = status.unwrap_or(&body);
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{body}"
+        );
+        let deadline = deadline_after(self.cfg.write_timeout);
+        if self.write_all_by(reply.as_bytes(), deadline).await {
             self.close_write_and_drain().await;
         }
     }
 
+    /// Writes `resp` and reports whether the connection stays open. To keep it, up to `limit`
+    /// bytes left of the request body are read first, as Go does before it writes a header.
+    async fn respond(
+        &mut self,
+        resp: Response,
+        persistence: &Persistence,
+        rest: (Unread, usize),
+        read_by: Option<Instant>,
+        write_by: Option<Instant>,
+    ) -> bool {
+        let mut close = persistence.must_close(&resp);
+        if !close {
+            let read = until(read_by, self.discard(rest.0, rest.1)).await;
+            close = !read.unwrap_or(false);
+        }
+        let bytes = encode_response(&resp, persistence, close);
+        if !self.write_all_by(&bytes, write_by).await {
+            return false;
+        }
+        if close {
+            self.close_write_and_drain().await;
+        }
+        !close
+    }
+
+    /// Waits for the next request on a kept connection. Go looks for its first 4 bytes.
+    async fn wait_for_next(&mut self) -> bool {
+        while self.buf.len() < 4 {
+            if !matches!(self.fill().await, Ok(n) if n > 0) {
+                return false;
+            }
+        }
+        true
+    }
+
     async fn run(mut self, info: ConnInfo, handler: Arc<dyn Handler>, graceful: CancellationToken) {
-        let mut first = true;
+        let mut previous: Option<Method> = None;
         loop {
-            // Wait for the start of the next request.
-            let mut deadline = deadline_after(self.cfg.read_timeout);
-            if self.buf.is_empty() {
-                let wait = if first || self.cfg.idle_timeout.is_zero() {
-                    deadline
-                } else {
-                    deadline_after(self.cfg.idle_timeout)
+            let mut read_by = deadline_after(self.cfg.read_timeout);
+            if let Some(ref previous) = previous {
+                let idle = match self.cfg.idle_timeout {
+                    Duration::ZERO => self.cfg.read_timeout,
+                    idle => idle,
                 };
+                let ready = tokio::select! {
+                    () = graceful.cancelled() => return,
+                    ready = until(deadline_after(idle), self.wait_for_next()) => ready,
+                };
+                if !ready.unwrap_or(false) {
+                    return;
+                }
+                if *previous == Method::POST {
+                    // Old clients end a body with a line end that its length does not count.
+                    let blanks = self.buf[..4]
+                        .iter()
+                        .take_while(|b| matches!(b, b'\r' | b'\n'));
+                    let blanks = blanks.count();
+                    self.buf.drain(..blanks);
+                }
+                read_by = deadline_after(self.cfg.read_timeout);
+            } else {
                 let got = tokio::select! {
                     () = graceful.cancelled() => return,
-                    r = until(wait, self.fill()) => r,
+                    got = until(read_by, self.fill()) => got,
                 };
-                match got {
-                    Ok(Ok(n)) if n > 0 => {}
-                    _ => return,
-                }
-                if !first {
-                    deadline = deadline_after(self.cfg.read_timeout);
+                if !matches!(got, Ok(Ok(n)) if n > 0) {
+                    return;
                 }
             }
-            first = false;
 
-            let mut head = match until(deadline, self.read_head()).await.and_then(|r| r) {
-                Ok(h) => h,
-                Err(ReadErr::Eof | ReadErr::Io | ReadErr::Timeout) => return,
-                Err(ReadErr::TooLarge) => {
-                    return self
-                        .reply_error(
-                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                            "Request Header Fields Too Large",
-                        )
-                        .await;
-                }
-                Err(ReadErr::Version) => {
-                    return self
-                        .reply_error(
-                            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
-                            "HTTP Version Not Supported",
-                        )
-                        .await;
-                }
-                Err(ReadErr::NotImplemented) => {
-                    return self
-                        .reply_error(StatusCode::NOT_IMPLEMENTED, "Not Implemented")
-                        .await;
-                }
-                Err(ReadErr::Bad(msg)) => {
-                    return self
-                        .reply_error(StatusCode::BAD_REQUEST, &format!("Bad Request: {msg}"))
-                        .await;
-                }
-            };
-
-            let plan = match body_plan(&mut head, self.cfg.max_body_bytes) {
-                Ok(p) => p,
-                Err(ReadErr::NotImplemented) => {
-                    // Go `server.go` `isUnsupportedTEError`: the coding is not echoed back.
-                    let bytes = format!(
-                        "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{UNSUPPORTED_TE_BODY}"
-                    );
-                    if self.write_all_timed(bytes.as_bytes()).await {
-                        self.close_write_and_drain().await;
-                    }
-                    return;
-                }
-                Err(_) => {
-                    return self
-                        .reply_error(StatusCode::BAD_REQUEST, "Bad Request: bad Content-Length")
-                        .await;
-                }
-            };
-            let admitted = handler.admit(
-                &RequestHead {
-                    method: &head.method,
-                    uri: &head.target,
-                    version: head.version,
-                    headers: &head.headers,
-                },
-                &info,
-            );
-            let admit_guard = match admitted {
-                Ok(guard) => guard,
-                Err(refusal) => {
-                    let bytes =
-                        encode_response(&refusal, head.version, head.method == Method::HEAD, true);
-                    if self.write_all_timed(&bytes).await {
-                        self.close_write_and_drain().await;
-                    }
-                    return;
-                }
-            };
-            let mut close = wants_close(head.version, &head.headers);
-            let expects_continue = head.version == Version::HTTP_11
-                && head
-                    .headers
-                    .get_str(header::EXPECT)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
-            if expects_continue
-                && matches!(plan, BodyPlan::Length(_) | BodyPlan::Chunked)
-                && !self.write_all_timed(b"HTTP/1.1 100 Continue\r\n\r\n").await
-            {
+            let request = until(read_by, self.read_head()).await.and_then(|head| {
+                let mut head = head?;
+                let plan = body_plan(&mut head)?;
+                check_head(&head).map(|()| (head, plan))
+            });
+            if graceful.is_cancelled() {
+                // Go does not serve what it reads after `Shutdown`.
                 return;
             }
+            let (head, plan) = match request {
+                Ok(request) => request,
+                Err(err) => return self.refuse(err).await,
+            };
+            let write_by = deadline_after(self.cfg.write_timeout);
+            previous = Some(head.method.clone());
+            let mut persistence = Persistence::of(&head);
+            let mut unread = match plan {
+                BodyPlan::None => Unread::None,
+                BodyPlan::Length(n) => Unread::Length(n),
+                BodyPlan::Chunked => Unread::Chunked(Chunks::default()),
+            };
+            let expect = head.headers.get_str(header::EXPECT).unwrap_or_default();
+            let mut expects_continue = head.headers.has_token(header::EXPECT, "100-continue");
+            if !expects_continue && !expect.is_empty() {
+                let resp = Response::builder()
+                    .status(StatusCode::EXPECTATION_FAILED)
+                    .header(header::CONNECTION, "close")
+                    .body(Body::empty())
+                    .expect("valid 417 response");
+                let rest = (Unread::Lost, 0);
+                self.respond(resp, &persistence, rest, read_by, write_by)
+                    .await;
+                return;
+            }
+            expects_continue &= head.version == Version::HTTP_11 && !matches!(plan, BodyPlan::None);
 
-            let mut overflow = false;
-            let body = match plan {
-                BodyPlan::None => Vec::new(),
-                BodyPlan::Overflow => {
-                    overflow = true;
-                    Vec::new()
-                }
-                BodyPlan::Length(n) => match until(deadline, self.read_exact_body(n)).await {
-                    Ok(Ok(b)) => b,
-                    _ => return,
-                },
-                BodyPlan::Chunked => {
-                    let max = self.cfg.max_body_bytes;
-                    match until(deadline, self.read_chunked(max)).await {
-                        Ok(Ok(Some(b))) => b,
-                        Ok(Ok(None)) => {
-                            overflow = true;
-                            Vec::new()
-                        }
-                        Ok(Err(ReadErr::Bad(msg))) => {
-                            return self
-                                .reply_error(
-                                    StatusCode::BAD_REQUEST,
-                                    &format!("Bad Request: {msg}"),
-                                )
-                                .await;
-                        }
-                        _ => return,
+            // Answers that need no body.
+            let mut limit = plan.max_unread();
+            let early = if head.method == Method::OPTIONS && head.target.as_str() == "*" {
+                limit = MAX_OPTIONS_BYTES;
+                Err(Response::builder()
+                    .header(header::CONTENT_LENGTH, "0")
+                    .body(Body::empty())
+                    .expect("valid 200 response"))
+            } else {
+                handler.admit(
+                    &RequestHead {
+                        method: &head.method,
+                        uri: &head.target,
+                        version: head.version,
+                        headers: &head.headers,
+                        content_length: plan.content_length(),
+                    },
+                    &info,
+                )
+            };
+            let admit_guard = match early {
+                Ok(guard) => guard,
+                Err(resp) => {
+                    if expects_continue {
+                        // Nobody told the client to go on, so it may never send the body.
+                        unread = Unread::Lost;
                     }
+                    persistence.close |= graceful.is_cancelled();
+                    let rest = (unread, limit);
+                    let kept = self.respond(resp, &persistence, rest, read_by, write_by);
+                    if !kept.await {
+                        return;
+                    }
+                    continue;
                 }
             };
-            if overflow {
-                close = true;
+
+            let go_on = b"HTTP/1.1 100 Continue\r\n\r\n";
+            if expects_continue && !self.write_all_by(go_on, write_by).await {
+                return;
+            }
+            let max = self.cfg.max_body_bytes;
+            let mut body = Vec::new();
+            let mut error = None;
+            match unread {
+                Unread::Length(n) if n > max as u64 => error = Some(BodyError::TooLarge),
+                Unread::Length(n) => {
+                    let read = until(read_by, self.read_body(n as usize, &mut body)).await;
+                    let left = n - body.len() as u64;
+                    unread = Unread::None;
+                    if left > 0 {
+                        error = Some(BodyError::Unreadable);
+                        // After an early end the connection ends by itself.
+                        if !matches!(read, Ok(Ok(()))) || left > plan.max_unread() as u64 {
+                            unread = Unread::Lost;
+                        }
+                    }
+                }
+                Unread::Chunked(ref mut at) => {
+                    let read = until(read_by, self.read_chunks(at, max + 1, &mut body)).await;
+                    match read {
+                        Ok(Ok(())) if body.len() > max => error = Some(BodyError::TooLarge),
+                        Ok(Ok(())) => unread = Unread::None,
+                        _ => {
+                            error = Some(BodyError::Unreadable);
+                            unread = Unread::Lost;
+                        }
+                    }
+                }
+                Unread::None | Unread::Lost => {}
+            }
+            if error.is_some() {
+                body = Vec::new();
+                if expects_continue && !matches!(unread, Unread::None) {
+                    unread = Unread::Lost;
+                }
             }
 
-            let version = head.version;
-            let head_only = head.method == Method::HEAD;
             let mut req = Request::new(
                 head.method,
                 head.target,
@@ -903,8 +1195,8 @@ impl<I: Io + 'static> Conn<I> {
                 head.headers,
                 Body::from(body),
             );
-            if overflow {
-                req.extensions_mut().insert(BodyOverflow);
+            if let Some(error) = error {
+                req.extensions_mut().insert(error);
             }
             let client_cancel = CancellationToken::new();
             req.extensions_mut()
@@ -914,14 +1206,13 @@ impl<I: Io + 'static> Conn<I> {
             tokio::pin!(fut);
             let mut resp = tokio::select! {
                 resp = &mut fut => resp,
-                end = self.watch_client_gone() => match end {
+                end = self.watch_client_gone(), if matches!(unread, Unread::None) => match end {
                     // Matching Go `net/http`: a client EOF (`FIN`, whether plain close or
                     // half-close) cancels the request context so multi-item batches stop starting
                     // further calls and release admission slots promptly, while still awaiting
                     // the handler and writing whatever response it produced (complete single-call
-                    // reply or partial batch array) before closing the connection.
+                    // reply or partial batch array). The next read then ends the connection.
                     ClientEnd::HalfClosed => {
-                        close = true;
                         client_cancel.cancel();
                         fut.await
                     }
@@ -932,36 +1223,28 @@ impl<I: Io + 'static> Conn<I> {
                     }
                 },
             };
-            resp.set_version(version);
 
-            let upgrade = if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                resp.take_on_upgrade()
-            } else {
-                None
-            };
-            if upgrade.is_none()
-                && (graceful.is_cancelled()
-                    || resp.headers().has_token(header::CONNECTION, "close"))
-            {
-                close = true;
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                if let Some(take_over) = resp.take_on_upgrade() {
+                    if !self.write_all_by(&encode_switch(&resp), write_by).await {
+                        return;
+                    }
+                    drop(resp);
+                    drop(admit_guard);
+                    let upgraded = Upgraded {
+                        io: Box::new(self.io),
+                        read_buf: std::mem::take(&mut self.buf),
+                    };
+                    return take_over(upgraded).await;
+                }
             }
-            let bytes = encode_response(&resp, version, head_only, close && upgrade.is_none());
-            let written = self.write_all_timed(&bytes).await;
-            drop(resp);
+            persistence.close |= graceful.is_cancelled();
+            let rest = (unread, plan.max_unread());
+            let kept = self
+                .respond(resp, &persistence, rest, read_by, write_by)
+                .await;
             drop(admit_guard);
-            if !written {
-                return;
-            }
-            if let Some(cb) = upgrade {
-                let upgraded = Upgraded {
-                    io: Box::new(self.io),
-                    read_buf: std::mem::take(&mut self.buf),
-                };
-                cb(upgraded).await;
-                return;
-            }
-            if close {
-                self.close_write_and_drain().await;
+            if !kept {
                 return;
             }
         }
@@ -980,10 +1263,15 @@ mod tests {
         }
     }
 
+    /// Serves `raw` with a handler that refuses a body it cannot read, as the RPC handler does.
     async fn roundtrip(raw: &[u8], cfg: ConnConfig) -> String {
         let (client, server) = duplex(1 << 20);
         let handler: Arc<dyn Handler> = Arc::new(|req: Request, _info: ConnInfo| async move {
-            let overflow = req.extensions().get::<BodyOverflow>().is_some();
+            let error = req.extensions().get::<BodyError>().copied();
+            if error == Some(BodyError::Unreadable) {
+                return Response::with_status(StatusCode::BAD_REQUEST);
+            }
+            let overflow = error == Some(BodyError::TooLarge);
             Response::new(format!(
                 "{} {} {} overflow={overflow}",
                 req.method(),
@@ -1017,25 +1305,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_bodies_are_flagged_and_close() {
+    async fn oversized_bodies_are_flagged_and_only_short_ones_are_read() {
         let cfg = ConnConfig {
             max_body_bytes: 4,
             ..ConnConfig::default()
         };
-        let out = roundtrip(
-            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n",
-            cfg,
-        )
-        .await;
-        assert!(out.contains("overflow=true"), "{out}");
-        assert!(out.contains("Connection: close"), "{out}");
-
-        let out = roundtrip(
-            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-            cfg,
-        )
-        .await;
-        assert!(out.contains("overflow=true"), "{out}");
+        let next = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+        for (framing, body, kept) in [
+            ("Content-Length: 5", "hello".to_owned(), true),
+            ("Content-Length: 262143", "a".repeat(262_143), true),
+            ("Content-Length: 262144", "a".repeat(262_144), false),
+            (
+                "Transfer-Encoding: chunked",
+                "5\r\nhello\r\n0\r\n\r\n".to_owned(),
+                true,
+            ),
+            (
+                "Transfer-Encoding: chunked",
+                format!("50000\r\n{}\r\n0\r\n\r\n", "a".repeat(0x50000)),
+                false,
+            ),
+        ] {
+            let raw = format!("POST / HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n{body}{next}");
+            let out = roundtrip(raw.as_bytes(), cfg).await;
+            assert!(out.contains("POST /  overflow=true"), "{framing}: {out}");
+            assert_eq!(out.contains("Connection: close"), !kept, "{framing}: {out}");
+            assert_eq!(out.contains("GET /next"), kept, "{framing}: {out}");
+        }
     }
 
     #[tokio::test]
@@ -1054,7 +1350,10 @@ mod tests {
             max_header_bytes: 16,
             ..ConnConfig::default()
         };
-        let big = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(8192));
+        let big = format!(
+            "GET / HTTP/1.1\r\nHost: x\r\nX: {}\r\n\r\n",
+            "a".repeat(8192)
+        );
         let out = roundtrip(big.as_bytes(), cfg).await;
         assert!(out.starts_with("HTTP/1.1 431"), "{out}");
     }
@@ -1519,6 +1818,7 @@ mod tests {
         let out = String::from_utf8_lossy(&out);
         assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
         assert!(out.ends_with("late abc"), "{out}");
-        assert!(out.contains("Connection: close"), "{out}");
+        // Go does not know yet that no further request will come.
+        assert!(!out.contains("Connection: close"), "{out}");
     }
 }

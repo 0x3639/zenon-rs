@@ -316,8 +316,8 @@
   {
     "name": "node_rpc_uri_absolute_form_requires_scheme_prefix",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "        is_uri_scheme(&self.raw.as_bytes()[..idx]).then_some(idx + 3)",
-    "replace": "        Some(idx + 3)",
+    "find": "            _ => break,\n        }\n    }\n    Ok((\"\", raw))",
+    "replace": "            _ => {}\n        }\n    }\n    Ok((\"\", raw))",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_origin_form_query_scheme_separator_cannot_bypass_vhosts_over_tcp"
@@ -433,8 +433,8 @@
   {
     "name": "node_http_conflicting_content_length_400",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
-    "replace": "            Some(first) if first.len() > s.len() => return Err(ReadErr::Bad(\"bad Content-Length\")),",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad),",
+    "replace": "            Some(first) if first.len() > s.len() => return Err(ReadErr::Bad),",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_conflicting_content_lengths_are_400_over_tcp"
@@ -442,8 +442,8 @@
   {
     "name": "node_http_chunked_overflow_413",
     "file": "crates/zenon-node/src/rpc/server/http.rs",
-    "find": "        Ok(b) if !body_overflowed => b,",
-    "replace": "        Ok(b) => b,",
+    "find": "    if error == Some(BodyError::TooLarge) || body.len() > MAX_REQUEST_CONTENT_LENGTH {",
+    "replace": "    if body.len() > MAX_REQUEST_CONTENT_LENGTH {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_chunked_body_over_5_mib_is_413_over_tcp"

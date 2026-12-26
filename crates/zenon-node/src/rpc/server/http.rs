@@ -1,6 +1,7 @@
-//! HTTP JSON-RPC 2.0 server handler, admission middleware, request validation, and HTTP client helpers.
+//! HTTP JSON-RPC 2.0 server handler, admission, request validation, and HTTP client helpers.
 //!
-//! 1:1 port of Go `rpc/server/http.go`.
+//! The server half answers as go-zenon-v1's `HTTPServer.serveHTTP` (`internal/rpc/server.go`)
+//! does. Its host, path and CORS rules are in `node::rpcstack`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,13 +11,15 @@ use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::Mutex;
 
 use crate::rpc::transport::client as http_client;
-use crate::rpc::transport::conn::{BodyOverflow, ConnInfo, Handler, RequestHead};
+use crate::rpc::transport::conn::{BodyError, ConnInfo, Handler, RequestHead};
+use crate::rpc::transport::gzip::gzip;
 use crate::rpc::transport::http::{
-    header, to_bytes, Body, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard,
+    header, Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
     StatusCode,
 };
 use crate::rpc::transport::url::parse_url;
 
+use crate::rpc::server::admission::AdmissionPermit;
 use crate::rpc::server::errors::{HttpError, RpcCallError};
 use crate::rpc::server::json::{error_message, JsonRpcMessage};
 use crate::rpc::server::server::Server;
@@ -61,176 +64,138 @@ pub const DEFAULT_HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     idle_timeout: Duration::from_secs(120),
 };
 
-/// Request extension marker indicating the request already holds an HTTP admission slot
-/// for the matching `Server` pointer (prevents double-acquiring when middleware wraps `serve_http`).
-#[derive(Clone, Copy)]
-pub struct HttpAdmittedMarker {
-    server_ptr: usize,
+/// Go `http.Error`: a plain-text refusal.
+pub(crate) fn http_error(status: StatusCode, msg: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(format!("{msg}\n")))
+        .expect("valid error response")
 }
 
-impl HttpAdmittedMarker {
-    pub fn for_server(server: &Server) -> Self {
-        Self {
-            server_ptr: server as *const Server as usize,
-        }
-    }
-
-    pub fn matches(&self, server: &Server) -> bool {
-        self.server_ptr == (server as *const Server as usize)
-    }
+/// Go `writeJSONResponse`: a reply that ends in a newline, compressed if the client takes gzip.
+fn json_response(status: StatusCode, reply: Vec<u8>, headers: &HeaderMap) -> Response {
+    let resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, CONTENT_TYPE);
+    let resp = if accepts_gzip(&first_value(headers, header::ACCEPT_ENCODING)) {
+        resp.header(header::CONTENT_ENCODING, "gzip")
+            .header(header::VARY, "Accept-Encoding")
+            .body(gzip(&reply))
+    } else {
+        resp.body(reply)
+    };
+    resp.expect("valid JSON response")
 }
 
-/// Builds the HTTP 503 response with `Content-Type: application/json`, `Connection: close`,
-/// and JSON-RPC error code `-32005` (`id: null`), matching Go `OverloadedHTTP`.
-pub fn overloaded_http_response() -> Response {
+/// Go `Header.Get`: the first value of `name`, empty if there is none.
+pub(crate) fn first_value(headers: &HeaderMap, name: &str) -> String {
+    let value = headers.get(name).map(HeaderValue::as_bytes);
+    String::from_utf8_lossy(value.unwrap_or_default()).into_owned()
+}
+
+/// Go `acceptsGzip`: any quality counts, even `q=0`.
+fn accepts_gzip(accept_encoding: &str) -> bool {
+    accept_encoding.split(',').any(|part| {
+        let coding = part.split(';').next().unwrap_or_default();
+        coding.trim().eq_ignore_ascii_case("gzip")
+    })
+}
+
+/// The `503` reply to a request that finds every slot taken.
+fn overloaded_response(headers: &HeaderMap) -> Response {
     let err = error_message(&RpcCallError::server_overloaded());
     let mut body = serde_json::to_vec(&err).unwrap_or_default();
     body.push(b'\n');
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(header::CONTENT_TYPE, CONTENT_TYPE)
-        .header(header::CONNECTION, "close")
-        .body(Body::from(body))
-        .expect("valid overloaded response")
+    json_response(StatusCode::SERVICE_UNAVAILABLE, body, headers)
 }
 
-/// Validates an incoming HTTP JSON-RPC request method, Content-Length, and Content-Type.
-///
-/// Mirrors Go `validateRequest`.
-pub fn validate_request(
-    method: &Method,
-    headers: &HeaderMap,
-    content_length: Option<u64>,
-) -> Result<(), (StatusCode, String)> {
-    if *method == Method::PUT || *method == Method::DELETE {
-        return Err((
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed".to_owned(),
-        ));
-    }
-    if let Some(len) = content_length {
-        if len > MAX_REQUEST_CONTENT_LENGTH as u64 {
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("content length too large ({len}>{MAX_REQUEST_CONTENT_LENGTH})"),
-            ));
-        }
-    }
-    if *method == Method::OPTIONS {
-        return Ok(());
-    }
-    if let Some(ct) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(media_type) = parse_media_type(ct) {
-            if ACCEPTED_CONTENT_TYPES.iter().any(|&a| a == media_type) {
-                return Ok(());
-            }
-        }
-    }
-    Err((
-        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        format!("invalid content type, only {CONTENT_TYPE} is supported"),
-    ))
+/// Go `isJSONContentType`.
+fn is_json_content_type(content_type: &str) -> bool {
+    parse_media_type(content_type)
+        .is_some_and(|media_type| ACCEPTED_CONTENT_TYPES.contains(&media_type.as_str()))
 }
 
-/// Parses an RFC 2045 Content-Type header matching Go's `mime.ParseMediaType`
-/// semantics: returns the lowercased `type/subtype` only if both the media type
-/// and all `; key=value` parameters are syntactically valid.
+/// Go `mime.ParseMediaType`: the lower-case media type, or `None` for an error, which includes one
+/// in the parameters.
 fn parse_media_type(v: &str) -> Option<String> {
-    let (base, mut rest) = match v.split_once(';') {
-        Some((b, r)) => (b, Some(r)),
-        None => (v, None),
-    };
-    let base = base.trim();
-    let (ty, sub) = base.split_once('/')?;
-    let ty = ty.trim();
-    let sub = sub.trim();
-    if ty.is_empty() || sub.is_empty() || !is_mime_token(ty) || !is_mime_token(sub) {
-        return None;
-    }
-    let media_type = format!("{}/{}", ty.to_ascii_lowercase(), sub.to_ascii_lowercase());
-
-    let mut seen_keys = std::collections::HashSet::new();
-    while let Some(r) = rest {
-        let r = r.trim_start_matches([' ', '\t', '\r', '\n']);
-        if r.is_empty() {
-            break;
-        }
-        let (key, after_eq) = r.split_once('=')?;
-        let key = key.trim();
-        if key.is_empty() || !is_mime_token(key) {
+    let base = v.split(';').next().unwrap_or_default();
+    let media_type = base.to_lowercase().trim().to_owned();
+    let (_, rest) = consume_token(&media_type).filter(|(token, _)| !token.is_empty())?;
+    if !rest.is_empty() {
+        let (_, rest) = consume_token(rest.strip_prefix('/')?)?;
+        if !rest.is_empty() {
             return None;
         }
-        let lower_key = key.to_ascii_lowercase();
-        if !seen_keys.insert(lower_key) {
+    }
+    let mut params: HashMap<String, String> = HashMap::new();
+    let mut rest = v[base.len()..].trim_start();
+    while !rest.is_empty() {
+        let Some((name, value, tail)) = consume_media_param(rest) else {
+            if rest.trim() == ";" {
+                break;
+            }
+            return None;
+        };
+        // Repeating a parameter is fine as long as its value stays the same.
+        if params
+            .insert(name, value.clone())
+            .is_some_and(|before| before != value)
+        {
             return None;
         }
-        let after_eq = after_eq.trim_start_matches([' ', '\t']);
-        if let Some(quoted) = after_eq.strip_prefix('"') {
-            let mut chars = quoted.char_indices();
-            let mut closed_at = None;
-            let mut escaped = false;
-            for (idx, ch) in &mut chars {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    closed_at = Some(idx);
-                    break;
-                }
-            }
-            let end_idx = closed_at?;
-            let trailing = &quoted[end_idx + 1..];
-            let trailing = trailing.trim_start_matches([' ', '\t']);
-            if trailing.is_empty() {
-                rest = None;
-            } else {
-                let next = trailing.strip_prefix(';')?;
-                rest = Some(next);
-            }
-        } else {
-            let (val, next_rest) = match after_eq.split_once(';') {
-                Some((val, next)) => (val.trim_end(), Some(next)),
-                None => (after_eq.trim_end(), None),
-            };
-            if val.is_empty() || !is_mime_token(val) {
-                return None;
-            }
-            rest = next_rest;
-        }
+        rest = tail.trim_start();
     }
-
     Some(media_type)
 }
 
-fn is_mime_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            b > 0x20
-                && b < 0x7f
-                && !matches!(
-                    b,
-                    b'(' | b')'
-                        | b'<'
-                        | b'>'
-                        | b'@'
-                        | b','
-                        | b';'
-                        | b':'
-                        | b'\\'
-                        | b'"'
-                        | b'/'
-                        | b'['
-                        | b']'
-                        | b'?'
-                        | b'='
-                )
-        })
+/// Go `mime.consumeMediaParam`: takes `; name=value` and returns the rest.
+fn consume_media_param(v: &str) -> Option<(String, String, &str)> {
+    let (name, rest) = consume_token(v.strip_prefix(';')?.trim_start())?;
+    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+    let (value, rest) = match rest.strip_prefix('"') {
+        Some(quoted) => consume_quoted(quoted)?,
+        None => {
+            let (value, rest) = consume_token(rest)?;
+            (value.to_owned(), rest)
+        }
+    };
+    Some((name.to_lowercase(), value, rest))
+}
+
+/// Takes a non-empty token off the front of `v`.
+fn consume_token(v: &str) -> Option<(&str, &str)> {
+    let end = v.bytes().take_while(|&b| is_mime_token_byte(b)).count();
+    (end > 0).then(|| v.split_at(end))
+}
+
+/// The rest of a quoted string after its first quote. A backslash only escapes what cannot be in
+/// a token; before anything else it stands for itself.
+fn consume_quoted(v: &str) -> Option<(String, &str)> {
+    let mut value = String::new();
+    let mut chars = v.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some((value, &v[at + 1..])),
+            '\r' | '\n' => return None,
+            '\\' => match chars.next_if(|(_, next)| is_mime_special(*next)) {
+                Some((_, escaped)) => value.push(escaped),
+                None => value.push(c),
+            },
+            _ => value.push(c),
+        }
+    }
+    None
+}
+
+/// `tspecials` of RFC 2045.
+fn is_mime_special(c: char) -> bool {
+    "()<>@,;:\\\"/[]?=".contains(c)
+}
+
+fn is_mime_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !is_mime_special(char::from(b))
 }
 
 struct CancelOnDrop(CancellationToken);
@@ -241,63 +206,73 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn plain_text_error(status: StatusCode, msg: &str) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(format!("{msg}\n")))
-        .expect("valid error response")
+/// Decides on a request from its head alone. `Err` is the answer to one that needs no body; the
+/// slot in `Ok` is taken before anything about the body is looked at.
+pub(crate) fn admit_http(
+    server: &Server,
+    method: &Method,
+    headers: &HeaderMap,
+    content_length: i64,
+) -> Result<AdmissionPermit, Response> {
+    if *method == Method::OPTIONS {
+        return Err(Response::with_status(StatusCode::NO_CONTENT));
+    }
+    if *method == Method::GET && content_length == 0 {
+        return Err(Response::with_status(StatusCode::OK));
+    }
+    if ![Method::POST, Method::GET, Method::PATCH, Method::HEAD].contains(method) {
+        return Err(http_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ));
+    }
+    let permit = server
+        .try_acquire_http_slot()
+        .ok_or_else(|| overloaded_response(headers))?;
+    if !is_json_content_type(&first_value(headers, header::CONTENT_TYPE)) {
+        return Err(http_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported media type: application/json required",
+        ));
+    }
+    if content_length > MAX_REQUEST_CONTENT_LENGTH as i64 {
+        return Err(body_too_large());
+    }
+    Ok(permit)
 }
 
-/// Serves an HTTP JSON-RPC request through `server`, acquiring an admission slot unless
-/// the request already carries [`HttpAdmittedMarker`] for `server`.
+fn body_too_large() -> Response {
+    http_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+}
+
+/// Go `Request.ContentLength` of a request that did not come through the connection loop.
+pub(crate) fn content_length(req: &Request) -> i64 {
+    let declared = first_value(req.headers(), header::CONTENT_LENGTH);
+    declared.parse().unwrap_or(req.body().len() as i64)
+}
+
+/// Serves an HTTP JSON-RPC request that did not come through the connection loop. Host, path and
+/// origin are not checked.
 pub async fn serve_http(server: &Server, req: Request) -> Response {
-    let already_admitted = req
-        .extensions()
-        .get::<HttpAdmittedMarker>()
-        .is_some_and(|m| m.matches(server));
-    let _permit = if already_admitted {
-        None
-    } else {
-        match server.try_acquire_http_slot() {
-            Some(p) => Some(p),
-            None => return overloaded_http_response(),
-        }
-    };
-    serve_admitted_http(server, req).await
+    let admitted = admit_http(server, req.method(), req.headers(), content_length(&req));
+    match admitted {
+        Ok(_permit) => serve_admitted_http(server, req).await,
+        Err(answer) => answer,
+    }
 }
 
-/// Serves an already-admitted HTTP JSON-RPC request.
-pub async fn serve_admitted_http(server: &Server, req: Request) -> Response {
-    let method = req.method().clone();
-    let headers = req.headers().clone();
-    let uri = req.uri().clone();
-    let body_overflowed = req.extensions().get::<BodyOverflow>().is_some();
-    let content_length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    // Permit empty GET health-checks (e.g. AWS load balancers)
-    if method == Method::GET
-        && content_length.unwrap_or(0) == 0
-        && uri.query().unwrap_or("").is_empty()
-    {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .body(Body::empty())
-            .expect("valid empty 200");
+/// Answers the body of a request that [`admit_http`] let through.
+pub(crate) async fn serve_admitted_http(server: &Server, req: Request) -> Response {
+    let body = req.body().as_bytes();
+    let error = req.extensions().get::<BodyError>().copied();
+    if error == Some(BodyError::Unreadable) {
+        return http_error(StatusCode::BAD_REQUEST, "failed to read request body");
     }
-
-    if let Err((status, msg)) = validate_request(&method, &headers, content_length) {
-        return plain_text_error(status, &msg);
+    if error == Some(BodyError::TooLarge) || body.len() > MAX_REQUEST_CONTENT_LENGTH {
+        return body_too_large();
     }
-
-    if method == Method::OPTIONS {
-        return Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(Body::empty())
-            .expect("valid 204");
+    if is_blank(body) {
+        return Response::with_status(StatusCode::OK);
     }
 
     let cancel = req
@@ -305,71 +280,49 @@ pub async fn serve_admitted_http(server: &Server, req: Request) -> Response {
         .get::<crate::rpc::transport::conn::ClientCancel>()
         .map(|c| c.0.child_token())
         .unwrap_or_default();
+    let headers = req.headers();
+    let value_of = |name| {
+        let value = headers.get(name).and_then(|v| v.to_str().ok());
+        value.map(ToOwned::to_owned)
+    };
     let mut ctx = RpcContext::new(cancel);
     ctx.scheme = Some(format!("{:?}", req.version()));
-    ctx.local = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    ctx.user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    ctx.origin = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let body_bytes = match to_bytes(req.into_body(), MAX_REQUEST_CONTENT_LENGTH).await {
-        Ok(b) if !body_overflowed => b,
-        _ => {
-            return plain_text_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!("content length too large (>{MAX_REQUEST_CONTENT_LENGTH})"),
-            );
-        }
-    };
+    ctx.local = value_of(header::HOST);
+    ctx.user_agent = value_of(header::USER_AGENT);
+    ctx.origin = value_of(header::ORIGIN);
 
     // Cancel `ctx` immediately if the connection loop drops this request future because the
     // client disconnected.
     let _cancel_on_drop = CancelOnDrop(ctx.cancel.clone());
-    let reply = server.serve_single_request_bytes(ctx, &body_bytes).await;
-    let body = match reply {
-        Some(bytes) => Body::from(bytes),
-        None => Body::empty(),
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, CONTENT_TYPE)
-        .body(body)
-        .expect("valid json-rpc http response")
+    match server.serve_single_request_bytes(ctx, body).await {
+        Some(reply) => json_response(StatusCode::OK, reply, headers),
+        None => Response::with_status(StatusCode::OK),
+    }
+}
+
+/// Go `len(bytes.TrimSpace(body)) == 0`, which knows the white space of Unicode.
+fn is_blank(body: &[u8]) -> bool {
+    std::str::from_utf8(body).is_ok_and(|text| text.trim().is_empty())
 }
 
 /// Connection-level [`Handler`] serving every request through `server`: the admission slot is
-/// taken from the request head BEFORE the body is read (a saturated server answers `503`/
-/// `-32005` at once without waiting for the body) and held until the reply has been written.
+/// taken from the request head BEFORE the body is read and held until the reply has been written.
 #[derive(Clone)]
 pub struct RpcHttpHandler(pub Arc<Server>);
 
 impl Handler for RpcHttpHandler {
     fn admit(
         &self,
-        _head: &RequestHead<'_>,
+        head: &RequestHead<'_>,
         _info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
-        match self.0.try_acquire_http_slot() {
-            Some(permit) => Ok(Some(Box::new(permit))),
-            None => Err(overloaded_http_response()),
-        }
+        let permit = admit_http(&self.0, head.method, head.headers, head.content_length)?;
+        Ok(Some(Box::new(permit)))
     }
 
-    fn call(&self, mut req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
+    fn call(&self, req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
         let server = Arc::clone(&self.0);
-        Box::pin(async move {
-            req.extensions_mut()
-                .insert(HttpAdmittedMarker::for_server(&server));
-            serve_admitted_http(&server, req).await
-        })
+        Box::pin(async move { serve_admitted_http(&server, req).await })
     }
 }
 

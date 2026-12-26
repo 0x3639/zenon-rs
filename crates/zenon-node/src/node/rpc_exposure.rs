@@ -59,12 +59,6 @@ where
                     key: "cors",
                     val: "*".to_string(),
                 });
-            } else if let Some(pattern) = first_match(&e.cors, cors_pattern_wildcards_host) {
-                warnings.push(RpcExposureWarning {
-                    msg: "HTTP-RPC accepts browser origins on every host a wildcard CORS pattern matches",
-                    key: "cors",
-                    val: pattern.to_string(),
-                });
             }
             if has_wildcard(&e.vhosts) {
                 warnings.push(RpcExposureWarning {
@@ -114,71 +108,4 @@ where
     list.iter()
         .find(|item| predicate(item.as_str()))
         .map(String::as_str)
-}
-
-/// Reports whether a CORS origin pattern leaves any part of the origin's host to a wildcard
-/// (`node.corsPatternWildcardsHost`).
-///
-/// Mirrors `rs/cors` v1.8.2 (`wildcard.match`): `"*"` is allow-all; any other pattern splits
-/// at its first `'*'` into prefix and suffix. Only a wildcard confined to the scheme
-/// (`"*://wallet.example"`) or port (`"http://wallet.example:*"`) leaves the host literal.
-pub fn cors_pattern_wildcards_host(pattern: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    if pattern == "*" {
-        return true;
-    }
-    let Some(i) = pattern.find('*') else {
-        return false;
-    };
-    let (prefix, suffix) = (&pattern[..i], &pattern[i + 1..]);
-    if suffix.contains("://") {
-        return false; // in the scheme: a literal host follows
-    }
-    let Some(j) = prefix.find("://") else {
-        return true;
-    };
-    let mut host = &prefix[j + 3..];
-    if let Some(k) = host.rfind(']') {
-        host = &host[k + 1..]; // past a bracketed IPv6 literal
-    } else if host.starts_with('[') {
-        return true; // inside an IPv6 literal
-    }
-    !host.contains(':') // after the host's ':' it is the port
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cors_pattern_wildcards_host() {
-        for wild in [
-            "*",
-            "http://*",
-            "http://localhost*",
-            "https://*.com",
-            "https://*.wallet.example",
-            "http://[::1*",
-            "localhost*",
-        ] {
-            assert!(
-                cors_pattern_wildcards_host(wild),
-                "expected wildcard host for {wild:?}"
-            );
-        }
-
-        for literal in [
-            "http://localhost",
-            "http://localhost:3000",
-            "*://wallet.example",
-            "http://wallet.example:*",
-            "http://[::1]:*",
-            "https://example.com",
-        ] {
-            assert!(
-                !cors_pattern_wildcards_host(literal),
-                "expected literal host for {literal:?}"
-            );
-        }
-    }
 }

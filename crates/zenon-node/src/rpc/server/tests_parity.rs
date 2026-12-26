@@ -37,7 +37,7 @@ use crate::rpc::server::admission::DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS;
 use crate::rpc::server::client::{BatchElem, Client};
 use crate::rpc::server::errors::{RpcCallError, INVALID_REQUEST_CODE, SERVER_OVERLOADED_CODE};
 use crate::rpc::server::handler::{ConnLimits, Handler, MAX_CONCURRENT_CALLS_PER_CONN};
-use crate::rpc::server::http::{overloaded_http_response, serve_http, MAX_HTTP_ERROR_BODY_SIZE};
+use crate::rpc::server::http::{serve_http, RpcHttpHandler, MAX_HTTP_ERROR_BODY_SIZE};
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::json::{
     parse_message, read_next_json_value, read_next_json_value_with_limit, StreamCodec,
@@ -262,7 +262,7 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .await
         .expect("first request should enter handler");
 
-    // Second request must be refused immediately with 503, Connection: close, -32005, id: null.
+    // Second request must be refused immediately with 503, -32005, id: null.
     let req2 = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -273,19 +273,12 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .unwrap();
     let resp2 = serve_http(&srv, req2).await;
     assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp2
-            .headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
-    );
     let body2 = body_bytes(resp2.into_body()).await;
     let json2: Value = serde_json::from_slice(&body2).unwrap();
     assert_eq!(json2["id"], Value::Null);
     assert_eq!(json2["error"]["code"], json!(SERVER_OVERLOADED_CODE));
 
-    // Even early-answer requests (OPTIONS / invalid content-type) are covered by admission.
+    // OPTIONS needs no slot.
     let opt_req = Request::builder()
         .method(Method::OPTIONS)
         .uri("/")
@@ -293,7 +286,7 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
         .unwrap();
     assert_eq!(
         serve_http(&srv, opt_req).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::NO_CONTENT
     );
 
     // Release first request; slot is returned.
@@ -331,9 +324,10 @@ async fn test_http_admission_defaults_refusal_panic_cancel_and_client() {
     // Overloaded HTTP error flows through HTTP Client cleanly.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = Router::new().route("/", no_args(|| async { overloaded_http_response() }));
+    let _held = srv.try_acquire_http_slot().expect("slot available");
+    let handler = RpcHttpHandler(Arc::clone(&srv));
     let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, router).await;
+        let _ = crate::rpc::transport::conn::serve(listener, handler).await;
     });
     let client = Client::dial_http(&format!("http://{addr}/")).unwrap();
     let err = client

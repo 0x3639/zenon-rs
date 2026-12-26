@@ -867,31 +867,38 @@ async fn test_http_admission_held_while_body_drains() {
     task.abort();
 }
 
+/// Like Go `net/http`, a refusal waits for the rest of a short body, so that the connection can be
+/// kept, but not for a long one. It holds no slot meanwhile.
 #[tokio::test]
-async fn test_http_admission_refusal_closes_incomplete_body() {
+async fn test_http_admission_refusal_waits_for_a_short_body_only() {
     use tokio::io::AsyncWriteExt as _;
 
     let srv = Server::new();
     srv.set_max_concurrent_http_requests(1);
     let _permit = srv.try_acquire_http_slot().unwrap();
     let (addr, task) = spawn_handler(crate::rpc::server::RpcHttpHandler(Arc::clone(&srv))).await;
+    let send = |length: usize| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{{\"json"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+    };
 
-    // The body never completes.
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"json",
-        )
-        .await
-        .unwrap();
-
-    // Must return 503 immediately without waiting for the incomplete body to finish!
-    let (status, head, _) = read_raw_response(&mut stream, Duration::from_millis(200)).await;
+    let mut stream = send(256 << 10).await;
+    let (status, head, _) = read_raw_response(&mut stream, Duration::from_secs(5)).await;
     assert_eq!(status, 503, "{head}");
-    assert!(
-        head.to_ascii_lowercase().contains("connection: close"),
-        "{head}"
-    );
+    assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+
+    let mut stream = send(100).await;
+    let early = tokio::time::timeout(Duration::from_millis(200), stream.peek(&mut [0])).await;
+    assert!(early.is_err(), "answered before the body was complete");
+    assert_eq!(srv.http_requests_in_flight(), 1);
+    stream.write_all(&[b' '; 94]).await.unwrap();
+    let (status, head, _) = read_raw_response(&mut stream, Duration::from_secs(5)).await;
+    assert_eq!(status, 503, "{head}");
+    assert!(!head.contains("Connection: close"), "{head}");
     task.abort();
 }
 
@@ -901,7 +908,7 @@ async fn test_http_admission_covers_early_answers() {
     srv.set_max_concurrent_http_requests(1);
     let _permit = srv.try_acquire_http_slot().unwrap();
 
-    // Even a GET or invalid Content-Type request is refused with 503 when saturated!
+    // The slot comes before the content type.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")

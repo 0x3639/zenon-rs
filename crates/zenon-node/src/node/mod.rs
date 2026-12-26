@@ -25,10 +25,7 @@ pub use defaults::{
 };
 pub use errors::{convert_dir_lock_error, convert_file_lock_error, NodeError};
 pub use node::Node;
-pub use rpc_exposure::{
-    compute_rpc_exposure_warnings, cors_pattern_wildcards_host, ListenerExposure,
-    RpcExposureWarning,
-};
+pub use rpc_exposure::{compute_rpc_exposure_warnings, ListenerExposure, RpcExposureWarning};
 pub use rpcstack::{
     check_module_availability, check_path, check_timeouts, effective_max_connections,
     effective_max_http_connections, effective_max_ws_connections, register_apis_from_whitelist,

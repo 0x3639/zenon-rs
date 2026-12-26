@@ -31,7 +31,7 @@ use crate::node::defaults::{
 };
 use crate::node::errors::NodeError;
 use crate::node::node::Node;
-use crate::node::rpc_exposure::{cors_pattern_wildcards_host, RpcExposureWarning};
+use crate::node::rpc_exposure::RpcExposureWarning;
 use crate::node::rpcstack::{
     effective_max_http_connections, effective_max_ws_connections, ws_remote_ip, CorsPolicy,
     HttpConfig, HttpServer, VHostPolicy, WsConfig, WsConnLimiter,
@@ -44,7 +44,7 @@ use crate::rpc::server::{
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
 use crate::rpc::transport::gzip::gunzip;
-use crate::rpc::transport::http::{header, Body, Method, Request, StatusCode};
+use crate::rpc::transport::http::{header, Body, HeaderMap, Method, Request, Response, StatusCode};
 use crate::rpc::transport::ws::{Message as WsMessage, WebSocket, WsError};
 use crate::zenon::{BoxFuture, Zenon, ZenonConfig, ZenonError};
 
@@ -519,65 +519,34 @@ fn test_virtual_host_handler_case_sensitivity() {
         ("evil.example.com", false),
         ("evil.example.com:35997", false),
     ] {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(header::HOST, host)
-            .body(Body::empty())
-            .unwrap();
-        let res = policy.check(&req);
-        assert_eq!(res.is_ok(), want_ok, "host={host:?}");
-        if let Err(resp) = res {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
+        assert_eq!(policy.allows(host), want_ok, "host={host:?}");
     }
 }
 
 #[test]
 fn test_virtual_host_handler_ip_literal() {
     let policy = VHostPolicy::new(&["localhost".to_owned()]);
-    for (host, want_ok) in [
-        ("127.0.0.1", true),
-        ("127.0.0.1:35997", true),
-        ("::1", true),
-        ("[::1]:35997", true),
-        ("[::1]", false),
+    for host in [
+        "127.0.0.1",
+        "127.0.0.1:35997",
+        "::1",
+        "[::1]:35997",
+        "[::1]",
     ] {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(header::HOST, host)
-            .body(Body::empty())
-            .unwrap();
-        let res = policy.check(&req);
-        assert_eq!(res.is_ok(), want_ok, "host={host:?}");
-        if let Err(resp) = res {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
+        assert!(policy.allows(host), "host={host:?}");
     }
 }
 
 #[test]
 fn test_virtual_host_handler_wildcard() {
     let wild = VHostPolicy::new(&["*".to_owned()]);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::HOST, "anything.example.com")
-        .body(Body::empty())
-        .unwrap();
-    assert!(wild.check(&req).is_ok());
+    assert!(wild.allows("anything.example.com"));
 }
 
 #[test]
 fn test_virtual_host_handler_empty_host() {
     let policy = VHostPolicy::new(&["localhost".to_owned()]);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
-    assert!(policy.check(&req).is_ok());
+    assert!(policy.allows(""));
 }
 
 #[test]
@@ -1074,7 +1043,7 @@ async fn test_http_admission_refusal_applies_cors() {
         b.body(Body::from(MODULES_REQ)).unwrap()
     };
 
-    // Allowed origin refusal: 503 + -32005 + ACAO + Connection: close.
+    // Allowed origin refusal: 503 + -32005 + ACAO.
     let r1 = handler.serve(send(Method::POST, ALLOWED, false)).await;
     assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -1082,12 +1051,6 @@ async fn test_http_admission_refusal_applies_cors() {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok()),
         Some(ALLOWED)
-    );
-    assert_eq!(
-        r1.headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
     );
     let b1 = crate::rpc::transport::http::to_bytes(r1.into_body(), usize::MAX)
         .await
@@ -1839,7 +1802,6 @@ async fn test_rpc_exposure_warning() {
     struct WantWarnings {
         http_bind: usize,
         http_origin: usize,
-        http_open_origin: usize,
         http_vhost: usize,
         ws_bind: usize,
         ws_origin: usize,
@@ -1848,8 +1810,6 @@ async fn test_rpc_exposure_warning() {
 
     const HTTP_BIND_MSG: &str = "HTTP-RPC listens on a non-loopback address";
     const HTTP_ORIGIN_MSG: &str = "HTTP-RPC accepts any browser origin";
-    const HTTP_OPEN_ORIGIN_MSG: &str =
-        "HTTP-RPC accepts browser origins on every host a wildcard CORS pattern matches";
     const HTTP_VHOST_MSG: &str = "HTTP-RPC answers any Host header";
     const WS_BIND_MSG: &str = "WS-RPC listens on a non-loopback address";
     const WS_ORIGIN_MSG: &str = "WS-RPC accepts any browser origin";
@@ -1864,7 +1824,6 @@ async fn test_rpc_exposure_warning() {
         let got = WantWarnings {
             http_bind: count(recs, HTTP_BIND_MSG),
             http_origin: count(recs, HTTP_ORIGIN_MSG),
-            http_open_origin: count(recs, HTTP_OPEN_ORIGIN_MSG),
             http_vhost: count(recs, HTTP_VHOST_MSG),
             ws_bind: count(recs, WS_BIND_MSG),
             ws_origin: count(recs, WS_ORIGIN_MSG),
@@ -1873,7 +1832,6 @@ async fn test_rpc_exposure_warning() {
         assert_eq!(got, *want, "{name}: recs={recs:?}");
         let total = want.http_bind
             + want.http_origin
-            + want.http_open_origin
             + want.http_vhost
             + want.ws_bind
             + want.ws_origin
@@ -2118,13 +2076,11 @@ async fn test_rpc_exposure_warning() {
             false,
         ),
         (
-            "a CORS pattern with an open host and a WS rule without a host warn per protocol",
+            "a WS rule without a host warns",
             Box::new(|c| {
-                c.http_cors = vec!["http://*".into()];
                 c.ws_origins = vec!["http://".into()];
             }),
             WantWarnings {
-                http_open_origin: 1,
                 ws_open_origin: 1,
                 ..Default::default()
             },
@@ -2145,7 +2101,6 @@ async fn test_rpc_exposure_warning() {
                 ];
             }),
             WantWarnings {
-                http_open_origin: 1,
                 ws_open_origin: 1,
                 ..Default::default()
             },
@@ -2165,25 +2120,23 @@ async fn test_rpc_exposure_warning() {
             false,
         ),
         (
-            "a subdomain CORS pattern warns, host-bearing WS rules do not",
+            "host-bearing WS rules do not warn",
             Box::new(|c| {
-                c.http_cors = vec!["https://*.wallet.example".into()];
                 c.ws_origins = vec![
                     "https://wallet.example".into(),
                     "wallet.example".into(),
                     "http://localhost:8546".into(),
                 ];
             }),
-            WantWarnings {
-                http_open_origin: 1,
-                ..Default::default()
-            },
+            WantWarnings::default(),
             false,
         ),
         (
-            "CORS wildcards confined to the scheme or the port do not warn",
+            "a wildcard inside a CORS entry matches nothing, so it does not warn",
             Box::new(|c| {
                 c.http_cors = vec![
+                    "http://*".into(),
+                    "https://*.wallet.example".into(),
                     "*://wallet.example".into(),
                     "http://wallet.example:*".into(),
                 ];
@@ -2377,10 +2330,7 @@ async fn test_open_origin_warning_names_the_rule() {
     });
     n2.start_rpc(&probe_apis()).await.unwrap();
     let recs2 = n2.rpc_exposure_warning_records();
-    assert_eq!(recs2.len(), 2);
-    assert!(recs2.iter().any(|w| w.key == "cors"
-        && w.val == "http://*"
-        && w.msg.contains("wildcard CORS pattern")));
+    assert_eq!(recs2.len(), 1);
     assert!(recs2
         .iter()
         .any(|w| w.key == "origins" && w.val == "http://" && w.msg.contains("names no host")));
@@ -2409,76 +2359,35 @@ async fn test_stop_rpc_clears_servers_after_failed_start() {
     }
 }
 
+/// Only a lone `*` stands for other origins; inside a longer entry it is a character like any
+/// other.
 #[test]
-fn test_cors_pattern_wildcards_host_matches_policy() {
-    let cases = [
-        ("*", "http://attacker.invalid", true, true),
-        ("http://*", "http://attacker.invalid", true, true),
-        ("HTTPS://*", "https://attacker.invalid", true, true),
-        ("http://*:8545", "http://attacker.invalid:8545", true, true),
-        (
-            "http://localhost*",
-            "http://localhost.attacker.invalid",
-            true,
-            true,
-        ),
-        (
-            "http://*wallet.example",
-            "http://attackerwallet.example",
-            true,
-            true,
-        ),
-        ("http://*.com", "http://attacker.com", true, true),
-        ("https://*.co.uk", "https://attacker.co.uk", true, true),
-        ("ht*", "https://attacker.invalid", true, true),
-        (
-            "https://*.wallet.example",
-            "https://attacker.invalid",
-            false,
-            true,
-        ),
-        (
-            "https://*.wallet.example:8545",
-            "https://attacker.invalid:8545",
-            false,
-            true,
-        ),
-        ("*.wallet.example", "http://attacker.invalid", false, true),
-        ("http://[::*]", "http://attacker.invalid", false, true),
-        (
-            "*://wallet.example",
-            "http://attacker.invalid",
-            false,
-            false,
-        ),
-        (
-            "http://wallet.example:*",
-            "http://wallet.example.attacker.invalid",
-            false,
-            false,
-        ),
-        ("http://[::1]:*", "http://attacker.invalid", false, false),
-        (
-            "https://wallet.example",
-            "https://attacker.invalid",
-            false,
-            false,
-        ),
-    ];
-
-    for (pattern, origin, want_granted, want_warns) in cases {
-        let policy = CorsPolicy::new(&[pattern.to_owned()]);
-        assert_eq!(
-            policy.is_origin_allowed(origin),
-            want_granted,
-            "pattern={pattern:?} origin={origin:?}"
-        );
-        assert_eq!(
-            cors_pattern_wildcards_host(pattern),
-            want_warns,
-            "warns pattern={pattern:?}"
-        );
+fn test_cors_policy_has_no_patterns() {
+    let granted = |allowed: &str, origin: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, origin);
+        let mut resp = Response::with_status(StatusCode::OK);
+        CorsPolicy::new(&[allowed.to_owned()]).apply(&headers, &mut resp);
+        let granted = resp.headers().get_str(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        granted.map(ToOwned::to_owned)
+    };
+    for pattern in [
+        "http://*",
+        "http://*:8545",
+        "http://localhost*",
+        "http://*wallet.example",
+        "*://localhost.wallet.example:8545",
+        "http://localhost.wallet.example:*",
+        "ht*",
+    ] {
+        let origin = "http://localhost.wallet.example:8545";
+        assert_eq!(granted(pattern, origin), None, "pattern={pattern:?}");
+        assert_eq!(granted(pattern, pattern).as_deref(), Some(pattern));
     }
+    let origin = "HTTPS://Wallet.example";
+    assert_eq!(granted("*", origin).as_deref(), Some("*"));
+    let named = granted(" https://wallet.example ", origin);
+    assert_eq!(named.as_deref(), Some(origin));
 }
 
 #[tokio::test]
@@ -3007,7 +2916,7 @@ async fn test_l6_absolute_form_uri_host_mismatch_returns_403_over_tcp() {
 }
 
 #[tokio::test]
-async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
+async fn test_l6_bracketed_ipv6_host_is_served_with_and_without_port_over_tcp() {
     let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
     h.set_listen_addr("127.0.0.1", 0).unwrap();
     h.enable_rpc(
@@ -3022,11 +2931,10 @@ async fn test_l6_bare_bracketed_ipv6_host_without_port_returns_403_over_tcp() {
     h.start().await.unwrap();
     let addr = h.listen_addr();
 
-    // Bare "[::1]" without port fails Go net.SplitHostPort and net.ParseIP -> 403.
-    let (st_bare, _, _) = raw_http_post(&addr, Some("[::1]"), &[]).await;
-    assert_eq!(st_bare, 403);
+    let (st_bare, _, body_bare) = raw_http_post(&addr, Some("[::1]"), &[]).await;
+    assert_eq!(st_bare, 200);
+    assert_pong(body_bare.as_bytes());
 
-    // "[::1]:35997" and "::1" are valid IP literals -> 200.
     let (st_port, _, body_port) = raw_http_post(&addr, Some("[::1]:35997"), &[]).await;
     assert_eq!(st_port, 200);
     assert_pong(body_port.as_bytes());
@@ -3220,19 +3128,27 @@ async fn test_p7_conflicting_content_lengths_are_400_over_tcp() {
 async fn test_p7_chunked_body_over_5_mib_is_413_over_tcp() {
     use crate::rpc::server::MAX_REQUEST_CONTENT_LENGTH;
     let (h, addr) = start_probe_server(false).await;
-    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let send = |chunks: &[usize]| {
+        let mut raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for &size in chunks {
+            raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            raw.extend(std::iter::repeat_n(b' ', size));
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let addr = &addr;
+        async move { raw_exchange(addr, &raw).await }
+    };
 
-    let raw = format!("{head}{:x}\r\n", MAX_REQUEST_CONTENT_LENGTH + 1);
-    let (st, _, body) = raw_exchange(&addr, raw.as_bytes()).await;
-    assert_eq!(st, 413, "{body}");
-
-    let first = MAX_REQUEST_CONTENT_LENGTH / 2 + 1;
-    let mut raw = format!("{head}{first:x}\r\n").into_bytes();
-    raw.extend(std::iter::repeat_n(b' ', first));
-    raw.extend_from_slice(format!("\r\n{first:x}\r\n").as_bytes());
-    let (st, _, body) = raw_exchange(&addr, &raw).await;
-    assert_eq!(st, 413, "{body}");
-    assert!(body.contains("content length too large"), "{body}");
+    let half = MAX_REQUEST_CONTENT_LENGTH / 2;
+    for chunks in [&[2 * half + 1][..], &[half + 1, half + 1]] {
+        let (st, _, body) = send(chunks).await;
+        assert_eq!(st, 413, "{body}");
+        assert_eq!(body, "request body too large\n");
+    }
+    // Exactly 5 MiB of white space is an empty body.
+    let (st, _, body) = send(&[half, half]).await;
+    assert_eq!((st, body.as_str()), (200, ""));
     h.stop().await;
 }
 
@@ -3587,7 +3503,11 @@ async fn test_p8_request_target_and_framing_match_go_net_http() {
     assert!(text.contains("invalid host specified"), "{text}");
 
     // `#` inside an absolute-form authority is an invalid host byte.
-    for target in ["http://localhost#@evil.example/", "http://localhost:8545#/"] {
+    for target in [
+        "http://localhost#@evil.example/",
+        "http://localhost:8545#/",
+        "http://localhost#/",
+    ] {
         let (st, text) = raw_exchange_hc(
             &addr,
             &post_raw(target, Some("localhost"), "", PING_REQ),

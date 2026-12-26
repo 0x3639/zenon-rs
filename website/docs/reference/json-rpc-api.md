@@ -67,8 +67,20 @@ In addition to configurable `"RPC"` fields, the JSON-RPC codec enforces fixed bu
 
 - **Max batch requests per call (`MAX_BATCH_REQUESTS`):** `1,000` (PR `#89`). A larger batch gets a single `-32600` `batch exceeds maximum of 1000 calls` error.
 - **Max batch response size (`MAX_BATCH_RESPONSE_BYTES`):** `25,000,000` bytes. The call whose answer would take the response past this budget and each later call in the batch get `-32003` `response too large`; the later ones do not run.
-- **Max HTTP request body (`MAX_REQUEST_CONTENT_LENGTH`):** `5 MiB`.
+- **Max HTTP request body (`MAX_REQUEST_CONTENT_LENGTH`):** `5 MiB`; a longer one gets `413` `request body too large`.
 - **Max WebSocket message (`WS_MESSAGE_SIZE_LIMIT`):** `15 MiB`, counted across fragments (close code `1009` when exceeded).
+
+### HTTP Requests
+
+A request is checked in this order, and the first check that fails answers it:
+
+1. The host must be an IP address or listed in `HTTPVirtualHosts` (`*` allows every host): `403` `invalid host specified`.
+2. The path must be `/`: `404` `404 page not found`.
+3. `OPTIONS` gets `204`, an empty `GET` gets `200`. Other methods than `POST`, `GET`, `PATCH` and `HEAD` get `405` `method not allowed`.
+4. At most `MaxConcurrentHTTPRequests` requests are served at once: `503` with error `-32005` `too many concurrent requests`.
+5. `Content-Type` must be `application/json`, `application/json-rpc` or `application/jsonrequest`: `415` `unsupported media type: application/json required`.
+
+An origin that is listed in `HTTPCors` may read the reply. An entry is a whole origin or `*`; patterns such as `https://*.example` match nothing.
 
 ## Transport
 

@@ -46,8 +46,7 @@ pub use errors::{
 };
 pub use handler::MAX_CONCURRENT_CALLS_PER_CONN;
 pub use http::{
-    check_batch_response, overloaded_http_response, serve_admitted_http, serve_http,
-    validate_request, HttpAdmittedMarker, HttpTimeouts, RpcHttpHandler, ACCEPTED_CONTENT_TYPES,
+    check_batch_response, serve_http, HttpTimeouts, RpcHttpHandler, ACCEPTED_CONTENT_TYPES,
     CONTENT_TYPE, DEFAULT_HTTP_TIMEOUTS, ERR_INVALID_BATCH_RESPONSE, ERR_MISSING_BATCH_RESPONSE,
     MAX_HTTP_ERROR_BODY_SIZE, MAX_REQUEST_CONTENT_LENGTH,
 };

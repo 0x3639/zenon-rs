@@ -184,8 +184,8 @@
   {
     "name": "p8a_http_authority_strips_userinfo",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "        let host = full.rsplit_once('@').map_or(full, |(_, h)| h);",
-    "replace": "        let host = full;",
+    "find": "    let host = parse_host(scheme, host)?;\n    if !userinfo",
+    "replace": "    let host = parse_host(scheme, host)?;\n    let host = if userinfo.is_empty() { host } else { userinfo.to_owned() };\n    if !userinfo",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -193,17 +193,17 @@
   {
     "name": "p8a_http_rejects_hash_in_authority",
     "file": "crates/zenon-node/src/rpc/transport/http.rs",
-    "find": "            if full.contains('#') {",
-    "replace": "            if full.contains(\"##\") {",
+    "find": "b\"-_.~!$&'()*+,;=:[]<>\\\"\".contains(&b)",
+    "replace": "b\"-_.~!$&'()*+,;=:[]<>\\\"#\".contains(&b)",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
   },
   {
     "name": "p8a_http_absolute_form_requires_host",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
-    "find": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT {",
-    "replace": "} else if hosts.is_empty() && version == Version::HTTP_11 && *method != Method::CONNECT && false {",
+    "file": "crates/zenon-node/src/rpc/transport/conn.rs",
+    "find": "        None if needs_host => return",
+    "replace": "        None if needs_host && !head.target.as_str().contains(\"://\") => return",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p8_request_target_and_framing_match_go_net_http"
@@ -211,8 +211,8 @@
   {
     "name": "p8a_http_duplicate_content_length_textual",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "            Some(first) if first != s => return Err(ReadErr::Bad(\"bad Content-Length\")),",
-    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad(\"bad Content-Length\"))\n            }",
+    "find": "            Some(first) if first != s => return Err(ReadErr::Bad),",
+    "replace": "            Some(first) if first.parse::<u64>().ok() != s.parse::<u64>().ok() => {\n                return Err(ReadErr::Bad)\n            }",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::transport::conn::tests::duplicate_content_length_fields_must_match_textually"
@@ -256,7 +256,7 @@
   {
     "name": "p8a_http_half_closed_client_is_served",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
+    "find": "                    ClientEnd::HalfClosed => {\n                        client_cancel.cancel();\n                        fut.await\n                    }",
     "replace": "                    ClientEnd::HalfClosed => return,",
     "package": "zenon-node",
     "lib": true,
@@ -382,8 +382,8 @@
   {
     "name": "p8d_http_fin_cancels_request_context",
     "file": "crates/zenon-node/src/rpc/transport/conn.rs",
-    "find": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        client_cancel.cancel();\n                        fut.await\n                    }",
-    "replace": "                    ClientEnd::HalfClosed => {\n                        close = true;\n                        fut.await\n                    }",
+    "find": "                    ClientEnd::HalfClosed => {\n                        client_cancel.cancel();\n                        fut.await\n                    }",
+    "replace": "                    ClientEnd::HalfClosed => fut.await,",
     "package": "zenon-node",
     "lib": true,
     "test": "rpc::server::tests_phase6::test_http_batch_stops_when_client_is_gone"

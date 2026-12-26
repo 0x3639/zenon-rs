@@ -23,7 +23,7 @@ use crate::rpc::server::errors::{
     PARSE_ERROR_CODE, SERVER_OVERLOADED_CODE,
 };
 use crate::rpc::server::http::{
-    check_batch_response, serve_http, validate_request, CONTENT_TYPE, ERR_INVALID_BATCH_RESPONSE,
+    admit_http, check_batch_response, serve_http, CONTENT_TYPE, ERR_INVALID_BATCH_RESPONSE,
     MAX_REQUEST_CONTENT_LENGTH,
 };
 use crate::rpc::server::inproc::dial_in_proc;
@@ -298,41 +298,29 @@ fn test_ws_origin_rules_and_admits_any_host() {
 
 #[test]
 fn test_validate_http_request() {
+    let srv = Server::new();
+    let refusal = |method: Method, headers: &HeaderMap, length: usize| {
+        let answer = admit_http(&srv, &method, headers, length as i64);
+        answer.err().map(|resp| resp.status())
+    };
+    let too_long = MAX_REQUEST_CONTENT_LENGTH + 1;
     let mut headers = HeaderMap::new();
-    assert_eq!(
-        validate_request(&Method::PUT, &headers, Some(0))
-            .unwrap_err()
-            .0,
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        validate_request(&Method::DELETE, &headers, Some(0))
-            .unwrap_err()
-            .0,
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        validate_request(
-            &Method::POST,
-            &headers,
-            Some((MAX_REQUEST_CONTENT_LENGTH + 1) as u64)
-        )
-        .unwrap_err()
-        .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    // OPTIONS allowed without content-type
-    assert!(validate_request(&Method::OPTIONS, &headers, Some(0)).is_ok());
-    // Missing content-type -> 415
-    assert_eq!(
-        validate_request(&Method::POST, &headers, Some(10))
-            .unwrap_err()
-            .0,
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    // Valid content-type with charset parameter
+    let refused = Some(StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(refusal(Method::PUT, &headers, 0), refused);
+    assert_eq!(refusal(Method::DELETE, &headers, 0), refused);
+    // OPTIONS and an empty GET are answered whatever their content-type.
+    let no_content = Some(StatusCode::NO_CONTENT);
+    assert_eq!(refusal(Method::OPTIONS, &headers, too_long), no_content);
+    assert_eq!(refusal(Method::GET, &headers, 0), Some(StatusCode::OK));
+    // The content-type is looked at before the length.
+    let unsupported = Some(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(refusal(Method::POST, &headers, 10), unsupported);
+    assert_eq!(refusal(Method::POST, &headers, too_long), unsupported);
     headers.insert(header::CONTENT_TYPE, "application/json; charset=utf-8");
-    assert!(validate_request(&Method::POST, &headers, Some(10)).is_ok());
+    assert_eq!(refusal(Method::POST, &headers, 10), None);
+    let too_large = Some(StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refusal(Method::POST, &headers, too_long), too_large);
+    assert_eq!(srv.http_requests_in_flight(), 0);
 }
 
 #[test]
@@ -600,7 +588,7 @@ async fn test_http_serve_admission_overload_and_errors() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["code"], json!(INVALID_REQUEST_CODE));
 
-    // Admission saturation -> HTTP 503 + JSON-RPC -32005 + null id + Connection: close
+    // Admission saturation -> HTTP 503 + JSON-RPC -32005 + null id
     let _held = srv.try_acquire_http_slot().expect("slot available");
     assert_eq!(srv.http_requests_in_flight(), 1);
     let req = Request::builder()
@@ -613,12 +601,6 @@ async fn test_http_serve_admission_overload_and_errors() {
         .unwrap();
     let resp = serve_http(&srv, req).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp.headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok()),
-        Some("close")
-    );
     let body = to_bytes(resp.into_body(), 4096).await.unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v["id"].is_null());
