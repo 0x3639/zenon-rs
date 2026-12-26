@@ -702,11 +702,11 @@ The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb
 | `src/legacy/server/tests/panics.rs` | 3 | A protocol, a new-peer hook or a dial that panics leaves no peer, dial, slot or open connection behind, and a peer that was dialed successfully may be dialed again at once |
 | `src/legacy/server/tests/reasons.rs` | 3 | The reason sent for every unacceptable hello and for every end of a session; a hello with extra fields |
 
-## 15. Modern Transport Parity with go-zenon-v1 (`fix/p2p-modern-tiebreak`)
+## 15. Modern Transport Parity with go-zenon-v1 (`fix/p2p-modern-tiebreak`, `fix/p2p-modern-parity`)
 
 The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/libp2p`, go-libp2p v0.52.0), not go-zenon. Where an older test pinned go-zenon behaviour that go-zenon-v1 does not have, the test was changed on purpose.
 
-### 15.1 Replaced Tests (`6`, all `PORTED`)
+### 15.1 Replaced Tests (`7`, all `PORTED`)
 
 | Old test | New test | Why |
 |---|---|---|
@@ -716,26 +716,32 @@ The reference for this work is go-zenon-v1 `dev` at `5bc3368` (`internal/p2p/lib
 | `modern::backend::server::tests::do_proto_handshake_fails_fast_on_bad_frame_with_stalled_write` | `…::our_handshake_is_sent_before_theirs_is_judged` | go-zenon-v1 waits for its own write, at most 20 s, before it looks at what the remote sent, and does not blame the remote if that write fails. The old test (#112.3) pinned an answer that did not wait. |
 | `modern::tests::dial_enforces_max_peers_and_closes_displaced_session` | `…::dial_enforces_max_peers_and_connections_per_peer` | go-libp2p allows a peer 8 connections and refuses the next one. We kept 2 and closed the oldest, which could carry the stream in use. The `max_peers` half is unchanged. |
 | `modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected` | `…::admit_session_emits_connected_before_disconnected` | Nothing is evicted any more. The event order is still pinned, for a session that ends as soon as it is in the table. |
+| `modern::backend::server::tests::start_rejects_zero_max_peers_and_cleans_up_on_hook_failure` | `…::start_takes_zero_max_peers_and_cleans_up_on_hook_failure` | go-zenon-v1's `NewServer` reads 0 peers as the default (60, and 16 outbound) instead of refusing to start. The clean-up after a failed start is still tested. |
 
 `modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes` keeps its name and now pins go-libp2p's limit (8 per address, an IPv6 neighbour in the same `/56` counts too) for a listener that reports a public source address, because go-libp2p exempts loopback.
 
-`modern::backend::peerdb::tests::peerdb_core_semantics_and_persistence` keeps its name, but no longer expects more than 16 failed dials to hide a peer: go-zenon-v1 stops counting at 16, never removes a record for its failures, and offers such a peer after the ones that answer (`seeds_put_failing_peers_last`).
+`modern::backend::peerdb::tests::peerdb_core_semantics_and_persistence` keeps its name, but no longer expects more than 16 failed dials to hide a peer: go-zenon-v1 stops counting at 16, never removes a record for its failures, and offers such a peer after the ones that answer (`seeds_put_failing_peers_last`). A full database makes room before each new peer, so `peerdb_two_tier_eviction_and_tenure_boundary` now names the record that has to go for every insert; the other choices are those of the real go-zenon-v1 code (`eviction_picks_the_record_go_zenon_v1_picks`).
+
+`modern::yamux::tests::yamux_enforces_receive_window_inbound_cap_and_ping_flood_bounds` keeps its name, but data over the receive window now ends the session and not only the stream, as in go-yamux.
+
+`modern::backend::server::tests::dial_hints::hints_are_bounded` expected one dial at the start when no outbound peers are wanted. 0 now means the default of 16, as in go-zenon-v1.
 
 ### 15.2 Net-New Tests
 
 | File (`crates/zenon-p2p/src/modern/`) | Tests | What they bind |
 |---|---|---|
-| `backend/server/tests/simultaneous_dial.rs` | `22` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, a peer that connects while we dial it, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
+| `backend/server/tests/simultaneous_dial.rs` | `24` | The node-id rule with and without the marker, the 5 s window, the origin limit, penalties, a loser that floods or stalls, delayed Identify, a peer that connects while we dial it, a dial that gets no stream, the one repeated dial after a simultaneous open, convergence on the first try over many rounds, a three-node mesh, a first-wins peer, and the redial jitter |
 | `backend/server/tests/dial_history.rs` | `6` | Ports of `peerdb_inbound_test.go`: only a dial we completed changes a peer's addresses and clears its failures; the backoff table is bounded |
-| `backend/server/tests.rs` | `+16`, `3` of them replacements | Refusal reasons, refused streams that the remote never ends, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one, 6to4 and Teredo tunnels in the limit per origin (ports of `origin_test.go`) |
+| `backend/server/tests.rs` | `+18`, `4` of them replacements | Refusal reasons, the 20 s limit on a handshake write, refused streams that the remote never ends, handshakes in progress, backoff, connection teardown by identity, listen port in the handshake, a dead address in front of a live one, 6to4 and Teredo tunnels in the limit per origin (ports of `origin_test.go`) |
 | `backend/hints.rs`, `backend/server/tests/dial_hints.rs` | `2`, `8` | #120: hints are dialed at the start and until they expire, share an entry with a configured peer, and get neither the exemption nor a place in the Kademlia table. Ports of `TestLibp2pDialHints*`, `TestLibp2pStaleBootstrapAddrMergedWithLiveHint`, `TestBootstrapDialTargetsMergeAddrsPerPeerID`, `TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy` and `maintain_hints_test.go`, without the two that need PeerDB seeds in the maintenance loop (#104) |
 | `backend/peer.rs` | `+7`, `1` of them a replacement | Read budget, control frames while the queue is full, Disc decoding and session end reasons |
-| `backend/peerdb.rs` | `+5` | Records of any age are kept, inbound connections only refresh known peers, dialable addresses, the order of seeds |
-| `conn_limiter.rs`, `dialer.rs` | `4`, `2` | Connection limits, dial order and delays, private address ranges: all compared with output of the real go-libp2p code |
-| `tests.rs` | `+19`, `2` of them replacements | Connection limits over the wire, Identify pushes and their rate limit, dialing several addresses, a Kademlia lookup past a dead address, addresses that are not dialed, how long a remote may keep a stream waiting before and after its protocol is agreed (also when it reads nothing), streams per peer, reset codes, refused Kademlia requests (compared with a live go-zenon-v1 node) |
-| `yamux.rs` | `+10` | RST and closing GoAway behind queued data, a closed stream frees its place and its memory without the remote's help, reused stream ids, a limit on waiting FINs, the end of a session whose remote cannot be told about a stream or takes no frame, refusing with one RST, a stream limit for each side |
-| `multistream.rs`, `protocol_book.rs`, `protocols.rs` | `+1` each | Header and proposal in one write, how long a peer's protocols are remembered, the exact bytes of Identify with empty version fields |
+| `backend/peerdb.rs` | `+6` | Records of any age are kept, inbound connections only refresh known peers, dialable addresses, the order of seeds, which record goes when the database is full |
+| `conn_limiter.rs`, `stream_limiter.rs`, `net_limits.rs`, `limits.rs`, `dialer.rs`, `black_hole.rs` | `4`, `3`, `1`, `1`, `3`, `1` | Limits on connections, streams and Identify pushes and what they take from the memory of the machine, dial order and delays, private and public address ranges, when public IPv6 is given up: all compared with output of the real go-libp2p code |
+| `tcp.rs` | `1` | When a dial leaves from the listen address |
+| `tests.rs` | `+27`, `2` of them replacements | Connection limits over the wire, Identify pushes and their rate limit, dialing several addresses, dials from the listen port, how a simultaneous open is told from other failures, the limit on dials to all peers, public IPv6 addresses that lead nowhere, a Kademlia lookup past a dead address, addresses that are not dialed, how long a remote may keep a stream waiting before and after its protocol is agreed (also when it reads nothing), streams per peer and protocol, reset codes on both sides, the connection a new stream goes to, a known protocol that is used without waiting for the answer, refused Kademlia requests (compared with a live go-zenon-v1 node) |
+| `yamux.rs` | `+14` | RST and closing GoAway behind queued data, a closed stream frees its place and its memory without the remote's help, reused stream ids, a limit on waiting FINs, the end of a session whose remote cannot be told about a stream or takes no frame, refusing with one RST, a stream limit for each side, keep-alive pings and the end of a session without an answer, a duplicate SYN, a slow remote |
+| `multistream.rs`, `protocol_book.rs`, `protocols.rs` | `+2`, `1`, `+2` | Header and proposal in one write, any number of refused proposals, how long a peer's protocols are remembered, the exact bytes of Identify with empty version fields and of Kademlia answers |
 
 ### 15.3 Mutation Binding
 
-`scripts/mutations/p8.json` keeps its 48 mutations. `p8a_inbound_per_ip_cap` moved to `conn_limiter.rs`. `p8a_dial_evicts_oldest_displaced_session` became `p8a_sessions_per_peer_cap`, and `p8f_admit_session_emits_connected_before_eviction_close` became `p8f_admit_session_emits_connected_under_the_table_lock`; both are bound to the replacement tests in §15.1.
+`scripts/mutations/p8.json` keeps its 48 mutations. `p8a_inbound_per_ip_cap` moved to `net_limits.rs`, and `p2p_a_yamux_inbound_stream_cap` of `p6.json` to `stream_limiter.rs`. The two `p8a_yamux_open_stream_rechecks_*` mutations have unique anchors instead of occurrence numbers. `p8a_dial_evicts_oldest_displaced_session` became `p8a_sessions_per_peer_cap`, and `p8f_admit_session_emits_connected_before_eviction_close` became `p8f_admit_session_emits_connected_under_the_table_lock`; both are bound to the replacement tests in §15.1.
