@@ -21,6 +21,7 @@ use zenon_common::zwarn;
 use zenon_store::{AtomicSnapFile, StoreError};
 
 use super::bootstrap::AddrInfo;
+use crate::ip_group::origin_ipv4;
 use crate::modern::multiaddr::{Multiaddr, Protocol as MaProtocol};
 use crate::modern::noise::ModernPeerId;
 use crate::peer_error::P2pError;
@@ -635,7 +636,8 @@ impl PeerDb {
 
 /// Buckets an observed origin IP into a diversity group (`subnetKey`):
 /// - IPv4 (and IPv4-mapped IPv6) by `/16` (`"4:a.b"`)
-/// - IPv6 by `/48` (`"6:<12-hex>"`)
+/// - 6to4 and Teredo by the `/16` of the IPv4 they tunnel to (go-zenon-v1 #133)
+/// - other IPv6 by `/48` (`"6:<12-hex>"`)
 /// - `None` as `"unobserved"`
 pub fn subnet_key(ip: Option<IpAddr>) -> String {
     match ip {
@@ -645,7 +647,7 @@ pub fn subnet_key(ip: Option<IpAddr>) -> String {
             format!("4:{}.{}", o[0], o[1])
         }
         Some(IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = origin_ipv4(IpAddr::V6(v6)) {
                 let o = v4.octets();
                 return format!("4:{}.{}", o[0], o[1]);
             }
