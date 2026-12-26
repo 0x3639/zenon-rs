@@ -3,10 +3,9 @@ name: Test
 # Runs workspace lint, format, fault-hook-free source, test, golden-vector,
 # security audit, and release-script checks.
 #
-# NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
-# builds. PRs and pushes to `main`, `testnet`, `release/**`, and `refactor/**`
+# PRs and pushes to `main`, `dev`, `testnet`, `release/**`, and `refactor/**`
 # (plus manual workflow_dispatch) trigger CI.
-# On `main`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
+# On `main`, `dev`, `testnet`, and `release/**`, full-workspace checks ALWAYS run.
 # On `refactor/**` during Phases 0-6, `PHASE_CRATES` below named the migrated
 # crate prefix (e.g. "zenon-testkit zenon-common zenon-abi zenon-nom zenon-wallet");
 # it is empty at Commit 0 and from Phase 7 on (all 16 crates migrated), so every
@@ -17,12 +16,14 @@ on:
   pull_request:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
       - "refactor/**"
   push:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
       - "refactor/**"
@@ -38,7 +39,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Empty = full workspace (always enforced on main/testnet/release/**, Commit 0,
+  # Empty = full workspace (always enforced on main/dev/testnet/release/**, Commit 0,
   # and Phases 7-8). Phases 0-6 on refactor/** set this to the migrated L0..Lk prefix.
   # Phase 7 migrated the last crates (zenon-pillar, zenon-node, zenon-app): full workspace.
   PHASE_CRATES: ""

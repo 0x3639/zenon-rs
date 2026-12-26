@@ -78,16 +78,27 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Run full workspace test suite (excluding bend_laws covered by bend.yml)
+      - name: Run full workspace test suite (excluding bend_* covered by bend.yml)
+        # The layer-local bend_* tests fail when Bend is missing, and this job does not install it.
         run: |
           set -euo pipefail
-          cargo test --locked --workspace --exclude zenon-node
-          cargo test --locked -p zenon-node --lib
-          cargo test --locked -p zenon-node --doc
-          for t in crates/zenon-node/tests/*.rs; do
-            name="$(basename "$t" .rs)"
-            [ "$name" = "bend_laws" ] && continue
-            cargo test --locked -p zenon-node --test "$name"
+          bend_pkgs="zenon-common zenon-store zenon-abi zenon-chain zenon-consensus zenon-vm zenon-protocol zenon-pillar zenon-node"
+          excludes=()
+          for pkg in $bend_pkgs; do
+            excludes+=(--exclude "$pkg")
+          done
+          cargo test --locked --workspace "${excludes[@]}"
+          for pkg in $bend_pkgs; do
+            cargo test --locked -p "$pkg" --lib
+            cargo test --locked -p "$pkg" --doc
+            for t in "crates/$pkg/tests/"*.rs; do
+              [ -f "$t" ] || continue
+              name="$(basename "$t" .rs)"
+              case "$name" in
+                bend_*) continue ;;
+              esac
+              cargo test --locked -p "$pkg" --test "$name"
+            done
           done
 
   vulnerability:
@@ -265,7 +276,7 @@ jobs:
           >
           > These binaries are published for **testing, syncing, and verification**. Do not run production Pillar keys without independent review and verified cold backups.
           >
-          > **Storage note:** \`zenon-rs\` uses a pure-Rust \`fjall\` LSM database rather than \`goleveldb\`. Always point \`znnd --data <dir>\` at a fresh data directory separate from \`go-zenon\`.
+          > **Storage note:** \`zenon-rs\` uses its own pure-Rust \`zenon-store\` engine (\`redb\`) rather than \`goleveldb\`. Always point \`znnd --data <dir>\` at a fresh data directory separate from \`go-zenon\`.
 
           ### Artifacts Included
           - \`znnd-linux-amd64.tar.gz\`, \`znnd-linux-arm64.tar.gz\`
