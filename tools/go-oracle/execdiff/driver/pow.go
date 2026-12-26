@@ -88,6 +88,9 @@ func powOnly(missing uint64) payment {
 		for f.fusedFor(work) > 0 {
 			work += max(1, f.fusedFor(work)*f.pW/f.pF)
 		}
+		for work > f.base && f.fusedFor(work-1) == 0 {
+			work--
+		}
 		mineOnce(b, work*pow.PoWDifficultyPerPlasma)
 		b.Difficulty -= missing * pow.PoWDifficultyPerPlasma
 	}
