@@ -64,7 +64,9 @@ const WINDOW_UPDATE_THRESHOLD: u32 = 64 * 1024;
 /// Maximum Data payload chunk per Yamux frame.
 const MAX_DATA_CHUNK: usize = 16 * 1024;
 
-/// Maximum concurrent active streams per Yamux session (256 per `ARCHITECTURE_UPGRADE_PLAN.md`).
+/// Maximum concurrent active streams each side may have opened in a session (256 per
+/// `ARCHITECTURE_UPGRADE_PLAN.md`). go-libp2p's resource manager counts the two directions apart
+/// too, so a remote that takes all of its own does not keep us from opening ours.
 const MAX_ACTIVE_STREAMS: usize = 256;
 
 /// Bounded capacity for high-priority control frames (prevents ping-flood OOM).
@@ -181,8 +183,16 @@ fn go_away_frame(code: u32) -> YamuxFrame {
     }
 }
 
+type StreamMap = HashMap<u32, Arc<Mutex<StreamInner>>, RandomState>;
+
+/// Index into [`SessionShared::streams`]: each side opens only ids of its own parity.
+fn side(stream_id: u32) -> usize {
+    (stream_id % 2) as usize
+}
+
 struct SessionShared {
-    streams: Mutex<HashMap<u32, Arc<Mutex<StreamInner>>, RandomState>>,
+    /// Live streams by id, those with an even id and those with an odd one apart ([`side`]).
+    streams: Mutex<[StreamMap; 2]>,
     pings: Mutex<HashMap<u32, oneshot::Sender<()>, RandomState>>,
     data_waiters: Mutex<Vec<Waker>>,
     /// Coalesced `WindowUpdate` grants that did not fit in `ctrl_tx` (`stream_id -> delta`).
@@ -348,7 +358,8 @@ impl SessionShared {
         self.closed.store(true, Ordering::Release);
         let stream_arcs: Vec<Arc<Mutex<StreamInner>>> = {
             let mut guard = self.streams.lock();
-            guard.drain().map(|(_, v)| v).collect()
+            let all = guard.iter_mut().flat_map(HashMap::drain);
+            all.map(|(_, v)| v).collect()
         };
         for s in stream_arcs {
             let mut inner = s.lock();
@@ -367,7 +378,7 @@ impl SessionShared {
     /// Takes `inner` out of the table. The entry may belong to a newer stream by now: a remote can
     /// use an id again once it has reset the stream.
     fn remove_stream(&self, stream_id: u32, inner: &Arc<Mutex<StreamInner>>) {
-        let mut streams = self.streams.lock();
+        let streams = &mut self.streams.lock()[side(stream_id)];
         if streams
             .get(&stream_id)
             .is_some_and(|cur| Arc::ptr_eq(cur, inner))
@@ -402,7 +413,7 @@ impl YamuxSession {
         };
 
         let shared = Arc::new(SessionShared {
-            streams: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
+            streams: Mutex::with_rank(Default::default(), lock_rank::L5),
             pings: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             data_waiters: Mutex::with_rank(Vec::new(), lock_rank::L6),
             pending_grants: Mutex::with_rank(
@@ -470,13 +481,16 @@ impl YamuxSession {
         }
 
         let inner = Arc::new(Mutex::with_rank(StreamInner::new(), lock_rank::L6));
-        let mut streams = self.shared.streams.lock();
-        if streams.len() >= MAX_ACTIVE_STREAMS {
-            return Err(YamuxError::TooManyStreams);
-        }
-        let id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        streams.insert(id, Arc::clone(&inner));
-        drop(streams);
+        let id = {
+            let next_id = &self.shared.next_stream_id;
+            let streams = &mut self.shared.streams.lock()[side(next_id.load(Ordering::Relaxed))];
+            if streams.len() >= MAX_ACTIVE_STREAMS {
+                return Err(YamuxError::TooManyStreams);
+            }
+            let id = next_id.fetch_add(2, Ordering::Relaxed);
+            streams.insert(id, Arc::clone(&inner));
+            id
+        };
 
         permit.send(YamuxFrame {
             frame_type: TYPE_WINDOW_UPDATE,
@@ -508,10 +522,10 @@ impl YamuxSession {
         self.shared.go_away_received.load(Ordering::Acquire)
     }
 
-    /// Streams that take up one of the session's [`MAX_ACTIVE_STREAMS`] slots.
+    /// Streams that take up a slot, whichever side has opened them.
     #[cfg(test)]
     pub(crate) fn active_streams(&self) -> usize {
-        self.shared.streams.lock().len()
+        self.shared.streams.lock().iter().map(HashMap::len).sum()
     }
 
     /// Accepts the next inbound peer-opened Yamux stream, returning `None` when the session closes.
@@ -719,7 +733,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     }
 
                     let maybe_new = {
-                        let mut streams = shared.streams.lock();
+                        let streams = &mut shared.streams.lock()[side(stream_id)];
                         if streams.contains_key(&stream_id) {
                             None
                         } else if streams.len() >= MAX_ACTIVE_STREAMS {
@@ -763,7 +777,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
                     }
                 }
 
-                let stream_opt = shared.streams.lock().get(&stream_id).cloned();
+                let stream_opt = shared.streams.lock()[side(stream_id)]
+                    .get(&stream_id)
+                    .cloned();
                 let Some(stream_arc) = stream_opt else {
                     // As in go-yamux, what arrives for a stream that has ended or was refused is
                     // read and dropped, and grants no window. An RST could overtake the last
@@ -1367,6 +1383,53 @@ mod tests {
         session.close().await;
     }
 
+    /// go-libp2p counts the streams of each side apart: a remote that takes all of its own does not
+    /// keep us from opening ours, nor the other way round.
+    #[tokio::test]
+    async fn yamux_each_side_has_its_own_stream_limit() {
+        for role in [YamuxRole::Client, YamuxRole::Server] {
+            let (io, raw) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(io);
+            let (mut rr, mut rw) = tokio::io::split(raw);
+            let session = YamuxSession::new(r, w, role);
+            let frames = tokio::spawn(async move {
+                let mut refused = Vec::new();
+                loop {
+                    let (kind, flags, id, _) = raw_read(&mut rr).await;
+                    if flags & FLAG_RST != 0 {
+                        refused.push(id);
+                    }
+                    if kind == TYPE_PING {
+                        return refused;
+                    }
+                }
+            });
+            let first = if role == YamuxRole::Client { 2 } else { 1 };
+            let theirs = |i: usize| first + i as u32 * 2;
+            let mut held = Vec::new();
+            for i in 0..MAX_ACTIVE_STREAMS {
+                raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, theirs(i), &[]).await;
+                held.push(session.accept_stream().await.unwrap());
+            }
+            for _ in 0..MAX_ACTIVE_STREAMS {
+                held.push(session.open_stream().await.expect("our own streams"));
+            }
+            assert_eq!(session.active_streams(), 2 * MAX_ACTIVE_STREAMS);
+            let more = session.open_stream().await;
+            assert!(matches!(more, Err(YamuxError::TooManyStreams)));
+
+            let over = theirs(MAX_ACTIVE_STREAMS);
+            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, over, &[]).await;
+            // A stream of theirs that ends makes room for one of theirs, whatever we have open.
+            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_RST, theirs(0), &[]).await;
+            raw_frame(&mut rw, TYPE_WINDOW_UPDATE, FLAG_SYN, over + 2, &[]).await;
+            raw_frame(&mut rw, TYPE_PING, FLAG_SYN, 0, &[]).await;
+            assert_eq!(frames.await.unwrap(), [over]);
+            assert_eq!(session.accept_stream().await.unwrap().id(), over + 2);
+            session.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn yamux_transfers_over_256kib_both_directions_without_deadlock() {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1597,7 +1660,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                client.shared.streams.lock().len(),
+                client.active_streams(),
                 3,
                 "cancelled open_stream() futures must leak 0 stream-table entries"
             );
@@ -1814,7 +1877,7 @@ mod tests {
                 "open_stream on a closed session must fail, got {res:?}"
             );
             assert!(
-                client.shared.streams.lock().len() <= 1,
+                client.active_streams() <= 1,
                 "no stream may be inserted into a closed session"
             );
             client.close().await;
