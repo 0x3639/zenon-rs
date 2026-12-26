@@ -3682,7 +3682,8 @@ impl RpcService for SlowProbe {
 }
 
 /// Matches Go `net/http` on client half-close (`FIN`):
-/// 1. 50 concurrent half-closed single JSON-RPC calls ALL receive their full 200 JSON reply.
+/// 1. 50 concurrent half-closed single JSON-RPC calls, which do not look at their context, ALL
+///    receive their full 200 JSON reply.
 /// 2. A half-closed 3-call batch cancels its request context on `FIN`: call #1 finishes and
 ///    is returned as a 1-answer JSON array, while calls #2 and #3 never start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
