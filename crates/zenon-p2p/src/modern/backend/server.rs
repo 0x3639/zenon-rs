@@ -1485,46 +1485,33 @@ impl ModernBackend {
             }
         }
 
-        // go-libp2p opens no stream before the Identify exchange is over (`Host.NewStream`). There
-        // is no mark for our handshake until then, so the peer's own stream is still welcome.
-        if let Some(session) = server.session(&info.id) {
-            let identified = tokio::time::timeout_at(deadline, session.identified()).await;
-            if let Err(err) = identified {
-                let connected = self.peer_mu.read().has_peer_or_inbound(key);
-                return if connected {
-                    Ok(())
-                } else {
-                    Err(timed_out(err))
-                };
-            }
-        }
+        let open = handles.transport.open_zenon_stream(&info.id);
+        let rw = tokio::time::timeout_at(deadline, open)
+            .await
+            .map_err(timed_out)??;
 
-        let mark = {
-            let mut pt = self.peer_mu.write();
-            if pt.shutting_down {
-                return Err(P2pError::ServerStopped);
+        // There was no mark for our handshake until now, so the peer's own stream was still
+        // welcome. Ours goes on beside it only if the peer has the rule that picks one of them.
+        let mut tie_break = server.known_protocols(&info.id).tie_break;
+        let mut learned = false;
+        let mark = loop {
+            {
+                let mut pt = self.peer_mu.write();
+                if pt.shutting_down {
+                    return Err(P2pError::ServerStopped);
+                }
+                if tie_break || !pt.has_peer_or_inbound(key) {
+                    *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
+                    break self.mark(key, MarkKind::OutboundHandshake);
+                }
             }
-            let ours_wins = ours_wins && server.known_protocols(&info.id).tie_break;
-            let yields = match pt.peer_map.get(key) {
-                Some(old) => !(ours_wins && old.can_be_superseded(false, true, Instant::now())),
-                None => pt.inbound_handshaking.contains_key(key) && !ours_wins,
-            };
-            if yields {
+            if learned {
+                rw.reset_and_drop().await;
                 return Ok(());
             }
-            *pt.outbound_handshaking.entry(key.to_owned()).or_default() += 1;
-            self.mark(key, MarkKind::OutboundHandshake)
-        };
-        let opened = async {
-            let open = handles.transport.open_zenon_stream(&info.id);
-            tokio::time::timeout_at(deadline, open)
-                .await
-                .map_err(timed_out)?
-        };
-        let rw = match opened.await {
-            Ok(rw) => rw,
-            Err(_) if self.peer_mu.read().has_peer_or_inbound(key) => return Ok(()),
-            Err(err) => return Err(err),
+            let conn = rw.meta().conn.as_slice();
+            tie_break = handles.learn_tie_break(&info.id, conn).await;
+            learned = true;
         };
         let role = StreamRole::Outbound { claim };
         self.setup_stream(handles, rw, info.id, expected_id, mark, role)

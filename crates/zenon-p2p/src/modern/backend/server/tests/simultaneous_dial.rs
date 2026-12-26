@@ -640,7 +640,7 @@ async fn a_dial_does_not_wait_for_identify_of_a_connected_peer() {
 }
 
 /// `Host.NewStream` waits for Identify, and the peer may open a stream of its own until then. Ours
-/// is only opened if it can still replace that one.
+/// is only used if it can still replace that one.
 #[tokio::test]
 async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
     let (low, high) = low_high();
@@ -665,12 +665,46 @@ async fn a_peer_may_connect_while_a_dial_waits_for_identify() {
             raw.shake(rw).await;
             let reason = disc_reason(&theirs).await;
             assert_eq!(reason, Some(DiscReason::ALREADY_CONNECTED));
+        } else {
+            let mut stream = session.accept_stream().await.unwrap();
+            let read = tokio::io::AsyncReadExt::read_u8(&mut stream).await;
+            let err = read.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         }
         dial.await.unwrap().unwrap();
         assert_eq!(adopted(&srv, &raw).unwrap().inbound, !marker);
         assert!(!backing_off(&srv, &raw));
         srv.stop_server().await;
     }
+}
+
+/// A stream that cannot be opened counts as a failed dial, even if the peer has connected to us
+/// meanwhile.
+#[tokio::test]
+async fn a_dial_without_a_stream_has_failed_even_if_the_peer_connected() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&low).await;
+    let raw = RawHost::with_key(high, false).await;
+    let (session, mut identify) = slow_connection(&raw, &srv).await;
+    let dial = start_dial(&srv, &raw);
+    // Without `/znn/eth/1` in the answer, the stream has to be negotiated.
+    serve_identify(&mut identify, &identify_info(&raw, &[]))
+        .await
+        .unwrap();
+    let ours = tokio::time::timeout(WAIT, session.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let theirs = open_on(&session).await;
+    raw.shake(&theirs).await;
+    wait_for_peers(&srv, 1, WAIT).await;
+    assert!(!backing_off(&srv, &raw));
+    ours.reset();
+    assert!(dial.await.unwrap().is_err());
+    assert!(adopted(&srv, &raw).unwrap().inbound);
+    assert!(backing_off(&srv, &raw));
+    srv.stop_server().await;
 }
 
 /// A dial that fails after the peer has connected to us succeeds with that connection
