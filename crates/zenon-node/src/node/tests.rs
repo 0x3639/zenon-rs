@@ -2732,13 +2732,15 @@ fn test_new_node_fails_when_data_dir_locked() {
     let err = Node::new(cfg)
         .err()
         .expect("Node::new must fail when dataDir is locked");
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "node: data directory is already locked by another process: {}",
-            dir.path().join(".lock").display()
-        )
+    let reason = format!(
+        "node: data directory is already locked by another process: {}",
+        dir.path().join(".lock").display()
     );
+    assert_eq!(err.to_string(), reason);
+    // The path of the lock is joined as in Go, also for a directory like `.`.
+    let same_dir = dir.path().join(".").to_string_lossy().into_owned();
+    let err = crate::node::node::open_data_dir_lock(&same_dir).expect_err("locked");
+    assert_eq!(err.to_string(), reason);
     drop(held);
 }
 
@@ -2818,7 +2820,8 @@ fn unreadable_network_key_is_not_replaced() {
     assert_eq!(fs::read(&key).unwrap(), generated);
 }
 
-/// go-zenon-v1 also makes a data directory private that was there before.
+/// go-zenon-v1 also makes a data directory private that was there before. The lock file is private
+/// from the start.
 #[cfg(unix)]
 #[test]
 fn data_dir_becomes_private() {
@@ -2826,8 +2829,9 @@ fn data_dir_becomes_private() {
     let dir = scratch_dir();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let _lock = crate::node::node::open_data_dir_lock(dir.path().to_str().unwrap()).unwrap();
-    let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(dir.path()), 0o700);
+    assert_eq!(mode(&dir.path().join(".lock")), 0o600);
 }
 
 // ---------------------------------------------------------------------------

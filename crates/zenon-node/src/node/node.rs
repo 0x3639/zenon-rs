@@ -19,7 +19,7 @@ use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
 use zenon_common::go_fmt::go_quote;
-use zenon_common::go_fs::go_mkdir_all_0700;
+use zenon_common::go_fs::{go_filepath_join, go_mkdir_all_0700};
 use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
@@ -548,7 +548,8 @@ pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<DirLock, NodeError> 
         "successfully ensured DataPath exists"
     );
 
-    match DirLock::acquire(dir, DATA_DIR_LOCK_FILE) {
+    let lock_file = go_filepath_join(data_path, DATA_DIR_LOCK_FILE);
+    match DirLock::acquire_private(lock_file.clone().into()) {
         Ok(lock) => {
             #[cfg(unix)]
             {
@@ -564,7 +565,7 @@ pub(crate) fn open_data_dir_lock(data_path: &str) -> Result<DirLock, NodeError> 
                 reason = %err,
                 "unable to acquire file-lock"
             );
-            Err(convert_dir_lock_error(err, &dir.join(DATA_DIR_LOCK_FILE)))
+            Err(convert_dir_lock_error(err, Path::new(&lock_file)))
         }
     }
 }

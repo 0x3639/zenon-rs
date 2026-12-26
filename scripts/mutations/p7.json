@@ -906,5 +906,23 @@
     "package": "zenon-app",
     "lib": true,
     "test": "config::tests::startup_settings_match_go_v1"
+  },
+  {
+    "name": "node_data_dir_lock_is_open_to_others",
+    "file": "crates/zenon-common/src/fs_lock.rs",
+    "find": "mode(&mut options, 0o600);",
+    "replace": "mode(&mut options, 0o644);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::data_dir_becomes_private"
+  },
+  {
+    "name": "node_data_dir_lock_path_is_not_cleaned",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "    let lock_file = go_filepath_join(data_path, DATA_DIR_LOCK_FILE);\n",
+    "replace": "    let _ = go_filepath_join;\n    let lock_file = format!(\"{data_path}/{DATA_DIR_LOCK_FILE}\");\n",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::test_new_node_fails_when_data_dir_locked"
   }
 ]

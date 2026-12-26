@@ -738,7 +738,7 @@ New tests for the joined paths and the files of the data directory: `zenon-app` 
 
 `p7.json` has `p2p_directory_of_a_corrupt_{node,peer}_database_is_moved_aside`.
 
-The default data directory is compared with the real `go-zenon-v1` for every system: `zenon-node` `node::defaults::tests::default_data_dirs_match_go_v1` (`tests/fixtures/go_v1_default_data_paths.json`), with three mutations in `p7.json`. An empty `DataPath` is refused, no longer a node without a lock: `node::tests::unusable_data_dir_is_reported_with_its_path`.
+The default data directory is compared with the real `go-zenon-v1` for every system: `zenon-node` `node::defaults::tests::default_data_dirs_match_go_v1` (`tests/fixtures/go_v1_default_data_paths.json`), with three mutations in `p7.json`. An empty `DataPath` is refused, no longer a node without a lock: `node::tests::unusable_data_dir_is_reported_with_its_path`. The path and the mode of the lock file are checked by `test_new_node_fails_when_data_dir_locked` and `data_dir_becomes_private`, each with a mutation.
 
 The config file is compared with the real `go-zenon-v1` as well: `zenon-node` `node::config::tests::config_files_are_read_like_go_v1` reads `574` files and checks all settings or the error (`tests/fixtures/go_v1_config_overlay.json`). `cache_sizes_reach_the_store` next to it and `zenon-app` `libznn::tests::host_config_is_read_like_go_v1` are new too. `p7.json` has nine mutations for them.
 
