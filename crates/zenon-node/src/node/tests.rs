@@ -20,7 +20,7 @@ use zenon_common::fs_lock::{DirLock, FileLockError, ScratchDir};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::Address;
 use zenon_consensus::Consensus;
-use zenon_p2p::{discover::Node as P2pNode, P2pError, Peer, Server as P2pServer};
+use zenon_p2p::{discover::Node as P2pNode, P2pBackend, P2pError, Peer, Server as P2pServer};
 use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{Broadcaster, ProtocolManager};
 use zenon_vm::verifier::Verifier;
@@ -2743,20 +2743,21 @@ fn producer_key_is_the_one_of_the_address() {
 /// Limits as large as go-zenon-v1 takes them, where a semaphore cannot count that far.
 #[tokio::test]
 async fn node_starts_with_the_largest_limits() {
-    let dir = scratch_dir();
     let mut cfg = default_node_config();
-    cfg.data_path = dir.path().to_string_lossy().into_owned();
     (cfg.net.listen_host, cfg.net.listen_port) = ("127.0.0.1".into(), 0);
     (cfg.net.seeders, cfg.net.bootstrap_peers) = (Vec::new(), Vec::new());
     cfg.net.nat_port_map = false;
     (cfg.net.max_peers, cfg.net.max_pending_peers) = (i64::MAX, i64::MAX);
+    (cfg.net.min_peers, cfg.net.min_connected_peers) = (i64::MAX, i64::MAX);
+    (cfg.shared_cache_bytes, cfg.hot_cache_bytes) = (i64::MAX, i64::MAX);
     (cfg.rpc.http_host, cfg.rpc.http_port) = ("127.0.0.1".into(), 0);
     (cfg.rpc.ws_host, cfg.rpc.ws_port) = ("127.0.0.1".into(), 0);
-    (cfg.rpc.enable_http, cfg.rpc.enable_ws) = (true, true);
     cfg.rpc.max_http_connections = i64::MAX;
     cfg.rpc.max_ws_connections = i64::MAX;
+    cfg.rpc.max_ws_connections_per_ip = i64::MAX;
     cfg.rpc.max_concurrent_http_requests = i64::MAX;
-    cfg.normalize();
+    cfg.rpc.max_subscriptions = i64::MAX;
+    cfg.rpc.max_subscriptions_per_conn = i64::MAX;
 
     let net = cfg.make_net_config();
     for slots in [
@@ -2770,12 +2771,20 @@ async fn node_starts_with_the_largest_limits() {
         assert_eq!(slots, tokio::sync::Semaphore::MAX_PERMITS);
     }
 
-    let node = Node::new(cfg).unwrap();
-    node.start().await.unwrap();
-    assert!(tokio::net::TcpStream::connect(node.http.listen_addr())
-        .await
-        .is_ok());
-    node.stop().await.unwrap();
+    // Both servers on one listener, and WebSocket on its own.
+    for (backend, http) in [(P2pBackend::LEGACY, true), (P2pBackend::LIBP2P, false)] {
+        let dir = scratch_dir();
+        cfg.data_path = dir.path().to_string_lossy().into_owned();
+        cfg.net.p2p_backend = backend.into();
+        (cfg.rpc.enable_http, cfg.rpc.enable_ws) = (http, true);
+        let node = Node::new(cfg.clone()).unwrap();
+        node.start().await.unwrap();
+        let server = if http { &node.http } else { &node.ws };
+        assert!(tokio::net::TcpStream::connect(server.listen_addr())
+            .await
+            .is_ok());
+        node.stop().await.unwrap();
+    }
 }
 
 #[test]

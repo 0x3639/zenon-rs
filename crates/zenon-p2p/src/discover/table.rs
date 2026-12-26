@@ -275,7 +275,7 @@ impl Table {
             buckets.swap(i, j);
         }
 
-        let mut out = Vec::with_capacity(max_count);
+        let mut out = Vec::new();
         let mut j = 0usize;
         while out.len() < max_count && !buckets.is_empty() {
             let n = buckets[j].remove(0);
@@ -767,6 +767,19 @@ mod tests {
 
     fn count_id(ids: &[NodeId], id: NodeId) -> usize {
         ids.iter().filter(|&&x| x == id).count()
+    }
+
+    /// The count comes from `Net.MinConnectedPeers`, which has no upper limit.
+    #[tokio::test]
+    async fn random_nodes_of_any_count() {
+        let (tr, _started_rx, _release_tx) = HeldPingTransport::new(1);
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303);
+        let tab = Table::new(tr, test_node_id(), local, "");
+        tab.state.lock().buckets[0].entries = full_bucket_entries();
+        for (count, want) in [(0, 0), (3, 3), (usize::MAX, BUCKET_SIZE)] {
+            assert_eq!(tab.read_random_nodes(count).len(), want);
+        }
+        tab.close().await;
     }
 
     /// Port of Go `TestPingReplaceRestoresRecordDeletedDuringRefresh`.

@@ -685,8 +685,8 @@
   {
     "name": "node_producer_key_is_the_one_of_the_index",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "        if key_pair.address != address {",
-    "replace": "        if false {",
+    "find": "        if key_pair.address == address {",
+    "replace": "        if true {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::producer_key_is_the_one_of_the_address"
@@ -694,7 +694,7 @@
   {
     "name": "node_limits_exceed_what_a_semaphore_counts",
     "file": "crates/zenon-node/src/node/config.rs",
-    "find": "    (limit as usize).min(Semaphore::MAX_PERMITS)",
+    "find": "    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)",
     "replace": "    limit as usize",
     "package": "zenon-node",
     "lib": true,
@@ -708,6 +708,24 @@
     "package": "zenon-p2p",
     "lib": true,
     "test": "switcher::server::tests::p2p_backend_in_any_case_and_with_spaces"
+  },
+  {
+    "name": "p2p_max_peers_of_zero_allows_no_peer",
+    "file": "crates/zenon-p2p/src/switcher/server.rs",
+    "find": "            cfg.max_peers = DEFAULT_MAX_PEERS;",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "switcher::server::tests::zero_max_peers_is_the_default"
+  },
+  {
+    "name": "p2p_random_nodes_reserve_the_asked_count",
+    "file": "crates/zenon-p2p/src/discover/table.rs",
+    "find": "        let mut out = Vec::new();\n        let mut j = 0usize;",
+    "replace": "        let mut out = Vec::with_capacity(max_count);\n        let mut j = 0usize;",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::table::tests::random_nodes_of_any_count"
   },
   {
     "name": "p2p_directory_of_a_corrupt_node_database_is_moved_aside",

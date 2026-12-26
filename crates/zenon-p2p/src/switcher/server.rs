@@ -29,7 +29,7 @@ use zenon_common::logs::targets;
 use zenon_common::{zerror, zinfo, zwarn};
 
 use super::oracle::SporkOracle;
-use crate::config::P2pBackend;
+use crate::config::{P2pBackend, DEFAULT_MAX_PEERS};
 use crate::discover::{Node, NodeId};
 use crate::legacy::{LegacyServerConfig, LegacyServerHandle};
 use crate::message::BoxFuture;
@@ -139,6 +139,9 @@ impl SwitcherServer {
         if let Some(backend) = cfg.p2p_backend.normalized() {
             cfg.p2p_backend = backend;
         }
+        if cfg.max_peers == 0 {
+            cfg.max_peers = DEFAULT_MAX_PEERS;
+        }
         let activation_notify = cfg
             .activation_notify
             .clone()
@@ -177,13 +180,6 @@ impl SwitcherServer {
         let mut state = self.lifecycle.lock().await;
         if state.stop_token.is_some() {
             return Err(P2pError::other("switcher: server already started"));
-        }
-
-        if self.cfg.max_peers == 0 {
-            return Err(P2pError::other(format!(
-                "switcher: MaxPeers must be > 0 (got {})",
-                self.cfg.max_peers
-            )));
         }
 
         match self.cfg.p2p_backend.as_str() {
@@ -1135,14 +1131,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_rejects_zero_max_peers() {
+    async fn zero_max_peers_is_the_default() {
         let oracle = FakeOracle::new(false);
-        let (srv, legacy_mock, libp2p_mock) = new_mock_server_with(Some(oracle), |cfg| {
+        let (srv, legacy_mock, _) = new_mock_server_with(Some(oracle), |cfg| {
             cfg.max_peers = 0;
         });
-        assert!(srv.start_server().await.is_err());
-        assert!(!legacy_mock.is_started());
-        assert!(!libp2p_mock.is_started());
+        assert_eq!(srv.cfg.max_peers, DEFAULT_MAX_PEERS);
+        srv.start_server().await.expect("start");
+        assert!(legacy_mock.is_started());
+        srv.stop_server().await;
     }
 
     #[tokio::test]

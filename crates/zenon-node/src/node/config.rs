@@ -461,14 +461,16 @@ impl Config {
             let address = go_quote(&producer.address);
             NodeError::Other(format!("node: invalid Producer.Address {address}: {err}"))
         })?;
-        let mut key_pair = derive()?;
-        if key_pair.address != address {
-            (key_pair, _) = key_store.find_address(address).map_err(|err| {
-                NodeError::Other(format!(
-                    "node: producer address {address} not found in keyfile: {err}"
-                ))
-            })?;
+        let key_pair = derive()?;
+        if key_pair.address == address {
+            return Ok(Some(key_pair));
         }
+        drop(key_pair);
+        let (key_pair, _) = key_store.find_address(address).map_err(|err| {
+            NodeError::Other(format!(
+                "node: producer address {address} not found in keyfile: {err}"
+            ))
+        })?;
         Ok(Some(key_pair))
     }
 
@@ -527,7 +529,7 @@ impl Config {
 
 /// A configured limit, as far as a semaphore can count.
 fn slots(limit: i64) -> usize {
-    (limit as usize).min(Semaphore::MAX_PERMITS)
+    (limit.max(0) as usize).min(Semaphore::MAX_PERMITS)
 }
 
 /// Strips at most one enclosing bracket pair from a pre-bracketed IPv6 literal, rejecting
