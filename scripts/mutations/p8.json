@@ -74,13 +74,13 @@
     "test": "modern::tests::half_closed_peer_session_is_closed_cleanly"
   },
   {
-    "name": "p8a_dial_evicts_oldest_displaced_session",
+    "name": "p8a_sessions_per_peer_cap",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "            while list.len() > MAX_SESSIONS_PER_PEER {",
-    "replace": "            while list.len() > MAX_SESSIONS_PER_PEER + 8 {",
+    "find": "                if list.len() >= MAX_SESSIONS_PER_PEER {",
+    "replace": "                if list.len() > MAX_SESSIONS_PER_PEER {",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::dial_enforces_max_peers_and_closes_displaced_session"
+    "test": "modern::tests::dial_enforces_max_peers_and_connections_per_peer"
   },
   {
     "name": "p8a_inbound_per_ip_cap",
@@ -416,13 +416,13 @@
     "test": "modern::protocols::tests::identify_and_kad_decode_cap_addr_bytes_and_protocol_count"
   },
   {
-    "name": "p8f_admit_session_emits_connected_before_eviction_close",
+    "name": "p8f_admit_session_emits_connected_under_the_table_lock",
     "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "                self.emit(ModernEvent::Connected {\n                    peer_id: session.remote_peer_id.clone(),\n                    remote_addr: session.remote_addr,\n                    local_addr: session.local_addr,\n                    inbound: session.inbound,\n                    first,\n                });\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }",
-    "replace": "                let _ = first;\n                Ok(evicted)\n            }\n        };\n        let evicted = match admitted {\n            Ok(list) => list,\n            Err(err) => {\n                session.close().await;\n                return Err(err);\n            }\n        };\n        if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        for old in evicted {\n            old.close().await;\n        }\n        self.emit(ModernEvent::Connected {\n            peer_id: session.remote_peer_id.clone(),\n            remote_addr: session.remote_addr,\n            local_addr: session.local_addr,\n            inbound: session.inbound,\n            first: false,\n        });",
+    "find": "                    self.emit(ModernEvent::Connected {\n                        peer_id: session.remote_peer_id.clone(),\n                        remote_addr: session.remote_addr,\n                        local_addr: session.local_addr,\n                        inbound: session.inbound,\n                        first,\n                    });\n                    Ok(())\n                }\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        admitted\n",
+    "replace": "                    let _ = first;\n                    Ok(())\n                }\n            }\n        };\n        if admitted.is_err() {\n            session.close().await;\n        } else if !session.local_addr.ip().is_unspecified() {\n            self.interface_ips.write().insert(session.local_addr.ip());\n        }\n        if admitted.is_ok() {\n            tokio::time::sleep(Duration::from_millis(100)).await;\n            self.emit(ModernEvent::Connected {\n                peer_id: session.remote_peer_id.clone(),\n                remote_addr: session.remote_addr,\n                local_addr: session.local_addr,\n                inbound: session.inbound,\n                first: true,\n            });\n        }\n        admitted\n",
     "package": "zenon-p2p",
     "lib": true,
-    "test": "modern::tests::admit_session_emits_connected_before_eviction_close_and_disconnected"
+    "test": "modern::tests::admit_session_emits_connected_before_disconnected"
   },
   {
     "name": "p8f_driver_identified_checks_record_guard",

@@ -131,7 +131,7 @@ async fn inbound_max_peers_refuses_extra_peer() {
 
 /// Carry-over: `dial()` enforces `max_peers` and closes a session it displaces cleanly.
 #[tokio::test]
-async fn dial_enforces_max_peers_and_closes_displaced_session() {
+async fn dial_enforces_max_peers_and_connections_per_peer() {
     let dialer = bind(
         ed(),
         ModernConfig {
@@ -143,33 +143,19 @@ async fn dial_enforces_max_peers_and_closes_displaced_session() {
     let t1 = bind(ed(), ModernConfig::default()).await;
     let t2 = bind(ed(), ModernConfig::default()).await;
 
-    // Repeated dials to the same peer keep at most MAX_SESSIONS_PER_PEER sessions and close
-    // the oldest one cleanly.
-    let s1 = dialer
-        .dial(t1.listen_addr(), Some(t1.local_peer_id()))
-        .await
-        .unwrap();
-    let s2 = dialer
-        .dial(t1.listen_addr(), Some(t1.local_peer_id()))
-        .await
-        .unwrap();
-    assert!(!s1.is_closed());
-    let s3 = dialer
-        .dial(t1.listen_addr(), Some(t1.local_peer_id()))
-        .await
-        .unwrap();
-    assert!(s1.is_closed(), "displaced oldest session must be closed");
-    assert!(!s2.is_closed() && !s3.is_closed());
-    assert_eq!(
-        dialer
-            .shared
-            .peers
-            .lock()
-            .get(t1.local_peer_id())
-            .map(Vec::len),
-        Some(MAX_SESSIONS_PER_PEER)
-    );
-    assert!(s3.ping().await.is_ok());
+    // One peer may have 8 connections, as in go-libp2p. The next one is refused; those in use
+    // stay.
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        let dial = dialer.dial(t1.listen_addr(), Some(t1.local_peer_id()));
+        sessions.push(dial.await.unwrap());
+    }
+    let ninth = dialer.dial(t1.listen_addr(), Some(t1.local_peer_id()));
+    assert!(matches!(ninth.await, Err(ModernError::TooManyConnections)));
+    for session in &sessions {
+        assert!(session.ping().await.is_ok());
+    }
+    assert_eq!(dialer.sessions(t1.local_peer_id()).len(), 8);
 
     // A second distinct peer exceeds max_peers = 1.
     let err = match dialer
@@ -590,12 +576,11 @@ async fn half_closed_peer_session_is_closed_cleanly() {
     server.stop().await;
 }
 
-/// R1 regression: `admit_session` emits `Connected` under `peers` BEFORE closing any evicted
-/// session (and `remove_session` emits `Disconnected` under `peers`), so a peer's final
-/// `Disconnected` can never arrive before an earlier `Connected` even when closing the evicted
-/// session stalls on a non-reading remote.
+/// R1 regression: `admit_session` emits `Connected` and `remove_session` emits `Disconnected`
+/// while `peers` is held, so that a session which ends as soon as it is in the table never leaves
+/// a `Connected` as the peer's last event.
 #[tokio::test]
-async fn admit_session_emits_connected_before_eviction_close_and_disconnected() {
+async fn admit_session_emits_connected_before_disconnected() {
     let (server, mut events) = ModernServer::bind_with_events(
         "127.0.0.1:0".parse().unwrap(),
         ed(),
@@ -603,78 +588,37 @@ async fn admit_session_emits_connected_before_eviction_close_and_disconnected() 
     )
     .await
     .unwrap();
-    let peer_id_key = ed();
-    let remote_peer_id = peer_id_key.peer_id();
-    let remote_public_key = peer_id_key.public_key();
-
-    let mk_session = |port: u16, stall_remote: bool| {
-        let (srv_io, remote_io) = tokio::io::duplex(if stall_remote { 16 } else { 4096 });
-        let (sr, sw) = tokio::io::split(srv_io);
-        let yamux = Arc::new(YamuxSession::new(sr, sw, YamuxRole::Server));
-        let session = ModernPeerSession::new(
-            (remote_peer_id.clone(), remote_public_key.clone()),
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            server.listen_addr(),
-            true,
-            yamux,
-        );
-        (session, remote_io)
+    let remote = ed();
+    let (srv_io, _remote_io) = tokio::io::duplex(4096);
+    let (sr, sw) = tokio::io::split(srv_io);
+    let session = ModernPeerSession::new(
+        (remote.peer_id(), remote.public_key()),
+        SocketAddr::from(([127, 0, 0, 1], 41_001)),
+        server.listen_addr(),
+        true,
+        Arc::new(YamuxSession::new(sr, sw, YamuxRole::Server)),
+    );
+    let admit = {
+        let (shared, session) = (Arc::clone(&server.shared), Arc::clone(&session));
+        tokio::spawn(async move { shared.admit_session(&session).await })
     };
-
-    // Admit MAX_SESSIONS_PER_PEER sessions; the oldest (`s1`) has a tiny duplex buffer with an
-    // unread remote end, and we enqueue a stream write so its GoAway flush stalls inside close().
-    let (s1, _keep_remote1_unread) = mk_session(41_001, true);
-    {
-        let mut st = s1.yamux.open_stream().await.unwrap();
-        let _ = tokio::io::AsyncWriteExt::write(&mut st, &[0xAB; 64]).await;
-    }
-    let (s2, _remote2) = mk_session(41_002, false);
-    server.shared.admit_session(&s1).await.unwrap();
-    server.shared.admit_session(&s2).await.unwrap();
-    // Drain the first two Connected events.
-    for _ in 0..2 {
-        assert!(matches!(
-            events.recv().await,
-            Some(ModernEvent::Connected { .. })
-        ));
-    }
-
-    // Admit s3 (evicting stalled s1). While s1.close() is stalling, drop s2 and s3 so
-    // remove_session emits the peer's final Disconnected concurrently.
-    let (s3, _remote3) = mk_session(41_003, false);
-    let shared_for_admit = Arc::clone(&server.shared);
-    let s3_for_admit = Arc::clone(&s3);
-    let admit_task =
-        tokio::spawn(async move { shared_for_admit.admit_session(&s3_for_admit).await });
-
-    // Wait until s3 is actually in the peer table (so s1 has been evicted and is closing).
-    wait_until("s3 entered peer table", || {
-        server
-            .shared
-            .newest_session(&remote_peer_id)
-            .is_some_and(|cur| Arc::ptr_eq(&cur, &s3))
+    wait_until("the session is in the peer table", || {
+        server.is_connected(&remote.peer_id())
     })
     .await;
+    session.close().await;
+    server.shared.remove_session(&session);
+    admit.await.unwrap().unwrap();
 
-    s2.close().await;
-    s3.close().await;
-    server.shared.remove_session(&s2);
-    server.shared.remove_session(&s3);
-
-    admit_task.await.unwrap().unwrap();
-
-    let mut tail = Vec::new();
-    while let Ok(ev) = events.try_recv() {
-        tail.push(ev);
-    }
-    assert!(
-        tail.len() >= 2,
-        "expected Connected(s3) followed by Disconnected, got {tail:?}"
-    );
-    assert!(
-        matches!(tail.last(), Some(ModernEvent::Disconnected { peer_id }) if *peer_id == remote_peer_id),
-        "final event for peer must be Disconnected (never Connected after Disconnected): {tail:?}"
-    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ModernEvent::Connected { first: true, .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ModernEvent::Disconnected { peer_id }) if peer_id == remote.peer_id()
+    ));
+    assert!(events.try_recv().is_err());
     server.stop().await;
 }
 

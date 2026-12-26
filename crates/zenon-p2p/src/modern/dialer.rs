@@ -128,7 +128,7 @@ pub(super) async fn dial_first(
     let mut waiting = rank(addrs);
     let slots = Arc::new(Semaphore::new(DIALS_PER_PEER));
     let mut dials = JoinSet::new();
-    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel::<SocketAddr>();
     // Public addresses that have connected get a moment to finish before others are tried.
     let mut upgrading: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut last_err = ModernError::NoAddress;
@@ -152,7 +152,7 @@ pub(super) async fn dial_first(
                 Err(err) => last_err = ModernError::Io(err.into()),
             },
             Some(addr) = connected_rx.recv() => {
-                if !is_private(SocketAddr::ip(&addr)) {
+                if !is_private(addr.ip()) {
                     upgrading.insert(addr, Instant::now() + PUBLIC_DELAY);
                 }
             }

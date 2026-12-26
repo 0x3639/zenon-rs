@@ -84,9 +84,9 @@ const KAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Kademlia lookup parallelism (`alpha`).
 pub const KAD_ALPHA: usize = 3;
 
-/// Maximum concurrent sessions kept per remote peer (simultaneous-dial tolerance); the oldest
-/// session is closed cleanly when a newer one would exceed the cap.
-pub const MAX_SESSIONS_PER_PEER: usize = 2;
+/// Sessions one peer may have at once (go-libp2p's `PeerBaseLimit.Conns`). One more is refused,
+/// so that a new connection never costs the peer a stream it is using.
+pub const MAX_SESSIONS_PER_PEER: usize = 8;
 
 /// Maximum advertised listen addresses accepted from one Identify payload.
 const MAX_IDENTIFY_LISTEN_ADDRS: usize = 16;
@@ -104,7 +104,7 @@ pub enum ModernError {
     MaxPeers,
     /// None of the peer's addresses can be dialed.
     NoAddress,
-    /// Too many connections, or too many new ones, with the remote address or its network.
+    /// Too many connections, or too many new ones, with the peer, its address or its network.
     TooManyConnections,
     /// The server was stopped.
     Stopped,
@@ -122,7 +122,7 @@ impl fmt::Display for ModernError {
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
             Self::NoAddress => f.write_str("modern p2p no dialable address"),
             Self::TooManyConnections => {
-                f.write_str("modern p2p too many connections with this address")
+                f.write_str("modern p2p too many connections with this peer or address")
             }
             Self::Stopped => f.write_str("modern p2p server stopped"),
         }
@@ -532,11 +532,11 @@ impl ServerShared {
         self.peers.lock().len()
     }
 
-    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers, emitting
-    /// `Connected` while `peers` is held (so event order strictly matches table-transition order
-    /// even when closing an evicted session stalls), and closing evicted sessions outside the lock.
+    /// Admits `session` into the peer table, enforcing `max_peers` on distinct peers and
+    /// [`MAX_SESSIONS_PER_PEER`] on this one, and emits `Connected` while `peers` is held, so that
+    /// event order strictly matches table-transition order. A refused session is closed.
     async fn admit_session(&self, session: &Arc<ModernPeerSession>) -> Result<(), ModernError> {
-        let admitted: Result<Vec<Arc<ModernPeerSession>>, ModernError> = {
+        let admitted = {
             let mut peers = self.peers.lock();
             let known = peers.contains_key(&session.remote_peer_id);
             if self.cancel.is_cancelled() {
@@ -546,40 +546,32 @@ impl ServerShared {
             } else {
                 let list = peers.entry(session.remote_peer_id.clone()).or_default();
                 list.retain(|s| !s.is_closed());
-                let first = list.is_empty();
-                let now = Instant::now();
-                self.protocols
-                    .lock()
-                    .connected(&session.remote_peer_id, now);
-                list.push(Arc::clone(session));
-                let mut evicted = Vec::new();
-                while list.len() > MAX_SESSIONS_PER_PEER {
-                    evicted.push(list.remove(0));
+                if list.len() >= MAX_SESSIONS_PER_PEER {
+                    Err(ModernError::TooManyConnections)
+                } else {
+                    let first = list.is_empty();
+                    let now = Instant::now();
+                    self.protocols
+                        .lock()
+                        .connected(&session.remote_peer_id, now);
+                    list.push(Arc::clone(session));
+                    self.emit(ModernEvent::Connected {
+                        peer_id: session.remote_peer_id.clone(),
+                        remote_addr: session.remote_addr,
+                        local_addr: session.local_addr,
+                        inbound: session.inbound,
+                        first,
+                    });
+                    Ok(())
                 }
-                self.emit(ModernEvent::Connected {
-                    peer_id: session.remote_peer_id.clone(),
-                    remote_addr: session.remote_addr,
-                    local_addr: session.local_addr,
-                    inbound: session.inbound,
-                    first,
-                });
-                Ok(evicted)
             }
         };
-        let evicted = match admitted {
-            Ok(list) => list,
-            Err(err) => {
-                session.close().await;
-                return Err(err);
-            }
-        };
-        if !session.local_addr.ip().is_unspecified() {
+        if admitted.is_err() {
+            session.close().await;
+        } else if !session.local_addr.ip().is_unspecified() {
             self.interface_ips.write().insert(session.local_addr.ip());
         }
-        for old in evicted {
-            old.close().await;
-        }
-        Ok(())
+        admitted
     }
 
     /// Removes `session` from the peer table, emitting `Disconnected` while `peers` is still held
@@ -869,9 +861,8 @@ impl ModernServer {
 
     /// Dials a remote libp2p / P2P-A peer over TCP at any of `addrs`, completing Multistream ->
     /// Noise XX -> Multistream -> Yamux v0 by `deadline`, admitting the session under `max_peers`
-    /// (closing the new session cleanly when the cap refuses it and closing any session it
-    /// displaces), and spawning the inbound substream router plus the identify-on-connect
-    /// exchange.
+    /// and [`MAX_SESSIONS_PER_PEER`] (closing the new session cleanly when a cap refuses it), and
+    /// spawning the inbound substream router plus the identify-on-connect exchange.
     pub async fn dial_any(
         &self,
         addrs: &[SocketAddr],
