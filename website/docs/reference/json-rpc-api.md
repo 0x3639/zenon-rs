@@ -82,6 +82,19 @@ A request is checked in this order, and the first check that fails answers it:
 
 An origin that is listed in `HTTPCors` may read the reply. An entry is a whole origin or `*`; patterns such as `https://*.example` match nothing.
 
+### WebSocket Connections
+
+A WebSocket connection is opened by a `GET /` with the headers of RFC 6455; any other request to the WebSocket port is answered from its head and loses its connection. A request without an `Origin` header, which no browser sends, is always served. For the others `WSOrigins` decides:
+
+| `WSOrigins` | Admits |
+|---|---|
+| empty | `http://localhost` and `http://<name of this machine>`, on any port |
+| `*` | every origin |
+| `none` | no origin |
+| `https://app.example`, `app.example`, `https://app.example:8443` | that host, with that scheme and port if the entry has them |
+
+The server sends a ping every 60 seconds and closes a connection that has sent nothing for 135 seconds, a frame that takes longer than 30 seconds, and a client that does not take a frame within 10 seconds. A message that is cut off, or that is not JSON (`-32700`), ends the connection.
+
 ## Transport
 
 The JSON-RPC server (`crates/zenon-node/src/rpc/server/`, a port of Go's `rpc/server`) runs on an in-tree pure-Tokio transport in `crates/zenon-node/src/rpc/transport/`, which replaced `axum`, `tokio-tungstenite` and `reqwest` in v2:
@@ -89,7 +102,7 @@ The JSON-RPC server (`crates/zenon-node/src/rpc/server/`, a port of Go's `rpc/se
 | Module | Role |
 |---|---|
 | `conn.rs`, `http.rs` | HTTP/1.1 server connection loop: keep-alive, chunked bodies with Go `net/http` framing rules, read/idle/write timeouts, graceful and forced shutdown, `101` upgrades |
-| `ws.rs` | RFC 6455 WebSocket framing (masking, fragmentation, control frames, size limits, UTF-8 checks), server handshake, and client `connect` |
+| `ws.rs` | RFC 6455 WebSocket framing (masking, fragmentation, control frames, size limits, read deadlines), server handshake, and client `connect` |
 | `gzip.rs` | gzip response encoding (fixed-Huffman deflate) |
 | `client.rs`, `url.rs` | Small localhost HTTP/1.1 client and `http://` / `ws://` URL parser, used by tests and the mixed-validator fuzzer |
 | `sha1.rs` | SHA-1 for the WebSocket accept key only |

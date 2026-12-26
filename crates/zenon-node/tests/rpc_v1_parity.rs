@@ -8,6 +8,8 @@
 
 #[path = "rpc_v1_parity/http.rs"]
 mod http;
+#[path = "rpc_v1_parity/ws.rs"]
+mod ws;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -65,6 +67,15 @@ struct Scenario {
 struct CommittedMomentum {
     momentum: String,
     changes: String,
+}
+
+impl CommittedMomentum {
+    fn transaction(&self) -> MomentumTransaction {
+        MomentumTransaction::new(
+            deserialize_momentum(&unhex(&self.momentum)).expect("momentum"),
+            Patch::from_dump(&unhex(&self.changes)).expect("momentum patch"),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -297,6 +308,11 @@ struct VectorNode {
 
 impl VectorNode {
     fn replay(scenario: &Scenario) -> Arc<Self> {
+        Self::replay_first(scenario, scenario.momentums.len())
+    }
+
+    /// Commits the first `momentums` of a scenario.
+    fn replay_first(scenario: &Scenario, momentums: usize) -> Arc<Self> {
         let dir = ScratchDir::new("zenon-rpc-v1").expect("scratch dir");
         let store = VersionedStore::open_mem(
             dir.path(),
@@ -312,12 +328,9 @@ impl VectorNode {
         )
         .expect("store");
 
-        let mut transactions = scenario.momentums.iter().map(|m| {
-            MomentumTransaction::new(
-                deserialize_momentum(&unhex(&m.momentum)).expect("momentum"),
-                Patch::from_dump(&unhex(&m.changes)).expect("momentum patch"),
-            )
-        });
+        let mut transactions = scenario.momentums[..momentums]
+            .iter()
+            .map(CommittedMomentum::transaction);
         let genesis = VectorGenesis {
             transaction: transactions.next().expect("genesis momentum"),
             spork_address: (!scenario.spork_address.is_empty()).then(|| {
@@ -361,6 +374,13 @@ impl VectorNode {
             subscriptions,
             _dir: dir,
         })
+    }
+
+    fn commit(&self, momentum: &CommittedMomentum) {
+        let guard = self.chain.acquire_insert("vectors");
+        self.chain
+            .add_momentum_transaction(&guard, momentum.transaction())
+            .expect("commit momentum");
     }
 
     fn apis(self: &Arc<Self>) -> Vec<Api> {

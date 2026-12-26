@@ -1,21 +1,24 @@
 //! RFC 6455 WebSocket framing, server handshake ([`WebSocketUpgrade`]) and client
 //! ([`connect`]).
 //!
-//! Enforced on read: zero RSV bits, known opcodes, client->server masking (server role) and
-//! unmasked server frames (client role), control frames `FIN` and `<= 125` bytes, continuation
-//! sequencing, the message size limit (`1009`), UTF-8 text (`1007`) and well-formed close
-//! payloads. Writers never fragment; client writers mask every frame.
+//! Frames are read and refused as go-zenon-v1 does (`internal/rpc/ws.go`): zero RSV bits, masking
+//! by the client only, whole control frames of `<= 125` bytes, the message size limit (`1009`),
+//! then continuation sequencing and known data opcodes. Text need not be UTF-8, and what a close
+//! frame says does not matter. Writers never fragment; client writers mask every frame.
+//! `testdata/vectors/rpc_v1_ws.json` pins what a client sees.
 
 use std::fmt;
+use std::future::Future;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use zenon_common::encoding::base64::encode_base64;
 use zenon_common::rand::WyRand;
 
 use super::client::read_response_head;
-use super::http::{header, BoxFuture, HeaderMap, Method, Request, Response, StatusCode};
+use super::http::{header, BoxFuture, HeaderMap, Response, StatusCode};
 use super::sha1::sha1;
-use super::url::{parse_url, Scheme};
+use super::url::{equal_fold, parse_url, Scheme};
 use super::{BoxedIo, Upgraded};
 
 /// RFC 6455 §1.3 handshake GUID.
@@ -24,8 +27,15 @@ pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const CLOSE_NORMAL: u16 = 1000;
 pub const CLOSE_GOING_AWAY: u16 = 1001;
 pub const CLOSE_PROTOCOL_ERROR: u16 = 1002;
-pub const CLOSE_INVALID_PAYLOAD: u16 = 1007;
 pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+
+/// How long a server waits for the next frame: two ping intervals and some grace. A client that is
+/// still there answers a ping in that time.
+pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(135);
+/// How long a client may take to send the rest of a frame.
+pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Memory given to a payload before any of it has arrived. It grows with what does arrive.
+const INITIAL_PAYLOAD_BYTES: usize = 64 * 1024;
 
 const OP_CONTINUATION: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
@@ -36,11 +46,8 @@ const OP_PONG: u8 = 0xA;
 
 /// `Sec-WebSocket-Accept` for a client `Sec-WebSocket-Key`.
 #[must_use]
-pub fn accept_key(key: &str) -> String {
-    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
-    input.extend_from_slice(key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    encode_base64(&sha1(&input))
+pub fn accept_key(key: &[u8]) -> String {
+    encode_base64(&sha1(&[key, WS_GUID.as_bytes()].concat()))
 }
 
 /// Which side of the connection this endpoint is.
@@ -60,7 +67,7 @@ pub struct CloseFrame {
 /// One WebSocket message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Not checked when written: go-zenon-v1 repeats an id even if it is not UTF-8.
+    /// Not necessarily UTF-8.
     Text(Vec<u8>),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
@@ -159,6 +166,11 @@ impl WebSocket {
         }
     }
 
+    #[must_use]
+    pub fn role(&self) -> Role {
+        self.writer.role
+    }
+
     /// Splits into independently usable writer and reader halves.
     #[must_use]
     pub fn split(self) -> (WsWriter, WsReader) {
@@ -200,37 +212,42 @@ impl WsReader {
         Ok(())
     }
 
-    async fn read_frame(&mut self, budget: usize) -> Result<Frame, WsError> {
-        let mut hdr = [0u8; 2];
-        self.read_exact(&mut hdr).await?;
-        let fin = hdr[0] & 0x80 != 0;
-        if hdr[0] & 0x70 != 0 {
-            return Err(WsError::protocol(CLOSE_PROTOCOL_ERROR, "reserved bits set"));
+    /// Waits at most `limit` if this is the server.
+    async fn within<T>(
+        role: Role,
+        limit: Duration,
+        read: impl Future<Output = Result<T, WsError>>,
+    ) -> Result<T, WsError> {
+        match role {
+            Role::Client => read.await,
+            Role::Server => tokio::time::timeout(limit, read)
+                .await
+                .unwrap_or_else(|_| Err(WsError::Io("i/o timeout".to_owned()))),
         }
-        let opcode = hdr[0] & 0x0f;
-        if !matches!(
-            opcode,
-            OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
-        ) {
-            return Err(WsError::protocol(CLOSE_PROTOCOL_ERROR, "unknown opcode"));
+    }
+
+    async fn read_frame(&mut self) -> Result<Frame, WsError> {
+        let role = self.role;
+        let mut head = [0u8; 2];
+        Self::within(role, IDLE_READ_TIMEOUT, self.read_exact(&mut head)).await?;
+        Self::within(role, FRAME_READ_TIMEOUT, self.read_frame_after(head)).await
+    }
+
+    /// Reads the rest of the frame that begins with `head`.
+    async fn read_frame_after(&mut self, head: [u8; 2]) -> Result<Frame, WsError> {
+        let violation = |reason| Err(WsError::protocol(CLOSE_PROTOCOL_ERROR, reason));
+        let fin = head[0] & 0x80 != 0;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        if head[0] & 0x70 != 0 {
+            return violation("reserved bits set");
         }
-        let masked = hdr[1] & 0x80 != 0;
         match self.role {
-            Role::Server if !masked => {
-                return Err(WsError::protocol(
-                    CLOSE_PROTOCOL_ERROR,
-                    "client frame is not masked",
-                ))
-            }
-            Role::Client if masked => {
-                return Err(WsError::protocol(
-                    CLOSE_PROTOCOL_ERROR,
-                    "server frame is masked",
-                ))
-            }
+            Role::Server if !masked => return violation("client frame is not masked"),
+            Role::Client if masked => return violation("server frame is masked"),
             _ => {}
         }
-        let mut len = u64::from(hdr[1] & 0x7f);
+        let mut len = u64::from(head[1] & 0x7f);
         if len == 126 {
             let mut ext = [0u8; 2];
             self.read_exact(&mut ext).await?;
@@ -240,32 +257,26 @@ impl WsReader {
             self.read_exact(&mut ext).await?;
             len = u64::from_be_bytes(ext);
             if len >> 63 != 0 {
-                return Err(WsError::protocol(
-                    CLOSE_PROTOCOL_ERROR,
-                    "invalid frame length",
-                ));
+                return violation("invalid frame length");
             }
         }
-        let is_control = opcode >= OP_CLOSE;
-        if is_control && (!fin || len > 125) {
-            return Err(WsError::protocol(
-                CLOSE_PROTOCOL_ERROR,
-                "invalid control frame",
-            ));
-        }
-        if !is_control && len > budget as u64 {
-            return Err(WsError::protocol(CLOSE_MESSAGE_TOO_BIG, "message too big"));
+        if opcode >= OP_CLOSE {
+            if !fin || len > 125 {
+                return violation("invalid control frame");
+            }
+        } else {
+            let assembled = self.assembling.as_ref().map_or(0, |(_, data)| data.len());
+            if len > self.max_message_size.saturating_sub(assembled) as u64 {
+                return Err(WsError::protocol(CLOSE_MESSAGE_TOO_BIG, "message too big"));
+            }
         }
         let mut mask = [0u8; 4];
         if masked {
             self.read_exact(&mut mask).await?;
         }
-        let mut payload = vec![0u8; len as usize];
-        self.read_exact(&mut payload).await?;
-        if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
-            }
+        let mut payload = self.read_payload(len as usize).await?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
         }
         Ok(Frame {
             fin,
@@ -274,90 +285,70 @@ impl WsReader {
         })
     }
 
+    /// Reads `len` bytes, taking memory for at most as many again as have arrived.
+    async fn read_payload(&mut self, len: usize) -> Result<Vec<u8>, WsError> {
+        let mut payload = Vec::new();
+        while payload.len() < len {
+            let read = payload.len();
+            let next = len.min((2 * read).max(INITIAL_PAYLOAD_BYTES));
+            payload.reserve_exact(next - read);
+            payload.resize(next, 0);
+            self.read_exact(&mut payload[read..]).await?;
+        }
+        Ok(payload)
+    }
+
     /// Reads the next message; `None` on a clean end of stream before any frame byte.
     pub async fn recv(&mut self) -> Option<Result<Message, WsError>> {
+        let violation = |reason| Some(Err(WsError::protocol(CLOSE_PROTOCOL_ERROR, reason)));
         loop {
-            let used = self.assembling.as_ref().map_or(0, |(_, d)| d.len());
-            let budget = self.max_message_size.saturating_sub(used);
-            let frame = match self.read_frame(budget).await {
-                Ok(f) => f,
+            let Frame {
+                fin,
+                opcode,
+                payload,
+            } = match self.read_frame().await {
+                Ok(frame) => frame,
                 Err(WsError::ConnectionClosed) if self.assembling.is_none() => return None,
                 Err(e) => return Some(Err(e)),
             };
-            match frame.opcode {
-                OP_PING => return Some(Ok(Message::Ping(frame.payload))),
-                OP_PONG => return Some(Ok(Message::Pong(frame.payload))),
-                OP_CLOSE => return Some(parse_close(&frame.payload)),
+            let (op, data) = match opcode {
+                OP_PING => return Some(Ok(Message::Ping(payload))),
+                OP_PONG => return Some(Ok(Message::Pong(payload))),
+                OP_CLOSE => return Some(Ok(Message::Close(CloseFrame::parse(&payload)))),
+                // Control frames without a meaning.
+                0xB..=0xF => continue,
+                OP_TEXT | OP_BINARY if self.assembling.is_some() => {
+                    return violation("expected continuation frame");
+                }
+                OP_TEXT | OP_BINARY => (opcode, payload),
                 OP_CONTINUATION => {
                     let Some((op, mut data)) = self.assembling.take() else {
-                        return Some(Err(WsError::protocol(
-                            CLOSE_PROTOCOL_ERROR,
-                            "unexpected continuation frame",
-                        )));
+                        return violation("unexpected continuation frame");
                     };
-                    data.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        return Some(finish_data(op, data));
-                    }
-                    self.assembling = Some((op, data));
+                    data.extend_from_slice(&payload);
+                    (op, data)
                 }
-                op => {
-                    if self.assembling.is_some() {
-                        return Some(Err(WsError::protocol(
-                            CLOSE_PROTOCOL_ERROR,
-                            "expected continuation frame",
-                        )));
-                    }
-                    if frame.fin {
-                        return Some(finish_data(op, frame.payload));
-                    }
-                    self.assembling = Some((op, frame.payload));
-                }
+                _ => return violation("unknown opcode"),
+            };
+            if !fin {
+                self.assembling = Some((op, data));
+            } else if op == OP_TEXT {
+                return Some(Ok(Message::Text(data)));
+            } else {
+                return Some(Ok(Message::Binary(data)));
             }
         }
     }
 }
 
-fn finish_data(op: u8, data: Vec<u8>) -> Result<Message, WsError> {
-    if op != OP_TEXT {
-        return Ok(Message::Binary(data));
-    }
-    if std::str::from_utf8(&data).is_err() {
-        return Err(WsError::protocol(
-            CLOSE_INVALID_PAYLOAD,
-            "invalid UTF-8 in text frame",
-        ));
-    }
-    Ok(Message::Text(data))
-}
-
-fn valid_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
-}
-
-fn parse_close(payload: &[u8]) -> Result<Message, WsError> {
-    match payload.len() {
-        0 => Ok(Message::Close(None)),
-        1 => Err(WsError::protocol(
-            CLOSE_PROTOCOL_ERROR,
-            "invalid close payload",
-        )),
-        _ => {
-            let code = u16::from_be_bytes([payload[0], payload[1]]);
-            if !valid_close_code(code) {
-                return Err(WsError::protocol(
-                    CLOSE_PROTOCOL_ERROR,
-                    "invalid close code",
-                ));
-            }
-            let reason = std::str::from_utf8(&payload[2..]).map_err(|_| {
-                WsError::protocol(CLOSE_INVALID_PAYLOAD, "invalid UTF-8 in close reason")
-            })?;
-            Ok(Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.to_owned(),
-            })))
-        }
+impl CloseFrame {
+    /// `None` if the payload is too short for a code.
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let (code, reason) = payload.split_first_chunk()?;
+        Some(Self {
+            code: u16::from_be_bytes(*code),
+            reason: String::from_utf8_lossy(reason).into_owned(),
+        })
     }
 }
 
@@ -435,65 +426,33 @@ impl WsWriter {
 
 /// Validated server-side WebSocket handshake request.
 pub struct WebSocketUpgrade {
-    key: String,
+    key: Vec<u8>,
     max_message_size: usize,
 }
 
-fn handshake_error(status: StatusCode, msg: &str) -> Response {
-    let mut resp = Response::new(format!("{msg}\n"));
-    resp.set_status(status);
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, "text/plain; charset=utf-8");
-    resp.headers_mut()
-        .insert(header::SEC_WEBSOCKET_VERSION, "13");
-    resp
-}
-
 impl WebSocketUpgrade {
-    /// Validates a WebSocket upgrade request (gorilla/websocket `Upgrader.Upgrade` checks and
-    /// messages), returning the error response to send on failure.
-    pub fn from_request(req: &Request) -> Result<Self, Response> {
-        Self::from_parts(req.method(), req.headers())
-    }
-
-    /// [`WebSocketUpgrade::from_request`] over a method and headers.
-    pub fn from_parts(method: &Method, headers: &HeaderMap) -> Result<Self, Response> {
-        if !headers.has_token(header::CONNECTION, "upgrade") {
-            return Err(handshake_error(
-                StatusCode::BAD_REQUEST,
-                "websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header",
-            ));
+    /// Checks the headers of a handshake as go-zenon-v1 does, the first of each name. The error is
+    /// the reason to give with a `400 Bad Request`.
+    pub fn from_headers(headers: &HeaderMap) -> Result<Self, &'static str> {
+        let is = |name, want: &dyn Fn(&str) -> bool| {
+            let value = headers.get(name);
+            value.is_some_and(|value| want(&String::from_utf8_lossy(value.as_bytes())))
+        };
+        let upgrade = |tokens: &str| tokens.split(',').any(|t| equal_fold(t.trim(), "upgrade"));
+        if !is(header::CONNECTION, &upgrade)
+            || !is(header::UPGRADE, &|v| equal_fold(v.trim(), "websocket"))
+            || !is(header::SEC_WEBSOCKET_VERSION, &|v| v.trim() == "13")
+        {
+            return Err("invalid websocket upgrade request");
         }
-        if !headers.has_token(header::UPGRADE, "websocket") {
-            return Err(handshake_error(
-                StatusCode::BAD_REQUEST,
-                "websocket: the client is not using the websocket protocol: 'websocket' token not found in 'Upgrade' header",
-            ));
-        }
-        if *method != Method::GET {
-            return Err(handshake_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "websocket: the client is not using the websocket protocol: request method is not GET",
-            ));
-        }
-        if !headers.has_token(header::SEC_WEBSOCKET_VERSION, "13") {
-            return Err(handshake_error(
-                StatusCode::BAD_REQUEST,
-                "websocket: unsupported version: 13 not found in 'Sec-Websocket-Version' header",
-            ));
-        }
-        let key = headers
-            .get_str(header::SEC_WEBSOCKET_KEY)
-            .unwrap_or("")
-            .to_owned();
+        let key = headers.get(header::SEC_WEBSOCKET_KEY);
+        let key = key.map_or(&[][..], |key| key.as_bytes());
+        let key = std::str::from_utf8(key).map_or(key.trim_ascii(), |key| key.trim().as_bytes());
         if key.is_empty() {
-            return Err(handshake_error(
-                StatusCode::BAD_REQUEST,
-                "websocket: not a websocket handshake: 'Sec-WebSocket-Key' header is missing or blank",
-            ));
+            return Err("missing Sec-WebSocket-Key");
         }
         Ok(Self {
-            key,
+            key: key.to_vec(),
             max_message_size: usize::MAX,
         })
     }
@@ -569,7 +528,7 @@ pub async fn connect(
     if code != 101 {
         return Err(WsError::Status(code));
     }
-    if headers.get_str(header::SEC_WEBSOCKET_ACCEPT) != Some(accept_key(&key).as_str()) {
+    if headers.get_str(header::SEC_WEBSOCKET_ACCEPT) != Some(accept_key(key.as_bytes()).as_str()) {
         return Err(WsError::Handshake(
             "mismatched Sec-WebSocket-Accept".to_owned(),
         ));
@@ -590,14 +549,19 @@ fn is_header_name_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
     use super::*;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncRead, AsyncWrite, ReadBuf};
 
     #[test]
     fn rfc6455_accept_key_example() {
         // RFC 6455 §1.3 worked example.
         assert_eq!(
-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
@@ -679,17 +643,6 @@ mod tests {
             Some(CLOSE_MESSAGE_TOO_BIG)
         );
 
-        // Invalid UTF-8 text.
-        let (mut server, client) = pair(1024);
-        let (mut cw, _) = client.split();
-        cw.send_raw(&encode_frame(OP_TEXT, &[0xff, 0xfe], Some([0, 0, 0, 0])))
-            .await
-            .unwrap();
-        assert_eq!(
-            server.recv().await.unwrap().unwrap_err().close_code(),
-            Some(CLOSE_INVALID_PAYLOAD)
-        );
-
         // Oversized control frame.
         let (mut server, client) = pair(1024);
         let (mut cw, _) = client.split();
@@ -700,6 +653,12 @@ mod tests {
             server.recv().await.unwrap().unwrap_err().close_code(),
             Some(CLOSE_PROTOCOL_ERROR)
         );
+
+        // Text that is not UTF-8 is up to the reader of the message.
+        let (mut server, mut client) = pair(1024);
+        let text = Message::Text(vec![0xff, 0xfe]);
+        client.send(text.clone()).await.unwrap();
+        assert_eq!(server.recv().await.unwrap().unwrap(), text);
 
         // Close frame parsing and clean EOF.
         let (mut server, mut client) = pair(1024);
@@ -799,22 +758,75 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handshake_validation_matches_gorilla() {
-        let mut h = HeaderMap::new();
-        h.insert(header::CONNECTION, "keep-alive, Upgrade");
-        h.insert(header::UPGRADE, "websocket");
-        h.insert(header::SEC_WEBSOCKET_VERSION, "13");
-        h.insert(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
-        assert!(WebSocketUpgrade::from_parts(&Method::GET, &h).is_ok());
-        let err = WebSocketUpgrade::from_parts(&Method::POST, &h)
-            .err()
-            .unwrap();
-        assert_eq!(err.status(), StatusCode::METHOD_NOT_ALLOWED);
-        h.remove(header::SEC_WEBSOCKET_KEY);
-        let err = WebSocketUpgrade::from_parts(&Method::GET, &h)
-            .err()
-            .unwrap();
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    /// Counts the memory that the reader offers for what the peer sends.
+    struct Offered<R> {
+        io: R,
+        largest: Arc<AtomicUsize>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Offered<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.largest.fetch_max(buf.remaining(), Ordering::Relaxed);
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl<R: AsyncWrite + Unpin> AsyncWrite for Offered<R> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// go-zenon-v1 `TestReadWSMessageIncrementalAllocCap64KiBOn15MiBHeader`: the length in a frame
+    /// head is only a claim, so it does not take the memory that the message would.
+    #[tokio::test]
+    async fn payload_memory_grows_with_what_arrives() {
+        const LEN: usize = 15 * 1024 * 1024;
+        let (mut peer, io) = duplex(1 << 20);
+        let largest = Arc::new(AtomicUsize::new(0));
+        let io = Offered {
+            io,
+            largest: Arc::clone(&largest),
+        };
+        let upgraded = Upgraded {
+            io: Box::new(io),
+            read_buf: Vec::new(),
+        };
+        let mut server = WebSocket::from_upgraded(upgraded, Role::Server, LEN);
+
+        let mut head = vec![0x81, 0xff];
+        head.extend((LEN as u64).to_be_bytes());
+        head.extend([0; 4]);
+        peer.write_all(&head).await.unwrap();
+        let read = tokio::spawn(async move { server.recv().await });
+        let mut arrived = 0;
+        for more in [0, 64 * 1024, 64 * 1024, 128 * 1024] {
+            peer.write_all(&vec![b' '; more]).await.unwrap();
+            arrived += more;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(largest.load(Ordering::Relaxed), arrived.max(64 * 1024));
+        }
+        peer.write_all(&vec![b' '; LEN - arrived]).await.unwrap();
+        let message = read.await.unwrap().unwrap().unwrap();
+        assert_eq!(message, Message::Text(vec![b' '; LEN]));
     }
 }

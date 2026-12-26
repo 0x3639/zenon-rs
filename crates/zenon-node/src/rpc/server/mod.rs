@@ -20,6 +20,7 @@ pub mod stdio;
 pub mod subscription;
 pub mod types;
 pub mod websocket;
+pub mod ws_origin;
 
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -33,6 +34,8 @@ mod tests_go_parity_2;
 mod tests_parity;
 #[cfg(test)]
 mod tests_phase6;
+#[cfg(test)]
+mod tests_ws;
 
 pub use admission::{AdmissionLimiter, AdmissionPermit, DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS};
 pub use client::{
@@ -80,7 +83,7 @@ pub use types::{
     PENDING_BLOCK_NUMBER,
 };
 pub use websocket::{
-    handle_websocket_upgrade, is_websocket_request, origin_is_allowed, origin_rule_admits_any_host,
-    parse_origin_url, rule_allows_origin, ws_client_headers, WebsocketCodec, WsOriginValidator,
-    WS_MESSAGE_SIZE_LIMIT, WS_PING_INTERVAL, WS_PING_WRITE_TIMEOUT,
+    answer_websocket_request, ws_client_headers, WebsocketCodec, WS_CLOSE_WRITE_TIMEOUT,
+    WS_MESSAGE_SIZE_LIMIT, WS_PING_INTERVAL,
 };
+pub use ws_origin::WsOriginValidator;

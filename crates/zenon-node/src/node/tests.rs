@@ -39,7 +39,7 @@ use crate::node::rpcstack::{
 use crate::rpc::api::subscribe::DEFAULT_MAX_SUBSCRIPTIONS as SUBSCRIBE_DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::rpc::server::test_util::{http_post, read_raw_response, ws_connect_with};
 use crate::rpc::server::{
-    decode_params, Api, Params, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
+    decode_params, Api, HttpTimeouts, Params, RpcService, ServiceBuilder, DEFAULT_HTTP_TIMEOUTS,
     DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS as RPC_DEFAULT_MAX_CONCURRENT_HTTP_REQUESTS,
     DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN as RPC_DEFAULT_MAX_SUBSCRIPTIONS_PER_CONN,
 };
@@ -672,6 +672,108 @@ async fn test_max_ws_connections_per_ip_zero_is_noop() {
         conns.push(dial_ws_keep_open(&addr).await.unwrap());
     }
     drop(conns);
+    h.stop().await;
+}
+
+async fn start_ws_server(
+    per_ip: usize,
+    max_connections: i64,
+    read_timeout: Duration,
+) -> Arc<HttpServer> {
+    let h = HttpServer::new(DEFAULT_HTTP_TIMEOUTS);
+    h.set_raw_timeouts_for_test(HttpTimeouts {
+        read_timeout,
+        ..DEFAULT_HTTP_TIMEOUTS
+    });
+    h.set_listen_addr("127.0.0.1", 0).unwrap();
+    let config = WsConfig {
+        origins: vec!["https://wallet.znn".to_owned()],
+        modules: vec!["probe".to_owned()],
+        max_connections_per_ip: per_ip,
+        max_connections,
+        ..WsConfig::default()
+    };
+    h.enable_ws(&probe_apis(), config).unwrap();
+    h.start().await.unwrap();
+    h
+}
+
+/// go-zenon-v1 `TestWSRejectedRequestsCloseConnectionPromptly` and
+/// `TestWSRejectedRequestWithIncompleteBodyReleasesSlots`: whatever is not upgraded loses its
+/// connection and gives its slots back, also when the client keeps its end open or owes a body.
+#[tokio::test]
+async fn test_ws_refused_requests_close_and_release_their_slots() {
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let get =
+        |path: &str, headers: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+    let evil = format!("{UPGRADE}Origin: https://evil.example\r\n");
+    let owes = "Content-Length: 1024\r\n";
+    let post = |rest: &str| format!("POST / HTTP/1.1\r\nHost: x\r\n{rest}");
+    let cases = [
+        (
+            "400",
+            get("/", "Connection: Upgrade\r\nUpgrade: websocket\r\n"),
+        ),
+        ("400", get("/", "")),
+        ("400", get("/", "Connection: keep-alive\r\n")),
+        ("403", get("/", &evil)),
+        ("200", get("/foo", UPGRADE)),
+        ("405", post("Content-Length: 2\r\n\r\n{}")),
+        ("405", post(&format!("{owes}\r\nabcd"))),
+        ("405", post("Transfer-Encoding: chunked\r\n\r\n400\r\nabcd")),
+        ("400", get("/", owes) + "abcd"),
+        ("403", get("/", &(evil.clone() + owes)) + "abcd"),
+        ("200", get("/foo", owes) + "abcd"),
+    ];
+    for per_ip in [0, 1] {
+        // One leaked connection would leave no slot for the one after the next.
+        let h = start_ws_server(per_ip, 2, DEFAULT_HTTP_TIMEOUTS.read_timeout).await;
+        let addr = h.listen_addr();
+        let mut stalled = Vec::new();
+        for (status, request) in &cases {
+            let mut stream = TcpStream::connect(&addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer);
+            let read = tokio::time::timeout(Duration::from_secs(2), read).await;
+            let _reset_or_end = read.unwrap_or_else(|_| panic!("kept open after {request:?}"));
+            let answer = String::from_utf8(answer).unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+            assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            stalled.push(stream);
+        }
+        drop(dial_ws_keep_open(&addr).await.unwrap());
+        h.stop().await;
+    }
+}
+
+/// go-zenon-v1 `TestWSRequestReadTimeoutSparesUpgradedWebSockets`.
+#[tokio::test]
+async fn test_ws_read_timeout_spares_upgraded_connections() {
+    let h = start_ws_server(2, 0, Duration::from_millis(200)).await;
+    let addr = h.listen_addr();
+    let mut ws = dial_ws_keep_open(&addr).await.unwrap();
+
+    let mut slow = TcpStream::connect(&addr).await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut answer));
+    read.await.expect("a slow request is cut off").unwrap();
+    assert!(answer.is_empty(), "without a reply");
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    ws.send(WsMessage::Text(PING_REQ.into())).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.recv());
+    match reply.await.unwrap().unwrap().unwrap() {
+        WsMessage::Text(reply) => assert_pong(&reply),
+        other => panic!("{other:?}"),
+    }
     h.stop().await;
 }
 
@@ -1396,7 +1498,7 @@ async fn test_start_rpc_honors_enable_flags() {
                 let addr = n.ws.listen_addr();
                 dial_ws_and_ping(&addr, None).await.unwrap();
                 let (st, _, _) = post_json_rpc(&addr, &[]).await;
-                assert_eq!(st, 404);
+                assert_eq!(st, 405);
                 assert!(n.http.listen_addr().is_empty());
             }
             (false, false) => {
@@ -1450,7 +1552,7 @@ async fn test_start_rpc_separate_ports() {
 
     dial_ws_and_ping(&ws_addr, None).await.unwrap();
     let (st2, _, _) = post_json_rpc(&ws_addr, &[]).await;
-    assert_eq!(st2, 404);
+    assert_eq!(st2, 405);
     n.stop_rpc().await;
 }
 
@@ -1779,7 +1881,7 @@ async fn test_default_ws_origin_policy() {
 
     let cases = [
         (None, true),
-        (Some(""), false),
+        (Some(""), true),
         (Some("http://localhost"), true),
         (Some("http://localhost:3000"), true),
         (Some("HTTP://LocalHost:3000"), true),
@@ -1805,7 +1907,6 @@ async fn test_rpc_exposure_warning() {
         http_vhost: usize,
         ws_bind: usize,
         ws_origin: usize,
-        ws_open_origin: usize,
     }
 
     const HTTP_BIND_MSG: &str = "HTTP-RPC listens on a non-loopback address";
@@ -1813,8 +1914,6 @@ async fn test_rpc_exposure_warning() {
     const HTTP_VHOST_MSG: &str = "HTTP-RPC answers any Host header";
     const WS_BIND_MSG: &str = "WS-RPC listens on a non-loopback address";
     const WS_ORIGIN_MSG: &str = "WS-RPC accepts any browser origin";
-    const WS_OPEN_ORIGIN_MSG: &str =
-        "WS-RPC accepts browser origins on any host: the origin rule names no host";
 
     fn count(ws: &[RpcExposureWarning], substr: &str) -> usize {
         ws.iter().filter(|w| w.msg.contains(substr)).count()
@@ -1827,15 +1926,10 @@ async fn test_rpc_exposure_warning() {
             http_vhost: count(recs, HTTP_VHOST_MSG),
             ws_bind: count(recs, WS_BIND_MSG),
             ws_origin: count(recs, WS_ORIGIN_MSG),
-            ws_open_origin: count(recs, WS_OPEN_ORIGIN_MSG),
         };
         assert_eq!(got, *want, "{name}: recs={recs:?}");
-        let total = want.http_bind
-            + want.http_origin
-            + want.http_vhost
-            + want.ws_bind
-            + want.ws_origin
-            + want.ws_open_origin;
+        let total =
+            want.http_bind + want.http_origin + want.http_vhost + want.ws_bind + want.ws_origin;
         assert_eq!(
             recs.len(),
             total,
@@ -2043,7 +2137,6 @@ async fn test_rpc_exposure_warning() {
                 http_vhost: 1,
                 ws_bind: 1,
                 ws_origin: 1,
-                ..Default::default()
             },
             false,
         ),
@@ -2076,18 +2169,15 @@ async fn test_rpc_exposure_warning() {
             false,
         ),
         (
-            "a WS rule without a host warns",
+            "a WS rule without a host matches nothing, so it does not warn",
             Box::new(|c| {
                 c.ws_origins = vec!["http://".into()];
             }),
-            WantWarnings {
-                ws_open_origin: 1,
-                ..Default::default()
-            },
+            WantWarnings::default(),
             false,
         ),
         (
-            "open rules beside named ones still warn once per protocol",
+            "rules without a host beside named ones do not warn either",
             Box::new(|c| {
                 c.http_cors = vec![
                     "https://wallet.example".into(),
@@ -2100,10 +2190,7 @@ async fn test_rpc_exposure_warning() {
                     "http://:8546".into(),
                 ];
             }),
-            WantWarnings {
-                ws_open_origin: 1,
-                ..Default::default()
-            },
+            WantWarnings::default(),
             false,
         ),
         (
@@ -2316,7 +2403,7 @@ async fn test_rpc_exposure_warning() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_open_origin_warning_names_the_rule() {
+async fn test_origin_rules_without_a_host_admit_nobody_and_do_not_warn() {
     let n2 = new_rpc_test_node(RPCConfig {
         enable_http: true,
         enable_ws: true,
@@ -2329,11 +2416,13 @@ async fn test_open_origin_warning_names_the_rule() {
         ..default_node_config().rpc
     });
     n2.start_rpc(&probe_apis()).await.unwrap();
-    let recs2 = n2.rpc_exposure_warning_records();
-    assert_eq!(recs2.len(), 1);
-    assert!(recs2
-        .iter()
-        .any(|w| w.key == "origins" && w.val == "http://" && w.msg.contains("names no host")));
+    assert!(n2.rpc_exposure_warning_records().is_empty());
+    let ws = n2.ws_endpoint();
+    let refused = dial_ws_and_ping(&ws, Some("http://site.example")).await;
+    assert!(refused.is_err());
+    dial_ws_and_ping(&ws, Some("https://wallet.example"))
+        .await
+        .unwrap();
     n2.stop_rpc().await;
 }
 

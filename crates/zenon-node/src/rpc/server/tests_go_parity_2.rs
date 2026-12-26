@@ -10,7 +10,6 @@
 //! - `server_test.go` (7)
 //! - `backpressure_test.go` (12)
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,12 +17,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
-use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
+use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -56,9 +54,6 @@ use crate::rpc::server::subscription::{
     ERR_UNSUBSCRIBE_NOT_CONFIRMED, MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
-use crate::rpc::server::websocket::{
-    handle_websocket_upgrade, origin_is_allowed, origin_rule_admits_any_host, WsOriginValidator,
-};
 
 struct BasicSvc {
     entered: Arc<Notify>,
@@ -211,23 +206,9 @@ async fn test_batch_request_limit_http() {
 async fn test_batch_request_limit_websocket() {
     let srv = Server::new();
     srv.register_name("t", &BasicSvc::new()).unwrap();
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = validator.clone();
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let mut ws = ws_connect(&format!("ws://{addr}/ws")).await;
+    let mut ws = ws_connect(&format!("ws://{addr}")).await;
     let elems: Vec<String> = (0..=MAX_BATCH_REQUESTS)
         .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"t.ok","params":[]}}"#))
         .collect();
@@ -818,23 +799,9 @@ async fn test_serve_http_options_not_dispatched() {
 async fn test_websocket_plain_encoding_error_does_not_tear_down_connection() {
     let srv = Server::new();
     srv.register_name("t", &BasicSvc::new()).unwrap();
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = validator.clone();
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
+    let client = Client::dial_websocket(&format!("ws://{addr}"), "")
         .await
         .unwrap();
     assert!(client
@@ -851,23 +818,9 @@ async fn test_websocket_plain_encoding_error_does_not_tear_down_connection() {
 async fn test_websocket_write_timeout_tears_down_connection() {
     let srv = Server::new();
     srv.register_name("t", &BasicSvc::new()).unwrap();
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = validator.clone();
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
+    let client = Client::dial_websocket(&format!("ws://{addr}"), "")
         .await
         .unwrap();
     client.close().await;
@@ -878,23 +831,9 @@ async fn test_websocket_write_timeout_tears_down_connection() {
 #[tokio::test]
 async fn test_websocket_ping_failure_tears_down_connection() {
     let srv = Server::new();
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = validator.clone();
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let mut ws = ws_connect(&format!("ws://{addr}/ws")).await;
+    let mut ws = ws_connect(&format!("ws://{addr}")).await;
     ws.send(crate::rpc::transport::ws::Message::Ping(vec![1, 2]))
         .await
         .unwrap();
@@ -911,23 +850,9 @@ async fn test_websocket_ping_failure_tears_down_connection() {
 #[tokio::test]
 async fn test_websocket_ping_abort_survives_reentrant_stop() {
     let srv = Server::new();
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = validator.clone();
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
+    let client = Client::dial_websocket(&format!("ws://{addr}"), "")
         .await
         .unwrap();
     srv.stop();
@@ -1357,76 +1282,6 @@ async fn test_reverse_call_during_teardown_does_not_deadlock() {
         .await
         .expect("Client.Close must not deadlock during reverse-call teardown");
     assert!(codec.closed.is_cancelled());
-}
-
-// ===========================================================================
-// 13. websocket_origin_test.go (4 tests)
-// ===========================================================================
-
-#[test]
-fn test_origin_is_allowed_early_match_leaves_no_goroutine() {
-    let mut allowed = HashSet::new();
-    allowed.insert("http://localhost".to_owned());
-    allowed.insert("https://example.com".to_owned());
-    assert!(origin_is_allowed(&allowed, "http://localhost:3000"));
-    assert!(!origin_is_allowed(&allowed, "http://evil.invalid"));
-}
-
-#[test]
-fn test_origin_is_allowed_malformed_rule_and_concurrent_checks() {
-    let mut allowed = HashSet::new();
-    allowed.insert("://bad".to_owned());
-    allowed.insert("https://good.example".to_owned());
-    assert!(!origin_is_allowed(&allowed, "http://bad"));
-    assert!(origin_is_allowed(&allowed, "https://good.example"));
-}
-
-#[test]
-fn test_websocket_handler_origin_check_does_not_leak_goroutines() {
-    let v = WsOriginValidator::new(&["https://ok.example".to_owned()]);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ORIGIN, "https://ok.example");
-    for _ in 0..64 {
-        assert!(v.check_headers(&headers));
-    }
-    headers.insert(header::ORIGIN, "https://bad.example");
-    assert!(!v.check_headers(&headers));
-}
-
-#[test]
-fn test_origin_rule_admits_any_host() {
-    // 1:1 port of Go `TestOriginRuleAdmitsAnyHost` (websocket_origin_test.go:117):
-    // all 9 cases checked against both WsOriginValidator and origin_rule_admits_any_host.
-    let cases = [
-        ("*", "http://attacker.invalid", true),
-        ("http://", "http://attacker.invalid", true),
-        ("HTTPS://", "https://attacker.invalid", true),
-        ("http://:8546", "http://attacker.invalid:8546", true),
-        ("http://wallet.example", "http://attacker.invalid", false),
-        (
-            "http://wallet.example:8546",
-            "http://attacker.invalid:8546",
-            false,
-        ),
-        ("wallet.example", "http://attacker.invalid", false),
-        ("http://localhost", "http://attacker.invalid", false),
-        ("", "http://attacker.invalid", false),
-    ];
-    for (rule, origin, open) in cases {
-        let validator = WsOriginValidator::new(&[rule.to_owned()]);
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, origin);
-        assert_eq!(
-            validator.check_headers(&headers),
-            open,
-            "handshake check for origin={origin} under rule={rule:?}"
-        );
-        assert_eq!(
-            origin_rule_admits_any_host(rule),
-            open,
-            "origin_rule_admits_any_host({rule:?})"
-        );
-    }
 }
 
 // ===========================================================================

@@ -4,8 +4,8 @@
 //! - [`http`]: buffered request/response types.
 //! - [`conn`]: HTTP/1.1 server connection loop (keep-alive, chunked bodies, read/idle/write
 //!   timeouts, graceful and forced shutdown, `101` upgrades) and a small path [`conn::Router`].
-//! - [`ws`]: RFC 6455 framing (masking, fragmentation, control frames, size limits, UTF-8
-//!   checks), server handshake and client `connect`.
+//! - [`ws`]: RFC 6455 framing (masking, fragmentation, control frames, size limits,
+//!   read deadlines), server handshake and client `connect`.
 //! - [`client`]: localhost HTTP/1.1 client used by the JSON-RPC client, tests and the fuzzer.
 //! - [`gzip`]: RFC 1952 gzip encoder (RFC 1951 fixed-Huffman deflate with LZ77).
 //! - [`sha1`]: FIPS 180-4 SHA-1 for the WebSocket accept key only.

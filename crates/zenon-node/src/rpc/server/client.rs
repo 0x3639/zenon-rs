@@ -336,7 +336,7 @@ impl Client {
                 Ok(payload) => payload,
                 Err(CodecReadError::Syntax(reason)) => {
                     let err = RpcCallError::parse_error(reason.clone());
-                    refuse(&*codec, &err).await;
+                    codec.finish(Some(encode_error(NULL, &err))).await;
                     break RpcCallError::Transport(reason);
                 }
                 Err(err) => break RpcCallError::Transport(err.to_string()),
@@ -352,9 +352,8 @@ impl Client {
                     payload.drain(..value.start);
                 }
                 Err(err) => {
-                    if !err.truncated {
-                        refuse(&*codec, &err.error()).await;
-                    }
+                    let last = (!err.truncated).then(|| encode_error(NULL, &err.error()));
+                    codec.finish(last).await;
                     break RpcCallError::Transport(err.reason);
                 }
             }
@@ -368,6 +367,7 @@ impl Client {
             handler.reap_completed_tasks().await;
             handler.handle_payload(payload, permit).await;
         };
+        codec.close();
 
         // Go `client.go:656-659`: atomically mark `read_exited = true` and fail all
         // non-skipped pending requests under `state.lock()` (strict lock order
@@ -378,7 +378,6 @@ impl Client {
             handler.cancel_all_requests(&close_err, st.inflight.as_deref());
         }
         handler.close_tasks_and_subs(&close_err).await;
-        codec.close();
     }
 
     /// Registers a reverse-call service on this client connection.
@@ -982,12 +981,4 @@ async fn wait_resp(
             }
         }
     }
-}
-
-/// Answers a payload that cannot be read.
-async fn refuse(codec: &dyn ServerCodec, err: &RpcCallError) {
-    let reply = encode_error(NULL, err);
-    let _ = codec
-        .write_json(CancellationToken::new(), None, reply)
-        .await;
 }

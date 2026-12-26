@@ -167,13 +167,13 @@ impl Replies {
     }
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.expect("clock after 1970").as_secs()
 }
 
 /// Replaces every `Date` that names the present by `<date>`.
-fn mask_date(reply: &[u8], started: u64) -> Vec<u8> {
+pub(super) fn mask_date(reply: &[u8], started: u64) -> Vec<u8> {
     let mut reply = reply.to_vec();
     for second in started..=unix_now() {
         let line = format!("\r\nDate: {}\r\n", http_date(second)).into_bytes();

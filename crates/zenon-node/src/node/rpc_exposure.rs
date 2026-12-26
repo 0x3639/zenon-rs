@@ -30,15 +30,8 @@ pub struct ListenerExposure {
 }
 
 /// Computes exposure warnings across a slice of live [`ListenerExposure`] snapshots
-/// (`node.rpcExposureWarnings`), using `origin_rule_admits_any_host` for WebSocket origin
-/// wildcard inspection.
-pub fn compute_rpc_exposure_warnings<F>(
-    exposures: &[ListenerExposure],
-    origin_rule_admits_any_host: F,
-) -> Vec<RpcExposureWarning>
-where
-    F: Fn(&str) -> bool,
-{
+/// (`node.rpcExposureWarnings`).
+pub fn compute_rpc_exposure_warnings(exposures: &[ListenerExposure]) -> Vec<RpcExposureWarning> {
     let mut warnings = Vec::new();
     for e in exposures {
         let Some(addr) = e.addr else {
@@ -82,13 +75,6 @@ where
                     key: "origins",
                     val: "*".to_string(),
                 });
-            } else if let Some(rule) = first_match(&e.origins, &origin_rule_admits_any_host) {
-                warnings.push(RpcExposureWarning {
-                    msg:
-                        "WS-RPC accepts browser origins on any host: the origin rule names no host",
-                    key: "origins",
-                    val: rule.to_string(),
-                });
             }
         }
     }
@@ -98,14 +84,4 @@ where
 /// Returns `true` if `list` contains the exact wildcard `"*"`.
 pub fn has_wildcard(list: &[String]) -> bool {
     list.iter().any(|item| item == "*")
-}
-
-/// Returns the first item in `list` for which `predicate` returns `true`.
-pub fn first_match<F>(list: &[String], predicate: F) -> Option<&str>
-where
-    F: Fn(&str) -> bool,
-{
-    list.iter()
-        .find(|item| predicate(item.as_str()))
-        .map(String::as_str)
 }

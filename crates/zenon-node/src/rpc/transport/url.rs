@@ -1,5 +1,6 @@
 //! `http://` / `ws://` endpoint URL parser (scheme, optional userinfo, host or bracketed IPv6
-//! literal, port, path and query) without IDNA tables.
+//! literal, port, path and query) without IDNA tables, and the Go string helpers that the servers
+//! compare hosts and headers with.
 
 use std::fmt;
 
@@ -188,6 +189,54 @@ pub fn parse_url(input: &str) -> Result<ParsedUrl, UrlError> {
         explicit_port,
         path_and_query,
     })
+}
+
+/// Go `strings.EqualFold`.
+pub(crate) fn equal_fold(a: &str, b: &str) -> bool {
+    // By way of upper case, as some letters have two lower-case forms.
+    fn fold(c: char) -> char {
+        let mut upper = c.to_uppercase();
+        let upper = upper.next().filter(|_| upper.len() == 0).unwrap_or(c);
+        let mut lower = upper.to_lowercase();
+        lower.next().filter(|_| lower.len() == 0).unwrap_or(upper)
+    }
+    a.chars().map(fold).eq(b.chars().map(fold))
+}
+
+/// Exact port of Go `net.SplitHostPort`: returns `None` on every error Go reports (missing
+/// port, too many colons, missing `]`, misplaced brackets).
+pub(crate) fn split_host_port(hostport: &str) -> Option<(&str, &str)> {
+    let bytes = hostport.as_bytes();
+    let i = hostport.rfind(':')?;
+    let (host, j, k);
+    if bytes.first() == Some(&b'[') {
+        let end = hostport.find(']')?;
+        if end + 1 == hostport.len() {
+            return None; // missing port
+        }
+        if end + 1 == i {
+            // `[host]:port`
+        } else if bytes[end + 1] == b':' {
+            return None; // too many colons
+        } else {
+            return None; // missing port
+        }
+        host = &hostport[1..end];
+        j = 1;
+        k = end + 1;
+    } else {
+        host = &hostport[..i];
+        if host.contains(':') {
+            return None; // too many colons
+        }
+        // Go leaves j, k = 0, 0 here: no bracket may appear anywhere.
+        j = 0;
+        k = 0;
+    }
+    if hostport[j..].contains('[') || hostport[k..].contains(']') {
+        return None;
+    }
+    Some((host, &hostport[i + 1..]))
 }
 
 #[cfg(test)]

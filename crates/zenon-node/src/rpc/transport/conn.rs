@@ -6,8 +6,8 @@
 //! (dropping the handler future cancels in-flight work, like Go's request context), and writes
 //! a buffered response. Keep-alive, `Expect: 100-continue`, read / idle / write timeouts,
 //! graceful shutdown (finish the current response, then close; idle connections close at once)
-//! and forced shutdown are supported. A `101` response carrying an upgrade callback hands the
-//! raw connection to that callback (WebSocket).
+//! and forced shutdown are supported. A `101` response to a request head, carrying an upgrade
+//! callback, hands the raw connection to that callback (WebSocket).
 //!
 //! Requests that cannot be read, response framing and header order, and when a connection is
 //! kept are part of what a client sees; `testdata/vectors/rpc_v1_http.json` pins them.
@@ -62,6 +62,8 @@ pub struct ConnConfig {
     /// Bodies larger than this are not buffered: the handler sees an empty body plus a
     /// [`BodyError::TooLarge`] extension.
     pub max_body_bytes: usize,
+    /// Whether a connection may serve more than one request.
+    pub keep_alive: bool,
 }
 
 impl Default for ConnConfig {
@@ -72,6 +74,7 @@ impl Default for ConnConfig {
             idle_timeout: Duration::ZERO,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            keep_alive: true,
         }
     }
 }
@@ -111,8 +114,9 @@ pub struct RequestHead<'a> {
 /// Request handler.
 pub trait Handler: Send + Sync + 'static {
     /// Admission hook run after the head is parsed and BEFORE the body is read. `Err(resp)`
-    /// answers with `resp` and drops the body; `Ok(guard)` proceeds, keeping `guard` alive until
-    /// the response has been written.
+    /// answers with `resp` and drops the body, or hands the connection over if `resp` upgrades it:
+    /// what the client sent after the head then belongs to the new protocol. `Ok(guard)` proceeds,
+    /// keeping `guard` alive until the response has been written.
     fn admit(
         &self,
         _head: &RequestHead<'_>,
@@ -635,6 +639,8 @@ struct Persistence {
     close: bool,
     /// An HTTP/1.0 client that asked to keep the connection.
     keep_http10: bool,
+    /// The server keeps no connection at all.
+    never: bool,
 }
 
 impl Persistence {
@@ -648,7 +654,14 @@ impl Persistence {
                 || head.is_h2_preface()
                 || (!http10 && asked("close")),
             keep_http10: http10 && asked("keep-alive"),
+            never: false,
         }
+    }
+
+    /// Ends the connection because the server keeps none (Go `Server.doKeepAlives`).
+    fn refuse(&mut self) {
+        self.close = true;
+        self.never = true;
     }
 
     /// Whether the connection has to end with `resp`. HTTP/1.0 knows no chunked responses, so
@@ -684,7 +697,12 @@ fn encode_switch(resp: &Response) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     status_line(&mut out, Version::HTTP_11, resp.status());
     for (name, value) in resp.headers().iter() {
-        push_header(&mut out, &canonical_header_name(name), value.as_bytes());
+        let name = match name {
+            // go-zenon-v1 writes this one as RFC 6455 spells it.
+            header::SEC_WEBSOCKET_ACCEPT => "Sec-WebSocket-Accept".to_owned(),
+            name => canonical_header_name(name),
+        };
+        push_header(&mut out, &name, value.as_bytes());
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -704,6 +722,10 @@ fn encode_response(resp: &Response, persistence: &Persistence, close: bool) -> V
         .map(|(name, value)| (canonical_header_name(name), value))
         .collect();
     headers.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // A server that keeps no connection says so itself, after the other headers.
+    let own_close =
+        close && (persistence.never || !resp.headers().has_token(header::CONNECTION, "close"));
+    headers.retain(|(name, _)| !(own_close && name == "Connection"));
     for (name, value) in headers {
         push_header(&mut out, &name, value.as_bytes());
     }
@@ -722,7 +744,7 @@ fn encode_response(resp: &Response, persistence: &Persistence, close: bool) -> V
             body.len().to_string().as_bytes(),
         );
     }
-    if close && http11 && !resp.headers().has_token(header::CONNECTION, "close") {
+    if own_close && http11 {
         push_header(&mut out, "Connection", b"close");
     } else if !close && !http11 {
         push_header(&mut out, "Connection", b"keep-alive");
@@ -1090,6 +1112,9 @@ impl<I: Io + 'static> Conn<I> {
             let write_by = deadline_after(self.cfg.write_timeout);
             previous = Some(head.method.clone());
             let mut persistence = Persistence::of(&head);
+            if !self.cfg.keep_alive {
+                persistence.refuse();
+            }
             let mut unread = match plan {
                 BodyPlan::None => Unread::None,
                 BodyPlan::Length(n) => Unread::Length(n),
@@ -1132,12 +1157,24 @@ impl<I: Io + 'static> Conn<I> {
             };
             let admit_guard = match early {
                 Ok(guard) => guard,
-                Err(resp) => {
+                Err(mut resp) => {
+                    if let Some(take_over) = resp.take_on_upgrade() {
+                        if self.write_all_by(&encode_switch(&resp), write_by).await {
+                            let upgraded = Upgraded {
+                                io: Box::new(self.io),
+                                read_buf: self.buf,
+                            };
+                            take_over(upgraded).await;
+                        }
+                        return;
+                    }
                     if expects_continue {
                         // Nobody told the client to go on, so it may never send the body.
                         unread = Unread::Lost;
                     }
-                    persistence.close |= graceful.is_cancelled();
+                    if graceful.is_cancelled() {
+                        persistence.refuse();
+                    }
                     let rest = (unread, limit);
                     let kept = self.respond(resp, &persistence, rest, read_by, write_by);
                     if !kept.await {
@@ -1204,7 +1241,7 @@ impl<I: Io + 'static> Conn<I> {
 
             let fut = handler.call(req, info);
             tokio::pin!(fut);
-            let mut resp = tokio::select! {
+            let resp = tokio::select! {
                 resp = &mut fut => resp,
                 end = self.watch_client_gone(), if matches!(unread, Unread::None) => match end {
                     // Matching Go `net/http`: a client EOF (`FIN`, whether plain close or
@@ -1224,21 +1261,9 @@ impl<I: Io + 'static> Conn<I> {
                 },
             };
 
-            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                if let Some(take_over) = resp.take_on_upgrade() {
-                    if !self.write_all_by(&encode_switch(&resp), write_by).await {
-                        return;
-                    }
-                    drop(resp);
-                    drop(admit_guard);
-                    let upgraded = Upgraded {
-                        io: Box::new(self.io),
-                        read_buf: std::mem::take(&mut self.buf),
-                    };
-                    return take_over(upgraded).await;
-                }
+            if graceful.is_cancelled() {
+                persistence.refuse();
             }
-            persistence.close |= graceful.is_cancelled();
             let rest = (unread, plan.max_unread());
             let kept = self
                 .respond(resp, &persistence, rest, read_by, write_by)

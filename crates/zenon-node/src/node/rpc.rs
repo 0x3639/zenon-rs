@@ -33,7 +33,6 @@ impl Node {
                 max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
                 max_concurrent_requests: rpc_cfg.max_concurrent_http_requests.max(0) as usize,
                 max_connections: rpc_cfg.max_http_connections,
-                prefix: String::new(),
             };
             self.http
                 .set_listen_addr(&rpc_cfg.http_host, rpc_cfg.http_port)?;
@@ -56,7 +55,6 @@ impl Node {
                 max_subscriptions_per_conn: rpc_cfg.max_subscriptions_per_conn.max(0) as usize,
                 max_connections_per_ip: rpc_cfg.max_ws_connections_per_ip.max(0) as usize,
                 max_connections: rpc_cfg.max_ws_connections,
-                prefix: String::new(),
             };
             server.set_listen_addr(&rpc_cfg.ws_host, rpc_cfg.ws_port)?;
             server.enable_ws(apis, config)?;

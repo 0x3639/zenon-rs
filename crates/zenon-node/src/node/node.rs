@@ -32,7 +32,7 @@ use crate::node::errors::{convert_dir_lock_error, NodeError};
 use crate::node::rpc_exposure::{compute_rpc_exposure_warnings, RpcExposureWarning};
 use crate::node::rpcstack::HttpServer;
 use crate::rpc::apis::get_public_apis;
-use crate::rpc::server::{origin_rule_admits_any_host, Api, DEFAULT_HTTP_TIMEOUTS};
+use crate::rpc::server::{Api, DEFAULT_HTTP_TIMEOUTS};
 use crate::zenon::{NodeFatalPolicy, Zenon, ZenonImpl};
 
 /// Name of the exclusive lock file under `<DataDir>`.
@@ -463,7 +463,7 @@ impl Node {
     /// Computes structured RPC exposure warnings for the node's live listeners.
     pub fn rpc_exposure_warning_records(&self) -> Vec<RpcExposureWarning> {
         let exposures = [self.http.exposure(), self.ws.exposure()];
-        compute_rpc_exposure_warnings(&exposures, origin_rule_admits_any_host)
+        compute_rpc_exposure_warnings(&exposures)
     }
 
     /// Returns human-readable RPC exposure warning lines for console display

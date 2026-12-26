@@ -34,5 +34,9 @@ append-only momentum log cannot lose one, so a unit test replays it on a store i
 `Date` value masked, and whether the connection is kept. A gzip reply is stored by its head and
 uncompressed body. The same file lists how Go writes dates and takes request targets apart.
 
+`rpc_v1_ws.json` has WebSocket conversations: each request with its answer, and the frames that
+then go back and forth, up to who closes the connection and with which close frame. It also lists
+which origins the `WSOrigins` rules admit.
+
 The values that depend on the build (`version` and `commit` in `stats.processInfo`) are the test
 binary's; the Rust test substitutes its own.

@@ -1,6 +1,5 @@
 //! Unit and integration tests for `rpc::server`, porting Go `rpc/server/*_test.go`.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +7,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, HeaderMap, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -39,10 +37,7 @@ use crate::rpc::server::types::{
     BlockNumber, BlockNumberOrHash, CodecOption, CodecReadError, JsonWriter, ServerCodec,
     EARLIEST_BLOCK_NUMBER, LATEST_BLOCK_NUMBER, PENDING_BLOCK_NUMBER,
 };
-use crate::rpc::server::websocket::{
-    handle_websocket_upgrade, origin_is_allowed, origin_rule_admits_any_host, ws_client_headers,
-    WsOriginValidator,
-};
+use crate::rpc::server::websocket::ws_client_headers;
 
 struct TestEchoService;
 
@@ -241,50 +236,7 @@ fn test_parse_message_single_batch_and_limits() {
 }
 
 #[test]
-fn test_ws_origin_rules_and_admits_any_host() {
-    let cases = [
-        ("*", "http://attacker.invalid", true),
-        ("http://", "http://attacker.invalid", true),
-        ("HTTPS://", "https://attacker.invalid", true),
-        ("http://:8546", "http://attacker.invalid:8546", true),
-        ("http://wallet.example", "http://attacker.invalid", false),
-        (
-            "http://wallet.example:8546",
-            "http://attacker.invalid:8546",
-            false,
-        ),
-        ("wallet.example", "http://attacker.invalid", false),
-        ("http://localhost", "http://attacker.invalid", false),
-        ("", "http://attacker.invalid", false),
-    ];
-    for (rule, origin, expected) in cases {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, origin);
-        let validator = WsOriginValidator::new(&[rule.to_owned()]);
-        assert_eq!(
-            validator.check_headers(&headers),
-            expected,
-            "handshake check mismatch for rule {rule:?} origin {origin:?}"
-        );
-        assert_eq!(
-            origin_rule_admits_any_host(rule),
-            expected,
-            "origin_rule_admits_any_host mismatch for {rule:?}"
-        );
-    }
-
-    // Missing Origin header is allowed
-    let validator = WsOriginValidator::new(&["http://wallet.example".to_owned()]);
-    assert!(validator.check_headers(&HeaderMap::new()));
-
-    // Malformed rule does not prevent valid rule from matching
-    let mut allowed = HashSet::new();
-    allowed.insert("http://[bad".to_owned());
-    allowed.insert("http://localhost".to_owned());
-    assert!(origin_is_allowed(&allowed, "http://localhost"));
-    assert!(!origin_is_allowed(&allowed, "http://[also-bad"));
-
-    // Basic auth stripping in ws_client_headers
+fn test_ws_client_headers_move_user_info_into_basic_auth() {
     let (clean, hdrs) =
         ws_client_headers("ws://alice:secret@127.0.0.1:35998/", "http://localhost").unwrap();
     assert_eq!(clean, "ws://127.0.0.1:35998/");
@@ -668,33 +620,13 @@ async fn test_http_and_websocket_end_to_end() {
     let sub_svc = ArcSubTestService::new();
     srv.register_name("sub", &sub_svc).unwrap();
 
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
     let http_srv = Arc::clone(&srv);
-    let ws_srv = Arc::clone(&srv);
-    let app = Router::new()
-        .route(
-            "/ws",
-            ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-                let s = Arc::clone(&ws_srv);
-                let v = validator.clone();
-                async move {
-                    handle_websocket_upgrade(s, &v, ws, &headers, "127.0.0.1".to_owned()).await
-                }
-            }),
-        )
-        .route(
-            "/",
-            any(move |req: Request| {
-                let s = Arc::clone(&http_srv);
-                async move { serve_http(&s, req).await }
-            }),
-        );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
+    let app = any(move |req: Request| {
+        let s = Arc::clone(&http_srv);
+        async move { serve_http(&s, req).await }
     });
+    let (addr, server_task) = spawn_handler(Router::new().route("/", app)).await;
+    let (ws_addr, ws_server_task) = spawn_handler(WsApp::new(&srv)).await;
 
     // HTTP client test
     let http_client = Client::dial_http(&format!("http://{addr}/")).unwrap();
@@ -721,7 +653,7 @@ async fn test_http_and_websocket_end_to_end() {
     assert_eq!(sub_err.message(), ERR_NOTIFICATIONS_UNSUPPORTED);
 
     // WebSocket client test (call + subscription + live notification)
-    let ws_client = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://localhost")
+    let ws_client = Client::dial_websocket(&format!("ws://{ws_addr}"), "http://localhost")
         .await
         .unwrap();
     let ws_echo: String = ws_client
@@ -751,6 +683,7 @@ async fn test_http_and_websocket_end_to_end() {
     ws_client.close().await;
     srv.stop();
     server_task.abort();
+    ws_server_task.abort();
 }
 
 #[tokio::test]

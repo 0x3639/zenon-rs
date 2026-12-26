@@ -88,6 +88,16 @@ pub trait ServerCodec: JsonWriter {
     /// Closes the codec and underlying transport. Idempotent.
     fn close(&self);
 
+    /// Closes the codec because of what the peer sent, after a `last` message if there is one.
+    fn finish(&self, last: Option<Vec<u8>>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(last) = last {
+                let _ = self.write_json(CancellationToken::new(), None, last).await;
+            }
+            self.close();
+        })
+    }
+
     /// Unique pointer-identity key for tracking codecs in `Server`.
     fn codec_id(&self) -> usize {
         self as *const Self as *const () as usize

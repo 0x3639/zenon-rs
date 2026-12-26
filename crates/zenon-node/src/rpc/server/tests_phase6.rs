@@ -7,12 +7,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -21,7 +20,6 @@ use crate::rpc::server::http::serve_http;
 use crate::rpc::server::inproc::dial_in_proc;
 use crate::rpc::server::server::Server;
 use crate::rpc::server::service::{decode_arg, decode_params, RpcService, ServiceBuilder};
-use crate::rpc::server::websocket::{handle_websocket_upgrade, WsOriginValidator};
 
 struct Phase6EchoService;
 
@@ -201,44 +199,11 @@ async fn test_websocket_batch_stops_when_peer_is_gone() {
     let svc = BatchCancelSvc::new();
     srv.register_name("batch", &svc).unwrap();
 
-    let served_done = Arc::new(Notify::new());
-    let served_done_ws = Arc::clone(&served_done);
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
+    let app = WsApp::new(&srv);
+    let served_done = app.ended();
+    let (addr, server_task) = spawn_handler(app).await;
 
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(
-            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
-                let s = Arc::clone(&srv_ws);
-                let v = validator.clone();
-                let done = Arc::clone(&served_done_ws);
-                async move {
-                    if !v.check_headers(&headers) {
-                        return crate::rpc::transport::http::Response::builder()
-                            .status(StatusCode::FORBIDDEN)
-                            .body(Body::empty())
-                            .unwrap();
-                    }
-                    ws.on_upgrade(move |socket| async move {
-                        let codec =
-                            crate::rpc::server::WebsocketCodec::new(socket, "test-ws".to_owned());
-                        s.serve_codec(codec, crate::rpc::server::CodecOption(0))
-                            .await;
-                        done.notify_waiters();
-                    })
-                }
-            },
-        ),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
-
-    let ws_url = format!("ws://{addr}/ws");
+    let ws_url = format!("ws://{addr}");
     let mut ws_stream = ws_connect(&ws_url).await;
     ws_stream
         .send(crate::rpc::transport::ws::Message::Text(
@@ -589,7 +554,4 @@ async fn test_http_rejects_malformed_content_type_parameters() {
         .unwrap();
     let resp_ok = serve_http(&srv, req_ok).await;
     assert_eq!(resp_ok.status(), StatusCode::OK);
-
-    // Verify WS upgrade helper still compiles/works
-    let _ = handle_websocket_upgrade;
 }

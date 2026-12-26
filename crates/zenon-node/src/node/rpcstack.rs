@@ -24,9 +24,8 @@ use crate::rpc::server::http::{
     admit_http, content_length, first_value, http_error, serve_admitted_http,
 };
 use crate::rpc::server::{
-    is_websocket_request, Api, CodecOption, HttpTimeouts, Server, WebsocketCodec,
-    WsOriginValidator, DEFAULT_HTTP_TIMEOUTS, MAX_REQUEST_CONTENT_LENGTH, METADATA_API,
-    WS_MESSAGE_SIZE_LIMIT,
+    answer_websocket_request, Api, HttpTimeouts, Server, WsOriginValidator, DEFAULT_HTTP_TIMEOUTS,
+    MAX_REQUEST_CONTENT_LENGTH, METADATA_API,
 };
 use crate::rpc::transport::conn::{
     serve_connection, ConnConfig, ConnInfo, ConnTracker, Handler, RequestHead,
@@ -35,7 +34,7 @@ use crate::rpc::transport::conn::{
 use crate::rpc::transport::http::{
     header, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard, StatusCode, Uri,
 };
-use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::rpc::transport::url::{equal_fold, split_host_port};
 
 /// How long an HTTP server waits on `stop()` for in-flight requests to finish before
 /// closing open connections (`node.defaultShutdownTimeout`).
@@ -53,7 +52,6 @@ pub struct HttpConfig {
     /// Bounds TCP connections held open by the listener (including WS on a shared port).
     /// `0` selects `DEFAULT_MAX_HTTP_CONNECTIONS`; a negative value removes the cap.
     pub max_connections: i64,
-    pub prefix: String,
 }
 
 /// JSON-RPC over WebSocket server configuration (`node.wsConfig`).
@@ -67,7 +65,6 @@ pub struct WsConfig {
     /// Bounds TCP connections on a WebSocket-only listener. `0` selects
     /// `DEFAULT_MAX_WS_CONNECTIONS`; negative removes the cap. Ignored on a shared HTTP port.
     pub max_connections: i64,
-    pub prefix: String,
 }
 
 /// Maps a configured connection cap to the effective listener cap:
@@ -155,7 +152,7 @@ impl VHostPolicy {
         if host.is_empty() {
             return true;
         }
-        let host = go_split_host_port(host).map_or(host, |(host, _)| host);
+        let host = split_host_port(host).map_or(host, |(host, _)| host);
         let host = host.trim_matches(['[', ']']);
         host.parse::<IpAddr>().is_ok()
             || self
@@ -169,18 +166,6 @@ fn trimmed(list: &[String]) -> Vec<String> {
     list.iter().map(|entry| entry.trim().to_owned()).collect()
 }
 
-/// Go `strings.EqualFold`.
-fn equal_fold(a: &str, b: &str) -> bool {
-    // By way of upper case, as some letters have two lower-case forms.
-    fn fold(c: char) -> char {
-        let mut upper = c.to_uppercase();
-        let upper = upper.next().filter(|_| upper.len() == 0).unwrap_or(c);
-        let mut lower = upper.to_lowercase();
-        lower.next().filter(|_| lower.len() == 0).unwrap_or(upper)
-    }
-    a.chars().map(fold).eq(b.chars().map(fold))
-}
-
 /// Go `http.Request.Host`: the absolute-form request-URI authority when present (Go
 /// `readRequest` sets `req.Host = req.URL.Host` and drops the `Host` header), else the `Host`
 /// header value.
@@ -189,42 +174,6 @@ fn go_request_host(uri: &Uri, headers: &HeaderMap) -> String {
         Some(authority) => authority.to_owned(),
         None => first_value(headers, header::HOST),
     }
-}
-
-/// Exact port of Go `net.SplitHostPort`: returns `None` on every error Go reports (missing
-/// port, too many colons, missing `]`, misplaced brackets).
-pub(crate) fn go_split_host_port(hostport: &str) -> Option<(&str, &str)> {
-    let bytes = hostport.as_bytes();
-    let i = hostport.rfind(':')?;
-    let (host, j, k);
-    if bytes.first() == Some(&b'[') {
-        let end = hostport.find(']')?;
-        if end + 1 == hostport.len() {
-            return None; // missing port
-        }
-        if end + 1 == i {
-            // `[host]:port`
-        } else if bytes[end + 1] == b':' {
-            return None; // too many colons
-        } else {
-            return None; // missing port
-        }
-        host = &hostport[1..end];
-        j = 1;
-        k = end + 1;
-    } else {
-        host = &hostport[..i];
-        if host.contains(':') {
-            return None; // too many colons
-        }
-        // Go leaves j, k = 0, 0 here: no bracket may appear anywhere.
-        j = 0;
-        k = 0;
-    }
-    if hostport[j..].contains('[') || hostport[k..].contains(']') {
-        return None;
-    }
-    Some((host, &hostport[i + 1..]))
 }
 
 /// Zeroed `HttpTimeouts` value (`rpc.HTTPTimeouts{}` in Go `node/rpcstack.go:202`).
@@ -389,7 +338,7 @@ impl Drop for WsIpGuard {
 
 /// Extracts the IP address from `"ip:port"`, `"[ipv6]:port"`, or bare IP (`node.wsRemoteIP`).
 pub fn ws_remote_ip(remote_addr: &str) -> &str {
-    match go_split_host_port(remote_addr) {
+    match split_host_port(remote_addr) {
         Some((host, _)) => host,
         None => remote_addr,
     }
@@ -399,7 +348,7 @@ pub fn ws_remote_ip(remote_addr: &str) -> &str {
 #[derive(Clone)]
 pub struct WsRpcHandler {
     pub(crate) server: Arc<Server>,
-    validator: WsOriginValidator,
+    origins: Arc<WsOriginValidator>,
     per_ip_limiter: Option<Arc<WsConnLimiter>>,
 }
 
@@ -412,7 +361,7 @@ impl WsRpcHandler {
         };
         Self {
             server,
-            validator: WsOriginValidator::new(origins),
+            origins: Arc::new(WsOriginValidator::new(origins)),
             per_ip_limiter,
         }
     }
@@ -421,46 +370,22 @@ impl WsRpcHandler {
         &self.server
     }
 
-    pub async fn serve(&self, req: Request, remote_addr: String) -> Response {
-        let ip_guard = if let Some(ref limiter) = self.per_ip_limiter {
-            let ip = ws_remote_ip(&remote_addr).to_owned();
+    /// Answers a request from its head. Whatever is not upgraded gives its slot back at once.
+    fn answer(&self, head: &RequestHead<'_>, remote_addr: &str) -> Response {
+        let mut ip_guard = None;
+        if let Some(ref limiter) = self.per_ip_limiter {
+            let ip = ws_remote_ip(remote_addr).to_owned();
             if !limiter.admit(&ip) {
-                return Response::builder()
-                    .status(StatusCode::TOO_MANY_REQUESTS)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body("too many WebSocket connections from this address\n")
-                    .expect("valid 429 response");
+                return http_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many websocket connections from this IP",
+                );
             }
-            Some(WsIpGuard {
-                limiter: Arc::clone(limiter),
-                ip,
-            })
-        } else {
-            None
-        };
-
-        if !self.validator.check_headers(req.headers()) {
-            return Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body("websocket: request origin not allowed\n")
-                .expect("valid 403 response");
+            let limiter = Arc::clone(limiter);
+            ip_guard = Some(WsIpGuard { limiter, ip });
         }
-
-        let ws = match WebSocketUpgrade::from_request(&req) {
-            Ok(ws) => ws,
-            Err(rejection) => return rejection,
-        };
-
-        // Once upgraded, WebSocket connections are exempt from HTTP read/write/idle timeouts
-        // (Go `node/rpcstack.go:221`; liveness uses ping/pong instead): the connection loop
-        // hands the socket over and applies no further HTTP deadlines.
-        let server = Arc::clone(&self.server);
-        ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)
-            .on_upgrade(move |socket| async move {
-                let _ip_guard = ip_guard;
-                let codec = WebsocketCodec::new(socket, remote_addr);
-                server.serve_codec(codec, CodecOption(0)).await;
-            })
+        let remote = remote_addr.to_owned();
+        answer_websocket_request(&self.server, &self.origins, head, remote, ip_guard)
     }
 }
 
@@ -693,7 +618,7 @@ impl HttpServer {
     pub async fn start(self: &Arc<Self>) -> Result<(), NodeError> {
         let _life = self.lifecycle.lock().await;
 
-        let (endpoint, max_conns, timeouts, http_allowed, ws_allowed, http_cfg, ws_cfg, max_reqs) = {
+        let (endpoint, max_conns, timeouts, http_allowed, ws_allowed, http_cfg, max_reqs) = {
             let mut st = self.state.lock();
             if st.endpoint.is_empty() || st.running.is_some() {
                 return Ok(());
@@ -735,7 +660,6 @@ impl HttpServer {
                 http_allowed,
                 ws_allowed,
                 st.http_config.clone(),
-                st.ws_config.clone(),
                 max_reqs,
             )
         };
@@ -760,9 +684,11 @@ impl HttpServer {
             idle_timeout: timeouts.idle_timeout,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_body_bytes: MAX_REQUEST_CONTENT_LENGTH,
+            keep_alive: http_allowed,
         };
         let handler: Arc<dyn Handler> = Arc::new(ServerRouter {
             server: Arc::downgrade(self),
+            ws_only: !http_allowed,
         });
 
         let accept_handle = tokio::spawn(accept_loop(
@@ -788,7 +714,7 @@ impl HttpServer {
         }
 
         if ws_allowed {
-            let url = format!("ws://{}{}", local_addr, ws_cfg.prefix);
+            let url = format!("ws://{local_addr}");
             zinfo!(
                 target: targets::NODE,
                 url = %url,
@@ -800,7 +726,6 @@ impl HttpServer {
             zinfo!(
                 target: targets::NODE,
                 endpoint = %local_addr,
-                prefix = %http_cfg.prefix,
                 maxrequests = max_reqs,
                 maxconns = max_conns,
                 cors = %http_cfg.cors_allowed_origins.join(","),
@@ -811,22 +736,15 @@ impl HttpServer {
         Ok(())
     }
 
-    /// Which handler a request is routed to.
-    fn route_kind(&self, method_headers: (&Method, &HeaderMap), path: &str) -> Route {
-        let (method, headers) = method_headers;
-        if let Some(ws) = self.ws_handler.read().clone() {
-            if is_websocket_head(method, headers) {
-                let ws_prefix = self.state.lock().ws_config.prefix.clone();
-                if check_path(path, &ws_prefix) {
-                    return Route::Ws(ws);
-                }
-                return Route::EmptyOk;
-            }
-        }
-        match (self.http_handler.read().clone(), self.ws_allowed()) {
-            (Some(rpc), _) => Route::Http(rpc),
-            (None, true) => Route::NotFound,
-            (None, false) => Route::ShuttingDown,
+    /// Which handler a request is routed to, if any is left.
+    fn route(&self, headers: &HeaderMap) -> Option<Route> {
+        match (
+            self.http_handler.read().clone(),
+            self.ws_handler.read().clone(),
+        ) {
+            (Some(_), Some(ws)) if is_websocket_head(headers) => Some(Route::Ws(ws)),
+            (Some(rpc), _) => Some(Route::Http(rpc)),
+            (None, ws) => ws.map(Route::Ws),
         }
     }
 
@@ -894,63 +812,55 @@ impl HttpServer {
 enum Route {
     Http(HttpRpcHandler),
     Ws(WsRpcHandler),
-    EmptyOk,
-    ShuttingDown,
-    NotFound,
 }
 
-fn shutting_down() -> Response {
-    http_error(StatusCode::SERVICE_UNAVAILABLE, "server shutting down")
-}
-
-fn is_websocket_head(method: &Method, headers: &HeaderMap) -> bool {
-    let _ = method;
+fn is_websocket_head(headers: &HeaderMap) -> bool {
     headers.has_token(header::CONNECTION, "upgrade")
-        && headers
-            .get_str(header::UPGRADE)
-            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
+        && headers.has_token(header::UPGRADE, "websocket")
 }
 
 /// Connection [`Handler`] routing requests of a running [`HttpServer`].
 struct ServerRouter {
     server: Weak<HttpServer>,
+    ws_only: bool,
+}
+
+impl ServerRouter {
+    fn route(&self, headers: &HeaderMap) -> Option<Route> {
+        self.server.upgrade()?.route(headers)
+    }
+
+    fn shutting_down(&self) -> Response {
+        let what = if self.ws_only {
+            "websocket server shutting down"
+        } else {
+            "server shutting down"
+        };
+        http_error(StatusCode::SERVICE_UNAVAILABLE, what)
+    }
 }
 
 impl Handler for ServerRouter {
     fn admit(
         &self,
         head: &RequestHead<'_>,
-        _info: &ConnInfo,
+        info: &ConnInfo,
     ) -> Result<Option<ResponseGuard>, Response> {
-        let Some(server) = self.server.upgrade() else {
-            return Err(shutting_down());
-        };
-        match server.route_kind((head.method, head.headers), head.uri.path()) {
-            Route::Http(rpc) => rpc
+        match self.route(head.headers) {
+            Some(Route::Http(rpc)) => rpc
                 .admit(head.method, head.uri, head.headers, head.content_length)
                 .map(Some),
-            Route::ShuttingDown => Err(shutting_down()),
-            _ => Ok(None),
+            Some(Route::Ws(ws)) => Err(ws.answer(head, &info.remote_addr.to_string())),
+            None => Err(self.shutting_down()),
         }
     }
 
-    fn call(&self, req: Request, info: ConnInfo) -> BoxFuture<'static, Response> {
-        let server = self.server.upgrade();
-        Box::pin(async move {
-            let Some(server) = server else {
-                return shutting_down();
-            };
-            let route = server.route_kind((req.method(), req.headers()), req.uri().path());
-            match route {
-                Route::Http(rpc) => rpc.serve_admitted(req).await,
-                Route::Ws(ws) if is_websocket_request(&req) => {
-                    ws.serve(req, info.remote_addr.to_string()).await
-                }
-                Route::Ws(_) | Route::EmptyOk => Response::with_status(StatusCode::OK),
-                Route::ShuttingDown => shutting_down(),
-                Route::NotFound => Response::with_status(StatusCode::NOT_FOUND),
-            }
-        })
+    fn call(&self, req: Request, _info: ConnInfo) -> BoxFuture<'static, Response> {
+        // Only HTTP requests get here, and only a stopping server has no handler for them.
+        match self.route(req.headers()) {
+            Some(Route::Http(rpc)) => Box::pin(async move { rpc.serve_admitted(req).await }),
+            _ => Box::pin(std::future::ready(self.shutting_down())),
+        }
     }
 }
 
@@ -1014,32 +924,6 @@ async fn accept_loop(
             .await;
         });
     }
-}
-
-/// Checks whether a request URL path matches the configured RPC path prefix (`node.checkPath`).
-pub fn check_path(req_path: &str, prefix: &str) -> bool {
-    if prefix.is_empty() {
-        return req_path == "/";
-    }
-    req_path.starts_with(prefix)
-}
-
-/// Validates an RPC path prefix option (`node.validatePrefix`).
-pub fn validate_prefix(what: &str, path: &str) -> Result<(), NodeError> {
-    if path.is_empty() {
-        return Ok(());
-    }
-    if !path.starts_with('/') {
-        return Err(NodeError::Other(format!(
-            "{what} RPC path prefix {path:?} does not contain leading \"/\""
-        )));
-    }
-    if path.contains(['?', '#']) {
-        return Err(NodeError::Other(format!(
-            "{what} RPC path prefix {path:?} contains URL meta-characters"
-        )));
-    }
-    Ok(())
 }
 
 /// Checks module availability and registers whitelisted APIs on `srv` (`RegisterApisFromWhitelist`).

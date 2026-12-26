@@ -604,6 +604,43 @@ impl fmt::Display for Uri {
     }
 }
 
+/// What Go `url.Parse` makes of a URL that has a scheme and a host, such as an origin.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HostUrl {
+    /// In lower case.
+    pub scheme: String,
+    pub has_user: bool,
+    /// With the port, if any.
+    pub host: String,
+    pub path: String,
+    pub query: String,
+    pub fragment: String,
+}
+
+impl HostUrl {
+    /// `None` for a URL that Go refuses or that lacks either part.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let (raw, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let (scheme, rest) = split_scheme(raw).ok()?;
+        let scheme = scheme.to_ascii_lowercase();
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let rest = rest.strip_prefix("//").filter(|_| !scheme.is_empty())?;
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = parse_authority(&scheme, authority).ok()?;
+        (!host.is_empty()).then_some(Self {
+            has_user: authority.contains('@'),
+            host,
+            path: unescape(path, UrlPart::Other).ok()?,
+            query: query.to_owned(),
+            fragment: unescape(fragment, UrlPart::Other).ok()?,
+            scheme,
+        })
+    }
+}
+
 /// Go `url.getScheme`: splits `scheme:rest`. A target whose first `:` comes after a byte that no
 /// scheme can hold, as in `/?u=http://a/b`, has none.
 fn split_scheme(raw: &str) -> Result<(&str, &str), HttpError> {

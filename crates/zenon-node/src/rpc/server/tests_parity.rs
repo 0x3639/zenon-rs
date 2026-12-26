@@ -12,7 +12,6 @@
 //! - `subscription_test.go` & `subscription_teardown_test.go`
 //! - `teardown_test.go`, `websocket_origin_test.go`, `websocket_teardown_test.go`
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,12 +19,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::Body;
-use crate::rpc::transport::http::{header, HeaderMap, Method, Request, Response, StatusCode};
-use crate::rpc::transport::ws::WebSocketUpgrade;
+use crate::rpc::transport::http::{header, Method, Request, Response, StatusCode};
 use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -54,10 +52,6 @@ use crate::rpc::server::subscription::{
     ERR_UNSUBSCRIBE_NOT_CONFIRMED, MAX_CLIENT_SUBSCRIPTION_BUFFER_BYTES, MAX_PENDING_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{CodecOption, CodecReadError, JsonWriter, ServerCodec};
-use crate::rpc::server::websocket::{
-    handle_websocket_upgrade, origin_is_allowed, parse_origin_url, rule_allows_origin,
-    WsOriginValidator,
-};
 
 async fn body_bytes(body: Body) -> Vec<u8> {
     crate::rpc::transport::http::to_bytes(body, usize::MAX)
@@ -1040,78 +1034,19 @@ async fn test_subscription_limits_rejection_error_slot_validation_and_concurrenc
 // 9. websocket_origin_test.go & websocket_teardown_test.go + #322 #2 & #4
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_parse_origin_url_strict_ports_colons_and_lowercasing() {
-    // Regression tests for #322 Finding 4:
-    // Reject extra colons in non-IPv6 hostport.
-    assert!(parse_origin_url("http://evil.com:80:8546").is_err());
-    // Reject non-numeric port.
-    assert!(parse_origin_url("http://localhost:notaport").is_err());
-    assert!(parse_origin_url("http://[::1]:notaport").is_err());
-    assert!(parse_origin_url("localhost:notaport").is_err());
-    // Reject leading colon without scheme.
-    assert!(parse_origin_url(":8546").is_err());
-    // Lowercase bare-host rule matches lowercase browser origin.
-    assert_eq!(
-        parse_origin_url("LOCALHOST").unwrap(),
-        (String::new(), "localhost".to_owned(), String::new())
-    );
-    assert!(rule_allows_origin("LOCALHOST", "http://localhost"));
-    assert!(rule_allows_origin("http://[::1]:8546", "http://[::1]:8546"));
-}
-
-#[test]
-fn test_origin_is_allowed_malformed_rule_and_concurrent_checks() {
-    let allowed: HashSet<String> = ["http://[bad".to_owned(), "http://localhost".to_owned()]
-        .into_iter()
-        .collect();
-    assert!(origin_is_allowed(&allowed, "http://localhost"));
-    assert!(!origin_is_allowed(&allowed, "http://[also-bad"));
-
-    let mut handles = Vec::new();
-    for i in 0..32 {
-        let rules = allowed.clone();
-        handles.push(std::thread::spawn(move || {
-            if i % 2 == 0 {
-                assert!(origin_is_allowed(&rules, "http://localhost"));
-            } else {
-                assert!(!origin_is_allowed(&rules, "http://other.example"));
-            }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-}
-
 #[tokio::test]
 async fn test_websocket_ping_pong_and_clean_teardown() {
     let srv = Server::new();
     srv.register_name("test", &BlockingService::new()).unwrap();
-    let validator = Arc::new(WsOriginValidator::new(&["http://localhost".to_owned()]));
 
-    let srv_ws = Arc::clone(&srv);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-            let s = Arc::clone(&srv_ws);
-            let v = Arc::clone(&validator);
-            async move { handle_websocket_upgrade(s, &v, ws, &headers, "test".to_owned()).await }
-        }),
-    );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, server_task) = spawn_handler(WsApp::for_origin(&srv, "http://localhost")).await;
 
     // Reject disallowed origin with 403.
-    let bad = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://evil.example").await;
+    let bad = Client::dial_websocket(&format!("ws://{addr}"), "http://evil.example").await;
     assert!(bad.is_err());
 
     // Valid origin succeeds, handles calls, and closes cleanly.
-    let ws_client = Client::dial_websocket(&format!("ws://{addr}/ws"), "http://localhost")
+    let ws_client = Client::dial_websocket(&format!("ws://{addr}"), "http://localhost")
         .await
         .unwrap();
     let echoed: String = ws_client

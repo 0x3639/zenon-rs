@@ -387,9 +387,9 @@
   },
   {
     "name": "node_ws_server_message_limit_wired",
-    "file": "crates/zenon-node/src/node/rpcstack.rs",
-    "find": "        ws.max_message_size(WS_MESSAGE_SIZE_LIMIT)",
-    "replace": "        ws.max_message_size(usize::MAX)",
+    "file": "crates/zenon-node/src/rpc/server/websocket.rs",
+    "find": "        Ok(upgrade) => upgrade.max_message_size(WS_MESSAGE_SIZE_LIMIT),",
+    "replace": "        Ok(upgrade) => upgrade.max_message_size(usize::MAX),",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_enforces_15_mib_message_limit_with_1009"
@@ -406,8 +406,8 @@
   {
     "name": "node_ws_fragments_cumulative_budget",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "            let budget = self.max_message_size.saturating_sub(used);",
-    "replace": "            let budget = self.max_message_size;",
+    "find": "            let assembled = self.assembling.as_ref().map_or(0, |(_, data)| data.len());",
+    "replace": "            let assembled = 0;",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_counts_fragments_cumulatively_with_1009"
@@ -415,8 +415,8 @@
   {
     "name": "node_ws_rsv_bits_rejected",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "        if hdr[0] & 0x70 != 0 {",
-    "replace": "        if hdr[0] & 0x70 == 0x70 {",
+    "find": "        if head[0] & 0x70 != 0 {",
+    "replace": "        if head[0] & 0x70 == 0x70 {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"
@@ -424,8 +424,8 @@
   {
     "name": "node_ws_new_data_frame_mid_fragment_rejected",
     "file": "crates/zenon-node/src/rpc/transport/ws.rs",
-    "find": "                    if self.assembling.is_some() {\n                        return Some(Err(WsError::protocol(",
-    "replace": "                    if false {\n                        return Some(Err(WsError::protocol(",
+    "find": "                OP_TEXT | OP_BINARY if self.assembling.is_some() => {",
+    "replace": "                OP_TEXT | OP_BINARY if false => {",
     "package": "zenon-node",
     "lib": true,
     "test": "node::tests::test_p7_ws_server_rejects_rsv_bits_and_mid_fragment_data_frames_with_1002"

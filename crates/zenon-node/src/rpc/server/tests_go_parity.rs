@@ -17,12 +17,11 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use crate::rpc::server::test_util::{
     any, body_handler, call_slot, http_post, no_args, read_raw_response, spawn_handler, ws_connect,
-    ws_connect_with, ws_handler, ws_recv_text,
+    ws_connect_with, ws_recv_text, WsApp,
 };
 use crate::rpc::transport::conn::Router;
 use crate::rpc::transport::http::{header, Method, Request, StatusCode};
 use crate::rpc::transport::http::{to_bytes, Body};
-use crate::rpc::transport::ws::WebSocketUpgrade;
 use crate::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -50,7 +49,6 @@ use crate::rpc::server::subscription::{
     ERR_NOTIFICATION_BUFFER_FULL, ERR_TOO_MANY_SUBSCRIPTIONS, MAX_PENDING_NOTIFICATIONS,
 };
 use crate::rpc::server::types::{CodecOption, JsonWriter, ServerCodec};
-use crate::rpc::server::websocket::{handle_websocket_upgrade, WsOriginValidator};
 
 struct RecordingWriter {
     written: Mutex<Vec<String>>,
@@ -634,25 +632,9 @@ async fn test_http_admission_leaves_websocket_unchanged() {
     assert!(srv.try_acquire_http_slot().is_none());
 
     // WebSocket RPC still succeeds unaffected by HTTP admission saturation
-    let srv_ws = Arc::clone(&srv);
-    let validator = WsOriginValidator::new(&["*".to_owned()]);
-    let app = Router::new().route(
-        "/ws",
-        ws_handler(
-            move |ws: WebSocketUpgrade, headers: crate::rpc::transport::http::HeaderMap| {
-                let s = Arc::clone(&srv_ws);
-                let v = validator.clone();
-                async move { handle_websocket_upgrade(s, &v, ws, &headers, "ws".to_owned()).await }
-            },
-        ),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = crate::rpc::transport::conn::serve(listener, app).await;
-    });
+    let (addr, task) = spawn_handler(WsApp::new(&srv)).await;
 
-    let client = Client::dial_websocket(&format!("ws://{addr}/ws"), "")
+    let client = Client::dial_websocket(&format!("ws://{addr}"), "")
         .await
         .unwrap();
     let res: String = client.call("test.signal", vec![]).await.unwrap();
