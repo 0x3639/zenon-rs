@@ -101,7 +101,7 @@ func run() int {
 	prof := flag.String("profile", "fast", "fast|mainnet")
 	producer := flag.String("producer", "go", "go|rust")
 	sporks := flag.String("sporks", "", "genesis sporks, e.g. A2,B2,D40")
-	live := flag.String("live", "", "spork letter activated live by contract calls")
+	live := flag.String("live", "", "spork that contract calls activate while the chain runs; the genesis lists it as not activated")
 	n := flag.Int("n", 200, "momentums")
 	secs := flag.Int("secs", 0, "stop after this many seconds of wall time (random mode)")
 	dir := flag.String("dir", "", "output directory")
@@ -241,6 +241,9 @@ func run() int {
 		}
 		if w.fail != nil { // found while sending the last blocks
 			return w.fail
+		}
+		if w.liveSpork != 0 && !w.active(w.liveSpork) {
+			return fmt.Errorf("spork %c was never activated, so -live tested nothing", w.liveSpork)
 		}
 		return w.dumpCompare()
 	}

@@ -52,6 +52,7 @@ CASES = [
     ("unknown-spork", "-mode empty -sporks A2,X2", NO_FAULT, BROKEN, 'no spork "X2"'),
     ("ignored-flag", "-mode boundary -pow 30", NO_FAULT, BROKEN, "-mode boundary ignores -pow"),
     ("flag-after-a-word", f"{SHORT} -gossip true -forge 100", NO_FAULT, BROKEN, '"true" is no flag'),
+    ("live-never-active", "-mode random -n 12 -seed 3 -live D", NO_FAULT, BROKEN, "spork D was never activated"),
     ("live-in-genesis", f"{SHORT} -live B", NO_FAULT, BROKEN, "spork B is already active"),
 ]
 

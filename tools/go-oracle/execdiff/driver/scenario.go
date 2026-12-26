@@ -481,13 +481,20 @@ func (s *scen) scSpork() {
 	s.x("non existent", k.Spork, "spork", "ActivateSpork", znn, zero, types.Hash(sha3([]byte("x"))))
 	_ = id
 	s.settle()
-	if s.liveSpork != 0 {
-		l, _ := sporkDef(s.params, s.liveSpork)
-		s.x("ok", k.Spork, "spork", "ActivateSpork", znn, zero, l)
-		s.settle()
-		s.x("already activated", k.Spork, "spork", "ActivateSpork", znn, zero, l)
-		s.go_(int(s.p_().SporkEnforcementDelay) + 1)
+	s.activateLive()
+}
+
+// activateLive activates the spork of -live, which the genesis lists as not activated, by contract
+// calls and goes on until it is in force.
+func (s *scen) activateLive() {
+	if s.liveSpork == 0 {
+		return
 	}
+	l, _ := sporkDef(s.params, s.liveSpork)
+	s.x("ok", s.k.Spork, "spork", "ActivateSpork", znn, zero, l)
+	s.settle()
+	s.x("already activated", s.k.Spork, "spork", "ActivateSpork", znn, zero, l)
+	s.go_(int(s.p_().SporkEnforcementDelay) + 1)
 }
 
 func (s *scen) scHtlc() {
@@ -1263,6 +1270,13 @@ func (s *scen) at(t uint64, fn func()) {
 // boundary lands calls exactly on the moments at which a rule changes.
 func (w *World) boundary() error {
 	s := &scen{World: w}
+	if w.liveSpork == 'B' { // the bootstrap sets up the contracts of this spork
+		s.go_(2)
+		s.activateLive()
+	}
+	if s.fail != nil {
+		return s.fail
+	}
 	if err := w.bootstrap(); err != nil {
 		return err
 	}
@@ -1288,6 +1302,9 @@ func (w *World) boundary() error {
 			s.x("ok", u[4+i], "sentinel", "DepositQsr", qsr, coins(50_000))
 			s.x("ok", u[4+i], "sentinel", "Register", znn, coins(5_000))
 		})
+	}
+	if w.liveSpork != 'B' { // what is open now settles under the rules of the new spork
+		s.activateLive()
 	}
 	for e := e0; e < e0+3; e++ {
 		if t := at(e) + uint64(c.EpochUpdateGracePeriodSec); t > s.now+20 {

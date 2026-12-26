@@ -67,7 +67,7 @@ nodes differ (generated block, revert reason and changed keys of both sides):
 | `-forge P` | offer altered copies of P percent of the momentums to both nodes (Go producer), see below |
 | `-forge-kinds RE` | only the forgeries whose name matches; `driver/forge.go` lists them |
 | `-sporks A2,D80` | a spork letter and the height from which it is active |
-| `-live D` | this spork is created and activated by contract calls while the chain runs |
+| `-live D` | contract calls activate this spork while the chain runs; the genesis lists it as not activated. A run in which it never comes into force ends with exit code 2, which can happen in short `random` chains |
 | `-profile mainnet` | mainnet delays and epoch length instead of short ones |
 
 Spork letters: `A` Accelerator, `H` HTLC, `P` PTLC, `B` BridgeAndLiquidity, `L` Libp2p,

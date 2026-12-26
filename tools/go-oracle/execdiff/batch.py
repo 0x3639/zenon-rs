@@ -28,7 +28,7 @@ SPORK_SETS = [
     *(f"{PRE},D{h},E{h + 20},R{h + 40}" for h in (60, 200, 400, 700, 1000, 1300)),
     "A20,B40,H60,P80,L100,D300,R500,E600",
 ]
-# One spork is created and activated by contract calls while the chain runs, alone or as the last.
+# One spork of the genesis is activated by contract calls while the chain runs, alone or as the last.
 LIVE = [("none", c) for c in "AHPBLDRE"] + [
     (",".join(s for s in ALL.split(",") if s[0] != c), c) for c in "AHPBLDRE"
 ]
