@@ -251,10 +251,10 @@ impl ServiceBuilder {
             .insert(name.into(), Callback::Method(wrapped));
     }
 
-    /// Registers a synchronous, non-blocking RPC method that runs directly on the serving task
-    /// (no `spawn_blocking` hop). Use it only for handlers of small constant cost: while one runs,
-    /// its worker thread serves nothing else. A handler whose cost grows with the chain or with
-    /// its arguments belongs in [`Self::method`].
+    /// Registers a synchronous RPC method that runs directly on the serving task (no
+    /// `spawn_blocking` hop): while it runs, its worker thread serves nothing else. Use it only for
+    /// answers that are constants. A handler that reads storage, waits for a lock, or whose cost
+    /// grows with the chain or its arguments belongs in [`Self::method`].
     pub fn method_inline<F, R>(&mut self, name: impl Into<String>, f: F)
     where
         F: Fn(RpcContext, Params) -> Result<R, RpcCallError> + Send + Sync + 'static,

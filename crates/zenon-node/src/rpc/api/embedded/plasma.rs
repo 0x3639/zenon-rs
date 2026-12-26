@@ -408,14 +408,14 @@ fn scale_by_price(plasma: u64, price: u64) -> Result<u64, RpcCallError> {
 impl RpcService for PlasmaApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("get", move |_ctx, params| {
+        builder.method("get", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getEntriesByAddress", move |_ctx, params| {
+        builder.method("getEntriesByAddress", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -424,14 +424,14 @@ impl RpcService for PlasmaApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getRequiredPoWForAccountBlock", move |_ctx, params| {
+        builder.method("getRequiredPoWForAccountBlock", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let param: GetRequiredParam = decode_arg(&args, 0)?;
             api.get_required_pow_for_account_block(param)
         });
 
         let api = self.clone();
-        builder.method_inline("getVariables", move |_ctx, params| {
+        builder.method("getVariables", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_variables()
         });

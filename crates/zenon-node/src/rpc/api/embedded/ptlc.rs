@@ -41,14 +41,14 @@ impl PtlcApi {
 impl RpcService for PtlcApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getById", move |_ctx, params| {
+        builder.method("getById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getReclaimLockById", move |_ctx, params| {
+        builder.method("getReclaimLockById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_reclaim_lock_by_id(id)

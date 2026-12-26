@@ -47,14 +47,14 @@ impl HtlcApi {
 impl RpcService for HtlcApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getById", move |_ctx, params| {
+        builder.method("getById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getProxyUnlockStatus", move |_ctx, params| {
+        builder.method("getProxyUnlockStatus", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_proxy_unlock_status(addr)

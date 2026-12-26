@@ -193,7 +193,7 @@ impl RpcService for StatsApi {
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method_inline("networkInfo", move |_ctx, params| {
+        builder.method("networkInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             Ok(api.network_info())
@@ -201,7 +201,7 @@ impl RpcService for StatsApi {
 
         let z = Arc::clone(&self.z);
         let p2p = self.p2p.clone();
-        builder.method_inline("syncInfo", move |_ctx, params| {
+        builder.method("syncInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             let api = StatsApi::new(Arc::clone(&z), p2p.clone());
             let wire: SyncInfoWire = api.sync_info().into();

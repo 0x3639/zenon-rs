@@ -509,21 +509,21 @@ impl PillarApi {
 impl RpcService for PillarApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getDepositedQsr", move |_ctx, params| {
+        builder.method("getDepositedQsr", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_deposited_qsr(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getUncollectedReward", move |_ctx, params| {
+        builder.method("getUncollectedReward", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getFrontierRewardByPage", move |_ctx, params| {
+        builder.method("getFrontierRewardByPage", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -532,7 +532,7 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getQsrRegistrationCost", move |_ctx, params| {
+        builder.method("getQsrRegistrationCost", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_qsr_registration_cost()
         });
@@ -560,21 +560,21 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method_inline("checkNameAvailability", move |_ctx, params| {
+        builder.method("checkNameAvailability", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let name: String = decode_arg(&args, 0)?;
             api.check_name_availability(&name)
         });
 
         let api = self.clone();
-        builder.method_inline("getDelegatedPillar", move |_ctx, params| {
+        builder.method("getDelegatedPillar", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_delegated_pillar(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getPillarEpochHistory", move |_ctx, params| {
+        builder.method("getPillarEpochHistory", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let name: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -583,7 +583,7 @@ impl RpcService for PillarApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getPillarsHistoryByEpoch", move |_ctx, params| {
+        builder.method("getPillarsHistoryByEpoch", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let epoch: u64 = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;

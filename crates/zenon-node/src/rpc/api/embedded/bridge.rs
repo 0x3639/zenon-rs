@@ -716,31 +716,31 @@ impl BridgeApi {
 impl RpcService for BridgeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getBridgeInfo", move |_ctx, params| {
+        builder.method("getBridgeInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_bridge_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getSecurityInfo", move |_ctx, params| {
+        builder.method("getSecurityInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_security_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getOrchestratorInfo", move |_ctx, params| {
+        builder.method("getOrchestratorInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_orchestrator_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getTimeChallengesInfo", move |_ctx, params| {
+        builder.method("getTimeChallengesInfo", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_time_challenges_info()
         });
 
         let api = self.clone();
-        builder.method_inline("getNetworkInfo", move |_ctx, params| {
+        builder.method("getNetworkInfo", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let network_class: u32 = decode_arg(&args, 0)?;
             let chain_id: u32 = decode_arg(&args, 1)?;
@@ -748,7 +748,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getAllNetworks", move |_ctx, params| {
+        builder.method("getAllNetworks", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -756,14 +756,14 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getWrapTokenRequestById", move |_ctx, params| {
+        builder.method("getWrapTokenRequestById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_wrap_token_request_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getAllWrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllWrapTokenRequests", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -771,7 +771,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getAllWrapTokenRequestsByToAddress", move |_ctx, params| {
+        builder.method("getAllWrapTokenRequestsByToAddress", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let to_address: String = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -780,7 +780,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline(
+        builder.method(
             "getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
             move |_ctx, params| {
                 let args = decode_params(&params, 5, 5)?;
@@ -800,7 +800,7 @@ impl RpcService for BridgeApi {
         );
 
         let api = self.clone();
-        builder.method_inline("getAllUnsignedWrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllUnsignedWrapTokenRequests", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -808,7 +808,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getUnwrapTokenRequestByHashAndLog", move |_ctx, params| {
+        builder.method("getUnwrapTokenRequestByHashAndLog", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let tx_hash: Hash = decode_arg(&args, 0)?;
             let log_index: u32 = decode_arg(&args, 1)?;
@@ -816,7 +816,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getAllUnwrapTokenRequests", move |_ctx, params| {
+        builder.method("getAllUnwrapTokenRequests", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -824,7 +824,7 @@ impl RpcService for BridgeApi {
         });
 
         let api = self.clone();
-        builder.method_inline(
+        builder.method(
             "getAllUnwrapTokenRequestsByToAddress",
             move |_ctx, params| {
                 let args = decode_params(&params, 3, 3)?;
@@ -836,7 +836,7 @@ impl RpcService for BridgeApi {
         );
 
         let api = self.clone();
-        builder.method_inline("getFeeTokenPair", move |_ctx, params| {
+        builder.method("getFeeTokenPair", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             api.get_fee_token_pair(zts)

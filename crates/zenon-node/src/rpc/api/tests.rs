@@ -42,7 +42,8 @@ use crate::rpc::api::oversized::OversizedMomentums;
 use crate::rpc::api::stats::{remote_host, NetworkInfoResponse, Peer};
 use crate::rpc::api::utils::FrontierStore;
 use crate::rpc::api::utils::{get_range, RPC_MAX_COUNT_SIZE};
-use crate::rpc::server::{Params, RpcContext, ServiceRegistry};
+use crate::rpc::apis::get_public_apis;
+use crate::rpc::server::{Params, RpcContext, ServiceBuilder, ServiceRegistry};
 use crate::zenon::mock::{
     new_mock_zenon, new_mock_zenon_with_custom_epoch_duration, MockZenon, MockZenonImpl,
     SKIP_VM_CHANGES,
@@ -1198,6 +1199,63 @@ fn test_ledger_reads_do_not_occupy_async_workers() {
             task.await
                 .unwrap()
                 .unwrap_or_else(|e| panic!("{method}: {e}"));
+        }
+    });
+    mock.stop_panic();
+}
+
+/// Of all methods of the node only two are answered on the async workers, and those have constant
+/// answers. A new one belongs on the blocking pool unless it is as cheap.
+#[test]
+fn test_only_constants_are_answered_on_async_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock = new_mock_zenon();
+    let z: Arc<dyn Zenon> = mock.clone();
+    runtime.block_on(async {
+        let (release, occupied) = std::sync::mpsc::channel::<()>();
+        let occupant = tokio::task::spawn_blocking(move || occupied.recv());
+        let mut running = Vec::new();
+        for api in get_public_apis(&z, None) {
+            let mut service = ServiceBuilder::new();
+            api.service.register(&mut service);
+            for (name, callback) in service.callbacks {
+                let method = format!("{}.{name}", api.namespace);
+                // Even to refuse the missing arguments is left to the pool.
+                let call = {
+                    let method = method.clone();
+                    async move {
+                        let params = Params::default();
+                        let ctx = RpcContext::default();
+                        callback.call_method(ctx, &method, params).await
+                    }
+                };
+                running.push((method, tokio::spawn(call)));
+            }
+        }
+        assert!(running.len() > 70, "{} methods", running.len());
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let mut answered: Vec<&str> = running
+            .iter()
+            .filter(|(_, call)| call.is_finished())
+            .map(|(method, _)| method.as_str())
+            // Asks the system on the pool by itself, or has the answer from an earlier call.
+            .filter(|method| *method != "stats.osInfo")
+            .collect();
+        answered.sort_unstable();
+        assert_eq!(answered, ["ledger.string", "stats.processInfo"]);
+        release.send(()).unwrap();
+        occupant.await.unwrap().unwrap();
+        for (method, call) in running {
+            let answer = call.await.unwrap_or_else(|e| panic!("{method}: {e}"));
+            if let Err(e) = answer {
+                assert_ne!(e.message(), "method handler crashed", "{method}");
+            }
         }
     });
     mock.stop_panic();

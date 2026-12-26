@@ -84,7 +84,7 @@ impl TokenApi {
 impl RpcService for TokenApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, params| {
+        builder.method("getAll", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -92,7 +92,7 @@ impl RpcService for TokenApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getByOwner", move |_ctx, params| {
+        builder.method("getByOwner", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let owner: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -101,7 +101,7 @@ impl RpcService for TokenApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getByZts", move |_ctx, params| {
+        builder.method("getByZts", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let zts: ZenonTokenStandard = decode_arg(&args, 0)?;
             api.get_by_zts(zts)

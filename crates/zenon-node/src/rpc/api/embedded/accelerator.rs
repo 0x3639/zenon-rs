@@ -238,7 +238,7 @@ impl AcceleratorApi {
 impl RpcService for AcceleratorApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAll", move |_ctx, params| {
+        builder.method("getAll", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let page_index: u32 = decode_arg(&args, 0)?;
             let page_size: u32 = decode_arg(&args, 1)?;
@@ -246,28 +246,28 @@ impl RpcService for AcceleratorApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getProjectById", move |_ctx, params| {
+        builder.method("getProjectById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_project_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getPhaseById", move |_ctx, params| {
+        builder.method("getPhaseById", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_phase_by_id(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getVoteBreakdown", move |_ctx, params| {
+        builder.method("getVoteBreakdown", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let id: Hash = decode_arg(&args, 0)?;
             api.get_vote_breakdown(id)
         });
 
         let api = self.clone();
-        builder.method_inline("getPillarVotes", move |_ctx, params| {
+        builder.method("getPillarVotes", move |_ctx, params| {
             let args = decode_params(&params, 2, 2)?;
             let name: String = decode_arg(&args, 0)?;
             check_pillar_name(&name)?;

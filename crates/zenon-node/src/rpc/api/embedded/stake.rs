@@ -199,14 +199,14 @@ impl StakeApi {
 impl RpcService for StakeApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getUncollectedReward", move |_ctx, params| {
+        builder.method("getUncollectedReward", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let addr: Address = decode_arg(&args, 0)?;
             api.get_uncollected_reward(addr)
         });
 
         let api = self.clone();
-        builder.method_inline("getFrontierRewardByPage", move |_ctx, params| {
+        builder.method("getFrontierRewardByPage", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;
@@ -215,7 +215,7 @@ impl RpcService for StakeApi {
         });
 
         let api = self.clone();
-        builder.method_inline("getEntriesByAddress", move |_ctx, params| {
+        builder.method("getEntriesByAddress", move |_ctx, params| {
             let args = decode_params(&params, 3, 3)?;
             let addr: Address = decode_arg(&args, 0)?;
             let page_index: u32 = decode_arg(&args, 1)?;

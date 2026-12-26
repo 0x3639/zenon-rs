@@ -198,20 +198,20 @@ impl SwapApi {
 impl RpcService for SwapApi {
     fn register(&self, builder: &mut ServiceBuilder) {
         let api = self.clone();
-        builder.method_inline("getAssetsByKeyIdHash", move |_ctx, params| {
+        builder.method("getAssetsByKeyIdHash", move |_ctx, params| {
             let args = decode_params(&params, 1, 1)?;
             let hash: Hash = decode_arg(&args, 0)?;
             api.get_assets_by_key_id_hash(hash)
         });
 
         let api = self.clone();
-        builder.method_inline("getAssets", move |_ctx, params| {
+        builder.method("getAssets", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_assets()
         });
 
         let api = self.clone();
-        builder.method_inline("getLegacyPillars", move |_ctx, params| {
+        builder.method("getLegacyPillars", move |_ctx, params| {
             decode_params(&params, 0, 0)?;
             api.get_legacy_pillars()
         });
