@@ -45,6 +45,7 @@ pub fn default_node_config() -> Config {
         genesis_file: String::new(),
         name: DEFAULT_NODE_NAME.to_string(),
         log_level: "info".to_string(),
+        plasma_profile: String::new(),
         producer: None,
         rpc: RPCConfig {
             http_port: DEFAULT_HTTP_PORT as i64,

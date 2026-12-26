@@ -93,6 +93,7 @@ impl Node {
         conf: Config,
         fatal_policy: NodeFatalPolicy,
     ) -> Result<Arc<Self>, NodeError> {
+        conf.validate()?;
         zinfo!(target: targets::NODE, "preparing node ... ");
 
         let data_dir_lock = open_data_dir_lock(&conf.data_path)?;

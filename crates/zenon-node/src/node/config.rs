@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_chain::store::Genesis;
+use zenon_common::go_fmt::go_quote;
 use zenon_common::logs::targets;
 use zenon_common::metadata;
-use zenon_common::params::ProtocolParams;
+use zenon_common::params::{PlasmaProfile, ProtocolParams};
 use zenon_common::types::Address;
 use zenon_genesis::{make_embedded_genesis_config, read_genesis_config_from_file};
 use zenon_p2p::{
@@ -224,6 +225,14 @@ pub struct Config {
     pub name: String,
     #[serde(rename = "LogLevel", default)]
     pub log_level: String,
+    /// Dynamic Plasma defaults of a network other than Alphanet, as written by the operator
+    /// (see [`PlasmaProfile`]).
+    #[serde(
+        rename = "PlasmaProfile",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub plasma_profile: String,
 
     #[serde(rename = "Producer", default)]
     pub producer: Option<ProducerConfig>,
@@ -263,10 +272,23 @@ impl Config {
             genesis_file: String::new(),
             name: String::new(),
             log_level: String::new(),
+            plasma_profile: String::new(),
             producer: None,
             rpc: RPCConfig::default(),
             net: NetConfig::default(),
         }
+    }
+
+    /// Refuses settings no node can run with (`Config.Validate`).
+    pub fn validate(&self) -> Result<(), NodeError> {
+        if PlasmaProfile::from_name(&self.plasma_profile).is_none() {
+            return Err(NodeError::Other(format!(
+                "node: invalid configuration: unsupported PlasmaProfile {} \
+                 (want default, flat, stress, or high)",
+                go_quote(&self.plasma_profile)
+            )));
+        }
+        Ok(())
     }
 
     /// Resolves `data_path`, `wallet_path`, and `genesis_file` to absolute paths in place

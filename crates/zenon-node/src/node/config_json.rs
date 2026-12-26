@@ -399,6 +399,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "GenesisFile",
     "Name",
     "LogLevel",
+    "PlasmaProfile",
     "Producer",
     "RPC",
     "Net",
@@ -423,6 +424,9 @@ fn decode_config(errs: &mut Errors, t: &mut Config, v: &OrderedJson) {
             Some("GenesisFile") => set_string(errs, "Config.GenesisFile", &mut t.genesis_file, val),
             Some("Name") => set_string(errs, "Config.Name", &mut t.name, val),
             Some("LogLevel") => set_string(errs, "Config.LogLevel", &mut t.log_level, val),
+            Some("PlasmaProfile") => {
+                set_string(errs, "Config.PlasmaProfile", &mut t.plasma_profile, val)
+            }
             Some("Producer") => decode_producer(errs, &mut t.producer, val),
             Some("RPC") => decode_rpc(errs, &mut t.rpc, val),
             Some("Net") => decode_net(errs, &mut t.net, val),
@@ -501,6 +505,7 @@ mod tests {
             "genesisfile": "/nonexistent",
             "name": "lower",
             "loglevel": "debug",
+            "plasmaprofile": "Flat",
             "producer": {"address": "z1qq", "index": 2, "keyfilepath": "/k", "password": "pw"},
             "rpc": {"httpport": 41555, "enablews": false, "wsorigins": ["*"], "maxwsconnections": 9},
             "net": {"listenport": 41556, "maxpeers": 7, "natportmap": true, "peerstoredir": ""}
@@ -513,6 +518,7 @@ mod tests {
         assert_eq!(cfg.genesis_file, "/nonexistent");
         assert_eq!(cfg.name, "lower");
         assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.plasma_profile, "Flat");
         let p = cfg.producer.as_ref().unwrap();
         assert_eq!(p.address, "z1qq");
         assert_eq!(p.index, 2);

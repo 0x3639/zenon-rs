@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use serde_json::Value;
 use zenon_abi::definition::VARIABLES_KEY_PREFIX;
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
+use zenon_common::params::{PlasmaProfile, ProtocolParams};
 use zenon_common::types::PLASMA_CONTRACT;
 use zenon_genesis::{
     check_genesis, decode_genesis_config_json, new_genesis_concrete, GenesisImpl,
@@ -97,6 +98,29 @@ fn embedded_genesis_with_plasma_variables_matches_go_v1() {
             go_outcome(case),
             "{}",
             text(case, "name")
+        );
+    }
+}
+
+/// The plasma variables a node falls back to under each `PlasmaProfile`.
+#[test]
+fn plasma_profiles_match_go_v1() {
+    for case in cases("profiles") {
+        let name = text(case, "name");
+        let profile = PlasmaProfile::from_name(name).expect(name);
+        assert_eq!(profile.name(), name);
+        let params = ProtocolParams::default().with_plasma_profile(profile);
+        assert_eq!(params.plasma_profile, profile);
+        assert_eq!(
+            serde_json::json!({
+                "name": name,
+                "max_base_plasma_in_momentum": params.default_max_base_plasma_in_momentum,
+                "fused_plasma_target": params.default_fused_plasma_target,
+                "pow_plasma_target": params.default_pow_plasma_target,
+                "max_price_change_percent": params.default_max_price_change_percent,
+                "price_change_denominator": params.default_price_change_denominator,
+            }),
+            *case
         );
     }
 }

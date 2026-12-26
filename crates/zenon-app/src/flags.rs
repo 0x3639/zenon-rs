@@ -48,6 +48,9 @@ pub const WS_PORT_FLAG: &str = "ws-port";
 // log
 pub const LOG_LVL_FLAG: &str = "loglevel";
 
+// Dynamic Plasma (go-zenon-v1 `cmd/znnd/main.go`)
+pub const PLASMA_PROFILE_FLAG: &str = "plasma-profile";
+
 // urfave/cli built-ins (`cli.HelpFlag`, `cli.VersionFlag`).
 pub const HELP_FLAG: &str = "help";
 pub const VERSION_FLAG: &str = "version";
@@ -67,7 +70,8 @@ pub fn version_flag() -> FlagSpec {
     FlagSpec::new(VERSION_FLAG, FlagKind::Bool, "false", "print the version").with_aliases(&["v"])
 }
 
-/// The 19 `znnd` flags of Go `app/flags.go:AllFlags`, in declaration order.
+/// The `znnd` flags in the declaration order of Go `app/flags.go:AllFlags`, then
+/// go-zenon-v1's `--plasma-profile`.
 pub fn all_flags() -> Vec<FlagSpec> {
     vec![
         // config
@@ -191,6 +195,12 @@ pub fn all_flags() -> Vec<FlagSpec> {
             FlagKind::String,
             "",
             "log level (info,error,warn,debug)",
+        ),
+        FlagSpec::new(
+            PLASMA_PROFILE_FLAG,
+            FlagKind::String,
+            "",
+            "fallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)",
         ),
     ]
 }

@@ -20,9 +20,9 @@ use crate::error::Result;
 
 use crate::flags::{
     CONFIG_FILE_FLAG, DATA_PATH_FLAG, GENESIS_FILE_FLAG, IDENTITY_FLAG, LISTEN_HOST_FLAG,
-    LISTEN_PORT_FLAG, LOG_LVL_FLAG, MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG, RPC_ENABLED_FLAG,
-    RPC_LISTEN_ADDR_FLAG, RPC_PORT_FLAG, WALLET_DIR_FLAG, WS_ENABLED_FLAG, WS_LISTEN_ADDR_FLAG,
-    WS_PORT_FLAG,
+    LISTEN_PORT_FLAG, LOG_LVL_FLAG, MAX_PEERS_FLAG, MAX_PENDING_PEERS_FLAG, PLASMA_PROFILE_FLAG,
+    RPC_ENABLED_FLAG, RPC_LISTEN_ADDR_FLAG, RPC_PORT_FLAG, WALLET_DIR_FLAG, WS_ENABLED_FLAG,
+    WS_LISTEN_ADDR_FLAG, WS_PORT_FLAG,
 };
 use crate::goflag::ParsedFlags;
 
@@ -58,9 +58,9 @@ pub(crate) fn init_process_logging(data_path: &str, log_level: &str) {
 /// Builds the effective [`Config`] for the parsed CLI `flags` (`app.MakeConfig`).
 ///
 /// 1. Starts from a fresh [`default_node_config()`].
-/// 2. Overlays the JSON config file (`--config` or `<data>/config.json`).
+/// 2. Overlays the JSON config file (`--config` or `<data>/config.json`) and validates it.
 /// 3. Applies overriding command-line flags.
-/// 4. Resolves directory paths to absolute form (`make_paths_absolute`).
+/// 4. Resolves directory paths to absolute form (`make_paths_absolute`) and validates again.
 /// 5. Configures file logging under `<DataPath>/log` and prints/logs the effective
 ///    configuration (with `Producer.Password` redacted).
 pub fn make_config(flags: &ParsedFlags) -> Result<Config> {
@@ -92,6 +92,7 @@ fn make_config_inner<W: Write>(
 
     // 3: Make dir paths absolute.
     cfg.make_paths_absolute()?;
+    cfg.validate()?;
 
     // 4 & 5: Configure file logging and print/log the effective config.
     let log_and_print = |out: &mut W| {
@@ -199,6 +200,11 @@ pub fn apply_flags_to_config(flags: &ParsedFlags, cfg: &mut Config) {
     if let Some(log_level) = set_string(LOG_LVL_FLAG) {
         cfg.log_level = log_level;
     }
+
+    // Dynamic Plasma Config: an explicit empty value applies too, as in go-zenon-v1.
+    if flags.is_set(PLASMA_PROFILE_FLAG) {
+        cfg.plasma_profile = flags.string(PLASMA_PROFILE_FLAG);
+    }
 }
 
 /// Overlays the JSON config file onto `cfg` (`app.readConfigFromFile`).
@@ -230,7 +236,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
             );
             app_err!("parse {file}: {err}")
         })?;
-        return Ok(());
+        return Ok(cfg.validate()?);
     }
 
     // Second: read default settings from `<data_path>/config.json`.
@@ -292,7 +298,7 @@ pub fn read_config_from_file(flags: &ParsedFlags, cfg: &mut Config) -> Result<()
         );
         app_err!("parse {config_path_display}: {err}")
     })?;
-    Ok(())
+    Ok(cfg.validate()?)
 }
 
 #[cfg(test)]
@@ -694,5 +700,61 @@ mod tests {
         assert!(!got.rpc.enable_http);
         assert!(!got.rpc.enable_ws);
         assert_eq!(got.log_level, "debug");
+    }
+
+    // ------------------------------------------------------------------------
+    // go-zenon-v1 `PlasmaProfile` (`cmd/znnd/main_test.go`, `internal/node/config.go:Validate`)
+    // ------------------------------------------------------------------------
+
+    fn effective_config(file: &str, args: &[&str]) -> Result<Config> {
+        let dir = ScratchDir::new("zenon-app-config").unwrap();
+        let path = dir.path().join(DEFAULT_NODE_CONFIG_FILE_NAME);
+        fs::write(&path, file).unwrap();
+        let mut all = vec!["--config", path.to_str().unwrap()];
+        all.extend(args);
+        make_config_inner(&parse_znnd(&all), &mut Vec::new(), LoggingMode::None)
+    }
+
+    #[test]
+    fn plasma_profile_comes_from_the_file_unless_the_flag_is_given() {
+        let profile =
+            |file: &str, args: &[&str]| effective_config(file, args).map(|cfg| cfg.plasma_profile);
+        assert_eq!(profile("{}", &[]).unwrap(), "");
+        assert_eq!(
+            profile("{}", &["--plasma-profile", "flat"]).unwrap(),
+            "flat"
+        );
+        let file = r#"{"plasmaprofile": " High "}"#;
+        // The configured spelling is kept: later errors quote it.
+        assert_eq!(profile(file, &[]).unwrap(), " High ");
+        assert_eq!(
+            profile(file, &["--plasma-profile=stress"]).unwrap(),
+            "stress"
+        );
+        // Unlike the older string flags, an explicit empty value applies.
+        assert_eq!(profile(file, &["--plasma-profile="]).unwrap(), "");
+    }
+
+    #[test]
+    fn unsupported_plasma_profile_is_refused_from_the_file_and_the_flag() {
+        let refused = |file: &str, args: &[&str]| {
+            effective_config(file, args)
+                .expect_err("unsupported profile")
+                .to_string()
+        };
+        assert_eq!(
+            refused("{}", &["--plasma-profile", "bogus"]),
+            "node: invalid configuration: unsupported PlasmaProfile \"bogus\" \
+             (want default, flat, stress, or high)"
+        );
+        // The file is checked before the flags are applied.
+        assert_eq!(
+            refused(
+                r#"{"PlasmaProfile": " Bo\"gus"}"#,
+                &["--plasma-profile", "flat"]
+            ),
+            "node: invalid configuration: unsupported PlasmaProfile \" Bo\\\"gus\" \
+             (want default, flat, stress, or high)"
+        );
     }
 }
