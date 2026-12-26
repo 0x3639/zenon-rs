@@ -41,7 +41,7 @@ mod integrated {
         PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
     };
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
-    use crate::request_budget::err_resp;
+    use crate::request_budget::{err_resp, PeerBudgets};
     use crate::sync::TxSync;
 
     struct PeerTeardownGuard<'a> {
@@ -89,6 +89,7 @@ mod integrated {
         pub(crate) fetcher: Arc<Fetcher>,
         pub(crate) peers: Arc<PeerSet>,
         pub(crate) quarantine: Arc<PeerQuarantine>,
+        budgets: PeerBudgets,
         pub(crate) admission: Mutex<()>,
         pub sub_protocols: Vec<Protocol>,
         pub(crate) txsync_tx: mpsc::Sender<TxSync>,
@@ -255,7 +256,7 @@ mod integrated {
                         }
                     }),
                     fatal: Arc::clone(&fatal),
-                    now,
+                    now: Arc::clone(&now),
                 }));
 
                 Self {
@@ -265,6 +266,7 @@ mod integrated {
                     fetcher,
                     peers: Arc::new(PeerSet::new()),
                     quarantine,
+                    budgets: PeerBudgets::new(now),
                     admission: Mutex::with_rank((), lock_rank::L4),
                     sub_protocols,
                     txsync_tx,
@@ -455,6 +457,9 @@ mod integrated {
                 "peer connected"
             );
 
+            let budget = self.budgets.open(&p.id, p.closed.clone());
+            p.set_request_budget(Some(Arc::new(budget)));
+
             let (td, head, genesis) = self.chainman.status();
             if let Err(err) = p.handshake(td, head, genesis).await {
                 zinfo!(
@@ -516,6 +521,18 @@ mod integrated {
             }
             let res = self.dispatch_msg(p, &mut msg).await;
             let _ = msg.discard();
+            if let Err(err) = &res {
+                if err.is_request_budget_exceeded() {
+                    self.quarantine.add(&p.id);
+                    zinfo!(
+                        target: targets::PROTOCOL,
+                        peer_id = %p.id,
+                        reason = %err,
+                        period = ?PEER_QUARANTINE_PERIOD,
+                        "quarantining peer over its request budget"
+                    );
+                }
+            }
             res
         }
 

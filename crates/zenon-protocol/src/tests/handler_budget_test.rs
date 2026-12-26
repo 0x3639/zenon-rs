@@ -14,7 +14,7 @@ use zenon_nom::{
     decode_detailed_momentums, encode_detailed_momentum, encode_detailed_momentums, AccountBlock,
     DetailedMomentum, Momentum,
 };
-use zenon_p2p::{msg_pipe, send_raw, BoxFuture, MsgReadWriter, MsgReader};
+use zenon_p2p::{msg_pipe, send_raw, BoxFuture, DiscReason, MsgReadWriter, MsgReader};
 
 use crate::clock::SteppedClock;
 use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
@@ -570,6 +570,9 @@ async fn handle_requests_reply_above_byte_burst_is_refused_and_not_sent() {
     assert!(is_budget_error(&err));
     expect_waits(&h.waits(), &[]);
     h.no_reply().await;
+    // The peer is told it is useless and stays out for the quarantine.
+    assert_eq!(err.disc_reason(), DiscReason::USELESS_PEER);
+    assert!(h.pm.quarantined(&h.peer.id));
     h.close().await;
 }
 
@@ -653,6 +656,7 @@ async fn handle_requests_paced_wait_abandoned_when_peer_closes() {
         .await
         .expect_err("abandoned wait must return error");
     assert!(err.to_string().contains("peer closed"));
+    assert!(!h.pm.quarantined(&h.peer.id), "it stayed inside its budget");
     assert_eq!(h.chain.lookups(), 0);
     h.no_reply().await;
     h.close().await;

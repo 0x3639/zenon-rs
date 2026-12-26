@@ -14,6 +14,7 @@ use zenon_p2p::{
     MsgReader, MsgWriter, P2pError,
 };
 
+use crate::clock::SteppedClock;
 use crate::downloader::MAX_HASH_FETCH;
 use crate::handler::ProtocolManager;
 use crate::interfaces::{ChainBridge, ChainManager};
@@ -22,6 +23,7 @@ use crate::protocol::{
     BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, GET_BLOCK_HASHES_MSG,
     NEW_BLOCK_HASHES_MSG, NEW_BLOCK_MSG, STATUS_MSG, TX_MSG,
 };
+use crate::request_budget::{REQUEST_LOOKUP_BURST, REQUEST_MISS_COST};
 use crate::tests::announce_test::{linked_chain, MemChain};
 use crate::tests::{StubChainBridge, StubP2pPeer};
 
@@ -52,6 +54,30 @@ fn run(pm: &ProtocolManager) -> (Arc<MsgPipeRw>, Session) {
             disc_reason_for_error(&result.expect_err("session ended without an error"))
         })
     });
+    (app, session)
+}
+
+/// Connects `peer`, and returns once it is admitted.
+async fn connect(
+    pm: &Arc<ProtocolManager>,
+    peer: Arc<StubP2pPeer>,
+) -> (
+    Arc<MsgPipeRw>,
+    tokio::task::JoinHandle<Result<(), P2pError>>,
+) {
+    let (app, net) = msg_pipe();
+    let id = peer.id.to_string();
+    let session = tokio::spawn((pm.sub_protocols[0].run)(peer, net));
+    app.read_msg().await.expect("status").read_all();
+    let theirs = Msg::from_bytes(STATUS_MSG, status().rlp_encode());
+    app.write_msg(theirs).await.expect("send status");
+    timeout(Duration::from_secs(5), async {
+        while pm.peers.peer(&id).is_none() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("not admitted");
     (app, session)
 }
 
@@ -431,5 +457,40 @@ async fn refused_peers_are_told_why() {
     pm.quarantine.add(&id);
     let (_refused, third) = run(&pm);
     assert_eq!(reason_of(third).await, DiscReason::USELESS_PEER);
+    pm.stop().await;
+}
+
+/// Port of go-zenon-v1 `TestProtocolManagerPersistentRequestBudgetAndQuarantineOnReconnect` up to
+/// the exceeded budget, which `handler_budget_test` covers.
+#[tokio::test]
+async fn reconnecting_does_not_refill_the_request_budget() {
+    // The clock stands still, so nothing is refilled.
+    let now = SteppedClock::new().now_fn();
+    let pm = ProtocolManager::new_with_clock(1, 1, Arc::new(StubChainBridge), now);
+    pm.start();
+    let left = |id: u8| {
+        let peer = pm.peers.peer(&StubP2pPeer::new(id).id.to_string());
+        peer.expect("connected").request_budget().lookup_tokens()
+    };
+    let unknown: Vec<Hash> = (0..256u32).map(|i| Hash::new(&i.to_be_bytes())).collect();
+    let cost = 1.0 + 256.0 * REQUEST_MISS_COST;
+
+    let (app, session) = connect(&pm, StubP2pPeer::new(1)).await;
+    for _ in 0..10 {
+        let request = Msg::from_bytes(GET_BLOCKS_MSG, encode_hash_list(&unknown));
+        app.write_msg(request).await.unwrap();
+        app.read_msg().await.expect("reply").read_all();
+    }
+    app.close();
+    session.await.unwrap().expect_err("closed");
+
+    let (again, session) = connect(&pm, StubP2pPeer::new(1)).await;
+    assert_eq!(left(1), REQUEST_LOOKUP_BURST - 10.0 * cost);
+    let (other, other_session) = connect(&pm, StubP2pPeer::new(2)).await;
+    assert_eq!(left(2), REQUEST_LOOKUP_BURST);
+    for (app, session) in [(again, session), (other, other_session)] {
+        app.close();
+        let _ = session.await;
+    }
     pm.stop().await;
 }

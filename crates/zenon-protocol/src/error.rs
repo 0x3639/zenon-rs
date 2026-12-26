@@ -351,6 +351,12 @@ impl ProtocolError {
         self.any_in_chain(|e| matches!(e, Self::PeerQuarantined))
     }
 
+    /// Reports whether the peer asked for more than its request budget ever covers.
+    #[inline]
+    pub fn is_request_budget_exceeded(&self) -> bool {
+        self.any_in_chain(|e| e.wire_code() == Some(ErrCode::RequestBudgetExceeded))
+    }
+
     #[inline]
     pub fn is_shutting_down(&self) -> bool {
         self.any_in_chain(|e| matches!(e, Self::ShuttingDown))
