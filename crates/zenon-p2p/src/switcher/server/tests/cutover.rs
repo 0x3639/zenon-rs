@@ -295,3 +295,28 @@ fn only_configured_nodes_are_exempt_after_the_switch() {
         assert_eq!(backend.inbound_origin_group(&id, Some(&origin)), group);
     }
 }
+
+/// Port of `withoutStrings`, which compares each address with those of the configuration.
+#[test]
+fn a_hint_with_nothing_but_configured_addresses_is_dropped() {
+    let (peer, other) = (generate_key(), generate_key());
+    let at = |key: &SigningKey, hosts: &[u8]| AddrInfo {
+        id: peer_id_from_ecdsa(key),
+        addrs: hosts
+            .iter()
+            .map(|host| format!("/ip4/192.0.2.{host}/tcp/35995").parse().unwrap())
+            .collect(),
+    };
+    let configured = [at(&other, &[3]), at(&peer, &[1, 2]), at(&peer, &[4])];
+    for (hint, known) in [
+        (at(&peer, &[1]), true),
+        (at(&peer, &[2]), true),
+        (at(&peer, &[1, 2]), true),
+        (at(&peer, &[2, 4]), true),
+        (at(&peer, &[3]), false),
+        (at(&peer, &[2, 3]), false),
+        (at(&other, &[1]), false),
+    ] {
+        assert_eq!(is_configured(&configured, &hint), known, "{hint:?}");
+    }
+}

@@ -397,7 +397,7 @@ impl SwitcherServer {
             bootstrap_peers.extend(addrs(&seeders.flatten().collect::<Vec<_>>()));
         }
         let mut dial_hints = addrs(known);
-        dial_hints.retain(|hint| !bootstrap_peers.contains(hint));
+        dial_hints.retain(|hint| !is_configured(&bootstrap_peers, hint));
         ModernBackendConfig {
             private_key: self.cfg.private_key.clone(),
             name: self.cfg.name.clone(),
@@ -580,6 +580,14 @@ fn parse_seeders(seeders: &[String]) -> Vec<Node> {
         }
     }
     nodes
+}
+
+/// Whether `hint` has only addresses that the configuration has for the same peer
+/// (`withoutStrings`).
+fn is_configured(configured: &[AddrInfo], hint: &AddrInfo) -> bool {
+    let of_peer = configured.iter().filter(|peer| peer.id == hint.id);
+    let known: Vec<_> = of_peer.flat_map(|peer| &peer.addrs).collect();
+    hint.addrs.iter().all(|addr| known.contains(&addr))
 }
 
 /// Where the libp2p server of a legacy node is, as both use the same key and the same port
