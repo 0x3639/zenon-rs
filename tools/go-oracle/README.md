@@ -32,7 +32,7 @@ That is why this directory has no `go.mod`.
 
 **Go version.** `run.sh` selects `go1.26.11` and refuses anything but Go 1.26, the version go-zenon-v1 is released with. Go 1.27's `encoding/json` writes other bytes for text that is not UTF-8. Set `GOTOOLCHAIN` to choose another 1.26 release.
 
-**Wycheproof.** `testdata/vectors/wycheproof_*.json` are third-party files (325 ChaCha20-Poly1305 cases for the Noise tests in `zenon-p2p`). The generator does not write them, `--check-repro` skips them, and it fails if the generator ever produces such a name.
+**Files of others.** `testdata/vectors/wycheproof_*.json` are third-party files (325 ChaCha20-Poly1305 cases for the Noise tests in `zenon-p2p`), and `rpc_v1_*.json` is reserved for vectors of the RPC server, which need a generator of their own. This generator writes neither, `--check-repro` skips them, and it fails if the generator ever produces such a name.
 
 ## Files
 

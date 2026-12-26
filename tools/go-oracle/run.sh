@@ -27,8 +27,8 @@ Options:
   --only <files>            Comma-separated vector files to generate (default: all)
   --vet                     Run gofmt and 'go vet' on the generator instead of generating
   --check-repro             Generate twice into temporary directories and require that both
-                            runs and testdata/vectors are identical (vendored wycheproof_*.json
-                            files, which go-oracle does not generate, are skipped)
+                            runs and testdata/vectors are identical (wycheproof_*.json and
+                            rpc_v1_*.json, which go-oracle does not generate, are skipped)
   -h, --help                Show this help message
 USAGE
 }
@@ -127,14 +127,14 @@ generate "${RUN2}" >/dev/null
 wait "${FIRST}"
 diff -ru "${RUN1}" "${RUN2}"
 echo "go-oracle: reproducibility check passed (run1 == run2, 0 diff)"
-if compgen -G "${RUN1}/wycheproof_*.json" >/dev/null; then
-  fail "go-oracle generated a wycheproof_*.json file; those names are reserved for vendored suites"
+if compgen -G "${RUN1}/wycheproof_*.json" >/dev/null || compgen -G "${RUN1}/rpc_v1_*.json" >/dev/null; then
+  fail "go-oracle generated a wycheproof_*.json or rpc_v1_*.json file; those names belong to others"
 fi
 if [[ -n "${ONLY}" ]]; then
   for f in ${ONLY//,/ }; do
     diff -u "${VECTORS}/${f}" "${RUN1}/${f}"
   done
 else
-  diff -ru -x 'wycheproof_*.json' "${VECTORS}" "${RUN1}"
+  diff -ru -x 'wycheproof_*.json' -x 'rpc_v1_*.json' "${VECTORS}" "${RUN1}"
 fi
-echo "go-oracle: checked-in vectors match fresh generation (${VECTORS} == run1, 0 diff; vendored wycheproof_*.json excluded)"
+echo "go-oracle: checked-in vectors match fresh generation (${VECTORS} == run1, 0 diff; wycheproof_*.json and rpc_v1_*.json excluded)"
