@@ -1,5 +1,6 @@
 //! Bootstrap multiaddr parsing (`p2p/libp2p/bootstrap.go`).
 
+use zenon_common::go_fmt::go_quote;
 use zenon_common::logs::targets;
 use zenon_common::zwarn;
 
@@ -18,7 +19,8 @@ pub struct AddrInfo {
 /// (`ParseBootstrapPeer`).
 pub fn parse_bootstrap_peer(maddr_str: &str) -> Result<AddrInfo, P2pError> {
     let mut maddr: Multiaddr = maddr_str.parse().map_err(|e: MultiaddrError| {
-        P2pError::other(format!("failed to parse multiaddr {maddr_str:?}: {}", e.0))
+        let text = go_quote(maddr_str.trim_end_matches('/'));
+        P2pError::other(format!("failed to parse multiaddr {text}: {}", e.0))
     })?;
 
     let pid = match maddr.pop() {

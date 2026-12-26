@@ -10,6 +10,7 @@ use k256::EncodedPoint;
 
 use zenon_common::crypto::{keccak256, secp256k1_recover_pubkey};
 use zenon_common::encoding::hex::{decode_hex_exact, encode_hex};
+use zenon_common::go_fmt::go_quote;
 use zenon_common::rand::WyRand;
 use zenon_common::rlp::{self, RlpError};
 
@@ -347,21 +348,35 @@ fn parse_enode(rawurl: &str) -> Result<Node, P2pError> {
     if ip.is_ipv4() && host_port.starts_with('[') {
         return Err(not_an_ip());
     }
-    let tcp = parse_decimal_u16(port)
-        .ok_or_else(|| P2pError::other(format!("invalid TCP port {port:?}")))?;
+    let tcp =
+        parse_port(port).map_err(|_| P2pError::other(format!("invalid TCP port {port:?}")))?;
     let udp = match discport(query)? {
-        Some(port) if !port.is_empty() => parse_decimal_u16(&port)
-            .ok_or_else(|| P2pError::other(format!("invalid discport {port:?}")))?,
+        Some(port) if !port.is_empty() => {
+            parse_port(&port).map_err(|_| P2pError::other(format!("invalid discport {port:?}")))?
+        }
         _ => tcp,
     };
     Ok(Node::new(id, ip, udp, tcp))
 }
 
-fn parse_decimal_u16(s: &str) -> Option<u16> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+/// `strconv.ParseUint(s, 10, 16)`. Rust's own parser would take a leading `+` too.
+pub(crate) fn parse_port(s: &str) -> Result<u16, String> {
+    let fail = |why| Err(format!("strconv.ParseUint: parsing {}: {why}", go_quote(s)));
+    if s.is_empty() {
+        return fail("invalid syntax");
     }
-    s.parse::<u16>().ok()
+    let mut port = 0u16;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return fail("invalid syntax");
+        }
+        let digit = u16::from(b - b'0');
+        match port.checked_mul(10).and_then(|p| p.checked_add(digit)) {
+            Some(p) => port = p,
+            None => return fail("value out of range"),
+        }
+    }
+    Ok(port)
 }
 
 /// Parses an enode URL, panicking on failure (`discover.MustParseNode`).
@@ -369,7 +384,8 @@ pub fn must_parse_node(rawurl: &str) -> Node {
     parse_node(rawurl).unwrap_or_else(|e| panic!("invalid node URL: {e}"))
 }
 
-fn split_host_port(host_port: &str) -> Option<(&str, &str)> {
+/// `net.SplitHostPort`.
+pub(crate) fn split_host_port(host_port: &str) -> Option<(&str, &str)> {
     if let Some(rest) = host_port.strip_prefix('[') {
         let (host, after) = rest.split_once("]:")?;
         Some((host, after))

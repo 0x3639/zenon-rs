@@ -47,7 +47,7 @@ use super::peerdb::{
 };
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
 use crate::config::DEFAULT_NODE_NAME;
-use crate::discover::node::normalize_ip;
+use crate::discover::node::{normalize_ip, parse_port, split_host_port};
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
 use crate::legacy::nat;
@@ -2473,16 +2473,10 @@ async fn run_transport_driver(
 /// Converts `"host:port"` to a TCP listen socket address; rejects DNS hostnames
 /// (`parseListenAddr`). An empty host or `0.0.0.0` listens on all IPv4 interfaces.
 pub fn parse_listen_socket_addr(addr: &str) -> Result<SocketAddr, P2pError> {
-    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split_once("]:")
-            .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?
-    } else {
-        addr.rsplit_once(':')
-            .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?
-    };
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| P2pError::other(format!("invalid port in {addr}")))?;
+    let (host, port_str) = split_host_port(addr)
+        .ok_or_else(|| P2pError::other(format!("invalid listen addr: {addr}")))?;
+    let port =
+        parse_port(port_str).map_err(|_| P2pError::other(format!("invalid port in {addr}")))?;
     if host.is_empty() || host == "0.0.0.0" {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
     }

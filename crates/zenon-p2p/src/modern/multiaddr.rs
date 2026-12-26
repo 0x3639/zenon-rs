@@ -8,10 +8,13 @@
 //! `go-multiaddr`'s `NewMultiaddrBytes`.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+use zenon_common::go_fmt::go_quote;
+
 use super::noise::ModernPeerId;
+use crate::discover::node::{normalize_ip, parse_port};
 
 const CODE_IP4: u64 = 4;
 const CODE_TCP: u64 = 6;
@@ -318,57 +321,31 @@ impl fmt::Debug for Multiaddr {
 impl FromStr for Multiaddr {
     type Err = MultiaddrError;
 
+    /// Reads the text form as go-multiaddr `NewMultiaddr` does, with its error texts.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let Some(rest) = s.strip_prefix('/') else {
+        let mut it = s.trim_end_matches('/').split('/');
+        if it.next().is_some_and(|before| !before.is_empty()) {
             return Err(err("must begin with /"));
-        };
+        }
         let mut parts = Vec::new();
-        let mut it = rest.split('/');
         while let Some(name) = it.next() {
-            if name.is_empty() {
-                // Tolerate a single trailing slash only.
-                if it.next().is_none() && !parts.is_empty() {
-                    break;
-                }
-                return Err(err(format!("{s:?} has an empty component")));
-            }
-            let mut value = |what: &str| -> Result<&str, MultiaddrError> {
-                it.next()
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| err(format!("{s:?}: missing {what} value")))
-            };
             let p = match name {
-                "ip4" => Protocol::Ip4(
-                    value("ip4")?
-                        .parse()
-                        .map_err(|_| err(format!("{s:?}: bad ip4")))?,
-                ),
-                "ip6" => Protocol::Ip6(
-                    value("ip6")?
-                        .parse()
-                        .map_err(|_| err(format!("{s:?}: bad ip6")))?,
-                ),
-                "tcp" => Protocol::Tcp(
-                    value("tcp")?
-                        .parse()
-                        .map_err(|_| err(format!("{s:?}: bad tcp port")))?,
-                ),
-                "udp" => Protocol::Udp(
-                    value("udp")?
-                        .parse()
-                        .map_err(|_| err(format!("{s:?}: bad udp port")))?,
-                ),
-                "ip6zone" => Protocol::Ip6zone(value("ip6zone")?.to_owned()),
-                "dns" => Protocol::Dns(value("dns")?.to_owned()),
-                "dns4" => Protocol::Dns4(value("dns4")?.to_owned()),
-                "dns6" => Protocol::Dns6(value("dns6")?.to_owned()),
-                "dnsaddr" => Protocol::Dnsaddr(value("dnsaddr")?.to_owned()),
-                "sni" => Protocol::Sni(value("sni")?.to_owned()),
-                "p2p" | "ipfs" => Protocol::P2p(
-                    value("p2p")?
-                        .parse::<ModernPeerId>()
-                        .map_err(|e| err(format!("{s:?}: {e}")))?,
-                ),
+                "ip4" => Protocol::Ip4(value(&mut it, name, parse_ip4)?),
+                "ip6" => Protocol::Ip6(value(&mut it, name, parse_ip6)?),
+                "tcp" => Protocol::Tcp(value(&mut it, name, parse_tcp_udp_port)?),
+                "udp" => Protocol::Udp(value(&mut it, name, parse_tcp_udp_port)?),
+                "ip6zone" => {
+                    Protocol::Ip6zone(value(&mut it, name, |v| non_empty(v, "empty ip6zone"))?)
+                }
+                "dns" => Protocol::Dns(value(&mut it, name, parse_dns)?),
+                "dns4" => Protocol::Dns4(value(&mut it, name, parse_dns)?),
+                "dns6" => Protocol::Dns6(value(&mut it, name, parse_dns)?),
+                "dnsaddr" => Protocol::Dnsaddr(value(&mut it, name, parse_dns)?),
+                "sni" => Protocol::Sni(value(&mut it, name, parse_dns)?),
+                "p2p" | "ipfs" => Protocol::P2p(value(&mut it, "p2p", |v| {
+                    v.parse()
+                        .map_err(|e| format!("failed to parse p2p addr: {v} {e}"))
+                })?),
                 "p2p-circuit" => Protocol::P2pCircuit,
                 "webrtc-direct" => Protocol::WebRtcDirect,
                 "tls" => Protocol::Tls,
@@ -379,15 +356,62 @@ impl FromStr for Multiaddr {
                 "ws" => Protocol::Ws,
                 "wss" => Protocol::Wss,
                 "http" => Protocol::Http,
-                other => return Err(err(format!("{s:?}: unknown protocol {other:?}"))),
+                other => return Err(err(format!("unknown protocol {other}"))),
             };
             parts.push(p);
         }
         if parts.is_empty() {
-            return Err(err(format!("{s:?} is empty")));
+            return Err(err("empty multiaddr"));
         }
         Ok(Self(parts))
     }
+}
+
+/// Takes the value of `protocol` from the text components and parses it.
+fn value<'a, T>(
+    it: &mut impl Iterator<Item = &'a str>,
+    protocol: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, MultiaddrError> {
+    let v = it
+        .next()
+        .ok_or_else(|| err("unexpected end of multiaddr"))?;
+    parse(v).map_err(|e| {
+        let v = go_quote(v);
+        err(format!("invalid value {v} for protocol {protocol}: {e}"))
+    })
+}
+
+/// Go reads either family for both protocols: `/ip4` takes an IPv4-mapped IPv6 address, `/ip6` an
+/// IPv4 address.
+fn parse_ip4(v: &str) -> Result<Ipv4Addr, String> {
+    match v.parse().map(normalize_ip) {
+        Ok(IpAddr::V4(ip)) => Ok(ip),
+        _ => Err(format!("failed to parse ip4 addr: {v}")),
+    }
+}
+
+fn parse_ip6(v: &str) -> Result<Ipv6Addr, String> {
+    match v.parse() {
+        Ok(IpAddr::V6(ip)) => Ok(ip),
+        Ok(IpAddr::V4(ip)) => Ok(ip.to_ipv6_mapped()),
+        Err(_) => Err(format!("failed to parse ip6 addr: {v}")),
+    }
+}
+
+fn parse_tcp_udp_port(v: &str) -> Result<u16, String> {
+    parse_port(v).map_err(|e| format!("failed to parse port addr: {e}"))
+}
+
+fn parse_dns(v: &str) -> Result<String, String> {
+    non_empty(v, "empty dns addr")
+}
+
+fn non_empty(v: &str, otherwise: &str) -> Result<String, String> {
+    if v.is_empty() {
+        return Err(otherwise.into());
+    }
+    Ok(v.to_owned())
 }
 
 fn put_uvarint(mut v: u64, out: &mut Vec<u8>) {
@@ -598,5 +622,122 @@ mod tests {
         // Unknown binary codes and truncated values are rejected.
         assert!(Multiaddr::from_bytes(&[0x04, 1, 2, 3]).is_err());
         assert!(Multiaddr::from_bytes(&[0x7f]).is_err());
+    }
+
+    /// The results of go-multiaddr v0.16.1 `NewMultiaddr`, the version in go-zenon-v1's go.mod.
+    #[test]
+    fn text_is_read_like_go_multiaddr_reads_it() {
+        for (text, want) in [
+            ("/ip4/192.0.2.10/tcp/35995", "/ip4/192.0.2.10/tcp/35995"),
+            ("/ip4/192.0.2.10/tcp/035995", "/ip4/192.0.2.10/tcp/35995"),
+            ("/ip4/192.0.2.10/tcp/0", "/ip4/192.0.2.10/tcp/0"),
+            ("/ip4/192.0.2.10/tcp/65535", "/ip4/192.0.2.10/tcp/65535"),
+            ("/ip4/192.0.2.10/tcp/1///", "/ip4/192.0.2.10/tcp/1"),
+            ("/ip4/::ffff:192.0.2.10/tcp/1", "/ip4/192.0.2.10/tcp/1"),
+            ("/ip6/192.0.2.10/tcp/1", "/ip6/::ffff:192.0.2.10/tcp/1"),
+            (
+                "/ip6/::ffff:192.0.2.10/tcp/1",
+                "/ip6/::ffff:192.0.2.10/tcp/1",
+            ),
+            ("/ip6/2001:db8::0:1/tcp/1", "/ip6/2001:db8::1/tcp/1"),
+        ] {
+            let got = text.parse::<Multiaddr>().map(|ma| ma.to_string());
+            assert_eq!(got.as_deref(), Ok(want), "{text:?}");
+        }
+        for (text, want) in [
+            (
+                "/ip4/192.0.2.10/tcp/+35995",
+                r#"invalid value "+35995" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "+35995": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/udp/+35995",
+                r#"invalid value "+35995" for protocol udp: failed to parse port addr: strconv.ParseUint: parsing "+35995": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/-1",
+                r#"invalid value "-1" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "-1": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/65536",
+                r#"invalid value "65536" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "65536": value out of range"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/99999999999999999999",
+                r#"invalid value "99999999999999999999" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "99999999999999999999": value out of range"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp//tcp/1",
+                r#"invalid value "" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/ 1",
+                r#"invalid value " 1" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing " 1": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/1_0",
+                r#"invalid value "1_0" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "1_0": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/0x1",
+                r#"invalid value "0x1" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "0x1": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/1a",
+                r#"invalid value "1a" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "1a": invalid syntax"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/99999999999999999999a",
+                r#"invalid value "99999999999999999999a" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "99999999999999999999a": value out of range"#,
+            ),
+            (
+                "/ip4/192.0.2.10/tcp/٣",
+                r#"invalid value "٣" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "٣": invalid syntax"#,
+            ),
+            ("/ip4/192.0.2.10/tcp", "unexpected end of multiaddr"),
+            ("/ip4/192.0.2.10/tcp/", "unexpected end of multiaddr"),
+            ("/ip4/192.0.2.10//tcp/1", "unknown protocol "),
+            ("//ip4/192.0.2.10", "unknown protocol "),
+            (
+                "/ip4/192.0.2.010/tcp/1",
+                r#"invalid value "192.0.2.010" for protocol ip4: failed to parse ip4 addr: 192.0.2.010"#,
+            ),
+            (
+                "/ip4/192.0.2/tcp/1",
+                r#"invalid value "192.0.2" for protocol ip4: failed to parse ip4 addr: 192.0.2"#,
+            ),
+            (
+                "/ip4/::1/tcp/1",
+                r#"invalid value "::1" for protocol ip4: failed to parse ip4 addr: ::1"#,
+            ),
+            (
+                "/ip6/fe80::1%eth0/tcp/1",
+                r#"invalid value "fe80::1%eth0" for protocol ip6: failed to parse ip6 addr: fe80::1%eth0"#,
+            ),
+            (
+                "/ip4//tcp/1",
+                r#"invalid value "" for protocol ip4: failed to parse ip4 addr: "#,
+            ),
+            (
+                "/dns4//tcp/1",
+                r#"invalid value "" for protocol dns4: empty dns addr"#,
+            ),
+            (
+                "/ip6zone//ip6/::1",
+                r#"invalid value "" for protocol ip6zone: empty ip6zone"#,
+            ),
+            ("/foo/1", "unknown protocol foo"),
+            ("/TCP/1", "unknown protocol TCP"),
+            ("nonsense", "must begin with /"),
+            ("", "empty multiaddr"),
+            ("/", "empty multiaddr"),
+            (
+                "/ip4/192.0.2.10/tcp/1\nx",
+                r#"invalid value "1\nx" for protocol tcp: failed to parse port addr: strconv.ParseUint: parsing "1\nx": invalid syntax"#,
+            ),
+            ("/p2p", "unexpected end of multiaddr"),
+        ] {
+            let got = text.parse::<Multiaddr>().map_err(|e| e.0);
+            assert_eq!(got.unwrap_err(), want, "{text:?}");
+        }
     }
 }
