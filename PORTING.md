@@ -68,7 +68,7 @@ Every crate except `zenon-testkit`, `zenon-pillar`, and `zenon-app` also lists `
 | 2 | `zenon-nom` | `chain/nom` | `zenon_nom` (`account_block`, `momentum`, `content`, `proto`, `rlp`) | `zenon-common`, `zenon-store` |
 | 2 | `zenon-wallet` | `wallet` | `zenon_wallet` (`bip39`, `crypto`, `derivation`, `keyfile`, `keypair`, `keystore`, `manager`, `password`) | `zenon-common` |
 | 2 | `zenon-p2p` | `p2p/legacy/nat` | `zenon_p2p::legacy::nat` | `zenon-common`, `zenon-store` |
-| 2 | `zenon-p2p` | `p2p/discover` | `zenon_p2p::discover` | |
+| 2 | `zenon-p2p` | `p2p/discover` | `zenon_p2p::discover`; follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb}.go` | |
 | 2 | `zenon-p2p` | `p2p` | `zenon_p2p` (`config`, `message`, `peer`, `peer_error`, `protocol`, `server`) | |
 | 2 | `zenon-p2p` | `p2p/legacy` | `zenon_p2p::legacy` | |
 | 2 | `zenon-p2p` | `p2p/libp2p` | `zenon_p2p::modern::backend` (Zenon-level server, peer, `stream_rw`, `peerdb`, `bootstrap`, `identity`) running on the hand-rolled P2P-A transport `zenon_p2p::modern` (`ModernServer`, `multistream`, `noise`, `yamux`, `protocols`, `multiaddr`, `chacha20poly1305`) | |
@@ -230,7 +230,7 @@ The table lists Go's logical keys and value encodings (the parity contract). v2 
 | `chain/cache/storage` | `0x55` (`85`) | `[0x55] \|\| [0x04] \|\| [0x00] \|\| spork_id[32] \|\| be_u64(h)` | ABI-encoded `Spork` (or present empty `[]` on delete) |
 | `chain/cache/storage` | `0x77` (`119`) | `[0x77] \|\| be_u64(height)` | Cache rollback `Patch.Dump()` (last `100` heights retained) |
 | `consensus/storage` | `0x00` / `0x01` / `0x0a` | `[0x00]\|\|be_u64(tick)`, `[0x01]\|\|be_u64(epoch)`, `[0x0a]\|\|hash[32]` | `ConsensusPointProto` / `ElectionDataProto` |
-| `p2p/discover` (`nodeDB`) | `"version"`, `"n:"` | `"version"`, `"n:"\|\|node_id[64]\|\|":discover"` (`":discover:lastping"`, `":discover:lastpong"`, `":discover:findfail"`) | RLP node record / Go `binary.PutVarint` (zigzag varint) `int64` timestamps; v2: kept in RAM and persisted as an `AtomicSnapFile` (`network/nodedb.snap`, `zenon_p2p::discover::database`) |
+| `p2p/discover` (`nodeDB`) | `"version"`, `"n:"` | `"version"` (4), `"n:"\|\|node_id[64]` followed by `":discover"`, `":lastping"`, `":lastpong"`, `":bondip"`, `":bondport"`, `":peertcp"` or `":findfail"` (go-zenon-v1 names; `":discover:lastping"`, `":discover:lastpong"` and `":discover:findfail"` of earlier snapshots are still read) | RLP node record, IP bytes / Go `binary.PutVarint` (zigzag varint) `int64`; at most 4,096 identities and 16 per public IP; kept in RAM and persisted as an `AtomicSnapFile` (`network/nodedb.snap`, `zenon_p2p::discover::database`) |
 | `p2p/libp2p` (`peerDB`) | *(raw peer ID)* | Raw `peer.ID` bytes | JSON `peerDBRecord { v, addrs, lastSeen, failCount, firstSeen, origin }`; v2: `zenon_p2p::modern::backend::peerdb::PeerDb` (at most `PEER_DB_MAX_RECORDS = 2000`) persisted as an `AtomicSnapFile` (`network/libp2p-peerstore/peerdb.snap` by default, inner `ZNNPDB01` payload) |
 
 **CRITICAL EMBEDDED STORAGE ENDIANNESS GOTCHA (`le_u64` vs `be_u64`)**:
@@ -440,7 +440,7 @@ The async lifecycle locks (`Node::state`, `SwitcherServer::lifecycle`, `ModernBa
 3. **`p2p`**:
    - `zenon_p2p::modern::backend::stream_rw::StreamRw` (Go `p2p/libp2p` `StreamRW`): ALWAYS **`wmu -> dmu`** (`write_msg` reads the write deadline while holding `wmu`); NEVER acquire `wmu`/`rmu` under `dmu`.
    - `zenon_p2p::modern::backend::ModernBackend` (Go `p2p/libp2p.Server`): `lock` (`tokio::sync::Mutex`) -> `peer_mu` -> `backoff_mu`; never hold `peer_mu`/`backoff_mu` across `.await`; keep `discovery_wg` and `loop_wg` SEPARATE (`discovery_wg` drains before the transport closes, `loop_wg` drains outside `lock` before the `PeerDb` closes).
-   - `zenon_p2p::discover` `nodeDB`: `close()` holds `seeder_mu` across expiry join + store close; `mu` (`RwLock`) orders `expire_nodes` (`write`) against writers (`read`).
+   - `zenon_p2p::discover`: `Table` `buckets` -> `NodeDb` `state`; the store never calls back into the table. `seeds`, `throttle`, the task group's lock and the transport's pending replies are leaves. `NodeDb` `flush_mu` -> `state`, and `state` is not held during file I/O.
 4. **`protocol`**:
    - `ProtocolManager::admission` (`L4`) serializes peer admission (`admit`) against quarantine/removal (`reject_peer`, `remove_peer`): `admission -> {PeerSet (L5), downloader peers (L5), quarantine (L6)}`; ALWAYS release `admission` before `peer.disconnect()`.
    - `PeerSet` (`L5`) -> `{per-peer head/known-hash LRUs, unproductive quarantine}` (`L6`).

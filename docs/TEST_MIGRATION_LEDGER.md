@@ -676,3 +676,17 @@ Wave B2 ran the release gates (`docs/BASELINE_MANIFEST.md` §8) and fixed what t
 `BEND_MODE=native cargo test --locked --workspace --all-targets`: `2,044` passed, `0` failed, `0` ignored in `59` test binaries (Wave B2 `+4`: `zenon-chain` `181` / `3`, `zenon-store` `95` / `5`, `zenon-node` `544` / `8`; plus Iter 2/3 B1/B2/N1/R1/R2 `+5` in `zenon-p2p` `185` / `3`), plus `1` doctest (`cargo test --locked --workspace --doc`).
 
 - **Mutation binding:** `scripts/mutations/p8.json` grows from `34` to `48` mutations (`316/316` across all 13 specs). Because Wave B2 changed `zenon-store` and `zenon-chain` (and mutates `zenon-consensus`), `p1a`, `p1b`, `p1c`, `p2a`, `p2b` and `p3` were re-run as well (results in `docs/BASELINE_MANIFEST.md` §8).
+
+## 14. go-zenon-v1 Discovery Port: Net-New Test Files (`zenon-p2p`)
+
+The UDP v4 discovery now follows go-zenon-v1 `internal/p2p/legacy/{discv4,nodedb}.go`. Rows 114–117 record what happened to the existing tests; the files below are new.
+
+| File | Tests | What it binds |
+|---|---|---|
+| `src/ip_group.rs` | 5 | #133: origin groups of 6to4 and Teredo addresses, exact prefix limits, other IPv6 forms unchanged |
+| `src/discover/relay.rs` | 2 | #109: which relayed records are kept, by sender trust and destination scope |
+| `src/discover/throttle.rs` | 4 | The FINDNODE budget, the probe deduplication and the signed TCP claims, with the bound of each map |
+| `src/discover/bucket.rs` | 5 | #110: replacement order and bound, probe target, promotion |
+| `src/discover/table/tests.rs` | 35 | Bonds, PING/PONG/FINDNODE/NEIGHBORS handling and shutdown on a scripted socket and clock (#109, #111, D1); includes the tests moved from `udp.rs` |
+| `src/discover/table/tests/buckets.rs` | 15 | #110: the tail probe of a full bucket and its slots |
+| `src/discover/table/tests/lookup.rs` | 6 | D2: 3 rounds of 3 queries, seeds, stored peers |
