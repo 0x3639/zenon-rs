@@ -133,6 +133,8 @@ zenon_common::define_error! {
         #[from]
         Peer(err: PeerError) => "{err}",
         PipeClosed => "p2p: read or write on closed message pipe",
+        /// More than [`MAX_MESSAGE_SIZE`](crate::legacy::rlpx::MAX_MESSAGE_SIZE) bytes.
+        MsgTooLarge => "p2p: message payload exceeds maximum size",
         ServerStopped => "server stopped",
         ServerAlreadyRunning => "server already running",
         #[from]

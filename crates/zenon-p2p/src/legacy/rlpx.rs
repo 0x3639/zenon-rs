@@ -32,7 +32,7 @@ use crate::peer_error::{decode_disc_reason_lenient, encode_disc_reason, DiscReas
 
 pub const MAX_UINT24: u32 = 0x00ff_ffff;
 
-/// Largest payload the protocol layer accepts (10 MiB).
+/// Largest payload of a message (10 MiB).
 pub const MAX_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
 /// Steady-state frame bound: 10 MiB payload + up to 9-byte RLP message code.
 pub const MAX_FRAME_SIZE: u32 = MAX_MESSAGE_SIZE + 9;
@@ -692,8 +692,11 @@ impl<R: AsyncRead + Unpin> RlpxFrameReader<R> {
         framebuf.truncate(fsize);
         let mut content = framebuf.as_slice();
         let code = u64::rlp_decode(&mut content)?;
-        // The payload stays in the buffer, which may be large.
         let code_len = fsize - content.len();
+        if content.len() > MAX_MESSAGE_SIZE as usize {
+            return Err(P2pError::MsgTooLarge);
+        }
+        // The payload stays in the buffer, which may be large.
         framebuf.drain(..code_len);
         let payload = framebuf;
         Ok(Msg {
@@ -889,6 +892,9 @@ where
 {
     fn write_msg(&self, msg: Msg) -> BoxFuture<'_, Result<(), P2pError>> {
         Box::pin(async move {
+            if msg.size > MAX_MESSAGE_SIZE {
+                return Err(P2pError::MsgTooLarge);
+            }
             tokio::time::timeout(FRAME_WRITE_TIMEOUT, self.write_msg_raw(msg))
                 .await
                 .map_err(|_| {
@@ -1268,32 +1274,54 @@ mod tests {
         }
     }
 
+    /// The frame bound leaves room for the longest code. A shorter code gives that room back, not
+    /// to the payload.
     #[tokio::test]
     async fn frame_bound_against_payload_bound() {
-        let cases = [
+        for (code, size, accepted) in [
             (SHORT_CODE, MAX_MESSAGE_SIZE, true),
             (LONG_CODE, MAX_MESSAGE_SIZE, true),
-            (SHORT_CODE, MAX_MESSAGE_SIZE + 1, true),
-            (LONG_CODE, MAX_MESSAGE_SIZE + 1, false),
-        ];
-        for (code, size, accepted) in cases {
-            let frame = code.rlp_length() as u32 + size;
-            assert_eq!(frame <= MAX_FRAME_SIZE, accepted);
-            let (mut w, mut r, wire) = new_frame_pair(true);
-            if accepted {
-                let p = payload_of(size as usize);
-                w.write_msg(Msg::from_bytes(code, p.clone())).await.unwrap();
-                let mut got = r.read_msg().await.unwrap();
-                assert_eq!(got.code, code);
-                assert_eq!(got.size, size);
-                assert_eq!(got.read_all().as_slice(), p.as_slice());
-            } else {
-                w.write_raw_header(frame).await.unwrap();
-                let err = r.read_msg().await.unwrap_err();
-                assert!(err.to_string().contains("frame size"));
-                assert!(!wire.body_requested());
+            (SHORT_CODE, MAX_MESSAGE_SIZE + 1, false),
+        ] {
+            let (mut w, mut r, _wire) = new_frame_pair(true);
+            let p = payload_of(size as usize);
+            w.write_msg(Msg::from_bytes(code, p.clone())).await.unwrap();
+            match r.read_msg().await {
+                Ok(mut got) => {
+                    assert!(accepted, "{size} bytes accepted");
+                    assert_eq!((got.code, got.size), (code, size));
+                    assert_eq!(got.read_all(), p);
+                }
+                Err(err) => {
+                    assert!(!accepted, "{size} bytes: {err}");
+                    assert!(matches!(err, P2pError::MsgTooLarge), "{err}");
+                }
             }
         }
+
+        // With the longest code, already the frame is too large.
+        let (mut w, mut r, wire) = new_frame_pair(true);
+        w.write_raw_header(9 + MAX_MESSAGE_SIZE + 1).await.unwrap();
+        let err = r.read_msg().await.unwrap_err();
+        assert!(err.to_string().contains("frame size"), "{err}");
+        assert!(!wire.body_requested());
+    }
+
+    /// Go `legacyPeer.WriteMsg`: a payload that the other side would refuse is not sent.
+    #[tokio::test]
+    async fn payloads_that_are_too_large_are_not_sent() {
+        let (stream, _) = tokio::io::duplex(1);
+        let (r, w) = tokio::io::split(stream);
+        let transport = Rlpx::new(r, w);
+        let refused = |size| {
+            let payload = vec![0; size as usize];
+            transport.write_msg(Msg::from_bytes(SHORT_CODE, payload))
+        };
+        let err = refused(MAX_MESSAGE_SIZE + 1).await.unwrap_err();
+        assert!(matches!(err, P2pError::MsgTooLarge), "{err}");
+        // This one is refused only because there was no handshake.
+        let err = refused(MAX_MESSAGE_SIZE).await.unwrap_err();
+        assert!(matches!(err, P2pError::Io(_)), "{err}");
     }
 
     #[tokio::test]
