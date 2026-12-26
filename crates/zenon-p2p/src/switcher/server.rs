@@ -669,7 +669,7 @@ impl Server for Arc<SwitcherServer> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, UdpSocket};
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
@@ -702,9 +702,15 @@ mod tests {
         }
     }
 
+    /// The legacy server needs the port for UDP as well, where another program may have it.
     fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        listener.local_addr().expect("local addr").port()
+        loop {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let addr = listener.local_addr().expect("local addr");
+            if UdpSocket::bind(addr).is_ok() {
+                return addr.port();
+            }
+        }
     }
 
     type AsyncStartFn = Arc<dyn Fn() -> BoxFuture<'static, Result<(), P2pError>> + Send + Sync>;

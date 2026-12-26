@@ -1,7 +1,5 @@
 //! Known peers are handed over at the switch (go-zenon-v1 #120).
 
-use std::net::UdpSocket;
-
 use super::*;
 use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::time::RealClock;
@@ -273,8 +271,9 @@ fn a_switch_that_is_not_wanted_any_more_logs_nothing() {
 /// one, and waits until whoever has the port gives it up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_port_is_free_after_a_stop_during_the_switch() {
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
     for run in 0..50 {
-        let srv = Fixture::started(|_| {}).await;
+        let srv = Fixture::started(|cfg| cfg.listen_addr = addr.to_string()).await;
         let legacy = srv.srv.active_backend().unwrap();
         srv.oracle.set_active(true);
         srv.srv.notify_activation();
@@ -287,9 +286,9 @@ async fn the_port_is_free_after_a_stop_during_the_switch() {
             tokio::task::yield_now().await;
         }
         srv.srv.stop_server().await;
-        let tcp = TcpListener::bind(srv.node.tcp_addr());
+        let tcp = TcpListener::bind(addr);
         tcp.unwrap_or_else(|err| panic!("run {run}: {err}"));
-        let udp = UdpSocket::bind(srv.node.udp_addr());
+        let udp = UdpSocket::bind(addr);
         udp.unwrap_or_else(|err| panic!("run {run}: {err}"));
     }
 }
