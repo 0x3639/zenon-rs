@@ -47,6 +47,7 @@ use super::peerdb::{
 };
 use super::stream_rw::{StreamEnd, StreamMeta, StreamRw};
 use crate::config::DEFAULT_NODE_NAME;
+use crate::discover::node::normalize_ip;
 use crate::discover::table::TaskCounter;
 use crate::discover::{Node, NodeId};
 use crate::legacy::nat;
@@ -331,9 +332,10 @@ fn random_kad_key() -> Vec<u8> {
     key
 }
 
-/// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address.
+/// `/ip4|ip6/<ip>/tcp/<port>` multiaddr of a socket address. A mapped IPv4 address becomes an
+/// `/ip4` one (`FromIPAndZone` of go-multiaddr).
 fn socket_to_multiaddr(sa: SocketAddr) -> Multiaddr {
-    let ip = match sa.ip() {
+    let ip = match normalize_ip(sa.ip()) {
         IpAddr::V4(v4) => MaProtocol::Ip4(v4),
         IpAddr::V6(v6) => MaProtocol::Ip6(v6),
     };

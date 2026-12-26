@@ -320,3 +320,22 @@ fn a_hint_with_nothing_but_configured_addresses_is_dropped() {
         assert_eq!(is_configured(&configured, &hint), known, "{hint:?}");
     }
 }
+
+/// Go takes `::ffff:a.b.c.d` for the IPv4 address: `IsUnspecified` and `To4` in
+/// `LegacyEndpointToMultiaddr`.
+#[test]
+fn a_mapped_address_is_an_ipv4_address() {
+    let mut node = node_at(&generate_key(), 35996);
+    let mut addr = |ip: &str| {
+        node.ip = ip.parse().unwrap();
+        libp2p_addr(&node).map(|info| info.addrs[0].to_string())
+    };
+    let ip4 = Some("/ip4/203.0.113.21/tcp/35996".to_owned());
+    assert_eq!(addr("::ffff:203.0.113.21"), ip4);
+    assert_eq!(addr("203.0.113.21"), ip4);
+    assert_eq!(addr("::ffff:0.0.0.0"), None);
+    assert_eq!(addr("0.0.0.0"), None);
+    assert_eq!(addr("::"), None);
+    let ip6 = Some("/ip6/2001:db8::1/tcp/35996".to_owned());
+    assert_eq!(addr("2001:db8::1"), ip6);
+}

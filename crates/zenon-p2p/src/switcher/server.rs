@@ -30,6 +30,7 @@ use zenon_common::{zerror, zinfo, zwarn};
 
 use super::oracle::SporkOracle;
 use crate::config::P2pBackend;
+use crate::discover::node::normalize_ip;
 use crate::discover::{parse_node, privkey_id, Node, NodeId};
 use crate::legacy::{LegacyServerConfig, LegacyServerHandle};
 use crate::message::BoxFuture;
@@ -593,7 +594,7 @@ fn is_configured(configured: &[AddrInfo], hint: &AddrInfo) -> bool {
 /// Where the libp2p server of a legacy node is, as both use the same key and the same port
 /// (`LegacyEndpointToMultiaddr`). `None` if there is nothing to dial.
 fn libp2p_addr(node: &Node) -> Option<AddrInfo> {
-    if node.tcp == 0 || node.ip.is_unspecified() {
+    if node.tcp == 0 || normalize_ip(node.ip).is_unspecified() {
         return None;
     }
     node_to_addr_info(node).ok()
