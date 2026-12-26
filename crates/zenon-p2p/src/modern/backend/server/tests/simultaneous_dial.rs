@@ -783,6 +783,25 @@ async fn a_simultaneous_open_is_dialed_once_more() {
     }
 }
 
+/// A stop does not wait until such a dial is repeated.
+#[tokio::test]
+async fn a_stop_ends_the_wait_after_a_simultaneous_open() {
+    let (low, high) = low_high();
+    let (srv, _received) = node(&high).await;
+    let raw = RawHost::with_key(low, true).await;
+    let way = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(srv.dial_auto(AddrInfo {
+        id: raw.pid.clone(),
+        addrs: vec![socket_to_multiaddr(way.local_addr().unwrap())],
+    }));
+    drop(way.accept().await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    srv.stop_server().await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(400), "{took:?}");
+}
+
 /// A dial that fails after the peer has connected to us succeeds with that connection
 /// (`dialWorker.dispatchError`).
 #[tokio::test]

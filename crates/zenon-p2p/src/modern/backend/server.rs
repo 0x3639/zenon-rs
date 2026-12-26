@@ -1504,12 +1504,15 @@ impl ModernBackend {
         if matches!(&connected, Err(err) if matches!(**err, ModernError::SimultaneousOpen)) {
             // One more try, at different times on the two sides. It ends at once if the peer has
             // connected by then.
-            tokio::time::sleep(if ours_wins {
+            let wait = if ours_wins {
                 SIMULTANEOUS_OPEN_RETRY_LOW_ID
             } else {
                 SIMULTANEOUS_OPEN_RETRY_HIGH_ID
-            })
-            .await;
+            };
+            tokio::select! {
+                () = handles.ctx_cancel.cancelled() => return Err(P2pError::ServerStopped),
+                () = tokio::time::sleep(wait) => {}
+            }
             connected = connect().await;
         }
         connected.map_err(|err| match *err {
