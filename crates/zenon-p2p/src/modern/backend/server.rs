@@ -1025,19 +1025,16 @@ impl ModernBackend {
     /// Stops the server following `OWNERSHIP.tsv` row 38 strict teardown order:
     /// 1. Under `lock`: mark `running = false`, mark `shutting_down = true` under `peer_mu`,
     ///    cancel `ctx`, drain `discovery_wg` BEFORE closing the DHT/transport, shut down the
-    ///    transport driver (which stops the P2P-A server), disconnect active peers, swap
-    ///    `peerdb` to `None`.
+    ///    transport driver (which stops the P2P-A server and so frees the port), disconnect active
+    ///    peers, forget the handles, swap `peerdb` to `None`.
     /// 2. Release `lock`!
     /// 3. Outside `lock`: drain `loop_wg` BEFORE closing `peerdb`.
     pub async fn stop_server(&self) {
         let (loop_wg, peerdb) = {
             let _guard = self.lock.lock().await;
-            if !self
-                .running
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                return;
-            }
+            // A start that broke off has left something as well.
+            self.running
+                .store(false, std::sync::atomic::Ordering::Release);
 
             let active_peers: Vec<Arc<ModernPeer>> = {
                 let mut pt = self.peer_mu.write();
@@ -1046,7 +1043,6 @@ impl ModernBackend {
             };
 
             let handles = self.handles.read().clone();
-            let driver_jh = self.driver_handle.lock().await.take();
 
             if let Some(ref h) = handles {
                 // Step 1: Cancel context and drain discovery_wg BEFORE closing DHT/transport!
@@ -1068,9 +1064,12 @@ impl ModernBackend {
                 // Step 3: Shut down the transport driver (stops the P2P-A server + DHT).
                 let _ = h.transport.cmd_tx.send(TransportCmd::Shutdown);
             }
-            if let Some(jh) = driver_jh {
-                let _ = jh.await;
+            let mut driver = self.driver_handle.lock().await;
+            if let Some(task) = driver.as_mut() {
+                let _ = task.await;
             }
+            *driver = None;
+            *self.handles.write() = None;
 
             let pdb = self.peerdb.swap(Arc::new(None)).as_ref().clone();
             let lwg = handles.map(|h| Arc::clone(&h.loop_wg));

@@ -1,5 +1,7 @@
 //! Known peers are handed over at the switch (go-zenon-v1 #120).
 
+use std::net::UdpSocket;
+
 use super::*;
 use zenon_common::logs::{with_logger, ChannelLogger, Level, SaveLogs};
 use zenon_common::time::RealClock;
@@ -226,6 +228,31 @@ async fn invalid_entries_are_logged_once(logger: &ChannelLogger, saved: &SaveLog
     ));
     assert_eq!(about_entries(), expected);
     tokio::join!(srv.srv.stop_server(), seeder.srv.stop_server());
+}
+
+/// `stop` finds the switch anywhere between the end of the legacy server and the start of the other
+/// one, and waits until whoever has the port gives it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_port_is_free_after_a_stop_during_the_switch() {
+    for run in 0..50 {
+        let srv = Fixture::started(|_| {}).await;
+        let legacy = srv.srv.active_backend().unwrap();
+        srv.oracle.set_active(true);
+        srv.srv.notify_activation();
+        let still_legacy = |b: Arc<dyn Server>| Arc::ptr_eq(&b, &legacy);
+        while srv.srv.active_backend().is_some_and(still_legacy) {
+            tokio::task::yield_now().await;
+        }
+        let later = Instant::now() + Duration::from_micros(20 * run);
+        while Instant::now() < later {
+            tokio::task::yield_now().await;
+        }
+        srv.srv.stop_server().await;
+        let tcp = TcpListener::bind(srv.node.tcp_addr());
+        tcp.unwrap_or_else(|err| panic!("run {run}: {err}"));
+        let udp = UdpSocket::bind(srv.node.udp_addr());
+        udp.unwrap_or_else(|err| panic!("run {run}: {err}"));
+    }
 }
 
 /// Ports of `TestBuildCutoverBootstrapPeersInboundOutboundAndSeeders` and

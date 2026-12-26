@@ -664,7 +664,8 @@ impl ServerShared {
 pub struct ModernServer {
     shared: Arc<ServerShared>,
     eth_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingEthStream>>,
-    accept_task: tokio::task::JoinHandle<()>,
+    /// Has the listener. `None` once it has ended.
+    accept_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ModernServer {
@@ -732,7 +733,7 @@ impl ModernServer {
         Self {
             shared,
             eth_rx: tokio::sync::Mutex::new(eth_rx),
-            accept_task,
+            accept_task: tokio::sync::Mutex::new(Some(accept_task)),
         }
     }
 
@@ -1054,10 +1055,16 @@ impl ModernServer {
             .map_err(|_| ModernError::Timeout)?
     }
 
-    /// Stops accepting new connections and closes all active peer sessions.
+    /// Closes the listener, so that its port is free again, and all active peer sessions.
     pub async fn stop(&self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        let mut accept_task = self.accept_task.lock().await;
+        if let Some(task) = accept_task.as_mut() {
+            task.abort();
+            let _ = task.await;
+        }
+        *accept_task = None;
+        drop(accept_task);
         let active: Vec<Arc<ModernPeerSession>> = {
             let mut guard = self.shared.peers.lock();
             guard.drain().flat_map(|(_, s)| s).collect()
@@ -1071,7 +1078,9 @@ impl ModernServer {
 impl Drop for ModernServer {
     fn drop(&mut self) {
         self.shared.cancel.cancel();
-        self.accept_task.abort();
+        if let Some(task) = self.accept_task.get_mut() {
+            task.abort();
+        }
     }
 }
 
