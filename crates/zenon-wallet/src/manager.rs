@@ -66,7 +66,7 @@ impl Manager {
 
     /// A relative path starts at the wallet directory.
     fn resolve(&self, path: &str) -> String {
-        if path.starts_with('/') {
+        if Path::new(path).is_absolute() {
             go_filepath_clean(path)
         } else {
             go_filepath_clean(&format!("{}/{path}", self.dir))

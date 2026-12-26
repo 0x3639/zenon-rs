@@ -6,10 +6,17 @@ use std::path::Path;
 
 use crate::go_fmt::{go_error_reason, go_path_error};
 
-/// Go `filepath.Clean` for paths separated by `/`: purely lexical, a symlink before `..` is not
-/// looked at.
+/// Go `filepath.Clean`: purely lexical, a symlink before `..` is not looked at.
 #[must_use]
 pub fn go_filepath_clean(path: &str) -> String {
+    #[cfg(windows)]
+    return clean_windows(path);
+    #[cfg(not(windows))]
+    clean_slashed(path)
+}
+
+/// `filepath.Clean` where `/` is the only separator.
+fn clean_slashed(path: &str) -> String {
     let rooted = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -26,6 +33,55 @@ pub fn go_filepath_clean(path: &str) -> String {
         (true, _) => format!("/{}", parts.join("/")),
         (false, true) => ".".into(),
         (false, false) => parts.join("/"),
+    }
+}
+
+/// `filepath.Clean` of Windows: the volume stays as it is, `/` becomes `\`.
+#[cfg(any(windows, test))]
+fn clean_windows(path: &str) -> String {
+    let slashed = path.replace('/', r"\");
+    let (volume, rest) = slashed.split_at(windows_volume_len(&slashed));
+    if rest.is_empty() {
+        let end = if volume.starts_with(r"\\") { "" } else { "." };
+        return format!("{volume}{end}");
+    }
+    let clean = clean_slashed(&rest.replace('\\', "/")).replace('/', r"\");
+    // Cleaning must not turn a relative path into one with a volume.
+    let first = clean.split('\\').next().unwrap_or_default();
+    if volume.is_empty() && !path.starts_with(&clean) {
+        if first.contains(':') {
+            return format!(r".\{clean}");
+        }
+        if clean.starts_with(r"\??") {
+            return format!(r"\.{clean}");
+        }
+    }
+    format!("{volume}{clean}")
+}
+
+/// Length of the volume (`C:`, `\\host\share`, `\\?\C:`) at the start of a path without `/`.
+#[cfg(any(windows, test))]
+fn windows_volume_len(path: &str) -> usize {
+    let bytes = path.as_bytes();
+    let has_prefix = |prefix: &str| {
+        let (head, tail) = bytes.split_at(prefix.len().min(bytes.len()));
+        head.eq_ignore_ascii_case(prefix.as_bytes()) && matches!(tail.first(), None | Some(b'\\'))
+    };
+    // End of the `count`-th component after `start`.
+    let end_of = |start: usize, count: usize| {
+        let mut separators = (start..bytes.len()).filter(|i| bytes[*i] == b'\\');
+        separators.nth(count - 1).unwrap_or(bytes.len())
+    };
+    if bytes.get(1) == Some(&b':') {
+        2
+    } else if has_prefix(r"\\.\UNC") {
+        end_of(r"\\.\UNC\".len(), 2)
+    } else if [r"\\.", r"\\?", r"\??"].into_iter().any(has_prefix) {
+        end_of(4, 1)
+    } else if path.starts_with(r"\\") {
+        end_of(2, 2)
+    } else {
+        0
     }
 }
 
@@ -118,6 +174,55 @@ mod tests {
             ("é/../b", "b"),
         ] {
             assert_eq!(go_filepath_clean(path), clean, "{path:?}");
+        }
+    }
+
+    /// `cleantests` and `wincleantests` of Go 1.26 `path/filepath`.
+    #[test]
+    fn clean_windows_matches_the_tests_of_go() {
+        for (path, clean) in [
+            ("", "."),
+            ("abc/def", r"abc\def"),
+            ("abc/./def", r"abc\def"),
+            ("abc/def/ghi/../jkl", r"abc\def\jkl"),
+            ("abc/../../ghi", r"..\ghi"),
+            ("/../abc", r"\abc"),
+            (r"c:", r"c:."),
+            (r"c:\", r"c:\"),
+            (r"c:\abc", r"c:\abc"),
+            (r"c:abc\..\..\.\.\..\def", r"c:..\..\def"),
+            (r"c:\abc\def\..\..", r"c:\"),
+            (r"c:\..\abc", r"c:\abc"),
+            (r"c:..\abc", r"c:..\abc"),
+            (r"c:\b:\..\..\..\d", r"c:\d"),
+            (r"\", r"\"),
+            (r"/", r"\"),
+            (r"\\i\..\c$", r"\\i\..\c$"),
+            (r"\\i\..\i\c$", r"\\i\..\i\c$"),
+            (r"\\i\..\I\c$", r"\\i\..\I\c$"),
+            (r"\\host\share\foo\..\bar", r"\\host\share\bar"),
+            (r"//host/share/foo/../baz", r"\\host\share\baz"),
+            (r"\\host\share\foo\..\..\..\..\bar", r"\\host\share\bar"),
+            (r"\\.\C:\a\..\..\..\..\bar", r"\\.\C:\bar"),
+            (r"\\.\C:\\\\a", r"\\.\C:\a"),
+            (r"\\a\b\..\c", r"\\a\b\c"),
+            (r"\\a\b", r"\\a\b"),
+            (r".\c:", r".\c:"),
+            (r".\c:\foo", r".\c:\foo"),
+            (r".\c:foo", r".\c:foo"),
+            (r"//abc", r"\\abc"),
+            (r"///abc", r"\\\abc"),
+            (r"//abc//", r"\\abc\\"),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+            (r"a/../c:", r".\c:"),
+            (r"a\..\c:", r".\c:"),
+            (r"a/../c:/a", r".\c:\a"),
+            (r"a/../../c:", r"..\c:"),
+            (r"foo:bar", r"foo:bar"),
+            (r"/a/../??/a", r"\.\??\a"),
+        ] {
+            assert_eq!(clean_windows(path), clean, "{path:?}");
         }
     }
 
