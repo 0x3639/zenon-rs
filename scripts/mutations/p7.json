@@ -636,5 +636,86 @@
     "package": "zenon-node",
     "lib": true,
     "test": "zenon::genesis::tests::genesis_for_chain_zero_runs_as_chain_one"
+  },
+  {
+    "name": "node_default_wallet_directory_is_not_cleaned",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            return go_filepath_join(&self.data_path, DEFAULT_WALLET_DIR);",
+    "replace": "            return format!(\"{}/{DEFAULT_WALLET_DIR}\", self.data_path);",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "app_config_file_is_looked_up_in_the_uncleaned_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    let config_path = go_filepath_join(&cfg.data_path, DEFAULT_NODE_CONFIG_FILE_NAME);",
+    "replace": "    let config_path = format!(\"{}/{DEFAULT_NODE_CONFIG_FILE_NAME}\", cfg.data_path);",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "app_empty_wallet_flag_is_ignored",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    if flags.is_set(WALLET_DIR_FLAG) {",
+    "replace": "    if !flags.string(WALLET_DIR_FLAG).is_empty() {",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::empty_path_flags_choose_the_defaults"
+  },
+  {
+    "name": "libznn_default_wallet_stays_in_the_default_data_directory",
+    "file": "crates/zenon-app/src/config.rs",
+    "find": "    cfg.wallet_path = cfg.wallet_dir();\n    overlay_config(&mut cfg, json)",
+    "replace": "    overlay_config(&mut cfg, json)",
+    "package": "zenon-app",
+    "lib": true,
+    "test": "config::tests::startup_paths_match_go_v1"
+  },
+  {
+    "name": "node_peerstore_dir_is_the_one_of_libp2p",
+    "file": "crates/zenon-node/src/node/config.rs",
+    "find": "            go_filepath_join(&node_database, DEFAULT_PEERSTORE_DIR_NAME)",
+    "replace": "            node_database.clone()",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::config::tests::test_make_net_config_peerstore_dir_resolution"
+  },
+  {
+    "name": "p2p_directory_in_use_is_moved_aside",
+    "file": "crates/zenon-p2p/src/discover/database.rs",
+    "find": "        if entry.path().is_dir() {\n            return false;\n        }\n",
+    "replace": "",
+    "package": "zenon-p2p",
+    "lib": true,
+    "test": "discover::database::tests::a_directory_that_holds_more_than_the_nodedb_is_not_moved_aside"
+  },
+  {
+    "name": "node_existing_data_directory_stays_open_to_others",
+    "file": "crates/zenon-node/src/node/node.rs",
+    "find": "PermissionsExt::from_mode(0o700);",
+    "replace": "PermissionsExt::from_mode(0o755);",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::data_dir_becomes_private"
+  },
+  {
+    "name": "p2p_damaged_network_key_is_replaced",
+    "file": "crates/zenon-p2p/src/config.rs",
+    "find": "            Ok(raw) => parse_network_key(&raw),",
+    "replace": "            Ok(raw) => Ok(parse_network_key(&raw).unwrap_or_else(|_| generate_key())),",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unreadable_network_key_is_not_replaced"
+  },
+  {
+    "name": "p2p_unreadable_network_key_counts_as_missing",
+    "file": "crates/zenon-p2p/src/config.rs",
+    "find": "            Err(err) if err.kind() == io::ErrorKind::NotFound => {",
+    "replace": "            Err(err) if err.kind() != io::ErrorKind::PermissionDenied => {",
+    "package": "zenon-node",
+    "lib": true,
+    "test": "node::tests::unreadable_network_key_is_not_replaced"
   }
 ]
