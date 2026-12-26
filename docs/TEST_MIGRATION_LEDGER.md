@@ -824,3 +824,17 @@ go-zenon-v1 `5bc3368` replaced the upstream downloader (ancestor search, hash lo
 |---|---|---|
 | `handler_decode_gather_tests.rs::gather_blocks_*` (8 tests) | Call `gather_blocks_for_reply`; a repeated hash counts as looked at | Call `build_blocks_reply` and decode what it would send; only different hashes count (`BuildBlocksResponse` `uniqueCount`). `gather_blocks_deduplicates_hashes`: 4 → 2 |
 | `tests/handler_broadcast_test.rs::broadcast_queue_byte_budget` | The broadcast being written counts against the byte limit; one larger than the limit goes out when nothing is queued | Only what waits counts; one larger than the limit is refused (`enqueueWithLimitsLocked`, `Pop`) |
+
+### 16.4 Changed Expectations: Faults of This Node
+
+A `VmRunPanic` of a user block quarantines the peer that delivered it, so what this node can't read of its own state is `ExecError::Internal` now (go-zenon-v1 `vmerr.InternalError`).
+
+| Test | Before | Now |
+|---|---|---|
+| `zenon-vm` `error::tests::exec_error_three_way_classification_contract`, `tests/bend_ledger.rs::bend_ledger_exec_error_3way_separation` (`N57`) | `NotFound`, `Closed` and other store errors besides I/O and corruption are `VmRunPanic` | They are `Internal` |
+| `zenon-vm` `vm::tests::generate_embedded_receive_propagates_fatal_store_and_vm_run_panic_without_status2` | A closed store aborts the receive with `VmRunPanic` | It aborts with `Internal`; still no status-2 block |
+| `zenon-vm` `supervisor::tests::generate_from_template_nil_{account,cache}_store_recovers` | `VmRunPanic` | `..._nil_{account,cache}_store_is_an_internal_error` |
+| `zenon-vm` `supervisor::tests::all_7_supervisor_catch_unwind_boundaries_return_vm_run_panic_never_revert` | Boundary 3 is reached with a block whose previous does not exist, which is no panic | The block links to the account, and the injected verifier panic is what the boundary catches |
+| `zenon-node` `verifier_context_test.rs::test_account_block_verifier_nil_frontier_store_returns_ma_missing` | A closed chain is a missing acknowledged momentum | `..._is_an_internal_error` |
+
+New: `zenon-vm` `supervisor::tests::{missing_snapshots_are_internal_errors, a_stopped_chain_is_an_internal_error}`, `zenon-chain` `momentum_pool::tests::try_get_momentum_store_tells_missing_from_unreadable`; three more cases in `sidechain_rejection::tests::account_block_failures_blame_the_body_or_nobody`.

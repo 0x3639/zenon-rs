@@ -20,8 +20,8 @@
   {
     "name": "vm_generate_embedded_receive_no_status2_on_fatal_or_panic",
     "file": "crates/zenon-vm/src/vm.rs",
-    "find": "            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => Err(err.into()),",
-    "replace": "            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => self.rollback_embedded(from_block_hash, err.into()),",
+    "find": "                err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_) | ExecError::Internal(_)),\n            ) => Err(err.into()),",
+    "replace": "                err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_) | ExecError::Internal(_)),\n            ) => self.rollback_embedded(from_block_hash, err.into()),",
     "package": "zenon-vm",
     "lib": true,
     "test": "vm::tests::generate_embedded_receive_propagates_fatal_store_and_vm_run_panic_without_status2"

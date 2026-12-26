@@ -129,7 +129,7 @@ impl<'a, C: AccountExecCtx + ?Sized> Vm<'a, C> {
         let frontier_store = self
             .frontier_store
             .as_ref()
-            .ok_or_else(|| VmExecError::Other("frontier momentum store missing".into()))?;
+            .ok_or_else(|| VmExecError::internal("frontier momentum store missing"))?;
         let from_block = frontier_store
             .get_account_block_by_hash(block.from_block_hash)
             .map_err(ExecError::from_dwe_chain)?
@@ -243,11 +243,12 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
     /// Auto-generates the embedded `ContractReceive` block for `from_block_hash`
     /// (`vm.generateEmbeddedReceive`).
     ///
-    /// **C2 3-way dispatch invariant:**
+    /// **C2 dispatch invariant:**
     /// - `ExecError::Revert(_) | ExecError::RevertMsg(_)` -> rolls back `FlatOverlay` to
     ///   `saved_cp` and emits status-2 `ContractReceive` + refund.
-    /// - `ExecError::VmRunPanic(_)` and `ExecError::FatalStore(_)` -> abort immediately without
-    ///   checkpoint reset or status-2 fabrication (caller discards the whole `FlatOverlay`).
+    /// - `ExecError::VmRunPanic(_)`, `ExecError::FatalStore(_)` and `ExecError::Internal(_)` ->
+    ///   abort immediately without checkpoint reset or status-2 fabrication (caller discards the
+    ///   whole `FlatOverlay`).
     pub fn generate_embedded_receive(
         &mut self,
         from_block_hash: Hash,
@@ -296,7 +297,10 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
             Err(err @ (ExecError::Revert(_) | ExecError::RevertMsg(_))) => {
                 self.rollback_embedded(from_block_hash, VmExecError::from(err))
             }
-            Err(err @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_))) => Err(err.into()),
+            Err(
+                err
+                @ (ExecError::VmRunPanic(_) | ExecError::FatalStore(_) | ExecError::Internal(_)),
+            ) => Err(err.into()),
         }
     }
 
@@ -316,7 +320,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
         for dblock in &mut descendant_blocks {
             match self.apply_send(dblock) {
                 Ok(_) => {}
-                Err(err) if err.is_vm_run_panic() || err.is_fatal_store() => {
+                Err(err) if err.is_vm_run_panic() || err.is_local_fault() => {
                     return Err(err);
                 }
                 Err(err) => {
@@ -396,7 +400,7 @@ impl<'a, 'ctx> Vm<'a, EmbeddedVmCtx<'ctx>> {
         let momentum = self
             .context
             .get_frontier_momentum()?
-            .ok_or_else(|| VmExecError::vm_panic("momentum store has no frontier momentum"))?;
+            .ok_or_else(|| VmExecError::internal("momentum store has no frontier momentum"))?;
         let chain_id = self
             .context
             .momentum_store()
@@ -1276,7 +1280,7 @@ mod tests {
             assert!(!err.is_vm_run_panic());
         }
 
-        // 2. KvError::Closed -> ExecError::VmRunPanic (NEVER FatalStore, NEVER status-2 Revert!)
+        // 2. KvError::Closed -> ExecError::Internal (NEVER VmRunPanic, NEVER status-2 Revert!)
         {
             let snap = KvStateSnapshot::new(CorruptStorageKv {
                 err_kind: || KvError::Closed,
@@ -1293,8 +1297,11 @@ mod tests {
             let err = Vm::new(&mut ctx, None)
                 .generate_embedded_receive(send_block.hash)
                 .unwrap_err();
-            assert!(err.is_vm_run_panic(), "expected VmRunPanic, got {err:?}");
-            assert!(err.is_vm_error(VmError::VmRunPanic));
+            assert!(
+                matches!(err, VmExecError::Exec(ExecError::Internal(_))),
+                "expected Internal, got {err:?}"
+            );
+            assert!(!err.is_vm_error(VmError::VmRunPanic));
             assert!(!err.is_fatal_store());
             assert!(!err.is_revert());
         }

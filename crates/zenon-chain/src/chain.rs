@@ -247,11 +247,20 @@ impl Chain {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        self.try_get_momentum_store(identifier).ok().flatten()
+    }
+
+    /// Like [`Self::get_momentum_store`], telling a momentum that is not on the canonical chain
+    /// (`None`) from a store this node can't open.
+    pub fn try_get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
         #[cfg(feature = "test-hooks")]
         if let Some(hooks) = self.test_hooks.get() {
             hooks.on_get_momentum_store(identifier);
         }
-        self.momentum_pool.get_momentum_store(identifier)
+        self.momentum_pool.try_get_momentum_store(identifier)
     }
 
     /// Returns an independent copy of the stored state [`Patch`] for `identifier`.

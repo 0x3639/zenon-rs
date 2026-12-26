@@ -287,7 +287,9 @@ impl RejectedCandidates {
 mod tests {
     use super::*;
     use crate::clock::SteppedClock;
+    use zenon_abi::definition::DefinitionError;
     use zenon_chain::ChainError;
+    use zenon_common::storage::KvError;
     use zenon_common::types::Address;
     use zenon_nom::{AccountBlock, Momentum, MomentumContent, BLOCK_TYPE_USER_SEND};
     use zenon_store::StoreError;
@@ -528,6 +530,24 @@ mod tests {
             (
                 "chain",
                 ChainError::Other("stopped".into()).into(),
+                false,
+                false,
+            ),
+            (
+                "storage closed",
+                ExecError::from_dwe_chain(KvError::Closed.into()).into(),
+                false,
+                false,
+            ),
+            (
+                "state missing",
+                ExecError::from_dwe_store(StoreError::NotFound).into(),
+                false,
+                false,
+            ),
+            (
+                "state that does not decode",
+                ExecError::from_dwe_chain(DefinitionError::MalformedRequestKey.into()).into(),
                 false,
                 false,
             ),

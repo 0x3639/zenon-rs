@@ -280,35 +280,37 @@ impl MomentumPool {
         &self,
         identifier: HashHeight,
     ) -> Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>> {
+        self.try_get_momentum_store(identifier).ok().flatten()
+    }
+
+    /// Like [`Self::get_momentum_store`], telling a momentum that is not on the canonical chain
+    /// (`None`) from a store this node can't open (go-zenon-v1 `GetMomentumStoreAt`).
+    pub fn try_get_momentum_store(
+        &self,
+        identifier: HashHeight,
+    ) -> Result<Option<MomentumStore<Arc<dyn KvRead + Send + Sync>>>, ChainError> {
         let view = self.staged_view.load();
         if view.is_closed() {
-            return None;
+            return Err(ChainError::MomentumPoolClosed);
         }
         let frontier = view.frontier();
-        if frontier == identifier {
-            let kv: Arc<dyn KvRead + Send + Sync> = view;
-            return Some(MomentumStore::with_params(
-                self.genesis.clone(),
-                kv,
-                Arc::clone(&self.params),
-            ));
-        }
-        if identifier.height == 0 || identifier.height > frontier.height {
-            return None;
-        }
-        let hv = view
-            .historical_view(identifier.height, &self.rollback_cache)
-            .ok()?;
-        let got_id = read_frontier_identifier(&hv).ok()?;
-        if got_id != identifier {
-            return None;
-        }
-        let kv: Arc<dyn KvRead + Send + Sync> = Arc::new(hv);
-        Some(MomentumStore::with_params(
+        let kv: Arc<dyn KvRead + Send + Sync> = if frontier == identifier {
+            view
+        } else {
+            if identifier.height == 0 || identifier.height > frontier.height {
+                return Ok(None);
+            }
+            let hv = view.historical_view(identifier.height, &self.rollback_cache)?;
+            if read_frontier_identifier(&hv)? != identifier {
+                return Ok(None);
+            }
+            Arc::new(hv)
+        };
+        Ok(Some(MomentumStore::with_params(
             self.genesis.clone(),
             kv,
             Arc::clone(&self.params),
-        ))
+        )))
     }
 
     /// Returns an independent copy of the stored state [`Patch`] (including frontier bookkeeping
@@ -1191,6 +1193,37 @@ mod tests {
                 make_tx(h, MomentumContent::default(), Patch::new()),
             )
             .unwrap();
+        }
+    }
+
+    /// A momentum off the canonical chain and a store that can't be opened are different answers
+    /// (go-zenon-v1 `ErrMomentumNotFound`, `ErrMomentumPoolClosed`).
+    #[test]
+    fn try_get_momentum_store_tells_missing_from_unreadable() {
+        let (_dir, _backend, pool) = open_pool_with_fault("try_get_store");
+        commit_chain(&pool, 3);
+        for h in 1..=3 {
+            let store = pool.try_get_momentum_store(test_hash_height(h)).unwrap();
+            assert_eq!(store.unwrap().identifier().unwrap(), test_hash_height(h));
+        }
+        for unknown in [
+            HashHeight::ZERO,
+            HashHeight::new(Hash::new(b"other"), 2),
+            HashHeight::new(Hash::new(b"other"), 3),
+            test_hash_height(4),
+        ] {
+            let store = pool.try_get_momentum_store(unknown).unwrap();
+            assert!(store.is_none(), "{unknown:?} is not on the chain");
+        }
+
+        pool.stop().unwrap();
+        for h in 1..=4 {
+            let err = pool
+                .try_get_momentum_store(test_hash_height(h))
+                .map(|_| ())
+                .unwrap_err();
+            assert!(err.is_closed(), "height {h}: {err}");
+            assert!(pool.get_momentum_store(test_hash_height(h)).is_none());
         }
     }
 
