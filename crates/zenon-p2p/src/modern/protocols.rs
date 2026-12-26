@@ -18,7 +18,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zenon_common::crypto::fill_random_bytes;
 use zenon_common::protowire::{
     decode_bytes, decode_string, decode_tag, decode_varint, encode_bytes_field,
-    encode_string_field, encode_u64_field, skip_field_iterative, WireType,
+    encode_bytes_field_always, encode_string_field, encode_u64_field, skip_field_iterative,
+    WireType,
 };
 
 use super::multistream::{encode_uvarint, read_uvarint, MultistreamError};
@@ -240,8 +241,8 @@ impl IdentifyInfo {
             encode_bytes_field(4, &self.observed_addr, &mut out);
         }
         // go-libp2p writes both version fields even when they are empty.
-        encode_string_field(5, &self.protocol_version, &mut out);
-        encode_string_field(6, &self.agent_version, &mut out);
+        encode_bytes_field_always(5, self.protocol_version.as_bytes(), &mut out);
+        encode_bytes_field_always(6, self.agent_version.as_bytes(), &mut out);
         out
     }
 
@@ -716,6 +717,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ModernEthStream<S> {
 mod tests {
     use super::*;
     use crate::modern::noise::ModernIdentity;
+    use zenon_common::encoding::hex::encode_hex;
 
     #[test]
     fn tcp_multiaddr_v4_and_v6_roundtrip() {
@@ -726,6 +728,25 @@ mod tests {
         let a6: SocketAddr = "[::1]:35995".parse().unwrap();
         let b6 = encode_tcp_multiaddr(a6);
         assert_eq!(decode_tcp_multiaddr(&b6), Some(a6));
+    }
+
+    /// The bytes `proto.Marshal` gives for go-libp2p's `pb.Identify` with the same values. The two
+    /// version fields are pointers that `createBaseIdentifyResponse` always sets.
+    #[test]
+    fn identify_writes_empty_version_fields() {
+        let mut info = IdentifyInfo {
+            protocol_version: String::new(),
+            agent_version: "zenon".into(),
+            public_key_pb: vec![1, 2],
+            listen_addrs: vec![vec![3]],
+            observed_addr: vec![4],
+            protocols: vec!["/p".into()],
+        };
+        let want = "0a0201021201031a022f702201042a0032057a656e6f6e";
+        assert_eq!(encode_hex(&info.encode_protobuf()), want);
+
+        info = IdentifyInfo::default();
+        assert_eq!(info.encode_protobuf(), [0x2a, 0x00, 0x32, 0x00]);
     }
 
     #[test]
