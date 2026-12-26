@@ -68,16 +68,14 @@ fn run_node(
     )
     .to_owned();
     cfg.rpc = RPCConfig::default();
-    let port_probe = TcpListener::bind("127.0.0.1:0").unwrap();
     cfg.net = NetConfig {
         listen_host: "127.0.0.1".to_owned(),
-        listen_port: i64::from(port_probe.local_addr().unwrap().port()),
+        listen_port: 0,
         p2p_backend: backend.to_owned(),
         seeders: owned(seeders),
         bootstrap_peers: owned(bootstrap_peers),
         ..cfg.net
     };
-    drop(port_probe);
 
     let saved = SaveLogs::new(Arc::new(RealClock));
     let logger =
