@@ -91,6 +91,25 @@ async fn a_wildcard_address_with_discovery() {
     }
 }
 
+/// The server does not run without the identities it stored.
+#[tokio::test]
+async fn a_store_that_does_not_open_fails_the_start() {
+    let scratch = ScratchDir::new("p2p_server_store").unwrap();
+    let dir = scratch.path().join("nodes").to_str().unwrap().to_owned();
+    let open = || NodeDb::open(&dir, Arc::new(SystemClock), NodeDbLimits::default(), &[]);
+    let in_use = open().unwrap();
+    let srv = LegacyServer::new(LegacyServerConfig {
+        node_database: dir.clone(),
+        ..discovering()
+    });
+    assert!(srv.start_server().await.is_err());
+    assert!(!srv.is_running());
+    in_use.close();
+    srv.start_server().await.unwrap();
+    assert!(open().is_err(), "the server does not use the store");
+    srv.stop_server().await;
+}
+
 /// Any UDP port will do if any TCP port does, and otherwise none but that of the TCP port.
 #[tokio::test]
 async fn the_udp_port_is_taken() {

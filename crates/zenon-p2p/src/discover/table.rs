@@ -27,9 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval_at, Instant};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::crypto::keccak256;
-use zenon_common::logs::targets;
 use zenon_common::sync::Mutex;
-use zenon_common::zwarn;
 
 use super::bucket::{Bucket, BUCKET_SIZE};
 use super::clock::{Clock, SystemClock};
@@ -234,14 +232,8 @@ impl Table {
         cfg.seeds.retain(|n| n.id != self_id);
         // The store is trimmed while it loads, so it has to know the seeds by then.
         let protected: Vec<NodeId> = cfg.seeds.iter().map(|n| n.id).collect();
-        let open = |path: &str| {
-            let clock = Arc::clone(&cfg.clock);
-            NodeDb::open(path, clock, cfg.node_db_limits, &protected)
-        };
-        let db = open(&cfg.node_db_path).unwrap_or_else(|err| {
-            zwarn!(target: targets::P2P, reason = %err, "Failed to open node database; falling back to memory");
-            open("").expect("in-memory nodeDB must open")
-        });
+        let clock = Arc::clone(&cfg.clock);
+        let db = NodeDb::open(&cfg.node_db_path, clock, cfg.node_db_limits, &protected)?;
         for n in &cfg.seeds {
             // A seed is no proof of its endpoint: it never replaces a bond, nor counts as one.
             let _ = db.update_node_if_unbonded(n, BOND_EXPIRATION);
