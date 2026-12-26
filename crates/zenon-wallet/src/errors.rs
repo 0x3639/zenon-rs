@@ -34,8 +34,10 @@ pub enum WalletError {
     KeyStoreNoEntropy,
     /// Returned when an operation needs an unlocked `KeyStore` but the store is still locked.
     KeyStoreLocked,
-    /// Returned when no `KeyFile` for the requested path exists in the manager.
-    KeyStoreNotFound,
+    /// Returned when a keyfile is read from or written to an empty path.
+    EmptyKeyFilePath,
+    /// Returned by `Manager::open` after `Manager::stop`.
+    ManagerStopped,
     /// Returned when a derivation path is malformed or overflows `u32`.
     InvalidPath,
     /// Returned when key derivation is attempted from an empty seed.
@@ -89,9 +91,8 @@ impl fmt::Display for WalletError {
                 f.write_str("the key store holds no valid entropy to encrypt")
             }
             Self::KeyStoreLocked => f.write_str("the key store is locked"),
-            Self::KeyStoreNotFound => {
-                f.write_str("the provided key store could not be found in the data directory")
-            }
+            Self::EmptyKeyFilePath => f.write_str("wallet: empty keyfile path"),
+            Self::ManagerStopped => f.write_str("wallet: manager is stopped"),
             Self::InvalidPath => f.write_str("invalid derivation path"),
             Self::InvalidSeed => f.write_str("empty derivation seed"),
             Self::NoPublicDerivation => f.write_str("no public derivation for ed25519"),

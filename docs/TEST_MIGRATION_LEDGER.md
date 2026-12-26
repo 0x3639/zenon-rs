@@ -711,3 +711,20 @@ The reference for these changes is `go-zenon-v1` `5bc3368`, not `go-zenon`. Test
 | `zenon-node` `tests/chain_tests.rs` `test_chain_init_rejects_corrupt_spork_address_record` | Changed | `go-zenon-v1` reports a record of another length as a mismatch |
 
 `scripts/mutations/p2b.json`: `chain_init_skips_unimplemented_spork_halt` is re-anchored, four `chain_init_*` mutations are new. `p7.json` has six new ones for `zenon/genesis.rs`.
+
+### 14.3 Wallet Manager and Producer Keyfile (row `#214`, `#215`)
+
+`go-zenon-v1` has another wallet manager: no scan of the directory, `Open` reads whatever is at the path, and what is open stays open until `Close` or `Stop`.
+
+| Test in `zenon-wallet` `src/tests.rs` | Verdict | Reason and replacement |
+|---|---|---|
+| `test_lock_actually_locks`, `test_stop_survives_locked_stores` | `PORTED -> test_manager_lifecycle` | `Close` and `Stop` of `go-zenon-v1` (`TestManagerLifecycleConcurrencyAndStopZeroize`) |
+| `test_start_after_stop_can_unlock` | `OBSOLETE` | Nothing opens after `Stop`: `test_manager_lifecycle` |
+| `test_start_rescan_drops_{unlocked_stores_of_changed_files, stores_of_files_changed_through_get_key_file, the_store_of_an_unreadable_file}` | `OBSOLETE` | There is no rescan: `test_manager_opens_what_the_path_holds` |
+| `test_unlock_rejects_another_base_address`, `test_serialized_path_{ignored, variants, colliding}`, `test_renamed_key_file_loads` | `PORTED -> test_manager_opens_what_the_path_holds` | Same rule, one test |
+| `test_relative_wallet_dir_consistency` | `PORTED -> test_manager_lifecycle` | Relative and absolute spellings of one path; the node passes an absolute directory |
+| `test_manager_scan_filters_dotfiles_backups_dirs_symlinks_and_corrupt_files` | `PORTED -> test_manager_lists_possible_key_files` | Symlinks and files that are no keyfiles are listed, as in `go-zenon-v1` |
+| `test_zeroize_on_drop_and_default_config_bounds` | Renamed `test_zeroize_on_drop` | The manager has no `Config` any more |
+| `prop_keyfile_atomic_write_and_defensive_copy_pr258` | Renamed `prop_keyfile_atomic_write_and_open_pr258` | The manager hands out no keyfiles that could be changed |
+
+New in `zenon-node` `node::tests`: `producer_keyfile_opens_from_any_path`, `wallet_path_must_be_a_directory`. `scripts/mutations/p0b.json` has two new `wallet_manager_*` mutations.

@@ -24,6 +24,7 @@ use zenon_pillar::Manager as PillarManager;
 use zenon_protocol::{Broadcaster, ProtocolManager};
 use zenon_vm::verifier::Verifier;
 use zenon_vm::Supervisor;
+use zenon_wallet::KeyStore;
 
 use crate::node::config::{ProducerConfig, RPCConfig};
 use crate::node::defaults::{
@@ -2608,14 +2609,92 @@ fn failed_producer_unlock_leaves_the_database_bound_to_its_genesis() {
         .err()
         .expect("missing keyfile")
         .to_string();
+    let missing = Path::new(&cfg.wallet_path).join("missing-producer");
     assert_eq!(
         err,
-        "the provided key store could not be found in the data directory"
+        format!(
+            "node: open producer keyfile \"missing-producer\": open {}: no such file or directory",
+            missing.display()
+        )
     );
 
     cfg.genesis_file.clear();
     let node = Node::new(cfg).expect("restart without genesis file");
     assert_eq!(node.zenon().unwrap().chain().chain_identifier(), 777);
+}
+
+/// go-zenon-v1 `wallet.Manager.Open`: the producer keyfile may lie anywhere and may be a symlink,
+/// a relative path starts at the wallet directory, and other files there are not looked at.
+#[test]
+fn producer_keyfile_opens_from_any_path() {
+    let dir = scratch_dir();
+    let elsewhere = scratch_dir();
+    let ks = KeyStore::from_entropy(vec![7; 32]).unwrap();
+    let mut keyfile = ks.encrypt("secret").unwrap();
+    keyfile.path = elsewhere.path().join("key~").to_string_lossy().into_owned();
+    keyfile.write().unwrap();
+    let outside = keyfile.path.clone();
+
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.make_paths_absolute().unwrap();
+    let open = |key_file_path: &str| {
+        let mut cfg = cfg.clone();
+        cfg.producer = Some(ProducerConfig {
+            address: ks.base_address.to_string(),
+            index: 0,
+            key_file_path: key_file_path.into(),
+            password: "secret".into(),
+        });
+        let node = Node::new(cfg).map_err(|err| err.to_string())?;
+        let key = node.zenon().unwrap().producer().unwrap().get_coin_base();
+        Ok::<_, String>(key.unwrap())
+    };
+    assert_eq!(open(&outside), Ok(ks.base_address));
+
+    let wallet = Path::new(&cfg.wallet_path);
+    assert!(wallet.is_dir(), "the node creates it");
+    std::os::unix::fs::symlink(&outside, wallet.join(".link")).unwrap();
+    fs::write(wallet.join("unrelated"), "not a keyfile").unwrap();
+    assert_eq!(open(".link"), Ok(ks.base_address));
+    fs::create_dir(wallet.join("sub")).unwrap();
+    fs::copy(&outside, wallet.join("sub/key")).unwrap();
+    assert_eq!(open("sub//key"), Ok(ks.base_address));
+
+    assert_eq!(
+        open("sub"),
+        Err(format!(
+            "node: open producer keyfile \"sub\": read {}: is a directory",
+            wallet.join("sub").display()
+        ))
+    );
+    assert_eq!(
+        open(""),
+        Err(
+            "node: invalid configuration: Producer.KeyFilePath is required when Producer is \
+             configured"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn wallet_path_must_be_a_directory() {
+    let dir = scratch_dir();
+    let mut cfg = default_node_config();
+    cfg.data_path = dir.path().to_string_lossy().into_owned();
+    cfg.make_paths_absolute().unwrap();
+    fs::write(&cfg.wallet_path, "").unwrap();
+    assert_eq!(
+        Node::new(cfg.clone())
+            .err()
+            .expect("not a directory")
+            .to_string(),
+        format!(
+            "node: create wallet dir {0:?}: mkdir {0}: not a directory",
+            cfg.wallet_path
+        )
+    );
 }
 
 /// `node.New` validates the config before it touches the data directory.

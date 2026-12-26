@@ -1,7 +1,6 @@
 //! Genesis configuration schema and file loader (go-zenon-v1 `internal/genesis/config.go`).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,7 +13,7 @@ use zenon_abi::definition::{
     TokenInfo,
 };
 use zenon_chain::store::Genesis;
-use zenon_common::go_fmt::go_path_error;
+use zenon_common::go_fs::go_read_file;
 use zenon_common::math::{I512, U256};
 use zenon_common::params::ProtocolParams;
 use zenon_common::types::{Address, Hash, ZenonTokenStandard};
@@ -47,20 +46,9 @@ pub fn decode_genesis_config_json(bytes: &[u8]) -> Result<GenesisConfig, Genesis
 /// Reads and parses the genesis file at `path` (`genesis.LoadGenesisFile`). Like
 /// [`decode_genesis_config_json`] it does not validate the config.
 pub fn load_genesis_file(path: impl AsRef<Path>) -> Result<GenesisConfig, GenesisError> {
-    let path = path.as_ref();
-    let bytes = read_file(path)
-        .map_err(|message| GenesisError::from_message(GenesisErrorKind::ReadFile, message))?;
+    let bytes = go_read_file(path.as_ref())
+        .map_err(|err| GenesisError::from_message(GenesisErrorKind::ReadFile, err.to_string()))?;
     decode_genesis_config_json(&bytes)
-}
-
-/// Go `os.ReadFile`, whose error names the step that failed: a directory opens but does not read.
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|err| go_path_error("open", path, &err))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|err| go_path_error("read", path, &err))?;
-    Ok(bytes)
 }
 
 /// Loads the genesis file at `genesis_file`, validates it with [`check_genesis`] and builds the

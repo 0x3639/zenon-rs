@@ -3,8 +3,8 @@
 //!
 //! Lifecycle (`docs/ARCHITECTURE_UPGRADE_PLAN.md` §7.1):
 //! - `new`: acquire the `<DataDir>/.lock` `DirLock`, reject legacy data directories, open the
-//!   store and bind it to its genesis (inside `ZenonImpl::new`), start the wallet, build the P2P
-//!   switcher.
+//!   store and bind it to its genesis (inside `ZenonImpl::new`), open the producer keyfile, build
+//!   the P2P switcher.
 //! - `start`: Zenon core (`chain -> consensus -> ... -> pillar -> protocol`) -> HTTP/WS RPC ->
 //!   P2P switcher LAST, so inbound peers never reach an unstarted subsystem.
 //! - `stop`: pillar producer -> RPC with a bounded 5 s drain (before any storage closes) ->
@@ -19,6 +19,8 @@ use tokio::sync::RwLock as AsyncRwLock;
 use zenon_chain::Chain;
 use zenon_common::cancel::CancellationToken;
 use zenon_common::fs_lock::DirLock;
+use zenon_common::go_fmt::go_quote;
+use zenon_common::go_fs::go_mkdir_all_0700;
 use zenon_common::logs::targets;
 use zenon_common::sync::RwLock as SyncRwLock;
 use zenon_common::types::ImplementedSpork;
@@ -87,8 +89,8 @@ impl Node {
     /// `NodeFatalPolicy::ExitProcess(2)`; `libznn` and tests keep `ReturnError`).
     ///
     /// Acquires the data-directory `.lock`, builds the Zenon core (rejecting legacy data
-    /// directories, opening the store and binding it to its genesis), starts the wallet manager,
-    /// unlocks the producer key, and assembles the dual-stack P2P switcher with its event-driven
+    /// directories, opening the store and binding it to its genesis), opens the producer
+    /// keyfile, and assembles the dual-stack P2P switcher with its event-driven
     /// `Libp2pSpork` activation hook. On any failure after the lock is taken, every partially
     /// initialized resource is released before returning.
     pub fn new_with_fatal_policy(
@@ -100,9 +102,8 @@ impl Node {
 
         let data_dir_lock = open_data_dir_lock(&conf.data_path)?;
 
-        let wallet_manager = Arc::new(SyncRwLock::new(WalletManager::new(
-            conf.make_wallet_config(),
-        )));
+        let wallet_dir = conf.wallet_dir();
+        let wallet_manager = Arc::new(SyncRwLock::new(WalletManager::new(&wallet_dir)));
 
         // Cleanup guard releasing wallet, zenon store, and data-dir lock on any construction error.
         struct CleanupGuard {
@@ -152,11 +153,12 @@ impl Node {
         };
         cleanup.zenon = Some(Arc::clone(&z_impl));
 
-        // Start wallet manager and unlock the producer key.
-        if let Err(err) = wallet_manager.write().start() {
-            zerror!(target: targets::NODE, reason = %err, "failed to start wallet");
-            return Err(NodeError::Other(err.to_string()));
-        }
+        go_mkdir_all_0700(Path::new(&wallet_dir)).map_err(|err| {
+            NodeError::Other(format!(
+                "node: create wallet dir {}: {err}",
+                go_quote(&wallet_dir)
+            ))
+        })?;
         let producer_key = conf.parse_producer(&mut wallet_manager.write())?;
         z_impl.set_coin_base(producer_key.map(Arc::new));
 

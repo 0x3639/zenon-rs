@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::encoding::hex::{decode_hex, encode_hex, encode_hex_prefixed};
+use zenon_common::go_fs::{go_filepath_clean, go_read_file};
 use zenon_common::go_json::go_json_key_eq;
 use zenon_common::types::{Address, ZERO_ADDRESS};
 use zeroize::Zeroize;
@@ -309,12 +310,14 @@ pub fn parse_key_file(json_bytes: &[u8], path: impl Into<String>) -> Result<KeyF
 /// Reads, JSON-decodes, and validates the key file at `path`, recording `path` on the
 /// returned [`KeyFile`] (ignoring any `"Path"` serialized inside the file).
 ///
-/// Mirrors Go `wallet.ReadKeyFile`.
+/// Mirrors go-zenon-v1 `wallet.ReadKeyFile`; errors of the file have Go's text.
 pub fn read_key_file(path: impl AsRef<Path>) -> Result<KeyFile, WalletError> {
-    let path_ref = path.as_ref();
-    let bytes = fs::read(path_ref)?;
-    let path_str = path_ref.to_string_lossy().into_owned();
-    parse_key_file(&bytes, path_str)
+    let path = path.as_ref().to_string_lossy();
+    if path.is_empty() {
+        return Err(WalletError::EmptyKeyFilePath);
+    }
+    let path = go_filepath_clean(&path);
+    parse_key_file(&go_read_file(Path::new(&path))?, path)
 }
 
 /// RAII cleanup guard removing a staged temporary keyfile if writing or renaming fails.
@@ -445,18 +448,6 @@ impl KeyFile {
         }
 
         Ok(ks)
-    }
-
-    /// Reports whether `self` and `other` hold the same encrypted key under the same
-    /// parameters, matching Go `sameEncryptedKey` in `wallet/manager.go`.
-    pub(crate) fn same_encrypted_key(&self, other: &KeyFile) -> bool {
-        self.base_address == other.base_address
-            && self.version == other.version
-            && self.crypto.cipher_name == other.crypto.cipher_name
-            && self.crypto.kdf == other.crypto.kdf
-            && self.crypto.cipher_data == other.crypto.cipher_data
-            && self.crypto.aes_nonce == other.crypto.aes_nonce
-            && self.crypto.argon2_params.salt == other.crypto.argon2_params.salt
     }
 }
 

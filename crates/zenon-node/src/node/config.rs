@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zenon_common::go_fmt::go_quote;
-use zenon_common::logs::targets;
 use zenon_common::metadata;
 use zenon_common::params::PlasmaProfile;
 use zenon_common::types::Address;
 use zenon_p2p::{
     Net, P2pBackend, DEFAULT_NET_DIR_NAME, DEFAULT_NET_PRIVATE_KEY_FILE, DEFAULT_PEERSTORE_DIR_NAME,
 };
-use zenon_wallet::{Config as WalletConfig, KeyPair, Manager as WalletManager};
+use zenon_wallet::{KeyPair, Manager as WalletManager};
 
 use crate::node::defaults::{
     default_data_dir, default_node_config, replace_home_variable, DEFAULT_WALLET_DIR,
@@ -30,7 +29,6 @@ fn production_store_config() -> zenon_store::StoreConfig {
         total => zenon_store::StoreConfig::for_system_ram(total),
     }
 }
-use zenon_common::zerror;
 
 /// Fixed redaction marker rendered by [`Secret`] when non-empty (`redactedMarker`).
 pub const REDACTED_MARKER: &str = "[redacted]";
@@ -301,10 +299,7 @@ impl Config {
         }
 
         if self.wallet_path.is_empty() {
-            self.wallet_path = PathBuf::from(&self.data_path)
-                .join(DEFAULT_WALLET_DIR)
-                .to_string_lossy()
-                .into_owned();
+            self.wallet_path = self.wallet_dir();
         } else {
             let expanded = replace_home_variable(&self.wallet_path);
             self.wallet_path = abs_path(&expanded)?;
@@ -335,7 +330,8 @@ impl Config {
         }
     }
 
-    /// Unlocks and derives the configured pillar producing [`KeyPair`] (`Config.parseProducer`).
+    /// Opens the producer keyfile and derives the configured [`KeyPair`] (go-zenon-v1
+    /// `Node.initProducerKey`).
     pub fn parse_producer(
         &self,
         wallet_manager: &mut WalletManager,
@@ -344,15 +340,21 @@ impl Config {
             return Ok(None);
         };
 
-        if let Err(err) = wallet_manager.get_key_file(&producer.key_file_path) {
-            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to get keyFile");
-            return Err(NodeError::Other(err.to_string()));
+        if producer.key_file_path.is_empty() {
+            return Err(NodeError::Other(
+                "node: invalid configuration: Producer.KeyFilePath is required when Producer is \
+                 configured"
+                    .into(),
+            ));
         }
-        if let Err(err) = wallet_manager.unlock(&producer.key_file_path, producer.password.expose())
-        {
-            zerror!(target: targets::NODE, key_file_path = %producer.key_file_path, reason = %err, "unable to unlock keyFile");
-            return Err(NodeError::Other(err.to_string()));
-        }
+        let key_store = wallet_manager
+            .open(&producer.key_file_path, producer.password.expose())
+            .map_err(|err| {
+                NodeError::Other(format!(
+                    "node: open producer keyfile {}: {err}",
+                    go_quote(&producer.key_file_path)
+                ))
+            })?;
 
         if producer.address.is_empty() {
             return Err(NodeError::Other(
@@ -362,10 +364,6 @@ impl Config {
         let address = Address::parse(&producer.address).map_err(|err| {
             NodeError::Other(format!("unable to parse producer address. Reason:{err}"))
         })?;
-
-        let key_store = wallet_manager
-            .get_key_store(&producer.key_file_path)
-            .map_err(|err| NodeError::Other(err.to_string()))?;
 
         let (_path, key_pair) = key_store
             .derive_for_index_path(producer.index)
@@ -381,12 +379,13 @@ impl Config {
         Ok(Some(key_pair))
     }
 
-    /// Derives the wallet manager configuration (`Config.makeWalletConfig`).
-    pub fn make_wallet_config(&self) -> WalletConfig {
-        WalletConfig {
-            wallet_dir: self.wallet_path.clone(),
-            max_search_index: zenon_wallet::DEFAULT_MAX_INDEX,
+    /// The wallet directory; `<DataPath>/wallet` unless configured.
+    pub fn wallet_dir(&self) -> String {
+        if self.wallet_path.is_empty() {
+            let dir = Path::new(&self.data_path).join(DEFAULT_WALLET_DIR);
+            return dir.to_string_lossy().into_owned();
         }
+        self.wallet_path.clone()
     }
 
     /// Derives the P2P networking configuration (`Config.makeNetConfig`).

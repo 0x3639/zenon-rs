@@ -160,5 +160,23 @@
     "package": "zenon-wallet",
     "lib": true,
     "test": "tests::test_derivation_hardened_wrap_returns_no_public_derivation"
+  },
+  {
+    "name": "wallet_manager_opens_after_stop",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "        if self.stopped {",
+    "replace": "        if false && self.stopped {",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lifecycle"
+  },
+  {
+    "name": "wallet_manager_relative_path_ignores_wallet_dir",
+    "file": "crates/zenon-wallet/src/manager.rs",
+    "find": "go_filepath_clean(&format!(\"{}/{path}\", self.dir))",
+    "replace": "go_filepath_clean(&format!(\"/{path}\"))",
+    "package": "zenon-wallet",
+    "lib": true,
+    "test": "tests::test_manager_lifecycle"
   }
 ]

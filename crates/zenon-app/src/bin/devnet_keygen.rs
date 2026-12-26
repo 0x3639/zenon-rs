@@ -654,7 +654,7 @@ fn run_verify_genesis(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use zenon_common::fs_lock::ScratchDir;
-    use zenon_wallet::{Config as WalletConfig, Manager as WalletManager};
+    use zenon_wallet::Manager as WalletManager;
 
     fn test_keystore() -> KeyStore {
         let entropy = entropy_from_mnemonic(DEV_MNEMONIC).unwrap();
@@ -690,12 +690,10 @@ mod tests {
                 write_file_mode(&dst, &updated, 0o600).unwrap();
             }
 
-            let mut m = WalletManager::new(WalletConfig::new(dir.path().to_str().unwrap()));
-            m.start().unwrap();
-
+            let mut m = WalletManager::new(dir.path().to_str().unwrap());
             let got = m
-                .get_key_file_and_decrypt(dst.to_str().unwrap(), DEV_PASSWORD)
-                .unwrap_or_else(|e| panic!("{name}: get_key_file_and_decrypt: {e}"));
+                .open(dst.to_str().unwrap(), DEV_PASSWORD)
+                .unwrap_or_else(|e| panic!("{name}: open: {e}"));
             assert_eq!(got.base_address, want_addr, "{name}: BaseAddress mismatch");
         }
     }

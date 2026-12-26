@@ -36,7 +36,7 @@ pub use keystore::{
     entropy_from_mnemonic, is_mnemonic_valid, new_entropy, new_mnemonic, seed_from_mnemonic,
     KeyStore, MAX_SEARCH_INDEX,
 };
-pub use manager::{Config, Manager, DEFAULT_MAX_INDEX};
+pub use manager::Manager;
 pub use password::{
     derive_argon2id_key, ARGON2_KEY_LEN, ARGON2_MEMORY_KIB, ARGON2_SALT_LEN, ARGON2_THREADS,
     ARGON2_TIME,
