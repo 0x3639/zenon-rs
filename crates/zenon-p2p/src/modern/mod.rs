@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
@@ -436,6 +436,8 @@ struct ServerShared {
     protocols_changed: watch::Sender<()>,
     conn_limiter: Arc<ConnLimiter>,
     stream_limiter: Arc<StreamLimiter>,
+    /// What dials to all peers share.
+    dial_slots: Semaphore,
     push_limiter: PushLimiter,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
@@ -719,6 +721,7 @@ impl ModernServer {
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
+            dial_slots: Semaphore::new(dialer::DIALS),
             push_limiter: PushLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),

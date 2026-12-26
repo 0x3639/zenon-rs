@@ -30,8 +30,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on connect and handshake with a private address (`defaultDialTimeoutLocal`).
 const PRIVATE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Addresses of one peer dialed at once (`DefaultPerPeerRateLimit`).
+/// Addresses of one peer dialed at once (`DefaultPerPeerRateLimit`), and of all peers together
+/// (`ConcurrentFdDials`).
 const DIALS_PER_PEER: usize = 8;
+pub(super) const DIALS: usize = 160;
 
 /// A connection that has finished its handshake but is not in the peer table yet.
 pub(super) struct Upgraded {
@@ -167,6 +169,7 @@ pub(super) async fn dial_first(
                     let slots = Arc::clone(&slots);
                     dials.spawn(async move {
                         let _slot = slots.acquire().await;
+                        let _place = shared.dial_slots.acquire().await;
                         let dial = dial_addr(&shared, addr, expected.as_ref(), &connected);
                         (addr, dial.await)
                     });

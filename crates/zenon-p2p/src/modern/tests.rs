@@ -803,6 +803,41 @@ async fn dialing_stops_at_the_first_address_that_answers() {
     target.stop().await;
 }
 
+/// No more than 160 dials are under way, whoever they are for (`ConcurrentFdDials`). The others
+/// wait for their turn, and only then their time starts to run.
+#[tokio::test]
+async fn dials_to_all_peers_share_one_limit() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Arc::new(bind(ed(), ModernConfig::default()).await);
+    let others = node.shared.dial_slots.acquire_many(159).await.unwrap();
+    let dial = |_| {
+        let (node, addr) = (Arc::clone(&node), silent.local_addr().unwrap());
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            node.dial_any(&[addr], None, deadline).await.map(drop)
+        })
+    };
+    let dials = [(); 3].map(dial);
+    let accept = |limit| tokio::time::timeout(Duration::from_millis(limit), silent.accept());
+    let (first, _) = accept(5000).await.expect("the 160th").unwrap();
+    assert!(accept(200).await.is_err(), "the 161st");
+    drop(first);
+    let (second, _) = accept(5000).await.expect("the next in line").unwrap();
+    assert!(accept(200).await.is_err(), "the 161st");
+    // A dial that nobody waits for any more gives up its place.
+    drop(second);
+    let _third = accept(5000).await.expect("the last in line").unwrap();
+    for dial in &dials {
+        dial.abort();
+    }
+    drop(others);
+    wait_until("all places are free", || {
+        node.shared.dial_slots.available_permits() == 160
+    })
+    .await;
+    node.stop().await;
+}
+
 /// `Swarm.filterKnownUndialables`: a peer cannot make us dial ourselves or a meaningless address.
 #[tokio::test]
 async fn addresses_that_cannot_be_the_peer_are_not_dialed() {
