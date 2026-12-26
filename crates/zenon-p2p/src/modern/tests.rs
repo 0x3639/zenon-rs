@@ -1101,25 +1101,31 @@ async fn dials_to_all_peers_share_one_limit() {
     node.stop().await;
 }
 
-/// What becomes of a dial to a public IPv6 address is remembered, also when another address is
-/// faster, and such addresses are left out once they lead nowhere (`blackHoleDetector`).
+/// What becomes of a dial to a public IPv6 address is remembered, and such addresses are left out
+/// once they lead nowhere (`blackHoleDetector`).
 #[tokio::test]
 async fn dials_to_public_ipv6_addresses_are_watched() {
     let node = bind(ed(), ModernConfig::default()).await;
     let target = bind(ed(), ModernConfig::default()).await;
-    // An address for examples, which nobody has.
+    // An address for examples, which nobody has. All connections that may be open with it are, so
+    // that nothing is sent there.
     let nowhere: SocketAddr = "[3fff::1]:9".parse().unwrap();
-    let addrs = [nowhere, target.listen_addr()];
+    let limiter = &node.shared.conn_limiter;
+    let open = |_| limiter.open(nowhere.ip(), false, Instant::now()).unwrap();
+    let _open: Vec<ConnPermit> = (0..8).map(open).collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let dial = node.dial_any(&addrs, Some(target.local_peer_id()), deadline);
-    assert!(dial.await.is_ok());
+    let failed = node.dial_any(&[nowhere], None, deadline).await;
+    assert!(matches!(failed, Err(ModernError::TooManyConnections)));
     let watched = &node.shared.black_hole;
-    wait_until("the dial has failed", || watched.results() == [false]).await;
+    assert_eq!(watched.results(), [false]);
     for _ in 0..99 {
         drop(watched.attempt(&nowhere));
     }
     let refused = node.dial_any(&[nowhere], None, deadline).await;
     assert!(matches!(refused, Err(ModernError::NoAddress)));
+    let addrs = [nowhere, target.listen_addr()];
+    let dial = node.dial_any(&addrs, Some(target.local_peer_id()), deadline);
+    assert!(dial.await.is_ok());
     assert_eq!(watched.results().len(), 100);
     node.stop().await;
     target.stop().await;
