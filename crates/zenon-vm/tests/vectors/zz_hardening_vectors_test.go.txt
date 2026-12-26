@@ -1,7 +1,7 @@
 package supervisor
 
 // Generator for the zenon-rs files crates/zenon-vm/tests/vectors/consensus_hardening.json
-// and crates/zenon-pow/tests/vectors/next_resource_price.json.
+// and crates/zenon-pow/tests/vectors/dynamic_plasma.json.
 //
 // Every case runs the real contract code over seeded storage twice, with
 // DynamicPlasmaSpork off and on, and records what came out. Nothing in the
@@ -1021,6 +1021,41 @@ func vecPrices() []vecPriceCase {
 			}
 		}
 	}
+	// Settings and prices no contract call can store: zero divisors, a step-down percentage of 100
+	// or more, prices under the minimum, and 129-bit products.
+	for _, price := range []uint64{0, 999, 1_000, 1 << 62, top} {
+		for _, target := range []uint64{0, 7, top} {
+			for _, used := range []uint64{0, 1, 6, 7, 8, top} {
+				for _, pd := range [][2]uint8{{10, 0}, {200, 1}, {255, 20}, {0, 20}, {10, 20}} {
+					add(price, used, target, pd[0], pd[1])
+				}
+			}
+		}
+	}
+	return out
+}
+
+type vecBasePlasma struct {
+	Fused       uint64 `json:"fused"`
+	Difficulty  uint64 `json:"difficulty"`
+	Base        uint64 `json:"base"`
+	FusionPrice uint64 `json:"fusion_price"`
+	WorkPrice   uint64 `json:"work_price"`
+	BaseFused   uint64 `json:"base_fused"`
+	BaseWork    uint64 `json:"base_work"`
+}
+
+func vecBasePlasmas() []vecBasePlasma {
+	var out []vecBasePlasma
+	for _, fused := range []uint64{0, 1, 10_000} {
+		for _, difficulty := range []uint64{0, 1, 1_499, 1_500, 31_500_000} {
+			for _, prices := range [][2]uint64{{0, 0}, {0, 1_000}, {1_000, 0}, {1_000, 3_000}} {
+				c := vecBasePlasma{Fused: fused, Difficulty: difficulty, Base: 21_000, FusionPrice: prices[0], WorkPrice: prices[1]}
+				c.BaseFused, c.BaseWork = pow.ComputeBasePlasma(false, c.Fused, c.Difficulty, c.Base, c.FusionPrice, c.WorkPrice, true)
+				out = append(out, c)
+			}
+		}
+	}
 	return out
 }
 
@@ -1058,7 +1093,8 @@ func TestGenerateHardeningVectors(t *testing.T) {
 
 	w.Reset()
 	fmt.Fprintf(&w, "{\n\"source\": %q,\n", vecSource)
-	vecLines(t, &w, "next_resource_price", vecPrices(), true)
+	vecLines(t, &w, "next_resource_price", vecPrices(), false)
+	vecLines(t, &w, "compute_base_plasma", vecBasePlasmas(), true)
 	w.WriteString("}\n")
-	vecCheck(t, os.WriteFile(filepath.Join(dir, "next_resource_price.json"), w.Bytes(), 0o644))
+	vecCheck(t, os.WriteFile(filepath.Join(dir, "dynamic_plasma.json"), w.Bytes(), 0o644))
 }
