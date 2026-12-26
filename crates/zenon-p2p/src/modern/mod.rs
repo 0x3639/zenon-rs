@@ -2,8 +2,8 @@
 //!
 //! ## Cutover Schedule (`ARCHITECTURE_UPGRADE_PLAN.md` §2 & Phase 8)
 //! - **Phase 6–7:** Built, hardened (bounded Yamux queues, canonical PeerId derivation, progressive
-//!   `/znn/eth/1` allocation, `max_peers`/`max_inbound_per_ip`/bounded Kademlia caps), and verified
-//!   in-process against `rust-libp2p`.
+//!   `/znn/eth/1` allocation, `max_peers`/per-network connection limits/bounded Kademlia caps),
+//!   and verified in-process against `rust-libp2p`.
 //! - **Phase 8:** `SwitcherServer` cut over to P2P-A as the sole post-`Libp2pSpork` backend
 //!   ([`backend::ModernBackend`], the Zenon-level `p2p/libp2p/server.go` port running on
 //!   [`ModernServer`]); `libp2p` + `libp2p-stream` were evicted from the workspace after live
@@ -16,6 +16,7 @@
 //! - `yamux`: Yamux v0 multiplexer (`256 KiB` initial window + lossless `WindowUpdate` flow control + `256` stream cap + bounded queues)
 //! - `protocols`: `/ipfs/id/1.0.0`, `/ipfs/id/push/1.0.0`, `/ipfs/ping/1.0.0`, `/znn/kad/1.0.0`,
 //!   `/znn/eth/1`
+//! - `conn_limiter`: how many connections one address or network may have
 //! - `protocol_book`: which protocols each peer is known to speak
 //! - `multiaddr`: binary/text multiaddrs and base58btc PeerId text form
 //! - `backend`: Zenon-level server (`p2p/libp2p/{server,peer,stream_rw,peerdb,bootstrap,identity}.go`)
@@ -26,6 +27,7 @@
 
 pub mod backend;
 pub mod chacha20poly1305;
+mod conn_limiter;
 pub mod multiaddr;
 pub mod multistream;
 pub mod noise;
@@ -47,6 +49,7 @@ use tokio::sync::{mpsc, watch};
 use zenon_common::cancel::CancellationToken;
 use zenon_common::sync::{lock_rank, Mutex, RwLock};
 
+use self::conn_limiter::{ConnLimiter, ConnPermit};
 use self::multistream::{dialer_select, listener_select, MultistreamError};
 use self::noise::{
     handshake_initiator, handshake_responder, ModernIdentity, ModernPeerId, ModernPublicKey,
@@ -97,6 +100,8 @@ pub enum ModernError {
     Timeout,
     /// The local `max_peers` cap refused a new peer session.
     MaxPeers,
+    /// Too many connections, or too many new ones, with the remote address or its network.
+    TooManyConnections,
     /// The server was stopped.
     Stopped,
 }
@@ -111,6 +116,9 @@ impl fmt::Display for ModernError {
             Self::Protocol(e) => write!(f, "modern p2p protocol error: {e}"),
             Self::Timeout => f.write_str("modern p2p handshake timeout"),
             Self::MaxPeers => f.write_str("modern p2p max peers reached"),
+            Self::TooManyConnections => {
+                f.write_str("modern p2p too many connections with this address")
+            }
             Self::Stopped => f.write_str("modern p2p server stopped"),
         }
     }
@@ -159,8 +167,6 @@ pub struct ModernConfig {
     pub handshake_timeout: Duration,
     /// Maximum distinct authenticated peers with a live session (prevents resource exhaustion).
     pub max_peers: usize,
-    /// Maximum concurrent inbound TCP connections accepted from a single remote IP.
-    pub max_inbound_per_ip: usize,
 }
 
 impl Default for ModernConfig {
@@ -171,7 +177,6 @@ impl Default for ModernConfig {
             tie_break: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             max_peers: 64,
-            max_inbound_per_ip: 8,
         }
     }
 }
@@ -378,7 +383,7 @@ struct ServerShared {
     protocols: Mutex<ProtocolBook>,
     /// Bumped after every change to `protocols`.
     protocols_changed: watch::Sender<()>,
-    inbound_by_ip: Mutex<HashMap<IpAddr, usize, RandomState>>,
+    conn_limiter: Arc<ConnLimiter>,
     /// Local interface IPs learned from established connections (used when listening on an
     /// unspecified address so Identify advertises dialable addresses).
     interface_ips: RwLock<BTreeSet<IpAddr>>,
@@ -646,10 +651,7 @@ impl ModernServer {
             peers: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
             protocols: Mutex::with_rank(ProtocolBook::default(), lock_rank::L6),
             protocols_changed: watch::Sender::new(()),
-            inbound_by_ip: Mutex::with_rank(
-                HashMap::with_hasher(RandomState::new()),
-                lock_rank::L5,
-            ),
+            conn_limiter: ConnLimiter::new(),
             interface_ips: RwLock::with_rank(BTreeSet::new(), lock_rank::L5),
             extra_advertised: RwLock::with_rank(Vec::new(), lock_rank::L5),
             eth_tx,
@@ -847,6 +849,10 @@ impl ModernServer {
                 return Err(ModernError::MaxPeers);
             }
         }
+        let limiter = &self.shared.conn_limiter;
+        let permit = limiter
+            .open(addr.ip(), false, Instant::now())
+            .ok_or(ModernError::TooManyConnections)?;
         let timeout = self.shared.config.handshake_timeout;
         let fut = async {
             let mut tcp = TcpStream::connect(addr).await?;
@@ -868,7 +874,7 @@ impl ModernServer {
 
         let session = ModernPeerSession::new(remote, addr, local_addr, false, yamux);
         self.shared.admit_session(&session).await?;
-        spawn_session_tasks(&self.shared, &session);
+        spawn_session_tasks(&self.shared, &session, permit);
         Ok(session)
     }
 
@@ -1037,12 +1043,18 @@ fn kad_distance(a: &[u8], b: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Spawns the per-session inbound substream router and the identify-on-connect exchange.
-fn spawn_session_tasks(shared: &Arc<ServerShared>, session: &Arc<ModernPeerSession>) {
+/// Spawns the per-session inbound substream router and the identify-on-connect exchange. The
+/// connection keeps its `permit` until it is closed.
+fn spawn_session_tasks(
+    shared: &Arc<ServerShared>,
+    session: &Arc<ModernPeerSession>,
+    permit: ConnPermit,
+) {
     let router_shared = Arc::clone(shared);
     let router_session = Arc::clone(session);
     tokio::spawn(async move {
         run_inbound_stream_router(router_shared, router_session).await;
+        drop(permit);
     });
 
     let id_shared = Arc::clone(shared);
@@ -1071,34 +1083,18 @@ async fn run_accept_loop<L: InboundListener>(mut listener: L, shared: Arc<Server
                 continue;
             }
         };
-        // Enforce global peer cap and per-IP inbound connection cap BEFORE spawning handshake.
-        let ip = remote_addr.ip();
-        let admitted = {
-            let peers_len = shared.distinct_peer_count();
-            let mut by_ip = shared.inbound_by_ip.lock();
-            let cur = by_ip.get(&ip).copied().unwrap_or(0);
-            if peers_len >= shared.config.max_peers || cur >= shared.config.max_inbound_per_ip {
-                false
-            } else {
-                by_ip.insert(ip, cur + 1);
-                true
-            }
-        };
-        if !admitted {
-            drop(tcp);
+        // Enforce the global peer cap and the connection limits BEFORE spawning the handshake.
+        if shared.distinct_peer_count() >= shared.config.max_peers {
             continue;
         }
+        let limiter = &shared.conn_limiter;
+        let Some(permit) = limiter.open(remote_addr.ip(), true, Instant::now()) else {
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let conn_shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = handle_inbound_connection(tcp, remote_addr, Arc::clone(&conn_shared)).await;
-            let mut by_ip = conn_shared.inbound_by_ip.lock();
-            if let Some(count) = by_ip.get_mut(&ip) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    by_ip.remove(&ip);
-                }
-            }
+            let _ = handle_inbound_connection(tcp, remote_addr, conn_shared, permit).await;
         });
     }
 }
@@ -1107,6 +1103,7 @@ async fn handle_inbound_connection(
     mut tcp: TcpStream,
     remote_addr: SocketAddr,
     shared: Arc<ServerShared>,
+    mut permit: ConnPermit,
 ) -> Result<(), ModernError> {
     let timeout = shared.config.handshake_timeout;
     let local_addr = tcp.local_addr()?;
@@ -1123,6 +1120,7 @@ async fn handle_inbound_connection(
     let (remote, yamux) = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ModernError::Timeout)??;
+    permit.established();
 
     let session = ModernPeerSession::new(remote, remote_addr, local_addr, true, yamux);
 
@@ -1130,7 +1128,7 @@ async fn handle_inbound_connection(
     shared.admit_session(&session).await?;
     // Note: the inbound ephemeral TCP port never enters `kad_table`; only Identify-advertised
     // listen addresses of Kademlia-capable peers (or explicit seeds) do.
-    spawn_session_tasks(&shared, &session);
+    spawn_session_tasks(&shared, &session, permit);
     Ok(())
 }
 

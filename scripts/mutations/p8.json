@@ -84,9 +84,9 @@
   },
   {
     "name": "p8a_inbound_per_ip_cap",
-    "file": "crates/zenon-p2p/src/modern/mod.rs",
-    "find": "cur >= shared.config.max_inbound_per_ip",
-    "replace": "cur > shared.config.max_inbound_per_ip",
+    "file": "crates/zenon-p2p/src/modern/conn_limiter.rs",
+    "find": ".open >= limit.open",
+    "replace": ".open > limit.open",
     "package": "zenon-p2p",
     "lib": true,
     "test": "modern::tests::inbound_per_ip_cap_drops_excess_concurrent_handshakes"

@@ -187,53 +187,141 @@ async fn dial_enforces_max_peers_and_closes_displaced_session() {
     t2.stop().await;
 }
 
-/// Carry-over: concurrent inbound handshakes from one IP are capped by `max_inbound_per_ip`.
+/// Listener that reports every connection as coming from `from`: loopback addresses are exempt from
+/// the connection limits.
+struct ListenerFrom {
+    inner: TcpListener,
+    from: IpAddr,
+}
+
+impl InboundListener for ListenerFrom {
+    async fn accept_conn(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        let (tcp, addr) = self.inner.accept().await?;
+        Ok((tcp, SocketAddr::new(self.from, addr.port())))
+    }
+}
+
+async fn bind_from(from: &str, config: ModernConfig) -> ModernServer {
+    let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = inner.local_addr().unwrap();
+    let from = from.parse().unwrap();
+    ModernServer::start(ListenerFrom { inner, from }, addr, ed(), config, None)
+}
+
+/// Whether the server hung up on a client that says nothing.
+async fn is_refused(tcp: &mut TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    let read = tokio::io::AsyncReadExt::read(tcp, &mut buf);
+    let read = tokio::time::timeout(Duration::from_millis(200), read).await;
+    matches!(read, Ok(Ok(0) | Err(_)))
+}
+
+/// Carry-over: concurrent inbound handshakes from one IP are capped, at 8 as in go-libp2p. An
+/// IPv6 neighbour in the same /56 counts as the same IP.
 #[tokio::test]
 async fn inbound_per_ip_cap_drops_excess_concurrent_handshakes() {
-    let server = bind(
-        ed(),
-        ModernConfig {
-            max_inbound_per_ip: 1,
+    for from in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8:1:200::1"] {
+        let config = ModernConfig {
             handshake_timeout: Duration::from_millis(800),
             ..ModernConfig::default()
-        },
-    )
-    .await;
-    // A raw TCP client that never speaks multistream occupies the single per-IP slot.
-    let staller = TcpStream::connect(server.listen_addr()).await.unwrap();
-    wait_until("staller counted", || {
-        server
-            .shared
-            .inbound_by_ip
-            .lock()
-            .get(&"127.0.0.1".parse::<IpAddr>().unwrap())
-            .copied()
-            == Some(1)
-    })
-    .await;
-    let c = bind(ed(), ModernConfig::default()).await;
-    let started = std::time::Instant::now();
-    let refused = c
+        };
+        let server = bind_from(from, config).await;
+        // Raw TCP clients that never speak multistream occupy every slot.
+        let mut stallers = Vec::new();
+        for _ in 0..8 {
+            stallers.push(TcpStream::connect(server.listen_addr()).await.unwrap());
+        }
+        for tcp in stallers.iter_mut().take(1) {
+            assert!(!is_refused(tcp).await, "{from}: refused within the limit");
+        }
+        let c = bind(ed(), ModernConfig::default()).await;
+        let started = std::time::Instant::now();
+        let refused = c
+            .dial(server.listen_addr(), Some(server.local_peer_id()))
+            .await;
+        assert!(
+            refused.is_err(),
+            "{from}: a ninth handshake must be dropped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "refusal must be immediate, not a handshake timeout"
+        );
+        // Once the stallers' handshakes time out the slots free up.
+        for tcp in &mut stallers {
+            tokio::io::AsyncReadExt::read_to_end(tcp, &mut Vec::new())
+                .await
+                .unwrap();
+        }
+        c.dial(server.listen_addr(), Some(server.local_peer_id()))
+            .await
+            .expect("dial after the per-IP slots free up");
+        c.stop().await;
+        server.stop().await;
+    }
+}
+
+/// Established connections count too, until they end. Only handshakes used to.
+#[tokio::test]
+async fn inbound_per_ip_cap_counts_established_connections() {
+    let server = bind_from("203.0.113.7", ModernConfig::default()).await;
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let c = bind(ed(), ModernConfig::default()).await;
+        c.dial(server.listen_addr(), Some(server.local_peer_id()))
+            .await
+            .unwrap();
+        clients.push(c);
+    }
+    wait_until("eight peers", || server.peer_count() == 8).await;
+    let late = bind(ed(), ModernConfig::default()).await;
+    let refused = late
         .dial(server.listen_addr(), Some(server.local_peer_id()))
         .await;
-    assert!(
-        refused.is_err(),
-        "second concurrent handshake from one IP must be dropped"
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(700),
-        "refusal must be immediate, not a handshake timeout"
-    );
-    // Once the staller's handshake times out the slot frees up.
-    wait_until("staller slot released", || {
-        server.shared.inbound_by_ip.lock().is_empty()
+    assert!(refused.is_err(), "a ninth connection must be refused");
+
+    clients.pop().unwrap().stop().await;
+    wait_until("one leaves", || server.peer_count() == 7).await;
+    wait_until("its place is free", || {
+        server.shared.conn_limiter.open_with("203.0.113.7") == 7
     })
     .await;
-    c.dial(server.listen_addr(), Some(server.local_peer_id()))
+    late.dial(server.listen_addr(), Some(server.local_peer_id()))
         .await
-        .expect("dial after the per-IP slot frees");
-    drop(staller);
-    c.stop().await;
+        .expect("the free place is available");
+    server.stop().await;
+}
+
+/// Silent clients from many addresses share one limit of 64 handshakes in progress. It leaves
+/// established connections alone.
+#[tokio::test]
+async fn handshakes_in_progress_are_capped_over_all_addresses() {
+    let server = bind(ed(), ModernConfig::default()).await;
+    let c = bind(ed(), ModernConfig::default()).await;
+    let session = c
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .unwrap();
+    let mut stallers = Vec::new();
+    for _ in 0..64 {
+        stallers.push(TcpStream::connect(server.listen_addr()).await.unwrap());
+    }
+    assert!(!is_refused(&mut stallers[63]).await);
+    let mut late = TcpStream::connect(server.listen_addr()).await.unwrap();
+    assert!(is_refused(&mut late).await, "a 65th handshake");
+    session.ping().await.unwrap();
+
+    drop(stallers);
+    let d = bind(ed(), ModernConfig::default()).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while d
+        .dial(server.listen_addr(), Some(server.local_peer_id()))
+        .await
+        .is_err()
+    {
+        assert!(std::time::Instant::now() < deadline, "no slot was freed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     server.stop().await;
 }
 
