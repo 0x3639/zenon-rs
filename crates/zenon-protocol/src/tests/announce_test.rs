@@ -388,8 +388,8 @@ async fn reply_with_consecutive_momentums_is_imported_whole() {
 /// momentums the node is about to sync, and never serves them, does not take the
 /// sync origin's replies away from the session.
 ///
-/// The session also asks the attacker for a momentum and has to wait out one block
-/// timeout (9 s), hence the paused clock.
+/// The fetcher waits out the attacker (5 s) for what the session does not take, hence the
+/// paused clock.
 #[tokio::test(start_paused = true)]
 async fn announced_hashes_do_not_starve_sync() {
     let chain = linked_chain(120);
@@ -405,7 +405,6 @@ async fn announced_hashes_do_not_starve_sync() {
 
     pm.start();
     let origin = RemotePeer::connect(&pm, 2, 120, Some(chain.clone()));
-    let _ = pm.new_peer_tx.try_send(Arc::clone(&origin.peer));
     bridge
         .wait_height(120, Duration::from_secs(12), "sync from the honest origin")
         .await;

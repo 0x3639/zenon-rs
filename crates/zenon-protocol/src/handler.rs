@@ -103,8 +103,7 @@ mod integrated {
         process_exit_fatal_handler, tokio_now, FatalHandler, LocalTaskTracker, NowFn,
     };
     use crate::downloader::{
-        AbsoluteHashFetcherFn, BlockFetcherFn, Config as DownloaderConfig, Downloader,
-        RelativeHashFetcherFn, MAX_HASH_FETCH,
+        Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer, MAX_HASH_FETCH,
     };
     use crate::error::ProtocolError;
     use crate::fetcher::{Fetcher, FetcherConfig};
@@ -120,9 +119,8 @@ mod integrated {
         PROTOCOL_VERSIONS, STATUS_MSG, TX_MSG,
     };
     use crate::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
-    use crate::readiness::ProducerProgress;
     use crate::request_budget::err_resp;
-    use crate::sync::{SyncSession, TxSync, UNPRODUCTIVE_PEER_BACKOFF};
+    use crate::sync::TxSync;
 
     use super::gather_blocks_for_reply_budgeted;
 
@@ -157,34 +155,26 @@ mod integrated {
         }
     }
 
-    struct LoopChannels {
-        new_peer_rx: Option<mpsc::Receiver<Arc<Peer>>>,
-        sync_req_rx: Option<mpsc::Receiver<()>>,
+    struct Loops {
+        /// Taken when the loops start.
         txsync_rx: Option<mpsc::Receiver<TxSync>>,
         handles: Vec<JoinHandle<()>>,
     }
 
     /// Drives the eth/61 Zenon subprotocol on top of the p2p server (`protocol.ProtocolManager`).
     pub struct ProtocolManager {
-        pub(crate) min_peers: usize,
         pub(crate) txpool: Arc<dyn TxPool>,
         pub(crate) chainman: Arc<dyn ChainManager>,
         pub(crate) downloader: Arc<Downloader>,
         pub(crate) fetcher: Arc<Fetcher>,
         pub(crate) peers: Arc<PeerSet>,
         pub(crate) quarantine: Arc<PeerQuarantine>,
-        pub(crate) unproductive: Arc<PeerQuarantine>,
-        pub(crate) prefer_waiting: AtomicBool,
-        pub(crate) session: SyncSession,
         pub(crate) admission: Mutex<()>,
-        pub(crate) progress: Arc<ProducerProgress>,
         pub sub_protocols: Vec<Protocol>,
-        pub(crate) new_peer_tx: mpsc::Sender<Arc<Peer>>,
-        pub(crate) sync_req_tx: mpsc::Sender<()>,
         pub(crate) txsync_tx: mpsc::Sender<TxSync>,
         pub(crate) quit_sync: CancellationToken,
         pub(crate) preverify_pool: Mutex<Option<PreverifyPool>>,
-        loops: Mutex<LoopChannels>,
+        loops: Mutex<Loops>,
         stop_mu: tokio::sync::Mutex<bool>,
         quit: AtomicBool,
         tx_tracker: LocalTaskTracker,
@@ -228,8 +218,6 @@ mod integrated {
             let chainman: Arc<dyn ChainManager> = bridge as Arc<dyn ChainManager>;
 
             Arc::new_cyclic(|weak: &Weak<ProtocolManager>| {
-                let (new_peer_tx, new_peer_rx) = mpsc::channel(1);
-                let (sync_req_tx, sync_req_rx) = mpsc::channel(1);
                 let (txsync_tx, txsync_rx) = mpsc::channel(1);
 
                 let mut sub_protocols = Vec::with_capacity(PROTOCOL_VERSIONS.len());
@@ -248,44 +236,54 @@ mod integrated {
                                     return Err(P2pError::Disc(DiscReason::QUITTING));
                                 };
                                 let peer = pm.new_peer(version as u64, network_id, p, rw);
-                                let result = match pm.announce_peer(Arc::clone(&peer)).await {
-                                    Ok(()) => pm.handle(peer).await,
-                                    Err(err) => Err(err),
-                                };
-                                result.map_err(|err| P2pError::Disc(err.disc_reason()))
+                                pm.handle(peer)
+                                    .await
+                                    .map_err(|err| P2pError::Disc(err.disc_reason()))
                             })
                         }),
                     });
                 }
 
-                let cm_has = Arc::clone(&chainman);
-                let cm_get = Arc::clone(&chainman);
-                let cm_head = Arc::clone(&chainman);
-                let w_insert = Weak::clone(weak);
+                let quarantine = Arc::new(PeerQuarantine::new(
+                    PEER_QUARANTINE_PERIOD,
+                    PEER_QUARANTINE_CAP,
+                    Arc::clone(&now),
+                ));
+
+                let d_height = Arc::clone(&chainman);
+                let d_has = Arc::clone(&chainman);
+                let w_import = Weak::clone(weak);
                 let w_drop = Weak::clone(weak);
                 let w_reject = Weak::clone(weak);
 
-                let downloader = Downloader::with_config_and_fatal(
-                    DownloaderConfig::default(),
-                    Arc::new(move |h| cm_has.has_block(h)),
-                    Arc::new(move |h| cm_get.get_block(h)),
-                    Arc::new(move || cm_head.current_block()),
-                    Arc::new(move |momentums| match w_insert.upgrade() {
-                        Some(pm) => pm.insert_from_download(momentums),
-                        None => (0, Some(ProtocolError::ShuttingDown)),
+                let downloader = Downloader::new(DownloaderConfig {
+                    height: Arc::new(move || d_height.status().0),
+                    has_momentum: Arc::new(move |h| d_has.has_block(h)),
+                    import: Arc::new(move |attribution, momentums| match w_import.upgrade() {
+                        Some(pm) => pm.import_from_download(attribution, momentums),
+                        None => ImportOutcome {
+                            imported: false,
+                            failure: Some(ImportFailure {
+                                err: ProtocolError::ShuttingDown,
+                                culprit: None,
+                            }),
+                        },
                     }),
-                    Arc::new(move |id| {
+                    quarantine: Arc::clone(&quarantine),
+                    min_peers,
+                    drop_peer: Arc::new(move |id| {
                         if let Some(pm) = w_drop.upgrade() {
-                            pm.drop_from_download(id);
+                            pm.remove_peer(id);
                         }
                     }),
-                    Some(Arc::new(move |id, err| {
+                    reject_peer: Arc::new(move |id, err| {
                         if let Some(pm) = w_reject.upgrade() {
-                            pm.reject_peer(id, &err);
+                            pm.reject_peer(id, err);
                         }
-                    })),
-                    Arc::clone(&fatal),
-                );
+                    }),
+                    fatal: Arc::clone(&fatal),
+                    now: Arc::clone(&now),
+                });
 
                 let f_head = Arc::clone(&chainman);
                 let f_has = Arc::clone(&chainman);
@@ -302,8 +300,8 @@ mod integrated {
                             .is_some_and(|pm| pm.sync_info().state == SyncState::SyncDone)
                     }),
                     current_head: Arc::new(move || {
-                        let head = f_head.current_block();
-                        (head.hash, head.height)
+                        let (height, head, _) = f_head.status();
+                        (head, height)
                     }),
                     has_momentum: Arc::new(move |h| f_has.has_block(h)),
                     request_blocks: Arc::new(move |id, hashes| {
@@ -330,40 +328,23 @@ mod integrated {
                         }
                     }),
                     fatal: Arc::clone(&fatal),
-                    now: Arc::clone(&now),
+                    now,
                 }));
 
                 Self {
-                    min_peers,
                     txpool,
                     chainman,
                     downloader,
                     fetcher,
                     peers: Arc::new(PeerSet::new()),
-                    quarantine: Arc::new(PeerQuarantine::new(
-                        PEER_QUARANTINE_PERIOD,
-                        PEER_QUARANTINE_CAP,
-                        Arc::clone(&now),
-                    )),
-                    unproductive: Arc::new(PeerQuarantine::new(
-                        UNPRODUCTIVE_PEER_BACKOFF,
-                        PEER_QUARANTINE_CAP,
-                        Arc::clone(&now),
-                    )),
-                    prefer_waiting: AtomicBool::new(false),
-                    session: SyncSession::new(),
+                    quarantine,
                     admission: Mutex::with_rank((), lock_rank::L4),
-                    progress: Arc::new(ProducerProgress::new(now)),
                     sub_protocols,
-                    new_peer_tx,
-                    sync_req_tx,
                     txsync_tx,
                     quit_sync: CancellationToken::new(),
                     preverify_pool: Mutex::with_rank(None, lock_rank::L6),
                     loops: Mutex::with_rank(
-                        LoopChannels {
-                            new_peer_rx: Some(new_peer_rx),
-                            sync_req_rx: Some(sync_req_rx),
+                        Loops {
                             txsync_rx: Some(txsync_rx),
                             handles: Vec::new(),
                         },
@@ -377,7 +358,7 @@ mod integrated {
             })
         }
 
-        /// Downloader's import-failure hook (`rejectPeer`).
+        /// Quarantines and disconnects the peer a rejected momentum belongs to (`rejectPeer`).
         ///
         /// Quarantines `id` for BOTH [`ProtocolError::SideChainRejected`] AND C3
         /// [`ProtocolError::UncommittedBody`], while NEVER quarantining on `VmRunPanic`,
@@ -415,11 +396,6 @@ mod integrated {
             self.quarantine.active(id)
         }
 
-        pub fn drop_from_download(&self, id: &str) {
-            self.session.dropped(id);
-            self.remove_peer(id);
-        }
-
         pub fn remove_peer(&self, id: &str) {
             self.disconnect_peer(id, DiscReason::USELESS_PEER);
         }
@@ -438,7 +414,7 @@ mod integrated {
 
         fn unregister_locked(&self, id: &str) -> Option<Arc<Peer>> {
             let peer = self.peers.peer(id)?;
-            let _ = self.downloader.unregister_peer(id);
+            self.downloader.unregister_peer(id);
             if let Err(err) = self.peers.unregister(id) {
                 zerror!(target: targets::PROTOCOL, peer_id = id, reason = %err, "peer removal failed");
             }
@@ -452,32 +428,8 @@ mod integrated {
                 return Err(ProtocolError::PeerQuarantined);
             }
             self.peers.register(Arc::clone(p))?;
-
-            let p_rel = Arc::clone(p);
-            let rel: RelativeHashFetcherFn = Arc::new(move |from| {
-                let p = Arc::clone(&p_rel);
-                Box::pin(async move { p.request_hashes(from).await })
-            });
-            let p_abs = Arc::clone(p);
-            let abs: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-                let p = Arc::clone(&p_abs);
-                Box::pin(async move { p.request_hashes_from_number(from, count).await })
-            });
-            let p_blk = Arc::clone(p);
-            let blk: BlockFetcherFn = Arc::new(move |hashes| {
-                let p = Arc::clone(&p_blk);
-                Box::pin(async move { p.request_blocks(&hashes).await })
-            });
-
-            if let Err(err) =
-                self.downloader
-                    .register_peer(&p.id, p.version as i32, p.head(), rel, abs, blk)
-            {
-                if let Err(uerr) = self.peers.unregister(&p.id) {
-                    zerror!(target: targets::PROTOCOL, peer_id = %p.id, reason = %uerr, "peer removal failed");
-                }
-                return Err(err);
-            }
+            self.downloader
+                .register_peer(Arc::clone(p) as Arc<dyn SyncPeer>);
             Ok(())
         }
 
@@ -486,29 +438,11 @@ mod integrated {
             if self.quit.load(Ordering::SeqCst) {
                 return;
             }
-            if let (Some(new_peer_rx), Some(sync_req_rx)) =
-                (loops.new_peer_rx.take(), loops.sync_req_rx.take())
-            {
-                let pm = Arc::clone(self);
-                loops.handles.push(tokio::spawn(async move {
-                    pm.syncer(new_peer_rx, sync_req_rx).await;
-                }));
-            }
             if let Some(txsync_rx) = loops.txsync_rx.take() {
-                let pm = Arc::clone(self);
-                loops.handles.push(tokio::spawn(async move {
-                    pm.txsync_loop(txsync_rx).await;
-                }));
-            }
-        }
-
-        pub(crate) async fn announce_peer(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
-            tokio::select! {
-                biased;
-                _ = self.quit_sync.cancelled() => Err(ProtocolError::ShuttingDown),
-                res = self.new_peer_tx.send(p) => {
-                    res.map_err(|_| ProtocolError::ShuttingDown)
-                }
+                loops.handles.push(tokio::spawn(Arc::clone(self).syncer()));
+                loops
+                    .handles
+                    .push(tokio::spawn(Arc::clone(self).txsync_loop(txsync_rx)));
             }
         }
 
@@ -527,7 +461,7 @@ mod integrated {
                 std::mem::take(&mut loops.handles)
             };
             if handles.is_empty() {
-                self.downloader.terminate().await;
+                self.downloader.stop();
                 self.fetcher.stop().await;
             } else {
                 for h in handles {
@@ -578,6 +512,9 @@ mod integrated {
         }
 
         pub async fn handle(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
+            if self.quit_sync.is_cancelled() {
+                return Err(ProtocolError::ShuttingDown);
+            }
             if self.quarantine.active(&p.id) {
                 zinfo!(
                     target: targets::PROTOCOL,
@@ -738,13 +675,7 @@ mod integrated {
                     let raw = msg.read_all();
                     let hashes = decode_hash_list(&raw, MAX_HASH_FETCH)
                         .map_err(|err| err_resp(ErrCode::Decode, format!("{msg}: {err}")))?;
-                    if let Err(err) = self
-                        .downloader
-                        .deliver_hashes(&p.id, hashes, p.closed.clone())
-                        .await
-                    {
-                        zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver hashes");
-                    }
+                    self.downloader.deliver_hashes(&p.id, &hashes);
                     Ok(())
                 }
 
@@ -792,14 +723,7 @@ mod integrated {
                     // fetcher first, the sync origin's replies could be taken by a
                     // peer that merely announced their hashes. What neither asked
                     // `p` for is dropped here.
-                    let claimed = self.downloader.claimed(&blocks);
-                    if let Err(err) = self
-                        .downloader
-                        .deliver_blocks(&p.id, blocks.clone(), p.closed.clone())
-                        .await
-                    {
-                        zdebug!(target: targets::PROTOCOL, reason = %err, "failed to deliver blocks");
-                    }
+                    let (_, claimed) = self.downloader.deliver_blocks(&p.id, &blocks);
                     let (requested, _) = self.fetcher.filter(&p.id, blocks, &claimed);
                     for detailed in requested {
                         let (hash, height) = (detailed.momentum.hash, detailed.momentum.height);
@@ -844,18 +768,12 @@ mod integrated {
 
                     let hash = detailed.momentum.hash;
                     let height = detailed.momentum.height;
-                    let prev_hash = detailed.momentum.previous_hash;
 
                     p.mark_block(hash);
                     p.advance_head(hash, height);
 
-                    let head = self.chainman.current_block();
-                    let child = height == head.height.saturating_add(1) && prev_hash == head.hash;
                     if let Err(refusal) = self.fetcher.enqueue(&p.id, Arc::new(detailed)) {
                         zdebug!(target: targets::PROTOCOL, peer_id = %p.id, momentum = height, reason = ?refusal, "gossiped momentum not queued");
-                    }
-                    if !child && height > head.height {
-                        self.request_sync();
                     }
                     Ok(())
                 }
@@ -1020,8 +938,15 @@ mod integrated {
             );
         }
 
+        /// How far this node is behind its peers (`SyncInfo`).
         pub fn sync_info(&self) -> SyncInfo {
-            self.sync_info_inner()
+            self.downloader.sync_info()
+        }
+
+        /// Reports whether a pillar on this node may produce for the current
+        /// slot (`ReadyToProduce`).
+        pub fn ready_to_produce(&self) -> bool {
+            self.downloader.ready_to_produce()
         }
 
         pub fn peers(&self) -> &Arc<PeerSet> {
@@ -1034,21 +959,6 @@ mod integrated {
 
         pub fn fetcher(&self) -> &Arc<Fetcher> {
             &self.fetcher
-        }
-
-        #[cfg(test)]
-        pub(crate) fn try_recv_sync_req(&self) -> bool {
-            let mut loops = self.loops.lock();
-            loops
-                .sync_req_rx
-                .as_mut()
-                .is_some_and(|rx| rx.try_recv().is_ok())
-        }
-
-        #[cfg(test)]
-        pub(crate) fn try_recv_new_peer(&self) -> Option<Arc<Peer>> {
-            let mut loops = self.loops.lock();
-            loops.new_peer_rx.as_mut().and_then(|rx| rx.try_recv().ok())
         }
     }
 }

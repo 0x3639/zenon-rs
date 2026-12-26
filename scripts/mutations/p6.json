@@ -272,8 +272,8 @@
   {
     "name": "protocol_sync_session_end_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
-    "replace": "            let cm = Arc::clone(&self.chainman);\n            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || { let _ = cm; Ok::<(), ProtocolError>(()) }).await {",
+    "find": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n                self.drain_storage().await;",
+    "replace": "let result = self.downloader.synchronise_with(Arc::clone(&peer)).await;\n",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::sync_session_end_calls_drain_storage"
@@ -281,8 +281,8 @@
   {
     "name": "protocol_sync_idle_tick_drains_storage",
     "file": "crates/zenon-protocol/src/sync.rs",
-    "find": "                        if !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
-    "replace": "                        if false && !self.downloader.synchronising() && !self.downloader.import_pending() {\n                            let cm = Arc::clone(&self.chainman);\n                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || cm.drain_storage()).await {",
+    "find": "if !self.downloader.synchronising() {\n                            self.drain_storage().await;",
+    "replace": "if !self.downloader.synchronising() {",
     "package": "zenon-protocol",
     "lib": true,
     "test": "tests::handler_lifecycle_test::syncer_idle_tick_calls_drain_storage"

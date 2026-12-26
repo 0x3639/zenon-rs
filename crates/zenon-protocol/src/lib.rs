@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attribution;
 pub mod broadcaster;
 pub mod chain_bridge;
 pub mod clock;
@@ -20,9 +21,7 @@ pub mod peer;
 pub mod peer_broadcast;
 pub mod pipeline;
 pub mod protocol;
-pub mod prque;
 pub mod quarantine;
-pub mod readiness;
 pub mod request_budget;
 pub mod sidechain_rejection;
 pub mod sync;

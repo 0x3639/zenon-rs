@@ -32,6 +32,7 @@ use zenon_store::{Patch, PinnedStagedView};
 use zenon_vm::verifier::{self, PreverifiedMomentum, Verifier, VerifierError};
 use zenon_vm::{Supervisor, VmError};
 
+use crate::attribution::decided_by_hash;
 use crate::clock::{tokio_now, FatalHandler, NowFn};
 use crate::error::ProtocolError;
 use crate::interfaces::{ChainManager, InsertChainResult, TxPool};
@@ -301,19 +302,17 @@ impl ChainBridgeImpl {
         }
     }
 
-    fn remembered(&self, detailed: &DetailedMomentum) -> bool {
-        candidate_key(detailed).is_some_and(|key| self.rejected.has(key))
-    }
-
-    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<usize> {
+    /// Finds the first momentum rejected before, with the flag kept with its verdict.
+    fn first_remembered(&self, momentums: &[Arc<DetailedMomentum>]) -> Option<(usize, bool)> {
         for (index, detailed) in momentums.iter().enumerate() {
-            if self.remembered(detailed) {
+            let verdict = candidate_key(detailed).and_then(|key| self.rejected.verdict(key));
+            if let Some(listed) = verdict {
                 zinfo!(
                     target: targets::PROTOCOL,
                     momentum_identifier = ?detailed.momentum.identifier(),
                     "batch carries a momentum rejected earlier, refusing before applying it"
                 );
-                return Some(index);
+                return Some((index, listed));
             }
         }
         None
@@ -484,10 +483,13 @@ impl ChainBridgeImpl {
 
         // Refuse any batch carrying a candidate this node already rejected on a
         // consensus check before removing or applying anything.
-        if let Some(index) = self.first_remembered(momentums) {
+        if let Some((index, listed)) = self.first_remembered(momentums) {
             return (
                 index + start,
-                Some(self.reject(&momentums[index], ProtocolError::SideChainKnownInvalid)),
+                Some(self.reject(
+                    &momentums[index],
+                    ProtocolError::SideChainKnownInvalid { listed },
+                )),
             );
         }
 
@@ -1672,7 +1674,7 @@ pub(crate) fn reject_with(
         return cause;
     }
     if let Some(key) = candidate_key(detailed) {
-        rejected.add(key);
+        rejected.add_verdict(key, decided_by_hash(detailed, &cause));
     }
     ProtocolError::side_chain_rejected(detailed.momentum.identifier(), cause)
 }

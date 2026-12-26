@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use zenon_abi::abi::AbiValue;
@@ -46,14 +46,16 @@ use zenon_nom::{
     MomentumTransaction, BLOCK_TYPE_CONTRACT_RECEIVE, BLOCK_TYPE_CONTRACT_SEND,
     BLOCK_TYPE_USER_RECEIVE, BLOCK_TYPE_USER_SEND, DYNAMIC_PLASMA_MOMENTUM_VERSION,
 };
+use zenon_p2p::BoxFuture;
 use zenon_pow::dp::{max_contract_blocks, MIN_RESOURCE_PRICE};
+use zenon_protocol::attribution::BatchAttribution;
 use zenon_protocol::downloader::{
-    AbsoluteHashFetcherFn, BlockFetcherFn, Config as DownloaderConfig, Downloader,
-    RelativeHashFetcherFn,
+    Downloader, DownloaderConfig, ImportFailure, ImportOutcome, SyncPeer,
 };
+use zenon_protocol::quarantine::{PeerQuarantine, PEER_QUARANTINE_CAP, PEER_QUARANTINE_PERIOD};
 use zenon_protocol::{
     new_chain_bridge_with_clock, tokio_now, ChainBridge, ChainBridgeImpl, ChainManager,
-    Error as ProtoError, FatalHandler, ProtocolManager, SteppedClock, TxPool, PROTOCOL_VERSIONS,
+    Error as ProtoError, FatalHandler, ProtocolManager, SteppedClock, TxPool,
 };
 use zenon_store::Patch;
 use zenon_vm::verifier::{
@@ -3030,87 +3032,154 @@ fn pick_blocks(hashes: &[Hash], have: &[Arc<DetailedMomentum>]) -> Vec<Arc<Detai
     reply
 }
 
-async fn make_download_harness(
-    bridge: Arc<dyn ChainBridge>,
-) -> (
-    Arc<Downloader>,
-    Arc<Mutex<Vec<String>>>,
-    Arc<Mutex<Vec<String>>>,
-) {
-    let dropped = Arc::new(Mutex::new(Vec::new()));
-    let quarantined = Arc::new(Mutex::new(Vec::new()));
-    let d_drop = Arc::clone(&dropped);
-    let d_quar = Arc::clone(&quarantined);
-    let b1 = Arc::clone(&bridge);
-    let b2 = Arc::clone(&bridge);
-    let b3 = Arc::clone(&bridge);
-    let b4 = Arc::clone(&bridge);
-
-    let dl = Downloader::with_config_and_fatal(
-        DownloaderConfig::default(),
-        Arc::new(move |h| b1.has_block(h)),
-        Arc::new(move |h| b2.get_block(h)),
-        Arc::new(move || b3.current_block()),
-        Arc::new(move |ms| b4.insert_chain(ms)),
-        Arc::new(move |id| d_drop.lock().push(id.to_string())),
-        Some(Arc::new(move |id, err| {
-            if side_chain_rejected(&err).is_some() {
-                d_quar.lock().push(id.to_string());
-            }
-        })),
-        panic_fatal_handler(),
-    );
-    (dl, dropped, quarantined)
+/// A downloader over a real chain, with the peers it held something against.
+struct DownloadHarness {
+    downloader: Arc<Downloader>,
+    /// Disconnected for a failed import.
+    dropped: Arc<Mutex<Vec<String>>>,
+    /// Quarantined, for a forged delivery or a rejected momentum.
+    quarantined: Arc<Mutex<Vec<String>>>,
 }
 
-async fn wait_downloader_idle(dl: &Arc<Downloader>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, cached, _, _) = dl.stats();
-        if cached == 0 && !dl.processing() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "downloader import worker did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
+type HashScript = Box<dyn Fn(u64, usize) -> Option<Vec<Hash>> + Send + Sync>;
+type BlockScript = Box<dyn Fn(&[Hash]) -> Option<Vec<Arc<DetailedMomentum>>> + Send + Sync>;
+
+/// A peer that answers from a script after a moment, `None` being no answer.
+struct ScriptedPeer {
+    id: String,
+    height: u64,
+    hashes: HashScript,
+    blocks: BlockScript,
+    downloader: Weak<Downloader>,
+}
+
+impl SyncPeer for ScriptedPeer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn height(&self) -> u64 {
+        self.height
+    }
+    fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtoError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some(reply) = (self.hashes)(from, count) {
+                let downloader = self.downloader.upgrade().expect("downloader");
+                downloader.deliver_hashes(&self.id, &reply);
+            }
+            Ok(())
+        })
+    }
+    fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtoError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some(reply) = (self.blocks)(&hashes) {
+                let downloader = self.downloader.upgrade().expect("downloader");
+                downloader.deliver_blocks(&self.id, &reply);
+            }
+            Ok(())
+        })
     }
 }
 
-fn register_scripted_peer(
-    dl: &Arc<Downloader>,
-    id: &str,
-    head: Hash,
-    remote_chain: Vec<Hash>,
-    blocks: Vec<Arc<DetailedMomentum>>,
-) {
-    let dl_h = Arc::clone(dl);
-    let id_h = id.to_string();
-    let abs: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl = Arc::clone(&dl_h);
-        let id = id_h.clone();
-        let reply = advertise_hashes(&remote_chain, from, count);
-        Box::pin(async move {
-            let _ = dl.deliver_hashes(&id, reply, None).await;
-            Ok(())
-        })
-    });
+impl DownloadHarness {
+    /// Imports as the protocol manager does.
+    fn new(bridge: Arc<dyn ChainBridge>) -> Self {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let quarantined = Arc::new(Mutex::new(Vec::new()));
+        let quarantine = Arc::new(PeerQuarantine::new(
+            PEER_QUARANTINE_PERIOD,
+            PEER_QUARANTINE_CAP,
+            tokio_now(),
+        ));
+        let (b1, b2, b3) = (Arc::clone(&bridge), Arc::clone(&bridge), bridge);
+        let (d_drop, d_reject, d_import) = (
+            Arc::clone(&dropped),
+            Arc::clone(&quarantined),
+            Arc::clone(&quarantined),
+        );
+        let downloader = Downloader::new(DownloaderConfig {
+            height: Arc::new(move || b1.current_block().height),
+            has_momentum: Arc::new(move |h| b2.has_block(h)),
+            import: Arc::new(move |attribution: &BatchAttribution, momentums| {
+                let (index, imported, err) = b3.insert_chain_moved(momentums);
+                let failure = err.map(|err| {
+                    let culprit = attribution.culprit(momentums, index, &err).cloned();
+                    if let Some(id) = culprit.as_ref().filter(|_| err.quarantines_peer()) {
+                        d_import.lock().push(id.to_string());
+                    }
+                    ImportFailure { err, culprit }
+                });
+                ImportOutcome { imported, failure }
+            }),
+            quarantine,
+            min_peers: 0,
+            drop_peer: Arc::new(move |id| d_drop.lock().push(id.to_string())),
+            reject_peer: Arc::new(move |id, _| d_reject.lock().push(id.to_string())),
+            fatal: panic_fatal_handler(),
+            now: tokio_now(),
+        });
+        Self {
+            downloader,
+            dropped,
+            quarantined,
+        }
+    }
 
-    let dl_b = Arc::clone(dl);
-    let id_b = id.to_string();
-    let blk: BlockFetcherFn = Arc::new(move |hashes| {
-        let dl = Arc::clone(&dl_b);
-        let id = id_b.clone();
-        let reply = pick_blocks(&hashes, &blocks);
-        Box::pin(async move {
-            let _ = dl.deliver_blocks(&id, reply, None).await;
-            Ok(())
-        })
-    });
-    let rel: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-    dl.register_peer(id, PROTOCOL_VERSIONS[0] as i32, head, rel, abs, blk)
-        .unwrap();
+    fn add(
+        &self,
+        id: &str,
+        height: usize,
+        hashes: HashScript,
+        blocks: BlockScript,
+    ) -> Arc<ScriptedPeer> {
+        let peer = Arc::new(ScriptedPeer {
+            id: id.to_string(),
+            height: height as u64,
+            hashes,
+            blocks,
+            downloader: Arc::downgrade(&self.downloader),
+        });
+        self.downloader
+            .register_peer(Arc::clone(&peer) as Arc<dyn SyncPeer>);
+        peer
+    }
+
+    /// Adds a peer that lists `remote` and has `blocks`.
+    fn add_serving(
+        &self,
+        id: &str,
+        remote: &[Hash],
+        blocks: &[Arc<DetailedMomentum>],
+    ) -> Arc<ScriptedPeer> {
+        self.add(id, remote.len(), lists(remote), serves(blocks))
+    }
+
+    async fn sync(&self, origin: &Arc<ScriptedPeer>) -> Result<(), ProtoError> {
+        let origin = Arc::clone(origin) as Arc<dyn SyncPeer>;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.downloader.synchronise_with(origin),
+        )
+        .await
+        .expect("session did not end")
+    }
+
+    #[track_caller]
+    fn expect_blamed(&self, dropped: &[&str], quarantined: &[&str]) {
+        assert_eq!(*self.dropped.lock(), dropped, "dropped");
+        assert_eq!(*self.quarantined.lock(), quarantined, "quarantined");
+    }
+}
+
+fn lists(remote: &[Hash]) -> HashScript {
+    let remote = remote.to_vec();
+    Box::new(move |from, count| Some(advertise_hashes(&remote, from, count)))
+}
+
+fn serves(blocks: &[Arc<DetailedMomentum>]) -> BlockScript {
+    let blocks = blocks.to_vec();
+    Box::new(move |hashes| Some(pick_blocks(hashes, &blocks)))
 }
 
 #[tokio::test]
@@ -3119,23 +3188,20 @@ async fn test_download_genuine_extension_from_two_peers_drops_nobody() {
     z.insert_momentums_to(6);
     let genuine = build_fork(&z, 6, 8, 1);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 6, &genuine);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    register_scripted_peer(&dl, "origin", head, remote.clone(), genuine.clone());
-    register_scripted_peer(&dl, "supplier", head, remote, genuine.clone());
+    // The origin leaves the last momentum to the other peer.
+    let origin = dl.add("origin", 8, lists(&remote), serves(&genuine[..1]));
+    dl.add_serving("supplier", &remote, &genuine);
 
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    dl.sync(&origin).await.expect("session");
+    dl.expect_blamed(&[], &[]);
     expect_frontier_at(&z.chain(), &genuine[1].momentum);
-    dl.terminate().await;
     z.stop_panic();
 }
 
+/// The supplier is out as soon as its altered momentum arrives, before anything is imported. The
+/// origin, whose list was sound, goes on.
 #[tokio::test]
 async fn test_download_altered_bytes_under_a_listed_hash_are_blamed_on_their_deliverer() {
     let z = new_mock_zenon();
@@ -3150,80 +3216,59 @@ async fn test_download_altered_bytes_under_a_listed_hash_are_blamed_on_their_del
         })
         .collect();
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 6, &genuine);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    register_scripted_peer(&dl, "origin", head, remote.clone(), genuine);
-    register_scripted_peer(&dl, "supplier", head, remote, changed);
 
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert_eq!(*dropped.lock(), vec!["supplier".to_string()]);
-    assert!(quarantined.lock().is_empty());
-    dl.terminate().await;
+    // The origin serves the last momentum only once the supplier was asked for it.
+    let supplier_asked = Arc::new(AtomicBool::new(false));
+    let (asked, have) = (Arc::clone(&supplier_asked), genuine.clone());
+    let origin_blocks: BlockScript = Box::new(move |hashes| {
+        let all = asked.load(Ordering::SeqCst);
+        Some(pick_blocks(hashes, if all { &have } else { &have[..1] }))
+    });
+    let asked = Arc::clone(&supplier_asked);
+    let supplier_blocks: BlockScript = Box::new(move |hashes| {
+        asked.store(true, Ordering::SeqCst);
+        Some(pick_blocks(hashes, &changed))
+    });
+    let origin = dl.add("origin", 8, lists(&remote), origin_blocks);
+    dl.add("supplier", 8, lists(&remote), supplier_blocks);
+
+    dl.sync(&origin).await.expect("session");
+    assert!(supplier_asked.load(Ordering::SeqCst));
+    dl.expect_blamed(&[], &["supplier"]);
+    expect_frontier_at(&z.chain(), &genuine[1].momentum);
     z.stop_panic();
 }
 
+/// The local chain grows while a fork 30 deep is downloaded, which makes it too deep. As in
+/// go-zenon-v1 that is held against the origin like any fork that can't be followed: it is
+/// disconnected, but not quarantined.
 #[tokio::test]
-async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_nobody() {
+async fn test_download_branch_too_deep_only_because_the_local_chain_grew_drops_the_origin() {
     let z = new_mock_zenon();
     z.insert_momentums_to(40);
     let branch = build_fork(&z, 10, 42, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
-    let (dl, dropped, quarantined) = make_download_harness(bridge).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 10, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let grew = Arc::new(AtomicBool::new(false));
 
-    for id in ["origin", "supplier"] {
-        let dl_h = Arc::clone(&dl);
-        let id_h = id.to_string();
-        let rem = remote.clone();
-        let abs: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl = Arc::clone(&dl_h);
-            let id = id_h.clone();
-            let reply = advertise_hashes(&rem, from, count);
-            Box::pin(async move {
-                let _ = dl.deliver_hashes(&id, reply, None).await;
-                Ok(())
-            })
-        });
+    // The second request is for the whole fork: the first momentum above the head fitted nowhere.
+    let requests = AtomicUsize::new(0);
+    let (z_grow, have) = (Arc::clone(&z), branch.clone());
+    let origin_blocks: BlockScript = Box::new(move |hashes| {
+        if requests.fetch_add(1, Ordering::SeqCst) == 1 {
+            z_grow.insert_momentums_to(41);
+        }
+        Some(pick_blocks(hashes, &have))
+    });
+    let origin = dl.add("origin", remote.len(), lists(&remote), origin_blocks);
+    dl.add_serving("supplier", &remote, &branch);
 
-        let dl_b = Arc::clone(&dl);
-        let id_b = id.to_string();
-        let br = branch.clone();
-        let z_g = Arc::clone(&z);
-        let grew_b = Arc::clone(&grew);
-        let blk: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl = Arc::clone(&dl_b);
-            let id = id_b.clone();
-            let br = br.clone();
-            let z_g = Arc::clone(&z_g);
-            let grew_b = Arc::clone(&grew_b);
-            Box::pin(async move {
-                if !grew_b.swap(true, Ordering::SeqCst) {
-                    z_g.insert_momentums_to(41);
-                }
-                let reply = pick_blocks(&hashes, &br);
-                let _ = dl.deliver_blocks(&id, reply, None).await;
-                Ok(())
-            })
-        });
-        let rel: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(id, PROTOCOL_VERSIONS[0] as i32, head, rel, abs, blk)
-            .unwrap();
-    }
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    let err = dl.sync(&origin).await.expect_err("too deep");
+    assert!(err.is_sync_origin_rejected(), "{err}");
+    dl.expect_blamed(&["origin"], &[]);
     assert_ne!(momentum_at(&z.chain(), 41).hash, branch[30].momentum.hash);
-    dl.terminate().await;
     z.stop_panic();
 }
 
@@ -4139,7 +4184,9 @@ fn test_insert_chain_far_embedded_oversized_patch_and_failure_receipt_retry_boun
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// An origin that lists momentums which do not chain answers for it, not the peer that serves
+/// them. One that lists a hash and serves other bytes under it is quarantined as well.
+#[tokio::test]
 async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_supplier() {
     for use_own_momentum in [false, true] {
         let z = new_mock_zenon();
@@ -4156,270 +4203,93 @@ async fn test_download_batch_that_does_not_chain_is_not_blamed_on_the_honest_sup
         let garbage = detailed_of(std::slice::from_ref(&garbage_m))[0].clone();
         let (_c, _v, bridge) = new_side_chain_bridge(&z);
         let before = snapshot_chain(&z.chain());
-        let (dl, dropped, quarantined) =
-            make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
+        let dl = DownloadHarness::new(bridge);
 
-        let local = local_hashes(&z);
-        let head = genuine[1].momentum.hash;
-        let height = 8u64;
-        let asked_for_garbage = Arc::new(tokio::sync::Notify::new());
-        let asked_flag = Arc::new(AtomicBool::new(false));
-        let genuine_delivered = Arc::new(tokio::sync::Notify::new());
-        let delivered_flag = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(tokio::sync::Notify::new());
+        let mut listed = local_hashes(&z);
+        listed.extend([garbage.momentum.hash, genuine[1].momentum.hash]);
+        let served = [garbage, Arc::clone(&genuine[1])];
+        let origin = dl.add_serving("origin", &listed, &served);
+        let remote = with_branch(&local_hashes(&z), 6, &genuine);
+        dl.add_serving("supplier", &remote, &genuine);
 
-        let dl_o1 = Arc::clone(&dl);
-        let local_o = local.clone();
-        let g_hash = garbage.momentum.hash;
-        let gen8_hash = genuine[1].momentum.hash;
-        let asked_n = Arc::clone(&asked_for_garbage);
-        let asked_f = Arc::clone(&asked_flag);
-        let stop_o1 = Arc::clone(&stop);
-        let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl_i = Arc::clone(&dl_o1);
-            let local_i = local_o.clone();
-            let asked_ni = Arc::clone(&asked_n);
-            let asked_fi = Arc::clone(&asked_f);
-            let stop_i = Arc::clone(&stop_o1);
-            Box::pin(async move {
-                let reply = if from <= 6 {
-                    advertise_hashes(&local_i, from, count)
-                } else if from == 7 {
-                    vec![g_hash]
-                } else if from == 8 {
-                    if !asked_fi.load(Ordering::SeqCst) {
-                        tokio::select! {
-                            _ = asked_ni.notified() => {}
-                            _ = stop_i.notified() => return Ok(()),
-                        }
-                    }
-                    vec![gen8_hash]
-                } else {
-                    vec![]
-                };
-                let _ = dl_i.deliver_hashes("origin", reply, None).await;
-                Ok(())
-            })
-        });
-
-        let dl_o2 = Arc::clone(&dl);
-        let garbage_o = Arc::clone(&garbage);
-        let asked_n2 = Arc::clone(&asked_for_garbage);
-        let asked_f2 = Arc::clone(&asked_flag);
-        let deliv_n = Arc::clone(&genuine_delivered);
-        let deliv_f = Arc::clone(&delivered_flag);
-        let stop_o2 = Arc::clone(&stop);
-        let blk_o: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl_i = Arc::clone(&dl_o2);
-            let g_i = Arc::clone(&garbage_o);
-            let asked_ni = Arc::clone(&asked_n2);
-            let asked_fi = Arc::clone(&asked_f2);
-            let deliv_ni = Arc::clone(&deliv_n);
-            let deliv_fi = Arc::clone(&deliv_f);
-            let stop_i = Arc::clone(&stop_o2);
-            Box::pin(async move {
-                asked_fi.store(true, Ordering::SeqCst);
-                asked_ni.notify_waiters();
-                if !deliv_fi.load(Ordering::SeqCst) {
-                    tokio::select! {
-                        _ = deliv_ni.notified() => {}
-                        _ = stop_i.notified() => return Ok(()),
-                    }
-                }
-                let _ = dl_i
-                    .deliver_blocks("origin", pick_blocks(&hashes, &[g_i]), None)
-                    .await;
-                Ok(())
-            })
-        });
-        let rel_o: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(
-            "origin",
-            PROTOCOL_VERSIONS[0] as i32,
-            head,
-            rel_o,
-            abs_o,
-            blk_o,
-        )
-        .unwrap();
-
-        let remote_s = with_branch(&local, 6, &genuine);
-        let dl_s1 = Arc::clone(&dl);
-        let abs_s: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-            let dl_i = Arc::clone(&dl_s1);
-            let reply = advertise_hashes(&remote_s, from, count);
-            Box::pin(async move {
-                let _ = dl_i.deliver_hashes("supplier", reply, None).await;
-                Ok(())
-            })
-        });
-        let dl_s2 = Arc::clone(&dl);
-        let gen_s = genuine.clone();
-        let deliv_n2 = Arc::clone(&genuine_delivered);
-        let deliv_f2 = Arc::clone(&delivered_flag);
-        let blk_s: BlockFetcherFn = Arc::new(move |hashes| {
-            let dl_i = Arc::clone(&dl_s2);
-            let reply = pick_blocks(&hashes, &gen_s);
-            let non_empty = !reply.is_empty();
-            let deliv_ni = Arc::clone(&deliv_n2);
-            let deliv_fi = Arc::clone(&deliv_f2);
-            Box::pin(async move {
-                let _ = dl_i.deliver_blocks("supplier", reply, None).await;
-                if non_empty {
-                    deliv_fi.store(true, Ordering::SeqCst);
-                    deliv_ni.notify_waiters();
-                }
-                Ok(())
-            })
-        });
-        let rel_s: RelativeHashFetcherFn = Arc::new(|_| Box::pin(async { Ok(()) }));
-        dl.register_peer(
-            "supplier",
-            PROTOCOL_VERSIONS[0] as i32,
-            head,
-            rel_s,
-            abs_s,
-            blk_s,
-        )
-        .unwrap();
-
-        let _ = dl.synchronise("origin", head, height).await;
-        wait_downloader_idle(&dl).await;
-        stop.notify_waiters();
-
-        let dr = dropped.lock().clone();
-        assert!(
-            !dr.contains(&"supplier".to_string()),
-            "honest supplier must not be dropped: {dr:?}"
-        );
-        assert_eq!(dr, vec!["origin".to_string()]);
-        assert!(quarantined.lock().is_empty());
+        let err = dl.sync(&origin).await.expect_err("does not chain");
+        assert!(err.is_sync_origin_rejected(), "{err}");
+        if use_own_momentum {
+            dl.expect_blamed(&["origin"], &[]);
+        } else {
+            dl.expect_blamed(&[], &["origin"]);
+        }
         expect_chain_equals(&z.chain(), &before);
-        dl.terminate().await;
         z.stop_panic();
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The start of a fork is not longer than the local branch before the rest of it arrived. It
+/// waits for that instead of being refused, and the fork is adopted in the same session.
+#[tokio::test]
 async fn test_download_prefix_that_is_not_yet_longer_drops_nobody() {
     let z = new_mock_zenon();
     z.insert_momentums_to(6);
     let branch = build_fork(&z, 5, 7, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
-    let (dl, dropped, quarantined) =
-        make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 5, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let stop = Arc::new(tokio::sync::Notify::new());
 
-    let dl_o1 = Arc::clone(&dl);
-    let prefix6 = remote[..6].to_vec();
-    let stop_o = Arc::clone(&stop);
-    let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_i = Arc::clone(&dl_o1);
-        let prefix_i = prefix6.clone();
-        let stop_i = Arc::clone(&stop_o);
-        Box::pin(async move {
-            if from == 7 {
-                stop_i.notified().await;
-                return Ok(());
-            }
-            let _ = dl_i
-                .deliver_hashes("origin", advertise_hashes(&prefix_i, from, count), None)
-                .await;
-            Ok(())
+    // The peers serve the last momentum on its own at first, which makes the session look for the
+    // fork, and then hold it back.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let held_back = Arc::new(AtomicBool::new(true));
+    let script = || -> BlockScript {
+        let (requests, held_back) = (Arc::clone(&requests), Arc::clone(&held_back));
+        let have = branch.clone();
+        Box::new(move |hashes| {
+            requests.lock().push(hashes.to_vec());
+            let first = requests.lock().len() == 1;
+            let all = first || !held_back.load(Ordering::SeqCst);
+            Some(pick_blocks(hashes, if all { &have } else { &have[..1] }))
         })
-    });
-    let dl_o2 = Arc::clone(&dl);
-    let br_o = branch.clone();
-    let blk_o: BlockFetcherFn = Arc::new(move |hashes| {
-        let dl_i = Arc::clone(&dl_o2);
-        let reply = pick_blocks(&hashes, &br_o);
-        Box::pin(async move {
-            let _ = dl_i.deliver_blocks("origin", reply, None).await;
-            Ok(())
-        })
-    });
-    dl.register_peer(
-        "origin",
-        PROTOCOL_VERSIONS[0] as i32,
-        head,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs_o,
-        blk_o,
-    )
-    .unwrap();
+    };
+    let origin = dl.add("origin", 7, lists(&remote), script());
+    dl.add("supplier", 7, lists(&remote), script());
 
-    register_scripted_peer(&dl, "supplier", head, remote.clone(), branch.clone());
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    stop.notify_waiters();
-    assert!(dropped.lock().is_empty());
-    assert!(quarantined.lock().is_empty());
+    let session = {
+        let downloader = Arc::clone(&dl.downloader);
+        let origin = Arc::clone(&origin) as Arc<dyn SyncPeer>;
+        tokio::spawn(async move { downloader.synchronise_with(origin).await })
+    };
+    // Asked for the last one again and again: the start of the fork has arrived and waits.
+    let last = vec![branch[1].momentum.hash];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while requests.lock().iter().filter(|r| **r == last).count() < 3 {
+        assert!(!session.is_finished(), "session ended early");
+        assert!(tokio::time::Instant::now() < deadline, "fork not requested");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     expect_chain_equals(&z.chain(), &before);
-
-    assert!(bridge.insert_chain(&branch).1.is_none());
+    held_back.store(false, Ordering::SeqCst);
+    session.await.expect("session task").expect("session");
+    dl.expect_blamed(&[], &[]);
     expect_frontier_at(&z.chain(), &branch[1].momentum);
-    dl.terminate().await;
     z.stop_panic();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn test_download_branch_too_deep_is_blamed_on_the_origin() {
     let z = new_mock_zenon();
     z.insert_momentums_to(40);
     let branch = build_fork(&z, 5, 41, 2);
     let (_c, _v, bridge) = new_side_chain_bridge(&z);
     let before = snapshot_chain(&z.chain());
-    let (dl, dropped, quarantined) =
-        make_download_harness(Arc::clone(&bridge) as Arc<dyn ChainBridge>).await;
-
+    let dl = DownloadHarness::new(bridge);
     let remote = with_branch(&local_hashes(&z), 5, &branch);
-    let head = *remote.last().unwrap();
-    let height = remote.len() as u64;
-    let stop = Arc::new(tokio::sync::Notify::new());
+    let origin = dl.add_serving("origin", &remote, &branch);
+    dl.add_serving("supplier", &remote, &branch);
 
-    let dl_o1 = Arc::clone(&dl);
-    let rem_o = remote.clone();
-    let abs_o: AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_i = Arc::clone(&dl_o1);
-        let reply = advertise_hashes(&rem_o, from, count);
-        Box::pin(async move {
-            let _ = dl_i.deliver_hashes("origin", reply, None).await;
-            Ok(())
-        })
-    });
-    let stop_o = Arc::clone(&stop);
-    let blk_o: BlockFetcherFn = Arc::new(move |_| {
-        let stop_i = Arc::clone(&stop_o);
-        Box::pin(async move {
-            stop_i.notified().await;
-            Ok(())
-        })
-    });
-    dl.register_peer(
-        "origin",
-        PROTOCOL_VERSIONS[0] as i32,
-        head,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs_o,
-        blk_o,
-    )
-    .unwrap();
-
-    register_scripted_peer(&dl, "supplier", head, remote.clone(), branch.clone());
-
-    let _ = dl.synchronise("origin", head, height).await;
-    wait_downloader_idle(&dl).await;
-    stop.notify_waiters();
-    assert_eq!(*dropped.lock(), vec!["origin".to_string()]);
-    assert!(quarantined.lock().is_empty());
+    let err = dl.sync(&origin).await.expect_err("too deep");
+    assert!(err.is_sync_origin_rejected(), "{err}");
+    dl.expect_blamed(&["origin"], &[]);
     expect_chain_equals(&z.chain(), &before);
-    dl.terminate().await;
     z.stop_panic();
 }
 

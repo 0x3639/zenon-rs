@@ -7,8 +7,7 @@ pub mod handler_broadcast_test;
 pub mod handler_budget_test;
 pub mod handler_getblocks_test;
 pub mod handler_lifecycle_test;
-pub mod readiness_test;
-pub mod unproductive_peer_test;
+mod sync_test;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -227,7 +226,8 @@ impl ChainManager for ReadinessBridge {
         }
     }
     fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+        let head = self.current_block();
+        (head.height, head.hash, Hash::ZERO)
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         if self.fail_insert.load(Ordering::SeqCst) {
@@ -249,13 +249,6 @@ impl ChainManager for ReadinessBridge {
         self.drain_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-}
-
-pub fn add_peer(pm: &ProtocolManager, id_byte: u8, td: u64) -> Arc<Peer> {
-    let p = new_stub_peer(id_byte);
-    p.set_td(td);
-    pm.peers.register(Arc::clone(&p)).expect("register peer");
-    p
 }
 
 pub fn new_readiness_manager(

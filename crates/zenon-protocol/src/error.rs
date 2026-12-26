@@ -23,7 +23,7 @@ use zenon_p2p::peer_error::P2pError;
 use zenon_p2p::{disc_reason_for_error, DiscReason};
 use zenon_store::StoreError;
 use zenon_vm::verifier::VerifierError;
-use zenon_vm::{AutoReceiveMismatchError, VmError, VmExecError};
+use zenon_vm::{AutoReceiveMismatchError, ExecError, VmError, VmExecError};
 
 use crate::protocol::ErrCode;
 
@@ -83,34 +83,16 @@ define_error! {
         // --- Protocol / downloader / fetcher / peer typed variants ---
         ShuttingDown => "protocol manager shutting down",
         PeerQuarantined => "peer is quarantined after serving a rejected side-chain",
-        SideChainKnownInvalid => "side-chain momentum was already rejected",
-        SessionImportFailed => "session blocks failed to import",
+        /// `listed`: the remembered verdict is one the momentum hash alone decides.
+        SideChainKnownInvalid { listed: bool } => "side-chain momentum was already rejected",
         AlreadyRegistered => "peer is already registered",
         NotRegistered => "peer is not registered",
-        AlreadyFetching => "already fetching blocks from peer",
-        NoFetchesPending => "no fetches pending",
-        StaleDelivery => "stale delivery",
         Terminated => "terminated",
-        DownloaderTerminated => "downloader terminated",
         Busy => "busy",
-        UnknownPeer => "peer is unknown or unhealthy",
-        BadPeer => "action from bad peer ignored",
-        StallingPeer => "peer is stalling",
-        BannedHead => "peer head hash already banned",
-        NoPeers => "no peers to keep download active",
-        PendingQueue => "pending items in queue",
-        Timeout => "timeout",
-        EmptyHashSet => "empty hash set by peer",
-        PeersUnavailable => "no peers available or all peers tried for block download process",
-        AlreadyInPool => "hash already in pool",
-        InvalidChain => "retrieved hash chain is invalid",
-        CrossCheckFailed => "block cross-check failed",
-        CancelHashFetch => "hash fetching canceled (requested)",
-        CancelBlockFetch => "block downloading canceled (requested)",
-        NoSyncActive => "no sync active",
-        StallNoProgress { in_flight: usize } => "block download stalled: no progress",
-        StallCacheFull => "block download stalled: cache full behind a missing head",
-        PeerClosed => "peer closed",
+        SyncCancelled => "sync session cancelled",
+        SyncStalled => "sync session stalled",
+        SyncOriginRejected => "sync origin rejected",
+        SyncPeerRejected => "sync peer rejected",
 
         // --- Wrapped domain errors (Arc-wrapped to remain Clone + Send + Sync) ---
         Chain(err: Arc<ChainError>) => "{err}",
@@ -362,7 +344,19 @@ impl ProtocolError {
 
     #[inline]
     pub fn is_side_chain_known_invalid(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::SideChainKnownInvalid))
+        self.side_chain_known_invalid().is_some()
+    }
+
+    /// For a momentum rejected before, reports whether its hash alone decided that verdict.
+    pub fn side_chain_known_invalid(&self) -> Option<bool> {
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            if let Self::SideChainKnownInvalid { listed } = e {
+                return Some(*listed);
+            }
+            cur = e.inner_proto();
+        }
+        None
     }
 
     #[inline]
@@ -376,54 +370,28 @@ impl ProtocolError {
     }
 
     #[inline]
-    pub fn is_terminated(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::Terminated | Self::DownloaderTerminated))
-    }
-
-    #[inline]
-    pub fn is_session_import_failed(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::SessionImportFailed))
-    }
-
-    #[inline]
-    pub fn is_peer_closed(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::PeerClosed))
-    }
-
-    #[inline]
     pub fn is_busy(&self) -> bool {
         self.any_in_chain(|e| matches!(e, Self::Busy))
     }
 
     #[inline]
-    pub fn is_timeout(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::Timeout))
+    pub fn is_sync_cancelled(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncCancelled))
     }
 
     #[inline]
-    pub fn is_cancel(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::CancelHashFetch | Self::CancelBlockFetch))
+    pub fn is_sync_stalled(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncStalled))
     }
 
     #[inline]
-    pub fn is_stall_no_progress(&self) -> bool {
-        self.stall_no_progress_in_flight().is_some()
-    }
-
-    pub fn stall_no_progress_in_flight(&self) -> Option<usize> {
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            if let Self::StallNoProgress { in_flight } = e {
-                return Some(*in_flight);
-            }
-            cur = e.inner_proto();
-        }
-        None
+    pub fn is_sync_origin_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncOriginRejected))
     }
 
     #[inline]
-    pub fn is_stall_cache_full(&self) -> bool {
-        self.any_in_chain(|e| matches!(e, Self::StallCacheFull))
+    pub fn is_sync_peer_rejected(&self) -> bool {
+        self.any_in_chain(|e| matches!(e, Self::SyncPeerRejected))
     }
 
     pub fn wire_code(&self) -> Option<ErrCode> {
@@ -495,6 +463,19 @@ impl ProtocolError {
         })
     }
 
+    /// Reports whether execution refused an account-block for what it does.
+    pub fn is_vm_revert(&self) -> bool {
+        self.any_in_chain(|e| match e {
+            Self::VmCode(v) => *v != VmError::VmRunPanic,
+            Self::Vm(vm) => matches!(
+                vm.as_ref(),
+                VmExecError::Exec(ExecError::Revert(_) | ExecError::RevertMsg(_))
+            ),
+            Self::AutoReceiveMismatch(_) => true,
+            _ => false,
+        })
+    }
+
     #[inline]
     pub fn is_vm_run_panic(&self) -> bool {
         self.is_vm_error(VmError::VmRunPanic)
@@ -537,7 +518,7 @@ impl From<VmExecError> for ProtocolError {
     fn from(e: VmExecError) -> Self {
         match e {
             VmExecError::Verifier(v) => Self::Verifier(Arc::new(v)),
-            VmExecError::Exec(zenon_vm::ExecError::Revert(v)) => Self::VmCode(v),
+            VmExecError::Exec(ExecError::Revert(v)) => Self::VmCode(v),
             VmExecError::AutoReceiveMismatch(a) => Self::AutoReceiveMismatch(Arc::new(*a)),
             VmExecError::Chain(c) => Self::Chain(Arc::new(c)),
             other => Self::Vm(Arc::new(other)),

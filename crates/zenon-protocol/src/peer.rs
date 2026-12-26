@@ -7,7 +7,6 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use zenon_common::cancel::CancellationToken;
@@ -20,17 +19,17 @@ use zenon_common::zinfo;
 use zenon_nom::{
     encode_account_blocks, encode_detailed_momentums, AccountBlock, DetailedMomentum, Momentum,
 };
-use zenon_p2p::{Msg, MsgReadWriter, Peer as P2pPeer};
+use zenon_p2p::{BoxFuture, Msg, MsgReadWriter, Peer as P2pPeer};
 
-use crate::downloader::{MAX_BLOCK_FETCH, MAX_HASH_FETCH};
+use crate::downloader::{SyncPeer, MAX_BLOCK_FETCH};
 use crate::error::ProtocolError;
 use crate::peer_broadcast::{
     BroadcastMsg, BroadcastQueue, EnqueueResult, MAX_QUEUED_BROADCASTS, MAX_QUEUED_BROADCAST_BYTES,
 };
 use crate::protocol::{
-    encode_hash_list, ErrCode, GetBlockHashesData, GetBlockHashesFromNumberData, StatusData,
-    BLOCKS_MSG, BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG,
-    GET_BLOCK_HASHES_MSG, PROTOCOL_MAX_MSG_SIZE, STATUS_MSG, TX_MSG,
+    encode_hash_list, ErrCode, GetBlockHashesFromNumberData, StatusData, BLOCKS_MSG,
+    BLOCK_HASHES_MSG, GET_BLOCKS_MSG, GET_BLOCK_HASHES_FROM_NUMBER_MSG, PROTOCOL_MAX_MSG_SIZE,
+    STATUS_MSG, TX_MSG,
 };
 use crate::request_budget::{err_resp, RequestBudget};
 
@@ -45,7 +44,7 @@ pub(crate) fn ensure_momentum_wire_cache(m: &mut Momentum) {
 
 /// Protocol-layer peer state (`protocol.peer`).
 ///
-/// Lock order (`OWNERSHIP.tsv`): `PeerSet.inner` (`L5`) -> `{Peer.head_td, Peer.known_*}` (`L6`).
+/// Lock order (`OWNERSHIP.tsv`): `PeerSet.peers` (`L5`) -> `{Peer.head_td, Peer.known_*}` (`L6`).
 pub struct Peer {
     pub p2p: Arc<dyn P2pPeer>,
     pub rw: Arc<dyn MsgReadWriter>,
@@ -53,7 +52,6 @@ pub struct Peer {
     pub version: u64,
     pub network: u64,
     pub id: String,
-    pub(crate) turn: AtomicU64,
     head_td: RwLock<(Hash, u64)>,
     known_txs: Mutex<LruMap<Hash, ()>>,
     known_blocks: Mutex<LruMap<Hash, ()>>,
@@ -78,7 +76,6 @@ impl Peer {
             version,
             network,
             id,
-            turn: AtomicU64::new(0),
             head_td: RwLock::with_rank((Hash::ZERO, 0), lock_rank::L6),
             known_txs: Mutex::with_rank(LruMap::new(MAX_KNOWN_TXS), lock_rank::L6),
             known_blocks: Mutex::with_rank(LruMap::new(MAX_KNOWN_BLOCKS), lock_rank::L6),
@@ -235,25 +232,6 @@ impl Peer {
         r
     }
 
-    pub async fn request_hashes(&self, from: Hash) -> Result<(), ProtocolError> {
-        let b = from.as_bytes();
-        zinfo!(
-            target: targets::PROTOCOL,
-            peer_id = %self.id,
-            max_fetch = MAX_HASH_FETCH,
-            from = %format_args!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]),
-            "fetching hashes"
-        );
-        let req = GetBlockHashesData {
-            hash: from,
-            amount: MAX_HASH_FETCH as u64,
-        };
-        self.rw
-            .write_msg(Msg::from_bytes(GET_BLOCK_HASHES_MSG, req.rlp_encode()))
-            .await
-            .map_err(ProtocolError::from)
-    }
-
     pub async fn request_hashes_from_number(
         &self,
         from: u64,
@@ -395,6 +373,24 @@ impl Peer {
     }
 }
 
+impl SyncPeer for Peer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn height(&self) -> u64 {
+        self.td()
+    }
+
+    fn request_hashes(&self, from: u64, count: usize) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(self.request_hashes_from_number(from, count))
+    }
+
+    fn request_blocks(&self, hashes: Vec<Hash>) -> BoxFuture<'_, Result<(), ProtocolError>> {
+        Box::pin(async move { Peer::request_blocks(self, &hashes).await })
+    }
+}
+
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Peer {} [eth/{:2}]", self.id, self.version)
@@ -410,14 +406,9 @@ impl fmt::Debug for Peer {
     }
 }
 
-struct PeerSetInner {
-    peers: HashMap<String, Arc<Peer>, RandomState>,
-    turns: u64,
-}
-
 /// Active peers currently participating in the sub-protocol (`protocol.peerSet`, C6 `RandomState`).
 pub struct PeerSet {
-    inner: RwLock<PeerSetInner>,
+    peers: RwLock<HashMap<String, Arc<Peer>, RandomState>>,
 }
 
 impl Default for PeerSet {
@@ -429,41 +420,32 @@ impl Default for PeerSet {
 impl PeerSet {
     pub fn new() -> Self {
         Self {
-            inner: RwLock::with_rank(
-                PeerSetInner {
-                    peers: HashMap::with_hasher(RandomState::new()),
-                    turns: 0,
-                },
-                lock_rank::L5,
-            ),
+            peers: RwLock::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L5),
         }
     }
 
     pub fn register(&self, p: Arc<Peer>) -> Result<(), ProtocolError> {
-        let mut inner = self.inner.write();
-        if inner.peers.contains_key(&p.id) {
+        let mut peers = self.peers.write();
+        if peers.contains_key(&p.id) {
             return Err(ProtocolError::AlreadyRegistered);
         }
-        inner.turns += 1;
-        p.turn.store(inner.turns, Ordering::SeqCst);
-        inner.peers.insert(p.id.clone(), p);
+        peers.insert(p.id.clone(), p);
         Ok(())
     }
 
     pub fn unregister(&self, id: &str) -> Result<(), ProtocolError> {
-        let mut inner = self.inner.write();
-        if inner.peers.remove(id).is_none() {
+        if self.peers.write().remove(id).is_none() {
             return Err(ProtocolError::NotRegistered);
         }
         Ok(())
     }
 
     pub fn peer(&self, id: &str) -> Option<Arc<Peer>> {
-        self.inner.read().peers.get(id).cloned()
+        self.peers.read().get(id).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().peers.len()
+        self.peers.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -472,9 +454,9 @@ impl PeerSet {
 
     pub fn peers_without_block(&self, hash: Hash) -> Vec<Arc<Peer>> {
         let mut list = {
-            let inner = self.inner.read();
-            let mut list = Vec::with_capacity(inner.peers.len());
-            for p in inner.peers.values() {
+            let peers = self.peers.read();
+            let mut list = Vec::with_capacity(peers.len());
+            for p in peers.values() {
                 if !p.knows_block(&hash) {
                     list.push(Arc::clone(p));
                 }
@@ -487,71 +469,14 @@ impl PeerSet {
     }
 
     pub fn peers_without_tx(&self, hash: Hash) -> Vec<Arc<Peer>> {
-        let inner = self.inner.read();
-        let mut list = Vec::with_capacity(inner.peers.len());
-        for p in inner.peers.values() {
+        let peers = self.peers.read();
+        let mut list = Vec::with_capacity(peers.len());
+        for p in peers.values() {
             if !p.knows_tx(&hash) {
                 list.push(Arc::clone(p));
             }
         }
         list
-    }
-
-    pub fn best_peer(&self) -> Option<Arc<Peer>> {
-        self.best_peer_where(|_| true)
-    }
-
-    pub fn best_peer_where<F>(&self, eligible: F) -> Option<Arc<Peer>>
-    where
-        F: Fn(&Peer) -> bool,
-    {
-        let inner = self.inner.read();
-        let mut best: Option<(&Arc<Peer>, u64, u64)> = None;
-        for p in inner.peers.values() {
-            if !eligible(p) {
-                continue;
-            }
-            let td = p.td();
-            let turn = p.turn.load(Ordering::SeqCst);
-            let better = match best {
-                None => true,
-                Some((_, best_td, best_turn)) => {
-                    best_td < td || (best_td == td && turn < best_turn)
-                }
-            };
-            if better {
-                best = Some((p, td, turn));
-            }
-        }
-        best.map(|(p, _, _)| Arc::clone(p))
-    }
-
-    pub fn mark_turn(&self, p: &Arc<Peer>) {
-        let mut inner = self.inner.write();
-        if let Some(cur) = inner.peers.get(&p.id) {
-            if Arc::ptr_eq(cur, p) {
-                inner.turns += 1;
-                p.turn.store(inner.turns, Ordering::SeqCst);
-            }
-        }
-    }
-
-    pub fn least_recently_served_where<F>(&self, eligible: F) -> Option<Arc<Peer>>
-    where
-        F: Fn(&Peer) -> bool,
-    {
-        let inner = self.inner.read();
-        let mut waiting: Option<(&Arc<Peer>, u64)> = None;
-        for p in inner.peers.values() {
-            if !eligible(p) {
-                continue;
-            }
-            let turn = p.turn.load(Ordering::SeqCst);
-            if waiting.is_none_or(|(_, wt)| turn < wt) {
-                waiting = Some((p, turn));
-            }
-        }
-        waiting.map(|(p, _)| Arc::clone(p))
     }
 }
 

@@ -198,6 +198,13 @@ pub fn candidate_key(detailed: &DetailedMomentum) -> Option<Hash> {
     Some(Hash::new(&join_bytes(&slices)))
 }
 
+/// A remembered rejection.
+struct Rejection {
+    until: Instant,
+    /// The hash of the candidate alone decided the verdict.
+    listed: bool,
+}
+
 /// Remembers candidate keys rejected on a consensus check, each until an expiry
 /// read from the per-instance clock (`rejectedCandidates`).
 ///
@@ -207,7 +214,7 @@ pub struct RejectedCandidates {
     ttl: Duration,
     cap: usize,
     now: NowFn,
-    until: Mutex<HashMap<Hash, Instant, RandomState>>,
+    entries: Mutex<HashMap<Hash, Rejection, RandomState>>,
 }
 
 impl RejectedCandidates {
@@ -217,47 +224,52 @@ impl RejectedCandidates {
             ttl,
             cap,
             now,
-            until: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
+            entries: Mutex::with_rank(HashMap::with_hasher(RandomState::new()), lock_rank::L6),
         }
     }
 
     /// Remembers `key` for `ttl` from now, refreshing an existing entry.
     pub fn add(&self, key: Hash) {
+        self.add_verdict(key, false);
+    }
+
+    /// Like [`RejectedCandidates::add`], also remembering whether the hash of the candidate
+    /// alone decided the verdict (`listed`).
+    pub(crate) fn add_verdict(&self, key: Hash, listed: bool) {
         let now = (self.now)();
-        let mut until = self.until.lock();
-        until.retain(|_, u| now < *u);
-        if !until.contains_key(&key) && until.len() >= self.cap {
-            let mut oldest: Option<(Hash, Instant)> = None;
-            for (&k, &u) in until.iter() {
-                if oldest.is_none_or(|(_, o)| u < o) {
-                    oldest = Some((k, u));
-                }
-            }
-            if let Some((k, _)) = oldest {
-                until.remove(&k);
+        let mut entries = self.entries.lock();
+        entries.retain(|_, e| now < e.until);
+        if !entries.contains_key(&key) && entries.len() >= self.cap {
+            let oldest = entries.iter().min_by_key(|(_, e)| e.until).map(|(&k, _)| k);
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
             }
         }
-        until.insert(key, now + self.ttl);
+        let until = now + self.ttl;
+        entries.insert(key, Rejection { until, listed });
     }
 
     /// Reports whether `key` is remembered and not yet expired.
     pub fn has(&self, key: Hash) -> bool {
+        self.verdict(key).is_some()
+    }
+
+    /// The `listed` flag of `key`, if it is remembered and not yet expired.
+    pub(crate) fn verdict(&self, key: Hash) -> Option<bool> {
         let now = (self.now)();
-        let mut until = self.until.lock();
-        match until.get(&key) {
-            None => false,
-            Some(&u) if now >= u => {
-                until.remove(&key);
-                false
-            }
-            Some(_) => true,
+        let mut entries = self.entries.lock();
+        let entry = entries.get(&key)?;
+        if now >= entry.until {
+            entries.remove(&key);
+            return None;
         }
+        Some(entry.listed)
     }
 
     /// Returns the number of entries currently stored (expired entries included
     /// until swept).
     pub fn len(&self) -> usize {
-        self.until.lock().len()
+        self.entries.lock().len()
     }
 
     /// Reports whether no entries are currently stored.
@@ -496,7 +508,7 @@ mod tests {
             ProtocolError::from(VerifierError::MChangesHashInvalid),
             ProtocolError::from(VerifierError::MProducerInvalid),
             ProtocolError::from(VmError::AutoReceiveHashMismatch),
-            ProtocolError::SideChainKnownInvalid,
+            ProtocolError::SideChainKnownInvalid { listed: false },
         ] {
             assert!(
                 rememberable(&verdict),

@@ -572,7 +572,8 @@ impl ChainManager for BoundRecordingChain {
         momentum_at(self.height)
     }
     fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+        let head = self.current_block();
+        (head.height, head.hash, Hash::ZERO)
     }
     fn insert_chain(&self, _chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         (0, None)

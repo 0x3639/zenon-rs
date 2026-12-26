@@ -25,7 +25,8 @@ use crate::handler::ProtocolManager;
 use crate::interfaces::{Broadcaster, ChainBridge, ChainManager, InsertChainResult, TxPool};
 use crate::peer::Peer;
 use crate::protocol::{StatusData, STATUS_MSG};
-use crate::tests::{hash_of, new_stub_peer, StubChainBridge, StubP2pPeer};
+use crate::sync::IDLE_DRAIN_CYCLE;
+use crate::tests::{hash_of, new_stub_peer, ReadinessBridge, StubChainBridge, StubP2pPeer};
 
 // --- handler_stop_test.go ----------------------------------------------------
 
@@ -47,37 +48,24 @@ async fn protocol_manager_start_stop() {
         .expect("stop() did not return within 5s");
     // Calling start() after stop() must be a no-op and leave no running loops.
     pm.start();
-    assert!(pm.try_recv_new_peer().is_none());
+    assert_eq!(Arc::strong_count(&pm), 1, "a loop is running");
 }
 
 // --- handler_announce_test.go ------------------------------------------------
 
-/// `TestAnnouncePeerReturnsAfterStop`.
+/// A connection that arrives while the manager stops is refused before its handshake
+/// (`TestAnnouncePeerReturnsAfterStop`).
 #[tokio::test]
-async fn announce_peer_returns_after_stop() {
+async fn handle_refuses_after_stop() {
     let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    // Fill buffer (cap 1) while syncer is not running, then stop.
-    pm.announce_peer(new_stub_peer(1))
-        .await
-        .expect("first announce fills buffer");
     pm.stop().await;
-
-    let res = timeout(Duration::from_secs(5), pm.announce_peer(new_stub_peer(2)))
+    let peer = new_stub_peer(1);
+    let err = timeout(Duration::from_secs(5), pm.handle(Arc::clone(&peer)))
         .await
-        .expect("announce_peer blocked after stop");
-    let err = res.expect_err("announce_peer returned Ok after stop");
+        .expect("handle blocked after stop")
+        .expect_err("handle admitted a peer after stop");
     assert!(matches!(err, ProtocolError::ShuttingDown));
-}
-
-/// `TestAnnouncePeerQueuesWhileRunning`.
-#[tokio::test]
-async fn announce_peer_queues_while_running() {
-    let pm = ProtocolManager::new(1, 1, Arc::new(StubChainBridge));
-    let p = new_stub_peer(1);
-    pm.announce_peer(Arc::clone(&p)).await.expect("announce");
-    let got = pm.try_recv_new_peer().expect("peer was not queued");
-    assert!(Arc::ptr_eq(&got, &p));
-    pm.stop().await;
+    assert!(pm.peers.peer(&peer.id).is_none());
 }
 
 // --- sidechain_rejection_test.go (ProtocolManager tests) ---------------------
@@ -226,7 +214,7 @@ impl MsgWriter for GatedStatusRw {
 impl MsgReadWriter for GatedStatusRw {}
 
 fn downloader_has(pm: &ProtocolManager, id: &str) -> bool {
-    pm.downloader.unregister_peer(id).is_ok()
+    pm.downloader.has_peer(id)
 }
 
 async fn await_admitted(pm: &ProtocolManager, id: &str) {
@@ -413,7 +401,8 @@ impl ChainManager for RelayStub {
         self.parent.clone()
     }
     fn status(&self) -> (u64, Hash, Hash) {
-        (0, Hash::ZERO, Hash::ZERO)
+        let head = self.current_block();
+        (head.height, head.hash, Hash::ZERO)
     }
     fn insert_chain(&self, momentums: &[Arc<DetailedMomentum>]) -> InsertChainResult {
         self.inserted_flag.store(true, Ordering::SeqCst);
@@ -708,116 +697,6 @@ async fn fetcher_insert_chain_panic_invokes_fatal_handler() {
     fetcher.stop().await;
 }
 
-/// Regression test (M3): a panic inside `Downloader`'s `insert_chain` callback
-/// invokes `FatalHandler` cleanly.
-#[tokio::test]
-async fn downloader_insert_chain_panic_invokes_fatal_handler() {
-    let rec = make_fatal_recorder();
-
-    let mut genesis = Momentum {
-        height: 1,
-        timestamp_unix: 1_700_000_000,
-        ..Default::default()
-    };
-    genesis.hash = genesis.compute_hash();
-    let genesis_dm = Arc::new(DetailedMomentum::new(genesis.clone(), Vec::new()));
-
-    let mut block2 = Momentum {
-        height: 2,
-        previous_hash: genesis.hash,
-        timestamp_unix: genesis.timestamp_unix + 10,
-        ..Default::default()
-    };
-    block2.hash = block2.compute_hash();
-    let block2_dm = Arc::new(DetailedMomentum::new(block2.clone(), Vec::new()));
-
-    let gen_hash = genesis.hash;
-    let gen_get = Arc::clone(&genesis_dm);
-    let gen_head = genesis.clone();
-
-    let dl = crate::downloader::Downloader::with_config_and_fatal(
-        crate::downloader::Config::default(),
-        Arc::new(move |h| h == gen_hash),
-        Arc::new(move |h| (h == gen_hash).then(|| Arc::clone(&gen_get))),
-        Arc::new(move || gen_head.clone()),
-        Arc::new(|_| panic!("boom-downloader-insert")),
-        Arc::new(|_| {}),
-        None,
-        rec.handler,
-    );
-
-    let dl_abs = Arc::downgrade(&dl);
-    let b2_hash = block2.hash;
-    let abs: crate::downloader::AbsoluteHashFetcherFn = Arc::new(move |from, count| {
-        let dl_weak = dl_abs.clone();
-        // Reply in descending (newest-first) order as expected by Downloader.
-        let mut hashes = Vec::new();
-        if from <= 2 && count > 0 {
-            let last = (from + count as u64 - 1).min(2);
-            let start = from.max(1);
-            for h in (start..=last).rev() {
-                hashes.push(if h == 1 { gen_hash } else { b2_hash });
-            }
-        }
-        Box::pin(async move {
-            if let Some(dl) = dl_weak.upgrade() {
-                let _ = dl.deliver_hashes("peer-1", hashes, None).await;
-            }
-            Ok(())
-        })
-    });
-
-    let dl_blk = Arc::downgrade(&dl);
-    let b2_c = Arc::clone(&block2_dm);
-    let blk: crate::downloader::BlockFetcherFn = Arc::new(move |hashes| {
-        let dl_weak = dl_blk.clone();
-        let blocks: Vec<Arc<DetailedMomentum>> = hashes
-            .iter()
-            .filter(|&&h| h == b2_c.momentum.hash)
-            .map(|_| Arc::clone(&b2_c))
-            .collect();
-        Box::pin(async move {
-            if let Some(dl) = dl_weak.upgrade() {
-                let _ = dl.deliver_blocks("peer-1", blocks, None).await;
-            }
-            Ok(())
-        })
-    });
-
-    dl.register_peer(
-        "peer-1",
-        61,
-        b2_hash,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        abs,
-        blk,
-    )
-    .unwrap();
-
-    let _ = timeout(
-        Duration::from_secs(10),
-        dl.synchronise("peer-1", b2_hash, 2),
-    )
-    .await
-    .expect("synchronise hung");
-
-    timeout(Duration::from_secs(5), async {
-        while rec.recorded.lock().is_none() {
-            rec.notify.notified().await;
-        }
-    })
-    .await
-    .expect("fatal handler was not invoked on downloader insert panic");
-
-    let (msg, err) = rec.recorded.lock().clone().unwrap();
-    assert!(msg.contains("downloader"), "unexpected fatal msg: {msg}");
-    assert!(
-        err.contains("boom-downloader-insert"),
-        "unexpected fatal err: {err}"
-    );
-    dl.terminate().await;
-}
-
 /// Regression test (M3): a panic inside `TxPool::add_account_blocks` on
 /// `TX_MSG` invokes `FatalHandler`.
 #[tokio::test]
@@ -963,7 +842,8 @@ async fn trailing_rlp_bytes_refused_on_blocks_new_block_and_tx_msgs() {
             self.parent.clone()
         }
         fn status(&self) -> (u64, Hash, Hash) {
-            (0, Hash::ZERO, Hash::ZERO)
+            let head = self.current_block();
+            (head.height, head.hash, Hash::ZERO)
         }
         fn insert_chain(&self, chain: &[Arc<DetailedMomentum>]) -> InsertChainResult {
             let (index, _, err) = self.insert_chain_moved(chain);
@@ -1350,91 +1230,70 @@ async fn create_momentum_past_unimplemented_spork(
     fatals
 }
 
-/// Binds Stage-5 `drain_storage()` at end of a download session (`sync.rs`).
-#[tokio::test]
-async fn sync_session_end_calls_drain_storage() {
+/// A running manager on a clock that stands still, so a session with a silent peer goes on until
+/// that peer leaves.
+async fn manager_with_silent_session() -> (Arc<ProtocolManager>, Arc<ReadinessBridge>, Arc<Peer>) {
     let clock = SteppedClock::new();
     let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
-    let peer = crate::tests::add_peer(&pm, 41, 20);
-    *pm.downloader.inner.synchronise_mock.lock() = Some(Box::new(|_, _| Ok(())));
+    let peer = new_stub_peer(41);
+    peer.set_td(20);
+    pm.admit(&peer).expect("admit");
+    pm.start();
+    wait_until("a session", || pm.downloader.synchronising()).await;
+    (pm, bridge, peer)
+}
 
-    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
-    pm.synchronise(Some(peer)).await;
-    assert_eq!(
-        bridge.drain_calls.load(Ordering::SeqCst),
-        1,
-        "synchronise must drain Stage-5 storage once session imports settle"
-    );
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1_000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("{what} did not happen");
+}
+
+/// Binds Stage-5 `drain_storage()` at end of a download session (`sync.rs`).
+#[tokio::test(start_paused = true)]
+async fn sync_session_end_calls_drain_storage() {
+    let (pm, bridge, peer) = manager_with_silent_session().await;
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
+    assert_eq!(drains(), 0);
+    let start = tokio::time::Instant::now();
+    pm.remove_peer(&peer.id);
+    wait_until("a drain at the end of the session", || drains() == 1).await;
+    assert!(!pm.downloader.synchronising());
+    assert!(start.elapsed() < IDLE_DRAIN_CYCLE);
     pm.stop().await;
 }
 
-/// Carry-over: the idle `force_sync` tick must NOT drain Stage-5 storage while a download
-/// session is synchronising (the `synchronising()` guard in `sync.rs`), and drains once idle.
+/// Carry-over: the idle tick must NOT drain Stage-5 storage while a download session is
+/// synchronising (the `synchronising()` guard in `sync.rs`), and drains once idle.
 #[tokio::test(start_paused = true)]
 async fn syncer_idle_tick_skips_drain_while_synchronising() {
-    let clock = SteppedClock::new();
-    let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
-    pm.downloader.inner.synchronising.store(1, Ordering::SeqCst);
+    let (pm, bridge, peer) = manager_with_silent_session().await;
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(3 * IDLE_DRAIN_CYCLE + Duration::from_millis(50)).await;
     assert!(pm.downloader.synchronising());
-    pm.start();
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..3 {
-        tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        bridge.drain_calls.load(Ordering::SeqCst),
-        0,
-        "force_sync tick must not drain while a session is synchronising"
-    );
+    assert_eq!(drains(), 0, "drained while a session is synchronising");
 
-    pm.downloader.inner.synchronising.store(0, Ordering::SeqCst);
-    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-    for _ in 0..64 {
-        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
-        "idle force_sync tick must drain once the session ended"
-    );
+    pm.remove_peer(&peer.id);
+    wait_until("the end of the session", || drains() == 1).await;
+    tokio::time::sleep(IDLE_DRAIN_CYCLE + Duration::from_millis(50)).await;
+    wait_until("a drain on an idle tick", || drains() >= 2).await;
     pm.stop().await;
 }
 
-/// Binds Stage-5 `drain_storage()` on idle `force_sync` ticks (`sync.rs`).
+/// Binds Stage-5 `drain_storage()` on idle ticks (`sync.rs`).
 #[tokio::test(start_paused = true)]
 async fn syncer_idle_tick_calls_drain_storage() {
     let clock = SteppedClock::new();
     let (pm, bridge) = crate::tests::new_readiness_manager(1, 10, &clock);
+    let drains = || bridge.drain_calls.load(Ordering::SeqCst);
     pm.start();
-    // Let the spawned `syncer` task initialize its `force_sync` interval before advancing virtual time.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-
-    assert_eq!(bridge.drain_calls.load(Ordering::SeqCst), 0);
-    tokio::time::advance(crate::sync::FORCE_SYNC_CYCLE + Duration::from_millis(50)).await;
-    for _ in 0..64 {
-        if bridge.drain_calls.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        bridge.drain_calls.load(Ordering::SeqCst) >= 1,
-        "idle syncer force_sync tick must drain Stage-5 storage"
-    );
+    tokio::time::sleep(IDLE_DRAIN_CYCLE - Duration::from_millis(50)).await;
+    assert_eq!(drains(), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until("a drain on an idle tick", || drains() >= 1).await;
     pm.stop().await;
 }

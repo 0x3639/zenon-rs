@@ -36,6 +36,7 @@ use zenon_vm::verifier::{
 use zenon_vm::{canonical_base_plasma_with_params, new_supervisor_with_params, SignFunc};
 
 use super::*;
+use crate::attribution::BatchAttribution;
 use crate::clock::SteppedClock;
 use crate::error::ProtocolError;
 use crate::handler::ProtocolManager;
@@ -1434,7 +1435,7 @@ fn insert_chain_calls_fatal_on_unimplemented_active_spork() {
     assert!(fatals[0].0.contains("unimplemented spork"));
 }
 
-/// End-to-end live pipeline test: verifies `ProtocolManager::insert_from_download` executes
+/// End-to-end live pipeline test: verifies `ProtocolManager::import_from_download` executes
 /// Stage-3 `PrefetchPool` -> Stage-2 `PreverifyPool` -> Stage-4 `ChainBridgeImpl::insert_preverified_chain`
 /// -> Stage-5 `drain_storage()` on a real concrete `Chain`.
 #[tokio::test]
@@ -1445,9 +1446,18 @@ async fn protocol_manager_download_path_runs_live_stages_2_to_5() {
         .set_unix((branch.last().unwrap().momentum.timestamp_unix + 100) as i64);
 
     let pm = ProtocolManager::new(1, 1, Arc::new(f.bridge.clone()));
-    let (idx, err) = pm.insert_from_download(&branch);
-    assert_eq!(idx, 0);
-    assert!(err.is_none(), "live download pipeline failed: {err:?}");
+    let origin: Arc<str> = Arc::from("origin");
+    let attribution = BatchAttribution {
+        session: Arc::clone(&origin),
+        deliverers: vec![origin; branch.len()],
+    };
+    let outcome = pm.import_from_download(&attribution, &branch);
+    assert!(outcome.imported);
+    let failure = outcome.failure;
+    assert!(
+        failure.is_none(),
+        "live download pipeline failed: {failure:?}"
+    );
     assert_eq!(f.bridge.current_block().height, 5);
     // Stage-2 PreverifyPool must have been initialized and exercised on the live path!
     assert!(
