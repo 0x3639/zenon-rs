@@ -17,6 +17,7 @@ use crate::rpc::transport::http::{
     header, Body, BoxFuture, HeaderMap, HeaderValue, Method, Request, Response, ResponseGuard,
     StatusCode,
 };
+use crate::rpc::transport::letter_case::to_lower;
 use crate::rpc::transport::url::parse_url;
 
 use crate::rpc::server::admission::AdmissionPermit;
@@ -121,7 +122,7 @@ fn is_json_content_type(content_type: &str) -> bool {
 /// in the parameters.
 fn parse_media_type(v: &str) -> Option<String> {
     let base = v.split(';').next().unwrap_or_default();
-    let media_type = base.to_lowercase().trim().to_owned();
+    let media_type = to_lower(base).trim().to_owned();
     let (_, rest) = consume_token(&media_type).filter(|(token, _)| !token.is_empty())?;
     if !rest.is_empty() {
         let (_, rest) = consume_token(rest.strip_prefix('/')?)?;

@@ -248,8 +248,8 @@ func TestWriteRPCHTTPVectors(t *testing.T) {
 	file := vecHTTPFile{Source: os.Getenv("RPC_VECTORS_SOURCE"), Chain: e.out, Servers: map[string]*vecHTTPServer{
 		"default": vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{"localhost"}, Cors: []string{}}, vecHTTPDefault),
 		"listed": vecHTTPServe(t, e, &vecHTTPServer{
-			VirtualHosts: []string{" Node.Example ", "other.example"},
-			Cors:         []string{" https://App.example ", "http://b.example:81"},
+			VirtualHosts: []string{" Node.Example ", "other.example", "i.example", "k.example"},
+			Cors:         []string{" https://App.example ", "http://b.example:81", "https://i.example", "https://k.example"},
 		}, vecHTTPListed),
 		"open":   vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{" * "}, Cors: []string{"http://b.example", " * "}}, vecHTTPOpen),
 		"closed": vecHTTPServe(t, e, &vecHTTPServer{VirtualHosts: []string{}, Cors: []string{"null"}}, vecHTTPClosed),
@@ -364,6 +364,10 @@ func vecHTTPDefault(h *vecHTTP) {
 		"application/json; a=\xff", "\u00a0application/json", "application/json\u00a0", "application/json; a = b", "application/json-rpc; charset=x;",
 		`application/json; a="b\"c"`, `application/json; a=""`, "application/json; a=\"\r\n\"",
 	} {
+		h.add("content type "+v, withLength("POST / HTTP/1.1\r\n"+host+"Content-Type: "+v+"\r\n", vecModules))
+	}
+	// The lower case of the dotted capital I is a plain i.
+	for _, v := range []string{"appl\u0130cation/json", "appl\u0131cation/json", "application/j\u017fon"} {
 		h.add("content type "+v, withLength("POST / HTTP/1.1\r\n"+host+"Content-Type: "+v+"\r\n", vecModules))
 	}
 	h.add("no content type", withLength("POST / HTTP/1.1\r\n"+host, vecModules))
@@ -546,6 +550,11 @@ func vecHTTPListed(h *vecHTTP) {
 		"https://App.example http://b.example:81", "\u00a0https://App.example",
 	} {
 		h.add("origin "+origin, post("node.example", origin))
+	}
+	// A dotless i and a dotted capital I are no i, but the Kelvin sign is a k.
+	for _, letter := range []string{"i", "I", "\u0131", "\u0130", "\u212a"} {
+		h.add("origin with the letter "+letter, post("node.example", "https://"+letter+".example"))
+		h.add("host with the letter "+letter, "GET http://"+url.PathEscape(letter)+".example/ HTTP/1.1\r\nHost: node.example\r\n\r\n")
 	}
 	host, origin := "Host: node.example\r\n", "Origin: https://App.example\r\n"
 	h.add("two origins", "GET / HTTP/1.1\r\n"+host+origin+"Origin: x\r\n\r\n")

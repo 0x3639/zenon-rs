@@ -34,7 +34,8 @@ use crate::rpc::transport::conn::{
 use crate::rpc::transport::http::{
     header, BoxFuture, HeaderMap, Method, Request, Response, ResponseGuard, StatusCode, Uri,
 };
-use crate::rpc::transport::url::{equal_fold, split_host_port};
+use crate::rpc::transport::letter_case::equal_fold;
+use crate::rpc::transport::url::split_host_port;
 
 /// How long an HTTP server waits on `stop()` for in-flight requests to finish before
 /// closing open connections (`node.defaultShutdownTimeout`).

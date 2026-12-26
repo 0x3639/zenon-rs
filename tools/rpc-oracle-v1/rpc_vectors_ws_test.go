@@ -756,6 +756,9 @@ func vecWSOrigins() ([]string, []vecWSOriginRules) {
 		"http://127.0.0.1", "http://127.0.0.1:80", "http://127.1", "http://[::1]", "http://[::1]:80", "http://[::1]:", "http://[::1", "http://::1", "http://[fe80::1%25en0]", "http://[FE80::1%25EN0]", "http://[localhost]", "[::1]", "[::1]:80", "::1",
 		"https://app.example", "https://App.Example:443", "https://app.example:8443", "http://app.example", "app.example", "App.Example", "https://app.example.", "https://xapp.example", "https://app.example/x?y=z", "https://app.example@evil.example", "https://evil.example/https://app.example",
 		"http://é.example", "http://É.example", "É.example", "é.example", "http://xn--9ca.example", "http://a\x7fb", "http://a\x01b", "file://", "file:///a", "moz-extension://abc", "chrome-extension://AbC/", "https://a,b", "http://a http://b", "http://localhost\\a",
+		"https://i.example", "https://\u0130.example", "https://\u0131.example", "https://\u212a.example", "http://localho\u017ft", "localho\u017ft",
+		// A capital letter that Unicode 16 added and its lower case.
+		"https://\u1c89.example", "https://\u1c8a.example",
 	}
 	rules := [][]string{
 		nil, {""}, {"", ""}, {"*"}, {"", "*"}, {" * "}, {"none"}, {"NONE"}, {"none", "http://localhost"}, {"null"}, {"/"}, {"localhost"}, {"localhost/"}, {"localhost//"}, {"localhost/a"}, {"LocalHost"}, {"localhost:80"}, {"localhost:+80"}, {"localhost:"}, {"localhost:0"},
@@ -764,6 +767,7 @@ func vecWSOrigins() ([]string, []vecWSOriginRules) {
 		{"http://127.0.0.1"}, {"127.0.0.1"}, {"http://[::1]"}, {"http://[::1]:80"}, {"[::1]"}, {"::1"}, {"http://[fe80::1%25en0]"},
 		{"https://app.example"}, {"https://App.Example/foo?x=1#y"}, {"app.example"}, {"App.Example"}, {"app.example:443"}, {"https://app.example:443"}, {"evil.example"}, {"é.example"}, {"É.example"}, {"http://É.example"}, {"moz-extension://abc"}, {"chrome-extension://abc"}, {"file://"},
 		{"https://app.example", "localhost"}, {"localhost", " * ", "http://[::1]"},
+		{"https://i.example"}, {"\u0131.example"}, {"https://\u212a.example"}, {"k.example"}, {"https://\u1c89.example"}, {"\u1c8a.example"}, {"localho\u017ft"},
 	}
 	out := make([]vecWSOriginRules, 0, len(rules))
 	for _, r := range rules {

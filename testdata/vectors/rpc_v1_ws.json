@@ -7693,7 +7693,15 @@
   "chrome-extension://AbC/",
   "https://a,b",
   "http://a http://b",
-  "http://localhost\\a"
+  "http://localhost\\a",
+  "https://i.example",
+  "https://İ.example",
+  "https://ı.example",
+  "https://K.example",
+  "http://localhoſt",
+  "localhoſt",
+  "https://Ᲊ.example",
+  "https://ᲊ.example"
  ],
  "origin_rules": [
   {
@@ -7709,7 +7717,8 @@
     24,
     26,
     32,
-    34
+    34,
+    101
    ]
   },
   {
@@ -7727,7 +7736,8 @@
     24,
     26,
     32,
-    34
+    34,
+    101
    ]
   },
   {
@@ -7746,7 +7756,8 @@
     24,
     26,
     32,
-    34
+    34,
+    101
    ]
   },
   {
@@ -7850,7 +7861,15 @@
     93,
     94,
     95,
-    96
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104
    ]
   },
   {
@@ -7955,7 +7974,15 @@
     93,
     94,
     95,
-    96
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104
    ]
   },
   {
@@ -8543,6 +8570,64 @@
     53,
     61,
     62
+   ]
+  },
+  {
+   "rules": [
+    "https://i.example"
+   ],
+   "allowed": [
+    97,
+    98
+   ]
+  },
+  {
+   "rules": [
+    "ı.example"
+   ],
+   "allowed": [
+    99
+   ]
+  },
+  {
+   "rules": [
+    "https://K.example"
+   ],
+   "allowed": [
+    100
+   ]
+  },
+  {
+   "rules": [
+    "k.example"
+   ],
+   "allowed": [
+    100
+   ]
+  },
+  {
+   "rules": [
+    "https://Ᲊ.example"
+   ],
+   "allowed": [
+    103
+   ]
+  },
+  {
+   "rules": [
+    "ᲊ.example"
+   ],
+   "allowed": [
+    104
+   ]
+  },
+  {
+   "rules": [
+    "localhoſt"
+   ],
+   "allowed": [
+    101,
+    102
    ]
   }
  ]

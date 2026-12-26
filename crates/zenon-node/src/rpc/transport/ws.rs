@@ -17,8 +17,9 @@ use zenon_common::rand::WyRand;
 
 use super::client::read_response_head;
 use super::http::{header, BoxFuture, HeaderMap, Response, StatusCode};
+use super::letter_case::equal_fold;
 use super::sha1::sha1;
-use super::url::{equal_fold, parse_url, Scheme};
+use super::url::{parse_url, Scheme};
 use super::{BoxedIo, Upgraded};
 
 /// RFC 6455 §1.3 handshake GUID.

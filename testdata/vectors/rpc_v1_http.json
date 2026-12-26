@@ -980,6 +980,24 @@
      "kept_alive": false
     },
     {
+     "name": "content type applİcation/json",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: applİcation/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "content type applıcation/json",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: applıcation/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
+     "kept_alive": true
+    },
+    {
+     "name": "content type application/jſon",
+     "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/jſon\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
+     "kept_alive": true
+    },
+    {
      "name": "no content type",
      "request": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
      "response": "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 50\r\n\r\nunsupported media type: application/json required\n",
@@ -1995,11 +2013,15 @@
   "listed": {
    "virtual_hosts": [
     " Node.Example ",
-    "other.example"
+    "other.example",
+    "i.example",
+    "k.example"
    ],
    "cors": [
     " https://App.example ",
-    "http://b.example:81"
+    "http://b.example:81",
+    "https://i.example",
+    "https://k.example"
    ],
    "cases": [
     {
@@ -2096,6 +2118,66 @@
      "name": "origin  https://App.example",
      "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin:  https://App.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
      "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://App.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin with the letter i",
+     "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin: https://i.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://i.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host with the letter i",
+     "request": "GET http://i.example/ HTTP/1.1\r\nHost: node.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin with the letter I",
+     "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin: https://I.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://I.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host with the letter I",
+     "request": "GET http://I.example/ HTTP/1.1\r\nHost: node.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin with the letter ı",
+     "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin: https://ı.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host with the letter ı",
+     "request": "GET http://%C4%B1.example/ HTTP/1.1\r\nHost: node.example\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin with the letter İ",
+     "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin: https://İ.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host with the letter İ",
+     "request": "GET http://%C4%B0.example/ HTTP/1.1\r\nHost: node.example\r\n\r\n",
+     "response": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nDate: <date>\r\nContent-Length: 23\r\n\r\ninvalid host specified\n",
+     "kept_alive": true
+    },
+    {
+     "name": "origin with the letter K",
+     "request": "POST / HTTP/1.1\r\nHost: node.example\r\nOrigin: https://K.example\r\nContent-Type: application/json\r\nContent-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.modules\"}",
+     "response": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Origin\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Origin: https://K.example\r\nContent-Type: application/json\r\nVary: Origin\r\nDate: <date>\r\nContent-Length: 366\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"embedded.accelerator\":\"1.0\",\"embedded.bridge\":\"1.0\",\"embedded.htlc\":\"1.0\",\"embedded.liquidity\":\"1.0\",\"embedded.pillar\":\"1.0\",\"embedded.plasma\":\"1.0\",\"embedded.ptlc\":\"1.0\",\"embedded.sentinel\":\"1.0\",\"embedded.spork\":\"1.0\",\"embedded.stake\":\"1.0\",\"embedded.swap\":\"1.0\",\"embedded.token\":\"1.0\",\"ledger\":\"1.0\",\"rpc\":\"1.0\",\"stats\":\"1.0\"}}\n",
+     "kept_alive": true
+    },
+    {
+     "name": "host with the letter K",
+     "request": "GET http://%E2%84%AA.example/ HTTP/1.1\r\nHost: node.example\r\n\r\n",
+     "response": "HTTP/1.1 200 OK\r\nDate: <date>\r\nContent-Length: 0\r\n\r\n",
      "kept_alive": true
     },
     {

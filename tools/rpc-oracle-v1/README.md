@@ -45,6 +45,9 @@ RPC_VECTORS_FRAMING_SEED=7 RPC_VECTORS_FRAMING_CASES=12000 tools/rpc-oracle-v1/r
 RPC_FRAMING_VECTORS=/tmp/fuzz/rpc_v1_http_framing.json cargo test -p zenon-node --test rpc_v1_parity framing
 ```
 
+`rpc_v1_letter_case.json` lists the lower case of every Unicode letter and the letters that Go's
+`strings.EqualFold` takes for equal.
+
 `rpc_v1_ws.json` has WebSocket conversations: each request with its answer, and the frames that
 then go back and forth, up to who closes the connection and with which close frame. It also lists
 which origins the `WSOrigins` rules admit.

@@ -191,18 +191,6 @@ pub fn parse_url(input: &str) -> Result<ParsedUrl, UrlError> {
     })
 }
 
-/// Go `strings.EqualFold`.
-pub(crate) fn equal_fold(a: &str, b: &str) -> bool {
-    // By way of upper case, as some letters have two lower-case forms.
-    fn fold(c: char) -> char {
-        let mut upper = c.to_uppercase();
-        let upper = upper.next().filter(|_| upper.len() == 0).unwrap_or(c);
-        let mut lower = upper.to_lowercase();
-        lower.next().filter(|_| lower.len() == 0).unwrap_or(upper)
-    }
-    a.chars().map(fold).eq(b.chars().map(fold))
-}
-
 /// Exact port of Go `net.SplitHostPort`: returns `None` on every error Go reports (missing
 /// port, too many colons, missing `]`, misplaced brackets).
 pub(crate) fn split_host_port(hostport: &str) -> Option<(&str, &str)> {

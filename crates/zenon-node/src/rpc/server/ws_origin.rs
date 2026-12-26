@@ -6,7 +6,8 @@ use std::net::IpAddr;
 use zenon_common::zwarn;
 
 use crate::rpc::transport::http::{header, HeaderMap, HostUrl};
-use crate::rpc::transport::url::{equal_fold, split_host_port};
+use crate::rpc::transport::letter_case::{equal_fold, to_lower};
+use crate::rpc::transport::url::split_host_port;
 
 /// Decides by the `Origin` header whether a WebSocket handshake is served.
 #[derive(Clone, Debug)]
@@ -157,11 +158,4 @@ fn split_port(host: &str) -> Option<(&str, &str)> {
 fn is_port(port: &str) -> bool {
     port.parse::<i64>()
         .is_ok_and(|port| (1..=65535).contains(&port))
-}
-
-/// Go `strings.ToLower`, which maps each letter by itself.
-fn to_lower(s: &str) -> String {
-    s.chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect()
 }
