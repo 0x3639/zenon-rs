@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use serde::Deserialize;
 use zenon_abi::definition::{RewardDeposit, TimeChallengeInfo};
 use zenon_abi::GoString;
+use zenon_common::crypto::{bip340_verify_with_challenge, Bip340Challenge};
 use zenon_common::encoding::hex::{decode_hex, encode_hex};
 use zenon_common::math::{WireInt, I512};
 use zenon_common::params::ProtocolParams;
@@ -131,11 +132,22 @@ struct VecTimeChallenge {
 }
 
 #[derive(Deserialize)]
+struct VecBip340 {
+    name: String,
+    pub_key: String,
+    signature: String,
+    challenge: String,
+    spork_off: bool,
+    spork_on: bool,
+}
+
+#[derive(Deserialize)]
 struct VecFile {
     genesis_unix: i64,
     cases: Vec<VecCase>,
     add_reward: Vec<VecReward>,
     time_challenge: Vec<VecTimeChallenge>,
+    bip340_challenge: Vec<VecBip340>,
 }
 
 fn vectors() -> &'static VecFile {
@@ -504,6 +516,29 @@ fn time_challenge_matches_go() {
                 failures.push(format!(
                     "start {} delay {} height {} (spork {spork}): got {got:?}, want {want:?}",
                     case.start, case.delay, case.height
+                ));
+            }
+        }
+    }
+    assert_no_failures(&failures);
+}
+
+#[test]
+fn bip340_challenge_rule_matches_go() {
+    let mut failures = Vec::new();
+    for case in &vectors().bip340_challenge {
+        let pub_key = decode_hex(&case.pub_key).expect("public key");
+        let signature = decode_hex(&case.signature).expect("signature");
+        let challenge = Hash::from_hex(&case.challenge).expect("challenge").0;
+        for (mode, want) in [
+            (Bip340Challenge::RejectOversized, case.spork_off),
+            (Bip340Challenge::ReduceModN, case.spork_on),
+        ] {
+            let got = bip340_verify_with_challenge(&pub_key, &signature, &challenge, mode);
+            if got.is_ok() != want {
+                failures.push(format!(
+                    "{} ({mode:?}): got {got:?}, want {want}",
+                    case.name
                 ));
             }
         }
